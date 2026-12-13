@@ -1,6 +1,7 @@
 import { test, expect } from "bun:test"
 import { readdirSync, readFileSync, statSync } from "node:fs"
-import { join } from "node:path"
+import { join, sep } from "node:path"
+import { fileURLToPath } from "node:url"
 
 // Policy (AGENTS.md): never commit private conversations, private URLs or
 // server chat IDs. Evidence references must be sanitized (date + run/probe
@@ -9,7 +10,9 @@ import { join } from "node:path"
 // all-zero) are the only allowance; a real-looking ID fails the suite.
 // Failure output names file and line only — never the identifier itself.
 
-const root = new URL("../", import.meta.url).pathname
+// fileURLToPath, not URL.pathname: on Windows the pathname is "/D:/a/..."
+// and join() turns it into "\D:\a\...", which readdirSync rejects (ENOENT).
+const root = fileURLToPath(new URL("../", import.meta.url))
 const SCAN_DIRS = ["src", "docs", "examples", "bin", "scripts", "test"]
 const SCAN_EXT = /\.(mjs|js|ts|mts|md|json|txt)$/
 const UUID = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -34,14 +37,17 @@ test("no private conversation URLs or server chat IDs are committed", () => {
     ...readdirSync(root).filter((name) => name.endsWith(".md"))]
   const violations = []
   for (const path of targets) {
-    if (path === "test/private-ids-policy.test.mjs") continue // this scanner's own patterns
+    // join() uses "\" on Windows; compare separator-agnostically so the
+    // scanner never flags its own patterns on any platform.
+    const rel = path.split(sep).join("/")
+    if (rel === "test/private-ids-policy.test.mjs") continue // this scanner's own patterns
     const text = readFileSync(join(root, path), "utf8")
     for (const { name, re } of PATTERNS) {
       for (const match of text.matchAll(re)) {
         const id = match[1] ?? match[0]
         if (SYNTHETIC.test(id) || /12345678/.test(id)) continue
         const line = text.slice(0, match.index).split("\n").length
-        violations.push(`${path}:${line} [${name}]`)
+        violations.push(`${rel}:${line} [${name}]`)
       }
     }
   }
