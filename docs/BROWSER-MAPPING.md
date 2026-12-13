@@ -7,9 +7,9 @@ Read [READINESS.md](READINESS.md) first. Exactly seven website origins are allow
 | ID | Default URL | Default map / observed access |
 |---|---|---|
 | `duckai` | `https://duck.ai/` | Reviewed controls, radio picker, one-turn assistant selector and role-based error selector; no explicit `done` marker. Stop-detach plus stable-text completion passes the offline map gate. Six enabled radio choices observed; full runtime reply/follow-up remains unverified. |
-| `g4f` | `https://g4f.dev/chat/` | Partial source-reviewed composer/send/new-chat/busy/native-select controls; assistant selector removed after live DOM disproved it. Offline map gate fails. Live catalogue observed; controls later pointer-intercepted. Completed chat unverified. |
+| `g4f` | `https://g4f.dev/chat/` | Partial reviewed composer/send/new-chat/busy/native-select controls; assistant selector removed after live DOM disproved it (both turns are plain `div.message`). Offline map gate fails. A guest reply was observed complete 2026-12-10, but no safe production assistant selector exists. |
 | `askai` | `https://askai.free/` | No map: live guest DOM 2026-12-10 shows no chat composer/picker on / or /ai-chat; stale #messageInput/#sendButton/#newChatButton removed. Trial/email offers and hidden Google link; no usable-chat acceptance. |
-| `t3-chat` | `https://t3.chat/` | Incomplete; prior 429 not retried. |
+| `t3-chat` | `https://t3.chat/` | Partial map (composer/send/new-chat/busy/error, 2026-12-10); assistant/completion and complete picker missing. No reply rendered yet (hCaptcha token timeout in headless VM); prior 429 was route-dependent. |
 | `gemma` | `https://gemmaai.online/chat` | Reviewed final-answer map; recorded initial guest flow and independent alternate-enabled-UI-model two-turn/cache flow. Google/cookie/installed host remain unverified. |
 | `infinall` | `https://app.infinall.ai/` | Incomplete; email gate, no Google observed in that UI. |
 | `arena` | `https://arena.ai/` | Incomplete; Send opened Google/email sign-in. No authenticated chat acceptance. |
@@ -54,6 +54,15 @@ Model IDs are stable hashes of current UI identities, not backend IDs or credent
 
 Virtualized/scrolling catalogues, unsupported nested frames, compare mode and multiple response branches require reviewed dedicated UI drivers. An API fallback, forced click, overlay removal or hidden protocol replay is not an acceptable substitute.
 
+## Capturing the Infinall / Arena map on the owner's machine
+
+Infinall and Arena require login, and their authenticated pages cannot be observed from a bot-walled VM (CloudFront/Cloudflare 403). The map must be captured where the account and a clean IP are: the owner's computer. Cookie entry alone never completes a map or enables chat; it only opens the authenticated session for observation (step 1). Exact owner steps:
+
+1. In Magpie/OpenCode, choose the site (Infinall or Arena), then **Paste own site cookies**. Paste only that site's own cookie (Infinall: the `refresh_token` value alone is accepted; Arena: `name=value` or a JSON export). Never paste Google cookies, passwords, or cookies into chat. Alternatively choose **Connect website** and sign in manually in the isolated browser window (Google only if the site offers it; the plugin never clicks it).
+2. The isolated browser opens on the authenticated site. Confirming reports only which generic controls are visible (composer/send/new chat/picker) and returns `BROWSER_MAPPING_REQUIRED`; it does not connect chat and sends nothing. Keep the session open for inspection, or cancel.
+3. With the authenticated chat visible, capture structural evidence only — no chat text, no private thread URL, no cookie values: composer element, Send control and its enabled lifecycle, New Chat control, model picker (trigger, option elements, checked/disabled state), and — from one already-completed non-sensitive reply — the final-answer element (counts for 0/1/2 answers, reasoning separation), any terminal marker inside the answer, the busy/Stop lifecycle, and any error marker. The `inspect <site-id>` command (below) prints bounded structural paths for exactly this.
+4. Hand that evidence back for a reviewed selector update plus synthetic fixtures. Only after the map passes `requireChatMapping` and a separately authorized live turn + same-tab follow-up + installed-host check succeed may the site be called working; `liveChatVerified` stays false until then.
+
 ## Privacy-preserving inspection
 
 `inspect <site-id>` requires a local graphical desktop and interactive terminal. It prints bounded structural paths, role/state metadata and constant action hints, not raw labels, IDs/classes, drafts, storage or chat text. Enter captures now, 1–30 captures after that many seconds, and `q` exits. Delayed capture leaves focus-sensitive menus alone. Paths describe one snapshot, not a stable verified map. Temporary profiles are removed on normal exit; a force kill can leave local data requiring cleanup.
@@ -84,7 +93,7 @@ After native selection, the bridge requires one selected enabled non-hidden opti
 
 Duck.ai and Gemma currently pass `requireChatMapping`; this is a structural setup check, not live runtime acceptance. Duck.ai has a one-turn, DOM-reviewed assistant selector plus a role-based error selector. No terminal marker was observed inside the answer, so completion uses Stop-detach plus 300 ms text stability. Whether the `active` heading remains on older turns is unverified; multi-turn answer counting and a full runtime reply/follow-up still require separately authorized evidence. Its `liveChatVerified` flag remains false.
 
-G4F has reviewed composer, Send, New Chat, busy and native model-select controls but no safe assistant selector; its offline mapping gate fails. The previously proposed assistant selector was removed after live DOM disproved it. AskAI has no map: its three previously observed IDs were removed after the live re-check proved them absent on / and /ai-chat. T3, Infinall and Arena also remain mapping-incomplete without guessed defaults. These five sites fail `requireChatMapping`; a selector must never be inferred from a public form or model menu. G4F obstruction must be resolved normally before changing its reviewed controls. Gemma's narrow final-answer selector remains unchanged.
+G4F has reviewed composer, Send, New Chat, busy and native model-select controls but no safe assistant selector; its offline mapping gate fails. The previously proposed assistant selector was removed after live DOM disproved it. AskAI has no map: its three previously observed IDs were removed after the live re-check proved them absent on / and /ai-chat. T3 has a partial map without assistant/completion or a complete picker; Infinall and Arena have no chat map. These five sites fail `requireChatMapping`; a selector must never be inferred from a public form or model menu. G4F first-visit language/consent/panel steps are human choices, never plugin automation. Gemma's narrow final-answer selector remains unchanged.
 
 ## Pre-Send custom-model verification
 

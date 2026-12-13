@@ -283,7 +283,9 @@ export class BrowserRuntime {
       // shows these instructions instead of a link line. The host's
       // Finish call invokes this callback and completes the sign-in.
       url: "", method: "auto",
-      instructions: "Applying your pasted cookies in the plugin's isolated browser and discovering models. No helper page was opened and no browser link is needed; this sign-in finishes on its own.",
+      instructions: mappingRequired
+        ? "Cookie entry is step 1 for this site: applying your pasted cookies in the plugin's isolated browser so the authenticated page can be observed. The chat map is still missing, so this reports what the live page shows and does not connect chat; no chat is sent. No helper page was opened and no browser link is needed."
+        : "Applying your pasted cookies in the plugin's isolated browser and discovering models. No helper page was opened and no browser link is needed; this sign-in finishes on its own.",
       callback: () => completed
     }
   }
