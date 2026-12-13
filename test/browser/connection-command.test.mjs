@@ -116,7 +116,8 @@ test("invalid direct connection mode cannot create a browser or silently select 
   const f = fixture()
   expect(await runConnection("gemma", "automatic-google", f.dependencies)).toBe(1)
   expect(f.calls).toEqual([])
-  expect(f.errors[0]).toStartWith("BROWSER_CONNECT_FAILED:")
+  // The bounded precise code is surfaced, not collapsed to a generic failure.
+  expect(f.errors[0]).toStartWith("INVALID_BROWSER_AUTH_MODE:")
 })
 
 
