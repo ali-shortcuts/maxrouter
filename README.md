@@ -67,7 +67,7 @@ Entry points:
 - `opencode.mjs` / `opencode-multiverse-auth/server`: OpenCode 1.x / Magpie provider functions only.
 - Package root `opencode2.mjs`: OpenCode 2.x `{ id, setup }` adapter.
 - `opencode-multiverse-auth/plugin`: built TypeScript wrapper of the same runtime.
-- `opencode-multiverse-auth/gateway`: model-registry utility only; no HTTP proxy or upstream API gateway is started.
+- `opencode-multiverse-auth/config`: typed browser.json configuration surface (site options only; no endpoint or credential options).
 
 ## Configure the browser UI
 

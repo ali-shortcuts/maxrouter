@@ -40,7 +40,12 @@ test("configuration rejects old APIs and unknown providers instead of silently e
     expect(() => readBrowserConfig()).toThrow("BROWSER_CONFIG_INVALID")
     await writeFile(join(dir, "browser.json"), "not-json")
     expect(() => readBrowserConfig()).toThrow("BROWSER_CONFIG_INVALID_JSON")
-    expect((await runDoctor()).ok).toBe(false)
+    const broken = await runDoctor()
+    expect(broken.ok).toBe(false)
+    // Config failure keeps the full report shape for --json consumers.
+    expect(broken.transport).toBe("browser-ui-only")
+    expect(typeof broken.version).toBe("string")
+    expect(broken.sites).toEqual([])
     await writeFile(join(dir, "browser.json"), JSON.stringify({ sites: { duckai: { channel: "msedge", selectors: { composer: "textarea" } } } }))
     expect(optionsForSite("duckai", { timeoutMs: 1000 }).channel).toBe("msedge")
     expect(optionsForSite("duckai", { selectors: { send: "#send" } }).selectors).toEqual({ composer: "textarea", send: "#send" })

@@ -6,7 +6,11 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
-## [6.0.2] - 2026-12-13
+## [6.1.0] - 2026-12-13
+
+- Remove the pre-browser-bridge legacy stack that still shipped in the tarball and was publicly exported as `_internal`: direct-HTTP transport, Arena/Infinall session codecs, SSE protocol parsers, tool-call emulation, quota/cache helpers, plaintext and encrypted credential vaults, the API prober, the everyday-browser opener, the model registry and the `./gateway` export. It contradicted the mandatory browser-only policy and was a working transport escape hatch. The policy invariant scan now covers all shipped source and entry points, not only `src/browser/`. Breaking: `_internal` and `opencode-multiverse-auth/gateway` are gone; `opencode-multiverse-auth/config` is now exported with types.
+- OpenCode 2.x: forward the masked cookie prompt to the host (inline paste was silently dropped, falling back to the helper page); surface provider config failures instead of registering an empty provider; typed plugin declarations.
+- Doctor keeps its full `--json` shape when browser.json is invalid, rejects a directory as the browser executable, and names the real failure reason. CLI usage errors go to stderr with a reason; inspect sanitizes setup failures and always removes its temporary profile; the MCP bin rejects arguments and exits cleanly on signals.
 
 - Redact private T3 conversation URLs/server chat IDs that were committed in source/test comments; add a policy regression scan that fails if private conversation URLs or chat-path UUIDs are committed again (synthetic fixture UUIDs only). Identifiers remain in earlier git history; history rewrite is a separate owner decision.
 - Reconcile per-site status across READINESS, the seven-site audit, completion plan, protocol docs and README so they state one consistent status per site (guest reply observed vs safe production selector vs full runtime/host acceptance). No selector or live-acceptance flag changed: Duck.ai/Gemma maps remain structurally complete, G4F/AskAI/T3/Infinall/Arena remain incomplete and fail closed.

@@ -10,7 +10,7 @@ import { join } from "node:path"
 // Failure output names file and line only — never the identifier itself.
 
 const root = new URL("../", import.meta.url).pathname
-const SCAN_DIRS = ["src", "docs", "examples", "bin", "scripts", "test", "benchmarks"]
+const SCAN_DIRS = ["src", "docs", "examples", "bin", "scripts", "test"]
 const SCAN_EXT = /\.(mjs|js|ts|mts|md|json|txt)$/
 const UUID = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 const PATTERNS = [

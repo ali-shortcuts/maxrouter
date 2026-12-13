@@ -5,6 +5,14 @@ import { join } from "node:path"
 const root = new URL("../", import.meta.url)
 const read = (path) => readFileSync(new URL(path, root), "utf8")
 const runtime = readdirSync(new URL("src/browser/", root)).filter((file) => file.endsWith(".mjs")).map((file) => read(`src/browser/${file}`)).join("\n")
+// Policy scan covers ALL shipped source, not only src/browser/: the legacy
+// direct-HTTP/token stack hid outside the browser directory for releases.
+function shippedSources(dir) {
+  return readdirSync(new URL(dir, root), { withFileTypes: true }).flatMap((entry) =>
+    entry.isDirectory() ? shippedSources(`${dir}${entry.name}/`)
+      : /\.(mjs|ts)$/.test(entry.name) ? [read(`${dir}${entry.name}`)] : [])
+}
+const shipped = [...shippedSources("src/"), read("index.mjs"), read("opencode.mjs"), read("opencode2.mjs")].join("\n")
 
 test("browser transport cannot call remote APIs or extract session secrets", () => {
   // Host fetch is only a local SDK-shaped function. It never calls global fetch.
@@ -24,6 +32,17 @@ test("no stealth, CAPTCHA solver, downloads, token tracing or automatic provider
 test("old API adapters, protocol replayers and manual capture are physically removed", () => {
   for (const path of ["src/adapters/arena-api.mjs", "src/adapters/askai-api.mjs", "src/adapters/openrouter.mjs", "src/adapters/openai-compatible.mjs", "src/registry.mjs", "src/auth/capture-server.mjs", "src/auth/strategies/manual-paste.mjs"]) expect(existsSync(new URL(path, root))).toBe(false)
 })
+test("legacy direct-HTTP/token stack and credential stores stay removed from shipped source", () => {
+  for (const path of ["src/auth", "src/vault", "src/registry", "src/gateway", "src/core/http.mjs", "src/core/session.mjs", "src/core/sse.mjs", "src/core/vault.mjs", "src/core/probe.mjs", "src/core/headers.mjs", "src/core/tools.mjs"]) {
+    expect(existsSync(new URL(path, root))).toBe(false)
+  }
+  // No transport escape hatch anywhere in shipped source or entry points.
+  for (const banned of [/createTransport/, /createRawTransport/, /decodeArenaSession/, /buildArenaCookieHeader/, /supabaseAuthBase/, /_internal/, /grant_type=/, /\/nextjs-api\//, /\/auth\/refresh/, /cf_clearance/]) {
+    expect(banned.test(shipped)).toBe(false)
+  }
+  const pkg = JSON.parse(read("package.json"))
+  expect(pkg.exports["./gateway"]).toBeUndefined()
+})
 test("the browser-only rule is documented for future agents", () => {
   const rules = read("AGENTS.md")
   expect(rules).toContain("BROWSER-ONLY")
@@ -32,4 +51,12 @@ test("the browser-only rule is documented for future agents", () => {
 })
 test("no production browser/profile state is tracked", () => {
   expect(read(".gitignore")).toContain("browser-profiles/")
+})
+
+test("typed config surface matches the runtime selector/option keys", () => {
+  const configTs = read("src/config.ts")
+  const sites = read("src/browser/sites.mjs")
+  const runtimeKeys = [...sites.match(/const SELECTORS = new Set\(\[([^\]]+)\]\)/)[1].matchAll(/"([a-zA-Z]+)"/g)].map((m) => m[1])
+  const typedKeys = [...configTs.match(/interface BrowserSelectors \{([\s\S]*?)\n\}/)[1].matchAll(/^\s{2}(\w+)\?:/gm)].map((m) => m[1])
+  expect(typedKeys.sort()).toEqual(runtimeKeys.sort())
 })

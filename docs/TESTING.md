@@ -15,7 +15,7 @@ The dated tables and intermediate checkpoints below are chronological snapshots,
 | `npm run typecheck` | passed | TypeScript surfaces build/typecheck |
 | `npm test` | **340 passed, 0 failed**, 29 test files | Unit, policy, host registration, confirmation security, profile path/config checks, retained core tests and unconditional CI security-audit regression |
 | `npm run test:browser` with installed test Chromium | **24 passed, 0 failed** | Real browser against synthetic UI fixtures; see below |
-| `npm run benchmark` | passed, 2,000 fixture models, one concurrent refresh | Registry utility sanity, not website speed |
+| (removed in 6.1.0) `npm run benchmark` | legacy registry benchmark deleted with the direct-HTTP stack | Not website speed |
 | `node examples/smoke.mjs` | passed | Exactly seven providers, two `oauth` methods each, zero invented startup models; no browser launch |
 | `npm pack`, separate temporary installation, `scripts/package-smoke.mjs <consumer-dir>` | passed | All five declared import entry points, declarations, seven providers and offline doctor load from the installed tarball, not just the checkout |
 | `npm audit --audit-level=moderate` | 0 vulnerabilities reported, including dev dependencies | Registry audit result at execution time, not a complete security guarantee |

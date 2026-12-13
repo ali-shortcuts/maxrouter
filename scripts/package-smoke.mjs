@@ -11,7 +11,7 @@ const consumer = resolve(process.argv[2] || process.cwd())
 const require = createRequire(pathToFileURL(resolve(consumer, "package.json")))
 const pkgPath = require.resolve("opencode-multiverse-auth/package.json")
 const pkg = JSON.parse(await readFile(pkgPath, "utf8"))
-for (const entry of ["opencode-multiverse-auth", "opencode-multiverse-auth/server", "opencode-multiverse-auth/index.mjs", "opencode-multiverse-auth/plugin", "opencode-multiverse-auth/gateway", "opencode-multiverse-auth/harness"]) {
+for (const entry of ["opencode-multiverse-auth", "opencode-multiverse-auth/server", "opencode-multiverse-auth/index.mjs", "opencode-multiverse-auth/plugin", "opencode-multiverse-auth/config", "opencode-multiverse-auth/harness"]) {
   await import(pathToFileURL(require.resolve(entry)).href)
   console.log(`Imported ${entry}`)
 }

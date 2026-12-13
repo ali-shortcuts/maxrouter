@@ -49,9 +49,8 @@ const nonEmpty = (o) => (Object.keys(o).length ? o : undefined)
 
 // The plugins this package exports, read the way magpie's host and OpenCode
 // 1.x read them: a default {server} is the plugin, else every function
-// export and every {server} object. `_internal` is an object, not a
-// function, so it is skipped here — which is why it must never be exported
-// as a function from index.mjs.
+// export and every {server} object. Non-function helper exports (SITES,
+// buildInfo, banner) are objects/values and are skipped here.
 export function pluginsOf(mod) {
   const d = mod?.default
   if (d && typeof d === "object" && ("server" in d || "id" in d || "tui" in d))
@@ -82,7 +81,9 @@ export function wrapFetch(next, base, options) {
     let url = urlOf(input)
     const from = String(base ?? "").replace(/\/+$/, "")
     const to = o.baseURL ? String(o.baseURL).replace(/\/+$/, "") : ""
-    if (from && to && from !== to && url.startsWith(from)) url = to + url.slice(from.length)
+    // Path-boundary match only: a sibling prefix (…/v1evil) is not rewritten.
+    if (from && to && from !== to && (url === from || url.startsWith(`${from}/`) || url.startsWith(`${from}?`) || url.startsWith(`${from}#`)))
+      url = to + url.slice(from.length)
     const req = input instanceof Request ? input : null
     const headers = new Headers(init.headers ?? req?.headers ?? undefined)
     for (const [k, v] of [...headers.entries()]) {
@@ -123,9 +124,8 @@ async function setupPlugin(ctx, fn, live, options) {
   // The plugin registers its provider through config(); 2.x hands that
   // config back so the provider can be transformed.
   const cfg = { provider: {} }
-  try {
-    await hooks.config?.(cfg)
-  } catch {}
+  // A broken provider config must surface, not register as "no models".
+  await hooks.config?.(cfg)
 
   const auth = hooks.auth
   const authID = auth?.provider ? String(auth.provider) : undefined
@@ -137,9 +137,6 @@ async function setupPlugin(ctx, fn, live, options) {
   // ---- sign-in methods --------------------------------------------------
 
   if (authID && Array.isArray(auth.methods) && auth.methods.length) {
-    const signingIn = new Map()
-    const begin = () => signingIn.set(authID, (signingIn.get(authID) ?? 0) + 1)
-    const end = () => signingIn.set(authID, Math.max(0, (signingIn.get(authID) ?? 1) - 1))
 
     await ctx.integration?.transform?.((editor) => {
       let keyed = false
@@ -160,21 +157,16 @@ async function setupPlugin(ctx, fn, live, options) {
         if (typeof m.authorize !== "function") return
         editor.method?.update?.({
           integrationID: authID,
-          method: { id: `v1-${i}`, type: "oauth", label },
+          // Forward host prompts (the masked cookie paste) so inline entry
+          // works wherever the 2.x host supports prompts; hosts that ignore
+          // the field keep the helper-page fallback inside authorize().
+          method: { id: `v1-${i}`, type: "oauth", label, ...(Array.isArray(m.prompts) && m.prompts.length ? { prompts: m.prompts } : {}) },
           async authorize(answer) {
-            begin()
-            let ended = false
-            const done = () => {
-              if (!ended) end()
-              ended = true
-            }
-            try {
               const inputs = Object.fromEntries(
                 Object.entries(record(answer)).map(([k, v]) => [k, String(v)])
               )
               const r = await m.authorize(inputs)
               if (m.type === "api") {
-                done()
                 return {
                   url: "",
                   instructions: "",
@@ -187,18 +179,11 @@ async function setupPlugin(ctx, fn, live, options) {
                   url: String(r.url ?? ""),
                   instructions: String(r.instructions ?? ""),
                   mode: "code",
-                  callback: async (code) => {
-                    try {
-                      return credentialOf(`v1-${i}`, await r.callback(code))
-                    } finally {
-                      done()
-                    }
-                  }
+                  callback: async (code) => credentialOf(`v1-${i}`, await r.callback(code))
                 }
               const callback = Promise.resolve()
                 .then(() => r.callback())
                 .then((res) => credentialOf(`v1-${i}`, res))
-                .finally(done)
               callback.catch(() => {})
               return {
                 url: String(r?.url ?? ""),
@@ -206,11 +191,7 @@ async function setupPlugin(ctx, fn, live, options) {
                 mode: "auto",
                 callback
               }
-            } catch (e) {
-              done()
-              throw e
             }
-          }
         })
       })
     })
@@ -236,6 +217,8 @@ async function setupPlugin(ctx, fn, live, options) {
         cost: [],
         status: "active",
         enabled: true,
+        // Website limits are unknown and never invented: 0 is the 2.x
+        // "unknown" sentinel here, not a verified context/output limit.
         limit: {
           context: int(entry.limit?.context),
           output: int(entry.limit?.output)
@@ -373,6 +356,7 @@ export function credentialOf(methodID, r) {
     throw new Error(r?.error || r?.message || "the sign-in failed")
   const { type: _t, provider: _p, ...rest } = r
   const saved = json("key" in r ? { type: "api", ...rest } : { type: "oauth", ...rest })
+  if (!saved || typeof saved !== "object") throw new Error("the sign-in failed")
   if (saved.type === "api")
     return {
       type: "oauth",

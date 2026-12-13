@@ -42,6 +42,10 @@ test("2.x registers two methods per provider, routes requests locally, cleans up
     expect(sdk).toHaveLength(7)
     expect(methods.every(({ method }) => method.type === "oauth")).toBe(true)
     expect(methods.filter(({ method }) => method.id === "v1-1").every(({ method }) => method.label.includes("Paste own site cookies"))).toBe(true)
+    // The masked cookie prompt must reach the 2.x host, not be dropped.
+    expect(methods.filter(({ method }) => method.id === "v1-1").every(({ method }) =>
+      Array.isArray(method.prompts) && method.prompts[0].key === "cookies" && method.prompts[0].type === "password")).toBe(true)
+    expect(methods.filter(({ method }) => method.id === "v1-0").every(({ method }) => method.prompts === undefined)).toBe(true)
     expect(methods.every(({ method }) => !method.label.includes("Manual Google"))).toBe(true)
     expect(providers.every(({ models }) => models.length === 0)).toBe(true)
     expect(new Set(methods.map(({ integrationID }) => integrationID)).size).toBe(7)
