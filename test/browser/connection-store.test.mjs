@@ -68,8 +68,10 @@ test("failed rename preserves the old registry and primary failure even when clo
 test("failed serialization does not overwrite the registry or strand a normally releasable lock", async () => {
   await withFile(async (file) => {
     await rememberConnection("duckai", other, file)
-    const cycle = {}; cycle.self = cycle
-    await expect(persistConnections(file, () => cycle)).rejects.toThrow()
+    // BigInt fails JSON serialization deterministically and fast on every
+    // runtime; a cyclic object takes ~16 s to reject under Bun and timed
+    // this test out without testing anything more.
+    await expect(persistConnections(file, () => ({ duckai: 1n }))).rejects.toThrow()
     expect({ ...readHarnessConnections(file) }).toEqual({ duckai: other })
     expect(await fs.readdir(join(file, ".."))).toEqual(["connections.json"])
   })
