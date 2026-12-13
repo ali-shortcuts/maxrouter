@@ -138,7 +138,7 @@ test("model discovery never navigates away a user's non-site tab", async () => {
 
 test("explicit model discovery re-navigates a catalogue page poisoned by an earlier 403", async () => {
   const { navigateSite } = await import("../../src/browser/navigation.mjs")
-  const runtime = new BrowserRuntime("g4f")
+  const runtime = new BrowserRuntime("g4f", { selectors: { assistant: ".a" } })
   const profile = "11111111-1111-4111-8111-111111111111"
   let status = 403, navigations = 0
   const generic = { filter: () => generic, count: async () => 1, isEditable: async () => true, isEnabled: async () => true, getAttribute: async () => null }
