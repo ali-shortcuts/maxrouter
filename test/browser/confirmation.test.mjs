@@ -251,3 +251,19 @@ test("cookie paste is an empty same-origin field, accepts only one bounded value
     await helper.completion
   } finally { helper.cancel() }
 })
+
+test("cancel settles the helper even while validation is still running", async () => {
+  let releaseValidate
+  const gate = new Promise((resolve) => { releaseValidate = resolve })
+  const helper = await confirmationPage({ label: "Gemma AI", validate: async () => { await gate; return 1 } })
+  const origin = new URL(helper.url).origin
+  try {
+    const confirming = fetch(helper.url, { method: "POST", headers: { origin } })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const cancel = await fetch(`${helper.url}/cancel`, { method: "POST", headers: { origin } })
+    expect(cancel.status).toBe(200)
+    await expect(helper.completion).rejects.toThrow("BROWSER_SIGN_IN_CANCELLED")
+    releaseValidate()
+    await confirming.catch(() => {})
+  } finally { releaseValidate(); helper.cancel() }
+})

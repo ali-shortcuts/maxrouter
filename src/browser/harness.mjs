@@ -49,9 +49,14 @@ export class BrowserHarness {
   }
   listSites() {
     return SITES.map((site) => {
-      let mappingReady = false
-      try { requireChatMapping(selectorMap(site, optionsForSite(site.id).selectors)); mappingReady = true } catch {}
-      return { id: site.id, name: site.label, connectionConfigured: Object.hasOwn(this.connections, site.id), mappingReady, liveChatVerified: false }
+      let mappingReady = false, configError
+      try { requireChatMapping(selectorMap(site, optionsForSite(site.id).selectors)); mappingReady = true }
+      catch (error) {
+        // A broken local config must not masquerade as "map missing".
+        const code = String(error?.message || "").split(":", 1)[0]
+        if (code !== "BROWSER_MAPPING_REQUIRED") configError = /^[A-Z][A-Z0-9_]+$/.test(code) ? code : "BROWSER_CONFIG_UNREADABLE"
+      }
+      return { id: site.id, name: site.label, connectionConfigured: Object.hasOwn(this.connections, site.id), mappingReady, ...(configError ? { configError } : {}), liveChatVerified: false }
     })
   }
   connection(site) {

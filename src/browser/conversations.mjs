@@ -76,7 +76,7 @@ export class ConversationPool {
     return { entry, cached: false }
   }
   async create(page, { key = null, agent = "", model }) {
-    if (this.usedScopes.size >= 1024) throw new Error("BROWSER_SESSION_CAPACITY")
+    if (this.usedScopes.size >= 1024) throw new Error("BROWSER_SESSION_CAPACITY: conversation-scope limit reached for this runtime; restart the host/plugin to reset it")
     if (this.entries.size >= this.maximum) {
       const oldest = [...this.entries.values()].sort((a, b) => a.lastUsed - b.lastUsed)[0]
       await this.retire(oldest)

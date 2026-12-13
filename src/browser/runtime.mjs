@@ -40,6 +40,7 @@ export class BrowserRuntime {
     this.reuseConnectedTab = ["gemma", "duckai"].includes(siteId)
     this.connectedPages = new Map()
     this.closedContexts = new Set()
+    this.inflight = new Set()
     this.disposed = false
     this.reaper = setInterval(() => {
       for (const [profile, pool] of this.pools) void this.serial(profile, () => pool.sweep()).catch(() => {})
@@ -388,6 +389,8 @@ export class BrowserRuntime {
       return operation()
     })
     this.queues.set(profile, current)
+    this.inflight.add(current)
+    current.then(() => this.inflight.delete(current), () => this.inflight.delete(current))
     const clear = () => {
       this.pendingOperations--
       const remaining = this.queueDepths.get(profile) - 1
@@ -406,7 +409,7 @@ export class BrowserRuntime {
     try { return await Promise.race([current, cancelled]) }
     finally { signal.removeEventListener("abort", onAbort) }
   }
-  async models(profile, signal) { return this.serial(profile, () => this.readModels(profile), signal) }
+  async models(profile, signal) { return this.serial(profile, () => this.readModels(profile, signal), signal) }
   async connectedPage(profile) {
     let page = this.connectedPages.get(profile) || this.cataloguePages.get(profile)
     if (page?.isClosed()) throw new Error("BROWSER_SESSION_TAB_CLOSED: the connected website tab was closed; no new tab was opened")
@@ -428,7 +431,8 @@ export class BrowserRuntime {
     this.connectedPages.set(profile, page)
     return page
   }
-  async readModels(profile) {
+  async readModels(profile, signal) {
+    signal?.throwIfAborted()
     let page
     if (this.reuseConnectedTab) page = await this.connectedPage(profile)
     else {
@@ -451,6 +455,7 @@ export class BrowserRuntime {
       }
     }
     this.cataloguePages.set(profile, page)
+    signal?.throwIfAborted()
     const models = await discoverModels(page, this.site, this.selectors)
     this.catalogues.set(profile, models)
     return models
@@ -486,8 +491,9 @@ export class BrowserRuntime {
       if (entry) entry.submitted = false
       let page = entry?.page
       if (!page) {
-        if (pool.usedScopes.size >= 1024) throw new Error("BROWSER_SESSION_CAPACITY")
-        const available = await this.readModels(profile)
+        if (pool.usedScopes.size >= 1024) throw new Error("BROWSER_SESSION_CAPACITY: conversation-scope limit reached for this runtime; restart the host/plugin to reset it")
+        signal?.throwIfAborted()
+        const available = await this.readModels(profile, signal)
         if (!available.has(request.model)) throw new Error("BROWSER_MODEL_UNAVAILABLE")
         // Reserve pool capacity BEFORE opening a new tab; never transiently
         // grow unbounded when many distinct host sessions arrive.
@@ -503,15 +509,19 @@ export class BrowserRuntime {
           if (this.reuseConnectedTab) {
             // Never clear another live/uncertain generation to run a probe.
             if (await hasActiveGeneration(page, this.selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
+            // A cancelled request must not clear the connected tab.
+            signal?.throwIfAborted()
             pool.detachPage(page)
           } else await navigateSite(page, this.site)
           browserStage = "new-chat"
+          signal?.throwIfAborted()
           await freshChat(page, this.site, this.selectors)
           browserStage = "conversation-catalogue"
           const models = await discoverModels(page, this.site, this.selectors)
           model = models.get(request.model)
           if (!model) throw new Error("BROWSER_MODEL_UNAVAILABLE: refresh the model list")
           browserStage = "select-model"
+          signal?.throwIfAborted()
           await selectModel(page, this.selectors, model)
           entry = await pool.create(page, identity)
         } else {
@@ -566,6 +576,14 @@ export class BrowserRuntime {
     this.disposed = true
     clearInterval(this.reaper)
     for (const helper of this.helpers) helper.cancel()
+    // Let in-flight operations and a pending authorization's cleanup
+    // settle before closing contexts, bounded so a long chat cannot hang
+    // host shutdown forever.
+    const settling = Promise.allSettled([
+      ...this.inflight,
+      ...(this.authorization ? [this.authorization.opening.then((flow) => flow.callback())] : [])
+    ])
+    await Promise.race([settling, new Promise((resolve) => setTimeout(resolve, 15_000).unref?.())])
     await Promise.allSettled([...this.starting.values()])
     await Promise.allSettled([...this.pools.values()].flatMap((pool) => [...pool.entries.values()].map((entry) => pool.retire(entry))))
     await Promise.allSettled([...this.contexts.values()].map((context) => context.close()))

@@ -142,9 +142,10 @@ export function defineBrowserProvider(siteId) {
           prompts: [{
             key: "cookies",
             type: "password",
-            message: site.id === "infinall"
+            message: (site.id === "infinall"
               ? "Paste your own selected-site cookie (Infinall refresh_token value alone, name=value, or JSON export)"
-              : "Paste your own selected-site cookie (name=value, or the JSON export)",
+              : "Paste your own selected-site cookie (name=value, or the JSON export)")
+              + ". One attempt: if the site then shows a consent/language screen, finish it in the browser window and reconnect; the paste is not stored",
             placeholder: site.id === "infinall" ? "refresh_token=... (or its value alone)" : "session=...",
             validate: (value) => cookiePastePromptError(value, site)
           }],

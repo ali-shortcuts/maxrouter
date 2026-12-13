@@ -62,15 +62,19 @@ export async function confirmationPage({ label, timeoutMs = 300_000, validate, i
     if (req.method !== "POST" || req.headers.origin !== origin || !isImport && (Number(req.headers["content-length"] || 0) > 0 || req.headers["transfer-encoding"])) {
       res.writeHead(403).end("Forbidden"); return
     }
+    if (isCancel) {
+      // Cancellation must settle even while a long validation/import is
+      // running; the late result is ignored because finish() is idempotent
+      // and the settled flag blocks any second settlement.
+      if (settled) { recovery(res, 409, "This connection setup has already finished."); return }
+      res.setHeader("Content-Type", "text/plain; charset=utf-8")
+      res.end("Connection cancelled. Return to your host. Only this pending setup is being closed; your personal Chrome profile is unchanged.",
+        () => finish(new Error("BROWSER_SIGN_IN_CANCELLED")))
+      return
+    }
     if (checking || settled) { recovery(res, 409, "Operation already in progress. Wait for it to finish before confirming again."); return }
     checking = true
     try {
-      if (isCancel) {
-        res.setHeader("Content-Type", "text/plain; charset=utf-8")
-        res.end("Connection cancelled. Return to your host. Only this pending setup is being closed; your personal Chrome profile is unchanged.")
-        finish(new Error("BROWSER_SIGN_IN_CANCELLED"))
-        return
-      }
       // A missing map is already known before looking at any uploaded file.
       // Reject both methods before parsing or mutating a browser session —
       // except the cookie-first paste flow, where a validated paste is
@@ -131,8 +135,9 @@ export async function confirmationPage({ label, timeoutMs = 300_000, validate, i
         // they saw. A count of 0 cannot occur here: discoverModels()
         // throws on an empty catalogue.
         const modelCount = result
-        res.end(`Browser connected. Discovered ${modelCount} enabled model${modelCount === 1 ? "" : "s"}. Return to Magpie / OpenCode.`)
-        finish()
+        // Finish only after the response flushes: finish() destroys
+        // connections, which must not reset this success page.
+        res.end(`Browser connected. Discovered ${modelCount} enabled model${modelCount === 1 ? "" : "s"}. Return to Magpie / OpenCode.`, () => finish())
       }
     } catch (error) {
       // Never echo a parser, browser error, filename, cookie or imported value.
@@ -150,7 +155,9 @@ export async function confirmationPage({ label, timeoutMs = 300_000, validate, i
     } finally { checking = false }
   })
   server.headersTimeout = 5_000
-  server.requestTimeout = 10_000
+  // Validation/import handlers legitimately run longer than 10 s
+  // (catalogue waits); the helper's own five-minute timer bounds setup.
+  server.requestTimeout = 0
   server.maxHeadersCount = 32
   await new Promise((resolve, reject) => {
     server.once("error", reject)

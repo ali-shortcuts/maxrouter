@@ -112,3 +112,24 @@ test("actual CLI registry integration preserves a committed profile on lock-clos
     expect(errors[0]).not.toContain(file)
   })
 })
+
+test("non-contention lock failures are not misreported as busy", async () => {
+  await withFile(async (file) => {
+    const io = { ...fs, open: async () => { const error = new Error("denied"); error.code = "EACCES"; throw error } }
+    await expect(persistConnections(file, () => ({ gemma: profile }), io)).rejects.toThrow("BROWSER_CONNECTIONS_UNAVAILABLE")
+  })
+})
+
+test("a stale lock from a dead process is recovered; a fresh lock stays busy", async () => {
+  await withFile(async (file) => {
+    // Simulate a crashed writer: lock file naming a dead PID, old mtime.
+    await fs.writeFile(`${file}.lock`, JSON.stringify({ pid: 999999999, at: Date.now() - 11 * 60_000 }))
+    const old = new Date(Date.now() - 11 * 60_000)
+    await fs.utimes(`${file}.lock`, old, old)
+    expect(await rememberConnection("gemma", profile, file)).toEqual({ cleanupPending: false })
+    expect(readHarnessConnections(file).gemma).toBe(profile)
+    // A fresh lock (live writer) still fails closed as busy.
+    await fs.writeFile(`${file}.lock`, JSON.stringify({ pid: process.pid, at: Date.now() }))
+    await expect(rememberConnection("duckai", other, file)).rejects.toThrow("BROWSER_CONNECTIONS_BUSY")
+  })
+})

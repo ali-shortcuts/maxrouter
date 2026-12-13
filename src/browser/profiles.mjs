@@ -11,10 +11,12 @@ export function profileRoot() {
   return resolve(process.env.MULTIVERSE_BROWSER_DIR || join(homedir(), ".local", "share", "opencode-multiverse-auth", "browser"))
 }
 async function privateDirectory(path) {
-  await mkdir(path, { recursive: true, mode: 0o700 })
+  const created = await mkdir(path, { recursive: true, mode: 0o700 })
   const stat = await lstat(path)
   if (!stat.isDirectory() || stat.isSymbolicLink() || await realpath(path) !== resolve(path)) throw new Error("UNSAFE_BROWSER_PROFILE_DIRECTORY")
-  if (process.platform !== "win32") await chmod(path, 0o700)
+  // Only tighten directories this plugin created; never chmod a
+  // pre-existing (possibly shared) directory the user pointed us at.
+  if (created && process.platform !== "win32") await chmod(path, 0o700)
 }
 export async function profilePath(siteId, id, { root = profileRoot(), create = true } = {}) {
   siteById(siteId)
@@ -34,6 +36,9 @@ export async function profilePath(siteId, id, { root = profileRoot(), create = t
   return target
 }
 export async function removeProfile(siteId, id) {
-  const target = await profilePath(siteId, id, { create: false })
-  await rm(target, { recursive: true })
+  // Idempotent cleanup: a missing profile is already removed.
+  let target
+  try { target = await profilePath(siteId, id, { create: false }) }
+  catch (error) { if (error?.code === "ENOENT") return; throw error }
+  await rm(target, { recursive: true, force: true })
 }
