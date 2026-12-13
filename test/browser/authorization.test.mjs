@@ -394,6 +394,11 @@ test("inline cookie paste for a missing map returns the observation directly and
     const flow = await runtime.authorize("cookie-paste", value)
     expect(flow.url).toBe("")
     expect(flow.method).toBe("auto")
+    // Instructions must not promise model discovery/connection for a
+    // missing map: this is step-1 observation only.
+    expect(flow.instructions).toContain("step 1")
+    expect(flow.instructions).toContain("does not connect chat")
+    expect(flow.instructions).not.toContain("discovering models")
     expect(runtime.helpers.size).toBe(0)
     const result = await flow.callback()
     expect(result.type).toBe("failed")
@@ -445,4 +450,20 @@ test("a known closed Gemma/Duck context cannot silently launch Chrome again", as
       expect(runtime.starting.size).toBe(0)
     } finally { await runtime.dispose() }
   }
+})
+
+test("a second inline cookie paste during a pending flow is refused, never silently ignored", async () => {
+  await fixture(async (runtime, seen) => {
+    const flow = await runtime.authorize("cookie-paste")
+    // A corrected/different paste must not be dropped while the helper
+    // flow is pending: the first session would otherwise win silently.
+    await expect(runtime.authorize("cookie-paste", "session=fixture-only")).rejects.toThrow("BROWSER_SIGN_IN_IN_PROGRESS")
+    expect(seen.opened).toBe(0)
+    expect(seen.added).toEqual([])
+    await cancel(runtime, flow)
+    // After cancellation the paste is accepted as a fresh attempt.
+    const next = await runtime.authorize("cookie-paste", "session=fixture-only")
+    expect(next.url).toBe("")
+    await expect(next.callback()).rejects.toThrow("BROWSER_NOT_READY")
+  }, "gemma")
 })

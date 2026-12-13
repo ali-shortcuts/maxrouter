@@ -1,6 +1,6 @@
 import { chromium } from "playwright-core"
 import { siteById, selectorMap, requireChatMapping, manualGoogleStatus } from "./sites.mjs"
-import { navigateSite, navigationFailureCode, navigationFailureMessage } from "./navigation.mjs"
+import { navigateSite, navigationFailureCode, navigationFailureMessage, recordedNavigationFailure } from "./navigation.mjs"
 import { newProfileId, profilePath, validProfileId, removeProfile } from "./profiles.mjs"
 import { assertReady, freshChat, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, hasActiveGeneration, observeAuthenticatedSession, describeSessionObservation } from "./ui.mjs"
 import { confirmationPage } from "./confirmation.mjs"
@@ -40,6 +40,7 @@ export class BrowserRuntime {
     this.reuseConnectedTab = ["gemma", "duckai"].includes(siteId)
     this.connectedPages = new Map()
     this.closedContexts = new Set()
+    this.inflight = new Set()
     this.disposed = false
     this.reaper = setInterval(() => {
       for (const [profile, pool] of this.pools) void this.serial(profile, () => pool.sweep()).catch(() => {})
@@ -88,6 +89,10 @@ export class BrowserRuntime {
     if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
     if (this.authorization) {
       if (this.authorization.mode !== mode) throw new Error(`BROWSER_SIGN_IN_IN_PROGRESS: a ${this.authorization.mode} connection is already pending; finish or cancel it before starting a ${mode} connection`)
+      // A supplied paste is a credential for a specific account: never drop
+      // it silently and complete with the pending flow's earlier session.
+      // The paste is neither retained nor compared; cancel first, then paste.
+      if (typeof inlineCookies === "string") throw new Error("BROWSER_SIGN_IN_IN_PROGRESS: a cookie-paste connection is already pending; finish or cancel it before pasting different cookies — the new paste was not applied")
       return this.authorization.opening
     }
     if (mode === "google" && manualGoogleStatus(this.site.id) !== "if-offered") {
@@ -283,7 +288,9 @@ export class BrowserRuntime {
       // shows these instructions instead of a link line. The host's
       // Finish call invokes this callback and completes the sign-in.
       url: "", method: "auto",
-      instructions: "Applying your pasted cookies in the plugin's isolated browser and discovering models. No helper page was opened and no browser link is needed; this sign-in finishes on its own.",
+      instructions: mappingRequired
+        ? "Cookie entry is step 1 for this site: applying your pasted cookies in the plugin's isolated browser so the authenticated page can be observed. The chat map is still missing, so this reports what the live page shows and does not connect chat; no chat is sent. No helper page was opened and no browser link is needed."
+        : "Applying your pasted cookies in the plugin's isolated browser and discovering models. No helper page was opened and no browser link is needed; this sign-in finishes on its own.",
       callback: () => completed
     }
   }
@@ -382,6 +389,8 @@ export class BrowserRuntime {
       return operation()
     })
     this.queues.set(profile, current)
+    this.inflight.add(current)
+    current.then(() => this.inflight.delete(current), () => this.inflight.delete(current))
     const clear = () => {
       this.pendingOperations--
       const remaining = this.queueDepths.get(profile) - 1
@@ -400,15 +409,20 @@ export class BrowserRuntime {
     try { return await Promise.race([current, cancelled]) }
     finally { signal.removeEventListener("abort", onAbort) }
   }
-  async models(profile, signal) { return this.serial(profile, () => this.readModels(profile), signal) }
+  async models(profile, signal) { return this.serial(profile, () => this.readModels(profile, signal), signal) }
   async connectedPage(profile) {
     let page = this.connectedPages.get(profile) || this.cataloguePages.get(profile)
     if (page?.isClosed()) throw new Error("BROWSER_SESSION_TAB_CLOSED: the connected website tab was closed; no new tab was opened")
     if (!page) {
       const context = await this.context(profile)
       const pages = context.pages().filter((candidate) => !candidate.isClosed())
-      page = pages.find((candidate) => new URL(candidate.url()).origin === new URL(this.site.url).origin) || pages[0]
-      if (!page) throw new Error("BROWSER_SESSION_TAB_CLOSED: no existing website tab; no new tab was opened")
+      // Never navigate away a tab the user is using (e.g. a manual Google
+      // sign-in): only reuse a tab already on the site origin or blank.
+      page = pages.find((candidate) => new URL(candidate.url()).origin === new URL(this.site.url).origin)
+        || pages.find((candidate) => candidate.url() === "about:blank")
+      if (!page) throw new Error(pages.length
+        ? "BROWSER_NOT_READY: finish signing in on the website tab, then retry; no tab was navigated away"
+        : "BROWSER_SESSION_TAB_CLOSED: no existing website tab; no new tab was opened")
       this.connectedPages.set(profile, page)
       // Only initial profile reopening may need navigation on its existing
       // blank tab. Once selected, never reload it for a chat/model probe.
@@ -417,7 +431,8 @@ export class BrowserRuntime {
     this.connectedPages.set(profile, page)
     return page
   }
-  async readModels(profile) {
+  async readModels(profile, signal) {
+    signal?.throwIfAborted()
     let page
     if (this.reuseConnectedTab) page = await this.connectedPage(profile)
     else {
@@ -425,11 +440,22 @@ export class BrowserRuntime {
       page = this.cataloguePages.get(profile)
       if (!page || page.isClosed()) {
         const managed = new Set([...this.pool(profile).entries.values()].map((entry) => entry.page))
-        page = context.pages().find((candidate) => !managed.has(candidate)) || await context.newPage()
+        // Only reuse an unmanaged tab already on the site origin or blank;
+        // never navigate away a manual sign-in or other user tab.
+        page = context.pages().find((candidate) => !managed.has(candidate)
+          && (new URL(candidate.url()).origin === new URL(this.site.url).origin || candidate.url() === "about:blank"))
+          || await context.newPage()
         if (new URL(page.url()).origin !== new URL(this.site.url).origin) await navigateSite(page, this.site)
+      } else if (recordedNavigationFailure(page)) {
+        // Explicit user-initiated discovery after an earlier 403/429: one
+        // fresh navigation of the plugin-owned catalogue page, so a
+        // recovered site is usable again instead of failing forever on
+        // the recorded code. This is not an automatic retry loop.
+        await navigateSite(page, this.site)
       }
     }
     this.cataloguePages.set(profile, page)
+    signal?.throwIfAborted()
     const models = await discoverModels(page, this.site, this.selectors)
     this.catalogues.set(profile, models)
     return models
@@ -465,8 +491,9 @@ export class BrowserRuntime {
       if (entry) entry.submitted = false
       let page = entry?.page
       if (!page) {
-        if (pool.usedScopes.size >= 1024) throw new Error("BROWSER_SESSION_CAPACITY")
-        const available = await this.readModels(profile)
+        if (pool.usedScopes.size >= 1024) throw new Error("BROWSER_SESSION_CAPACITY: conversation-scope limit reached for this runtime; restart the host/plugin to reset it")
+        signal?.throwIfAborted()
+        const available = await this.readModels(profile, signal)
         if (!available.has(request.model)) throw new Error("BROWSER_MODEL_UNAVAILABLE")
         // Reserve pool capacity BEFORE opening a new tab; never transiently
         // grow unbounded when many distinct host sessions arrive.
@@ -482,15 +509,19 @@ export class BrowserRuntime {
           if (this.reuseConnectedTab) {
             // Never clear another live/uncertain generation to run a probe.
             if (await hasActiveGeneration(page, this.selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
+            // A cancelled request must not clear the connected tab.
+            signal?.throwIfAborted()
             pool.detachPage(page)
           } else await navigateSite(page, this.site)
           browserStage = "new-chat"
+          signal?.throwIfAborted()
           await freshChat(page, this.site, this.selectors)
           browserStage = "conversation-catalogue"
           const models = await discoverModels(page, this.site, this.selectors)
           model = models.get(request.model)
           if (!model) throw new Error("BROWSER_MODEL_UNAVAILABLE: refresh the model list")
           browserStage = "select-model"
+          signal?.throwIfAborted()
           await selectModel(page, this.selectors, model)
           entry = await pool.create(page, identity)
         } else {
@@ -545,6 +576,14 @@ export class BrowserRuntime {
     this.disposed = true
     clearInterval(this.reaper)
     for (const helper of this.helpers) helper.cancel()
+    // Let in-flight operations and a pending authorization's cleanup
+    // settle before closing contexts, bounded so a long chat cannot hang
+    // host shutdown forever.
+    const settling = Promise.allSettled([
+      ...this.inflight,
+      ...(this.authorization ? [this.authorization.opening.then((flow) => flow.callback())] : [])
+    ])
+    await Promise.race([settling, new Promise((resolve) => setTimeout(resolve, 15_000).unref?.())])
     await Promise.allSettled([...this.starting.values()])
     await Promise.allSettled([...this.pools.values()].flatMap((pool) => [...pool.entries.values()].map((entry) => pool.retire(entry))))
     await Promise.allSettled([...this.contexts.values()].map((context) => context.close()))

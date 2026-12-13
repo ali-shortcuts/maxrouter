@@ -41,7 +41,8 @@ Work only with reviewed visible UI. For each site: obtain an accessible allowed 
 ### S2 — G4F
 
 - [x] Review the native-select controls/catalogue and remove the disproved assistant selector; retain a partial fail-closed map (`mappingReady:false`).
-- [ ] Obtain normally actionable controls without iframe/overlay interception.
+- [x] Observe one completed guest reply (2026-12-10 probe: 1 send, exact "OK", busy lifecycle proven). This proves the website answers guests; it does not supply a safe production assistant selector.
+- [ ] Obtain reviewed DOM evidence distinguishing user/assistant turns across multiple turns (turn children/attributes, sibling structure) so an assistant selector can satisfy the runtime counting contract; first-visit language/consent/panel handling stays a human choice in the isolated browser, never plugin automation.
 - [ ] If the supported UI has moved, review its actual frame/control layout and add a dedicated fixture before changing the driver.
 - [ ] Verify complete response, same-tab follow-up and the Phase 3 gates.
 
@@ -50,7 +51,7 @@ Work only with reviewed visible UI. For each site: obtain an accessible allowed 
 ### S3 — AskAI
 
 - [x] Observe the public form, later chat controls and trial/email offers.
-- [x] Retain only the three observed AskAI controls as partial defaults; keep final-answer/lifecycle/model selectors absent and trial/login untouched.
+- [x] ~~Retain only the three observed AskAI controls as partial defaults~~ — superseded 2026-12-10: the live guest re-check found all three IDs absent (count 0 on / and /ai-chat), so they were removed; AskAI now has no selector defaults. Keep final-answer/lifecycle/model selectors absent and trial/login untouched.
 - [ ] Establish a permitted usable chat session; do not activate a trial or create an account automatically.
 - [ ] Review editable composer, model picker, New Chat, final answer, completion and error controls.
 - [ ] Add the verified map, fixtures and all applicable Phase 3 evidence.
@@ -59,11 +60,11 @@ Work only with reviewed visible UI. For each site: obtain an accessible allowed 
 
 ### S4 — T3 Chat
 
-- [ ] Obtain permitted access after the earlier HTTP 429 restriction is resolved.
-- [ ] Review a complete UI mapping and implement fixture-tested controls.
-- [ ] Complete all applicable Phase 3 gates.
+- [x] Record the reviewed partial map from the 2026-12-10 guest probes (composer/send/newChat/busy/error); assistant/completion and the complete model-picker mapping remain missing, so `requireChatMapping` still fails.
+- [ ] Observe one normally completed reply (the 2026-12-10 sends never rendered one: the chat request waits on an hCaptcha token that timed out in the headless VM) and record reviewed assistant/completion selectors. Do not run another VM load/send without fresh owner authorization.
+- [ ] Complete the model-picker mapping (trigger observed; option elements unmapped) and all applicable Phase 3 gates.
 
-**Boundary:** no automatic retry loop, session rotation, challenge solving or quota bypass. The earlier 429 is not evidence of usable chat.
+**Boundary:** no automatic retry loop, session rotation, hCaptcha/challenge solving or quota bypass. The earlier 429 and the hCaptcha timeout are not evidence of usable chat; a guest page load is not a completed reply.
 
 ### S5 — Gemma
 
@@ -173,7 +174,7 @@ Continue automatically through safe local changes and regression/delivery gates.
 
 ## Owner-plan implementation checkpoint
 
-The locally executable mapping work now includes Gemma's production-map regression; Duck.ai's reviewed assistant/error selectors and complete radio picker (offline mapping passes, live runtime acceptance pending); AskAI's reviewed public controls; and regressions that distinguish mapping completeness from live acceptance. G4F remains partial with its disproved assistant selector removed; G4F, AskAI, T3, Infinall and Arena are the five mapping-incomplete sites. T3/Infinall/Arena stay without guessed defaults. No generic runtime or browser UI bypass was added.
+The locally executable mapping work now includes Gemma's production-map regression; Duck.ai's reviewed assistant/error selectors and complete radio picker (offline mapping passes, live runtime acceptance pending); AskAI's stale public controls removed after the 2026-12-10 re-check (no defaults remain); and regressions that distinguish mapping completeness from live acceptance. G4F remains partial with its disproved assistant selector removed; G4F, AskAI, T3, Infinall and Arena are the five mapping-incomplete sites. T3 retains only its reviewed partial defaults (composer/send/newChat/busy/error; assistant and picker still missing); Infinall/Arena stay without guessed defaults. No generic runtime or browser UI bypass was added.
 
 An independent Gemma second-enabled-model guest review is available with an explicit CI push opt-in, graphical browser and a new non-sensitive ORCHID scenario. It refuses reruns (`GITHUB_RUN_ATTEMPT` must be 1), uses only an alternate actually enabled UI choice, checkpoints possible dispatch before clicking, stops on failure/challenge, never falls back, follows up only on a confirmed exact reply, and reads completed cache without a third attempt. It is not a replay of OK/READY/DONE/PING or an authenticated-host test. Its live result must be recorded separately; implementing or fixture-testing the runner does not check the live gate.
 

@@ -19,6 +19,9 @@ export function navigationFailureMessage(code) {
 // Remember only the bounded failure code, never a URL/document/session value.
 // Re-reading the same denied DOM must not turn an earlier error into models.
 const failedPages = new WeakMap()
+export function recordedNavigationFailure(page) {
+  return failedPages.get(page) ?? null
+}
 export function assertNavigationAllowed(page) {
   const code = failedPages.get(page)
   if (code) throw new Error(code)

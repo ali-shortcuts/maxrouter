@@ -186,3 +186,21 @@ test("Infinall shortcut keeps explicit names, scopes, limits and malformed-text 
   expect(() => parseSiteCookies(`refresh_token=${pastedToken}; Domain=accounts.google.com`, site)).toThrow("COOKIE_IMPORT_GOOGLE_NOT_ALLOWED")
   expect(() => parseSiteCookies(`refresh_token=${pastedToken}; Domain=unrelated.test`, site)).toThrow("COOKIE_IMPORT_WRONG_SITE")
 })
+
+test("cookie import honors hostOnly scope instead of widening to subdomains", () => {
+  const rows = parse([{ ...cookie, domain: "duck.ai", hostOnly: true }])
+  expect(rows[0].domain).toBeUndefined()
+  expect(rows[0].url).toBe("https://duck.ai/")
+  expect(rows[0].name).toBe("session")
+  // Domain cookies keep their explicit domain scope.
+  expect(parse([{ ...cookie, hostOnly: false }])[0].domain).toBe(".duck.ai")
+  expect(() => parse([{ ...cookie, hostOnly: "yes" }])).toThrow("COOKIE_IMPORT_INVALID")
+})
+test("cookie import normalizes domain case and trailing dot, rejects duplicate plain attributes", () => {
+  expect(parse([{ ...cookie, domain: ".DUCK.AI" }])[0].domain).toBe(".duck.ai")
+  expect(plain("session=x; Domain=DUCK.AI.")[0].domain).toBe("duck.ai")
+  expect(() => plain("session=x; Domain=accounts.GOOGLE.com")).toThrow("COOKIE_IMPORT_GOOGLE_NOT_ALLOWED")
+  expect(() => plain("session=x; Domain=duck.ai; Domain=duck.ai")).toThrow("COOKIE_IMPORT_INVALID")
+  expect(() => plain("session=x; Secure; Secure")).toThrow("COOKIE_IMPORT_INVALID")
+  expect(() => plain("session=x; Path=/; Path=/chat")).toThrow("COOKIE_IMPORT_INVALID")
+})

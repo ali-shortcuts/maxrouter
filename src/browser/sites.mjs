@@ -133,10 +133,14 @@ const definitions = [
     // Google IS offered in the DOM as a hidden link
     // a.btn.btn-google[href="/auth/google"] ("Sign In with Google") inside
     // the login modal: manual user click only, plugin never clicks or
-    // captures; manualGoogleStatus stays "if-offered". Confirmation stays
-    // disabled (BROWSER_MAPPING_REQUIRED) until a reviewed map exists, so
-    // a guest session can never confirm a Google connection. Cookie import
-    // likewise stays unavailable while the map is missing.
+    // captures; manualGoogleStatus stays "if-offered". Chat confirmation
+    // stays disabled (BROWSER_MAPPING_REQUIRED) until a reviewed map
+    // exists, so a guest session can never confirm a Google connection.
+    // Host cookie entry stays enabled as step 1 (observation only): a
+    // valid own-site paste opens the authenticated page so the map can be
+    // observed, confirmation reports the observation with a 409 and never
+    // connects. The legacy CLI cookie-file path remains unavailable while
+    // the map is missing.
     selectors: {}
   },
   {
@@ -149,8 +153,8 @@ const definitions = [
     // composer: textarea#chat-input (name="input", aria-label="Message
     // input"), the only visible composer on landing and after send.
     // send: button[type="submit"][aria-label="Send message"]; the probe
-    // clicked it and the page navigated to a new thread
-    // https://t3.chat/chat/7dcca226-1472-4484-93c1-fed6a9cc1c15.
+    // clicked it and the page navigated to a new thread URL
+    // (private thread ID redacted; never commit conversation URLs).
     // newChat: A "New Chat" href="/" (same before and after send). The
     // "New Thread" link is NOT used: its href was null before send and
     // "/" after, so its form is ambiguous.
@@ -170,8 +174,8 @@ const definitions = [
     // until reviewed option elements exist.
     // error: div[role="alert"] — ONE SIGHTING ONLY (corrected re-run
     // 2026-12-10, load #4 + send #3 under the user's explicit 22:10
-    // authorization, thread
-    // https://t3.chat/chat/a8925b3b-eee5-4c40-ae46-d91972faf837; result in
+    // authorization, on a private thread URL
+    // (thread ID redacted; never commit conversation URLs); result in
     // oma-round3-evidence/t3-rerun2-result.json). The app rendered a red
     // div[role="alert"] ~60 s after send whose text is a raw JS stack
     // trace starting "HcaptchaRenderTimeoutError … getHcaptchaToken …

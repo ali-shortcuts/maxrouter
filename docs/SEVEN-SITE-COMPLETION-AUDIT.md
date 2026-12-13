@@ -48,9 +48,9 @@ Doctor is an **offline configuration check**, not a browser access, installed-Ch
 | Site | Doctor mappingReady | liveChatVerified | Final classification | Reason |
 |---|---|---|---|---|
 | Duck.ai | true | false | live acceptance pending | A later one-turn DOM review supplied assistant/error selectors and the offline map gate now passes; older-turn counting, runtime reply/continuation and host gates remain unverified. |
-| G4F | false | false | mapping incomplete / access blocked | Reviewed controls/catalogue remain partial; the assistant selector was removed after live DOM disproved it. A separate run observed pointer interception. |
+| G4F | false | false | mapping incomplete | Reviewed controls/catalogue remain partial; the assistant selector was removed after live DOM disproved it. A completed guest reply was later observed (2026-12-10), but no safe production assistant selector exists. First-visit language/consent/panel steps are human choices. |
 | AskAI.free | false | false | mapping incomplete | No map: stale IDs removed after the live re-check; usable authorized chat, response lifecycle and picker are unverified. |
-| T3 Chat | false | false | site blocked / mapping incomplete | Recorded HTTP 429; no retry and no verified full map behind it. |
+| T3 Chat | false | false | mapping incomplete | Partial map recorded 2026-12-10 (composer/send/newChat/busy/error); no reply has rendered (hCaptcha token timeout in the headless VM), so assistant/completion and the complete picker mapping are missing. Earlier HTTP 429 was route-dependent. |
 | Gemma AI | true | false | host unverified | Initial and alternate-UI-model guest flows observed; account/cookie and actual installed-host gates remain open. |
 | Infinall | false | false | site blocked / mapping incomplete | Independent email-login gate; owner separately reported CloudFront 403. No authorized chat DOM. |
 | Arena | false | false | site blocked / mapping incomplete | Independent Google/email-login gate after one Send; owner separately reported Cloudflare 403. No accepted chat/model DOM. |
@@ -74,6 +74,7 @@ No row is `ready`. A site's external gate is not a plugin installation failure. 
 - **Tests passed:** native catalogue/selection/disabled options, partial-map refusal, obstruction classification, unknown-overlay cleanup safeguards, timeout/site-error/no-replay fixtures.
 - **Tests not possible:** observing normal challenge resolution in an authorized desktop, a reviewed assistant/final lifecycle, continuation/cache and installed-host acceptance.
 - **Exact next action:** observe normal website setup/challenge resolution in a permitted Chrome session. If obstruction persists, stop with `BROWSER_CONTROL_OBSTRUCTED`; do not restore the disproved selector. Implement a specific frame driver only if real chat controls—not an obstruction—are confirmed inside a supported frame, with dedicated fixtures.
+- **Status update (2026-12-10 probes, recorded in `sites.mjs`):** a guest reply was observed complete (1 send, exact "OK", busy lifecycle proven, 97 enabled catalogue options). That settles (a) the website answers guests, but not (b) a safe production assistant selector — both turns are plain `div.message` with no class-level distinction — and not (c) runtime/host acceptance. What is still needed: multi-turn DOM evidence distinguishing the turns, plus a descendant completion marker or a reviewed runtime-contract change.
 
 ## AskAI.free
 
@@ -87,13 +88,13 @@ No row is `ready`. A site's external gate is not a plugin installation failure. 
 
 ## T3 Chat
 
-- **Root cause:** recorded access rate limit and absence of a verified full map.
-- **Files changed:** no site-specific source changes; shared fail-closed safeguards only.
-- **Selectors verified:** none promoted to production. The owner-reported `textarea#chat-input[aria-label="Message input"]` among two textareas is a candidate, not independent evidence of a complete usable map.
-- **External blocker/evidence:** independently recorded HTTP 429. No retry, reload, rotation or bypass was attempted in this pass. Terms/Privacy acceptance is not automated.
+- **Root cause (updated 2026-12-10):** a reviewed partial map now exists (composer/send/newChat/busy/error in `sites.mjs`), but no reply has ever rendered in a probe — the chat request waits on an hCaptcha token that timed out in the headless VM — so assistant/completion selectors and the complete model-picker mapping are still missing and `requireChatMapping` fails. Google is not offered in the reviewed guest UI (`manualGoogleStatus` is "not-offered").
+- **Files changed:** partial-map defaults and mapping tests in the 2026-12-10 follow-ups; shared fail-closed safeguards in this pass.
+- **Selectors verified:** composer `textarea#chat-input`, send, newChat, busy and role-based error are promoted as partial defaults; the model-picker trigger was observed but stays comment-only until option elements are reviewed. None of this is a complete usable map.
+- **External blocker/evidence:** independently recorded HTTP 429 (route-dependent; later guest loads returned HTTP 200) and the hCaptcha render timeout. No retry loop, rotation or bypass was attempted. Terms/Privacy acceptance is not automated. No further VM load/send without fresh owner authorization.
 - **Tests passed:** no-map setup-only/confirmation refusal and exact-origin policy; no generic textarea production default added.
 - **Tests not possible:** permitted full DOM/model/lifecycle response observation and all live conversation/host gates.
-- **Exact next action:** wait until the site's rate limit is resolved through its normal access policy. In an authorized graphical session review Terms/Privacy and all required controls; add a specific map only with visible/unique response and continuation evidence.
+- **Exact next action:** in an authorized graphical session where hCaptcha renders normally (owner's machine), complete one reply and record assistant/completion plus picker option evidence; add them only with visible/unique response and continuation evidence. Never bypass hCaptcha or rate limits.
 
 ## Gemma AI
 

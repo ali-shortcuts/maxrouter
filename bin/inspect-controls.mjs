@@ -102,11 +102,12 @@ export async function captureControls(page, site, seconds = 0) {
 }
 
 export async function runInspection(siteId) {
-  const site = siteById(siteId)
-  const runtime = new BrowserRuntime(siteId, optionsForSite(siteId))
+  let site, runtime
   const profile = newProfileId()
   const terminal = createInterface({ input: stdin, output: stdout })
   try {
+    site = siteById(siteId)
+    runtime = new BrowserRuntime(siteId, optionsForSite(siteId))
     const context = await runtime.context(profile, { create: true })
     const page = context.pages()[0] || await context.newPage()
     await page.goto(site.url, { waitUntil: "domcontentloaded", timeout: 45_000 })
@@ -133,8 +134,10 @@ export async function runInspection(siteId) {
     process.exitCode = 1
   } finally {
     terminal.close()
-    await runtime.dispose()
-    await removeProfile(siteId, profile).catch(() => {})
+    // Profile removal must run even if dispose throws: the temporary
+    // profile may hold a session the user was told not to create.
+    try { await runtime?.dispose() } catch {}
+    if (site) await removeProfile(siteId, profile).catch(() => {})
   }
 }
 

@@ -24,8 +24,8 @@ describe("t3-chat partial map: reviewed controls present, assistant still missin
     expect(t3.selectors.newChat).toBe('a:has-text("New Chat")')
     expect(t3.selectors.busy).toBe('button:has-text("Cancel message")')
     // error is role-based div[role="alert"], from ONE live sighting:
-    // corrected re-run 2026-12-10 (load #4 + send #3), thread
-    // /chat/a8925b3b-eee5-4c40-ae46-d91972faf837 — a red alert whose text
+    // corrected re-run 2026-12-10 (load #4 + send #3), on a private
+    // thread URL (ID redacted) — a red alert whose text
     // is a raw stack trace starting "HcaptchaRenderTimeoutError …
     // getHcaptchaToken … doChatFetchRequest". It changes error surfacing
     // only; chat stays blocked on the missing assistant.

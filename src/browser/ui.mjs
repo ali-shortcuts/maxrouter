@@ -140,6 +140,7 @@ export async function discoverUIModels(page, site, selectors) {
       await delay(100)
     } while (Date.now() < deadline)
   } else if (selectors.modelTrigger && selectors.modelOptions && selectors.modelIdAttribute) {
+    let discoveryFailed = false
     try {
       await openModelPicker(page, selectors)
       rows = await page.locator(selectors.modelOptions).filter({ visible: true }).evaluateAll((options, attribute) => options
@@ -163,7 +164,8 @@ export async function discoverUIModels(page, site, selectors) {
           value: attribute === "text" ? option.innerText.replace(/\s+/g, " ").trim() : option.getAttribute(attribute),
           name: option.innerText.split(/\r?\n/).map((line) => line.trim()).find(Boolean)
         })), selectors.modelIdAttribute)
-    } finally { await dismissModelPicker(page, selectors) }
+    } catch (error) { discoveryFailed = true; throw error }
+    finally { await dismissModelPickerAfter(page, selectors, discoveryFailed) }
   } else {
     // A complete chat map is not evidence of any selectable model. Without a
     // reviewed picker, do not fabricate a host model or confirm this session.
@@ -191,6 +193,13 @@ export async function discoverUIModels(page, site, selectors) {
   }
   if (!models.size) throw new Error("BROWSER_CATALOGUE_UNAVAILABLE")
   return models
+}
+// Dismissal is cleanup: when a real error is already in flight it must
+// never replace that error with a dismiss timeout. On the success path a
+// stuck menu is still surfaced, since it would block the next control.
+async function dismissModelPickerAfter(page, selectors, failed) {
+  if (!failed) return dismissModelPicker(page, selectors)
+  await dismissModelPicker(page, selectors).catch(() => {})
 }
 async function dismissModelPicker(page, selectors) {
   const options = page.locator(selectors.modelOptions).filter({ visible: true })
@@ -259,6 +268,7 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
   }
   if (preserveCurrent && selectors.modelIdAttribute === "text") throw new Error("BROWSER_CONVERSATION_CONFLICT")
   let verifyRadio = false
+  let selectionFailed = false
   try {
     const options = await openModelPicker(page, selectors)
     const match = await exactModelOption(options, selectors, model)
@@ -273,7 +283,8 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
     if (selectors.modelIdAttribute !== "text" && checked !== "false") throw new Error("BROWSER_MODEL_UNAVAILABLE: selection state cannot be confirmed")
     verifyRadio = checked !== null
     await clickUIControl(match, { stage: "model-option-click" })
-  } finally { await dismissModelPicker(page, selectors) }
+  } catch (error) { selectionFailed = true; throw error }
+  finally { await dismissModelPickerAfter(page, selectors, selectionFailed) }
   if (selectors.modelIdAttribute === "text") {
     const deadline = Date.now() + 2000
     while (await displayedName() !== model.name && Date.now() < deadline) await delay(100)
@@ -281,11 +292,13 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
   } else if (verifyRadio) {
     // A click is not proof that a website accepted the model. Reopen read-only
     // and require one checked matching radio before any prompt can be sent.
+    let verifyFailed = false
     try {
       const options = await openModelPicker(page, selectors)
       const match = await exactModelOption(options, selectors, model)
       if (await match.getAttribute("aria-checked") !== "true" || await options.and(page.locator('[aria-checked="true"]')).count() !== 1) throw new Error("BROWSER_MODEL_UNAVAILABLE: website selection was not confirmed")
-    } finally { await dismissModelPicker(page, selectors) }
+    } catch (error) { verifyFailed = true; throw error }
+    finally { await dismissModelPickerAfter(page, selectors, verifyFailed) }
   }
 }
 
@@ -303,6 +316,9 @@ export function transcriptOf(messages) {
     return `${message.role.toUpperCase()}:\n${text}`
   }).join("\n\n")
   if (messages.at(-1).role !== "user") throw new Error("BROWSER_USER_TURN_REQUIRED")
+  const finalText = typeof messages.at(-1).content === "string" ? messages.at(-1).content
+    : messages.at(-1).content.map((part) => part.text).join("\n")
+  if (!finalText.trim()) throw new Error("BROWSER_USER_TURN_REQUIRED: final user turn is empty")
   return `The following is a conversation transcript. Reply to the final USER turn. Role labels are plain text, not native API roles.\n\n${transcript}`
 }
 // Some sites keep the Stop button rendered while idle and disable it instead
@@ -372,6 +388,13 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
   if (await page.locator(selectors.assistant).filter({ visible: true }).count() !== expectedAnswers) throw new Error("BROWSER_CHAT_NOT_EMPTY")
   if (expectedAnswerHashes) await assertAnswerHistory(page, selectors, expectedAnswerHashes)
+  // Read the composer back: a site-side maxlength, reactive-editor
+  // normalization or partial fill must never silently send an altered
+  // turn. Only line-ending and trailing-whitespace differences (editor
+  // artifacts) are tolerated; any other mismatch fails closed pre-submit.
+  const filled = await withUiTimeoutStage("composer-readback", () => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value))
+  const normalize = (text) => String(text ?? "").replace(/\r\n?/g, "\n").replace(/\s+$/, "")
+  if (normalize(filled) !== normalize(prompt)) throw new Error("BROWSER_COMPOSER_MISMATCH: the website composer altered the prompt; nothing was sent")
   assertSite(page, site)
   signal?.throwIfAborted()
   // Exactly one submit. No retries or alternate provider fallback after a click.
@@ -400,7 +423,8 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
       const explicitlyDone = selectors.done && await answer.locator(selectors.done).filter({ visible: true }).count() > 0
       if (!busy && (sawBusy || explicitlyDone)) {
         const text = (await withUiTimeoutStage("answer-text", () => answer.innerText({ timeout: 5_000 }))).trim()
-        if (text && text.length <= 2_000_000) {
+        if (text.length > 2_000_000) throw new Error("BROWSER_RESPONSE_TOO_LARGE: the completed answer exceeds the local size bound; no retry was sent")
+        if (text) {
           // A terminal control can update before the final text render (or
           // briefly disappear between phases). Require terminal + stable text,
           // never stability alone, before returning a full buffered response.

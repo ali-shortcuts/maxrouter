@@ -281,7 +281,12 @@ test("abort stops waiting and never sends another message", async () => {
   const controller = new AbortController()
   try {
     const pending = sendChat(page, site, selectors, { prompt: "hello", signal: controller.signal })
-    setTimeout(() => controller.abort(), 250)
+    // Abort only after the single submission is observed: a fixed delay
+    // races pre-submit UI stages on slow machines and aborts before Send.
+    for (let waited = 0; submissions.length === 0 && waited < 10_000; waited += 25) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    controller.abort()
     await assert.rejects(pending, { name: "AbortError" })
     assert.equal(submissions.length, 1)
   } finally { await context.close() }

@@ -5,18 +5,45 @@ import * as fs from "node:fs/promises"
 import { dirname } from "node:path"
 import { randomUUID } from "node:crypto"
 
+const STALE_LOCK_MS = 10 * 60_000
+async function acquireLock(file, io) {
+  try {
+    const lock = await io.open(`${file}.lock`, "wx", 0o600)
+    // Record ownership so a crashed writer's lock can be told apart from a
+    // live one. Best-effort: an unrecorded lock simply stays fail-closed.
+    try { await lock.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() })) } catch {}
+    return lock
+  } catch (error) {
+    if (error?.code !== "EEXIST") throw new Error("BROWSER_CONNECTIONS_UNAVAILABLE: check local directory permissions and disk space")
+    // Recover only a provably stale lock: old mtime AND a dead owner PID.
+    // Anything else (fresh, live owner, unreadable) stays busy fail-closed.
+    try {
+      const [stat, text] = await Promise.all([io.stat(`${file}.lock`), io.readFile(`${file}.lock`, "utf8")])
+      const owner = JSON.parse(text)
+      let alive = true
+      try { process.kill(owner.pid, 0) } catch (killError) { alive = killError?.code === "EPERM" }
+      if (!alive && Date.now() - stat.mtimeMs > STALE_LOCK_MS) {
+        await io.unlink(`${file}.lock`)
+        return acquireLock(file, io)
+      }
+    } catch {}
+    throw new Error("BROWSER_CONNECTIONS_BUSY")
+  }
+}
 export async function persistConnections(file, update, io = fs) {
   await io.mkdir(dirname(file), { recursive: true, mode: 0o700 })
   const temporary = `${file}.${randomUUID()}.tmp`
-  let lock
-  try { lock = await io.open(`${file}.lock`, "wx", 0o600) }
-  catch { throw new Error("BROWSER_CONNECTIONS_BUSY") }
+  const lock = await acquireLock(file, io)
   let cleanupPending = false
   try {
     // Read/merge happens under the same single-writer lock as the rename.
     const connections = await update()
     await io.writeFile(temporary, JSON.stringify({ connections }, null, 2) + "\n", { flag: "wx", mode: 0o600 })
+    // Durability: flush the temp file before the atomic rename and the
+    // directory after it, best-effort where the platform/io supports it.
+    try { const handle = await io.open(temporary, "r"); try { await handle.sync?.() } finally { await handle.close() } } catch {}
     await io.rename(temporary, file)
+    try { const dir = await io.open(dirname(file), "r"); try { await dir.sync?.() } finally { await dir.close() } } catch {}
   } finally {
     try { await io.unlink(temporary) } catch (error) { if (error.code !== "ENOENT") cleanupPending = true }
     let closed = false

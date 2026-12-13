@@ -1,9 +1,17 @@
-// The legacy OpenCode 2.x adapter is the canonical runtime implementation.
-// Keep this TypeScript build entry as a thin compatibility surface until the
-// TypeScript lane implementation is complete; do not duplicate provider state.
-// @ts-ignore The legacy ESM entry intentionally has no TypeScript declarations.
+// The OpenCode 2.x adapter is the canonical runtime implementation.
+// Keep this TypeScript build entry as a thin compatibility surface; do not
+// duplicate provider state. Explicit signatures keep emitted declarations
+// independent of the untyped .mjs re-export, so strict TypeScript
+// consumers do not require allowJs/skipLibCheck.
+// @ts-ignore The JavaScript entry intentionally has no TypeScript declarations.
 import runtime from "../opencode2.mjs";
 
-export const id = runtime.id;
-export const setup = runtime.setup;
-export default runtime;
+export interface MultiversePlugin {
+  id: string;
+  setup: (ctx: unknown) => Promise<unknown>;
+}
+
+export const id: string = runtime.id;
+export const setup: MultiversePlugin["setup"] = runtime.setup;
+const plugin: MultiversePlugin = { id, setup };
+export default plugin;

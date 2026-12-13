@@ -28,18 +28,19 @@ let cached = null
 export function buildInfo() {
   if (cached) return cached
 
+  // package.json is the single version source of truth. The generated
+  // literal is only a fallback: a stale leftover from an interrupted pack
+  // must never shadow the real version.
   let version = "unknown"
   try {
-    // Read the generated literal without importing an optional module or
-    // introducing top-level await in the host-facing ESM entry point.
-    const source = readFileSync(new URL("./version.generated.mjs", import.meta.url), "utf8")
-    const match = /^export default "([0-9A-Za-z.+-]+)"\s*$/.exec(source)
-    if (match) version = match[1]
+    const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"))
+    version = String(pkg.version || "unknown")
   } catch {}
   if (version === "unknown") {
     try {
-      const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"))
-      version = String(pkg.version || "unknown")
+      const source = readFileSync(new URL("./version.generated.mjs", import.meta.url), "utf8")
+      const match = /^export default "([0-9A-Za-z.+-]+)"\s*$/.exec(source)
+      if (match) version = match[1]
     } catch {}
   }
 

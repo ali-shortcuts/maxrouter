@@ -1,6 +1,6 @@
 {
   "name": "opencode-multiverse-auth",
-  "version": "6.0.1",
+  "version": "6.1.0",
   "description": "Browser-only Magpie/OpenCode plugin for Duck.ai, G4F Chat, AskAI.free, T3 Chat, Gemma AI, Infinall and Arena. Local browser profiles; no upstream API adapters.",
   "type": "module",
   "main": "./opencode.mjs",
@@ -9,12 +9,18 @@
     ".": "./opencode2.mjs",
     "./server": "./opencode.mjs",
     "./index.mjs": "./index.mjs",
-    "./plugin": "./dist/plugin.js",
-    "./gateway": "./dist/gateway/server.js",
+    "./plugin": {
+      "types": "./dist/plugin.d.ts",
+      "default": "./dist/plugin.js"
+    },
     "./package.json": "./package.json",
     "./harness": {
       "types": "./src/browser/harness.d.mts",
       "default": "./src/browser/harness.mjs"
+    },
+    "./config": {
+      "types": "./dist/config.d.ts",
+      "default": "./dist/config.js"
     }
   },
   "files": [
@@ -55,9 +61,7 @@
     "multi-provider",
     "askai",
     "t3-chat",
-    "gemmaai",
-    "circuit-breaker",
-    "session-vault"
+    "gemmaai"
   ],
   "license": "MIT",
   "engines": {
@@ -68,8 +72,7 @@
     "prepack": "node scripts/build-version.mjs",
     "postpack": "node scripts/build-version.mjs --clean",
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && npx --yes bun test",
-    "benchmark": "npm run build && node benchmarks/core.mjs",
+    "test": "npm run build && npx --yes bun@1.4.5 test",
     "check": "npm run typecheck && npm test",
     "doctor": "node bin/opencode-multiverse-auth.mjs doctor",
     "typecheck": "tsc --noEmit",
@@ -80,7 +83,7 @@
     "name": "Multiverse \u00b7 Browser only",
     "icon": "https://app.infinall.ai/favicon.ico",
     "summary": {
-      "en": "Seven browser-only website connections. Browser/guest or an empty local own-site cookie field, lazy isolated profiles, live UI model discovery and bounded conversation-ID tab reuse. Selector setup required."
+      "en": "Seven browser-only website connections. Browser/guest or masked own-site cookie entry (local-helper fallback), lazy isolated profiles, live UI model discovery and bounded conversation-ID tab reuse. Selector setup required for five sites."
     },
     "maxConcurrency": 1
   },

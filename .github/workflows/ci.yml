@@ -39,7 +39,6 @@ jobs:
       - run: node examples/smoke.mjs
       - name: only the browser driver and local MCP protocol SDK are runtime dependencies
         run: node -e "const assert=require('node:assert/strict'); assert.deepEqual(Object.keys(require('./package.json').dependencies||{}).sort(), ['@modelcontextprotocol/sdk', 'playwright-core'])"
-      - run: npm run benchmark
 
   browser:
     name: real Chromium, synthetic UI only

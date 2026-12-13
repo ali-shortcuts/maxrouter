@@ -6,6 +6,20 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+## [6.1.0] - 2026-12-13
+
+- Remove the pre-browser-bridge legacy stack that still shipped in the tarball and was publicly exported as `_internal`: direct-HTTP transport, Arena/Infinall session codecs, SSE protocol parsers, tool-call emulation, quota/cache helpers, plaintext and encrypted credential vaults, the API prober, the everyday-browser opener, the model registry and the `./gateway` export. It contradicted the mandatory browser-only policy and was a working transport escape hatch. The policy invariant scan now covers all shipped source and entry points, not only `src/browser/`. Breaking: `_internal` and `opencode-multiverse-auth/gateway` are gone; `opencode-multiverse-auth/config` is now exported with types.
+- OpenCode 2.x: forward the masked cookie prompt to the host (inline paste was silently dropped, falling back to the helper page); surface provider config failures instead of registering an empty provider; typed plugin declarations.
+- Doctor keeps its full `--json` shape when browser.json is invalid, rejects a directory as the browser executable, and names the real failure reason. CLI usage errors go to stderr with a reason; inspect sanitizes setup failures and always removes its temporary profile; the MCP bin rejects arguments and exits cleanly on signals.
+
+- Redact private T3 conversation URLs/server chat IDs that were committed in source/test comments; add a policy regression scan that fails if private conversation URLs or chat-path UUIDs are committed again (synthetic fixture UUIDs only). Identifiers remain in earlier git history; history rewrite is a separate owner decision.
+- Reconcile per-site status across READINESS, the seven-site audit, completion plan, protocol docs and README so they state one consistent status per site (guest reply observed vs safe production selector vs full runtime/host acceptance). No selector or live-acceptance flag changed: Duck.ai/Gemma maps remain structurally complete, G4F/AskAI/T3/Infinall/Arena remain incomplete and fail closed.
+- Honest inline cookie-paste instructions for missing-map sites (step-1 observation, never connects), plus an exact owner-machine capture procedure for the Infinall/Arena authenticated maps.
+- Audit fixes: a second inline cookie paste during a pending flow is refused instead of silently ignored; provider scope headers fail closed; safeFailure preserves bounded operational codes; hostOnly cookies are no longer widened to subdomains; cookie domain case normalized and duplicate plain attributes rejected; empty final user turn refused.
+- sendChat reads the composer back before submit and fails closed on alteration; terminal oversized answers fail fast; model-picker dismiss never masks the real error; discovery never navigates away a user's non-site tab; explicit discovery recovers a catalogue page poisoned by an earlier 403/429.
+- Confirmation Cancel settles during long validation; registry lock ownership/stale recovery, error distinction and fsync durability; cancellation checked before mutating stages; dispose awaits in-flight work (bounded); profile chmod only for plugin-created dirs; harness surfaces config errors; MCP model input bounded.
+- Fix a registry test that timed out under Bun (cyclic JSON serialization) without changing its assertions.
+
 ## [6.0.1] - 2026-12-09
 
 - Harden the dynamic model registry against inherited source lookups and prototype-named lane IDs. Unknown inherited names are ignored, and `snapshot()` preserves `__proto__` as an ordinary data key; add a regression alongside the prior cache-isolation coverage.

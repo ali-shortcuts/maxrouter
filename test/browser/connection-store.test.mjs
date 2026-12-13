@@ -68,8 +68,10 @@ test("failed rename preserves the old registry and primary failure even when clo
 test("failed serialization does not overwrite the registry or strand a normally releasable lock", async () => {
   await withFile(async (file) => {
     await rememberConnection("duckai", other, file)
-    const cycle = {}; cycle.self = cycle
-    await expect(persistConnections(file, () => cycle)).rejects.toThrow()
+    // BigInt fails JSON serialization deterministically and fast on every
+    // runtime; a cyclic object takes ~16 s to reject under Bun and timed
+    // this test out without testing anything more.
+    await expect(persistConnections(file, () => ({ duckai: 1n }))).rejects.toThrow()
     expect({ ...readHarnessConnections(file) }).toEqual({ duckai: other })
     expect(await fs.readdir(join(file, ".."))).toEqual(["connections.json"])
   })
@@ -108,5 +110,26 @@ test("actual CLI registry integration preserves a committed profile on lock-clos
     expect(errors[0]).toContain("Connection reference was saved")
     expect(errors[0]).not.toContain("private-descriptor-detail")
     expect(errors[0]).not.toContain(file)
+  })
+})
+
+test("non-contention lock failures are not misreported as busy", async () => {
+  await withFile(async (file) => {
+    const io = { ...fs, open: async () => { const error = new Error("denied"); error.code = "EACCES"; throw error } }
+    await expect(persistConnections(file, () => ({ gemma: profile }), io)).rejects.toThrow("BROWSER_CONNECTIONS_UNAVAILABLE")
+  })
+})
+
+test("a stale lock from a dead process is recovered; a fresh lock stays busy", async () => {
+  await withFile(async (file) => {
+    // Simulate a crashed writer: lock file naming a dead PID, old mtime.
+    await fs.writeFile(`${file}.lock`, JSON.stringify({ pid: 999999999, at: Date.now() - 11 * 60_000 }))
+    const old = new Date(Date.now() - 11 * 60_000)
+    await fs.utimes(`${file}.lock`, old, old)
+    expect(await rememberConnection("gemma", profile, file)).toEqual({ cleanupPending: false })
+    expect(readHarnessConnections(file).gemma).toBe(profile)
+    // A fresh lock (live writer) still fails closed as busy.
+    await fs.writeFile(`${file}.lock`, JSON.stringify({ pid: process.pid, at: Date.now() }))
+    await expect(rememberConnection("duckai", other, file)).rejects.toThrow("BROWSER_CONNECTIONS_BUSY")
   })
 })
