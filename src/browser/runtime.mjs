@@ -1,6 +1,6 @@
 import { chromium } from "playwright-core"
 import { siteById, selectorMap, requireChatMapping, manualGoogleStatus } from "./sites.mjs"
-import { navigateSite, navigationFailureCode, navigationFailureMessage } from "./navigation.mjs"
+import { navigateSite, navigationFailureCode, navigationFailureMessage, recordedNavigationFailure } from "./navigation.mjs"
 import { newProfileId, profilePath, validProfileId, removeProfile } from "./profiles.mjs"
 import { assertReady, freshChat, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, hasActiveGeneration, observeAuthenticatedSession, describeSessionObservation } from "./ui.mjs"
 import { confirmationPage } from "./confirmation.mjs"
@@ -413,8 +413,13 @@ export class BrowserRuntime {
     if (!page) {
       const context = await this.context(profile)
       const pages = context.pages().filter((candidate) => !candidate.isClosed())
-      page = pages.find((candidate) => new URL(candidate.url()).origin === new URL(this.site.url).origin) || pages[0]
-      if (!page) throw new Error("BROWSER_SESSION_TAB_CLOSED: no existing website tab; no new tab was opened")
+      // Never navigate away a tab the user is using (e.g. a manual Google
+      // sign-in): only reuse a tab already on the site origin or blank.
+      page = pages.find((candidate) => new URL(candidate.url()).origin === new URL(this.site.url).origin)
+        || pages.find((candidate) => candidate.url() === "about:blank")
+      if (!page) throw new Error(pages.length
+        ? "BROWSER_NOT_READY: finish signing in on the website tab, then retry; no tab was navigated away"
+        : "BROWSER_SESSION_TAB_CLOSED: no existing website tab; no new tab was opened")
       this.connectedPages.set(profile, page)
       // Only initial profile reopening may need navigation on its existing
       // blank tab. Once selected, never reload it for a chat/model probe.
@@ -431,8 +436,18 @@ export class BrowserRuntime {
       page = this.cataloguePages.get(profile)
       if (!page || page.isClosed()) {
         const managed = new Set([...this.pool(profile).entries.values()].map((entry) => entry.page))
-        page = context.pages().find((candidate) => !managed.has(candidate)) || await context.newPage()
+        // Only reuse an unmanaged tab already on the site origin or blank;
+        // never navigate away a manual sign-in or other user tab.
+        page = context.pages().find((candidate) => !managed.has(candidate)
+          && (new URL(candidate.url()).origin === new URL(this.site.url).origin || candidate.url() === "about:blank"))
+          || await context.newPage()
         if (new URL(page.url()).origin !== new URL(this.site.url).origin) await navigateSite(page, this.site)
+      } else if (recordedNavigationFailure(page)) {
+        // Explicit user-initiated discovery after an earlier 403/429: one
+        // fresh navigation of the plugin-owned catalogue page, so a
+        // recovered site is usable again instead of failing forever on
+        // the recorded code. This is not an automatic retry loop.
+        await navigateSite(page, this.site)
       }
     }
     this.cataloguePages.set(profile, page)
