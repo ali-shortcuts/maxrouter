@@ -80,7 +80,7 @@
     "name": "Multiverse \u00b7 Browser only",
     "icon": "https://app.infinall.ai/favicon.ico",
     "summary": {
-      "en": "Seven browser-only website connections. Browser/guest or an empty local own-site cookie field, lazy isolated profiles, live UI model discovery and bounded conversation-ID tab reuse. Selector setup required."
+      "en": "Seven browser-only website connections. Browser/guest or masked own-site cookie entry (local-helper fallback), lazy isolated profiles, live UI model discovery and bounded conversation-ID tab reuse. Selector setup required for five sites."
     },
     "maxConcurrency": 1
   },

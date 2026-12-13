@@ -133,10 +133,14 @@ const definitions = [
     // Google IS offered in the DOM as a hidden link
     // a.btn.btn-google[href="/auth/google"] ("Sign In with Google") inside
     // the login modal: manual user click only, plugin never clicks or
-    // captures; manualGoogleStatus stays "if-offered". Confirmation stays
-    // disabled (BROWSER_MAPPING_REQUIRED) until a reviewed map exists, so
-    // a guest session can never confirm a Google connection. Cookie import
-    // likewise stays unavailable while the map is missing.
+    // captures; manualGoogleStatus stays "if-offered". Chat confirmation
+    // stays disabled (BROWSER_MAPPING_REQUIRED) until a reviewed map
+    // exists, so a guest session can never confirm a Google connection.
+    // Host cookie entry stays enabled as step 1 (observation only): a
+    // valid own-site paste opens the authenticated page so the map can be
+    // observed, confirmation reports the observation with a 409 and never
+    // connects. The legacy CLI cookie-file path remains unavailable while
+    // the map is missing.
     selectors: {}
   },
   {
