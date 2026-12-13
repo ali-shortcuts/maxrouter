@@ -112,6 +112,14 @@ test("host chat headers scope conversations by session, provider and agent", asy
     const unrelated = { headers: {} }
     await hooks["chat.headers"]({ model: { providerID: "arena" }, sessionID: "session-two" }, unrelated)
     expect(unrelated.headers).toEqual({})
+    // Fail closed: stale/spoofed scope headers never survive this provider's
+    // hook, and an invalid agent never degrades into the shared namespace.
+    const stale = { headers: { "x-multiverse-conversation-id": "spoofed", "x-multiverse-agent-scope": "spoofed" } }
+    await hooks["chat.headers"]({ model: { providerID: "duckai" }, sessionID: "../invalid" }, stale)
+    expect(stale.headers).toEqual({})
+    const longAgent = { headers: {} }
+    await hooks["chat.headers"]({ model: { providerID: "duckai" }, sessionID: "session-one", agent: "a".repeat(257) }, longAgent)
+    expect(longAgent.headers).toEqual({})
   } finally { await hooks.dispose() }
 })
 

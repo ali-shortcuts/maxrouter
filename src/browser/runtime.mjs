@@ -88,6 +88,10 @@ export class BrowserRuntime {
     if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
     if (this.authorization) {
       if (this.authorization.mode !== mode) throw new Error(`BROWSER_SIGN_IN_IN_PROGRESS: a ${this.authorization.mode} connection is already pending; finish or cancel it before starting a ${mode} connection`)
+      // A supplied paste is a credential for a specific account: never drop
+      // it silently and complete with the pending flow's earlier session.
+      // The paste is neither retained nor compared; cancel first, then paste.
+      if (typeof inlineCookies === "string") throw new Error("BROWSER_SIGN_IN_IN_PROGRESS: a cookie-paste connection is already pending; finish or cancel it before pasting different cookies — the new paste was not applied")
       return this.authorization.opening
     }
     if (mode === "google" && manualGoogleStatus(this.site.id) !== "if-offered") {

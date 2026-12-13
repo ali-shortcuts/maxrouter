@@ -12,7 +12,13 @@ const CODES = new Set([
   "BROWSER_GOOGLE_NOT_AVAILABLE", "BROWSER_CONNECTIONS_CLEANUP_PENDING",
   "BROWSER_ACCESS_DENIED", "BROWSER_RATE_LIMITED", "BROWSER_SITE_UNAVAILABLE", "BROWSER_NAVIGATION_TIMEOUT", "BROWSER_NAVIGATION_FAILED",
   "BROWSER_SESSION_TAB_CLOSED", "BROWSER_RUNTIME_CLOSED", "BROWSER_SIGN_IN_IN_PROGRESS", "BROWSER_PROFILE_UNAVAILABLE", "BROWSER_MAPPING_REQUIRED", "BROWSER_LAYOUT_CHANGED", "BROWSER_UI_TIMEOUT", "BROWSER_CONTROL_OBSTRUCTED", "BROWSER_LOGIN_REQUIRED", "BROWSER_TEXT_ONLY",
-  "COOKIE_IMPORT_GOOGLE_NOT_ALLOWED", "COOKIE_IMPORT_NAME_REQUIRED",
+  "COOKIE_IMPORT_GOOGLE_NOT_ALLOWED", "COOKIE_IMPORT_NAME_REQUIRED", "COOKIE_IMPORT_INVALID",
+  "COOKIE_IMPORT_WRONG_SITE", "COOKIE_IMPORT_EXPIRED", "COOKIE_IMPORT_RESTART_REQUIRED",
+  "BROWSER_NOT_READY", "BROWSER_RESPONSE_TOO_LARGE", "BROWSER_CONNECTIONS_UNAVAILABLE",
+  "BROWSER_CONFIG_INVALID_JSON", "BROWSER_CONFIG_INVALID_SITE", "BROWSER_CONFIG_INVALID_SITES",
+  "BROWSER_CONFIG_TOO_LARGE", "BROWSER_CONFIG_UNREADABLE", "BROWSER_CONNECTIONS_INVALID",
+  "BROWSER_CONNECTIONS_UNREADABLE", "INVALID_BROWSER_PROFILE", "UNSAFE_BROWSER_PROFILE_DIRECTORY",
+  "INVALID_BROWSER_AUTH_MODE", "INVALID_BROWSER_OPTIONS", "BROWSER_ONLY_POLICY",
   "BROWSER_SEND_DISABLED", "BROWSER_CHAT_NOT_EMPTY", "BROWSER_SITE_ERROR", "BROWSER_AMBIGUOUS_RESPONSE",
   "BROWSER_RESPONSE_TIMEOUT", "BROWSER_MODEL_UNAVAILABLE", "BROWSER_CATALOGUE_UNAVAILABLE",
   "BROWSER_CATALOGUE_AMBIGUOUS", "BROWSER_TRANSCRIPT_TOO_LARGE", "BROWSER_USER_TURN_REQUIRED",
@@ -78,10 +84,17 @@ export function defineBrowserProvider(siteId) {
       dispose: () => runtime.dispose(),
       async "chat.headers"(input, output) {
         const provider = input?.model?.providerID ?? input?.provider?.id
-        if (provider !== siteId || !output?.headers || !validConversationKey(input?.sessionID)) return
-        output.headers[CONVERSATION_HEADER] = input.sessionID
+        if (provider !== siteId || !output?.headers) return
+        // Fail closed: stale or spoofed scope headers never survive this
+        // provider's hook, and an invalid agent identity never degrades
+        // into the shared unscoped namespace.
+        delete output.headers[CONVERSATION_HEADER]
         delete output.headers[AGENT_HEADER]
-        if (typeof input.agent === "string" && input.agent.trim() && input.agent.length <= 256) output.headers[AGENT_HEADER] = digest(input.agent.trim())
+        if (!validConversationKey(input?.sessionID)) return
+        const agent = input.agent
+        if (agent !== undefined && agent !== null && agent !== "" && (typeof agent !== "string" || !agent.trim() || agent.length > 256)) return
+        output.headers[CONVERSATION_HEADER] = input.sessionID
+        if (typeof agent === "string" && agent.trim()) output.headers[AGENT_HEADER] = digest(agent.trim())
       },
       async config(config) {
         config.provider ||= {}

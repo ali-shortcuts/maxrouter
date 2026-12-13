@@ -16,11 +16,16 @@ function parsePlainCookies(text, host, now) {
   if (!segments.length) throw new Error("COOKIE_IMPORT_INVALID")
   const rows = []
   let current = null
+  let seenAttributes = new Set()
   for (const segment of segments) {
     const eq = segment.indexOf("=")
     if (eq === -1) {
       const flag = segment.toLowerCase()
-      if (current && (flag === "secure" || flag === "httponly")) { current[flag === "secure" ? "secure" : "httpOnly"] = true; continue }
+      if (current && (flag === "secure" || flag === "httponly")) {
+        if (seenAttributes.has(flag)) throw new Error("COOKIE_IMPORT_INVALID")
+        seenAttributes.add(flag)
+        current[flag === "secure" ? "secure" : "httpOnly"] = true; continue
+      }
       throw new Error("COOKIE_IMPORT_INVALID")
     }
     const key = segment.slice(0, eq).trim()
@@ -28,6 +33,10 @@ function parsePlainCookies(text, host, now) {
     if (!key || !value) throw new Error("COOKIE_IMPORT_INVALID")
     const lower = key.toLowerCase()
     if (current && PLAIN_ATTRIBUTES.has(lower)) {
+      // A repeated attribute is ambiguous (Set-Cookie vs Cookie-header
+      // paste); never let the later value silently overwrite the first.
+      if (seenAttributes.has(lower)) throw new Error("COOKIE_IMPORT_INVALID")
+      seenAttributes.add(lower)
       if (lower === "domain") current.domain = value
       else if (lower === "path") current.path = value
       else if (lower === "expires") {
@@ -42,6 +51,7 @@ function parsePlainCookies(text, host, now) {
       continue
     }
     current = { name: key, value, domain: host }
+    seenAttributes = new Set()
     rows.push(current)
   }
   if (!rows.length || rows.length > 100) throw new Error("COOKIE_IMPORT_INVALID")
@@ -60,7 +70,10 @@ function validateCookieRows(rows, site, host, now) {
     // they belong to Google's domains, not the selected site, and harvesting
     // them risks the account. Reject them with their own code so callers can
     // tell a Google export apart from a merely wrong-site export.
-    const domain = row.domain
+    // Domains are case-insensitive and may carry a trailing root dot;
+    // normalize before the Google/site checks so a valid paste is not
+    // falsely rejected and an uppercase Google domain keeps its code.
+    const domain = typeof row.domain === "string" ? row.domain.toLowerCase().replace(/\.$/, "") : row.domain
     // Google domains are rejected explicitly, with their own code, so a
     // Google-cookie file is never mistaken for a wrong-site typo — and
     // so "auto-capture the Google cookie" has no path through this
@@ -77,7 +90,7 @@ function validateCookieRows(rows, site, host, now) {
     }
     const path = row.path ?? "/"
     if (typeof path !== "string" || !path.startsWith("/") || path.length > 1024 || /[\x00-\x20\x7f;]/.test(path)) throw new Error("COOKIE_IMPORT_INVALID")
-    for (const key of ["secure", "httpOnly", "session"]) if (row[key] !== undefined && typeof row[key] !== "boolean") throw new Error("COOKIE_IMPORT_INVALID")
+    for (const key of ["secure", "httpOnly", "session", "hostOnly"]) if (row[key] !== undefined && typeof row[key] !== "boolean") throw new Error("COOKIE_IMPORT_INVALID")
     const rawExpiry = row.expires ?? row.expirationDate
     let expires
     if (rawExpiry !== undefined && rawExpiry !== -1 && row.session !== true) {
@@ -95,11 +108,16 @@ function validateCookieRows(rows, site, host, now) {
     if (!sameSite) throw new Error("COOKIE_IMPORT_INVALID")
     const secure = row.secure ?? true
     if (sameSite === "None" && !secure || row.name.startsWith("__Secure-") && !secure
-      || row.name.startsWith("__Host-") && (!secure || path !== "/" || row.domain.startsWith("."))) throw new Error("COOKIE_IMPORT_INVALID")
-    const key = `${row.name}\0${row.domain}\0${path}`
+      || row.name.startsWith("__Host-") && (!secure || path !== "/" || domain.startsWith("."))) throw new Error("COOKIE_IMPORT_INVALID")
+    const key = `${row.name}\0${domain}\0${path}`
     if (seen.has(key)) throw new Error("COOKIE_IMPORT_INVALID")
     seen.add(key)
-    return { name: row.name, value: row.value, domain: row.domain, path, secure, httpOnly: row.httpOnly ?? false, sameSite, ...(expires === undefined ? {} : { expires }) }
+    // A host-only cookie must not be widened into a domain cookie sent to
+    // subdomains: the URL form scopes it to exactly this host.
+    const scope = row.hostOnly === true
+      ? { url: `https://${domain.replace(/^\./, "")}${path}` }
+      : { domain, path }
+    return { name: row.name, value: row.value, ...scope, secure, httpOnly: row.httpOnly ?? false, sameSite, ...(expires === undefined ? {} : { expires }) }
   })
 }
 

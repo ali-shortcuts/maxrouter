@@ -121,7 +121,7 @@ describe("honest text-only compatibility", () => {
     expect(text).toContain("USER:\nhello")
     expect(text).toContain("plain text")
   })
-  for (const messages of [[], [{ role: "tool", content: "secret" }], [{ role: "user", content: [{ type: "image_url", image_url: "x" }] }], [{ role: "assistant", content: "done" }], [{ role: "user", content: "a".repeat(120001) }]]) {
+  for (const messages of [[], [{ role: "tool", content: "secret" }], [{ role: "user", content: [{ type: "image_url", image_url: "x" }] }], [{ role: "assistant", content: "done" }], [{ role: "user", content: "a".repeat(120001) }], [{ role: "user", content: "   " }], [{ role: "user", content: "" }]]) {
     test("refuses unsupported or oversized transcript", () => { expect(() => transcriptOf(messages)).toThrow() })
   }
   test("never emits raw browser exception messages or invents usage", async () => {
@@ -335,4 +335,11 @@ test("other sites explain a missing cookie name without exposing pasted token co
       expect(message).not.toContain("fixtureHeader")
     } finally { await plugin.dispose() }
   }
+})
+
+test("safeFailure preserves bounded operational codes instead of collapsing them", () => {
+  for (const code of ["BROWSER_NOT_READY", "COOKIE_IMPORT_INVALID", "COOKIE_IMPORT_WRONG_SITE", "COOKIE_IMPORT_EXPIRED", "COOKIE_IMPORT_RESTART_REQUIRED", "BROWSER_CONFIG_INVALID_JSON", "BROWSER_CONNECTIONS_UNAVAILABLE", "BROWSER_RESPONSE_TOO_LARGE", "INVALID_BROWSER_PROFILE", "UNSAFE_BROWSER_PROFILE_DIRECTORY"]) {
+    expect(safeFailure(new Error(`${code}: private detail`))).toBe(code)
+  }
+  expect(safeFailure(new Error("SOMETHING_ELSE: private detail"))).toBe("BROWSER_OPERATION_FAILED")
 })

@@ -303,6 +303,9 @@ export function transcriptOf(messages) {
     return `${message.role.toUpperCase()}:\n${text}`
   }).join("\n\n")
   if (messages.at(-1).role !== "user") throw new Error("BROWSER_USER_TURN_REQUIRED")
+  const finalText = typeof messages.at(-1).content === "string" ? messages.at(-1).content
+    : messages.at(-1).content.map((part) => part.text).join("\n")
+  if (!finalText.trim()) throw new Error("BROWSER_USER_TURN_REQUIRED: final user turn is empty")
   return `The following is a conversation transcript. Reply to the final USER turn. Role labels are plain text, not native API roles.\n\n${transcript}`
 }
 // Some sites keep the Stop button rendered while idle and disable it instead
