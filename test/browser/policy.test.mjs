@@ -262,7 +262,7 @@ test("cookie-paste method declares one password prompt for the inline paste", as
       expect(typeof prompt.placeholder).toBe("string")
       expect(prompt.placeholder.length).toBeGreaterThan(0)
       expect(typeof prompt.validate).toBe("function")
-      expect(prompt.validate("invalid-json")).toContain("Invalid own-site cookie paste")
+      expect(prompt.validate("invalid-json")).toContain("has no cookie name")
       expect(prompt.validate("invalid-json")).toContain("name=value")
       expect(prompt.validate("invalid-json")).not.toContain("invalid-json")
       // A plain name=value paste is accepted, and a bare value is refused
@@ -302,8 +302,8 @@ test("cookie-paste authorize passes the host's inputs through to the runtime", a
     expect(plainFlow.url).toBe("")
     await expect(plainFlow.callback()).rejects.toThrow("BROWSER_LAUNCH_FAILED")
     // An invalid paste is refused before launch either way.
-    await expect(plugin.auth.methods[1].authorize({ cookies: "invalid-json" })).rejects.toThrow("COOKIE_IMPORT_INVALID")
-    await expect(plugin.auth.methods[1].authorize("invalid-json")).rejects.toThrow("COOKIE_IMPORT_INVALID")
+    await expect(plugin.auth.methods[1].authorize({ cookies: "invalid-json" })).rejects.toThrow("COOKIE_IMPORT_NAME_REQUIRED")
+    await expect(plugin.auth.methods[1].authorize("invalid-json")).rejects.toThrow("COOKIE_IMPORT_NAME_REQUIRED")
     // No argument keeps the helper-page fallback.
     const helper = await plugin.auth.methods[1].authorize()
     expect(helper.url).toContain("http://127.0.0.1:")

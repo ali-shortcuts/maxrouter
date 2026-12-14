@@ -347,7 +347,7 @@ test("cookie mutation failure cannot accept a second paste or navigate as guest"
 test("inline cookie paste refuses invalid, Google-domain, expired and oversize pastes before any launch", async () => {
   await fixture(async (runtime, seen) => {
     const pastes = [
-      ["invalid-json", "COOKIE_IMPORT_INVALID"],
+      ["invalid-json", "COOKIE_IMPORT_NAME_REQUIRED"],
       ["", "COOKIE_IMPORT_INVALID"],
       [JSON.stringify([{ name: "session", value: "fixture-only", domain: "accounts.google.com" }]), "COOKIE_IMPORT_GOOGLE_NOT_ALLOWED"],
       [JSON.stringify([{ name: "session", value: "fixture-only", domain: "gemmaai.online", expires: 1 }]), "COOKIE_IMPORT_EXPIRED"],

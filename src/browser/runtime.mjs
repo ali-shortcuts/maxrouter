@@ -436,9 +436,6 @@ export class BrowserRuntime {
   }
   async readModels(profile, signal) {
     signal?.throwIfAborted()
-    // Fail precisely before any browser/profile work: an incomplete map
-    // can never discover or chat, and PROFILE_UNAVAILABLE would mask why.
-    requireChatMapping(this.selectors)
     let page
     if (this.reuseConnectedTab) {
       page = await this.connectedPage(profile)
