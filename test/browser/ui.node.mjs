@@ -3074,3 +3074,18 @@ test("Duck production checked custom picker selects each requested UI identity o
     await context.close()
   }
 })
+
+test("visible CAPTCHA frame blocks dispatch precisely and is never solved", async () => {
+  const { context, page, submissions } = await fixture()
+  try {
+    await page.locator("body").evaluate((body) =>
+      body.insertAdjacentHTML("beforeend", '<iframe title="reCAPTCHA" src="https://www.google.com/recaptcha/api2/anchor" width="300" height="80"></iframe>'))
+    await assert.rejects(sendChat(page, site, selectors, { prompt: "one turn", timeoutMs: 2000 }), /BROWSER_CAPTCHA_REQUIRED/)
+    assert.equal(submissions.length, 0)
+    // Human clears it in the browser; the same turn then sends exactly once.
+    await page.locator("iframe").evaluate((node) => node.remove())
+    const answer = await sendChat(page, site, selectors, { prompt: "one turn", timeoutMs: 5000 })
+    assert.equal(answer, "Fixture answer")
+    assert.equal(submissions.length, 1)
+  } finally { await context.close() }
+})
