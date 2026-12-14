@@ -4,7 +4,7 @@ All notable changes to this project are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.4] - 2026-12-14
 
 - Fix `BROWSER_LAYOUT_CHANGED: stage new-chat` bricking model tests in a narrow plugin window (owner on 0.1.3: round 1 five of six failed, round 2 six of six, zero later sends). New Chat visibility is responsive layout: a collapsed sidebar hides the button and a wide window may duplicate it, so requiring exactly one visible button was wrong. `freshChat` now uses the control when uniquely visible and otherwise navigates the same tab once to the site's own home URL (allowlisted, same-origin), then proves the fresh page empty and idle; a click that restores stale history takes the same bounded fallback, and a home page that restores history or does not match the map still fails closed. Readiness no longer requires New Chat visibility (the map must still configure it); composer/send uniqueness, site, CAPTCHA and assistant-count checks stay fail-closed. A live generation is awaited, never left; a recorded 403/429 tab is never reloaded; a non-site tab is never navigated.
 
