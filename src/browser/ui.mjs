@@ -69,11 +69,30 @@ export function describeSessionObservation(observed) {
   const yesNo = (value) => value ? "yes" : "no"
   return `Observed in the authenticated page: composer ${yesNo(observed.composer)}, send ${yesNo(observed.send)}, new chat ${yesNo(observed.newChat)}, model picker ${yesNo(observed.picker)}. Assistant, completion and error markers were not observed; they need a completed chat and a reviewed map.`
 }
+// CAPTCHA / bot-challenge handling is detect-pause-human-resume, NEVER
+// solve or bypass (AGENTS.md). Detection is structural only: known
+// challenge-provider frames/widgets, never page-text guessing. Pre-submit
+// the turn stops precisely with BROWSER_CAPTCHA_REQUIRED so the user can
+// solve it in the already-open plugin browser and send again (nothing was
+// dispatched). Post-submit the completion wait pauses bounded-ly while a
+// challenge is visible and resumes when the human clears it.
+const CHALLENGE_SELECTOR = [
+  'iframe[src*="recaptcha"]', 'iframe[title*="reCAPTCHA"]',
+  'iframe[src*="hcaptcha"]', 'iframe[title*="hCaptcha"]',
+  'iframe[src*="challenges.cloudflare.com"]', ".cf-turnstile",
+  'iframe[src*="turnstile"]'
+].join(", ")
+export async function hasVisibleChallenge(page) {
+  try { return await page.locator(CHALLENGE_SELECTOR).filter({ visible: true }).count() > 0 }
+  catch { return false }
+}
+export const CAPTCHA_MESSAGE = "BROWSER_CAPTCHA_REQUIRED: the website is showing a CAPTCHA/bot check. Solve it yourself in the open plugin browser window, then send again. It is never solved or bypassed automatically"
 export async function assertReady(page, site, selectors, { signal } = {}) {
   signal?.throwIfAborted()
   assertNavigationAllowed(page)
   assertSite(page, site)
   requireChatMapping(selectors)
+  if (await hasVisibleChallenge(page)) throw new Error(CAPTCHA_MESSAGE)
   const input = await uniqueVisible(page, selectors.composer, { stage: "composer", signal })
   if (!await input.isEditable()) throw new Error("BROWSER_LOGIN_REQUIRED: composer is not editable")
   await uniqueVisible(page, selectors.send, { stage: "send", signal })
@@ -137,7 +156,7 @@ export async function waitForIdle(page, selector, { timeoutMs = 15_000, signal }
       if (Date.now() >= deadline) throw new Error("BROWSER_CONVERSATION_BUSY")
     } else {
       idleSince ??= Date.now()
-      if (Date.now() - idleSince >= 450 || Date.now() >= deadline) return
+      if (Date.now() - idleSince >= 400 || Date.now() >= deadline) return
     }
     await delay(100, undefined, { signal })
   }
@@ -188,7 +207,7 @@ export async function discoverUIModels(page, site, selectors, { signal } = {}) {
         // Progressive population can deliver the catalogue in batches;
         // advertising the first partial batch as complete would hide
         // models. Require two consecutive equal reads (bounded).
-        await delay(250, undefined, { signal })
+        await delay(200, undefined, { signal })
         const confirm = await readRows()
         if (JSON.stringify(confirm) === JSON.stringify(rows)) break
         rows = confirm
@@ -226,7 +245,7 @@ export async function discoverUIModels(page, site, selectors, { signal } = {}) {
       // batches; require two consecutive equal reads (bounded) so a
       // partial catalogue is never advertised as complete.
       for (let attempt = 0; attempt < 4; attempt++) {
-        await delay(250, undefined, { signal })
+        await delay(200, undefined, { signal })
         const confirm = await readRows()
         if (JSON.stringify(confirm) === JSON.stringify(rows)) break
         rows = confirm
@@ -474,6 +493,7 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   // that window a manual send in the shared tab, a late picker reset or
   // a quota gate must not turn into our dispatch or our answer. Recheck
   // busy, error, answer count, Send enabled and the composer contents.
+  if (await hasVisibleChallenge(page)) throw new Error(CAPTCHA_MESSAGE)
   if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
   if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
   if (await page.locator(selectors.assistant).filter({ visible: true }).count() !== expectedAnswers) throw new Error("BROWSER_CHAT_NOT_EMPTY")
@@ -486,10 +506,18 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   onSubmit?.()
   await clickUIControl(send, { stage: "send-click" })
   const deadline = Date.now() + timeoutMs
-  let sawBusy = false, completionCandidate = null, overCountSince = null, alertSince = null, emptySince = null
+  let sawBusy = false, completionCandidate = null, overCountSince = null, alertSince = null, emptySince = null, challengeSeen = false
   while (Date.now() < deadline) {
     signal?.throwIfAborted()
     assertSite(page, site)
+    if (await hasVisibleChallenge(page)) {
+      // Pause, never solve: give the human the remaining bounded window
+      // to clear it in the open browser, then resume completion checks.
+      challengeSeen = true
+      completionCandidate = null
+      await delay(500, undefined, { signal })
+      continue
+    }
     const busy = await hasActiveGeneration(page, selectors.busy)
     sawBusy ||= busy
     if (busy) completionCandidate = null
@@ -574,5 +602,6 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
     } else { completionCandidate = null; overCountSince = null; emptySince = null }
     await delay(100, undefined, { signal })
   }
+  if (challengeSeen) throw new Error(CAPTCHA_MESSAGE)
   throw new Error("BROWSER_RESPONSE_TIMEOUT: completion was not confirmed; no retry was sent")
 }

@@ -6,7 +6,7 @@ import { BrowserRuntime } from "../../src/browser/runtime.mjs"
 // Minimal stateful page mock: enough locator surface for sendChat/selectModel
 // without a real browser. No website traffic.
 const SELECTORS = { composer: "#c", send: "#s", newChat: "#n", assistant: ".a", busy: "#busy", done: ".done", error: ".err" }
-function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill = false, clearOnSend = false, errorUntilMs = 0, busyUntilMs = 0, duplicateUntilMs = 0, sendEnableDelayMs = 0 } = {}) {
+function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill = false, clearOnSend = false, errorUntilMs = 0, busyUntilMs = 0, duplicateUntilMs = 0, sendEnableDelayMs = 0, challengeBeforeSend = false, challengeUntilMs = 0 } = {}) {
   const state = { composerValue: "", answers: [], sent: 0, submitted: 0, filledAt: 0, sentAt: 0 }
   const control = (extra = {}) => {
     const locator = {
@@ -39,6 +39,8 @@ function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill
     url: () => "https://gemmaai.online/chat",
     keyboard: { press: async () => {} },
     locator: (selector) => {
+      if (selector.includes("recaptcha")) return control({ count: async () =>
+        challengeBeforeSend && !state.sentAt || challengeUntilMs && state.sentAt && Date.now() - state.sentAt < challengeUntilMs ? 1 : 0 })
       if (selector === SELECTORS.assistant) return answersLocator()
       if (selector === SELECTORS.error) return control({ count: async () => errorUntilMs && state.sentAt && Date.now() - state.sentAt < errorUntilMs ? 1 : 0 })
       if (selector === SELECTORS.busy) return control({ evaluateAll: async (fn) => fn(
@@ -155,7 +157,9 @@ test("explicit model discovery re-navigates a catalogue page poisoned by an earl
     url: () => "https://g4f.dev/chat/",
     isClosed: () => false,
     goto: async () => { navigations++; return { status: () => status } },
-    locator: (selector) => selector === "#model" ? select : generic
+    locator: (selector) => selector.includes("recaptcha")
+      ? { filter: () => ({ count: async () => 0 }) }
+      : selector === "#model" ? select : generic
   }
   runtime.context = async () => ({ pages: () => [page], newPage: async () => page, close: async () => {} })
   try {
@@ -248,4 +252,26 @@ test("generation starting during the model preserve-check is caught by the final
   })).rejects.toThrow("BROWSER_CONVERSATION_BUSY")
   expect(state.submitted).toBe(0)
   expect(state.sent).toBe(0)
+})
+
+test("visible CAPTCHA blocks dispatch precisely; nothing is solved or sent", async () => {
+  const { page, state } = mockPage({ challengeBeforeSend: true })
+  await expect(sendChat(page, site, SELECTORS, { prompt: "hello", onSubmit: () => { state.submitted++ } }))
+    .rejects.toThrow("BROWSER_CAPTCHA_REQUIRED")
+  expect(state.submitted).toBe(0)
+  expect(state.sent).toBe(0)
+})
+
+test("CAPTCHA after submit pauses bounded-ly and resumes when the human clears it", async () => {
+  const { page, state } = mockPage({ challengeUntilMs: 1200, busyUntilMs: 300 })
+  const text = await sendChat(page, site, SELECTORS, { prompt: "hello", timeoutMs: 15_000 })
+  expect(text).toBe("OK")
+  expect(state.sent).toBe(1)
+})
+
+test("persistent CAPTCHA after submit fails precisely, never as a fake timeout", async () => {
+  const { page, state } = mockPage({ challengeUntilMs: 60_000 })
+  await expect(sendChat(page, site, SELECTORS, { prompt: "hello", timeoutMs: 2000 }))
+    .rejects.toThrow("BROWSER_CAPTCHA_REQUIRED")
+  expect(state.sent).toBe(1)
 })
