@@ -26,6 +26,33 @@ const CODES = new Set([
   "BROWSER_INVALID_CONVERSATION", "BROWSER_CONVERSATION_CONFLICT", "BROWSER_CONVERSATION_CLOSED",
   "BROWSER_CONVERSATION_ID_REQUIRED", "BROWSER_SESSION_CAPACITY", "BROWSER_TURN_UNCERTAIN", "BROWSER_CONVERSATION_BUSY"
 ])
+// Precise next-step guidance per allowlisted code. Fixed local strings
+// only; never page text, selectors, URLs or raw browser messages.
+const GUIDANCE = {
+  BROWSER_CONVERSATION_BUSY: "A generation is already running in the website tab; wait for it to finish, then send again.",
+  BROWSER_TURN_UNCERTAIN: "The previous turn may already have been sent; inspect the website tab before sending anything else. It will not be replayed.",
+  BROWSER_CONVERSATION_CLOSED: "That conversation is closed and will not be silently reopened; start a new conversation.",
+  BROWSER_CONVERSATION_ID_REQUIRED: "Send the conversation ID from the earlier response so the right tab is reused.",
+  BROWSER_CONVERSATION_CONFLICT: "The history or model does not match the open conversation; start a new conversation instead of mixing histories.",
+  BROWSER_SESSION_TAB_CLOSED: "Reopen the connection explicitly (Connect website); no browser was restarted automatically.",
+  BROWSER_ACCESS_DENIED: "The site refused this browser/network (403). Finish any site check manually in the browser window, then refresh models.",
+  BROWSER_RATE_LIMITED: "The site rate-limited this session (429). Wait, then refresh models; limits are never bypassed.",
+  BROWSER_MAPPING_REQUIRED: "This site's chat map is not reviewed yet; cookie sign-in can establish the session, but chat stays disabled until the map exists.",
+  BROWSER_LOGIN_REQUIRED: "Sign in manually in the isolated browser window (or paste your own site cookie), then reconnect.",
+  BROWSER_MODEL_UNAVAILABLE: "That model is not selectable in the website UI right now; refresh models and pick a listed one.",
+  BROWSER_CATALOGUE_UNAVAILABLE: "No selectable models were readable; check the browser window is on the chat page, then refresh models.",
+  BROWSER_CATALOGUE_AMBIGUOUS: "The model picker showed duplicate identities; check the browser window, then refresh models.",
+  BROWSER_SEND_DISABLED: "Finish site consent or sign-in manually in the browser window so Send becomes enabled.",
+  BROWSER_CHAT_NOT_EMPTY: "The website tab is not on an empty chat; finish or clear it manually, then retry.",
+  BROWSER_SITE_ERROR: "The website showed an error; inspect the browser window before sending again.",
+  BROWSER_RESPONSE_TIMEOUT: "Completion was not confirmed; inspect the website tab. The turn may have been sent and will not be replayed.",
+  BROWSER_AMBIGUOUS_RESPONSE: "More than one answer was visible; inspect the website tab. Nothing was guessed.",
+  BROWSER_SESSION_CAPACITY: "Restart the host/plugin to reset the local conversation-scope limit.",
+  BROWSER_COMPOSER_MISMATCH: "The website composer altered the prompt; nothing was sent. Shorten the prompt and retry.",
+  BROWSER_TRANSCRIPT_TOO_LARGE: "Shorten the conversation history and retry.",
+  BROWSER_TEXT_ONLY: "This browser bridge is text-only; remove attachments/images from the request.",
+  BROWSER_UNSUPPORTED_PARAMETER: "Remove unsupported request parameters (tools/functions/response_format) and retry."
+}
 export function safeFailure(error) {
   const code = String(error?.message || "").split(":", 1)[0]
   return CODES.has(code) ? code : error?.name === "AbortError" ? "BROWSER_CANCELLED" : error?.name === "TimeoutError" ? "BROWSER_UI_TIMEOUT" : "BROWSER_OPERATION_FAILED"
@@ -185,7 +212,7 @@ export function defineBrowserProvider(siteId) {
                 const uiStage = /^BROWSER_UI_TIMEOUT: ([a-z0-9-]+)$/.exec(String(error?.message || ""))?.[1]
                 const browserStage = typeof error?.browserStage === "string" && /^[a-z-]+$/.test(error.browserStage) ? error.browserStage : null
                 const detail = [uiStage, browserStage ? `stage ${browserStage}` : null].filter(Boolean).join(" ")
-                return Response.json({ error: { code, message: `${code}${detail ? `: ${detail}` : ""}. Check the browser window and selector mapping; no automatic retry was sent.`, type: "browser_bridge_error" } }, {
+                return Response.json({ error: { code, message: `${code}${detail ? `: ${detail}` : ""}. Check the browser window and selector mapping; no automatic retry was sent.${GUIDANCE[code] ? ` ${GUIDANCE[code]}` : ""}`, type: "browser_bridge_error" } }, {
                   status: code === "BROWSER_LOGIN_REQUIRED" ? 401 : code === "BROWSER_CANCELLED" ? 499 : code === "INVALID_MESSAGES" || code === "BROWSER_TEXT_ONLY" || code === "BROWSER_UNSUPPORTED_PARAMETER" || code === "BROWSER_INVALID_CONVERSATION" ? 400 : code.startsWith("BROWSER_CONVERSATION_") || code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_CONTROL_OBSTRUCTED" ? 409 : 502
                 })
               }
