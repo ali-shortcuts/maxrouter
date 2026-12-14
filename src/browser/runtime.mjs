@@ -20,40 +20,73 @@ export function profileOf(auth, siteId) {
 
 // Browser UI is the only upstream transport. Explicit cookie import only seeds
 // that isolated browser; it never creates an HTTP request client or exports tokens.
+//
+// Coordination state is shared per site across every BrowserRuntime
+// instance in this process. A host may instantiate the plugin again per
+// request or per model test; with per-instance queues those instances
+// drove the one connected tab concurrently (picker open/dismiss races
+// failed most probes instantly with BROWSER_CATALOGUE_UNAVAILABLE while
+// one reached the website — owner report 2026-12-14). Shared queues,
+// contexts, catalogues, connected pages and conversation pools make
+// concurrent calls from any instance wait for the single connection
+// establishment and then proceed sequentially on the one tab. The last
+// instance to dispose closes the shared browsers.
+const sharedBySite = new Map()
+function sharedState(siteId) {
+  if (!sharedBySite.has(siteId)) {
+    sharedBySite.set(siteId, {
+      contexts: new Map(), starting: new Map(), queues: new Map(), queueDepths: new Map(),
+      cataloguePages: new Map(), catalogues: new Map(), pools: new Map(),
+      connectedPages: new Map(), closedContexts: new Set(), refs: 0, reaper: null
+    })
+  }
+  return sharedBySite.get(siteId)
+}
+
 export class BrowserRuntime {
   constructor(siteId, options = {}) {
     validateOptions(options)
     this.site = siteById(siteId)
     this.selectors = selectorMap(this.site, options.selectors)
     this.options = Object.freeze({ ...options })
-    this.contexts = new Map()
-    this.starting = new Map()
-    this.queues = new Map()
-    this.queueDepths = new Map()
+    const shared = this.shared = sharedState(siteId)
+    shared.refs++
+    this.contexts = shared.contexts
+    this.starting = shared.starting
+    this.queues = shared.queues
+    this.queueDepths = shared.queueDepths
     this.pendingOperations = 0
     this.helpers = new Set()
-    this.cataloguePages = new Map()
-    this.catalogues = new Map()
-    this.pools = new Map()
+    this.cataloguePages = shared.cataloguePages
+    this.catalogues = shared.catalogues
+    this.pools = shared.pools
     // These two sites must keep the owner's connected tab, not create a
     // fresh tab/navigation for every Magpie model probe. Not a saved option.
     this.reuseConnectedTab = ["gemma", "duckai"].includes(siteId)
-    this.connectedPages = new Map()
-    this.closedContexts = new Set()
+    this.connectedPages = shared.connectedPages
+    this.closedContexts = shared.closedContexts
     this.inflight = new Set()
     this.disposed = false
-    this.reaper = setInterval(() => {
-      for (const [profile, pool] of this.pools) void this.serial(profile, () => pool.sweep()).catch(() => {})
-    }, Math.min(options.conversationIdleMs || 1_200_000, 60_000))
-    this.reaper.unref?.()
+    if (!shared.reaper) {
+      shared.reaper = setInterval(() => {
+        for (const [profile, pool] of shared.pools) {
+          const previous = shared.queues.get(profile) || Promise.resolve()
+          const current = previous.catch(() => {}).then(() => pool.sweep())
+          shared.queues.set(profile, current)
+          current.then(() => { if (shared.queues.get(profile) === current) shared.queues.delete(profile) },
+            () => { if (shared.queues.get(profile) === current) shared.queues.delete(profile) })
+        }
+      }, Math.min(options.conversationIdleMs || 1_200_000, 60_000))
+      shared.reaper.unref?.()
+    }
   }
   pool(profile) {
     if (!this.pools.has(profile)) this.pools.set(profile, new ConversationPool({ maximum: this.options.maxConversations || 8, idleMs: this.options.conversationIdleMs || 1_200_000, sharedPage: this.reuseConnectedTab }))
     return this.pools.get(profile)
   }
   async context(profile, { create = false } = {}) {
-    if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
     if (this.contexts.has(profile)) return this.contexts.get(profile)
+    if (this.disposed && !this.starting.has(profile)) throw new Error("BROWSER_RUNTIME_CLOSED")
     if (!create && this.reuseConnectedTab && this.closedContexts.has(profile)) throw new Error("BROWSER_SESSION_TAB_CLOSED: reopen the connection explicitly; no browser was restarted")
     if (this.starting.has(profile)) return this.starting.get(profile)
     const opening = (async () => {
@@ -70,7 +103,7 @@ export class BrowserRuntime {
       } catch {
         throw new Error("BROWSER_LAUNCH_FAILED: install local Chrome/Edge, check the graphical desktop, or close another process using this profile. Remote/headless Google login is not supported.")
       }
-      if (this.disposed) { await context.close(); throw new Error("BROWSER_RUNTIME_CLOSED") }
+      if (this.shared.refs === 0) { await context.close(); throw new Error("BROWSER_RUNTIME_CLOSED") }
       context.setDefaultTimeout(10_000)
       context.on("close", () => {
         if (this.reuseConnectedTab) this.closedContexts.add(profile)
@@ -413,9 +446,42 @@ export class BrowserRuntime {
     finally { signal.removeEventListener("abort", onAbort) }
   }
   async models(profile, signal) { return this.serial(profile, () => this.readModels(profile, signal), signal) }
+  // Catalogue for a chat turn: reuse the last live discovery for this
+  // profile instead of opening the model picker twice per probe
+  // (readModels before New Chat, discoverModels after it, plus
+  // selectModel and the send-time preserve check). That overhead is
+  // what queued host model tests (4 concurrent, 20-60 s each) died on
+  // before reaching the website. Identity is still verified exactly
+  // by selectModel against the live picker before any submit; a
+  // cached model that vanished fails there, invalidates the cache,
+  // and the next turn rediscovers. A model absent from the cache
+  // forces one fresh discovery, so newly offered models appear.
+  async catalogueFor(profile, modelId, signal) {
+    const cached = this.catalogues.get(profile)
+    if (cached?.has(modelId)) {
+      if (this.reuseConnectedTab) await this.connectedPage(profile)
+      return cached
+    }
+    return this.readModels(profile, signal)
+  }
   async connectedPage(profile) {
     let page = this.connectedPages.get(profile) || this.cataloguePages.get(profile)
-    if (page?.isClosed()) throw new Error("BROWSER_SESSION_TAB_CLOSED: the connected website tab was closed; no new tab was opened")
+    if (page?.isClosed()) {
+      // The recorded tab is gone, but the user may have reopened the
+      // site themselves in this isolated browser window. Adopt that
+      // existing same-origin tab (never open a replacement, never
+      // navigate a user tab): bricking every later test with
+      // TAB_CLOSED while the site sits open in front of the owner is
+      // the reported failure. No same-origin tab: retained stop.
+      const context = this.contexts.get(profile) ?? page.context?.() ?? null
+      const adopted = context?.pages().find((candidate) => !candidate.isClosed()
+        && new URL(candidate.url()).origin === new URL(this.site.url).origin)
+      if (!adopted) throw new Error("BROWSER_SESSION_TAB_CLOSED: the connected website tab was closed; no new tab was opened")
+      this.pool(profile).detachPage(page)
+      this.cataloguePages.set(profile, adopted)
+      this.catalogues.delete(profile)
+      page = adopted
+    }
     if (!page) {
       const context = await this.context(profile)
       const pages = context.pages().filter((candidate) => !candidate.isClosed())
@@ -461,7 +527,31 @@ export class BrowserRuntime {
     }
     this.cataloguePages.set(profile, page)
     signal?.throwIfAborted()
-    const models = await discoverModels(page, this.site, this.selectors, { signal })
+    let models
+    try {
+      models = await discoverModels(page, this.site, this.selectors, { signal })
+    } catch (error) {
+      // Existing-conversation page is a valid starting state, not a
+      // layout change: after an answer, Duck.ai's conversation page
+      // has a Reply composer and no visible model picker, so strict
+      // discovery there failed every later model test instantly with
+      // BROWSER_LAYOUT_CHANGED and zero sends (owner screenshots
+      // 2026-12-14). When the tab demonstrably holds a conversation
+      // (assistant answers visible), go to a fresh chat first and
+      // discover on the fresh page; layout-changed then only fires
+      // when the fresh page itself does not match the map. An empty
+      // page that does not match still fails closed unchanged.
+      const answers = this.reuseConnectedTab && this.selectors.assistant
+        ? await page.locator(this.selectors.assistant).filter({ visible: true }).count().catch(() => 0)
+        : 0
+      if (!String(error?.message || "").startsWith("BROWSER_LAYOUT_CHANGED") || !answers) throw error
+      signal?.throwIfAborted()
+      await waitForIdle(page, this.selectors.busy, { signal })
+      signal?.throwIfAborted()
+      this.pool(profile).detachPage(page)
+      await freshChat(page, this.site, this.selectors, { signal })
+      models = await discoverModels(page, this.site, this.selectors, { signal })
+    }
     this.catalogues.set(profile, models)
     return models
   }
@@ -483,28 +573,44 @@ export class BrowserRuntime {
     // still rejected above because they change what is sent, not
     // only how the site samples it.
     const identity = { key: scope.key ?? request.conversation_id ?? null, agent: scope.agent ?? "", model: request.model, keys }
-    // Keyless + no assistant history = fresh start (host model-test
-    // probes, including retests). See ConversationPool.find: duplicate/
-    // closed initial-request guards do not brick fresh starts, while
-    // uncertain submissions are still never replayed.
-    identity.freshStart = identity.key === null && !request.messages.some((message) => message.role === "assistant")
+    // No assistant history = fresh start (host model-test probes,
+    // including retests and rounds reusing one conversation key).
+    // See ConversationPool.find: duplicate/closed initial-request
+    // guards do not brick fresh starts, exact retries stay cached,
+    // continuations keep every guard, and uncertain submissions are
+    // still never replayed.
+    identity.freshStart = !request.messages.some((message) => message.role === "assistant")
     if (identity.key !== null && !validConversationKey(identity.key) || identity.agent && !/^[a-f0-9]{64}$/.test(identity.agent)) throw new Error("BROWSER_INVALID_CONVERSATION")
     requireChatMapping(this.selectors)
     return this.serial(profile, async () => {
       const pool = this.pool(profile)
       await pool.sweep()
-      const found = pool.find(identity)
+      let found = pool.find(identity)
+      if (found?.stale) {
+        // Host reused its conversation key for a fresh transcript (no
+        // assistant history, not extending the old entry): retire the
+        // superseded entry and start the new conversation it asked
+        // for, instead of bricking every later round on that key.
+        await pool.retire(found.stale)
+        found = null
+      }
       if (found?.cached) return { text: found.entry.answer, conversationId: found.entry.id, cached: true }
       if (!found && !identity.key && request.messages.some((message) => message.role === "assistant")) throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
       const context = this.reuseConnectedTab ? null : await this.context(profile)
       let entry = found?.entry
-      let model, nextPrompt
+      let model, nextPrompt, available
       if (entry) entry.submitted = false
       let page = entry?.page
       if (!page) {
         if (pool.usedScopes.size >= 1024) throw new Error("BROWSER_SESSION_CAPACITY: conversation-scope limit reached for this runtime; restart the host/plugin to reset it")
         signal?.throwIfAborted()
-        const available = await this.readModels(profile, signal)
+        try {
+          available = await this.catalogueFor(profile, request.model, signal)
+        } catch (error) {
+          if (error instanceof Error && Object.isExtensible(error))
+            Object.defineProperties(error, { browserStage: { value: "catalogue", configurable: true } })
+          throw error
+        }
         if (!available.has(request.model)) throw new Error("BROWSER_MODEL_UNAVAILABLE")
         // Reserve pool capacity BEFORE opening a new tab; never transiently
         // grow unbounded when many distinct host sessions arrive.
@@ -513,7 +619,7 @@ export class BrowserRuntime {
       }
       const abort = () => { if (!this.reuseConnectedTab) void page.close().catch(() => {}) }
       signal?.addEventListener("abort", abort, { once: true })
-      let browserStage = "open-conversation"
+      let browserStage = "open-conversation", completedTurn = false
       try {
         signal?.throwIfAborted()
         if (!entry) {
@@ -531,21 +637,40 @@ export class BrowserRuntime {
           browserStage = "new-chat"
           signal?.throwIfAborted()
           await freshChat(page, this.site, this.selectors, { signal })
-          browserStage = "conversation-catalogue"
-          const models = await discoverModels(page, this.site, this.selectors, { signal })
-          model = models.get(request.model)
+          // The catalogue read before New Chat is reused: New Chat
+          // resets the picker selection, not the offered models, and
+          // selectModel verifies the exact option live before submit.
+          model = available.get(request.model)
           if (!model) throw new Error("BROWSER_MODEL_UNAVAILABLE: refresh the model list")
+          model = { ...model, labelUnique: [...available.values()].filter((m) => m.name === model.name).length === 1 }
           browserStage = "select-model"
           signal?.throwIfAborted()
-          await selectModel(page, this.selectors, model, { signal })
+          try {
+            await selectModel(page, this.selectors, model, { signal })
+          } catch (error) {
+            if (!String(error?.message || "").startsWith("BROWSER_MODEL_UNAVAILABLE")) throw error
+            // Stale cache (model vanished or values changed): one fresh
+            // discovery and selection retry, still before any submit.
+            this.catalogues.delete(profile)
+            browserStage = "conversation-catalogue"
+            const models = await discoverModels(page, this.site, this.selectors, { signal })
+            this.catalogues.set(profile, models)
+            model = models.get(request.model)
+            if (!model) throw new Error("BROWSER_MODEL_UNAVAILABLE: refresh the model list")
+            model = { ...model, labelUnique: [...models.values()].filter((m) => m.name === model.name).length === 1 }
+            browserStage = "select-model"
+            signal?.throwIfAborted()
+            await selectModel(page, this.selectors, model, { signal })
+          }
           entry = await pool.create(page, identity)
         } else {
           browserStage = "validate-continuation"
           await assertReady(page, this.site, this.selectors, { signal })
           await assertAnswerHistory(page, this.selectors, entry.answerHashes)
-          const models = await discoverModels(page, this.site, this.selectors, { signal })
+          const models = await this.catalogueFor(profile, entry.model, signal)
           model = models.get(entry.model)
           if (!model) throw new Error("BROWSER_MODEL_UNAVAILABLE")
+          model = { ...model, labelUnique: [...models.values()].filter((m) => m.name === model.name).length === 1 }
           if (this.selectors.modelSelect && model.value !== null) await selectModel(page, this.selectors, model, { preserveCurrent: true, signal })
           if (this.selectors.modelTrigger && model.value !== null) {
             await selectModel(page, this.selectors, model, { preserveCurrent: true, signal })
@@ -562,6 +687,7 @@ export class BrowserRuntime {
         // discarding it would brick the exact retry as uncertain even
         // though the reply was actually received.
         pool.complete(entry, keys, text)
+        completedTurn = true
         signal?.throwIfAborted()
         return { text, conversationId: entry.id, cached: false }
       } catch (error) {
@@ -574,7 +700,11 @@ export class BrowserRuntime {
           })
         }
         if (entry) {
-          if (entry.submitted) {
+          if (completedTurn) {
+            // The answer was confirmed and recorded; a late host abort
+            // must not reclassify this completed turn as uncertain or
+            // retire the conversation it belongs to.
+          } else if (entry.submitted) {
             pool.markUncertain(keys, { agent: identity.agent })
             await pool.retire(entry)
           } else if (entry.answers === 0) await pool.discardUnsubmitted(entry)
@@ -587,7 +717,7 @@ export class BrowserRuntime {
           // before any dispatch) the established conversation and its
           // DOM history are intact: keep entry and tab so the same
           // continuation can succeed on retry.
-          if (!entry.submitted && page && !page.isClosed?.()) {
+          if (!completedTurn && !entry.submitted && page && !page.isClosed?.()) {
             // Never leave our filled draft in the shared composer: it
             // would brick the next fresh probe as CHAT_NOT_EMPTY.
             // Clear only an exact match of the prompt we filled, never
@@ -613,9 +743,19 @@ export class BrowserRuntime {
     return this.serial(profile, () => this.pool(profile).close(key, agent), signal)
   }
   async dispose() {
+    if (this.disposed) return
     this.disposed = true
-    clearInterval(this.reaper)
     for (const helper of this.helpers) helper.cancel()
+    // Another live instance for this site still owns the shared
+    // browsers/queues: disposing this instance must not close the tab
+    // its queued probes are waiting on.
+    if (--this.shared.refs > 0) {
+      await Promise.race([Promise.allSettled([...this.inflight]),
+        new Promise((resolve) => setTimeout(resolve, 15_000).unref?.())])
+      return
+    }
+    clearInterval(this.shared.reaper)
+    this.shared.reaper = null
     // Let in-flight operations and a pending authorization's cleanup
     // settle before closing contexts, bounded so a long chat cannot hang
     // host shutdown forever.

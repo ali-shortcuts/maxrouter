@@ -30,7 +30,8 @@ const selectors = {
   composer: "#prompt", send: "#send", newChat: "#new", assistant: ".answer",
   busy: "#busy", error: "#error", modelSelect: "#models"
 }
-function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350 } = {}) {
+function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false } = {}) {
+  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout })
   return `<!doctype html><meta charset="utf-8">
   <button id="new">New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
   <select id="models"><option value="a">Model A</option><option value="b">Model B</option><option value="paid" disabled>Locked model</option></select>
@@ -57,6 +58,46 @@ function html({ neverDone = false, siteError = false, ambiguous = false, resetMo
       if (${siteError}) document.getElementById('error').hidden=false;
       if (!${neverDone}) document.getElementById('busy').hidden=true;
     },${generationMs});
+  };
+  </script>`
+}
+// Duck.ai-shaped custom picker: menuitemradio options with data-testid,
+// trigger label = selected model, picker resets to default on New Chat.
+const customSelectors = {
+  composer: "#prompt", send: "#send", newChat: "#new", assistant: ".answer",
+  busy: "#busy", error: "#error",
+  modelTrigger: "#trigger", modelOptions: 'button[role="menuitemradio"]', modelIdAttribute: "data-testid"
+}
+const CUSTOM_MODELS = ["Model A", "Model B", "Model C", "Model D", "Model E", "Model F"]
+function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false } = {}) {
+  return `<!doctype html><meta charset="utf-8">
+  <button id="new">New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
+  <h1 id="heading" hidden>Conversation</h1>
+  <button id="trigger" aria-haspopup="menu" aria-expanded="false">Model A</button>
+  <div id="menu" hidden>${CUSTOM_MODELS.map((m, i) =>
+    `<button role="menuitemradio" data-testid="model-${i}" aria-checked="${i === 0}">${m}</button>`).join("")}</div>
+  <div id="busy" hidden>Generating</div><div id="error" hidden>Error</div><section id="answers"></section>
+  <script>
+  let current = 0;
+  const trigger = document.getElementById('trigger'), menu = document.getElementById('menu');
+  const setModel = (i) => { current = i; trigger.textContent = ${JSON.stringify(CUSTOM_MODELS)}[i];
+    [...menu.children].forEach((b, j) => b.setAttribute('aria-checked', String(j === i))); };
+  trigger.onclick = () => { menu.hidden = !menu.hidden; trigger.setAttribute('aria-expanded', String(!menu.hidden)); };
+  [...menu.children].forEach((b, i) => b.onclick = () => { setModel(i); menu.hidden = true; trigger.setAttribute('aria-expanded', 'false'); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { menu.hidden = true; trigger.setAttribute('aria-expanded', 'false'); } });
+  document.getElementById('new').onclick = () => {
+    const clear = () => { document.getElementById('answers').replaceChildren(); document.getElementById('prompt').value=''; setModel(0);
+      ${conversationLayout ? "trigger.hidden = false; document.getElementById('heading').hidden = true; document.getElementById('prompt').placeholder = 'Ask anything';" : ""} };
+    if (${asyncNewChatMs} > 0 && document.querySelectorAll('.answer').length) setTimeout(clear, ${asyncNewChatMs}); else clear();
+  };
+  document.getElementById('send').onclick = () => {
+    window.recordSubmit?.({ model: current });
+    document.getElementById('prompt').value = '';
+    ${conversationLayout ? "trigger.hidden = true; menu.hidden = true; document.getElementById('heading').hidden = false; document.getElementById('prompt').placeholder = 'Reply...';" : ""}
+    document.getElementById('busy').hidden = false;
+    const answer = document.createElement('div'); answer.className = 'answer'; answer.textContent = 'par';
+    document.getElementById('answers').append(answer);
+    setTimeout(() => { answer.textContent = 'OK'; document.getElementById('busy').hidden = true; }, ${generationMs});
   };
   </script>`
 }
@@ -344,7 +385,7 @@ test("a probe arriving while generation is in flight waits for idle and complete
     assert.ok(Date.now() - started >= 2500, "second probe must not submit before the first generation finishes")
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
-test("host abort mid-generation: next probe waits for natural idle, uncertain probe is never replayed", async () => {
+test("host abort mid-generation: completion is observed, next probes are not poisoned", async () => {
   const { context, submissions } = await fixture({ generationMs: 2500 })
   const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
@@ -360,15 +401,14 @@ test("host abort mid-generation: next probe waits for natural idle, uncertain pr
     assert.equal(submissions.length, 1)
     controller.abort()
     await assert.rejects(pending, { name: "AbortError" })
-    // The website generation was not cleared; the next probe waits for
-    // natural idle, then completes. The aborted probe itself stays
-    // uncertain and an identical repeat is refused, never replayed.
+    // The dispatched turn is observed to completion in the queue and
+    // recorded, so it does not poison later probes as uncertain: the
+    // next probe and an identical repeat both send fresh and complete.
     const next = await runtime.chatTurn(profile, { model: byName["Model B"], messages: [{ role: "user", content: "different" }] })
     assert.equal(next.text, "Fixture answer")
-    await assert.rejects(
-      runtime.chatTurn(profile, { model: byName["Model A"], messages: [{ role: "user", content: "hi" }] }),
-      /BROWSER_TURN_UNCERTAIN/)
-    assert.deepEqual(submissions.map((entry) => entry.model), ["a", "b"])
+    const repeat = await runtime.chatTurn(profile, { model: byName["Model A"], messages: [{ role: "user", content: "hi" }] })
+    assert.equal(repeat.text, "Fixture answer")
+    assert.deepEqual(submissions.map((entry) => entry.model), ["a", "b", "a"])
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
 test("tab closed mid-sequence fails precisely, opens no replacement, and sends nothing more", async () => {
@@ -388,18 +428,18 @@ test("tab closed mid-sequence fails precisely, opens no replacement, and sends n
     assert.equal(context.pages().length, 0, "plugin must not open a replacement tab")
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
-test("abort stops waiting and never sends another message", async () => {
+test("abort after submit observes boundedly, then times out without another send", async () => {
   const { context, page, submissions } = await fixture({ neverDone: true })
   const controller = new AbortController()
   try {
-    const pending = sendChat(page, site, selectors, { prompt: "hello", signal: controller.signal })
+    const pending = sendChat(page, site, selectors, { prompt: "hello", signal: controller.signal, abortObserveMs: 500 })
     // Abort only after the single submission is observed: a fixed delay
     // races pre-submit UI stages on slow machines and aborts before Send.
     for (let waited = 0; submissions.length === 0 && waited < 10_000; waited += 25) {
       await new Promise((resolve) => setTimeout(resolve, 25))
     }
     controller.abort()
-    await assert.rejects(pending, { name: "AbortError" })
+    await assert.rejects(pending, /BROWSER_RESPONSE_TIMEOUT/)
     assert.equal(submissions.length, 1)
   } finally { await context.close() }
 })
@@ -3121,4 +3161,124 @@ test("agent-coding fixture: large code payload, long code answer, exact follow-u
     assert.equal(submissions.length, 2)
     assert.equal(submissions[1].prompt, "Add tests keeping every parameter exact")
   } finally { await context.close() }
+})
+
+// Owner report 2026-12-14, round 2 bricking: Magpie fires 4 model
+// tests concurrently (semaphore 4, per-probe timeout, identical "hi"
+// probe). A probe aborted after submit used to mark the identical
+// fingerprint uncertain, so the rest of round 1 and ALL of round 2
+// failed instantly with BROWSER_TURN_UNCERTAIN and no request reached
+// the website. Two consecutive rounds must both send.
+test("two Magpie model-test rounds both reach the website, no uncertain poisoning", async () => {
+  const { context, submissions } = await fixture({ customPicker: true, generationMs: 3000 })
+  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 120_000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    const names = CUSTOM_MODELS.slice(0, 4)
+    for (let round = 1; round <= 2; round++) {
+      const before = submissions.length
+      const results = await Promise.all(names.map(async (name) => {
+        try {
+          const result = await runtime.chatTurn(profile,
+            { model: byName[name], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+            AbortSignal.timeout(16_000))
+          return result.text
+        } catch (error) { return String(error?.message || error).split(":")[0] }
+      }))
+      assert.ok(submissions.length - before >= 3, `round ${round} requests must reach the website`)
+      assert.ok(!results.includes("BROWSER_TURN_UNCERTAIN"), `round ${round} must not be poisoned: ${results}`)
+      assert.equal(results[0], "OK")
+      assert.equal(results[1], "OK")
+    }
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+
+// A host that instantiates the plugin per model test must not drive
+// the one connected tab concurrently from several runtime instances:
+// shared per-site coordination serializes them (before: most probes
+// failed instantly with BROWSER_CATALOGUE_UNAVAILABLE, one reached).
+test("fresh runtime per model test serializes on the shared tab", async () => {
+  const { context, submissions } = await fixture({ customPicker: true, generationMs: 800 })
+  const profile = newProfileId()
+  const warm = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 60_000 })
+  warm.context = async () => context
+  try {
+    const listed = await warm.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    const names = CUSTOM_MODELS.slice(0, 4)
+    const results = await Promise.all(names.map((name) => {
+      const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 60_000 })
+      runtime.context = async () => context
+      return runtime.chatTurn(profile,
+        { model: byName[name], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+        AbortSignal.timeout(60_000))
+    }))
+    assert.deepEqual(results.map((result) => result.text), ["OK", "OK", "OK", "OK"])
+    assert.deepEqual(submissions.map((entry) => entry.model), [0, 1, 2, 3])
+  } finally { await warm.dispose().catch(() => {}); await context.close() }
+})
+
+// Closing the connected tab stays a retained stop, but a same-origin
+// tab the user reopened themselves in the isolated window is adopted
+// instead of bricking every later test with TAB_CLOSED.
+test("user-reopened same-origin tab is adopted after the connected tab closes", async () => {
+  const { context, page, submissions } = await fixture({ customPicker: true, generationMs: 800 })
+  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 60_000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    const probe = (name) => ({ model: byName[name], max_tokens: 16, messages: [{ role: "user", content: "hi" }] })
+    assert.equal((await runtime.chatTurn(profile, probe("Model A"))).text, "OK")
+    await page.close()
+    await assert.rejects(runtime.chatTurn(profile, probe("Model B")), /BROWSER_SESSION_TAB_CLOSED/)
+    const reopened = await context.newPage()
+    await reopened.goto(site.url)
+    assert.equal((await runtime.chatTurn(profile, probe("Model B"))).text, "OK")
+    assert.deepEqual(submissions.map((entry) => entry.model), [0, 1])
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+
+// Owner screenshots 2026-12-14: after the first answer the Duck.ai
+// tab sits on the existing-conversation page (Reply composer, heading,
+// NO visible model picker). Strict discovery there failed every later
+// test instantly with 502 BROWSER_LAYOUT_CHANGED and zero sends; round
+// 2 was 6/6 that error. The conversation page must be a valid starting
+// state: fresh chat first, then validate/discover on the fresh page.
+test("post-answer conversation layout: 6-model round and second round all send", async () => {
+  const { context, submissions } = await fixture({ customPicker: true, conversationLayout: true, generationMs: 800 })
+  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 60_000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    for (let round = 1; round <= 2; round++) {
+      // Cold catalogue each round: discovery itself must survive
+      // starting from the post-answer conversation page.
+      runtime.catalogues.delete(profile)
+      const before = submissions.length
+      const out = new Array(CUSTOM_MODELS.length)
+      let next = 0
+      const worker = async () => {
+        while (next < CUSTOM_MODELS.length) {
+          const i = next++
+          out[i] = await runtime.chatTurn(profile,
+            { model: byName[CUSTOM_MODELS[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+            AbortSignal.timeout(60_000))
+        }
+      }
+      await Promise.all([worker(), worker(), worker(), worker()])
+      assert.deepEqual(out.map((result) => result.text), CUSTOM_MODELS.map(() => "OK"))
+      assert.equal(submissions.length - before, 6, `round ${round} every request reached the website`)
+      // Explicit model refresh on the conversation page also recovers.
+      const refreshed = await runtime.models(profile)
+      assert.equal(refreshed.size, 6)
+    }
+    assert.deepEqual(submissions.map((entry) => entry.model), [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5])
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })

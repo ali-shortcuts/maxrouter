@@ -359,6 +359,15 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
     if (await page.locator(selectors.modelOptions).filter({ visible: true }).count()) await dismissModelPicker(page, selectors)
     return
   }
+  // Preserve-check fast path: the trigger label is the selected model's
+  // name, and the caller proved that name unique in the live catalogue,
+  // so a matching label is exact identity proof without another picker
+  // open/dismiss cycle per probe. A mismatch falls through to the full
+  // checked-state verification (and conflict refusal) below.
+  if (preserveCurrent && model.labelUnique && await displayedName() === model.name) {
+    if (await page.locator(selectors.modelOptions).filter({ visible: true }).count()) await dismissModelPicker(page, selectors)
+    return
+  }
   if (preserveCurrent && selectors.modelIdAttribute === "text") throw new Error("BROWSER_CONVERSATION_CONFLICT")
   let verifyRadio = false
   let selectionFailed = false
@@ -445,7 +454,7 @@ export async function assertAnswerHistory(page, selectors, hashes, { additional 
     if (hash !== hashes[index]) throw new Error("BROWSER_CONVERSATION_CONFLICT")
   }
 }
-export async function sendChat(page, site, selectors, { prompt, signal, timeoutMs = 120_000, expectedAnswers = 0, expectedAnswerHashes, expectedModel, onSubmit }) {
+export async function sendChat(page, site, selectors, { prompt, signal, timeoutMs = 120_000, abortObserveMs = 15_000, expectedAnswers = 0, expectedAnswerHashes, expectedModel, onSubmit }) {
   signal?.throwIfAborted()
   await assertReady(page, site, selectors, { signal })
   if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
@@ -505,17 +514,36 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   // Exactly one submit. No retries or alternate provider fallback after a click.
   onSubmit?.()
   await clickUIControl(send, { stage: "send-click" })
+  // After the single submit, a host abort (model-test timeout while
+  // queued behind earlier probes) must not abandon completion
+  // observation: the turn is already dispatched, and marking it
+  // uncertain poisoned every later identical probe with
+  // BROWSER_TURN_UNCERTAIN before it reached the website (owner
+  // report 2026-12-14). Keep observing, bounded by abortObserveMs
+  // past the abort, so a generation that lands is recorded as the
+  // completed turn it is. The caller still receives its abort from
+  // the queue race; only the local state stays truthful. A turn that
+  // does not complete inside the bound still fails as a response
+  // timeout and stays uncertain, never replayed.
+  let abortAt = signal?.aborted ? Date.now() : null
+  const noteAbort = () => { abortAt ??= Date.now() }
+  signal?.addEventListener("abort", noteAbort, { once: true })
   const deadline = Date.now() + timeoutMs
   let sawBusy = false, completionCandidate = null, overCountSince = null, alertSince = null, emptySince = null, challengeSeen = false
-  while (Date.now() < deadline) {
-    signal?.throwIfAborted()
+  const observeDeadline = () => abortAt === null ? deadline : Math.min(deadline, abortAt + abortObserveMs)
+  try {
+  while (Date.now() < observeDeadline()) {
+    // Poll the flag as well as the event: an abort delivered before the
+    // listener attached, or a host signal whose event never fires, must
+    // still bound observation instead of running to the full deadline.
+    if (abortAt === null && signal?.aborted) abortAt = Date.now()
     assertSite(page, site)
     if (await hasVisibleChallenge(page)) {
       // Pause, never solve: give the human the remaining bounded window
       // to clear it in the open browser, then resume completion checks.
       challengeSeen = true
       completionCandidate = null
-      await delay(500, undefined, { signal })
+      await delay(500)
       continue
     }
     const busy = await hasActiveGeneration(page, selectors.busy)
@@ -557,10 +585,10 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
           if (!completionCandidate || completionCandidate.text !== text) completionCandidate = { text, since: Date.now(), samples: 1, terminal }
           else { completionCandidate.samples++; completionCandidate.terminal ||= terminal }
           const stableMs = Date.now() - completionCandidate.since
-          if (completionCandidate.samples < 3 || stableMs < (terminal ? 1000 : 2000)) { await delay(100, undefined, { signal }); continue }
+          if (completionCandidate.samples < 3 || stableMs < (terminal ? 1000 : 2000)) { await delay(100); continue }
           if (!terminal) {
             const composerValue = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
-            if (composerValue === null || String(composerValue).trim()) { await delay(100, undefined, { signal }); continue }
+            if (composerValue === null || String(composerValue).trim()) { await delay(100); continue }
           }
           if (await hasActiveGeneration(page, selectors.busy)) { completionCandidate = null; continue }
           // The site may expose its error in the same render that hides Stop,
@@ -580,7 +608,6 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
           const final = await withUiTimeoutStage("answer-snapshot", () => answers.evaluateAll((nodes) => ({ count: nodes.length, text: (nodes.at(-1)?.innerText || "").trim() })))
           if (final.count !== expectedAnswers + 1) { completionCandidate = null; continue }
           if (final.text !== text) { completionCandidate = null; continue }
-          signal?.throwIfAborted()
           assertSite(page, site)
           return final.text
         } else {
@@ -600,8 +627,9 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
       overCountSince ??= Date.now()
       if (Date.now() - overCountSince >= 600) throw new Error("BROWSER_AMBIGUOUS_RESPONSE: more than one answer; refusing to guess")
     } else { completionCandidate = null; overCountSince = null; emptySince = null }
-    await delay(100, undefined, { signal })
+    await delay(100)
   }
+  } finally { signal?.removeEventListener("abort", noteAbort) }
   if (challengeSeen) throw new Error(CAPTCHA_MESSAGE)
   throw new Error("BROWSER_RESPONSE_TIMEOUT: completion was not confirmed; no retry was sent")
 }

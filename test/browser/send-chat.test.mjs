@@ -275,3 +275,46 @@ test("persistent CAPTCHA after submit fails precisely, never as a fake timeout",
     .rejects.toThrow("BROWSER_CAPTCHA_REQUIRED")
   expect(state.sent).toBe(1)
 })
+
+// Owner report 2026-12-14: a host model-test timeout aborting after
+// the single submit used to abandon completion observation and mark
+// the turn uncertain, poisoning every later identical probe. The
+// dispatched turn is now observed to completion (bounded), so a
+// landed answer returns normally and is recorded as completed.
+test("abort after submit still observes the landed answer", async () => {
+  const { page, state } = mockPage({ clearOnSend: true })
+  const controller = new AbortController()
+  const pending = sendChat(page, site, SELECTORS, {
+    prompt: "hello", signal: controller.signal, timeoutMs: 10_000,
+    onSubmit: () => { state.submitted++ }
+  })
+  for (let waited = 0; state.sent === 0 && waited < 5000; waited += 10)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  expect(state.sent).toBe(1)
+  controller.abort()
+  expect(await pending).toBe("OK")
+  expect(state.submitted).toBe(1)
+})
+
+test("abort after submit with no landed answer fails bounded as response timeout", async () => {
+  const { page, state } = mockPage({ busyUntilMs: 60_000 })
+  const controller = new AbortController()
+  const started = Date.now()
+  const pending = sendChat(page, site, SELECTORS, {
+    prompt: "hello", signal: controller.signal, timeoutMs: 60_000, abortObserveMs: 400,
+    onSubmit: () => { state.submitted++ }
+  })
+  for (let waited = 0; state.sent === 0 && waited < 5000; waited += 10)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  expect(state.sent).toBe(1)
+  controller.abort()
+  // Explicit race guard: this test must fail, never hang the suite
+  // (it hung both Windows CI jobs at the 10-minute job timeout).
+  const outcome = await Promise.race([
+    pending.then(() => "resolved", (error) => String(error?.message ?? error)),
+    new Promise((resolve) => setTimeout(() => resolve("still-pending"), 10_000))
+  ])
+  expect(outcome).toContain("BROWSER_RESPONSE_TIMEOUT")
+  expect(Date.now() - started).toBeLessThan(5000)
+  expect(state.sent).toBe(1)
+})

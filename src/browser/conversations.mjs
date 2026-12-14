@@ -71,7 +71,27 @@ export class ConversationPool {
     if (key) {
       entry = managedId(key) ? this.entries.get(key) : [...this.entries.values()].find((item) => item.scope === `${agent}\0${key}`)
       if (entry && entry.agent !== agent) throw new Error("BROWSER_CONVERSATION_CONFLICT")
-      if (!entry && (managedId(key) || this.usedScopes.has(`${agent}\0${key}`))) throw new Error("BROWSER_CONVERSATION_CLOSED")
+      if (!entry && (managedId(key) || this.usedScopes.has(`${agent}\0${key}`))) {
+        // A host key (never a managed conv-* ID) reused with a fresh
+        // transcript and no assistant history is a new conversation in
+        // that session, not a reopened closed chat: allow it, subject
+        // to the uncertain-turn guard below. Continuation-shaped
+        // requests keep the closed guard.
+        if (!freshStart || managedId(key)) throw new Error("BROWSER_CONVERSATION_CLOSED")
+      }
+      if (entry && freshStart && !managedId(key)
+        && !(same(keys, entry.request) && entry.model === model)
+        && !(keys.length === entry.expected.length + 1 && same(keys.slice(0, -1), entry.expected))) {
+        // Fresh transcript under a reused host key that neither retries
+        // nor extends the old entry (model-test rounds reusing one
+        // session key across models, or a new chat in the same
+        // session): the caller retires the stale entry and starts
+        // fresh. Exact retries stay cached and continuations keep
+        // every guard; an uncertain identical submission is still
+        // never replayed.
+        if (this.uncertain.has(fingerprint)) throw new Error("BROWSER_TURN_UNCERTAIN")
+        return { stale: entry }
+      }
     } else {
       // Detached entries (superseded on the shared tab) cannot continue;
       // counting them bricks keyless follow-up after a retest.
