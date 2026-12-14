@@ -36,7 +36,6 @@ This audit records the owner-directed completion pass on the existing 6.0.1 buil
 | `docs/TESTING.md` | Record reproduced regressions and final validation without new live claims. |
 | `docs/COMPLETION-PLAN.md` | Add completed local TODOs and preserve blocked live/account/host tasks. |
 | `docs/SEVEN-SITE-COMPLETION-AUDIT.md` | This per-site root-cause, changed-file, selector, blocker, test and next-action audit. |
-| `DIAGNOSIS.md` | Correct stale six-missing-map/Persian-guide wording; explain no placeholder, custom drift, obstruction, uncertainty and external access versus installation failures. |
 | `CHANGELOG.md` | Summarize the catalogue/selection fail-closed corrections. |
 
 No dependency, version, origin, cookie-domain, anonymous-mode, API adapter or website selector changes are included. Shared DOM fixes apply to all sites that reach the reviewed runtime.

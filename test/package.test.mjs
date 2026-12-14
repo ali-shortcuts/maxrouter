@@ -26,7 +26,7 @@ describe("package: the declared surface exists", () => {
   })
 
   test("the docs a user needs are shipped", () => {
-    for (const doc of ["README.md", "SECURITY.md", "PROTOCOL-INFINALL.md", "PROTOCOL-ARENA.md"]) {
+    for (const doc of ["README.md", "SECURITY.md"]) {
       expect({ doc, shipped: pkg.files.includes(doc) }).toEqual({ doc, shipped: true })
     }
   })

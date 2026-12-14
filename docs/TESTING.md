@@ -198,7 +198,7 @@ The new shared `discoverUIModels` function checks the site's origin and editable
 
 `selectModel` now preserves explicitly checked radio options without clicking them. During runtime continuation, `preserveCurrent` refuses an external model change or an unprovable current state rather than switching it back. A full two-turn **synthetic** runtime test proves same-tab/conversation-ID reuse, only the new follow-up prompt, zero model activations, and rejection of a third turn after external model drift with no third Send. This is not live Duck.ai continuation acceptance.
 
-Local validation: typecheck, **357 unit tests / 32 files / 1556 assertions**; the focused new runtime regression passed, and the final full Chromium-suite result is recorded below. The live assistant/completion mapping and complete reply/continuation remain blocked; six production maps are still absent. See [PROTOCOL-DUCKAI.md](../PROTOCOL-DUCKAI.md) for the focused evidence/boundaries.
+Local validation: typecheck, **357 unit tests / 32 files / 1556 assertions**; the focused new runtime regression passed, and the final full Chromium-suite result is recorded below. The live assistant/completion mapping and complete reply/continuation remain blocked; six production maps are still absent.
 
 Final full validation: **49 Chromium synthetic tests passed**, alongside the 357 unit tests and typecheck above. Duck.ai live research job `148483539347` completed successfully with the evidence fields described above; that research-job success is not live chat acceptance.
 
