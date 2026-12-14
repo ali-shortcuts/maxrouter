@@ -336,7 +336,7 @@ async function setupPlugin(ctx, fn, live, options) {
           if (event?.type === "credential.switched" && event?.data?.integrationID === authID) {
             loaded = null
             void refresh().catch(() => {})
-          } else if (event?.type === "credential.updated") {
+          } else if (event?.type === "credential.updated" && event?.data?.integrationID === authID) {
             loaded = null
             void refresh().catch(() => {})
           }

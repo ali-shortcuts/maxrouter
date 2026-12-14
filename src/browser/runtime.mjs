@@ -498,7 +498,7 @@ export class BrowserRuntime {
       if (!found && !identity.key && request.messages.some((message) => message.role === "assistant")) throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
       const context = this.reuseConnectedTab ? null : await this.context(profile)
       let entry = found?.entry
-      let model
+      let model, nextPrompt
       if (entry) entry.submitted = false
       let page = entry?.page
       if (!page) {
@@ -552,14 +552,17 @@ export class BrowserRuntime {
             await assertAnswerHistory(page, this.selectors, entry.answerHashes)
           }
         }
-        const nextPrompt = found ? transcriptOf([request.messages.at(-1)]) : prompt
+        nextPrompt = found ? transcriptOf([request.messages.at(-1)]) : prompt
         browserStage = "send-and-wait"
         const text = await this.sendTurn(page, {
           prompt: nextPrompt, signal, timeoutMs: this.options.timeoutMs || 120_000,
           expectedAnswers: entry.answers, expectedAnswerHashes: [...entry.answerHashes], expectedModel: model, onSubmit: () => { entry.submitted = true }
         })
-        signal?.throwIfAborted()
+        // Record the confirmed answer before honouring a late abort:
+        // discarding it would brick the exact retry as uncertain even
+        // though the reply was actually received.
         pool.complete(entry, keys, text)
+        signal?.throwIfAborted()
         return { text, conversationId: entry.id, cached: false }
       } catch (error) {
         // Bounded structural diagnostics only; never export page content,
@@ -575,7 +578,29 @@ export class BrowserRuntime {
             pool.markUncertain(keys, { agent: identity.agent })
             await pool.retire(entry)
           } else if (entry.answers === 0) await pool.discardUnsubmitted(entry)
-          else await pool.retire(entry)
+          else if (/^BROWSER_(CONVERSATION_CONFLICT|CHAT_NOT_EMPTY|AMBIGUOUS_RESPONSE)/.test(String(error?.message || ""))) {
+            // Proven history mismatch: the tab no longer holds this
+            // conversation, so retiring is correct.
+            await pool.retire(entry)
+          }
+          // Otherwise (abort, transient overlay, model/layout hiccup
+          // before any dispatch) the established conversation and its
+          // DOM history are intact: keep entry and tab so the same
+          // continuation can succeed on retry.
+          if (!entry.submitted && page && !page.isClosed?.()) {
+            // Never leave our filled draft in the shared composer: it
+            // would brick the next fresh probe as CHAT_NOT_EMPTY.
+            // Clear only an exact match of the prompt we filled, never
+            // user-typed text.
+            await page.locator(this.selectors.composer).filter({ visible: true }).first()
+              .evaluate((node, prompt) => {
+                const value = node.isContentEditable ? node.innerText : node.value
+                if (value === prompt) {
+                  if (node.isContentEditable) node.innerText = ""
+                  else { node.value = ""; node.dispatchEvent(new Event("input", { bubbles: true })) }
+                }
+              }, nextPrompt).catch(() => {})
+          }
         } else if (!this.reuseConnectedTab) await page.close().catch(() => {})
         throw error
       } finally { signal?.removeEventListener("abort", abort) }

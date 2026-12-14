@@ -261,3 +261,14 @@ test("keyless probes never exhaust the scope guard; guard sets stay bounded", as
   expect(() => pool.find({ key: null, agent: "", model: "model", keys: messageKeys([{ role: "user", content: "uncertain 1099" }]), freshStart: true }))
     .toThrow("BROWSER_TURN_UNCERTAIN")
 })
+
+test("keyless follow-up after a retest resolves to the live entry, not detached", async () => {
+  const pool = new ConversationPool({ sharedPage: true })
+  const shared = page()
+  const firstEntry = await pool.create(shared, { key: null, agent: "", model: "model" })
+  pool.complete(firstEntry, messageKeys(first), "answer")
+  pool.detachPage(shared)
+  const second = await pool.create(shared, { key: null, agent: "", model: "model" })
+  pool.complete(second, messageKeys(first), "answer")
+  expect(pool.find({ key: null, agent: "", model: "model", keys: messageKeys(follow) }).entry).toBe(second)
+})

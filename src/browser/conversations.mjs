@@ -73,7 +73,9 @@ export class ConversationPool {
       if (entry && entry.agent !== agent) throw new Error("BROWSER_CONVERSATION_CONFLICT")
       if (!entry && (managedId(key) || this.usedScopes.has(`${agent}\0${key}`))) throw new Error("BROWSER_CONVERSATION_CLOSED")
     } else {
-      const matches = [...this.entries.values()].filter((item) => item.agent === agent && item.model === model
+      // Detached entries (superseded on the shared tab) cannot continue;
+      // counting them bricks keyless follow-up after a retest.
+      const matches = [...this.entries.values()].filter((item) => !item.detached && item.agent === agent && item.model === model
         && keys.length === item.expected.length + 1 && same(keys.slice(0, -1), item.expected))
       if (matches.length > 1) throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
       entry = matches[0]

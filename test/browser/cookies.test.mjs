@@ -7,7 +7,7 @@ const cookie = { name: "session", value: "synthetic-only", domain: ".duck.ai", p
 const parse = (rows) => parseSiteCookies(JSON.stringify(rows), siteById("duckai"))
 const plain = (text) => parseSiteCookies(text, siteById("duckai"))
 test("cookie import accepts a plain name=value paste, no JSON needed", () => {
-  expect(plain("session=synthetic-only")[0]).toEqual({ name: "session", value: "synthetic-only", domain: "duck.ai", path: "/", secure: true, httpOnly: false, sameSite: "Lax" })
+  expect(plain("session=synthetic-only")[0]).toEqual({ name: "session", value: "synthetic-only", url: "https://duck.ai/", secure: true, httpOnly: false, sameSite: "Lax" })
   expect(plain("session=synthetic-only; other=second")).toHaveLength(2)
   expect(plain("token=abc==")[0].value).toBe("abc==")
   expect(plain("session=synthetic-only\nsecond=two")).toHaveLength(2)
@@ -169,7 +169,7 @@ test("unmapped cookie setup does not solicit a file or apply an upload before th
 const pastedToken = "fixtureHeader.fixturePayload.fixtureSignature"
 test("Infinall accepts the observed refresh_token value-only paste without decoding its contents", () => {
   const rows = parseSiteCookies(`  ${pastedToken}\n`, siteById("infinall"))
-  expect(rows).toEqual([{ name: "refresh_token", value: pastedToken, domain: "app.infinall.ai", path: "/", secure: true, httpOnly: true, sameSite: "Lax" }])
+  expect(rows).toEqual([{ name: "refresh_token", value: pastedToken, url: "https://app.infinall.ai/", secure: true, httpOnly: true, sameSite: "Lax" }])
 })
 test("value-only Infinall shortcut does not guess cookie names for another website", () => {
   for (const id of ["arena", "askai", "t3-chat", "duckai", "gemma", "g4f"]) {
@@ -201,7 +201,7 @@ test("cookie import honors hostOnly scope instead of widening to subdomains", ()
 })
 test("cookie import normalizes domain case and trailing dot, rejects duplicate plain attributes", () => {
   expect(parse([{ ...cookie, domain: ".DUCK.AI" }])[0].domain).toBe(".duck.ai")
-  expect(plain("session=x; Domain=DUCK.AI.")[0].domain).toBe("duck.ai")
+  expect(plain("session=x; Domain=DUCK.AI.")[0].url).toBe("https://duck.ai/")
   expect(() => plain("session=x; Domain=accounts.GOOGLE.com")).toThrow("COOKIE_IMPORT_GOOGLE_NOT_ALLOWED")
   expect(() => plain("session=x; Domain=duck.ai; Domain=duck.ai")).toThrow("COOKIE_IMPORT_INVALID")
   expect(() => plain("session=x; Secure; Secure")).toThrow("COOKIE_IMPORT_INVALID")
@@ -228,4 +228,22 @@ test("every cookie rejection carries a precise rule for the owner's paste test",
   const ms = Date.now() + 3600_000
   expect(parseSiteCookies(JSON.stringify([{ name: "s", value: "x", domain: "arena.ai", expirationDate: ms }]), arena)[0].expires)
     .toBeCloseTo(ms / 1000, 0)
+})
+
+test("host-only scope is never widened; attribute ambiguity never mints cookies", () => {
+  const arena = siteById("arena")
+  expect(parseSiteCookies("session=x", arena)[0].url).toBe("https://arena.ai/")
+  expect(parseSiteCookies(JSON.stringify([{ name: "s", value: "x", domain: ".arena.ai" }]), arena)[0].domain).toBe(".arena.ai")
+  expect(() => parseSiteCookies(JSON.stringify([
+    { name: "s", value: "x", domain: "arena.ai" }, { name: "s", value: "y", domain: "arena.ai" }
+  ]), arena)).toThrow("COOKIE_IMPORT_INVALID")
+  expect(parseSiteCookies(JSON.stringify([
+    { name: "s", value: "x", domain: "arena.ai", hostOnly: true },
+    { name: "s", value: "y", domain: ".arena.ai", hostOnly: false }
+  ]), arena)).toHaveLength(2)
+  expect(() => parseSiteCookies("session=x; Secure=true", arena)).toThrow("COOKIE_IMPORT_INVALID")
+  expect(() => parseSiteCookies("session=x; Priority=High", arena)).toThrow("COOKIE_IMPORT_INVALID")
+  expect(() => parseSiteCookies("session=x; Expires=Wed, 01 Jan 2030 00:00:00 GMT; Max-Age=60", arena)).toThrow("COOKIE_IMPORT_INVALID")
+  expect(() => parseSiteCookies(JSON.stringify([{ name: "s", value: "x", domain: "arena.ai", expires: 1e20 }]), arena)).toThrow("COOKIE_IMPORT_INVALID")
+  expect(() => parseSiteCookies(JSON.stringify([{ name: "s", value: "x", domain: "arena.ai", expires: "2030-01-01" }]), arena)).toThrow("COOKIE_IMPORT_INVALID")
 })

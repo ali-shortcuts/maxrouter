@@ -70,7 +70,7 @@ test("bug-hunter: mutated valid cookie JSON either validates fully or codes the 
     }
     try {
       const rows = parseSiteCookies(chars.join(""), site)
-      for (const row of rows) expect((row.domain || "").replace(/^\./, "")).toBe("arena.ai")
+      for (const row of rows) expect((row.domain || new URL(row.url).hostname).replace(/^\./, "")).toBe("arena.ai")
     } catch (error) {
       expect(error.message).toMatch(/^COOKIE_IMPORT_[A-Z_]+$/)
       expect(error.message).not.toContain(MARKER)
