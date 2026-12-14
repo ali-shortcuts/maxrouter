@@ -13,7 +13,7 @@ test("cookie import accepts a plain name=value paste, no JSON needed", () => {
   expect(plain("session=synthetic-only\nsecond=two")).toHaveLength(2)
   expect(plain("session=synthetic-only; Domain=.duck.ai; Path=/; Secure; HttpOnly; SameSite=Strict")[0]).toEqual({ name: "session", value: "synthetic-only", domain: ".duck.ai", path: "/", secure: true, httpOnly: true, sameSite: "Strict" })
   expect(plain("session=synthetic-only; Max-Age=3600")[0].expires).toBeGreaterThan(Date.now() / 1000)
-  expect(() => plain("synthetic-only")).toThrow("COOKIE_IMPORT_INVALID")
+  expect(() => plain("synthetic-only")).toThrow("COOKIE_IMPORT_NAME_REQUIRED")
   expect(() => plain("session=")).toThrow("COOKIE_IMPORT_INVALID")
   expect(() => plain("session=x; WeirdFlag")).toThrow("COOKIE_IMPORT_INVALID")
   expect(() => plain("session=a; session=b")).toThrow("COOKIE_IMPORT_INVALID")
@@ -173,14 +173,17 @@ test("Infinall accepts the observed refresh_token value-only paste without decod
 })
 test("value-only Infinall shortcut does not guess cookie names for another website", () => {
   for (const id of ["arena", "askai", "t3-chat", "duckai", "gemma", "g4f"]) {
-    expect(() => parseSiteCookies(pastedToken, siteById(id))).toThrow(siteById(id).anonymous ? "COOKIE_IMPORT_INVALID" : "COOKIE_IMPORT_NAME_REQUIRED")
+    expect(() => parseSiteCookies(pastedToken, siteById(id))).toThrow("COOKIE_IMPORT_NAME_REQUIRED")
     expect(parseSiteCookies(`session=${pastedToken}`, siteById(id))[0].name).toBe("session")
   }
 })
 test("Infinall shortcut keeps explicit names, scopes, limits and malformed-text rejection", () => {
   const site = siteById("infinall")
   expect(parseSiteCookies(`another=${pastedToken}`, site)[0].name).toBe("another")
-  for (const text of ["broken-json", '"' + pastedToken + '"', `Bearer ${pastedToken}`, `${pastedToken}; Secure`, `${pastedToken}\n${pastedToken}`, "x".repeat(8193) + ".b.c"]) {
+  expect(() => parseSiteCookies("broken-json", site)).toThrow("COOKIE_IMPORT_NAME_REQUIRED")
+  expect(() => parseSiteCookies('"' + pastedToken + '"', site)).toThrow("COOKIE_IMPORT_INVALID")
+  expect(() => parseSiteCookies(`Bearer ${pastedToken}`, site)).toThrow("COOKIE_IMPORT_NAME_REQUIRED")
+  for (const text of [`${pastedToken}; Secure`, `${pastedToken}\n${pastedToken}`, "x".repeat(8193) + ".b.c"]) {
     expect(() => parseSiteCookies(text, site)).toThrow("COOKIE_IMPORT_INVALID")
   }
   expect(() => parseSiteCookies(`refresh_token=${pastedToken}; Domain=accounts.google.com`, site)).toThrow("COOKIE_IMPORT_GOOGLE_NOT_ALLOWED")
@@ -203,4 +206,26 @@ test("cookie import normalizes domain case and trailing dot, rejects duplicate p
   expect(() => plain("session=x; Domain=duck.ai; Domain=duck.ai")).toThrow("COOKIE_IMPORT_INVALID")
   expect(() => plain("session=x; Secure; Secure")).toThrow("COOKIE_IMPORT_INVALID")
   expect(() => plain("session=x; Path=/; Path=/chat")).toThrow("COOKIE_IMPORT_INVALID")
+})
+
+test("every cookie rejection carries a precise rule for the owner's paste test", () => {
+  const arena = siteById("arena")
+  const ruleOf = (text, site = arena) => {
+    try { parseSiteCookies(text, site) } catch (error) { return `${error.message}:${error.rule}:${error.rowIndex ?? "-"}` }
+    return "accepted"
+  }
+  expect(ruleOf("bare-value")).toBe("COOKIE_IMPORT_NAME_REQUIRED:missing-name:-")
+  expect(ruleOf("=value")).toContain("missing-name")
+  expect(ruleOf("session=")).toContain("empty-value")
+  expect(ruleOf("session=x; Domain=example.com")).toBe("COOKIE_IMPORT_WRONG_SITE:wrong-site:0")
+  expect(ruleOf("session=x; Domain=accounts.google.com")).toBe("COOKIE_IMPORT_GOOGLE_NOT_ALLOWED:google-domain:0")
+  expect(ruleOf(JSON.stringify([{ name: "s", value: "x", domain: "arena.ai", expires: 1 }]))).toBe("COOKIE_IMPORT_EXPIRED:expired:0")
+  expect(ruleOf(JSON.stringify([{ name: "s", value: "x", domain: "arena.ai", sameSite: "bogus" }]))).toContain("bad-samesite")
+  expect(ruleOf(JSON.stringify([{ name: "s", value: "x", domain: "arena.ai", partitioned: true }]))).toContain("partitioned-cookie")
+  expect(ruleOf(JSON.stringify([{ name: "s", value: "x", domain: "arena.ai" }, { name: "s", value: "y", domain: "arena.ai" }]))).toBe("COOKIE_IMPORT_INVALID:duplicate-cookie:1")
+  expect(ruleOf("")).toContain("empty-paste")
+  // Millisecond expiry exports are normalized to seconds, not rejected.
+  const ms = Date.now() + 3600_000
+  expect(parseSiteCookies(JSON.stringify([{ name: "s", value: "x", domain: "arena.ai", expirationDate: ms }]), arena)[0].expires)
+    .toBeCloseTo(ms / 1000, 0)
 })
