@@ -437,17 +437,9 @@ export class BrowserRuntime {
   async readModels(profile, signal) {
     signal?.throwIfAborted()
     let page
-    if (this.reuseConnectedTab) {
-      page = await this.connectedPage(profile)
-      if (recordedNavigationFailure(page) && ![...this.pool(profile).entries.values()].some((entry) => entry.page === page && !entry.detached)) {
-        // Explicit discovery after an earlier 403/429 on the connected
-        // tab: one fresh navigation, mirroring the catalogue-tab path,
-        // so a recovered site is usable instead of failing forever on
-        // the recorded code. Never navigates a tab carrying a live
-        // conversation, and never retries automatically.
-        await navigateSite(page, this.site)
-      }
-    }
+    // A recorded 403/429 on the connected tab is a retained stop: never
+    // reload it as a model probe. The user reconnects explicitly.
+    if (this.reuseConnectedTab) page = await this.connectedPage(profile)
     else {
       const context = await this.context(profile)
       page = this.cataloguePages.get(profile)
