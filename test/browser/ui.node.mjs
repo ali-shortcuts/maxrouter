@@ -30,14 +30,14 @@ const selectors = {
   composer: "#prompt", send: "#send", newChat: "#new", assistant: ".answer",
   busy: "#busy", error: "#error", modelSelect: "#models"
 }
-function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false } = {}) {
-  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout })
+function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0 } = {}) {
+  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways })
   return `<!doctype html><meta charset="utf-8">
   <button id="new">New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
   <select id="models"><option value="a">Model A</option><option value="b">Model B</option><option value="paid" disabled>Locked model</option></select>
-  <div id="busy" hidden>Generating</div><div id="error" hidden>Error</div><section id="answers"></section>
+  <div id="busy" hidden>Generating</div><div id="error" hidden>Error</div><section id="answers">${'<div class="answer">Old restored history</div>'.repeat(preExistingAnswers)}</section>
   <script>
-  document.getElementById('new').onclick=()=>{
+  document.getElementById('new').onclick=()=>{ if (${brokenNewChat}) return;
     const clear=()=>{ document.getElementById('answers').replaceChildren(); document.getElementById('prompt').value=''; };
     // Async SPA transition: from a rendered chat, the empty chat renders
     // only after a delay; from an already-empty chat it is a no-op.
@@ -69,9 +69,9 @@ const customSelectors = {
   modelTrigger: "#trigger", modelOptions: 'button[role="menuitemradio"]', modelIdAttribute: "data-testid"
 }
 const CUSTOM_MODELS = ["Model A", "Model B", "Model C", "Model D", "Model E", "Model F"]
-function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false } = {}) {
+function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false } = {}) {
   return `<!doctype html><meta charset="utf-8">
-  <button id="new">New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
+  <button id="new" ${newChatHiddenAlways ? "hidden" : ""}>New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
   <h1 id="heading" hidden>Conversation</h1>
   <button id="trigger" aria-haspopup="menu" aria-expanded="false">Model A</button>
   <div id="menu" hidden>${CUSTOM_MODELS.map((m, i) =>
@@ -94,6 +94,8 @@ function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversat
     window.recordSubmit?.({ model: current });
     document.getElementById('prompt').value = '';
     ${conversationLayout ? "trigger.hidden = true; menu.hidden = true; document.getElementById('heading').hidden = false; document.getElementById('prompt').placeholder = 'Reply...';" : ""}
+    ${newChatAfterAnswer === "hidden" ? "document.getElementById('new').hidden = true;" : ""}
+    ${newChatAfterAnswer === "duplicate" ? "document.body.append(document.getElementById('new').cloneNode(true));" : ""}
     document.getElementById('busy').hidden = false;
     const answer = document.createElement('div'); answer.className = 'answer'; answer.textContent = 'par';
     document.getElementById('answers').append(answer);
@@ -314,12 +316,41 @@ test("old answer must be cleared by new-chat control before sending", async () =
     assert.equal(submissions.length, 0)
   } finally { await context.close() }
 })
-test("a broken new-chat control cannot reuse a conversation", async () => {
-  const { context, page } = await fixture()
+test("a broken new-chat control falls back to site home and never reuses a conversation", async () => {
+  const { context, page, submissions } = await fixture()
   try {
     await page.locator("#answers").evaluate((node) => node.innerHTML = '<div class="answer">Old answer</div>')
     await page.locator("#new").evaluate((node) => node.onclick = () => {})
+    await freshChat(page, site, selectors, { settleTimeoutMs: 800 })
+    assert.equal(await page.locator(".answer").count(), 0)
+    assert.equal(submissions.length, 0)
+  } finally { await context.close() }
+})
+test("home navigation that restores history still fails closed", async () => {
+  const { context, page, submissions } = await fixture({ brokenNewChat: true, preExistingAnswers: 1 })
+  try {
     await assert.rejects(freshChat(page, site, selectors, { settleTimeoutMs: 800 }), /BROWSER_CHAT_NOT_EMPTY/)
+    assert.equal(await page.locator(".answer").count(), 1)
+    assert.equal(submissions.length, 0)
+  } finally { await context.close() }
+})
+test("freshChat never navigates away a non-site tab", async () => {
+  const { context, page } = await fixture()
+  try {
+    await page.goto("about:blank")
+    await assert.rejects(freshChat(page, site, selectors), /BROWSER_LOGIN_REQUIRED/)
+    assert.equal(page.url(), "about:blank")
+  } finally { await context.close() }
+})
+test("freshChat waits for a live generation instead of leaving it", async () => {
+  const { context, page } = await fixture()
+  try {
+    await page.locator("#answers").evaluate((node) => node.innerHTML = '<div class="answer">Generating</div>')
+    await page.locator("#busy").evaluate((node) => { node.hidden = false; setTimeout(() => { node.hidden = true }, 900) })
+    const started = Date.now()
+    await freshChat(page, site, selectors)
+    assert.ok(Date.now() - started >= 800, "must not click or navigate mid-generation")
+    assert.equal(await page.locator(".answer").count(), 0)
   } finally { await context.close() }
 })
 // Owner report 2026-12-14 (Duck.ai in Magpie): Test models answered for
@@ -1489,13 +1520,17 @@ test("terminal state must persist with stable text; a brief Stop gap cannot retu
   } finally { await context.close() }
 })
 
-test("new-chat settling catches delayed stale history instead of opening a picker on an unready view", async () => {
+test("delayed stale history after New Chat falls back to a truly empty home page", async () => {
   const { context, page, submissions } = await fixture()
   try {
     await page.locator("#new").evaluate((node) => { node.onclick = () => setTimeout(() => {
       document.getElementById("answers").innerHTML = '<div class="answer">Old restored history</div>'
     }, 150) })
-    await assert.rejects(freshChat(page, site, selectors, { settleTimeoutMs: 1500 }), /BROWSER_CHAT_NOT_EMPTY/)
+    await freshChat(page, site, selectors, { settleTimeoutMs: 1500 })
+    // The settle guard caught the restored history; the one bounded
+    // home navigation then proved a truly empty chat. No picker was
+    // opened on the unready view and nothing was sent.
+    assert.equal(await page.locator(".answer").count(), 0)
     assert.equal(submissions.length, 0)
   } finally { await context.close() }
 })
@@ -3281,4 +3316,52 @@ test("post-answer conversation layout: 6-model round and second round all send",
     }
     assert.deepEqual(submissions.map((entry) => entry.model), [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5])
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+
+// Owner evidence on v0.1.3: round 1 five of six failed, round 2 six of
+// six, always `BROWSER_LAYOUT_CHANGED: stage new-chat`, zero later sends.
+// At a wide viewport Duck.ai's conversation page has exactly one visible
+// New Chat button; in the owner's narrower plugin window the sidebar is
+// collapsed (button hidden) or a second control appears (count 2), so
+// uniqueVisible(stage "new-chat") killed every later probe. freshChat
+// must fall back to navigating the same tab to the site's own home URL
+// and then prove the fresh page empty/idle, never guessing a selector.
+async function twoModelTestRounds(fixtureOptions, modelCount = 6) {
+  const { context, submissions } = await fixture(fixtureOptions)
+  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 60_000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    const names = CUSTOM_MODELS.slice(0, modelCount)
+    for (let round = 1; round <= 2; round++) {
+      runtime.catalogues.delete(profile)
+      const before = submissions.length
+      const out = new Array(names.length)
+      let next = 0
+      const worker = async () => {
+        while (next < names.length) {
+          const i = next++
+          out[i] = await runtime.chatTurn(profile,
+            { model: byName[names[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+            AbortSignal.timeout(60_000))
+        }
+      }
+      await Promise.all([worker(), worker(), worker(), worker()])
+      assert.deepEqual(out.map((result) => result.text), names.map(() => "OK"), `round ${round} all answer`)
+      assert.equal(submissions.length - before, names.length, `round ${round} every request reached the website`)
+    }
+    assert.deepEqual(submissions.map((entry) => entry.model),
+      [...names.keys(), ...names.keys()])
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+}
+test("collapsed sidebar after answer: two 6-model rounds all send via home navigation", async () => {
+  await twoModelTestRounds({ customPicker: true, conversationLayout: true, newChatAfterAnswer: "hidden", generationMs: 300 })
+})
+test("duplicated New Chat after answer: two 6-model rounds all send via home navigation", async () => {
+  await twoModelTestRounds({ customPicker: true, conversationLayout: true, newChatAfterAnswer: "duplicate", generationMs: 300 })
+})
+test("New Chat never visible (narrow window): discovery and two rounds still send", async () => {
+  await twoModelTestRounds({ customPicker: true, conversationLayout: true, newChatHiddenAlways: true, generationMs: 300 }, 4)
 })

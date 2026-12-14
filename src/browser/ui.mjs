@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { isSitePage, requireChatMapping } from "./sites.mjs"
-import { assertNavigationAllowed } from "./navigation.mjs"
+import { assertNavigationAllowed, navigateSite } from "./navigation.mjs"
 
 export function assertSite(page, site) {
   if (!isSitePage(site, page.url())) throw new Error("BROWSER_LOGIN_REQUIRED: finish signing in on the original site")
@@ -96,15 +96,82 @@ export async function assertReady(page, site, selectors, { signal } = {}) {
   const input = await uniqueVisible(page, selectors.composer, { stage: "composer", signal })
   if (!await input.isEditable()) throw new Error("BROWSER_LOGIN_REQUIRED: composer is not editable")
   await uniqueVisible(page, selectors.send, { stage: "send", signal })
-  await uniqueVisible(page, selectors.newChat, { stage: "new-chat", signal })
+  // New Chat visibility is deliberately NOT readiness: it is responsive
+  // layout (a collapsed sidebar in a narrow plugin window hides it, a
+  // wide one may duplicate it), and requiring exactly one visible button
+  // bricked every model test after the first answer on the owner's
+  // machine (stage new-chat, zero sends, 2026-12-14). The map must still
+  // configure newChat (requireChatMapping above); freshChat uses the
+  // control when it is uniquely visible and otherwise navigates the
+  // same tab to the site's own home URL, then proves the fresh page
+  // empty and idle. Composer/send uniqueness, site, CAPTCHA and the
+  // assistant-count checks remain fail-closed.
 }
 export async function freshChat(page, site, selectors, { settleTimeoutMs = 10_000, signal } = {}) {
   signal?.throwIfAborted()
   assertSite(page, site)
-  const button = await uniqueVisible(page, selectors.newChat, { stage: "new-chat", signal })
-  await clickUIControl(button, { stage: "new-chat-click" })
+  // A recorded 403/429 is a retained stop: never reload that tab as a
+  // fresh-chat attempt. The user reconnects explicitly.
+  assertNavigationAllowed(page)
+  requireChatMapping(selectors)
+  // Never leave a live generation, by click or by navigation.
+  if (await hasActiveGeneration(page, selectors.busy)) await waitForIdle(page, selectors.busy, { signal })
+  signal?.throwIfAborted()
+  let button = null
+  try {
+    // Short settle: a transient remount may still resolve to one
+    // button, but waiting the full window per probe only burns the
+    // host's per-probe timeout, and the navigation fallback below is
+    // equally correct when the button never becomes unique.
+    button = await uniqueVisible(page, selectors.newChat, { stage: "new-chat", settleMs: 600, signal })
+  } catch (error) {
+    // Missing or duplicated New Chat is responsive layout, not proof the
+    // map is wrong: collapsed sidebar (count 0) or a second control in a
+    // wide window (count 2) bricked every later model test with stage
+    // new-chat and zero sends (owner, v0.1.3). Fall through to the
+    // same-tab home navigation below instead of guessing a selector.
+    // Aborts and every other error still propagate.
+    if (!String(error?.message || "").startsWith("BROWSER_LAYOUT_CHANGED: new-chat")) throw error
+  }
+  if (button) {
+    try {
+      await clickUIControl(button, { stage: "new-chat-click" })
+      await withUiTimeoutStage("composer-visible", () => page.locator(selectors.composer).filter({ visible: true }).waitFor({ state: "visible", timeout: 15_000 }))
+      await assertReady(page, site, selectors, { signal })
+      await waitEmptyChat(page, site, selectors, { settleTimeoutMs, signal })
+      return
+    } catch (error) {
+      // One bounded fallback: a click that did not produce a usable
+      // empty chat (stale history restored, composer never rendered,
+      // layout shifted under the click) may still reach a fresh chat by
+      // navigating home. CAPTCHA, login, busy, site errors and aborts
+      // are never navigated around; an obstructed click (consent or
+      // payment overlay) is not bypassed either.
+      const message = String(error?.message || "")
+      const recoverable = message.startsWith("BROWSER_CHAT_NOT_EMPTY")
+        || message.startsWith("BROWSER_LAYOUT_CHANGED")
+        || message === "BROWSER_UI_TIMEOUT: composer-visible"
+      if (!recoverable) throw error
+    }
+  }
+  // Navigation fallback, once, same tab only: assertSite above proved
+  // the tab is on this site (never navigate away a user's non-site tab),
+  // navigateSite resolves the target through the closed site allowlist
+  // (same-origin home URL, e.g. duck.ai/ or gemmaai.online/chat) and
+  // preserves 403/429/401 as precise stops. The resulting page must
+  // still pass readiness and the empty-idle settle proof; a home page
+  // that restores history or does not match the map fails closed.
+  signal?.throwIfAborted()
+  assertSite(page, site)
+  assertNavigationAllowed(page)
+  if (await hasActiveGeneration(page, selectors.busy)) await waitForIdle(page, selectors.busy, { signal })
+  signal?.throwIfAborted()
+  await navigateSite(page, site)
   await withUiTimeoutStage("composer-visible", () => page.locator(selectors.composer).filter({ visible: true }).waitFor({ state: "visible", timeout: 15_000 }))
   await assertReady(page, site, selectors, { signal })
+  await waitEmptyChat(page, site, selectors, { settleTimeoutMs, signal })
+}
+async function waitEmptyChat(page, site, selectors, { settleTimeoutMs, signal }) {
   // A SPA route/render transition can keep the previous chat rendered
   // briefly after the New Chat click. Reading the DOM once, instantly,
   // made every model test after the first fail in ~50 ms with
