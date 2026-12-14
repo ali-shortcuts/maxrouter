@@ -202,3 +202,45 @@ test("shared-page idle expiry retires metadata without closing the connected pag
   expect(shared.closed).toBe(false)
   expect(() => pool.find(identity(first, entry.id))).toThrow("BROWSER_CONVERSATION_CLOSED")
 })
+
+// Owner report 2026-12-14: pressing host "Test models" again failed every
+// model instantly. A keyless request with no assistant history is a fresh
+// start (model-test probe / retest): duplicate/closed initial-request
+// guards must not brick it. The runtime opts in explicitly; the strict
+// default, keyed semantics, continuation guards and the uncertain-turn
+// guard are unchanged.
+test("keyless fresh-start repeat starts a new conversation; strict default still requires an ID", async () => {
+  const pool = new ConversationPool({ sharedPage: true })
+  const shared = page()
+  const probe = { ...identity(first, null), freshStart: true }
+  expect(pool.find(probe)).toBeNull()
+  const entry = await pool.create(shared, probe)
+  pool.complete(entry, messageKeys(first), "answer")
+  // Retest of the same model with the same probe: fresh start, not bricked.
+  expect(pool.find(probe)).toBeNull()
+  // Without the explicit fresh-start opt-in the strict guard remains.
+  expect(() => pool.find(identity(first, null))).toThrow("BROWSER_CONVERSATION_ID_REQUIRED")
+  // A fresh start never replays an uncertain identical submission.
+  pool.markUncertain(messageKeys(first))
+  expect(() => pool.find(probe)).toThrow("BROWSER_TURN_UNCERTAIN")
+})
+test("keyless fresh-start repeat after retirement is not bricked by the closed guard", async () => {
+  const pool = new ConversationPool({ sharedPage: true })
+  const shared = page()
+  const probe = { ...identity(first, null), freshStart: true }
+  const entry = await pool.create(shared, probe)
+  pool.complete(entry, messageKeys(first), "answer")
+  await pool.retire(entry)
+  expect(pool.find(probe)).toBeNull()
+  expect(() => pool.find(identity(first, null))).toThrow("BROWSER_CONVERSATION_CLOSED")
+  // Continuation-shaped requests keep every guard, fresh flag or not:
+  // the runtime only sets freshStart when no assistant history exists.
+  expect(() => pool.find(identity(follow, entry.id))).toThrow("BROWSER_CONVERSATION_CLOSED")
+})
+test("freshStart is never honoured for a keyed request", async () => {
+  const pool = new ConversationPool()
+  const entry = await completed(pool, "host-session")
+  // Exact keyed retry still returns the cached reply, not a new chat.
+  expect(pool.find({ ...identity(first, "host-session"), freshStart: true }).cached).toBe(true)
+  expect(pool.find({ ...identity(follow, "host-session"), freshStart: true }).entry.id).toBe(entry.id)
+})

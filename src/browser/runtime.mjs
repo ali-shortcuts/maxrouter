@@ -2,7 +2,7 @@ import { chromium } from "playwright-core"
 import { siteById, selectorMap, requireChatMapping, manualGoogleStatus } from "./sites.mjs"
 import { navigateSite, navigationFailureCode, navigationFailureMessage, recordedNavigationFailure } from "./navigation.mjs"
 import { newProfileId, profilePath, validProfileId, removeProfile } from "./profiles.mjs"
-import { assertReady, freshChat, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, hasActiveGeneration, observeAuthenticatedSession, describeSessionObservation } from "./ui.mjs"
+import { assertReady, freshChat, waitForIdle, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, observeAuthenticatedSession, describeSessionObservation } from "./ui.mjs"
 import { confirmationPage } from "./confirmation.mjs"
 import { createSiteCookieImporter, parseSiteCookies } from "./cookies.mjs"
 import { ConversationPool, messageKeys, validConversationKey } from "./conversations.mjs"
@@ -478,6 +478,11 @@ export class BrowserRuntime {
     // still rejected above because they change what is sent, not
     // only how the site samples it.
     const identity = { key: scope.key ?? request.conversation_id ?? null, agent: scope.agent ?? "", model: request.model, keys }
+    // Keyless + no assistant history = fresh start (host model-test
+    // probes, including retests). See ConversationPool.find: duplicate/
+    // closed initial-request guards do not brick fresh starts, while
+    // uncertain submissions are still never replayed.
+    identity.freshStart = identity.key === null && !request.messages.some((message) => message.role === "assistant")
     if (identity.key !== null && !validConversationKey(identity.key) || identity.agent && !/^[a-f0-9]{64}$/.test(identity.agent)) throw new Error("BROWSER_INVALID_CONVERSATION")
     return this.serial(profile, async () => {
       const pool = this.pool(profile)
@@ -507,8 +512,12 @@ export class BrowserRuntime {
         signal?.throwIfAborted()
         if (!entry) {
           if (this.reuseConnectedTab) {
-            // Never clear another live/uncertain generation to run a probe.
-            if (await hasActiveGeneration(page, this.selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
+            // Await natural idle between sends: a queued probe must not
+            // fail instantly because the previous turn is still
+            // finishing on the website, and a live generation is never
+            // cleared to run a probe. Bounded; still-busy fails precise.
+            browserStage = "await-idle"
+            await waitForIdle(page, this.selectors.busy, { signal })
             // A cancelled request must not clear the connected tab.
             signal?.throwIfAborted()
             pool.detachPage(page)

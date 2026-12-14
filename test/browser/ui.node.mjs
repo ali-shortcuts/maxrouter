@@ -30,13 +30,18 @@ const selectors = {
   composer: "#prompt", send: "#send", newChat: "#new", assistant: ".answer",
   busy: "#busy", error: "#error", modelSelect: "#models"
 }
-function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false } = {}) {
+function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350 } = {}) {
   return `<!doctype html><meta charset="utf-8">
   <button id="new">New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
   <select id="models"><option value="a">Model A</option><option value="b">Model B</option><option value="paid" disabled>Locked model</option></select>
   <div id="busy" hidden>Generating</div><div id="error" hidden>Error</div><section id="answers"></section>
   <script>
-  document.getElementById('new').onclick=()=>{ document.getElementById('answers').replaceChildren(); document.getElementById('prompt').value=''; };
+  document.getElementById('new').onclick=()=>{
+    const clear=()=>{ document.getElementById('answers').replaceChildren(); document.getElementById('prompt').value=''; };
+    // Async SPA transition: from a rendered chat, the empty chat renders
+    // only after a delay; from an already-empty chat it is a no-op.
+    if (${asyncNewChatMs} > 0 && document.querySelectorAll('.answer').length) setTimeout(clear, ${asyncNewChatMs}); else clear();
+  };
   if (${resetModelOnSelect}) document.getElementById('models').onchange=()=>{document.getElementById('models').value='a'};
   document.getElementById('prompt').addEventListener('input',()=>{
     if (${resetModelOnInput} || ${resetModelOnFollowup} && document.querySelectorAll('.answer').length) document.getElementById('models').value='a';
@@ -51,7 +56,7 @@ function html({ neverDone = false, siteError = false, ambiguous = false, resetMo
       if (${ambiguous}) { const duplicate=answer.cloneNode(true); document.getElementById('answers').append(duplicate); }
       if (${siteError}) document.getElementById('error').hidden=false;
       if (!${neverDone}) document.getElementById('busy').hidden=true;
-    },350);
+    },${generationMs});
   };
   </script>`
 }
@@ -273,8 +278,115 @@ test("a broken new-chat control cannot reuse a conversation", async () => {
   try {
     await page.locator("#answers").evaluate((node) => node.innerHTML = '<div class="answer">Old answer</div>')
     await page.locator("#new").evaluate((node) => node.onclick = () => {})
-    await assert.rejects(freshChat(page, site, selectors), /BROWSER_CHAT_NOT_EMPTY/)
+    await assert.rejects(freshChat(page, site, selectors, { settleTimeoutMs: 800 }), /BROWSER_CHAT_NOT_EMPTY/)
   } finally { await context.close() }
+})
+// Owner report 2026-12-14 (Duck.ai in Magpie): Test models answered for
+// the first model, then every later test failed in ~50 ms without
+// reaching the website. freshChat read the DOM once, instantly, after
+// the New Chat click; a SPA transition that keeps the previous chat
+// rendered briefly therefore threw BROWSER_CHAT_NOT_EMPTY. It must wait,
+// bounded, for the empty idle chat to render and hold.
+test("freshChat waits out an async SPA new-chat transition", async () => {
+  const { context, page, submissions } = await fixture({ asyncNewChatMs: 700 })
+  try {
+    await freshChat(page, site, selectors)
+    assert.equal(await sendChat(page, site, selectors, { prompt: "hi", timeoutMs: 5000 }), "Fixture answer")
+    assert.equal(await page.locator(".answer").count(), 1)
+    await freshChat(page, site, selectors)
+    assert.equal(await page.locator(".answer").count(), 0)
+    assert.equal(await sendChat(page, site, selectors, { prompt: "hi", timeoutMs: 5000 }), "Fixture answer")
+    assert.equal(submissions.length, 2)
+  } finally { await context.close() }
+})
+test("rapid model-test sequence completes model by model in one tab, including a retest and a concurrent burst", async () => {
+  const { context, page, submissions } = await fixture({ asyncNewChatMs: 700 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 15000 })
+  runtime.context = async () => context // Only the test injects a real local fixture browser.
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    // Magpie "Test models" shape: same tiny probe per model, no
+    // conversation ID, max_tokens sent on the probe.
+    const probe = (model) => ({ model, max_tokens: 16, messages: [{ role: "user", content: "hi" }] })
+    for (const name of ["Model A", "Model B", "Model A"]) {
+      const result = await runtime.chatTurn(profile, probe(byName[name]))
+      assert.equal(result.text, "Fixture answer")
+    }
+    const burst = await Promise.all([
+      runtime.chatTurn(profile, probe(byName["Model A"])),
+      runtime.chatTurn(profile, probe(byName["Model B"]))
+    ])
+    assert.deepEqual(burst.map((result) => result.text), ["Fixture answer", "Fixture answer"])
+    // Exact model per Send, in order, all on the original connected tab.
+    assert.deepEqual(submissions.map((entry) => entry.model), ["a", "b", "a", "a", "b"])
+    assert.equal(context.pages().length, 1)
+    assert.equal(context.pages()[0], page)
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+test("a probe arriving while generation is in flight waits for idle and completes after it", async () => {
+  const { context, submissions } = await fixture({ generationMs: 2500 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    const started = Date.now()
+    const [first, second] = await Promise.all([
+      runtime.chatTurn(profile, { model: byName["Model A"], messages: [{ role: "user", content: "first" }] }),
+      runtime.chatTurn(profile, { model: byName["Model B"], messages: [{ role: "user", content: "second" }] })
+    ])
+    assert.equal(first.text, "Fixture answer")
+    assert.equal(second.text, "Fixture answer")
+    assert.deepEqual(submissions.map((entry) => entry.model), ["a", "b"])
+    assert.ok(Date.now() - started >= 2500, "second probe must not submit before the first generation finishes")
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+test("host abort mid-generation: next probe waits for natural idle, uncertain probe is never replayed", async () => {
+  const { context, submissions } = await fixture({ generationMs: 2500 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  const controller = new AbortController()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    const pending = runtime.chatTurn(profile, { model: byName["Model A"], messages: [{ role: "user", content: "hi" }] }, controller.signal)
+    for (let waited = 0; submissions.length === 0 && waited < 10_000; waited += 25) {
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    assert.equal(submissions.length, 1)
+    controller.abort()
+    await assert.rejects(pending, { name: "AbortError" })
+    // The website generation was not cleared; the next probe waits for
+    // natural idle, then completes. The aborted probe itself stays
+    // uncertain and an identical repeat is refused, never replayed.
+    const next = await runtime.chatTurn(profile, { model: byName["Model B"], messages: [{ role: "user", content: "different" }] })
+    assert.equal(next.text, "Fixture answer")
+    await assert.rejects(
+      runtime.chatTurn(profile, { model: byName["Model A"], messages: [{ role: "user", content: "hi" }] }),
+      /BROWSER_TURN_UNCERTAIN/)
+    assert.deepEqual(submissions.map((entry) => entry.model), ["a", "b"])
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+test("tab closed mid-sequence fails precisely, opens no replacement, and sends nothing more", async () => {
+  const { context, page, submissions } = await fixture({ asyncNewChatMs: 300 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 15000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    const probe = (model) => ({ model, max_tokens: 16, messages: [{ role: "user", content: "hi" }] })
+    assert.equal((await runtime.chatTurn(profile, probe(byName["Model A"]))).text, "Fixture answer")
+    await page.close()
+    await assert.rejects(runtime.chatTurn(profile, probe(byName["Model B"])), /BROWSER_SESSION_TAB_CLOSED/)
+    await assert.rejects(runtime.chatTurn(profile, probe(byName["Model A"])), /BROWSER_SESSION_TAB_CLOSED/)
+    assert.equal(submissions.length, 1)
+    assert.equal(context.pages().length, 0, "plugin must not open a replacement tab")
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
 test("abort stops waiting and never sends another message", async () => {
   const { context, page, submissions } = await fixture({ neverDone: true })
@@ -1343,7 +1455,7 @@ test("new-chat settling catches delayed stale history instead of opening a picke
     await page.locator("#new").evaluate((node) => { node.onclick = () => setTimeout(() => {
       document.getElementById("answers").innerHTML = '<div class="answer">Old restored history</div>'
     }, 150) })
-    await assert.rejects(freshChat(page, site, selectors), /BROWSER_CHAT_NOT_EMPTY/)
+    await assert.rejects(freshChat(page, site, selectors, { settleTimeoutMs: 1500 }), /BROWSER_CHAT_NOT_EMPTY/)
     assert.equal(submissions.length, 0)
   } finally { await context.close() }
 })
