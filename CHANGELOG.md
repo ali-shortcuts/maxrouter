@@ -6,6 +6,10 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-14
+
+- Fix multi-model testing in one connected tab (owner report: first model answers, the rest fail instantly). `freshChat` now waits (bounded, observation only) for the empty idle chat to actually render after New Chat instead of reading the DOM once and failing on the still-rendered previous answer (`BROWSER_CHAT_NOT_EMPTY` in ~45 ms). A queued probe waits for natural idle (bounded) instead of an instant busy verdict; a live generation is never cleared or stopped. A request with no conversation ID and no assistant history (a model-test probe or retest) begins a new conversation instead of being bricked by duplicate/closed initial-request guards, so pressing Test again works; keyed continuation, ambiguous-branch and uncertain-turn guards are unchanged, and uncertain turns are never replayed. Regression coverage: rapid sequential and concurrent-burst model tests completing in order on one tab, probe during generation, host abort mid-generation, tab closed mid-sequence. Fixture evidence only; live multi-model sequencing on Duck.ai/Gemma still needs live proof (this build VM's Chromium cannot tunnel to the sites; zero live sends were made).
+
 ## [0.1.0] - 2026-12-14
 
 - Version restarted at 0.1.0 at the owner's request. The plugin, the seven sites and all behaviour are exactly as in 6.1.0; only the version number changed. Earlier 2.x–6.x entries below are the project's history under the old numbering. Future fixes bump from 0.1.0 (0.1.1, 0.2.0, …) so host update checks see each merged upgrade.
