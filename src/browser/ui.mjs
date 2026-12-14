@@ -77,26 +77,57 @@ export async function assertReady(page, site, selectors) {
   await uniqueVisible(page, selectors.send)
   await uniqueVisible(page, selectors.newChat)
 }
-export async function freshChat(page, site, selectors) {
+export async function freshChat(page, site, selectors, { settleTimeoutMs = 10_000 } = {}) {
   assertSite(page, site)
   const button = await uniqueVisible(page, selectors.newChat)
   await clickUIControl(button, { stage: "new-chat-click" })
   await withUiTimeoutStage("composer-visible", () => page.locator(selectors.composer).filter({ visible: true }).waitFor({ state: "visible", timeout: 15_000 }))
   await assertReady(page, site, selectors)
-  // A SPA may reset/re-render its model picker just after New Chat returns.
-  // Observe the empty composer/history across a short settling window before
-  // interacting with the next control. This is not a retry or a navigation.
-  const settledAt = Date.now() + 400
-  do {
+  // A SPA route/render transition can keep the previous chat rendered
+  // briefly after the New Chat click. Reading the DOM once, instantly,
+  // made every model test after the first fail in ~50 ms with
+  // BROWSER_CHAT_NOT_EMPTY before reaching the website (owner report,
+  // Duck.ai in Magpie, 2026-12-14: first model answered, the rest
+  // never sent). Wait, bounded, for the empty idle chat to actually
+  // render, then require it to hold across a short stability window so
+  // a late render cannot wipe the next send. Observation only: no
+  // second click, no navigation, no retry. A chat that never empties
+  // still fails closed with the precise state.
+  const deadline = Date.now() + settleTimeoutMs
+  let stableSince = null
+  for (;;) {
     assertSite(page, site)
     const input = await uniqueVisible(page, selectors.composer)
     const value = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value)
-    if (value || await page.locator(selectors.assistant).filter({ visible: true }).count()) {
-      throw new Error("BROWSER_CHAT_NOT_EMPTY: refusing to append to an existing conversation")
+    const answers = await page.locator(selectors.assistant).filter({ visible: true }).count()
+    const busy = await hasActiveGeneration(page, selectors.busy)
+    if (!value && !answers && !busy) {
+      stableSince ??= Date.now()
+      if (Date.now() - stableSince >= 400) return
+    } else {
+      stableSince = null
+      if (Date.now() >= deadline) {
+        if (busy && !answers && !value) throw new Error("BROWSER_CONVERSATION_BUSY")
+        throw new Error("BROWSER_CHAT_NOT_EMPTY: refusing to append to an existing conversation")
+      }
     }
-    if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
     await delay(100)
-  } while (Date.now() < settledAt)
+  }
+}
+// Bounded observation only: never click Stop or clear a live generation.
+// A queued probe can arrive while the previous turn is still finishing
+// on the website (the host aborted its HTTP request, or Stop detach lags
+// completion detection). Waiting for natural idle lets a model-test
+// sequence proceed model by model; a generation that outlives the bound
+// still fails BROWSER_CONVERSATION_BUSY without being disturbed.
+export async function waitForIdle(page, selector, { timeoutMs = 15_000, signal } = {}) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    signal?.throwIfAborted()
+    if (!await hasActiveGeneration(page, selector)) return
+    if (Date.now() >= deadline) throw new Error("BROWSER_CONVERSATION_BUSY")
+    await delay(150, undefined, { signal })
+  }
 }
 const modelId = (value) => `ui-${createHash("sha256").update(value).digest("hex").slice(0, 32)}`
 async function openModelPicker(page, selectors) {

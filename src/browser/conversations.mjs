@@ -45,9 +45,19 @@ export class ConversationPool {
   detachPage(page) {
     if (this.sharedPage) for (const entry of this.entries.values()) if (entry.page === page) entry.detached = true
   }
-  find({ key = null, agent = "", model, keys }) {
+  find({ key = null, agent = "", model, keys, freshStart = false }) {
     const fingerprint = requestFingerprint(keys, agent)
-    if (!key && this.closedRequests.has(this.closedFingerprint(keys, agent, model))) throw new Error("BROWSER_CONVERSATION_CLOSED")
+    // A keyless request with no assistant history is a fresh start (for
+    // example a host model-test probe, including pressing Test again):
+    // there is no conversation to continue or history to lose, so the
+    // duplicate/closed initial-request guards below must not brick it
+    // for the runtime's lifetime. The runtime opts in explicitly;
+    // direct callers keep the strict default. Keyed requests and
+    // continuation-shaped requests (assistant history present) keep
+    // every guard, and an uncertain identical submission is still
+    // never replayed, fresh start or not.
+    const fresh = freshStart && !key
+    if (!key && !fresh && this.closedRequests.has(this.closedFingerprint(keys, agent, model))) throw new Error("BROWSER_CONVERSATION_CLOSED")
     let entry
     if (key) {
       entry = managedId(key) ? this.entries.get(key) : [...this.entries.values()].find((item) => item.scope === `${agent}\0${key}`)
@@ -58,7 +68,7 @@ export class ConversationPool {
         && keys.length === item.expected.length + 1 && same(keys.slice(0, -1), item.expected))
       if (matches.length > 1) throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
       entry = matches[0]
-      if (!entry && [...this.entries.values()].some((item) => item.agent === agent && (!this.sharedPage || item.model === model) && same(keys, item.request))) throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
+      if (!entry && !fresh && [...this.entries.values()].some((item) => item.agent === agent && (!this.sharedPage || item.model === model) && same(keys, item.request))) throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
     }
     if (!entry) {
       // Changing a host key or model is not permission to replay an uncertain
