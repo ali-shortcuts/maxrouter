@@ -52,7 +52,7 @@ test("matrix: cookie shapes x sites x mutations", () => {
           expect(rows.length).toBeGreaterThan(0)
           for (const row of rows) {
             const domain = (row.domain || new URL(row.url).hostname).replace(/^\./, "")
-            expect(domain.endsWith("google.com")).toBe(false)
+            expect(domain === "google.com" || domain.endsWith(".google.com")).toBe(false)
           }
         } catch (error) {
           expect(error.message).toMatch(/^COOKIE_IMPORT_[A-Z_]+$/)
