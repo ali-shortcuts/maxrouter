@@ -6,6 +6,10 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-14
+
+- Version restarted at 0.1.0 at the owner's request. The plugin, the seven sites and all behaviour are exactly as in 6.1.0; only the version number changed. Earlier 2.x–6.x entries below are the project's history under the old numbering. Future fixes bump from 0.1.0 (0.1.1, 0.2.0, …) so host update checks see each merged upgrade.
+
 ## [6.1.0] - 2026-12-13
 
 - Remove the pre-browser-bridge legacy stack that still shipped in the tarball and was publicly exported as `_internal`: direct-HTTP transport, Arena/Infinall session codecs, SSE protocol parsers, tool-call emulation, quota/cache helpers, plaintext and encrypted credential vaults, the API prober, the everyday-browser opener, the model registry and the `./gateway` export. It contradicted the mandatory browser-only policy and was a working transport escape hatch. The policy invariant scan now covers all shipped source and entry points, not only `src/browser/`. Breaking: `_internal` and `opencode-multiverse-auth/gateway` are gone; `opencode-multiverse-auth/config` is now exported with types.
