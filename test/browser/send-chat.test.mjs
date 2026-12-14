@@ -306,8 +306,15 @@ test("abort after submit with no landed answer fails bounded as response timeout
   })
   for (let waited = 0; state.sent === 0 && waited < 5000; waited += 10)
     await new Promise((resolve) => setTimeout(resolve, 10))
+  expect(state.sent).toBe(1)
   controller.abort()
-  await expect(pending).rejects.toThrow("BROWSER_RESPONSE_TIMEOUT")
+  // Explicit race guard: this test must fail, never hang the suite
+  // (it hung both Windows CI jobs at the 10-minute job timeout).
+  const outcome = await Promise.race([
+    pending.then(() => "resolved", (error) => String(error?.message ?? error)),
+    new Promise((resolve) => setTimeout(() => resolve("still-pending"), 10_000))
+  ])
+  expect(outcome).toContain("BROWSER_RESPONSE_TIMEOUT")
   expect(Date.now() - started).toBeLessThan(5000)
   expect(state.sent).toBe(1)
 })

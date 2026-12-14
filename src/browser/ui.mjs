@@ -533,6 +533,10 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   const observeDeadline = () => abortAt === null ? deadline : Math.min(deadline, abortAt + abortObserveMs)
   try {
   while (Date.now() < observeDeadline()) {
+    // Poll the flag as well as the event: an abort delivered before the
+    // listener attached, or a host signal whose event never fires, must
+    // still bound observation instead of running to the full deadline.
+    if (abortAt === null && signal?.aborted) abortAt = Date.now()
     assertSite(page, site)
     if (await hasVisibleChallenge(page)) {
       // Pause, never solve: give the human the remaining bounded window
