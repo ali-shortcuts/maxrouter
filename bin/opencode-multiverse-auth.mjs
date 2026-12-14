@@ -22,8 +22,9 @@ if (command === "doctor" && (!siteId || siteId === "--json" && rest.length === 0
   try {
     await removeProfile(siteId, rest[0])
     console.log("Browser profile deleted. Also remove the connection from Magpie/OpenCode. This does not revoke the website's server-side session.")
-  } catch {
-    console.error("PROFILE_DELETE_FAILED: verify site/profile ID and close the browser first.")
+  } catch (error) {
+    const code = /^[A-Z][A-Z0-9_]+$/.test(String(error?.message || "").split(":")[0]) ? String(error.message).split(":")[0] : "PROFILE_DELETE_FAILED"
+    console.error(`${code}: verify site/profile ID and close the browser first.`)
     process.exitCode = 1
   }
 } else {
