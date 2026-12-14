@@ -176,7 +176,7 @@ export async function discoverUIModels(page, site, selectors, { signal } = {}) {
     // cover that slow population. A load that never populates still fails
     // closed with BROWSER_CATALOGUE_UNAVAILABLE.
     const deadline = Date.now() + 30_000
-    const readRows = async () => select.isEnabled() && await select.getAttribute("aria-busy") !== "true"
+    const readRows = async () => await select.isEnabled() && await select.getAttribute("aria-busy") !== "true"
       ? select.locator("option").evaluateAll((options) => options
         .filter((option) => !option.disabled && !option.hidden && !option.closest("optgroup[disabled]") && option.value)
         .map((option) => ({ value: option.value, name: option.label || option.textContent })))
@@ -525,10 +525,10 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
           // A generation too fast to ever render Stop is corroborated
           // instead by the new answer element + 2 s stability + a cleared
           // composer; the count guard still excludes stale text.
-          if (!completionCandidate || completionCandidate.text !== text) completionCandidate = { text, since: Date.now(), samples: 1 }
-          else completionCandidate.samples++
-          const stableMs = Date.now() - completionCandidate.since
           const terminal = sawBusy || explicitlyDone
+          if (!completionCandidate || completionCandidate.text !== text) completionCandidate = { text, since: Date.now(), samples: 1, terminal }
+          else { completionCandidate.samples++; completionCandidate.terminal ||= terminal }
+          const stableMs = Date.now() - completionCandidate.since
           if (completionCandidate.samples < 3 || stableMs < (terminal ? 1000 : 2000)) { await delay(100, undefined, { signal }); continue }
           if (!terminal) {
             const composerValue = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
@@ -544,7 +544,8 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
           // that validation. Never cache the earlier candidate without a fresh
           // terminal check and one atomic count/text snapshot afterwards.
           if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR: inspect the website; no retry was sent")
-          if (await hasActiveGeneration(page, selectors.busy)) {
+          if (await hasActiveGeneration(page, selectors.busy)
+            || completionCandidate.terminal && !sawBusy && (!selectors.done || !await answer.locator(selectors.done).filter({ visible: true }).count())) {
             completionCandidate = null
             continue
           }
