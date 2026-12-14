@@ -1,6 +1,6 @@
 # Browser connections, agents and stable conversations
 
-Version 6.0.1 is experimental. These are implemented contracts, not proof that every live site works. Read [READINESS.md](READINESS.md) for the seven-site matrix.
+The 0.1.x line is experimental. These are implemented contracts, not proof that every live site works. Read [READINESS.md](READINESS.md) for the seven-site matrix.
 
 ## Two connection methods per site
 

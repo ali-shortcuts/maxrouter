@@ -1,0 +1,131 @@
+// End-to-end host-path contract: Magpie/OpenCode agent -> provider hook ->
+// request validation -> conversation routing -> (browser hop stubbed at
+// BrowserRuntime.chatTurn, the exact seam the real browser send sits
+// behind) -> response shaping back to the host. Every hop's failure must
+// surface as a precise code + status + next-step guidance; tool calling
+// is refused honestly, never emulated. Real-browser hops are proven by
+// the Chromium fixture suite (npm run test:browser), not here.
+import { test, expect } from "bun:test"
+import { defineBrowserProvider } from "../../src/browser/provider.mjs"
+import { BrowserRuntime } from "../../src/browser/runtime.mjs"
+import { newProfileId } from "../../src/browser/profiles.mjs"
+
+const url = "https://multiverse-browser.invalid/v1/chat/completions"
+async function loaderFor(siteId = "duckai", auth = true) {
+  const hooks = await defineBrowserProvider(siteId)({})
+  const loader = await hooks.auth.loader(async () =>
+    auth ? { type: "oauth", access: newProfileId(), refresh: `browser:${siteId}` } : null)
+  return { hooks, loader }
+}
+const post = (loader, body, init = {}) =>
+  loader.fetch(url, { method: "POST", body: JSON.stringify(body), ...init })
+const okBody = { model: "current", messages: [{ role: "user", content: "hi" }] }
+
+test("e2e: agent request returns OpenAI shape with conversation id, stream and non-stream", async () => {
+  const original = BrowserRuntime.prototype.chatTurn
+  let seen
+  BrowserRuntime.prototype.chatTurn = async (profile, request, signal, scope) => {
+    seen = { profile, request, scope }
+    return { text: "OK", conversationId: "conv-abc", cached: false }
+  }
+  const { hooks, loader } = await loaderFor()
+  try {
+    const response = await post(loader, okBody)
+    expect(response.status).toBe(200)
+    expect(response.headers.get("x-multiverse-conversation-id")).toBe("conv-abc")
+    const payload = await response.json()
+    expect(payload.choices[0].message.content).toBe("OK")
+    expect(payload.model).toBe("current")
+    expect(seen.request.messages[0].content).toBe("hi")
+    const streamed = await post(loader, { ...okBody, stream: true })
+    expect(streamed.headers.get("content-type")).toContain("text/event-stream")
+    expect(await streamed.text()).toContain("data: [DONE]")
+  } finally { BrowserRuntime.prototype.chatTurn = original; await hooks.dispose() }
+})
+
+test("e2e: every validation hop fails precisely before any browser dispatch", async () => {
+  // Real chatTurn (no stub): validation errors must fire before a browser
+  // is launched, so these run offline and dispatch nothing.
+  const { hooks, loader } = await loaderFor()
+  try {
+    const cases = [
+      [{ ...okBody, tools: [{ type: "function" }] }, "BROWSER_TEXT_ONLY", 400],
+      [{ ...okBody, tool_choice: "auto" }, "BROWSER_TEXT_ONLY", 400],
+      [{ model: "current", messages: [] }, "INVALID_MESSAGES", 400],
+      [{ model: "current", messages: [{ role: "assistant", content: "x" }] }, "BROWSER_USER_TURN_REQUIRED", 502],
+      [{ messages: okBody.messages }, "BROWSER_MODEL_REQUIRED", 502],
+      [{ ...okBody, n: 2 }, "BROWSER_SINGLE_RESPONSE_ONLY", 502],
+      [{ ...okBody, messages: [{ role: "user", content: [{ type: "image_url", image_url: {} }] }] }, "BROWSER_TEXT_ONLY", 400]
+    ]
+    for (const [body, code, status] of cases) {
+      const response = await post(loader, body)
+      expect(response.status).toBe(status)
+      const payload = await response.json()
+      expect(payload.error.code).toBe(code)
+      expect(payload.error.message).toContain("no automatic retry was sent")
+    }
+    // Sampling parameters hosts always send are accepted-and-ignored, not
+    // rejected: they reach chatTurn (here: no connected tab, precise code).
+    const malformed = await loader.fetch(url, { method: "POST", body: "{not json" })
+    expect(malformed.status).toBe(400)
+    expect((await malformed.json()).error.code).toBe("INVALID_MESSAGES")
+    const sampled = await post(loader, { ...okBody, max_tokens: 16, temperature: 0.2 })
+    expect((await sampled.json()).error.code).not.toBe("BROWSER_UNSUPPORTED_PARAMETER")
+  } finally { await hooks.dispose() }
+})
+
+test("e2e: routing, auth and policy hops surface precise codes", async () => {
+  const { hooks, loader } = await loaderFor("duckai", false)
+  try {
+    const noAuth = await post(loader, okBody)
+    expect(noAuth.status).toBe(401)
+    expect((await noAuth.json()).error.code).toBe("BROWSER_LOGIN_REQUIRED")
+    const wrongPath = await loader.fetch("https://multiverse-browser.invalid/v1/models", { method: "POST", body: "{}" })
+    expect(wrongPath.status).toBe(400)
+    expect((await wrongPath.json()).error.code).toBe("BROWSER_ONLY_POLICY")
+    const wrongMethod = await loader.fetch(url, { method: "GET" })
+    expect((await wrongMethod.json()).error.code).toBe("BROWSER_ONLY_POLICY")
+    const remote = await loader.fetch("https://api.example.com/v1/chat/completions", { method: "POST", body: "{}" })
+    expect((await remote.json()).error.code).toBe("BROWSER_ONLY_POLICY")
+    // Auth precedes body parsing: malformed + unauthenticated is 401.
+    const malformed = await loader.fetch(url, { method: "POST", body: "{not json" })
+    expect(malformed.status).toBe(401)
+  } finally { await hooks.dispose() }
+})
+
+test("e2e: browser-hop failures map to status + guidance, never raw text", async () => {
+  const original = BrowserRuntime.prototype.chatTurn
+  const { hooks, loader } = await loaderFor()
+  try {
+    const cases = [
+      ["BROWSER_CONVERSATION_BUSY", 409, "already running"],
+      ["BROWSER_SESSION_TAB_CLOSED", 502, "Reopen the connection"],
+      ["BROWSER_ACCESS_DENIED", 502, "403"],
+      ["BROWSER_RATE_LIMITED", 502, "429"],
+      ["BROWSER_MAPPING_REQUIRED", 502, "chat map is not reviewed"],
+      ["BROWSER_MODEL_UNAVAILABLE", 502, "refresh models"],
+      ["totally raw browser failure with /private/path", 502, null]
+    ]
+    for (const [thrown, statusOrCode, guidance] of cases) {
+      BrowserRuntime.prototype.chatTurn = async () => { throw new Error(thrown) }
+      const response = await post(loader, okBody)
+      const payload = await response.json()
+      expect(response.status).toBe(statusOrCode)
+      if (thrown.startsWith("totally")) expect(payload.error.code).toBe("BROWSER_OPERATION_FAILED")
+      if (guidance) expect(payload.error.message).toContain(guidance)
+      expect(payload.error.message).not.toContain("/private/path")
+    }
+  } finally { BrowserRuntime.prototype.chatTurn = original; await hooks.dispose() }
+})
+
+test("e2e: incomplete-map sites refuse chat precisely at the provider hop", async () => {
+  for (const siteId of ["g4f", "askai", "t3-chat", "infinall", "arena"]) {
+    const { hooks, loader } = await loaderFor(siteId)
+    try {
+      const response = await post(loader, okBody)
+      const payload = await response.json()
+      expect(payload.error.code).toBe("BROWSER_MAPPING_REQUIRED")
+      expect(payload.error.message).toContain("no automatic retry was sent")
+    } finally { await hooks.dispose() }
+  }
+})

@@ -25,6 +25,15 @@ export function messageKeys(messages) {
 const managedId = (key) => /^conv-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(key)
 const requestFingerprint = (keys, agent = "") => digest(JSON.stringify([agent, keys]))
 const same = (a, b) => a.length === b.length && a.every((value, i) => value === b[i])
+// Guard sets must stay bounded for the runtime's lifetime: a long-lived
+// host pressing Test repeatedly creates/retires entries forever, and an
+// unbounded closed/uncertain set is a slow memory leak. FIFO-evict the
+// oldest beyond the bound; the most recent guards always stay enforced.
+const MAX_GUARDS = 1024
+function rememberBounded(set, value) {
+  set.add(value)
+  while (set.size > MAX_GUARDS) set.delete(set.values().next().value)
+}
 
 // One pool per site/account. Only hashes + last answer stay in memory; no
 // transcript, private URL or mapping to a website chat ID is written to disk.
@@ -64,7 +73,9 @@ export class ConversationPool {
       if (entry && entry.agent !== agent) throw new Error("BROWSER_CONVERSATION_CONFLICT")
       if (!entry && (managedId(key) || this.usedScopes.has(`${agent}\0${key}`))) throw new Error("BROWSER_CONVERSATION_CLOSED")
     } else {
-      const matches = [...this.entries.values()].filter((item) => item.agent === agent && item.model === model
+      // Detached entries (superseded on the shared tab) cannot continue;
+      // counting them bricks keyless follow-up after a retest.
+      const matches = [...this.entries.values()].filter((item) => !item.detached && item.agent === agent && item.model === model
         && keys.length === item.expected.length + 1 && same(keys.slice(0, -1), item.expected))
       if (matches.length > 1) throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
       entry = matches[0]
@@ -94,13 +105,17 @@ export class ConversationPool {
     this.detachPage(page)
     const id = `conv-${randomUUID()}`
     const scope = key ? `${agent}\0${key}` : `${agent}\0${id}`
-    this.usedScopes.add(scope)
+    // Only host-supplied keys need scope memory: a generated conv-* ID is
+    // already refused after retirement by the managedId branch in find().
+    // Remembering every generated scope bricked the pool after 1024
+    // keyless probes (model tests) for the runtime's lifetime.
+    if (key) this.usedScopes.add(scope)
     const entry = { id, scope, agent, model, page, lastUsed: this.clock(), answers: 0, request: [], expected: [], answer: "", answerHash: null, answerHashes: [], submitted: false }
     this.entries.set(id, entry)
     return entry
   }
   markUncertain(keys, { agent = "" } = {}) {
-    if (this.uncertain.size < 1024) this.uncertain.add(requestFingerprint(keys, agent))
+    rememberBounded(this.uncertain, requestFingerprint(keys, agent))
   }
   complete(entry, keys, answer) {
     entry.firstRequestHash ??= this.closedFingerprint(keys, entry.agent, entry.model)
@@ -114,8 +129,8 @@ export class ConversationPool {
   }
   rememberClosed(entry) {
     this.entries.delete(entry.id)
-    if (entry.firstRequestHash) this.closedRequests.add(entry.firstRequestHash)
-    if (entry.request.length) this.closedRequests.add(this.closedFingerprint(entry.request, entry.agent, entry.model))
+    if (entry.firstRequestHash) rememberBounded(this.closedRequests, entry.firstRequestHash)
+    if (entry.request.length) rememberBounded(this.closedRequests, this.closedFingerprint(entry.request, entry.agent, entry.model))
     entry.answer = ""
     entry.answerHashes = []
   }

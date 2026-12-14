@@ -101,3 +101,19 @@ test("invalid channel values fail closed instead of selecting the default browse
   for (const selectors of [null, [], "", false]) expect(() => validateOptions({ selectors })).toThrow("INVALID_SELECTORS")
   expect(() => validateOptions({ channel: undefined, selectors: undefined })).not.toThrow()
 })
+
+test("one unknown site id does not break other providers; doctor names the code", async () => {
+  const old = process.env.MULTIVERSE_CONFIG_DIR
+  const dir = await mkdtemp(join(tmpdir(), "browser-config-"))
+  process.env.MULTIVERSE_CONFIG_DIR = dir
+  try {
+    await writeFile(join(dir, "browser.json"), JSON.stringify({ sites: { removedsite: {}, duckai: { channel: "chrome" } } }))
+    expect(optionsForSite("duckai").channel).toBe("chrome")
+    const report = await runDoctor()
+    expect(report.ok).toBe(false)
+    expect(report.checks[0].detail).toContain("UNKNOWN_SITE")
+  } finally {
+    if (old === undefined) delete process.env.MULTIVERSE_CONFIG_DIR; else process.env.MULTIVERSE_CONFIG_DIR = old
+    await rm(dir, { recursive: true, force: true })
+  }
+})

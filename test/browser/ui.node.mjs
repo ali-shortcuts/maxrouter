@@ -3074,3 +3074,51 @@ test("Duck production checked custom picker selects each requested UI identity o
     await context.close()
   }
 })
+
+test("visible CAPTCHA frame blocks dispatch precisely and is never solved", async () => {
+  const { context, page, submissions } = await fixture()
+  try {
+    await page.locator("body").evaluate((body) =>
+      body.insertAdjacentHTML("beforeend", '<iframe title="reCAPTCHA" src="https://www.google.com/recaptcha/api2/anchor" width="300" height="80"></iframe>'))
+    await assert.rejects(sendChat(page, site, selectors, { prompt: "one turn", timeoutMs: 2000 }), /BROWSER_CAPTCHA_REQUIRED/)
+    assert.equal(submissions.length, 0)
+    // Human clears it in the browser; the same turn then sends exactly once.
+    await page.locator("iframe").evaluate((node) => node.remove())
+    const answer = await sendChat(page, site, selectors, { prompt: "one turn", timeoutMs: 5000 })
+    assert.equal(answer, "Fixture answer")
+    assert.equal(submissions.length, 1)
+  } finally { await context.close() }
+})
+
+test("agent-coding fixture: large code payload, long code answer, exact follow-up", async () => {
+  const { context, page, submissions } = await fixture()
+  try {
+    const code = "```ts\n" + Array.from({ length: 800 }, (_, i) => `export const v${i} = compute(${i})`).join("\n") + "\n```"
+    await page.locator("#send").evaluate((send) => {
+      send.onclick = () => {
+        window.recordSubmit({ prompt: document.getElementById("prompt").value })
+        const busy = document.getElementById("busy")
+        busy.hidden = false
+        const answer = document.createElement("div"); answer.className = "answer"
+        answer.textContent = "```ts\n" + Array.from({ length: 400 }, (_, i) => `export const r${i} = ${i}`).join("\n") + "\n```"
+        document.getElementById("answers").append(answer)
+        setTimeout(() => { busy.hidden = true }, 300)
+      }
+    })
+    const first = await sendChat(page, site, selectors, { prompt: `Review:\n${code}`, timeoutMs: 15_000 })
+    expectCode(first)
+    function expectCode(text) {
+      if (!text.includes("export const r399 = 399") || !text.startsWith("```ts")) throw new Error("long code answer truncated")
+    }
+    assert.equal(submissions[0].prompt, `Review:\n${code}`)
+    const { createHash } = await import("node:crypto")
+    const hashes = [createHash("sha256").update(first.trim()).digest("hex")]
+    const second = await sendChat(page, site, selectors, {
+      prompt: "Add tests keeping every parameter exact", timeoutMs: 15_000,
+      expectedAnswers: 1, expectedAnswerHashes: hashes
+    })
+    expectCode(second)
+    assert.equal(submissions.length, 2)
+    assert.equal(submissions[1].prompt, "Add tests keeping every parameter exact")
+  } finally { await context.close() }
+})

@@ -72,3 +72,20 @@ test("oversized local SDK bodies return a safe 400 before chatTurn is called", a
     await hooks.dispose()
   }
 })
+
+test("provider errors carry precise next-step guidance per code", async () => {
+  const original = BrowserRuntime.prototype.chatTurn
+  BrowserRuntime.prototype.chatTurn = async () => { throw new Error("BROWSER_TURN_UNCERTAIN") }
+  const hooks = await defineBrowserProvider("duckai")({})
+  try {
+    const loader = await hooks.auth.loader(async () => ({ type: "oauth", access: newProfileId(), refresh: "browser:duckai" }))
+    const response = await loader.fetch(url, { method: "POST", body: JSON.stringify({ model: "current", messages: [{ role: "user", content: "hi" }] }) })
+    const payload = await response.json()
+    expect(payload.error.code).toBe("BROWSER_TURN_UNCERTAIN")
+    expect(payload.error.message).toContain("will not be replayed")
+    expect(payload.error.message).toContain("no automatic retry was sent")
+  } finally {
+    BrowserRuntime.prototype.chatTurn = original
+    await hooks.dispose()
+  }
+})

@@ -6,17 +6,18 @@ import { assertNavigationAllowed } from "./navigation.mjs"
 export function assertSite(page, site) {
   if (!isSitePage(site, page.url())) throw new Error("BROWSER_LOGIN_REQUIRED: finish signing in on the original site")
 }
-export async function uniqueVisible(page, selector, { settleMs = 2000 } = {}) {
+export async function uniqueVisible(page, selector, { settleMs = 2000, stage = "control", signal } = {}) {
   // A SPA remount can briefly duplicate or detach a control (New Chat click,
   // picker open, hydration) so a single instantaneous count() is not proof
   // the layout changed. Re-read the same selector for a bounded window; a
   // control that stays missing or duplicated still fails closed afterwards.
   const deadline = Date.now() + settleMs
   for (;;) {
+    signal?.throwIfAborted()
     const target = page.locator(selector).filter({ visible: true })
     if (await target.count() === 1) return target
-    if (Date.now() >= deadline) throw new Error("BROWSER_LAYOUT_CHANGED: expected one visible control; update the selector map")
-    await delay(100)
+    if (Date.now() >= deadline) throw new Error(`BROWSER_LAYOUT_CHANGED: ${stage} control is missing or duplicated; update the selector map`)
+    await delay(100, undefined, { signal })
   }
 }
 // Playwright surfaces every auto-wait expiry as TimeoutError, and the host
@@ -68,21 +69,42 @@ export function describeSessionObservation(observed) {
   const yesNo = (value) => value ? "yes" : "no"
   return `Observed in the authenticated page: composer ${yesNo(observed.composer)}, send ${yesNo(observed.send)}, new chat ${yesNo(observed.newChat)}, model picker ${yesNo(observed.picker)}. Assistant, completion and error markers were not observed; they need a completed chat and a reviewed map.`
 }
-export async function assertReady(page, site, selectors) {
+// CAPTCHA / bot-challenge handling is detect-pause-human-resume, NEVER
+// solve or bypass (AGENTS.md). Detection is structural only: known
+// challenge-provider frames/widgets, never page-text guessing. Pre-submit
+// the turn stops precisely with BROWSER_CAPTCHA_REQUIRED so the user can
+// solve it in the already-open plugin browser and send again (nothing was
+// dispatched). Post-submit the completion wait pauses bounded-ly while a
+// challenge is visible and resumes when the human clears it.
+const CHALLENGE_SELECTOR = [
+  'iframe[src*="recaptcha"]', 'iframe[title*="reCAPTCHA"]',
+  'iframe[src*="hcaptcha"]', 'iframe[title*="hCaptcha"]',
+  'iframe[src*="challenges.cloudflare.com"]', ".cf-turnstile",
+  'iframe[src*="turnstile"]'
+].join(", ")
+export async function hasVisibleChallenge(page) {
+  try { return await page.locator(CHALLENGE_SELECTOR).filter({ visible: true }).count() > 0 }
+  catch { return false }
+}
+export const CAPTCHA_MESSAGE = "BROWSER_CAPTCHA_REQUIRED: the website is showing a CAPTCHA/bot check. Solve it yourself in the open plugin browser window, then send again. It is never solved or bypassed automatically"
+export async function assertReady(page, site, selectors, { signal } = {}) {
+  signal?.throwIfAborted()
   assertNavigationAllowed(page)
   assertSite(page, site)
   requireChatMapping(selectors)
-  const input = await uniqueVisible(page, selectors.composer)
+  if (await hasVisibleChallenge(page)) throw new Error(CAPTCHA_MESSAGE)
+  const input = await uniqueVisible(page, selectors.composer, { stage: "composer", signal })
   if (!await input.isEditable()) throw new Error("BROWSER_LOGIN_REQUIRED: composer is not editable")
-  await uniqueVisible(page, selectors.send)
-  await uniqueVisible(page, selectors.newChat)
+  await uniqueVisible(page, selectors.send, { stage: "send", signal })
+  await uniqueVisible(page, selectors.newChat, { stage: "new-chat", signal })
 }
-export async function freshChat(page, site, selectors, { settleTimeoutMs = 10_000 } = {}) {
+export async function freshChat(page, site, selectors, { settleTimeoutMs = 10_000, signal } = {}) {
+  signal?.throwIfAborted()
   assertSite(page, site)
-  const button = await uniqueVisible(page, selectors.newChat)
+  const button = await uniqueVisible(page, selectors.newChat, { stage: "new-chat", signal })
   await clickUIControl(button, { stage: "new-chat-click" })
   await withUiTimeoutStage("composer-visible", () => page.locator(selectors.composer).filter({ visible: true }).waitFor({ state: "visible", timeout: 15_000 }))
-  await assertReady(page, site, selectors)
+  await assertReady(page, site, selectors, { signal })
   // A SPA route/render transition can keep the previous chat rendered
   // briefly after the New Chat click. Reading the DOM once, instantly,
   // made every model test after the first fail in ~50 ms with
@@ -96,22 +118,23 @@ export async function freshChat(page, site, selectors, { settleTimeoutMs = 10_00
   const deadline = Date.now() + settleTimeoutMs
   let stableSince = null
   for (;;) {
+    signal?.throwIfAborted()
     assertSite(page, site)
-    const input = await uniqueVisible(page, selectors.composer)
+    const input = await uniqueVisible(page, selectors.composer, { stage: "composer", signal })
     const value = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value)
     const answers = await page.locator(selectors.assistant).filter({ visible: true }).count()
     const busy = await hasActiveGeneration(page, selectors.busy)
-    if (!value && !answers && !busy) {
+    if (!String(value ?? "").trim() && !answers && !busy) {
       stableSince ??= Date.now()
       if (Date.now() - stableSince >= 400) return
     } else {
       stableSince = null
       if (Date.now() >= deadline) {
-        if (busy && !answers && !value) throw new Error("BROWSER_CONVERSATION_BUSY")
+        if (busy && !answers && !String(value ?? "").trim()) throw new Error("BROWSER_CONVERSATION_BUSY")
         throw new Error("BROWSER_CHAT_NOT_EMPTY: refusing to append to an existing conversation")
       }
     }
-    await delay(100)
+    await delay(100, undefined, { signal })
   }
 }
 // Bounded observation only: never click Stop or clear a live generation.
@@ -121,17 +144,27 @@ export async function freshChat(page, site, selectors, { settleTimeoutMs = 10_00
 // sequence proceed model by model; a generation that outlives the bound
 // still fails BROWSER_CONVERSATION_BUSY without being disturbed.
 export async function waitForIdle(page, selector, { timeoutMs = 15_000, signal } = {}) {
+  // Idle must HOLD across a short window, not one sample: Stop can render
+  // a few hundred ms after a just-submitted turn, and declaring idle in
+  // that gap would let freshChat click New Chat into a live generation.
   const deadline = Date.now() + timeoutMs
+  let idleSince = null
   for (;;) {
     signal?.throwIfAborted()
-    if (!await hasActiveGeneration(page, selector)) return
-    if (Date.now() >= deadline) throw new Error("BROWSER_CONVERSATION_BUSY")
-    await delay(150, undefined, { signal })
+    if (await hasActiveGeneration(page, selector)) {
+      idleSince = null
+      if (Date.now() >= deadline) throw new Error("BROWSER_CONVERSATION_BUSY")
+    } else {
+      idleSince ??= Date.now()
+      if (Date.now() - idleSince >= 400 || Date.now() >= deadline) return
+    }
+    await delay(100, undefined, { signal })
   }
 }
 const modelId = (value) => `ui-${createHash("sha256").update(value).digest("hex").slice(0, 32)}`
-async function openModelPicker(page, selectors) {
-  const trigger = await uniqueVisible(page, selectors.modelTrigger)
+async function openModelPicker(page, selectors, signal) {
+  signal?.throwIfAborted()
+  const trigger = await uniqueVisible(page, selectors.modelTrigger, { stage: "model-trigger", signal })
   const options = page.locator(selectors.modelOptions).filter({ visible: true })
   // Connection/continuation may find the reviewed menu already open. Toggling
   // it again would close it and produce a misleading catalogue timeout.
@@ -139,16 +172,17 @@ async function openModelPicker(page, selectors) {
   await withUiTimeoutStage("model-options-visible", () => options.first().waitFor({ state: "visible", timeout: 10_000 }))
   return options
 }
-export async function discoverModels(page, site, selectors) {
-  await assertReady(page, site, selectors)
-  return discoverUIModels(page, site, selectors)
+export async function discoverModels(page, site, selectors, { signal } = {}) {
+  await assertReady(page, site, selectors, { signal })
+  return discoverUIModels(page, site, selectors, { signal })
 }
 // Shared read-only catalogue inspection. This does NOT establish chat readiness
 // or relax discoverModels/connection confirmation's full mapping requirement.
-export async function discoverUIModels(page, site, selectors) {
+export async function discoverUIModels(page, site, selectors, { signal } = {}) {
+  signal?.throwIfAborted()
   assertNavigationAllowed(page)
   assertSite(page, site)
-  const input = await uniqueVisible(page, selectors.composer)
+  const input = await uniqueVisible(page, selectors.composer, { stage: "composer", signal })
   if (!await input.isEditable()) throw new Error("BROWSER_LOGIN_REQUIRED")
   let rows
   if (selectors.modelSelect) {
@@ -161,20 +195,31 @@ export async function discoverUIModels(page, site, selectors) {
     // cover that slow population. A load that never populates still fails
     // closed with BROWSER_CATALOGUE_UNAVAILABLE.
     const deadline = Date.now() + 30_000
+    const readRows = async () => await select.isEnabled() && await select.getAttribute("aria-busy") !== "true"
+      ? select.locator("option").evaluateAll((options) => options
+        .filter((option) => !option.disabled && !option.hidden && !option.closest("optgroup[disabled]") && option.value)
+        .map((option) => ({ value: option.value, name: option.label || option.textContent })))
+      : []
     do {
-      rows = await select.isEnabled() && await select.getAttribute("aria-busy") !== "true"
-        ? await select.locator("option").evaluateAll((options) => options
-          .filter((option) => !option.disabled && !option.hidden && !option.closest("optgroup[disabled]") && option.value)
-          .map((option) => ({ value: option.value, name: option.label || option.textContent })))
-        : []
-      if (rows.length) break
-      await delay(100)
+      signal?.throwIfAborted()
+      rows = await readRows()
+      if (rows.length) {
+        // Progressive population can deliver the catalogue in batches;
+        // advertising the first partial batch as complete would hide
+        // models. Require two consecutive equal reads (bounded).
+        await delay(200, undefined, { signal })
+        const confirm = await readRows()
+        if (JSON.stringify(confirm) === JSON.stringify(rows)) break
+        rows = confirm
+        if (rows.length && Date.now() >= deadline) break
+      }
+      await delay(100, undefined, { signal })
     } while (Date.now() < deadline)
   } else if (selectors.modelTrigger && selectors.modelOptions && selectors.modelIdAttribute) {
     let discoveryFailed = false
     try {
-      await openModelPicker(page, selectors)
-      rows = await page.locator(selectors.modelOptions).filter({ visible: true }).evaluateAll((options, attribute) => options
+      await openModelPicker(page, selectors, signal)
+      const readRows = () => page.locator(selectors.modelOptions).filter({ visible: true }).evaluateAll((options, attribute) => options
         .filter((option) => {
           // Disabled/hidden semantics can be inherited from the containing
           // group, not just attached to the option itself. A disabled model
@@ -195,6 +240,16 @@ export async function discoverUIModels(page, site, selectors) {
           value: attribute === "text" ? option.innerText.replace(/\s+/g, " ").trim() : option.getAttribute(attribute),
           name: option.innerText.split(/\r?\n/).map((line) => line.trim()).find(Boolean)
         })), selectors.modelIdAttribute)
+      rows = await readRows()
+      // A progressively rendered/virtualized menu can deliver options in
+      // batches; require two consecutive equal reads (bounded) so a
+      // partial catalogue is never advertised as complete.
+      for (let attempt = 0; attempt < 4; attempt++) {
+        await delay(200, undefined, { signal })
+        const confirm = await readRows()
+        if (JSON.stringify(confirm) === JSON.stringify(rows)) break
+        rows = confirm
+      }
     } catch (error) { discoveryFailed = true; throw error }
     finally { await dismissModelPickerAfter(page, selectors, discoveryFailed) }
   } else {
@@ -249,7 +304,13 @@ async function exactModelOption(options, selectors, model) {
   const matches = []
   for (let i = 0; i < count; i++) {
     const option = options.nth(i)
-    const value = selectors.modelIdAttribute === "text" ? (await option.innerText()).replace(/\s+/g, " ").trim() : await option.getAttribute(selectors.modelIdAttribute)
+    // A remount can detach an option mid-read; skip that row instead of
+    // surfacing a raw locator error. A detached target then fails the
+    // exact-match count below, still fail-closed.
+    let value
+    try {
+      value = selectors.modelIdAttribute === "text" ? (await option.innerText({ timeout: 2_000 })).replace(/\s+/g, " ").trim() : await option.getAttribute(selectors.modelIdAttribute, { timeout: 2_000 })
+    } catch { continue }
     if (value === model.value) matches.push(option)
   }
   if (matches.length !== 1) throw new Error("BROWSER_MODEL_UNAVAILABLE")
@@ -280,7 +341,8 @@ async function nativeModelSelected(page, selectors, model) {
       && (option.label || option.textContent || "").replace(/\s+/g, " ").trim().slice(0, 160) === expected.name
   }, model)
 }
-export async function selectModel(page, selectors, model, { preserveCurrent = false } = {}) {
+export async function selectModel(page, selectors, model, { preserveCurrent = false, signal } = {}) {
+  signal?.throwIfAborted()
   if (model.value === null) return
   if (selectors.modelSelect) {
     if (preserveCurrent) {
@@ -291,7 +353,7 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
     if (!await nativeModelSelected(page, selectors, model)) throw new Error("BROWSER_MODEL_UNAVAILABLE: website selection was not confirmed")
     return
   }
-  const trigger = await uniqueVisible(page, selectors.modelTrigger)
+  const trigger = await uniqueVisible(page, selectors.modelTrigger, { stage: "model-trigger", signal })
   const displayedName = async () => withUiTimeoutStage("model-trigger-label", async () => (await trigger.innerText()).replace(/\s+/g, " ").trim())
   if (selectors.modelIdAttribute === "text" && await displayedName() === model.name) {
     if (await page.locator(selectors.modelOptions).filter({ visible: true }).count()) await dismissModelPicker(page, selectors)
@@ -301,7 +363,7 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
   let verifyRadio = false
   let selectionFailed = false
   try {
-    const options = await openModelPicker(page, selectors)
+    const options = await openModelPicker(page, selectors, signal)
     const match = await exactModelOption(options, selectors, model)
     const checked = await match.getAttribute("aria-checked")
     if (checked === "true") {
@@ -318,14 +380,14 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
   finally { await dismissModelPickerAfter(page, selectors, selectionFailed) }
   if (selectors.modelIdAttribute === "text") {
     const deadline = Date.now() + 2000
-    while (await displayedName() !== model.name && Date.now() < deadline) await delay(100)
+    while (await displayedName() !== model.name && Date.now() < deadline) await delay(100, undefined, { signal })
     if (await displayedName() !== model.name) throw new Error("BROWSER_MODEL_UNAVAILABLE: website selection was not confirmed")
   } else if (verifyRadio) {
     // A click is not proof that a website accepted the model. Reopen read-only
     // and require one checked matching radio before any prompt can be sent.
     let verifyFailed = false
     try {
-      const options = await openModelPicker(page, selectors)
+      const options = await openModelPicker(page, selectors, signal)
       const match = await exactModelOption(options, selectors, model)
       if (await match.getAttribute("aria-checked") !== "true" || await options.and(page.locator('[aria-checked="true"]')).count() !== 1) throw new Error("BROWSER_MODEL_UNAVAILABLE: website selection was not confirmed")
     } catch (error) { verifyFailed = true; throw error }
@@ -385,12 +447,12 @@ export async function assertAnswerHistory(page, selectors, hashes, { additional 
 }
 export async function sendChat(page, site, selectors, { prompt, signal, timeoutMs = 120_000, expectedAnswers = 0, expectedAnswerHashes, expectedModel, onSubmit }) {
   signal?.throwIfAborted()
-  await assertReady(page, site, selectors)
+  await assertReady(page, site, selectors, { signal })
   if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
   if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
   if (await page.locator(selectors.assistant).filter({ visible: true }).count() !== expectedAnswers) throw new Error("BROWSER_CHAT_NOT_EMPTY")
-  const input = await uniqueVisible(page, selectors.composer)
-  const send = await uniqueVisible(page, selectors.send)
+  const input = await uniqueVisible(page, selectors.composer, { stage: "composer", signal })
+  const send = await uniqueVisible(page, selectors.send, { stage: "send", signal })
   // The trial click only probes actionability; it was the tightest gate in
   // the submit path at 2 s while the fill right after it waits 10 s. Gemma
   // needs ~10 s after load before typing works (see sites.mjs), so a slow
@@ -401,7 +463,7 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   await withUiTimeoutStage("composer-fill", () => input.fill(prompt, { timeout: 10_000 }))
   // React/debounced composers can enable Send after the input event returns.
   // Only observe that same control; never click a disabled button or retry Send.
-  const enabledDeadline = Date.now() + 2000
+  const enabledDeadline = Date.now() + 5000
   while (!await send.isEnabled() && Date.now() < enabledDeadline) {
     signal?.throwIfAborted()
     if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
@@ -412,7 +474,7 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   // A reactive input handler can change the selected model after the runtime's
   // initial validation. Observe either reviewed picker without reselecting it.
   // Do this before the final gate/history checks; never silently switch it back.
-  if (expectedModel) await selectModel(page, selectors, expectedModel, { preserveCurrent: true })
+  if (expectedModel) await selectModel(page, selectors, expectedModel, { preserveCurrent: true, signal })
   // Filling a reactive composer may synchronously reveal a gate or restore an
   // old thread, even when Send was already enabled. Recheck before marking the
   // turn submitted; the debounce loop alone does not cover that path.
@@ -426,20 +488,46 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   const filled = await withUiTimeoutStage("composer-readback", () => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value))
   const normalize = (text) => String(text ?? "").replace(/\r\n?/g, "\n").replace(/\s+$/, "")
   if (normalize(filled) !== normalize(prompt)) throw new Error("BROWSER_COMPOSER_MISMATCH: the website composer altered the prompt; nothing was sent")
+  // Final gate bundle, immediately before the single submit: the model
+  // preserve-check above can take seconds (picker open/dismiss), and in
+  // that window a manual send in the shared tab, a late picker reset or
+  // a quota gate must not turn into our dispatch or our answer. Recheck
+  // busy, error, answer count, Send enabled and the composer contents.
+  if (await hasVisibleChallenge(page)) throw new Error(CAPTCHA_MESSAGE)
+  if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
+  if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
+  if (await page.locator(selectors.assistant).filter({ visible: true }).count() !== expectedAnswers) throw new Error("BROWSER_CHAT_NOT_EMPTY")
+  if (!await send.isEnabled()) throw new Error("BROWSER_SEND_DISABLED: finish site consent or sign-in manually")
+  const refilled = await withUiTimeoutStage("composer-readback", () => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value))
+  if (normalize(refilled) !== normalize(prompt)) throw new Error("BROWSER_COMPOSER_MISMATCH: the website composer altered the prompt; nothing was sent")
   assertSite(page, site)
   signal?.throwIfAborted()
   // Exactly one submit. No retries or alternate provider fallback after a click.
   onSubmit?.()
   await clickUIControl(send, { stage: "send-click" })
   const deadline = Date.now() + timeoutMs
-  let sawBusy = false, completionCandidate = null
+  let sawBusy = false, completionCandidate = null, overCountSince = null, alertSince = null, emptySince = null, challengeSeen = false
   while (Date.now() < deadline) {
     signal?.throwIfAborted()
     assertSite(page, site)
-    if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR: inspect the website; no retry was sent")
+    if (await hasVisibleChallenge(page)) {
+      // Pause, never solve: give the human the remaining bounded window
+      // to clear it in the open browser, then resume completion checks.
+      challengeSeen = true
+      completionCandidate = null
+      await delay(500, undefined, { signal })
+      continue
+    }
     const busy = await hasActiveGeneration(page, selectors.busy)
     sawBusy ||= busy
     if (busy) completionCandidate = null
+    // A transient alert during a live generation (retry notice, model
+    // switch) must not kill a recoverable turn; a persistent alert with
+    // no generation running is terminal. Bounded either way, no retry.
+    if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) {
+      alertSince ??= Date.now()
+      if (!busy && Date.now() - alertSince >= 1000) throw new Error("BROWSER_SITE_ERROR: inspect the website; no retry was sent")
+    } else alertSince = null
     // Completion needs all three, never stable text alone. Live Gemma
     // 2026-12-10: a Test-shaped "hi" probe false-completed at 2,389 ms
     // on stale turn-2 text ("OK") with the assistant count stuck at 2
@@ -451,16 +539,29 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
     const answers = page.locator(selectors.assistant).filter({ visible: true })
     if (await answers.count() === expectedAnswers + 1) {
       const answer = answers.nth(expectedAnswers)
+      overCountSince = null
       const explicitlyDone = selectors.done && await answer.locator(selectors.done).filter({ visible: true }).count() > 0
-      if (!busy && (sawBusy || explicitlyDone)) {
+      if (!busy) {
         const text = (await withUiTimeoutStage("answer-text", () => answer.innerText({ timeout: 5_000 }))).trim()
         if (text.length > 2_000_000) throw new Error("BROWSER_RESPONSE_TOO_LARGE: the completed answer exceeds the local size bound; no retry was sent")
         if (text) {
+          emptySince = null
           // A terminal control can update before the final text render (or
-          // briefly disappear between phases). Require terminal + stable text,
-          // never stability alone, before returning a full buffered response.
-          if (!completionCandidate || completionCandidate.text !== text) completionCandidate = { text, since: Date.now() }
-          if (Date.now() - completionCandidate.since < 300) { await delay(100, undefined, { signal }); continue }
+          // briefly disappear between phases: reasoning -> answer, search).
+          // Require terminal evidence + text stable across at least three
+          // samples spanning 1 s, never a 300 ms two-sample stability.
+          // A generation too fast to ever render Stop is corroborated
+          // instead by the new answer element + 2 s stability + a cleared
+          // composer; the count guard still excludes stale text.
+          const terminal = sawBusy || explicitlyDone
+          if (!completionCandidate || completionCandidate.text !== text) completionCandidate = { text, since: Date.now(), samples: 1, terminal }
+          else { completionCandidate.samples++; completionCandidate.terminal ||= terminal }
+          const stableMs = Date.now() - completionCandidate.since
+          if (completionCandidate.samples < 3 || stableMs < (terminal ? 1000 : 2000)) { await delay(100, undefined, { signal }); continue }
+          if (!terminal) {
+            const composerValue = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
+            if (composerValue === null || String(composerValue).trim()) { await delay(100, undefined, { signal }); continue }
+          }
           if (await hasActiveGeneration(page, selectors.busy)) { completionCandidate = null; continue }
           // The site may expose its error in the same render that hides Stop,
           // after the loop's initial error check. Do not return it as success.
@@ -472,23 +573,35 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
           // terminal check and one atomic count/text snapshot afterwards.
           if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR: inspect the website; no retry was sent")
           if (await hasActiveGeneration(page, selectors.busy)
-            || !sawBusy && (!selectors.done || !await answer.locator(selectors.done).filter({ visible: true }).count())) {
+            || completionCandidate.terminal && !sawBusy && (!selectors.done || !await answer.locator(selectors.done).filter({ visible: true }).count())) {
             completionCandidate = null
             continue
           }
           const final = await withUiTimeoutStage("answer-snapshot", () => answers.evaluateAll((nodes) => ({ count: nodes.length, text: (nodes.at(-1)?.innerText || "").trim() })))
-          if (final.count > expectedAnswers + 1) throw new Error("BROWSER_AMBIGUOUS_RESPONSE: more than one answer; refusing to guess")
-          if (final.count !== expectedAnswers + 1) throw new Error("BROWSER_CONVERSATION_CONFLICT")
+          if (final.count !== expectedAnswers + 1) { completionCandidate = null; continue }
           if (final.text !== text) { completionCandidate = null; continue }
           signal?.throwIfAborted()
           assertSite(page, site)
           return final.text
-        } else completionCandidate = null
-      } else completionCandidate = null
+        } else {
+          completionCandidate = null
+          // Terminal empty answer: generation ran, count grew, text stays
+          // empty. Fail precisely instead of a 120 s imprecise timeout.
+          if (sawBusy || explicitlyDone) {
+            emptySince ??= Date.now()
+            if (Date.now() - emptySince >= 1500) throw new Error("BROWSER_SITE_ERROR: the website completed with an empty answer; no retry was sent")
+          }
+        }
+      } else { completionCandidate = null; emptySince = null }
     } else if (await answers.count() > expectedAnswers + 1) {
-      throw new Error("BROWSER_AMBIGUOUS_RESPONSE: more than one answer; refusing to guess")
-    } else completionCandidate = null
+      // A SPA remount can briefly duplicate the answer node; only a
+      // persistent surplus is ambiguous. Bounded settle, then fail closed.
+      completionCandidate = null
+      overCountSince ??= Date.now()
+      if (Date.now() - overCountSince >= 600) throw new Error("BROWSER_AMBIGUOUS_RESPONSE: more than one answer; refusing to guess")
+    } else { completionCandidate = null; overCountSince = null; emptySince = null }
     await delay(100, undefined, { signal })
   }
+  if (challengeSeen) throw new Error(CAPTCHA_MESSAGE)
   throw new Error("BROWSER_RESPONSE_TIMEOUT: completion was not confirmed; no retry was sent")
 }

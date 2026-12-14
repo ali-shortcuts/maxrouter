@@ -244,3 +244,31 @@ test("freshStart is never honoured for a keyed request", async () => {
   expect(pool.find({ ...identity(first, "host-session"), freshStart: true }).cached).toBe(true)
   expect(pool.find({ ...identity(follow, "host-session"), freshStart: true }).entry.id).toBe(entry.id)
 })
+
+test("keyless probes never exhaust the scope guard; guard sets stay bounded", async () => {
+  const pool = new ConversationPool({ maximum: 1, sharedPage: true })
+  const shared = page()
+  for (let i = 0; i < 1100; i++) {
+    const entry = await pool.create(shared, { key: null, agent: "", model: "model" })
+    pool.complete(entry, messageKeys([{ role: "user", content: `probe ${i}` }]), "OK")
+    await pool.retire(entry)
+  }
+  expect(pool.usedScopes.size).toBe(0)
+  expect(pool.closedRequests.size).toBeLessThanOrEqual(1024)
+  for (let i = 0; i < 1100; i++) pool.markUncertain(messageKeys([{ role: "user", content: `uncertain ${i}` }]))
+  expect(pool.uncertain.size).toBeLessThanOrEqual(1024)
+  // The most recent uncertain guard is still enforced.
+  expect(() => pool.find({ key: null, agent: "", model: "model", keys: messageKeys([{ role: "user", content: "uncertain 1099" }]), freshStart: true }))
+    .toThrow("BROWSER_TURN_UNCERTAIN")
+})
+
+test("keyless follow-up after a retest resolves to the live entry, not detached", async () => {
+  const pool = new ConversationPool({ sharedPage: true })
+  const shared = page()
+  const firstEntry = await pool.create(shared, { key: null, agent: "", model: "model" })
+  pool.complete(firstEntry, messageKeys(first), "answer")
+  pool.detachPage(shared)
+  const second = await pool.create(shared, { key: null, agent: "", model: "model" })
+  pool.complete(second, messageKeys(first), "answer")
+  expect(pool.find({ key: null, agent: "", model: "model", keys: messageKeys(follow) }).entry).toBe(second)
+})

@@ -88,7 +88,7 @@ describe("g4f cookie validation is site-only and refuses Google cookies by name"
   const cookie = { name: "session", value: "synthetic-only", domain: "g4f.dev", path: "/", httpOnly: true, secure: true, sameSite: "lax" }
   const parse = (rows) => parseSiteCookies(JSON.stringify(rows), siteById("g4f"))
   test("accepts g4f.dev cookies only", () => {
-    expect(parse([cookie])[0]).toEqual({ ...cookie, sameSite: "Lax" })
+    expect(parse([cookie])[0]).toEqual({ name: "session", value: "synthetic-only", url: "https://g4f.dev/", httpOnly: true, secure: true, sameSite: "Lax" })
     expect(parse([{ ...cookie, domain: ".g4f.dev" }])[0].domain).toBe(".g4f.dev")
   })
   for (const domain of ["google.com", ".google.com", "accounts.google.com"]) {

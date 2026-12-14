@@ -11,9 +11,20 @@ import { navigateSite, navigationFailureCode } from "./navigation.mjs"
 // Known attribute names after the first pair
 // belong to that cookie; any other `name=value` starts a new one.
 const PLAIN_ATTRIBUTES = new Set(["domain", "path", "expires", "max-age", "samesite"])
+// Every rejection carries a precise rule (and row index when known) so the
+// owner's paste test reports exactly what to fix. Rules are fixed local
+// strings; cookie names/values/domains are never echoed.
+function cookieError(code, rule, rowIndex) {
+  const error = new Error(code)
+  Object.defineProperties(error, {
+    rule: { value: rule },
+    ...(typeof rowIndex === "number" ? { rowIndex: { value: rowIndex } } : {})
+  })
+  return error
+}
 function parsePlainCookies(text, host, now) {
   const segments = text.replace(/[\r\n]+/g, ";").split(";").map((segment) => segment.trim()).filter(Boolean)
-  if (!segments.length) throw new Error("COOKIE_IMPORT_INVALID")
+  if (!segments.length) throw cookieError("COOKIE_IMPORT_INVALID", "empty-paste")
   const rows = []
   let current = null
   let seenAttributes = new Set()
@@ -22,30 +33,39 @@ function parsePlainCookies(text, host, now) {
     if (eq === -1) {
       const flag = segment.toLowerCase()
       if (current && (flag === "secure" || flag === "httponly")) {
-        if (seenAttributes.has(flag)) throw new Error("COOKIE_IMPORT_INVALID")
+        if (seenAttributes.has(flag)) throw cookieError("COOKIE_IMPORT_INVALID", "duplicate-attribute", rows.length - 1)
         seenAttributes.add(flag)
         current[flag === "secure" ? "secure" : "httpOnly"] = true; continue
       }
-      throw new Error("COOKIE_IMPORT_INVALID")
+      // A single bare segment is a value with no cookie name; name it so.
+      if (!current && segments.length === 1) throw cookieError("COOKIE_IMPORT_NAME_REQUIRED", "missing-name")
+      throw cookieError("COOKIE_IMPORT_INVALID", "malformed-segment", rows.length)
     }
     const key = segment.slice(0, eq).trim()
     const value = segment.slice(eq + 1).trim()
-    if (!key || !value) throw new Error("COOKIE_IMPORT_INVALID")
+    if (!key) throw cookieError("COOKIE_IMPORT_NAME_REQUIRED", "missing-name", rows.length)
+    if (!value) throw cookieError("COOKIE_IMPORT_INVALID", "empty-value", rows.length)
     const lower = key.toLowerCase()
+    // Known Set-Cookie attributes in name=value form must never mint
+    // extra cookies named Secure/HttpOnly/Priority/... sent to the site.
+    if (current && ["secure", "httponly", "priority", "partitioned", "sameparty", "samesite"].includes(lower) && lower !== "samesite")
+      throw cookieError("COOKIE_IMPORT_INVALID", "unknown-attribute", rows.length - 1)
     if (current && PLAIN_ATTRIBUTES.has(lower)) {
       // A repeated attribute is ambiguous (Set-Cookie vs Cookie-header
       // paste); never let the later value silently overwrite the first.
-      if (seenAttributes.has(lower)) throw new Error("COOKIE_IMPORT_INVALID")
+      if (seenAttributes.has(lower)) throw cookieError("COOKIE_IMPORT_INVALID", "duplicate-attribute", rows.length - 1)
       seenAttributes.add(lower)
       if (lower === "domain") current.domain = value
       else if (lower === "path") current.path = value
       else if (lower === "expires") {
+        if (seenAttributes.has("max-age")) throw cookieError("COOKIE_IMPORT_INVALID", "ambiguous-expiry", rows.length - 1)
         const ms = Date.parse(value)
-        if (Number.isNaN(ms)) throw new Error("COOKIE_IMPORT_INVALID")
+        if (Number.isNaN(ms)) throw cookieError("COOKIE_IMPORT_INVALID", "bad-expires-date", rows.length - 1)
         current.expires = Math.floor(ms / 1000)
       } else if (lower === "max-age") {
+        if (seenAttributes.has("expires")) throw cookieError("COOKIE_IMPORT_INVALID", "ambiguous-expiry", rows.length - 1)
         const secs = Number(value)
-        if (!Number.isInteger(secs) || secs < 0) throw new Error("COOKIE_IMPORT_INVALID")
+        if (!Number.isInteger(secs) || secs < 0 || secs > 10 * 365 * 86400) throw cookieError("COOKIE_IMPORT_INVALID", "bad-max-age", rows.length - 1)
         current.expires = Math.floor(now) + secs
       } else if (lower === "samesite") current.sameSite = value
       continue
@@ -54,7 +74,8 @@ function parsePlainCookies(text, host, now) {
     seenAttributes = new Set()
     rows.push(current)
   }
-  if (!rows.length || rows.length > 100) throw new Error("COOKIE_IMPORT_INVALID")
+  if (!rows.length) throw cookieError("COOKIE_IMPORT_INVALID", "empty-paste")
+  if (rows.length > 100) throw cookieError("COOKIE_IMPORT_INVALID", "too-many-cookies")
   return rows
 }
 
@@ -63,8 +84,10 @@ function parsePlainCookies(text, host, now) {
 function validateCookieRows(rows, site, host, now) {
   const seen = new Set()
   return rows.map((row, rowIndex) => {
-    if (!row || typeof row !== "object" || typeof row.name !== "string" || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$/.test(row.name)
-      || typeof row.value !== "string" || Buffer.byteLength(row.value) > 8192 || /[\x00-\x20\x7f;]/.test(row.value)) throw new Error("COOKIE_IMPORT_INVALID")
+    if (!row || typeof row !== "object" || typeof row.name !== "string" || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$/.test(row.name))
+      throw cookieError("COOKIE_IMPORT_INVALID", "bad-name", rowIndex)
+    if (typeof row.value !== "string" || !row.value || Buffer.byteLength(row.value) > 8192 || /[\x00-\x20\x7f;]/.test(row.value))
+      throw cookieError("COOKIE_IMPORT_INVALID", "bad-value", rowIndex)
     // Fixed selected-site cookie domains only. Infinall additionally permits
     // its own parent domain. Google session cookies are never importable:
     // they belong to Google's domains, not the selected site, and harvesting
@@ -79,42 +102,45 @@ function validateCookieRows(rows, site, host, now) {
     // so "auto-capture the Google cookie" has no path through this
     // importer at all. No cookie name or value is ever echoed.
     if (typeof domain === "string" && (domain === "google.com" || domain.endsWith(".google.com"))) {
-      const googleError = new Error("COOKIE_IMPORT_GOOGLE_NOT_ALLOWED")
-      Object.defineProperties(googleError, { rowIndex: { value: rowIndex }, rule: { value: "google-domain" } })
-      throw googleError
+      throw cookieError("COOKIE_IMPORT_GOOGLE_NOT_ALLOWED", "google-domain", rowIndex)
     }
     if (!(site.cookieDomains || [host]).some((candidate) => domain === candidate || domain === `.${candidate}`)) {
-      const wrongSite = new Error("COOKIE_IMPORT_WRONG_SITE")
-      Object.defineProperties(wrongSite, { rowIndex: { value: rowIndex }, rule: { value: "wrong-site" } })
-      throw wrongSite
+      throw cookieError("COOKIE_IMPORT_WRONG_SITE", "wrong-site", rowIndex)
     }
     const path = row.path ?? "/"
-    if (typeof path !== "string" || !path.startsWith("/") || path.length > 1024 || /[\x00-\x20\x7f;]/.test(path)) throw new Error("COOKIE_IMPORT_INVALID")
-    for (const key of ["secure", "httpOnly", "session", "hostOnly"]) if (row[key] !== undefined && typeof row[key] !== "boolean") throw new Error("COOKIE_IMPORT_INVALID")
+    if (typeof path !== "string" || !path.startsWith("/") || path.length > 1024 || /[\x00-\x20\x7f;]/.test(path)) throw cookieError("COOKIE_IMPORT_INVALID", "bad-path", rowIndex)
+    for (const key of ["secure", "httpOnly", "session", "hostOnly"]) if (row[key] !== undefined && typeof row[key] !== "boolean") throw cookieError("COOKIE_IMPORT_INVALID", "bad-flag-type", rowIndex)
     const rawExpiry = row.expires ?? row.expirationDate
     let expires
     if (rawExpiry !== undefined && rawExpiry !== -1 && row.session !== true) {
-      if (typeof rawExpiry !== "number" || !Number.isFinite(rawExpiry) || rawExpiry <= now) {
-        const expired = new Error("COOKIE_IMPORT_EXPIRED")
-        Object.defineProperties(expired, { rowIndex: { value: rowIndex }, rule: { value: "expired" } })
-        throw expired
-      }
-      expires = rawExpiry
+      // Some exporters write milliseconds. A seconds expiry beyond the
+      // year 5138 (1e11) cannot be a real session, so treat larger values
+      // as milliseconds instead of handing the browser an absurd date.
+      if (typeof rawExpiry !== "number" || !Number.isFinite(rawExpiry))
+        throw cookieError("COOKIE_IMPORT_INVALID", "bad-expiry-type", rowIndex)
+      const expirySeconds = rawExpiry > 1e11 ? rawExpiry / 1000 : rawExpiry
+      if (expirySeconds <= now) throw cookieError("COOKIE_IMPORT_EXPIRED", "expired", rowIndex)
+      if (expirySeconds > now + 10 * 365 * 86400)
+        throw cookieError("COOKIE_IMPORT_INVALID", "expiry-too-far", rowIndex)
+      expires = expirySeconds
     }
     const sameSites = { strict: "Strict", lax: "Lax", none: "None", no_restriction: "None", unspecified: "Lax" }
     const sameSiteKey = typeof row.sameSite === "string" ? row.sameSite.toLowerCase() : ""
     const sameSite = row.sameSite === undefined ? "Lax" : Object.hasOwn(sameSites, sameSiteKey) ? sameSites[sameSiteKey] : undefined
-    if (row.partitionKey !== undefined || row.partitioned) throw new Error("COOKIE_IMPORT_INVALID")
-    if (!sameSite) throw new Error("COOKIE_IMPORT_INVALID")
+    if (row.partitionKey !== undefined || row.partitioned) throw cookieError("COOKIE_IMPORT_INVALID", "partitioned-cookie", rowIndex)
+    if (!sameSite) throw cookieError("COOKIE_IMPORT_INVALID", "bad-samesite", rowIndex)
     const secure = row.secure ?? true
     if (sameSite === "None" && !secure || row.name.startsWith("__Secure-") && !secure
-      || row.name.startsWith("__Host-") && (!secure || path !== "/" || domain.startsWith("."))) throw new Error("COOKIE_IMPORT_INVALID")
-    const key = `${row.name}\0${domain}\0${path}`
-    if (seen.has(key)) throw new Error("COOKIE_IMPORT_INVALID")
+      || row.name.startsWith("__Host-") && (!secure || path !== "/" || domain.startsWith("."))) throw cookieError("COOKIE_IMPORT_INVALID", "prefix-rule", rowIndex)
+    // Host-only is the safe default: a plain paste or a JSON row without
+    // an explicit leading-dot domain / hostOnly:false must not be widened
+    // into a domain cookie replayed to every subdomain. The URL form
+    // scopes it to exactly this host.
+    const hostOnly = row.hostOnly === true || (row.hostOnly === undefined && !domain.startsWith("."))
+    const key = `${row.name}\0${domain.replace(/^\./, "")}\0${path}\0${hostOnly ? "host" : "domain"}`
+    if (seen.has(key)) throw cookieError("COOKIE_IMPORT_INVALID", "duplicate-cookie", rowIndex)
     seen.add(key)
-    // A host-only cookie must not be widened into a domain cookie sent to
-    // subdomains: the URL form scopes it to exactly this host.
-    const scope = row.hostOnly === true
+    const scope = hostOnly
       ? { url: `https://${domain.replace(/^\./, "")}${path}` }
       : { domain, path }
     return { name: row.name, value: row.value, ...scope, secure, httpOnly: row.httpOnly ?? false, sameSite, ...(expires === undefined ? {} : { expires }) }
@@ -128,7 +154,8 @@ function validateCookieRows(rows, site, host, now) {
 // the same way before any browser mutation.
 export const MAX_COOKIE_BYTES = 64 * 1024
 export function parseSiteCookies(text, site, now = Date.now() / 1000) {
-  if (typeof text !== "string" || Buffer.byteLength(text) > MAX_COOKIE_BYTES) throw new Error("COOKIE_IMPORT_INVALID")
+  if (typeof text !== "string") throw cookieError("COOKIE_IMPORT_INVALID", "not-text")
+  if (Buffer.byteLength(text) > MAX_COOKIE_BYTES) throw cookieError("COOKIE_IMPORT_INVALID", "paste-too-large")
   const host = new URL(site.url).hostname
   let rows
   const trimmed = text.trim()
@@ -141,7 +168,7 @@ export function parseSiteCookies(text, site, now = Date.now() / 1000) {
       rows = [{ name: "refresh_token", value: trimmed, domain: host, secure: true, httpOnly: true }]
       return validateCookieRows(rows, site, host, now)
     }
-    if (!site.anonymous) throw new Error("COOKIE_IMPORT_NAME_REQUIRED")
+    if (!site.anonymous) throw cookieError("COOKIE_IMPORT_NAME_REQUIRED", "missing-name")
     // Preserve the existing guest-site parser behavior unchanged.
   }
   try {
@@ -150,7 +177,9 @@ export function parseSiteCookies(text, site, now = Date.now() / 1000) {
   } catch {
     rows = parsePlainCookies(text, host, now)
   }
-  if (!rows || !rows.length || rows.length > 100) throw new Error("COOKIE_IMPORT_INVALID")
+  if (!rows) throw cookieError("COOKIE_IMPORT_INVALID", "malformed-json")
+  if (!rows.length) throw cookieError("COOKIE_IMPORT_INVALID", "empty-paste")
+  if (rows.length > 100) throw cookieError("COOKIE_IMPORT_INVALID", "too-many-cookies")
   return validateCookieRows(rows, site, host, now)
 }
 
