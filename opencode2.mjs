@@ -68,6 +68,14 @@ export function pluginsOf(mod) {
   return out
 }
 
+// Linear trailing-slash trim (no regex): base URLs are library input, and a
+// /\/+$/ replace is polynomial on long slash runs (CodeQL js/polynomial-redos).
+const trimTrailingSlashes = (value) => {
+  let end = value.length
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1
+  return end === value.length ? value : value.slice(0, end)
+}
+
 const urlOf = (input) =>
   typeof input === "string" ? input : input instanceof URL ? input.href : (input?.url ?? String(input))
 
@@ -79,8 +87,8 @@ export function wrapFetch(next, base, options) {
   return async (input, init = {}) => {
     const o = await options()
     let url = urlOf(input)
-    const from = String(base ?? "").replace(/\/+$/, "")
-    const to = o.baseURL ? String(o.baseURL).replace(/\/+$/, "") : ""
+    const from = trimTrailingSlashes(String(base ?? ""))
+    const to = o.baseURL ? trimTrailingSlashes(String(o.baseURL)) : ""
     // Path-boundary match only: a sibling prefix (…/v1evil) is not rewritten.
     if (from && to && from !== to && (url === from || url.startsWith(`${from}/`) || url.startsWith(`${from}?`) || url.startsWith(`${from}#`)))
       url = to + url.slice(from.length)
