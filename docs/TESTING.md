@@ -1,5 +1,31 @@
 # Test evidence — 2026-12-09
 
+## Bug-hunter layer (2026-12-14)
+
+`test/bug-hunter/` is the adversarial layer that runs inside `npm test`
+(fast, deterministic, fixed seeds, no website traffic):
+
+- `bug-hunter.test.mjs` — invariant/property batteries over the cookie
+  parser (all seven sites, mutated valid JSON), transcript validation,
+  conversation scope/keys, error mapping, options validation,
+  selector-map merging, conversation-pool sequences and response
+  shaping. Every rejection must be a precise code and must never echo
+  the synthetic secret marker.
+- `e2e-contract.test.mjs` — the full host path: Magpie/OpenCode agent
+  request -> provider hook -> validation -> conversation routing ->
+  browser hop (stubbed at `BrowserRuntime.chatTurn`, the exact seam the
+  real browser send sits behind) -> OpenAI-shaped response, streaming
+  and non-streaming. Every hop's failure (auth, policy, tools,
+  malformed body, busy, tab closed, 403/429, missing map, unknown raw
+  failure) must surface as a precise code, status and next-step
+  guidance. Incomplete-map sites must refuse with
+  `BROWSER_MAPPING_REQUIRED` before any browser/profile work.
+
+Run only this layer with
+`npx --yes bun@1.4.5 test test/bug-hunter/bug-hunter.test.mjs test/bug-hunter/e2e-contract.test.mjs`.
+Real-browser hops remain proven by `npm run test:browser` (intercepted
+Chromium fixtures); neither layer is live-site acceptance.
+
 ## Scope
 
 This test evidence was recorded in the repository checkout on the session's working branch. The major-version number is **6.0.1, unreleased test build**. The owner subsequently authorized finalizing/merging an installable test baseline, with live Magpie acceptance to follow. Merge is therefore no longer conditional on live acceptance for this test baseline. Source pushes, merge and an installable tarball do not establish live-site readiness or constitute npm publication; the incomplete site mappings below remain blockers to claiming seven working integrations.

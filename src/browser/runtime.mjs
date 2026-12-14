@@ -436,6 +436,9 @@ export class BrowserRuntime {
   }
   async readModels(profile, signal) {
     signal?.throwIfAborted()
+    // Fail precisely before any browser/profile work: an incomplete map
+    // can never discover or chat, and PROFILE_UNAVAILABLE would mask why.
+    requireChatMapping(this.selectors)
     let page
     if (this.reuseConnectedTab) {
       page = await this.connectedPage(profile)
@@ -497,6 +500,7 @@ export class BrowserRuntime {
     // uncertain submissions are still never replayed.
     identity.freshStart = identity.key === null && !request.messages.some((message) => message.role === "assistant")
     if (identity.key !== null && !validConversationKey(identity.key) || identity.agent && !/^[a-f0-9]{64}$/.test(identity.agent)) throw new Error("BROWSER_INVALID_CONVERSATION")
+    requireChatMapping(this.selectors)
     return this.serial(profile, async () => {
       const pool = this.pool(profile)
       await pool.sweep()
