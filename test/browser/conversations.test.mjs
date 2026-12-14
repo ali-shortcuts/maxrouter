@@ -272,3 +272,36 @@ test("keyless follow-up after a retest resolves to the live entry, not detached"
   pool.complete(second, messageKeys(first), "answer")
   expect(pool.find({ key: null, agent: "", model: "model", keys: messageKeys(follow) }).entry).toBe(second)
 })
+
+// Owner report 2026-12-14 (round 2 bricking): a host reusing one
+// conversation key across model-test rounds/models, with a fresh
+// transcript each time, must start a new conversation instead of
+// failing every later probe instantly before the website. Exact
+// retries stay cached, continuations keep every guard, managed
+// conv-* IDs stay closed, uncertain turns are never replayed.
+test("keyed fresh transcript replaces the stale entry; guards otherwise unchanged", async () => {
+  const pool = new ConversationPool({ sharedPage: true })
+  const entry = await completed(pool, "magpie-test-session")
+  const fresh = (messages, model = "model") => ({ ...identity(messages, "magpie-test-session"), model, freshStart: true })
+  // Same key + same prompt + different model: not an exact retry.
+  expect(pool.find(fresh(first, "other-model")).stale).toBe(entry)
+  // Same key + varying prompt: fresh conversation in the same session.
+  expect(pool.find(fresh([{ role: "user", content: "hi round2" }])).stale).toBe(entry)
+  // Exact retry stays cached; continuation stays on the entry.
+  expect(pool.find(fresh(first)).cached).toBe(true)
+  expect(pool.find({ ...identity(follow, "magpie-test-session"), freshStart: true }).entry.id).toBe(entry.id)
+  // Without the fresh-start opt-in the strict conflict remains.
+  expect(() => pool.find({ ...identity(first, "magpie-test-session"), model: "other-model" }))
+    .toThrow("BROWSER_CONVERSATION_CONFLICT")
+  // After retirement the host key may start fresh; a managed ID may not.
+  await pool.retire(entry)
+  expect(pool.find(fresh(first, "other-model"))).toBeNull()
+  expect(() => pool.find({ ...identity(first, entry.id), freshStart: true }))
+    .toThrow("BROWSER_CONVERSATION_CLOSED")
+  // Continuation-shaped reuse of a retired host key stays closed.
+  expect(() => pool.find({ ...identity(follow, "magpie-test-session"), freshStart: false }))
+    .toThrow("BROWSER_CONVERSATION_CLOSED")
+  // Uncertain identical submission is never replayed, fresh or not.
+  pool.markUncertain(messageKeys(first))
+  expect(() => pool.find(fresh(first, "other-model"))).toThrow("BROWSER_TURN_UNCERTAIN")
+})
