@@ -434,7 +434,17 @@ export class BrowserRuntime {
   async readModels(profile, signal) {
     signal?.throwIfAborted()
     let page
-    if (this.reuseConnectedTab) page = await this.connectedPage(profile)
+    if (this.reuseConnectedTab) {
+      page = await this.connectedPage(profile)
+      if (recordedNavigationFailure(page) && ![...this.pool(profile).entries.values()].some((entry) => entry.page === page && !entry.detached)) {
+        // Explicit discovery after an earlier 403/429 on the connected
+        // tab: one fresh navigation, mirroring the catalogue-tab path,
+        // so a recovered site is usable instead of failing forever on
+        // the recorded code. Never navigates a tab carrying a live
+        // conversation, and never retries automatically.
+        await navigateSite(page, this.site)
+      }
+    }
     else {
       const context = await this.context(profile)
       page = this.cataloguePages.get(profile)
@@ -456,7 +466,7 @@ export class BrowserRuntime {
     }
     this.cataloguePages.set(profile, page)
     signal?.throwIfAborted()
-    const models = await discoverModels(page, this.site, this.selectors)
+    const models = await discoverModels(page, this.site, this.selectors, { signal })
     this.catalogues.set(profile, models)
     return models
   }
@@ -524,25 +534,25 @@ export class BrowserRuntime {
           } else await navigateSite(page, this.site)
           browserStage = "new-chat"
           signal?.throwIfAborted()
-          await freshChat(page, this.site, this.selectors)
+          await freshChat(page, this.site, this.selectors, { signal })
           browserStage = "conversation-catalogue"
-          const models = await discoverModels(page, this.site, this.selectors)
+          const models = await discoverModels(page, this.site, this.selectors, { signal })
           model = models.get(request.model)
           if (!model) throw new Error("BROWSER_MODEL_UNAVAILABLE: refresh the model list")
           browserStage = "select-model"
           signal?.throwIfAborted()
-          await selectModel(page, this.selectors, model)
+          await selectModel(page, this.selectors, model, { signal })
           entry = await pool.create(page, identity)
         } else {
           browserStage = "validate-continuation"
-          await assertReady(page, this.site, this.selectors)
+          await assertReady(page, this.site, this.selectors, { signal })
           await assertAnswerHistory(page, this.selectors, entry.answerHashes)
-          const models = await discoverModels(page, this.site, this.selectors)
+          const models = await discoverModels(page, this.site, this.selectors, { signal })
           model = models.get(entry.model)
           if (!model) throw new Error("BROWSER_MODEL_UNAVAILABLE")
-          if (this.selectors.modelSelect && model.value !== null) await selectModel(page, this.selectors, model, { preserveCurrent: true })
+          if (this.selectors.modelSelect && model.value !== null) await selectModel(page, this.selectors, model, { preserveCurrent: true, signal })
           if (this.selectors.modelTrigger && model.value !== null) {
-            await selectModel(page, this.selectors, model, { preserveCurrent: true })
+            await selectModel(page, this.selectors, model, { preserveCurrent: true, signal })
             await assertAnswerHistory(page, this.selectors, entry.answerHashes)
           }
         }

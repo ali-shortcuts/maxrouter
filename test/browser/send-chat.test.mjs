@@ -1,13 +1,13 @@
 import { test, expect } from "bun:test"
-import { sendChat, selectModel } from "../../src/browser/ui.mjs"
+import { sendChat, selectModel, waitForIdle } from "../../src/browser/ui.mjs"
 import { siteById } from "../../src/browser/sites.mjs"
 import { BrowserRuntime } from "../../src/browser/runtime.mjs"
 
 // Minimal stateful page mock: enough locator surface for sendChat/selectModel
 // without a real browser. No website traffic.
 const SELECTORS = { composer: "#c", send: "#s", newChat: "#n", assistant: ".a", busy: "#busy", done: ".done", error: ".err" }
-function mockPage({ fillTransform = (text) => text, answer = "OK" } = {}) {
-  const state = { composerValue: "", answers: [], sent: 0, submitted: 0 }
+function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill = false, clearOnSend = false, errorUntilMs = 0, busyUntilMs = 0, duplicateUntilMs = 0, sendEnableDelayMs = 0 } = {}) {
+  const state = { composerValue: "", answers: [], sent: 0, submitted: 0, filledAt: 0, sentAt: 0 }
   const control = (extra = {}) => {
     const locator = {
       filter: () => locator,
@@ -26,7 +26,7 @@ function mockPage({ fillTransform = (text) => text, answer = "OK" } = {}) {
   const answersLocator = () => {
     const locator = {
       filter: () => locator,
-      count: async () => state.answers.length,
+      count: async () => state.answers.length + (duplicateUntilMs && state.sentAt && Date.now() - state.sentAt < duplicateUntilMs ? 1 : 0),
       nth: (index) => control({
         innerText: async () => state.answers[index],
         locator: () => control({ count: async () => 1 })
@@ -40,10 +40,15 @@ function mockPage({ fillTransform = (text) => text, answer = "OK" } = {}) {
     keyboard: { press: async () => {} },
     locator: (selector) => {
       if (selector === SELECTORS.assistant) return answersLocator()
-      if (selector === SELECTORS.error) return control({ count: async () => 0 })
-      if (selector === SELECTORS.busy) return control({ evaluateAll: async (fn) => fn([]) })
-      if (selector === SELECTORS.composer) return control({ fill: async (text) => { state.composerValue = fillTransform(text) } })
-      if (selector === SELECTORS.send) return control({ click: async () => { state.sent++; state.answers.push(answer) } })
+      if (selector === SELECTORS.error) return control({ count: async () => errorUntilMs && state.sentAt && Date.now() - state.sentAt < errorUntilMs ? 1 : 0 })
+      if (selector === SELECTORS.busy) return control({ evaluateAll: async (fn) => fn(
+        (busyAfterFill && state.filledAt && !state.sentAt) || (busyUntilMs && state.sentAt && Date.now() - state.sentAt < busyUntilMs)
+          ? [{ matches: () => false, getAttribute: () => null, parentElement: null, getRootNode: () => ({}) }] : []) })
+      if (selector === SELECTORS.composer) return control({ fill: async (text) => { state.composerValue = fillTransform(text); state.filledAt = Date.now() } })
+      if (selector === SELECTORS.send) return control({
+        isEnabled: async () => !sendEnableDelayMs || (state.filledAt && Date.now() - state.filledAt >= sendEnableDelayMs),
+        click: async () => { state.sent++; state.sentAt = Date.now(); if (clearOnSend) state.composerValue = ""; state.answers.push(answer) }
+      })
       return control()
     }
   }
@@ -161,4 +166,86 @@ test("explicit model discovery re-navigates a catalogue page poisoned by an earl
     expect(models.size).toBe(1)
     expect(navigations).toBe(2)
   } finally { await runtime.dispose() }
+})
+
+test("final pre-submit gate refuses dispatch when generation starts during preparation", async () => {
+  const { page, state } = mockPage({ busyAfterFill: true })
+  await expect(sendChat(page, site, SELECTORS, { prompt: "hello", onSubmit: () => { state.submitted++ } }))
+    .rejects.toThrow("BROWSER_CONVERSATION_BUSY")
+  expect(state.submitted).toBe(0)
+  expect(state.sent).toBe(0)
+})
+
+test("fast answer with no Stop ever rendered completes via new-element corroboration", async () => {
+  const { page, state } = mockPage({ clearOnSend: true })
+  const noDone = { ...SELECTORS, done: undefined }
+  const text = await sendChat(page, site, noDone, { prompt: "hello", timeoutMs: 10_000 })
+  expect(text).toBe("OK")
+  expect(state.sent).toBe(1)
+})
+
+test("terminal empty answer fails precisely instead of timing out", async () => {
+  const { page } = mockPage({ answer: "" })
+  const started = Date.now()
+  await expect(sendChat(page, site, SELECTORS, { prompt: "hello", timeoutMs: 30_000 }))
+    .rejects.toThrow("empty answer")
+  expect(Date.now() - started).toBeLessThan(10_000)
+})
+
+test("transient alert during generation does not kill a recoverable turn", async () => {
+  const { page, state } = mockPage({ errorUntilMs: 500, busyUntilMs: 800 })
+  const text = await sendChat(page, site, SELECTORS, { prompt: "hello", timeoutMs: 10_000 })
+  expect(text).toBe("OK")
+  expect(state.sent).toBe(1)
+})
+
+test("transient duplicate answer node settles instead of instant ambiguity", async () => {
+  const { page, state } = mockPage({ duplicateUntilMs: 300, busyUntilMs: 200 })
+  const text = await sendChat(page, site, SELECTORS, { prompt: "hello", timeoutMs: 10_000 })
+  expect(text).toBe("OK")
+  expect(state.sent).toBe(1)
+})
+
+test("slow Send enablement beyond the old 2 s debounce is observed", async () => {
+  const { page, state } = mockPage({ sendEnableDelayMs: 3500 })
+  const text = await sendChat(page, site, SELECTORS, { prompt: "hello", timeoutMs: 15_000 })
+  expect(text).toBe("OK")
+  expect(state.sent).toBe(1)
+})
+
+test("waitForIdle requires idle to hold, catching Stop that renders late", async () => {
+  const started = Date.now()
+  const page = { locator: () => ({ filter: () => ({ evaluateAll: async (fn) => {
+    const elapsed = Date.now() - started
+    return fn(elapsed >= 250 && elapsed < 800
+      ? [{ matches: () => false, getAttribute: () => null, parentElement: null, getRootNode: () => ({}) }] : [])
+  } }) }) }
+  await waitForIdle(page, "#busy", { timeoutMs: 5000 })
+  expect(Date.now() - started).toBeGreaterThanOrEqual(800)
+})
+
+test("generation starting during the model preserve-check is caught by the final gate", async () => {
+  const { page, state } = mockPage()
+  const selectors = { ...SELECTORS, modelTrigger: "#t", modelOptions: ".opt", modelIdAttribute: "text" }
+  const baseLocator = page.locator
+  page.locator = (selector) => {
+    if (selector === "#t") {
+      const trigger = { filter: () => trigger, count: async () => 1,
+        innerText: async () => { state.busyNow = true; return "Model A" } }
+      return trigger
+    }
+    if (selector === ".opt") { const o = { filter: () => o, count: async () => 0 }; return o }
+    if (selector === SELECTORS.busy) {
+      const busy = { filter: () => busy, evaluateAll: async (fn) => fn(state.busyNow
+        ? [{ matches: () => false, getAttribute: () => null, parentElement: null, getRootNode: () => ({}) }] : []) }
+      return busy
+    }
+    return baseLocator(selector)
+  }
+  await expect(sendChat(page, site, selectors, {
+    prompt: "hello", expectedModel: { value: "Model A", name: "Model A" },
+    onSubmit: () => { state.submitted++ }
+  })).rejects.toThrow("BROWSER_CONVERSATION_BUSY")
+  expect(state.submitted).toBe(0)
+  expect(state.sent).toBe(0)
 })
