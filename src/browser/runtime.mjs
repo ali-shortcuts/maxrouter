@@ -53,8 +53,8 @@ export class BrowserRuntime {
   }
   async context(profile, { create = false } = {}) {
     if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
-    if (!create && this.reuseConnectedTab && this.closedContexts.has(profile)) throw new Error("BROWSER_SESSION_TAB_CLOSED: reopen the connection explicitly; no browser was restarted")
     if (this.contexts.has(profile)) return this.contexts.get(profile)
+    if (!create && this.reuseConnectedTab && this.closedContexts.has(profile)) throw new Error("BROWSER_SESSION_TAB_CLOSED: reopen the connection explicitly; no browser was restarted")
     if (this.starting.has(profile)) return this.starting.get(profile)
     const opening = (async () => {
       let path
@@ -79,6 +79,9 @@ export class BrowserRuntime {
         this.catalogues.delete(profile)
       })
       this.contexts.set(profile, context)
+      // An explicit reconnect launched a fresh context for this profile:
+      // the stale closed marker must not brick it for the runtime's life.
+      this.closedContexts.delete(profile)
       return context
     })().finally(() => this.starting.delete(profile))
     this.starting.set(profile, opening)
