@@ -310,16 +310,55 @@ test("uncertain record carries the originating entry; recorded completion clears
   const pool = new ConversationPool({ sharedPage: true })
   const entry = await pool.create(page(), { key: null, agent: "", model: "model-a", keys: messageKeys(first) }, { ownPage: true })
   pool.markUncertain(messageKeys(first), { agent: "", entry, model: "model-a" })
-  const record = pool.uncertainRecord(messageKeys(first), "")
+  const record = pool.uncertainRecord(messageKeys(first), "", "model-a")
   expect(record.entryId).toBe(entry.id)
   expect(record.model).toBe("model-a")
-  expect(() => pool.find({ key: null, agent: "", model: "model-b", keys: messageKeys(first), freshStart: true }))
+  // Model-scoped: the same model's fresh probe is refused (never
+  // replayed without evidence), but a different model's explicit
+  // test is not a replay of model-a's turn and must dispatch —
+  // transcript-only scoping bricked all six models in round 2
+  // (owner v0.1.8: round 1 reached, round 2 zero dispatch).
+  expect(() => pool.find({ key: null, agent: "", model: "model-a", keys: messageKeys(first), freshStart: true }))
+    .toThrow("BROWSER_TURN_UNCERTAIN")
+  expect(pool.find({ key: null, agent: "", model: "model-b", keys: messageKeys(first), freshStart: true })).toBeNull()
+  // Keyed/agent requests keep the transcript-wide guard.
+  expect(() => pool.find({ key: "host-session", agent: "", model: "model-b", keys: messageKeys(first), freshStart: true }))
     .toThrow("BROWSER_TURN_UNCERTAIN")
   // Reconciliation recorded the landed answer: the mark clears and a
   // fresh probe may dispatch again.
   pool.complete(entry, messageKeys(first), "landed answer")
-  expect(pool.uncertainRecord(messageKeys(first), "")).toBeNull()
-  expect(pool.find({ key: null, agent: "", model: "model-b", keys: messageKeys(first), freshStart: true })).toBeNull()
+  expect(pool.uncertainRecord(messageKeys(first), "", "model-a")).toBeNull()
+  expect(pool.find({ key: null, agent: "", model: "model-a", keys: messageKeys(first), freshStart: true })).toBeNull()
+})
+
+test("uncertain entry is quarantined from eviction, sweep, retire and warm reuse", async () => {
+  const pool = new ConversationPool({ sharedPage: true, maximum: 2, idleMs: 0 })
+  const uncertainPage = page()
+  const entry = await pool.create(uncertainPage, { key: null, agent: "", model: "model-a", keys: messageKeys(first) }, { ownPage: true })
+  entry.submitted = true
+  pool.markUncertain(messageKeys(first), { agent: "", entry, model: "model-a" })
+  // Warm reuse must never hand out (or accept) the evidence tab.
+  pool.releaseWarm(uncertainPage)
+  expect(pool.isWarm(uncertainPage)).toBe(false)
+  pool.warmPages.set(uncertainPage, Date.now())
+  expect(pool.acquireWarm()).toBeNull()
+  pool.warmPages.delete(uncertainPage)
+  // Capacity eviction and idle sweep skip the quarantined entry;
+  // other entries are evicted instead and its tab stays open.
+  const other = await pool.create(page(), { key: null, agent: "", model: "model-b" }, { ownPage: true })
+  pool.complete(other, messageKeys(first), "answer")
+  const third = await pool.create(page(), { key: null, agent: "", model: "model-c" }, { ownPage: true })
+  expect(pool.entries.has(entry.id)).toBe(true)
+  expect(uncertainPage.closed).toBe(false)
+  await pool.sweep()
+  expect(pool.entries.has(entry.id)).toBe(true)
+  expect(uncertainPage.closed).toBe(false)
+  // Plain retire is refused; explicit force (close/dispose) works.
+  expect(await pool.retire(entry)).toBe(false)
+  expect(uncertainPage.closed).toBe(false)
+  await pool.retire(entry, { force: true })
+  expect(uncertainPage.closed).toBe(true)
+  expect(third).toBeTruthy()
 })
 
 test("warm probe tabs are bounded, reused, and pruned when user-closed", async () => {
