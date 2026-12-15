@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test"
-import { sendChat, selectModel, waitForIdle } from "../../src/browser/ui.mjs"
+import { sendChat, selectModel, waitForIdle, layoutError, attachLayoutDiagnostics } from "../../src/browser/ui.mjs"
 import { siteById } from "../../src/browser/sites.mjs"
 import { BrowserRuntime } from "../../src/browser/runtime.mjs"
 
@@ -317,4 +317,24 @@ test("abort after submit with no landed answer fails bounded as response timeout
   expect(outcome).toContain("BROWSER_RESPONSE_TIMEOUT")
   expect(Date.now() - started).toBeLessThan(5000)
   expect(state.sent).toBe(1)
+})
+
+// Owner v0.1.4: banner said only "stage new-chat" (the runtime's outer
+// stage) while the broken control inside freshChat stayed unknown.
+// Layout errors must carry inner stage + visible counts + viewport,
+// never page text/selectors/URLs.
+test("layout diagnostics carry inner stage, counts and viewport only", async () => {
+  const counts = { "#c": 2, "#s": 0, "#n": 0, "#t": 1 }
+  const page = {
+    viewportSize: () => ({ width: 800, height: 600 }),
+    locator: (selector) => ({ filter: () => ({ count: async () => counts[selector] ?? 0 }) })
+  }
+  const error = layoutError("send")
+  expect(error.innerStage).toBe("send")
+  await attachLayoutDiagnostics(error, page, { composer: "#c", send: "#s", newChat: "#n", modelTrigger: "#t" })
+  expect(error.layoutDetail).toBe("composer=2 send=0 new-chat=0 model-trigger=1 viewport=800x600")
+  expect(error.message).not.toContain("#s")
+  const other = new Error("BROWSER_SITE_ERROR: secret page text")
+  await attachLayoutDiagnostics(other, page, { composer: "#c" })
+  expect(other.layoutDetail).toBeUndefined()
 })

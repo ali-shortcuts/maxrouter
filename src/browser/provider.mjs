@@ -214,7 +214,13 @@ export function defineBrowserProvider(siteId) {
                 // message, so no new detail leaks by default.
                 const uiStage = /^BROWSER_UI_TIMEOUT: ([a-z0-9-]+)$/.exec(String(error?.message || ""))?.[1]
                 const browserStage = typeof error?.browserStage === "string" && /^[a-z-]+$/.test(error.browserStage) ? error.browserStage : null
-                const detail = [uiStage, browserStage ? `stage ${browserStage}` : null].filter(Boolean).join(" ")
+                const innerStage = typeof error?.innerStage === "string" && /^[a-z-]+$/.test(error.innerStage) ? error.innerStage : null
+                const layoutDetail = typeof error?.layoutDetail === "string"
+                  && /^(?:(?:composer|send|new-chat|model-trigger)=\d+ ?)+$|^(?:(?:composer|send|new-chat|model-trigger)=\d+ )*viewport=\d+x\d+$/.test(error.layoutDetail)
+                  ? error.layoutDetail : null
+                const detail = [uiStage, browserStage ? `stage ${browserStage}` : null,
+                  innerStage && innerStage !== browserStage ? `inner ${innerStage}` : null,
+                  layoutDetail].filter(Boolean).join(" ")
                 return Response.json({ error: { code, message: `${code}${detail ? `: ${detail}` : ""}. Check the browser window and selector mapping; no automatic retry was sent.${GUIDANCE[code] ? ` ${GUIDANCE[code]}` : ""}`, type: "browser_bridge_error" } }, {
                   status: code === "BROWSER_LOGIN_REQUIRED" ? 401 : code === "BROWSER_CANCELLED" ? 499 : code === "INVALID_MESSAGES" || code === "BROWSER_TEXT_ONLY" || code === "BROWSER_UNSUPPORTED_PARAMETER" || code === "BROWSER_INVALID_CONVERSATION" ? 400 : code.startsWith("BROWSER_CONVERSATION_") || code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_CONTROL_OBSTRUCTED" ? 409 : 502
                 })
