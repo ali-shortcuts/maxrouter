@@ -165,12 +165,56 @@ export async function hasVisibleChallenge(page) {
   catch { return false }
 }
 export const CAPTCHA_MESSAGE = "BROWSER_CAPTCHA_REQUIRED: the website is showing a CAPTCHA/bot check. Solve it yourself in the open plugin browser window, then send again. It is never solved or bypassed automatically"
+// Tagged so the host banner says a challenge is waiting for the human
+// even when the host request itself timed out during the pause.
+export function captchaError() {
+  const error = new Error(CAPTCHA_MESSAGE)
+  Object.defineProperties(error, { challengeWaiting: { value: true, configurable: true } })
+  return error
+}
+// Bounded human window: poll structural challenge visibility only.
+// Returns true once clear, false when the bound expires. Never clicks,
+// solves, or otherwise touches the challenge.
+export async function waitChallengeClear(page, { timeoutMs, signal, onChallenge } = {}) {
+  const deadline = Date.now() + timeoutMs
+  let notified = false
+  for (;;) {
+    if (!await hasVisibleChallenge(page)) {
+      if (notified) onChallenge?.(false)
+      return true
+    }
+    if (!notified) { notified = true; onChallenge?.(true) }
+    signal?.throwIfAborted()
+    if (Date.now() >= deadline) return false
+    await delay(500, undefined, { signal }).catch((error) => { throw error })
+  }
+}
+// Structural snapshot of a tab for uncertain-turn reconciliation:
+// counts/flags and the composer contents only, read locally, never
+// logged or returned to the host.
+export async function inspectTurnState(page, selectors) {
+  try {
+    if (!page || page.isClosed()) return null
+    const answers = page.locator(selectors.assistant).filter({ visible: true })
+    const count = await answers.count()
+    const lastAnswer = count ? (await answers.nth(count - 1).innerText({ timeout: 5_000 })).trim() : ""
+    const composer = page.locator(selectors.composer).filter({ visible: true }).first()
+    const composerValue = await composer.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
+    return {
+      answers: count,
+      lastAnswer,
+      busy: await hasActiveGeneration(page, selectors.busy).catch(() => true),
+      challenge: await hasVisibleChallenge(page),
+      composerValue
+    }
+  } catch { return null }
+}
 export async function assertReady(page, site, selectors, { signal } = {}) {
   signal?.throwIfAborted()
   assertNavigationAllowed(page)
   assertSite(page, site)
   requireChatMapping(selectors)
-  if (await hasVisibleChallenge(page)) throw new Error(CAPTCHA_MESSAGE)
+  if (await hasVisibleChallenge(page)) throw captchaError()
   const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true })
   if (!await input.isEditable()) throw new Error("BROWSER_LOGIN_REQUIRED: composer is not editable")
   // Send visibility is deliberately NOT readiness either: narrow layouts
@@ -608,7 +652,7 @@ export async function assertAnswerHistory(page, selectors, hashes, { additional 
     if (hash !== hashes[index]) throw new Error("BROWSER_CONVERSATION_CONFLICT")
   }
 }
-export async function sendChat(page, site, selectors, { prompt, signal, timeoutMs = 120_000, abortObserveMs = 15_000, expectedAnswers = 0, expectedAnswerHashes, expectedModel, onSubmit, dispatchAfterTimeoutAbort = false }) {
+export async function sendChat(page, site, selectors, { prompt, signal, timeoutMs = 120_000, abortObserveMs = 15_000, expectedAnswers = 0, expectedAnswerHashes, expectedModel, onSubmit, dispatchAfterTimeoutAbort = false, captchaPause = false, captchaWaitMs = 300_000, onChallenge, beforeSubmit }) {
   // Fresh-start probe dispatch-after-host-timeout (see final gate):
   // preparation ignores a host TIMEOUT abort so the filled probe still
   // dispatches once; a user cancel (AbortError) still stops pre-submit.
@@ -621,6 +665,18 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
     prepSignal = controller.signal
   }
   prepSignal?.throwIfAborted()
+  // Probe CAPTCHA pause (owner v0.1.6): a challenge already visible
+  // before dispatch pauses this probe for a long human window instead
+  // of failing instantly; dispatch happens once, only after the human
+  // clears it, never into an active challenge. The pause ignores a
+  // host TIMEOUT abort (prepSignal) so the turn is still recorded;
+  // a user cancel still stops pre-submit. Bound expiry fails precise
+  // BROWSER_CAPTCHA_REQUIRED with nothing dispatched.
+  if (captchaPause && await hasVisibleChallenge(page)) {
+    if (!await waitChallengeClear(page, { timeoutMs: captchaWaitMs, signal: prepSignal, onChallenge }))
+      throw captchaError()
+    prepSignal?.throwIfAborted()
+  }
   await assertReady(page, site, selectors, { signal: prepSignal })
   if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
   if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
@@ -671,7 +727,19 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   // that window a manual send in the shared tab, a late picker reset or
   // a quota gate must not turn into our dispatch or our answer. Recheck
   // busy, error, answer count, Send enabled and the composer contents.
-  if (await hasVisibleChallenge(page)) throw new Error(CAPTCHA_MESSAGE)
+  // A challenge appearing in this window pauses a probe (bounded human
+  // window) and then re-runs the whole bundle: state may have changed
+  // while the human solved it. Never dispatch into an active challenge.
+  for (;;) {
+    if (await hasVisibleChallenge(page)) {
+      if (!captchaPause) throw captchaError()
+      if (!await waitChallengeClear(page, { timeoutMs: captchaWaitMs, signal: prepSignal, onChallenge }))
+        throw captchaError()
+      prepSignal?.throwIfAborted()
+      continue
+    }
+    break
+  }
   if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
   if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
   if (await page.locator(selectors.assistant).filter({ visible: true }).count() !== expectedAnswers) throw new Error("BROWSER_CHAT_NOT_EMPTY")
@@ -689,6 +757,21 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   // submit and observe completion like the post-submit abort path;
   // the recorded turn makes the exact retry/next round truthful
   // instead of a poisoned draft. Continuations never opt in.
+  // Caller dispatch gate (probe stagger / site-wide challenge pause)
+  // at the submit instant itself, after every final gate above. The
+  // wait can be long, so re-prove no challenge appeared on this tab
+  // before the single click.
+  if (beforeSubmit) {
+    await beforeSubmit()
+    if (await hasVisibleChallenge(page)) {
+      if (!captchaPause) throw captchaError()
+      if (!await waitChallengeClear(page, { timeoutMs: captchaWaitMs, signal: prepSignal, onChallenge }))
+        throw captchaError()
+    }
+    if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
+    if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
+    if (await page.locator(selectors.assistant).filter({ visible: true }).count() !== expectedAnswers) throw new Error("BROWSER_CHAT_NOT_EMPTY")
+  }
   if (!(dispatchAfterTimeoutAbort && signal?.aborted && signal.reason?.name === "TimeoutError"))
     signal?.throwIfAborted()
   // Exactly one submit. No retries or alternate provider fallback after a click.
@@ -710,7 +793,16 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   signal?.addEventListener("abort", noteAbort, { once: true })
   const deadline = Date.now() + timeoutMs
   let sawBusy = false, completionCandidate = null, overCountSince = null, alertSince = null, emptySince = null, challengeSeen = false
-  const observeDeadline = () => abortAt === null ? deadline : Math.min(deadline, abortAt + abortObserveMs)
+  // A post-submit challenge extends observation by the human window
+  // (owner v0.1.6: solved manually, but the abort+15 s / turn bound
+  // expired first, the landed answer was never recorded, and round 2
+  // poisoned as TURN_UNCERTAIN). The extension is bounded by
+  // captchaWaitMs from first sighting, plus a generation grace after
+  // the human clears it; it is independent of the host abort.
+  let challengeDeadline = null, challengeActive = false
+  const observeDeadline = () => Math.max(
+    abortAt === null ? deadline : Math.min(deadline, abortAt + abortObserveMs),
+    challengeDeadline ?? 0)
   try {
   while (Date.now() < observeDeadline()) {
     // Poll the flag as well as the event: an abort delivered before the
@@ -719,12 +811,26 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
     if (abortAt === null && signal?.aborted) abortAt = Date.now()
     assertSite(page, site)
     if (await hasVisibleChallenge(page)) {
-      // Pause, never solve: give the human the remaining bounded window
-      // to clear it in the open browser, then resume completion checks.
+      // Pause, never solve: give the human the bounded captchaWaitMs
+      // window to clear it in the open browser, then resume completion
+      // checks. Notify the runtime so new probe dispatches pause
+      // site-wide while the challenge is active.
+      if (!challengeActive) {
+        challengeActive = true
+        challengeDeadline = Math.max(challengeDeadline ?? 0, Date.now() + captchaWaitMs)
+        onChallenge?.(true)
+      }
       challengeSeen = true
       completionCandidate = null
       await delay(500)
       continue
+    }
+    if (challengeActive) {
+      challengeActive = false
+      onChallenge?.(false)
+      // Generation grace after the solve: the answer still has to land.
+      challengeDeadline = Math.max(challengeDeadline ?? 0,
+        Date.now() + Math.max(abortObserveMs, Math.min(30_000, captchaWaitMs)))
     }
     const busy = await hasActiveGeneration(page, selectors.busy)
     sawBusy ||= busy
@@ -809,7 +915,15 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
     } else { completionCandidate = null; overCountSince = null; emptySince = null }
     await delay(100)
   }
-  } finally { signal?.removeEventListener("abort", noteAbort) }
-  if (challengeSeen) throw new Error(CAPTCHA_MESSAGE)
+  } finally {
+    signal?.removeEventListener("abort", noteAbort)
+    // Bound expiry with the challenge still up must NOT release the
+    // site-wide dispatch gate: later probes would dispatch into the
+    // active challenge. The gate clears when the challenge actually
+    // clears (notified in the loop) or its tab closes (runtime prunes
+    // closed pages from the gate).
+    if (challengeActive && !await hasVisibleChallenge(page).catch(() => false)) onChallenge?.(false)
+  }
+  if (challengeSeen) throw captchaError()
   throw new Error("BROWSER_RESPONSE_TIMEOUT: completion was not confirmed; no retry was sent")
 }

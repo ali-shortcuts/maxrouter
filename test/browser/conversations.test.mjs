@@ -305,3 +305,39 @@ test("keyed fresh transcript replaces the stale entry; guards otherwise unchange
   pool.markUncertain(messageKeys(first))
   expect(() => pool.find(fresh(first, "other-model"))).toThrow("BROWSER_TURN_UNCERTAIN")
 })
+
+test("uncertain record carries the originating entry; recorded completion clears it", async () => {
+  const pool = new ConversationPool({ sharedPage: true })
+  const entry = await pool.create(page(), { key: null, agent: "", model: "model-a", keys: messageKeys(first) }, { ownPage: true })
+  pool.markUncertain(messageKeys(first), { agent: "", entry, model: "model-a" })
+  const record = pool.uncertainRecord(messageKeys(first), "")
+  expect(record.entryId).toBe(entry.id)
+  expect(record.model).toBe("model-a")
+  expect(() => pool.find({ key: null, agent: "", model: "model-b", keys: messageKeys(first), freshStart: true }))
+    .toThrow("BROWSER_TURN_UNCERTAIN")
+  // Reconciliation recorded the landed answer: the mark clears and a
+  // fresh probe may dispatch again.
+  pool.complete(entry, messageKeys(first), "landed answer")
+  expect(pool.uncertainRecord(messageKeys(first), "")).toBeNull()
+  expect(pool.find({ key: null, agent: "", model: "model-b", keys: messageKeys(first), freshStart: true })).toBeNull()
+})
+
+test("warm probe tabs are bounded, reused, and pruned when user-closed", async () => {
+  const pool = new ConversationPool({ sharedPage: true })
+  const pages = [page(), page(), page(), page(), page()]
+  for (const candidate of pages) pool.releaseWarm(candidate)
+  expect(pool.warmPages.size).toBe(4)
+  expect(pages[4].closed).toBe(true)
+  const firstWarm = pool.acquireWarm()
+  expect(firstWarm).toBe(pages[0])
+  pages[1].closed = true
+  expect(pool.acquireWarm()).toBe(pages[2])
+  // Retiring an old entry never closes a page a newer entry reuses.
+  expect(pool.acquireWarm()).toBe(pages[3])
+  const oldEntry = await pool.create(pages[3], { key: null, agent: "", model: "model" }, { ownPage: true })
+  const newEntry = await pool.create(pages[3], { key: null, agent: "", model: "model" }, { ownPage: true })
+  await pool.retire(oldEntry)
+  expect(pages[3].closed).toBe(false)
+  await pool.retire(newEntry)
+  expect(pages[3].closed).toBe(true)
+})

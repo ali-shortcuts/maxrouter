@@ -30,8 +30,8 @@ const selectors = {
   composer: "#prompt", send: "#send", newChat: "#new", assistant: ".answer",
   busy: "#busy", error: "#error", modelSelect: "#models"
 }
-function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, modelCount = 0 } = {}) {
-  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways, narrowSend, dupComposer, dupSend, narrowAfterFirstSend, dupNewChat })
+function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, modelCount = 0, challengeOnDispatch = 0, challengeSolveMs = 0 } = {}) {
+  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways, narrowSend, dupComposer, dupSend, narrowAfterFirstSend, dupNewChat, challengeOnDispatch, challengeSolveMs })
   return `<!doctype html><meta charset="utf-8">
   <button id="new">New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
   <select id="models">${modelCount ? Array.from({ length: modelCount }, (_, i) => `<option value="value-${i}">Fixture model ${i}</option>`).join("") : '<option value="a">Model A</option><option value="b">Model B</option><option value="paid" disabled>Locked model</option>'}</select>
@@ -69,7 +69,7 @@ const customSelectors = {
   modelTrigger: "#trigger", modelOptions: 'button[role="menuitemradio"]', modelIdAttribute: "data-testid"
 }
 const CUSTOM_MODELS = ["Model A", "Model B", "Model C", "Model D", "Model E", "Model F"]
-function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false } = {}) {
+function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, challengeOnDispatch = 0, challengeSolveMs = 0 } = {}) {
   return `<!doctype html><meta charset="utf-8">
   <button id="new" ${newChatHiddenAlways ? "hidden" : ""}>New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
   <h1 id="heading" hidden>Conversation</h1>
@@ -99,7 +99,23 @@ function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversat
     document.getElementById('busy').hidden = false;
     const answer = document.createElement('div'); answer.className = 'answer'; answer.textContent = 'par';
     document.getElementById('answers').append(answer);
-    setTimeout(() => { answer.textContent = 'OK'; document.getElementById('busy').hidden = true; }, ${generationMs});
+    // Burst-triggered bot check (owner v0.1.6): the Nth dispatch across
+    // all tabs (shared localStorage) raises a visible challenge frame;
+    // generation completes only after the human clears it
+    // (challengeSolveMs simulates the human; 0 = never solved).
+    const dispatchCount = Number(localStorage.getItem('dispatches') || 0) + 1;
+    localStorage.setItem('dispatches', String(dispatchCount));
+    if (${challengeOnDispatch} > 0 && dispatchCount === ${challengeOnDispatch}) {
+      const frame = document.createElement('iframe');
+      frame.title = 'reCAPTCHA'; frame.src = 'https://www.google.com/recaptcha/api2/anchor';
+      frame.width = '300'; frame.height = '80'; document.body.append(frame);
+      if (${challengeSolveMs} > 0) setTimeout(() => {
+        frame.remove();
+        setTimeout(() => { answer.textContent = 'OK'; document.getElementById('busy').hidden = true; }, ${generationMs});
+      }, ${challengeSolveMs});
+    } else {
+      setTimeout(() => { answer.textContent = 'OK'; document.getElementById('busy').hidden = true; }, ${generationMs});
+    }
   };
   // Narrow-window variants (owner v0.1.4: page refreshes home, then every
   // probe dies BROWSER_LAYOUT_CHANGED stage new-chat with zero sends).
@@ -132,7 +148,7 @@ function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversat
 async function fixture(options = {}, targetSite = site) {
   const context = await browser.newContext()
   const submissions = []
-  await context.exposeBinding("recordSubmit", (_source, entry) => submissions.push(entry))
+  await context.exposeBinding("recordSubmit", (_source, entry) => submissions.push({ ...entry, at: Date.now() }))
   await context.route("**/*", (route) => {
     if (route.request().url() === targetSite.url) return route.fulfill({ contentType: "text/html", body: html(options) })
     return route.abort()
@@ -440,7 +456,12 @@ test("a probe arriving while generation is in flight dispatches on its own tab i
     assert.equal(first.text, "Fixture answer")
     assert.equal(second.text, "Fixture answer")
     assert.deepEqual(submissions.map((entry) => entry.model).sort(), ["a", "b"])
-    assert.ok(Date.now() - started < 5000, "parallel probes must not serialize behind slow generation")
+    // Dispatches overlap the first generation (parallel, not serial
+    // behind slow generation) while staying staggered >= ~1.5 s
+    // apart so the burst is not bot-like simultaneous traffic.
+    const dispatchGap = submissions[1].at - submissions[0].at
+    assert.ok(dispatchGap >= 1500 && dispatchGap < 2500, `dispatch gap ${dispatchGap}ms`)
+    assert.ok(Date.now() - started < 9000, "parallel probes must not serialize behind slow generation")
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
 test("host abort mid-generation: completion is observed, next probes are not poisoned", async () => {
@@ -2495,8 +2516,10 @@ test("Duck.ai complete production map reads enabled checked models and no longer
       (error) => error instanceof Error && !/BROWSER_MAPPING_REQUIRED/.test(error.message)
     )
     assert.equal(submissions.length, 0)
-    // A failed shared-tab turn keeps the connected page open.
-    assert.equal(context.pages().length, 1)
+    // A failed probe turn keeps the connected page open; its probe
+    // tab stays warm in the window for the next round (bounded).
+    assert.ok(context.pages().includes(page))
+    assert.ok(context.pages().length <= 2)
   } finally { await runtime.dispose(); await context.close() }
 })
 
@@ -3502,5 +3525,102 @@ test("slow generation burst: two 6-model rounds every probe dispatched within ho
       assert.equal(submissions.length - before, 6, `round ${round} every probe dispatched`)
     }
     assert.deepEqual(submissions.map((entry) => entry.model).sort(), [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5])
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+
+// Owner v0.1.6: parallel tabs dispatch and models answer, but a CAPTCHA
+// appears mid-burst; the owner solves it manually and the plugin does
+// not wait — answers are not returned/recorded, and round 2 fails 6/6
+// instantly with 409 BROWSER_TURN_UNCERTAIN while the probe tab has
+// closed. Scaled shape: challenge on the 2nd dispatch, human solves
+// after 8 s (past the 6 s turn-observation bound), generation 300 ms.
+test("CAPTCHA mid-burst: pause for human, record answers, round 2 reuses warm tabs", async () => {
+  const { context, submissions } = await fixture({
+    customPicker: true, conversationLayout: true, generationMs: 300,
+    challengeOnDispatch: 2, challengeSolveMs: 8000
+  })
+  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 6000 })
+  runtime.context = async () => context
+  const newPage = context.newPage.bind(context)
+  let created = 0
+  context.newPage = async (...args) => { created++; return newPage(...args) }
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    for (let round = 1; round <= 2; round++) {
+      const before = submissions.length
+      const createdBefore = created
+      const out = new Array(CUSTOM_MODELS.length)
+      let next = 0
+      const worker = async () => {
+        while (next < CUSTOM_MODELS.length) {
+          const i = next++
+          try {
+            out[i] = (await runtime.chatTurn(profile,
+              { model: byName[CUSTOM_MODELS[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+              AbortSignal.timeout(30_000))).text
+          } catch (error) { out[i] = String(error?.message || error).slice(0, 160) }
+        }
+      }
+      await Promise.all([worker(), worker(), worker(), worker()])
+      console.log(`captcha round ${round}: dispatched=${submissions.length - before} createdTabs=${created - createdBefore} results=${JSON.stringify(out)}`)
+      assert.deepEqual(out, CUSTOM_MODELS.map(() => "OK"), `round ${round} all answer`)
+      assert.equal(submissions.length - before, 6, `round ${round} every probe dispatched`)
+      if (round === 2)
+        assert.equal(created - createdBefore, 0, "round 2 reuses warm probe tabs, no new-Chrome churn")
+    }
+    // Gentle dispatch: consecutive probe dispatches are staggered, and
+    // nothing dispatched while the challenge was waiting for the human
+    // (2nd dispatch raised it; the next dispatch follows the solve).
+    const times = submissions.map((entry) => entry.at)
+    for (let i = 1; i < times.length; i++)
+      assert.ok(times[i] - times[i - 1] >= 1500, `dispatch ${i} staggered by ${times[i] - times[i - 1]}ms`)
+    assert.ok(times[2] - times[1] >= 7000, `no dispatch into active challenge, gap=${times[2] - times[1]}ms`)
+  } finally {
+    context.newPage = newPage
+    await runtime.dispose().catch(() => {})
+    await context.close()
+  }
+})
+
+// Never solved: precise CAPTCHA failure after the bounded human
+// window, no dispatch into the active challenge, and the uncertain
+// turn is never replayed on the next round without evidence.
+test("CAPTCHA never solved: precise failure, gated dispatches, no replay", async () => {
+  const { context, submissions } = await fixture({
+    customPicker: true, conversationLayout: true, generationMs: 300,
+    challengeOnDispatch: 2, challengeSolveMs: 0
+  })
+  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 6000, captchaWaitMs: 3000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    const out = new Array(CUSTOM_MODELS.length)
+    let next = 0
+    const worker = async () => {
+      while (next < CUSTOM_MODELS.length) {
+        const i = next++
+        try {
+          out[i] = (await runtime.chatTurn(profile,
+            { model: byName[CUSTOM_MODELS[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+            AbortSignal.timeout(30_000))).text
+        } catch (error) { out[i] = String(error?.message || error).split(":")[0] }
+      }
+    }
+    await Promise.all([worker(), worker(), worker(), worker()])
+    console.log(`captcha never-solved: dispatched=${submissions.length} results=${JSON.stringify(out)}`)
+    assert.equal(out.filter((result) => result === "OK").length, 1, "only the pre-challenge probe answers")
+    assert.equal(out.filter((result) => result === "BROWSER_CAPTCHA_REQUIRED").length, 5,
+      "challenged and gated probes fail precise CAPTCHA, never layout/uncertain")
+    assert.equal(submissions.length, 2, "no dispatch into the active challenge")
+    // Round 2 identical probe: challenge still up, answer never
+    // landed, no evidence either way — refusal stands, no replay.
+    await assert.rejects(runtime.chatTurn(profile,
+      { model: byName[CUSTOM_MODELS[0]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+      AbortSignal.timeout(30_000)), /BROWSER_TURN_UNCERTAIN/)
+    assert.equal(submissions.length, 2, "uncertain turn never replayed")
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })

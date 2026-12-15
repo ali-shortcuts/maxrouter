@@ -45,8 +45,47 @@ export class ConversationPool {
     this.clock = clock
     this.entries = new Map()
     this.usedScopes = new Set()
-    this.uncertain = new Set()
+    // Uncertain turns keep a bounded record (hashes + originating entry)
+    // so a later identical fresh-start probe can RECONCILE against the
+    // originating tab's actual state instead of refusing forever: the
+    // owner solved a mid-burst CAPTCHA, the answer landed unobserved,
+    // and every round-2 probe then failed TURN_UNCERTAIN (v0.1.6).
+    // Reconciliation never replays a turn that may have dispatched
+    // without evidence; see BrowserRuntime.reconcileUncertain.
+    this.uncertain = new Map()
     this.closedRequests = new Set()
+    // Warm probe tabs: completed/discarded parallel-probe pages kept in
+    // the isolated window for reuse across model-test rounds, instead
+    // of closing and reopening tabs every round (owner v0.1.6: the
+    // probe Chrome/tab closed between rounds). Bounded; closed only
+    // on idle expiry, dispose, or user close (then replaced in-window).
+    this.warmPages = new Map()
+    this.warmMaximum = 4
+  }
+  releaseWarm(page) {
+    if (!page || page.isClosed()) return
+    if (!this.warmPages.has(page) && this.warmPages.size >= this.warmMaximum) {
+      // Beyond the warm bound a finished probe tab closes as before;
+      // tabs in the window stay bounded.
+      void page.close().catch(() => {})
+      return
+    }
+    this.warmPages.set(page, this.clock())
+  }
+  acquireWarm() {
+    for (const page of this.warmPages.keys()) {
+      this.warmPages.delete(page)
+      if (!page.isClosed()) return page
+    }
+    return null
+  }
+  isWarm(page) { return this.warmPages.has(page) }
+  // A warm tab reused by a newer probe is referenced by both the old
+  // (detached) entry and the live one; retiring the old entry must
+  // never close the page under the live turn.
+  pageSharedWithOther(entry) {
+    return this.isWarm(entry.page)
+      || [...this.entries.values()].some((other) => other !== entry && other.page === entry.page)
   }
   closedFingerprint(keys, agent, model) {
     return this.sharedPage ? digest(JSON.stringify([model, requestFingerprint(keys, agent)])) : requestFingerprint(keys, agent)
@@ -145,10 +184,22 @@ export class ConversationPool {
     this.entries.set(id, entry)
     return entry
   }
-  markUncertain(keys, { agent = "" } = {}) {
-    rememberBounded(this.uncertain, requestFingerprint(keys, agent))
+  markUncertain(keys, { agent = "", entry = null, model = null } = {}) {
+    const fingerprint = requestFingerprint(keys, agent)
+    this.uncertain.delete(fingerprint)
+    this.uncertain.set(fingerprint, { keys: [...keys], agent, model, entryId: entry?.id ?? null })
+    while (this.uncertain.size > MAX_GUARDS) this.uncertain.delete(this.uncertain.keys().next().value)
+  }
+  uncertainRecord(keys, agent = "") {
+    return this.uncertain.get(requestFingerprint(keys, agent)) ?? null
+  }
+  clearUncertain(keys, agent = "") {
+    this.uncertain.delete(requestFingerprint(keys, agent))
   }
   complete(entry, keys, answer) {
+    // A recorded completion supersedes any uncertain mark for the same
+    // turn (reconciliation after a CAPTCHA-delayed answer landed).
+    this.clearUncertain(keys, entry.agent)
     entry.firstRequestHash ??= this.closedFingerprint(keys, entry.agent, entry.model)
     entry.request = keys
     entry.expected = [...keys, digest(JSON.stringify(["assistant", answer]))]
@@ -175,16 +226,27 @@ export class ConversationPool {
     this.usedScopes.delete(entry.scope)
     entry.answer = ""
     entry.answerHashes = []
-    // A parallel probe's own tab is managed and bounded: closing it on
-    // discard/retire is required, unlike the connected shared tab.
-    if (!this.sharedPage || entry.ownPage) await entry.page.close().catch(() => {})
+    // A parallel probe's own tab is managed and bounded. A warm tab is
+    // kept for the next round; otherwise closing on discard/retire is
+    // required, unlike the connected shared tab.
+    if ((!this.sharedPage || entry.ownPage) && !this.pageSharedWithOther(entry)) await entry.page.close().catch(() => {})
   }
   async retire(entry) {
     this.rememberClosed(entry)
-    if (!this.sharedPage || entry.ownPage) await entry.page.close().catch(() => {})
+    if ((!this.sharedPage || entry.ownPage) && !this.pageSharedWithOther(entry)) await entry.page.close().catch(() => {})
   }
   async sweep() {
     for (const entry of this.entries.values()) if (!entry.busy && (this.clock() - entry.lastUsed >= this.idleMs || entry.page.isClosed())) await this.retire(entry)
+    // Warm probe tabs expire on the same idle bound; a tab referenced
+    // by a busy entry is never closed under a live turn.
+    for (const [page, releasedAt] of this.warmPages) {
+      if (page.isClosed()) { this.warmPages.delete(page); continue }
+      const busy = [...this.entries.values()].some((entry) => entry.busy && entry.page === page)
+      if (!busy && this.clock() - releasedAt >= this.idleMs) {
+        this.warmPages.delete(page)
+        await page.close().catch(() => {})
+      }
+    }
   }
   async close(key, agent = "") {
     const entry = this.entries.get(key) ?? [...this.entries.values()].find((item) => item.scope === `${agent}\0${key}`)

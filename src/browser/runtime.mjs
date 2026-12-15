@@ -2,7 +2,7 @@ import { chromium } from "playwright-core"
 import { siteById, selectorMap, requireChatMapping, manualGoogleStatus } from "./sites.mjs"
 import { navigateSite, navigationFailureCode, navigationFailureMessage, recordedNavigationFailure } from "./navigation.mjs"
 import { newProfileId, profilePath, validProfileId, removeProfile } from "./profiles.mjs"
-import { assertReady, freshChat, waitForIdle, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, observeAuthenticatedSession, describeSessionObservation, attachLayoutDiagnostics } from "./ui.mjs"
+import { assertReady, freshChat, waitForIdle, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, observeAuthenticatedSession, describeSessionObservation, attachLayoutDiagnostics, inspectTurnState, captchaError } from "./ui.mjs"
 import { confirmationPage } from "./confirmation.mjs"
 import { createSiteCookieImporter, parseSiteCookies } from "./cookies.mjs"
 import { ConversationPool, messageKeys, validConversationKey } from "./conversations.mjs"
@@ -20,6 +20,23 @@ export const MAX_RUNTIME_QUEUE = 64
 // zero dispatch (owner v0.1.5). Keyed/agent/continuation turns stay
 // serial on their conversation tab, preserving memory continuity.
 export const MAX_PARALLEL_PROBES = 4
+// Gentle dispatch (owner v0.1.6): four tabs dispatching in the same
+// instant looks bot-like and Duck.ai answered with a CAPTCHA mid-burst.
+// Probe SUBMIT instants are staggered at least this far apart, and a
+// challenge seen on any probe tab pauses new dispatches site-wide
+// until the human clears it. Timing balance: 6 models, host per-probe
+// timeout ~60 s, slow generation ~20 s — dispatches at 0/2/4/6 s,
+// completions ~20-26 s, last two dispatch ~22/24 s and finish
+// ~44 s, inside the host bound. Capping tabs at 3 instead would push
+// the last completion to the 60 s edge under slow generation, so the
+// stagger (not a lower cap) carries the gentleness.
+export const PROBE_STAGGER_MS = 2000
+// Human CAPTCHA window: how long a probe pauses (pre-submit) or keeps
+// observing (post-submit) while the owner solves the site's bot check
+// in the open plugin browser. Five minutes covers noticing the
+// window, solving, and generation landing; expiry fails precise
+// BROWSER_CAPTCHA_REQUIRED. Never solved or bypassed automatically.
+export const CAPTCHA_WAIT_MS = 300_000
 
 export function profileOf(auth, siteId) {
   if (auth?.type !== "oauth" || auth.refresh !== `browser:${siteId}` || !validProfileId(auth.access)) return null
@@ -45,7 +62,7 @@ function sharedState(siteId) {
     sharedBySite.set(siteId, {
       contexts: new Map(), starting: new Map(), queues: new Map(), queueDepths: new Map(),
       cataloguePages: new Map(), catalogues: new Map(), pools: new Map(),
-      connectedPages: new Map(), closedContexts: new Set(), probeLanes: new Map(), refs: 0, reaper: null
+      connectedPages: new Map(), closedContexts: new Set(), probeLanes: new Map(), challengeGates: new Map(), refs: 0, reaper: null
     })
   }
   return sharedBySite.get(siteId)
@@ -77,6 +94,7 @@ export class BrowserRuntime {
     this.connectedPages = shared.connectedPages
     this.closedContexts = shared.closedContexts
     this.probeLanes = shared.probeLanes
+    this.challengeGates = shared.challengeGates
     this.inflight = new Set()
     this.disposed = false
     if (!shared.reaper) {
@@ -506,6 +524,105 @@ export class BrowserRuntime {
     current.then(release, release)
     return this.raceAbort(current, signal)
   }
+  // Site-wide challenge gate + dispatch stagger for parallel probes.
+  // A challenge is a site-level signal: while one probe tab waits for
+  // the human, new probe dispatches pause instead of piling more
+  // bot-like traffic onto the site. The gate chain also serializes
+  // submit instants at least PROBE_STAGGER_MS apart. Waiting ignores
+  // a host TIMEOUT abort (the probe still dispatches and records,
+  // like dispatch-after-timeout); a user cancel stops pre-submit.
+  challengeGate(profile) {
+    let gate = this.challengeGates.get(profile)
+    if (!gate) {
+      gate = { pages: new Set(), since: null, lastDispatchAt: 0, chain: Promise.resolve() }
+      this.challengeGates.set(profile, gate)
+    }
+    return gate
+  }
+  noteChallenge(profile, active, page) {
+    const gate = this.challengeGate(profile)
+    if (active) {
+      if (!gate.pages.size) gate.since = Date.now()
+      gate.pages.add(page)
+    } else {
+      gate.pages.delete(page)
+      if (!gate.pages.size) gate.since = null
+    }
+  }
+  async probeDispatchGate(profile, signal) {
+    const gate = this.challengeGate(profile)
+    const captchaWaitMs = this.options.captchaWaitMs || CAPTCHA_WAIT_MS
+    const turn = gate.chain.then(async () => {
+      // One shared human window from the challenge's first sighting,
+      // not a fresh window per queued probe in the gate chain.
+      const deadline = (gate.since ?? Date.now()) + captchaWaitMs
+      for (;;) {
+        if (signal?.aborted && signal.reason?.name !== "TimeoutError") throw signal.reason
+        // A challenged tab the user closed no longer gates dispatch.
+        for (const challenged of gate.pages) if (challenged.isClosed()) gate.pages.delete(challenged)
+        const staggerWait = gate.lastDispatchAt + PROBE_STAGGER_MS - Date.now()
+        if (!gate.pages.size && staggerWait <= 0) break
+        if (gate.pages.size && Date.now() >= deadline) throw captchaError()
+        await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(10, staggerWait))))
+      }
+      gate.lastDispatchAt = Date.now()
+    })
+    // A failed gate turn (cancel/CAPTCHA bound) must not poison the chain.
+    gate.chain = turn.catch(() => {})
+    return turn
+  }
+  // Uncertain-turn reconciliation for keyless fresh-start probes.
+  // Evidence from the originating tab decides, never a guess:
+  // - answer landed (count grew, idle, stable text): record completion
+  //   (clears the uncertain mark); serve it only to the same model.
+  // - exact draft still in the composer, no answer, idle: dispatch
+  //   provably never happened (challenge blocked pre-submit); clear
+  //   the mark and let the probe dispatch fresh.
+  // - anything else (tab gone, still generating past the bound,
+  //   composer empty with no answer): no evidence either way, the
+  //   uncertain refusal stands and nothing is replayed.
+  // Returns { text, conversationId, cached: true } when the landed
+  // answer serves this probe, null when the caller should proceed
+  // with a fresh dispatch, and throws BROWSER_TURN_UNCERTAIN when the
+  // refusal stands. Keyed/continuation semantics never reach here.
+  async reconcileUncertain(profile, identity, prompt, signal) {
+    const pool = this.pool(profile)
+    const record = pool.uncertainRecord(identity.keys, identity.agent)
+    const entry = record?.entryId ? pool.entries.get(record.entryId) : null
+    if (!record || !entry || entry.busy || entry.page.isClosed())
+      throw new Error("BROWSER_TURN_UNCERTAIN")
+    const deadline = Date.now() + Math.min(this.options.timeoutMs || 120_000, 30_000)
+    for (;;) {
+      const state = await inspectTurnState(entry.page, this.selectors)
+      if (!state) throw new Error("BROWSER_TURN_UNCERTAIN")
+      if (state.answers === entry.answers + 1 && !state.busy && !state.challenge && state.lastAnswer) {
+        // Require the landed text to hold across a second read so a
+        // still-streaming partial is never recorded as the answer.
+        await new Promise((resolve) => setTimeout(resolve, 400))
+        const confirm = await inspectTurnState(entry.page, this.selectors)
+        if (confirm && confirm.answers === entry.answers + 1 && !confirm.busy
+          && confirm.lastAnswer === state.lastAnswer) {
+          pool.complete(entry, record.keys, state.lastAnswer)
+          pool.releaseWarm(entry.page)
+          if (record.model === identity.model)
+            return { text: state.lastAnswer, conversationId: entry.id, cached: true }
+          return null
+        }
+      } else if (state.answers === entry.answers && !state.busy && !state.challenge
+        && state.composerValue !== null
+        && state.composerValue.replace(/\r\n?/g, "\n").replace(/\s+$/, "")
+          === prompt.replace(/\r\n?/g, "\n").replace(/\s+$/, "")) {
+        pool.clearUncertain(identity.keys, identity.agent)
+        // The entry never became a website conversation; drop it and
+        // keep its tab warm for the fresh dispatch.
+        pool.entries.delete(entry.id)
+        pool.releaseWarm(entry.page)
+        return null
+      }
+      if (Date.now() >= deadline || signal?.aborted) throw new Error("BROWSER_TURN_UNCERTAIN")
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+  }
   async models(profile, signal) { return this.serial(profile, () => this.readModels(profile, signal), signal) }
   // Catalogue for a chat turn: reuse the last live discovery for this
   // profile instead of opening the model picker twice per probe
@@ -542,6 +659,7 @@ export class BrowserRuntime {
       // one would silently replace the closed connected tab and break
       // the retained-stop contract.
       const managed = new Set([...this.pool(profile).entries.values()].map((entry) => entry.page))
+      for (const warm of this.pool(profile).warmPages.keys()) managed.add(warm)
       const adopted = context?.pages().find((candidate) => !candidate.isClosed() && !managed.has(candidate)
         && new URL(candidate.url()).origin === new URL(this.site.url).origin)
       if (!adopted) throw new Error("BROWSER_SESSION_TAB_CLOSED: the connected website tab was closed; no new tab was opened")
@@ -658,7 +776,19 @@ export class BrowserRuntime {
     const operation = async () => {
       const pool = this.pool(profile)
       await pool.sweep()
-      let found = pool.find(identity)
+      let found
+      try {
+        found = pool.find(identity)
+      } catch (error) {
+        // Keyless fresh-start probe refused as uncertain: reconcile
+        // against the originating tab's evidence (landed answer /
+        // provably-undispatched draft) before refusing the round.
+        // No evidence either way keeps the refusal; nothing replays.
+        if (!parallel || !String(error?.message || "").startsWith("BROWSER_TURN_UNCERTAIN")) throw error
+        const reconciled = await this.reconcileUncertain(profile, identity, prompt, signal)
+        if (reconciled) return reconciled
+        found = pool.find(identity)
+      }
       if (found?.stale) {
         // Host reused its conversation key for a fresh transcript (no
         // assistant history, not extending the old entry): retire the
@@ -693,10 +823,14 @@ export class BrowserRuntime {
         if (!this.reuseConnectedTab && pool.entries.size >= pool.maximum) await pool.retire([...pool.entries.values()].sort((a, b) => a.lastUsed - b.lastUsed)[0])
         if (parallel) {
           // Retained stop first: a closed connected tab is never
-          // replaced by a probe tab. Only then open this probe's own
-          // tab in the same isolated context/window.
+          // replaced by a probe tab. Only then take this probe's tab:
+          // a warm tab kept from earlier rounds in the same isolated
+          // window when one is free (no new-Chrome churn between
+          // rounds), otherwise a new tab in that window. A warm tab
+          // the user closed is pruned by acquireWarm and replaced
+          // in-window.
           const connected = await this.connectedPage(profile)
-          page = await connected.context().newPage()
+          page = pool.acquireWarm() || await connected.context().newPage()
         } else page = this.reuseConnectedTab ? await this.connectedPage(profile) : await context.newPage()
       }
       const abort = () => { if (!this.reuseConnectedTab) void page.close().catch(() => {}) }
@@ -780,6 +914,16 @@ export class BrowserRuntime {
           // of leaving a filled draft. User cancels still stop.
           dispatchAfterTimeoutAbort: identity.freshStart && !identity.key,
           abortObserveMs: identity.freshStart && !identity.key ? (this.options.timeoutMs || 120_000) : 15_000,
+          // CAPTCHA detect-pause-human-resume: probes pause pre-submit
+          // and keep observing post-submit for the human window;
+          // challenge sightings pause new dispatches site-wide.
+          captchaPause: parallel,
+          captchaWaitMs: this.options.captchaWaitMs || CAPTCHA_WAIT_MS,
+          onChallenge: parallel ? (active) => this.noteChallenge(profile, active, page) : undefined,
+          // Gentle dispatch at the submit instant itself: stagger
+          // probe submits and pause while any probe tab waits on a
+          // human-solved challenge.
+          beforeSubmit: parallel ? () => this.probeDispatchGate(profile, signal) : undefined,
           expectedAnswers: entry.answers, expectedAnswerHashes: [...entry.answerHashes], expectedModel: model, onSubmit: () => { entry.submitted = true }
         })
         // Record the confirmed answer before honouring a late abort:
@@ -787,6 +931,8 @@ export class BrowserRuntime {
         // though the reply was actually received.
         pool.complete(entry, keys, text)
         completedTurn = true
+        // Keep the probe tab warm in the window for the next round.
+        if (parallel) pool.releaseWarm(page)
         signal?.throwIfAborted()
         return { text, conversationId: entry.id, cached: false }
       } catch (error) {
@@ -808,11 +954,25 @@ export class BrowserRuntime {
             // The answer was confirmed and recorded; a late host abort
             // must not reclassify this completed turn as uncertain or
             // retire the conversation it belongs to.
+            if (parallel) pool.releaseWarm(page)
           } else if (entry.submitted) {
-            pool.markUncertain(keys, { agent: identity.agent })
-            await pool.retire(entry)
-          } else if (entry.answers === 0) await pool.discardUnsubmitted(entry)
-          else if (/^BROWSER_(CONVERSATION_CONFLICT|CHAT_NOT_EMPTY|AMBIGUOUS_RESPONSE)/.test(String(error?.message || ""))) {
+            if (parallel) {
+              // Keep entry + tab for evidence-based reconciliation on
+              // the next identical probe (landed answer after a human
+              // CAPTCHA solve, or provably-undispatched draft).
+              // Retiring/closing here is what poisoned round 2 with
+              // TURN_UNCERTAIN and closed the owner's probe tab.
+              pool.markUncertain(keys, { agent: identity.agent, entry, model: identity.model })
+            } else {
+              pool.markUncertain(keys, { agent: identity.agent })
+              await pool.retire(entry)
+            }
+          } else if (entry.answers === 0) {
+            // Unsubmitted probe tab stays warm for the next round,
+            // unless it carries a recorded 403/429 retained stop.
+            if (parallel && !recordedNavigationFailure(page)) pool.releaseWarm(page)
+            await pool.discardUnsubmitted(entry)
+          } else if (/^BROWSER_(CONVERSATION_CONFLICT|CHAT_NOT_EMPTY|AMBIGUOUS_RESPONSE)/.test(String(error?.message || ""))) {
             // Proven history mismatch: the tab no longer holds this
             // conversation, so retiring is correct.
             await pool.retire(entry)
@@ -835,6 +995,10 @@ export class BrowserRuntime {
                 }
               }, nextPrompt).catch(() => {})
           }
+        } else if (parallel && page && !page.isClosed?.() && !recordedNavigationFailure(page)) {
+          // Failed before entry creation (navigate/select): keep the
+          // tab warm instead of closing/reopening between rounds.
+          pool.releaseWarm(page)
         } else if (!this.reuseConnectedTab || parallel) await page?.close().catch(() => {})
         throw error
       } finally {
@@ -888,6 +1052,7 @@ export class BrowserRuntime {
     this.catalogues.clear()
     this.cataloguePages.clear()
     this.pools.clear()
+    this.challengeGates.clear()
     this.connectedPages.clear()
     this.closedContexts.clear()
   }
