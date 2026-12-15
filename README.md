@@ -77,20 +77,23 @@ prompt inside the plugin is the only place a cookie belongs.
 
 ## Model tests
 
-**Test models** runs model by model in the one connected tab: select model →
-send → wait for the answer to fully complete → New Chat → next model. Host
-bursts queue in order (advertised concurrency is 1). Pressing Test again
+**Test models** probes run on bounded parallel tabs (up to 4) inside the
+plugin's own isolated browser window — a new tab in that same browser, never
+your everyday Chrome or profile — so slow generation cannot burn queued
+probes' host timeouts before dispatch. Each probe selects its exact model,
+sends once, and waits for completion on its own tab. Pressing Test again
 starts fresh probes instead of failing. Keep the plugin browser window open
-during tests; if the tab was closed, reconnect first — the plugin reports
-`BROWSER_SESSION_TAB_CLOSED` precisely instead of silently recreating
-conversations.
+during tests; if the connected tab was closed, reconnect first — the plugin
+reports `BROWSER_SESSION_TAB_CLOSED` precisely instead of silently replacing
+it.
 
 ## Conversations
 
 Each local conversation gets a scoped, stable ID. Its tab is reused only for
-exact history/model/account continuations; only the new turn is sent. One
-connected tab carries one live conversation — starting another detaches the
-previous continuation explicitly. Uncertain turns are never replayed, a
+exact history/model/account continuations; only the new turn is sent, so an
+agent session keeps its memory in the same chat instead of opening a new chat
+per request. Keyed/agent turns stay serial on their conversation tab; only
+keyless fresh-start probes (model tests) use parallel tabs. Uncertain turns are never replayed, a
 submitted message is never auto-retried, and the selected model is never
 silently changed. Details: [docs/SESSIONS.md](docs/SESSIONS.md).
 

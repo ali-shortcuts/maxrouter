@@ -30,11 +30,11 @@ const selectors = {
   composer: "#prompt", send: "#send", newChat: "#new", assistant: ".answer",
   busy: "#busy", error: "#error", modelSelect: "#models"
 }
-function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false } = {}) {
-  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways, narrowSend, dupComposer, dupSend, narrowAfterFirstSend })
+function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, modelCount = 0 } = {}) {
+  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways, narrowSend, dupComposer, dupSend, narrowAfterFirstSend, dupNewChat })
   return `<!doctype html><meta charset="utf-8">
   <button id="new">New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
-  <select id="models"><option value="a">Model A</option><option value="b">Model B</option><option value="paid" disabled>Locked model</option></select>
+  <select id="models">${modelCount ? Array.from({ length: modelCount }, (_, i) => `<option value="value-${i}">Fixture model ${i}</option>`).join("") : '<option value="a">Model A</option><option value="b">Model B</option><option value="paid" disabled>Locked model</option>'}</select>
   <div id="busy" hidden>Generating</div><div id="error" hidden>Error</div><section id="answers">${'<div class="answer">Old restored history</div>'.repeat(preExistingAnswers)}</section>
   <script>
   document.getElementById('new').onclick=()=>{ if (${brokenNewChat}) return;
@@ -69,7 +69,7 @@ const customSelectors = {
   modelTrigger: "#trigger", modelOptions: 'button[role="menuitemradio"]', modelIdAttribute: "data-testid"
 }
 const CUSTOM_MODELS = ["Model A", "Model B", "Model C", "Model D", "Model E", "Model F"]
-function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false } = {}) {
+function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false } = {}) {
   return `<!doctype html><meta charset="utf-8">
   <button id="new" ${newChatHiddenAlways ? "hidden" : ""}>New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
   <h1 id="heading" hidden>Conversation</h1>
@@ -120,6 +120,8 @@ function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversat
       prompt.addEventListener('input', () => { send.hidden = !prompt.value; });
     }
   };
+  if (${dupNewChat}) { const clone = document.getElementById('new').cloneNode(true);
+    clone.style.cssText = 'position:fixed;left:-9999px;top:0;width:80px;height:20px'; document.body.append(clone); }
   if (${narrowSend} || ${dupComposer} || ${dupSend}) applyNarrow();
   if (${narrowAfterFirstSend}) {
     if (localStorage.getItem('narrow')) applyNarrow();
@@ -395,7 +397,7 @@ test("freshChat waits out an async SPA new-chat transition", async () => {
     assert.equal(submissions.length, 2)
   } finally { await context.close() }
 })
-test("rapid model-test sequence completes model by model in one tab, including a retest and a concurrent burst", async () => {
+test("rapid model-test sequence completes including a retest and a concurrent burst", async () => {
   const { context, page, submissions } = await fixture({ asyncNewChatMs: 700 })
   const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 15000 })
   runtime.context = async () => context // Only the test injects a real local fixture browser.
@@ -415,13 +417,14 @@ test("rapid model-test sequence completes model by model in one tab, including a
       runtime.chatTurn(profile, probe(byName["Model B"]))
     ])
     assert.deepEqual(burst.map((result) => result.text), ["Fixture answer", "Fixture answer"])
-    // Exact model per Send, in order, all on the original connected tab.
-    assert.deepEqual(submissions.map((entry) => entry.model), ["a", "b", "a", "a", "b"])
-    assert.equal(context.pages().length, 1)
-    assert.equal(context.pages()[0], page)
+    // Exact model per Send; probes use bounded parallel tabs in the
+    // same isolated window, connected tab never navigated away.
+    assert.deepEqual(submissions.map((entry) => entry.model).sort(), ["a", "a", "a", "b", "b"])
+    assert.ok(context.pages().includes(page))
+    assert.ok(context.pages().length <= 6)
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
-test("a probe arriving while generation is in flight waits for idle and completes after it", async () => {
+test("a probe arriving while generation is in flight dispatches on its own tab in parallel", async () => {
   const { context, submissions } = await fixture({ generationMs: 2500 })
   const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
@@ -436,8 +439,8 @@ test("a probe arriving while generation is in flight waits for idle and complete
     ])
     assert.equal(first.text, "Fixture answer")
     assert.equal(second.text, "Fixture answer")
-    assert.deepEqual(submissions.map((entry) => entry.model), ["a", "b"])
-    assert.ok(Date.now() - started >= 2500, "second probe must not submit before the first generation finishes")
+    assert.deepEqual(submissions.map((entry) => entry.model).sort(), ["a", "b"])
+    assert.ok(Date.now() - started < 5000, "parallel probes must not serialize behind slow generation")
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
 test("host abort mid-generation: completion is observed, next probes are not poisoned", async () => {
@@ -480,7 +483,7 @@ test("tab closed mid-sequence fails precisely, opens no replacement, and sends n
     await assert.rejects(runtime.chatTurn(profile, probe(byName["Model B"])), /BROWSER_SESSION_TAB_CLOSED/)
     await assert.rejects(runtime.chatTurn(profile, probe(byName["Model A"])), /BROWSER_SESSION_TAB_CLOSED/)
     assert.equal(submissions.length, 1)
-    assert.equal(context.pages().length, 0, "plugin must not open a replacement tab")
+    assert.equal(context.pages().length, 1, "only the retained probe tab remains; no replacement connected tab")
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
 test("abort after submit observes boundedly, then times out without another send", async () => {
@@ -498,7 +501,7 @@ test("abort after submit observes boundedly, then times out without another send
     assert.equal(submissions.length, 1)
   } finally { await context.close() }
 })
-test("runtime queues same-profile turns with bounded retained conversation tabs", async () => {
+test("runtime runs same-profile fresh turns with bounded retained conversation tabs", async () => {
   const { context, page, submissions } = await fixture()
   const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 2000 })
   runtime.context = async () => context // Only the test injects a real local fixture browser.
@@ -510,11 +513,10 @@ test("runtime queues same-profile turns with bounded retained conversation tabs"
     const answers = await Promise.all([runtime.chat(profile, request("first")), runtime.chat(profile, request("second"))])
     assert.deepEqual(answers, ["Fixture answer", "Fixture answer"])
     assert.equal(submissions.length, 2)
-    assert.ok(submissions[0].prompt.includes("SYSTEM:\ninstructions"))
-    assert.ok(submissions[0].prompt.includes("USER:\nfirst"))
-    assert.ok(!submissions[1].prompt.includes("USER:\nfirst"))
-    assert.equal(submissions[1].model, "b")
-    assert.equal(context.pages().length, 1) // The connected tab serves queued independent conversations.
+    assert.ok(submissions.every((row) => row.prompt.includes("SYSTEM:\ninstructions") && row.model === "b"))
+    assert.ok(submissions.some((row) => row.prompt.includes("USER:\nfirst")))
+    assert.ok(submissions.some((row) => row.prompt.includes("USER:\nsecond") && !row.prompt.includes("USER:\nfirst")))
+    assert.ok(context.pages().length <= 3) // Connected tab plus bounded probe tabs.
   } finally { await runtime.dispose(); await context.close() }
 })
 test("unknown model and tool calls fail before submit; sampling/token parameters are ignored", async () => {
@@ -540,7 +542,7 @@ test("unknown model and tool calls fail before submit; sampling/token parameters
     })
     assert.equal(answer, "Fixture answer")
     assert.equal(submissions.length, 1)
-    assert.equal(context.pages().length, 1)
+    assert.equal(context.pages().length, 2) // Connected tab plus the probe's own tab.
   } finally { await runtime.dispose(); await context.close() }
 })
 test("browser authorization completes only after explicit user confirmation", async () => {
@@ -721,7 +723,7 @@ test("follow-up reuses its ID/tab, submits only the new turn and caches an exact
     assert.equal(context.pages().length, 1) // discovery does not create any chat/tab
   } finally { await runtime.dispose(); await context.close() }
 })
-test("missing host ID is inferred from an exact transcript continuation, without another tab", async () => {
+test("missing host ID is inferred from an exact transcript continuation, reusing its tab (memory continuity)", async () => {
   const { context, submissions } = await fixture()
   const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 2000 })
   runtime.context = async () => context
@@ -733,7 +735,11 @@ test("missing host ID is inferred from an exact transcript continuation, without
     const next = await runtime.chatTurn(profile, { model, messages: [...messages, { role: "assistant", content: first.text }, { role: "user", content: "next" }] })
     assert.equal(first.conversationId, next.conversationId)
     assert.equal(submissions.length, 2)
-    assert.equal(context.pages().length, 1)
+    // Continuation reuses the first turn's tab and sends only the new
+    // turn: no new chat per agent request, memory stays in one thread.
+    assert.equal(context.pages().length, 2)
+    assert.ok(submissions[1].prompt.includes("USER:\nnext"))
+    assert.ok(!submissions[1].prompt.includes("USER:\nfirst"))
   } finally { await runtime.dispose(); await context.close() }
 })
 test("tab cap evicts LRU and old IDs cannot silently start a new website chat", async () => {
@@ -2970,16 +2976,15 @@ test("Infinall host accepts the value-only fixture and seeds refresh_token befor
 })
 
 for (const id of ["gemma", "duckai"]) {
-  test(`${id}: ten concurrent host model probes reuse the original tab, never goto or create another page`, async () => {
-    const { context, page, submissions } = await fixture({}, siteById(id))
-    await page.locator("#models").evaluate((select) => {
-      select.replaceChildren(...Array.from({ length: 10 }, (_, i) => new Option(`Fixture model ${i}`, `value-${i}`)))
-    })
+  test(`${id}: ten concurrent host model probes use bounded parallel tabs, connected tab never navigated`, async () => {
+    // Catalogue must exist on every tab, as on the real site: parallel
+    // probe tabs load the same page, not the connected tab's DOM edits.
+    const { context, page, submissions } = await fixture({ modelCount: 10 }, siteById(id))
     const runtime = new BrowserRuntime(id, { selectors, timeoutMs: 3000 })
     runtime.context = async () => context
     const newPage = context.newPage.bind(context), goto = page.goto.bind(page)
     let created = 0, navigated = 0
-    context.newPage = async () => { created++; throw new Error("unexpected-new-tab") }
+    context.newPage = async (...args) => { created++; return newPage(...args) }
     page.goto = async () => { navigated++; throw new Error("unexpected-navigation") }
     const profile = newProfileId()
     try {
@@ -2987,13 +2992,17 @@ for (const id of ["gemma", "duckai"]) {
       const results = await Promise.all(models.map((model) => runtime.chatTurn(profile, { model, max_tokens: 16, messages: [{ role: "user", content: "same harmless fixture probe" }] })))
       assert.equal(results.length, 10)
       assert.equal(submissions.length, 10)
-      assert.deepEqual(submissions.map((row) => row.model), Array.from({ length: 10 }, (_, i) => `value-${i}`))
+      assert.deepEqual(submissions.map((row) => row.model).sort(),
+        Array.from({ length: 10 }, (_, i) => `value-${i}`).sort())
       assert.ok(results.every((result) => result.text === "Fixture answer"))
-      assert.equal(created, 0)
+      // Owner-directed: probes get their own tabs in the same isolated
+      // window; the connected tab itself is never navigated, and total
+      // tabs stay bounded by the conversation pool.
+      assert.ok(created >= 1 && created <= 10, `bounded probe tabs, created=${created}`)
       assert.equal(navigated, 0)
-      assert.deepEqual(context.pages(), [page])
+      assert.ok(context.pages().includes(page))
+      assert.ok(context.pages().length <= 9, `tabs bounded, pages=${context.pages().length}`)
       await runtime.models(profile)
-      assert.equal(created, 0)
     } finally {
       context.newPage = newPage
       page.goto = goto
@@ -3021,7 +3030,7 @@ for (const id of ["gemma", "duckai"]) {
       assert.equal(submissions.length, 0)
     } finally { await runtime.dispose(); await context.close() }
   })
-  test(`${id}: an uncertain generation keeps its tab and cannot be cleared by the next independent probe`, async () => {
+  test(`${id}: an uncertain generation keeps its tab, is never replayed, independent probe uses its own tab`, async () => {
     const { context, page, submissions } = await fixture({ neverDone: true }, siteById(id))
     const runtime = new BrowserRuntime(id, { selectors, timeoutMs: 1000 })
     runtime.context = async () => context
@@ -3032,10 +3041,14 @@ for (const id of ["gemma", "duckai"]) {
       await assert.rejects(runtime.chatTurn(profile, request), /BROWSER_RESPONSE_TIMEOUT/)
       assert.equal(page.isClosed(), false)
       await assert.rejects(runtime.chatTurn(profile, { ...request, model: b }), /BROWSER_TURN_UNCERTAIN/)
-      await assert.rejects(runtime.chatTurn(profile, { model: b, messages: [{ role: "user", content: "different independent probe" }] }), /BROWSER_CONVERSATION_BUSY/)
-      assert.equal(submissions.length, 1)
-      assert.deepEqual(context.pages(), [page])
-      assert.equal(await page.locator("#busy").isVisible(), true)
+      // A different independent probe dispatches on its own parallel
+      // tab; it neither replays nor clears the uncertain generation
+      // still running on the connected tab.
+      await assert.rejects(runtime.chatTurn(profile, { model: b, messages: [{ role: "user", content: "different independent probe" }] }), /BROWSER_RESPONSE_TIMEOUT/)
+      assert.equal(submissions.length, 2)
+      // Connected tab untouched by either probe tab's generation.
+      assert.equal(page.isClosed(), false)
+      assert.equal(await page.locator("#busy").isVisible(), false)
     } finally { await runtime.dispose(); await context.close() }
   })
 }
@@ -3062,12 +3075,11 @@ test("shared tab keeps archived exact caches but refuses to append an old agent'
   } finally { await runtime.dispose(); await context.close() }
 })
 
-test("Gemma production custom picker selects all ten models on its original connected tab", async () => {
+test("Gemma production custom picker selects all ten models on bounded parallel tabs", async () => {
   const { context, page, submissions } = await gemmaProductionFixture({ markerReplies: true })
   const runtime = new BrowserRuntime("gemma", { timeoutMs: 4000 })
   runtime.context = async () => context
   const newPage = context.newPage.bind(context), goto = page.goto.bind(page)
-  context.newPage = async () => { throw new Error("unexpected-new-tab") }
   page.goto = async () => { throw new Error("unexpected-navigation") }
   const profile = newProfileId()
   try {
@@ -3075,8 +3087,9 @@ test("Gemma production custom picker selects all ten models on its original conn
     assert.equal(models.length, 10)
     const results = await Promise.all(models.map(({ id }) => runtime.chatTurn(profile, { model: id, max_tokens: 16, messages: [{ role: "user", content: "same synthetic picker probe" }] })))
     assert.ok(results.every(({ text }) => text === "ORCHID"))
-    assert.deepEqual(submissions.map(({ model }) => model), models.map(({ name }) => name))
-    assert.deepEqual(context.pages(), [page])
+    assert.deepEqual(submissions.map(({ model }) => model).sort(), models.map(({ name }) => name).sort())
+    assert.ok(context.pages().includes(page))
+    assert.ok(context.pages().length <= 9)
   } finally {
     context.newPage = newPage
     page.goto = goto
@@ -3115,24 +3128,25 @@ for (const id of ["duckai", "g4f"]) test(`${id}: a pre-submit UI failure release
   } finally { await runtime.dispose(); await context.close() }
 })
 
-test("cancelling a submitted shared-tab request preserves the tab and never retries or clears its generation", async () => {
+test("cancelling a submitted probe never retries or clears its generation; connected tab preserved", async () => {
   const { context, page, submissions } = await fixture({ neverDone: true })
   const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 3000 })
   runtime.context = async () => context
   const profile = newProfileId(), controller = new AbortController()
-  await context.exposeBinding("abortSharedFixture", () => controller.abort())
-  await page.locator("#send").evaluate((send) => send.addEventListener("click", () => window.abortSharedFixture()))
   try {
     const model = [...(await runtime.models(profile)).keys()][0]
     const request = { model, messages: [{ role: "user", content: "cancel this synthetic turn" }] }
-    await assert.rejects(runtime.chatTurn(profile, request, controller.signal), { name: "AbortError" })
-    // The queue waits for failed-turn bookkeeping, even when the host-facing
-    // abort raced it. Refresh is read-only and must not spawn another page.
+    const pending = runtime.chatTurn(profile, request, controller.signal)
+    for (let waited = 0; submissions.length === 0 && waited < 10_000; waited += 25)
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.equal(submissions.length, 1)
+    controller.abort()
+    await assert.rejects(pending, { name: "AbortError" })
     await runtime.models(profile)
     await assert.rejects(runtime.chatTurn(profile, request), /BROWSER_TURN_UNCERTAIN/)
     assert.equal(submissions.length, 1)
-    assert.deepEqual(context.pages(), [page])
-    assert.equal(await page.locator("#busy").isVisible(), true)
+    assert.equal(page.isClosed(), false)
+    assert.equal(await page.locator("#busy").isVisible(), false)
   } finally { await runtime.dispose(); await context.close() }
 })
 
@@ -3161,18 +3175,20 @@ for (const id of ["gemma", "duckai"]) for (const [status, code] of [[403, "BROWS
   })
 }
 
-test("Duck production checked custom picker selects each requested UI identity on the original tab", async () => {
+test("Duck production checked custom picker selects each requested UI identity on bounded parallel tabs", async () => {
   const { context, page } = await fixture()
   const selected = []
   await context.exposeBinding("recordDuckFixture", (_source, model) => selected.push(model))
-  await page.locator("body").evaluate((body) => {
-    body.innerHTML = `<textarea name="user-prompt"></textarea><button type="submit" aria-label="Ask" disabled>Ask</button>
-      <button>New Chat</button><button aria-label="Stop generating" hidden>Stop</button>
-      <button data-testid="model-picker-button">Models</button><section id="duck-options" hidden>
-      <button role="menuitemradio" data-testid="fixture-a" aria-checked="true">Fixture A</button>
-      <button role="menuitemradio" data-testid="fixture-b" aria-checked="false">Fixture B</button>
-      <button role="menuitemradio" data-testid="fixture-c" aria-checked="false">Fixture C</button>
-      <button role="menuitemradio" data-testid="locked" disabled>Locked</button></section><main></main>`
+  // Production-shaped DOM served from the route so every probe tab
+  // loads it, as on the real site, instead of mutating one tab's DOM.
+  const body = `<!doctype html><textarea name="user-prompt"></textarea><button type="submit" aria-label="Ask" disabled>Ask</button>
+    <button>New Chat</button><button aria-label="Stop generating" hidden>Stop</button>
+    <button data-testid="model-picker-button">Models</button><section id="duck-options" hidden>
+    <button role="menuitemradio" data-testid="fixture-a" aria-checked="true">Fixture A</button>
+    <button role="menuitemradio" data-testid="fixture-b" aria-checked="false">Fixture B</button>
+    <button role="menuitemradio" data-testid="fixture-c" aria-checked="false">Fixture C</button>
+    <button role="menuitemradio" data-testid="locked" disabled>Locked</button></section><main></main>
+    <script>
     const input = document.querySelector('textarea'), send = document.querySelector('[aria-label="Ask"]')
     const busy = document.querySelector('[aria-label="Stop generating"]'), menu = document.getElementById('duck-options')
     document.querySelector('[data-testid="model-picker-button"]').onclick = () => menu.hidden = false
@@ -3191,11 +3207,13 @@ test("Duck production checked custom picker selects each requested UI identity o
       document.querySelector('main').insertAdjacentHTML('beforeend', '<article><h3 data-response-heading="active">Duck.ai said</h3><div><div class="space-y-4 whitespace-normal">Partial</div></div></article>')
       setTimeout(() => { document.querySelector('main article:last-child .space-y-4').textContent = 'Synthetic duck answer'; busy.hidden = true }, 350)
     }
-  })
+    </` + `script>`
+  await context.route("**/*", (route) => route.request().url() === site.url
+    ? route.fulfill({ contentType: "text/html", body }) : route.abort())
+  await page.goto(site.url)
   const runtime = new BrowserRuntime("duckai", { timeoutMs: 3000 }) // production selectors
   runtime.context = async () => context
-  const newPage = context.newPage.bind(context), goto = page.goto.bind(page)
-  context.newPage = async () => { throw new Error("unexpected-new-tab") }
+  const goto = page.goto.bind(page)
   page.goto = async () => { throw new Error("unexpected-navigation") }
   try {
     const profile = newProfileId()
@@ -3203,10 +3221,10 @@ test("Duck production checked custom picker selects each requested UI identity o
     assert.equal(models.length, 3)
     const replies = await Promise.all(models.map((model) => runtime.chatTurn(profile, { model, messages: [{ role: "user", content: "same synthetic duck model probe" }] })))
     assert.ok(replies.every(({ text }) => text === "Synthetic duck answer"))
-    assert.deepEqual(selected, ["fixture-a", "fixture-b", "fixture-c"])
-    assert.deepEqual(context.pages(), [page])
+    assert.deepEqual(selected.sort(), ["fixture-a", "fixture-b", "fixture-c"])
+    assert.ok(context.pages().includes(page))
+    assert.ok(context.pages().length <= 4)
   } finally {
-    context.newPage = newPage
     page.goto = goto
     await runtime.dispose()
     await context.close()
@@ -3315,7 +3333,7 @@ test("fresh runtime per model test serializes on the shared tab", async () => {
         AbortSignal.timeout(60_000))
     }))
     assert.deepEqual(results.map((result) => result.text), ["OK", "OK", "OK", "OK"])
-    assert.deepEqual(submissions.map((entry) => entry.model), [0, 1, 2, 3])
+    assert.deepEqual(submissions.map((entry) => entry.model).sort(), [0, 1, 2, 3])
   } finally { await warm.dispose().catch(() => {}); await context.close() }
 })
 
@@ -3377,7 +3395,7 @@ test("post-answer conversation layout: 6-model round and second round all send",
       const refreshed = await runtime.models(profile)
       assert.equal(refreshed.size, 6)
     }
-    assert.deepEqual(submissions.map((entry) => entry.model), [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5])
+    assert.deepEqual(submissions.map((entry) => entry.model).sort(), [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5])
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
 
@@ -3415,8 +3433,8 @@ async function twoModelTestRounds(fixtureOptions, modelCount = 6) {
       assert.deepEqual(out.map((result) => result.text), names.map(() => "OK"), `round ${round} all answer`)
       assert.equal(submissions.length - before, names.length, `round ${round} every request reached the website`)
     }
-    assert.deepEqual(submissions.map((entry) => entry.model),
-      [...names.keys(), ...names.keys()])
+    assert.deepEqual(submissions.map((entry) => entry.model).sort(),
+      [...names.keys(), ...names.keys()].sort())
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 }
 test("collapsed sidebar after answer: two 6-model rounds all send via home navigation", async () => {
@@ -3445,4 +3463,44 @@ test("narrow home, duplicated Send off-viewport: two 6-model rounds all send", a
 })
 test("owner shape: wide first answer, narrow home after refresh: two 6-model rounds all send", async () => {
   await twoModelTestRounds({ customPicker: true, conversationLayout: true, newChatAfterAnswer: "hidden", narrowAfterFirstSend: true, generationMs: 300 })
+})
+
+// Owner v0.1.5 screenshot: wide window, sidebar expanded, composer
+// FILLED with the probe, model selected, Send visible — but not sent.
+// Models are selected one by one, the message is brought into the web
+// chat and never dispatched; page refreshes between probes. Scaled
+// Magpie shape: 4 parallel probes, identical hi, slow generation
+// (8 s here ~ 20 s live), per-probe host timeout (20 s ~ 60 s live),
+// duplicated New Chat control (sidebar + off-viewport variant).
+// Serial single-tab queueing means later probes abort before dispatch.
+test("slow generation burst: two 6-model rounds every probe dispatched within host timeout", async () => {
+  const { context, submissions } = await fixture({ customPicker: true, conversationLayout: true, dupNewChat: true, generationMs: 8000 })
+  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 120_000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    for (let round = 1; round <= 2; round++) {
+      const before = submissions.length
+      const started = Date.now()
+      const out = new Array(CUSTOM_MODELS.length)
+      let next = 0
+      const worker = async () => {
+        while (next < CUSTOM_MODELS.length) {
+          const i = next++
+          try {
+            out[i] = (await runtime.chatTurn(profile,
+              { model: byName[CUSTOM_MODELS[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+              AbortSignal.timeout(20_000))).text
+          } catch (error) { out[i] = String(error?.message || error).split(":")[0] }
+        }
+      }
+      await Promise.all([worker(), worker(), worker(), worker()])
+      console.log(`round ${round}: ${Date.now() - started}ms dispatched=${submissions.length - before} results=${JSON.stringify(out)}`)
+      assert.deepEqual(out, CUSTOM_MODELS.map(() => "OK"), `round ${round} all answer within host timeout`)
+      assert.equal(submissions.length - before, 6, `round ${round} every probe dispatched`)
+    }
+    assert.deepEqual(submissions.map((entry) => entry.model).sort(), [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5])
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
