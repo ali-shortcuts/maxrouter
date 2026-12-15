@@ -4,7 +4,7 @@ All notable changes to this project are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.5] - 2026-12-15
 
 - Fix narrow-window model tests still dying `BROWSER_LAYOUT_CHANGED: stage new-chat` after the 0.1.4 home-navigation refresh (owner: page refreshes, requests never reach the site). The narrow home page breaks control uniqueness after navigation: Send/Ask hidden until the composer is non-empty, and/or duplicated composer/send variants (one usable in viewport, one parked off-viewport). Readiness no longer requires Send visibility before typing (`sendChat` resolves Send after fill and verifies it enabled at the final gate; no Send even after fill still fails precisely pre-submit), and duplicated composer/send resolve deterministically to the one usable control (editable, in viewport, clearly dominant area) while equally usable duplicates still fail closed ambiguous. Layout errors now carry bounded structural diagnostics — inner stage, visible composer/send/new-chat/model-trigger counts and viewport size, never page text/selectors/URLs — composed with the runtime outer stage in the host banner (e.g. `stage new-chat inner send composer=1 send=0 new-chat=0 viewport=800x600`), ending stage guesswork.
 
