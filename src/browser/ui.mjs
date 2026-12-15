@@ -6,6 +6,41 @@ import { assertNavigationAllowed, navigateSite } from "./navigation.mjs"
 export function assertSite(page, site) {
   if (!isSitePage(site, page.url())) throw new Error("BROWSER_LOGIN_REQUIRED: finish signing in on the original site")
 }
+// Layout failures carry bounded structural diagnostics only: the inner
+// stage that actually failed plus visible-control counts and viewport
+// size. Never page text, selectors, URLs or prompts. The runtime wraps
+// errors with its outer stage (e.g. "new-chat" around all of freshChat);
+// without the inner stage the host banner cannot say WHICH control broke
+// (owner v0.1.4: page refreshed home, then stage new-chat, zero sends).
+export function layoutError(stage, detail = "control is missing or duplicated") {
+  const error = new Error(`BROWSER_LAYOUT_CHANGED: ${stage} ${detail}; update the selector map`)
+  Object.defineProperties(error, { innerStage: { value: stage, configurable: true } })
+  return error
+}
+export async function attachLayoutDiagnostics(error, page, selectors) {
+  if (!(error instanceof Error) || !Object.isExtensible(error) || error.layoutDetail) return error
+  if (!String(error.message || "").startsWith("BROWSER_LAYOUT_CHANGED")) return error
+  const count = async (selector) => {
+    if (!selector) return null
+    try { return await page.locator(selector).filter({ visible: true }).count() } catch { return null }
+  }
+  const parts = []
+  for (const [label, selector] of [["composer", selectors?.composer], ["send", selectors?.send],
+    ["new-chat", selectors?.newChat], ["model-trigger", selectors?.modelTrigger]]) {
+    const value = await count(selector)
+    if (value !== null) parts.push(`${label}=${value}`)
+  }
+  let viewport = null
+  try { viewport = page.viewportSize?.() } catch { viewport = null }
+  if (!viewport) {
+    try { viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight })) } catch { viewport = null }
+  }
+  if (viewport && Number.isFinite(viewport.width) && Number.isFinite(viewport.height))
+    parts.push(`viewport=${Math.round(viewport.width)}x${Math.round(viewport.height)}`)
+  if (parts.length)
+    Object.defineProperties(error, { layoutDetail: { value: parts.join(" "), configurable: true } })
+  return error
+}
 export async function uniqueVisible(page, selector, { settleMs = 2000, stage = "control", signal } = {}) {
   // A SPA remount can briefly duplicate or detach a control (New Chat click,
   // picker open, hydration) so a single instantaneous count() is not proof
@@ -16,7 +51,50 @@ export async function uniqueVisible(page, selector, { settleMs = 2000, stage = "
     signal?.throwIfAborted()
     const target = page.locator(selector).filter({ visible: true })
     if (await target.count() === 1) return target
-    if (Date.now() >= deadline) throw new Error(`BROWSER_LAYOUT_CHANGED: ${stage} control is missing or duplicated; update the selector map`)
+    if (Date.now() >= deadline) throw layoutError(stage)
+    await delay(100, undefined, { signal })
+  }
+}
+// Narrow/responsive layouts render mobile+desktop variants of the same
+// control: both Playwright-visible, but only one actually usable (the
+// other parked off-viewport, zero-intersection, disabled or read-only).
+// Dying on count>1 bricked every model test after the home-navigation
+// refresh in the owner's narrow plugin window. Select deterministically:
+// exactly one usable candidate wins; a clearly dominant in-viewport
+// area (>=2x the runner-up) wins; equally usable duplicates stay
+// ambiguous and fail closed after the settle window (a transient
+// remount duplicate still settles, as with uniqueVisible).
+export async function usableVisible(page, selector, { settleMs = 2000, stage = "control", signal, editable = false } = {}) {
+  const deadline = Date.now() + settleMs
+  for (;;) {
+    signal?.throwIfAborted()
+    const target = page.locator(selector).filter({ visible: true })
+    const count = await target.count()
+    if (count === 1) return target
+    if (count > 1) {
+      const usable = []
+      for (let i = 0; i < count; i++) {
+        const candidate = target.nth(i)
+        const box = await candidate.evaluate((node) => {
+          const rect = node.getBoundingClientRect()
+          const width = Math.max(0, Math.min(rect.right, innerWidth) - Math.max(rect.left, 0))
+          const height = Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0))
+          return {
+            viewportArea: width * height,
+            disabled: node.matches(":disabled") || node.getAttribute("aria-disabled") === "true",
+            readOnly: node.readOnly === true || node.getAttribute("aria-readonly") === "true"
+          }
+        }).catch(() => null)
+        if (box && box.viewportArea > 0 && !box.disabled && !(editable && box.readOnly))
+          usable.push({ candidate, area: box.viewportArea })
+      }
+      if (usable.length === 1) return usable[0].candidate
+      if (usable.length > 1) {
+        usable.sort((a, b) => b.area - a.area)
+        if (usable[0].area >= usable[1].area * 2) return usable[0].candidate
+      }
+    }
+    if (Date.now() >= deadline) throw layoutError(stage)
     await delay(100, undefined, { signal })
   }
 }
@@ -93,9 +171,15 @@ export async function assertReady(page, site, selectors, { signal } = {}) {
   assertSite(page, site)
   requireChatMapping(selectors)
   if (await hasVisibleChallenge(page)) throw new Error(CAPTCHA_MESSAGE)
-  const input = await uniqueVisible(page, selectors.composer, { stage: "composer", signal })
+  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true })
   if (!await input.isEditable()) throw new Error("BROWSER_LOGIN_REQUIRED: composer is not editable")
-  await uniqueVisible(page, selectors.send, { stage: "send", signal })
+  // Send visibility is deliberately NOT readiness either: narrow layouts
+  // reveal Send/Ask only after the composer is non-empty, so requiring it
+  // before typing bricked every probe after the home refresh (owner
+  // v0.1.4). sendChat resolves Send after fill and verifies it enabled
+  // at the final gate; a page with no Send even after fill still fails
+  // precisely pre-submit there. The map must still configure send
+  // (requireChatMapping above).
   // New Chat visibility is deliberately NOT readiness: it is responsive
   // layout (a collapsed sidebar in a narrow plugin window hides it, a
   // wide one may duplicate it), and requiring exactly one visible button
@@ -136,7 +220,7 @@ export async function freshChat(page, site, selectors, { settleTimeoutMs = 10_00
   if (button) {
     try {
       await clickUIControl(button, { stage: "new-chat-click" })
-      await withUiTimeoutStage("composer-visible", () => page.locator(selectors.composer).filter({ visible: true }).waitFor({ state: "visible", timeout: 15_000 }))
+      await withUiTimeoutStage("composer-visible", () => page.locator(selectors.composer).filter({ visible: true }).first().waitFor({ state: "visible", timeout: 15_000 }))
       await assertReady(page, site, selectors, { signal })
       await waitEmptyChat(page, site, selectors, { settleTimeoutMs, signal })
       return
@@ -167,7 +251,7 @@ export async function freshChat(page, site, selectors, { settleTimeoutMs = 10_00
   if (await hasActiveGeneration(page, selectors.busy)) await waitForIdle(page, selectors.busy, { signal })
   signal?.throwIfAborted()
   await navigateSite(page, site)
-  await withUiTimeoutStage("composer-visible", () => page.locator(selectors.composer).filter({ visible: true }).waitFor({ state: "visible", timeout: 15_000 }))
+  await withUiTimeoutStage("composer-visible", () => page.locator(selectors.composer).filter({ visible: true }).first().waitFor({ state: "visible", timeout: 15_000 }))
   await assertReady(page, site, selectors, { signal })
   await waitEmptyChat(page, site, selectors, { settleTimeoutMs, signal })
 }
@@ -187,7 +271,7 @@ async function waitEmptyChat(page, site, selectors, { settleTimeoutMs, signal })
   for (;;) {
     signal?.throwIfAborted()
     assertSite(page, site)
-    const input = await uniqueVisible(page, selectors.composer, { stage: "composer", signal })
+    const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true })
     const value = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value)
     const answers = await page.locator(selectors.assistant).filter({ visible: true }).count()
     const busy = await hasActiveGeneration(page, selectors.busy)
@@ -249,7 +333,7 @@ export async function discoverUIModels(page, site, selectors, { signal } = {}) {
   signal?.throwIfAborted()
   assertNavigationAllowed(page)
   assertSite(page, site)
-  const input = await uniqueVisible(page, selectors.composer, { stage: "composer", signal })
+  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true })
   if (!await input.isEditable()) throw new Error("BROWSER_LOGIN_REQUIRED")
   let rows
   if (selectors.modelSelect) {
@@ -527,8 +611,7 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
   if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
   if (await page.locator(selectors.assistant).filter({ visible: true }).count() !== expectedAnswers) throw new Error("BROWSER_CHAT_NOT_EMPTY")
-  const input = await uniqueVisible(page, selectors.composer, { stage: "composer", signal })
-  const send = await uniqueVisible(page, selectors.send, { stage: "send", signal })
+  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true })
   // The trial click only probes actionability; it was the tightest gate in
   // the submit path at 2 s while the fill right after it waits 10 s. Gemma
   // needs ~10 s after load before typing works (see sites.mjs), so a slow
@@ -537,6 +620,11 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   // actionable still fails staged, with no submit.
   await clickUIControl(input, { timeoutMs: 10_000, trial: true, stage: "composer-trial-click" })
   await withUiTimeoutStage("composer-fill", () => input.fill(prompt, { timeout: 10_000 }))
+  // Resolve Send only after fill: narrow layouts reveal Send/Ask once
+  // the composer is non-empty, and duplicated variants resolve to the
+  // one usable control. No Send even after fill fails precisely here,
+  // pre-submit; the runtime clears our exact-match draft on failure.
+  const send = await usableVisible(page, selectors.send, { stage: "send", settleMs: 5000, signal })
   // React/debounced composers can enable Send after the input event returns.
   // Only observe that same control; never click a disabled button or retry Send.
   const enabledDeadline = Date.now() + 5000

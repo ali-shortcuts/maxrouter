@@ -2,7 +2,7 @@ import { chromium } from "playwright-core"
 import { siteById, selectorMap, requireChatMapping, manualGoogleStatus } from "./sites.mjs"
 import { navigateSite, navigationFailureCode, navigationFailureMessage, recordedNavigationFailure } from "./navigation.mjs"
 import { newProfileId, profilePath, validProfileId, removeProfile } from "./profiles.mjs"
-import { assertReady, freshChat, waitForIdle, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, observeAuthenticatedSession, describeSessionObservation } from "./ui.mjs"
+import { assertReady, freshChat, waitForIdle, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, observeAuthenticatedSession, describeSessionObservation, attachLayoutDiagnostics } from "./ui.mjs"
 import { confirmationPage } from "./confirmation.mjs"
 import { createSiteCookieImporter, parseSiteCookies } from "./cookies.mjs"
 import { ConversationPool, messageKeys, validConversationKey } from "./conversations.mjs"
@@ -609,6 +609,9 @@ export class BrowserRuntime {
         } catch (error) {
           if (error instanceof Error && Object.isExtensible(error))
             Object.defineProperties(error, { browserStage: { value: "catalogue", configurable: true } })
+          const diagPage = this.cataloguePages?.get?.(profile) || this.connectedPages?.get?.(profile)
+          if (diagPage && !diagPage.isClosed?.())
+            await attachLayoutDiagnostics(error, diagPage, this.selectors).catch(() => {})
           throw error
         }
         if (!available.has(request.model)) throw new Error("BROWSER_MODEL_UNAVAILABLE")
@@ -699,6 +702,11 @@ export class BrowserRuntime {
             dispatchAttempted: { value: entry?.submitted === true, configurable: true }
           })
         }
+        // Inner stage + visible-control counts + viewport, so the host
+        // banner identifies the broken control instead of only the
+        // outer runtime stage (owner v0.1.4 stage new-chat guesswork).
+        if (page && !page.isClosed?.())
+          await attachLayoutDiagnostics(error, page, this.selectors).catch(() => {})
         if (entry) {
           if (completedTurn) {
             // The answer was confirmed and recorded; a late host abort

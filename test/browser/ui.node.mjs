@@ -30,8 +30,8 @@ const selectors = {
   composer: "#prompt", send: "#send", newChat: "#new", assistant: ".answer",
   busy: "#busy", error: "#error", modelSelect: "#models"
 }
-function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0 } = {}) {
-  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways })
+function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false } = {}) {
+  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways, narrowSend, dupComposer, dupSend, narrowAfterFirstSend })
   return `<!doctype html><meta charset="utf-8">
   <button id="new">New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
   <select id="models"><option value="a">Model A</option><option value="b">Model B</option><option value="paid" disabled>Locked model</option></select>
@@ -69,7 +69,7 @@ const customSelectors = {
   modelTrigger: "#trigger", modelOptions: 'button[role="menuitemradio"]', modelIdAttribute: "data-testid"
 }
 const CUSTOM_MODELS = ["Model A", "Model B", "Model C", "Model D", "Model E", "Model F"]
-function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false } = {}) {
+function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false } = {}) {
   return `<!doctype html><meta charset="utf-8">
   <button id="new" ${newChatHiddenAlways ? "hidden" : ""}>New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
   <h1 id="heading" hidden>Conversation</h1>
@@ -101,6 +101,30 @@ function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversat
     document.getElementById('answers').append(answer);
     setTimeout(() => { answer.textContent = 'OK'; document.getElementById('busy').hidden = true; }, ${generationMs});
   };
+  // Narrow-window variants (owner v0.1.4: page refreshes home, then every
+  // probe dies BROWSER_LAYOUT_CHANGED stage new-chat with zero sends).
+  // narrowSend: Send/Ask hidden until the composer is non-empty.
+  // dupComposer/dupSend: a second Playwright-visible copy parked
+  // off-viewport (mobile+desktop variants both rendered).
+  // narrowAfterFirstSend: first load is the wide layout (discovery and
+  // the first answer work); after the first send a persisted narrow
+  // state makes every later home load render all three narrow traits.
+  const applyNarrow = () => {
+    const prompt = document.getElementById('prompt'), send = document.getElementById('send');
+    const offscreen = (node) => { const clone = node.cloneNode(true); clone.removeAttribute('id');
+      clone.style.cssText = 'position:fixed;left:-9999px;top:0;width:200px;height:40px'; document.body.append(clone); return clone; };
+    if (${dupComposer} || ${narrowAfterFirstSend}) { const clone = offscreen(prompt); clone.id = 'prompt'; }
+    if (${dupSend} || ${narrowAfterFirstSend}) { const clone = offscreen(send); clone.id = 'send'; }
+    if (${narrowSend} || ${narrowAfterFirstSend}) {
+      send.hidden = !prompt.value;
+      prompt.addEventListener('input', () => { send.hidden = !prompt.value; });
+    }
+  };
+  if (${narrowSend} || ${dupComposer} || ${dupSend}) applyNarrow();
+  if (${narrowAfterFirstSend}) {
+    if (localStorage.getItem('narrow')) applyNarrow();
+    document.getElementById('send').addEventListener('click', () => localStorage.setItem('narrow', '1'));
+  }
   </script>`
 }
 async function fixture(options = {}, targetSite = site) {
@@ -911,6 +935,45 @@ test("loader surfaces the staged UI wait and runtime stage, and never leaks raw 
     assert.equal(unstagedBody.error.message, "BROWSER_UI_TIMEOUT: stage send-and-wait. Check the browser window and selector mapping; no automatic retry was sent.")
     assert.ok(!JSON.stringify(unstagedBody).includes("secret-selector"))
     assert.ok(!JSON.stringify(unstagedBody).includes("private.example"))
+  } finally {
+    BrowserRuntime.prototype.sendTurn = originalSendTurn
+    await hooks.dispose()
+    BrowserRuntime.prototype.context = originalContext
+    await context.close()
+  }
+})
+
+test("loader banner composes outer stage, inner stage and layout counts", async () => {
+  // Owner v0.1.4 banner: "BROWSER_LAYOUT_CHANGED: stage new-chat" hid
+  // which control inside freshChat broke. The banner must now read
+  // e.g. "stage new-chat inner send composer=1 send=0 ... viewport=..".
+  const { context, submissions } = await fixture()
+  const originalContext = BrowserRuntime.prototype.context
+  const originalSendTurn = BrowserRuntime.prototype.sendTurn
+  BrowserRuntime.prototype.context = async () => context
+  const { defineBrowserProvider } = await import("../../src/browser/provider.mjs")
+  const { layoutError } = await import("../../src/browser/ui.mjs")
+  const hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 2000 })
+  const auth = { type: "oauth", access: newProfileId(), refresh: "browser:duckai" }
+  try {
+    const model = Object.keys(await hooks.provider.models({}, { auth }))[0]
+    const loader = await hooks.auth.loader(async () => auth)
+    BrowserRuntime.prototype.sendTurn = async () => {
+      const error = layoutError("send")
+      Object.defineProperties(error, {
+        layoutDetail: { value: "composer=1 send=0 new-chat=0 viewport=800x600", configurable: true }
+      })
+      throw error
+    }
+    const response = await loader.fetch("https://multiverse-browser.invalid/v1/chat/completions",
+      { method: "POST", body: JSON.stringify({ model, messages: [{ role: "user", content: "hi" }] }) })
+    assert.equal(response.status, 502)
+    const body = await response.json()
+    assert.equal(body.error.code, "BROWSER_LAYOUT_CHANGED")
+    assert.match(body.error.message,
+      /BROWSER_LAYOUT_CHANGED: stage send-and-wait inner send composer=1 send=0 new-chat=0 viewport=800x600\./)
+    assert.ok(!JSON.stringify(body).includes("#send"))
+    assert.equal(submissions.length, 0)
   } finally {
     BrowserRuntime.prototype.sendTurn = originalSendTurn
     await hooks.dispose()
@@ -3364,4 +3427,22 @@ test("duplicated New Chat after answer: two 6-model rounds all send via home nav
 })
 test("New Chat never visible (narrow window): discovery and two rounds still send", async () => {
   await twoModelTestRounds({ customPicker: true, conversationLayout: true, newChatHiddenAlways: true, generationMs: 300 }, 4)
+})
+
+// Owner v0.1.4: page refreshes home on the second test, requests never
+// reach the site, banner BROWSER_LAYOUT_CHANGED stage new-chat. The
+// narrow home page breaks assertReady/waitEmptyChat uniqueness after
+// the navigation fallback: Send hidden until typing, and/or duplicated
+// composer/send controls (one usable in viewport, one off-viewport).
+test("narrow home, Send hidden until typing: two 6-model rounds all send", async () => {
+  await twoModelTestRounds({ customPicker: true, conversationLayout: true, narrowSend: true, generationMs: 300 })
+})
+test("narrow home, duplicated composer off-viewport: two 6-model rounds all send", async () => {
+  await twoModelTestRounds({ customPicker: true, conversationLayout: true, dupComposer: true, generationMs: 300 })
+})
+test("narrow home, duplicated Send off-viewport: two 6-model rounds all send", async () => {
+  await twoModelTestRounds({ customPicker: true, conversationLayout: true, dupSend: true, generationMs: 300 })
+})
+test("owner shape: wide first answer, narrow home after refresh: two 6-model rounds all send", async () => {
+  await twoModelTestRounds({ customPicker: true, conversationLayout: true, newChatAfterAnswer: "hidden", narrowAfterFirstSend: true, generationMs: 300 })
 })
