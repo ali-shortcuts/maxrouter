@@ -21,6 +21,8 @@ export interface BrowserSiteOptions {
   timeoutMs?: number;
   maxConversations?: number;
   conversationIdleMs?: number;
+  /** How long a probe pauses for a human to solve a site CAPTCHA. */
+  captchaWaitMs?: number;
 }
 export interface BrowserConfig { sites: Partial<Record<SiteId, BrowserSiteOptions>> }
 // @ts-ignore The JavaScript runtime is shared with the host and harness entries.

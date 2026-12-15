@@ -58,11 +58,16 @@ const GUIDANCE = {
   BROWSER_UNSUPPORTED_PARAMETER: "Remove unsupported request parameters (tools/functions/response_format) and retry."
 }
 export function safeFailure(error) {
+  // A challenge waiting for the human is the precise state even when
+  // the host request timed out during the pause; never mask it as a
+  // generic cancellation (owner v0.1.6 banner showed TURN_UNCERTAIN
+  // with no hint a CAPTCHA was waiting in the browser window).
+  const code = String(error?.message || "").split(":", 1)[0]
+  if (code === "BROWSER_CAPTCHA_REQUIRED") return code
   // A host abort/timeout is a cancellation with its stage detail, not
   // a layout or UI-timeout failure (owner banner showed the first
   // failing model's layout code while later probes died on timeout).
   if (error?.hostAborted) return "BROWSER_CANCELLED"
-  const code = String(error?.message || "").split(":", 1)[0]
   return CODES.has(code) ? code : error?.name === "AbortError" ? "BROWSER_CANCELLED" : error?.name === "TimeoutError" ? "BROWSER_UI_TIMEOUT" : "BROWSER_OPERATION_FAILED"
 }
 function modelRecords(models) {
@@ -225,6 +230,7 @@ export function defineBrowserProvider(siteId) {
                   ? error.layoutDetail : null
                 const detail = [uiStage, browserStage ? `stage ${browserStage}` : null,
                   innerStage && innerStage !== browserStage ? `inner ${innerStage}` : null,
+                  error?.challengeWaiting ? "challenge-waiting" : null,
                   layoutDetail].filter(Boolean).join(" ")
                 return Response.json({ error: { code, message: `${code}${detail ? `: ${detail}` : ""}. Check the browser window and selector mapping; no automatic retry was sent.${GUIDANCE[code] ? ` ${GUIDANCE[code]}` : ""}`, type: "browser_bridge_error" } }, {
                   status: code === "BROWSER_LOGIN_REQUIRED" ? 401 : code === "BROWSER_CANCELLED" ? 499 : code === "INVALID_MESSAGES" || code === "BROWSER_TEXT_ONLY" || code === "BROWSER_UNSUPPORTED_PARAMETER" || code === "BROWSER_INVALID_CONVERSATION" ? 400 : code.startsWith("BROWSER_CONVERSATION_") || code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_CONTROL_OBSTRUCTED" ? 409 : 502
