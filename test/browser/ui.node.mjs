@@ -30,8 +30,8 @@ const selectors = {
   composer: "#prompt", send: "#send", newChat: "#new", assistant: ".answer",
   busy: "#busy", error: "#error", modelSelect: "#models"
 }
-function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, modelCount = 0, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, badgeOnDispatch = 0 } = {}) {
-  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways, narrowSend, dupComposer, dupSend, narrowAfterFirstSend, dupNewChat, challengeOnDispatch, challengeSolveMs, badgeAlways, sendNoop, sendDead, badgeOnDispatch })
+function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, modelCount = 0, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, badgeOnDispatch = 0, slowModelIndex = -1, slowGenerationMs = 0 } = {}) {
+  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways, narrowSend, dupComposer, dupSend, narrowAfterFirstSend, dupNewChat, challengeOnDispatch, challengeSolveMs, badgeAlways, sendNoop, sendDead, badgeOnDispatch, slowModelIndex, slowGenerationMs })
   return `<!doctype html><meta charset="utf-8">
   <button id="new">New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
   <select id="models">${modelCount ? Array.from({ length: modelCount }, (_, i) => `<option value="value-${i}">Fixture model ${i}</option>`).join("") : '<option value="a">Model A</option><option value="b">Model B</option><option value="paid" disabled>Locked model</option>'}</select>
@@ -69,7 +69,7 @@ const customSelectors = {
   modelTrigger: "#trigger", modelOptions: 'button[role="menuitemradio"]', modelIdAttribute: "data-testid"
 }
 const CUSTOM_MODELS = ["Model A", "Model B", "Model C", "Model D", "Model E", "Model F"]
-function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, badgeOnDispatch = 0 } = {}) {
+function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, badgeOnDispatch = 0, slowModelIndex = -1, slowGenerationMs = 0 } = {}) {
   return `<!doctype html><meta charset="utf-8">
   <button id="new" ${newChatHiddenAlways ? "hidden" : ""}>New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
   <h1 id="heading" hidden>Conversation</h1>
@@ -98,7 +98,11 @@ function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversat
     ${newChatAfterAnswer === "duplicate" ? "document.body.append(document.getElementById('new').cloneNode(true));" : ""}
     document.getElementById('busy').hidden = false;
     const answer = document.createElement('div'); answer.className = 'answer'; answer.textContent = 'par';
-    document.getElementById('answers').append(answer);
+    // Slow-model variant (owner round-2 shape): one model generates far
+    // past the observation bound and shows no answer element until it
+    // lands, so its turn is left uncertain while the others answer.
+    const slow = current === ${slowModelIndex};
+    if (!slow) document.getElementById('answers').append(answer);
     // Burst-triggered bot check (owner v0.1.6): the Nth dispatch across
     // all tabs (shared localStorage) raises a visible challenge frame;
     // generation completes only after the human clears it
@@ -119,6 +123,8 @@ function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversat
         frame.remove();
         setTimeout(() => { answer.textContent = 'OK'; document.getElementById('busy').hidden = true; }, ${generationMs});
       }, ${challengeSolveMs});
+    } else if (slow) {
+      setTimeout(() => { answer.textContent = 'OK'; document.getElementById('answers').append(answer); document.getElementById('busy').hidden = true; }, ${slowGenerationMs});
     } else {
       setTimeout(() => { answer.textContent = 'OK'; document.getElementById('busy').hidden = true; }, ${generationMs});
     }
@@ -3092,11 +3098,14 @@ for (const id of ["gemma", "duckai"]) {
       const request = { model: a, messages: [{ role: "user", content: "single uncertain fixture" }] }
       await assert.rejects(runtime.chatTurn(profile, request), /BROWSER_RESPONSE_TIMEOUT/)
       assert.equal(page.isClosed(), false)
-      await assert.rejects(runtime.chatTurn(profile, { ...request, model: b }), /BROWSER_TURN_UNCERTAIN/)
-      // A different independent probe dispatches on its own parallel
-      // tab; it neither replays nor clears the uncertain generation
-      // still running on the connected tab.
-      await assert.rejects(runtime.chatTurn(profile, { model: b, messages: [{ role: "user", content: "different independent probe" }] }), /BROWSER_RESPONSE_TIMEOUT/)
+      // Same model, identical probe: never replayed without evidence.
+      await assert.rejects(runtime.chatTurn(profile, request), /BROWSER_TURN_UNCERTAIN/)
+      assert.equal(submissions.length, 1)
+      // A different model's explicit test is not a replay of model
+      // a's uncertain turn (owner v0.1.8 round 2: one slow model
+      // bricked all six). It dispatches on its own parallel tab and
+      // neither replays nor clears the uncertain generation.
+      await assert.rejects(runtime.chatTurn(profile, { ...request, model: b }), /BROWSER_RESPONSE_TIMEOUT/)
       assert.equal(submissions.length, 2)
       // Connected tab untouched by either probe tab's generation.
       assert.equal(page.isClosed(), false)
@@ -3645,12 +3654,20 @@ test("CAPTCHA never solved: precise failure, gated dispatches, no replay", async
     assert.equal(out.filter((result) => result === "BROWSER_CAPTCHA_REQUIRED").length, 5,
       "challenged and gated probes fail precise CAPTCHA, never layout/uncertain")
     assert.equal(submissions.length, 2, "no dispatch into the active challenge")
-    // Round 2 identical probe: challenge still up, answer never
-    // landed, no evidence either way — refusal stands, no replay.
+    // Round 2: the challenged model (2nd dispatch) is uncertain —
+    // challenge still up, answer never landed, no evidence either
+    // way — refusal stands, no replay. A healthy model is not
+    // bricked by that mark; it fails precise CAPTCHA at the gate
+    // instead, still with no dispatch into the challenge.
+    const challenged = submissions[1].model
+    const healthy = CUSTOM_MODELS.findIndex((_, i) => i !== challenged)
     await assert.rejects(runtime.chatTurn(profile,
-      { model: byName[CUSTOM_MODELS[0]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+      { model: byName[CUSTOM_MODELS[challenged]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
       AbortSignal.timeout(30_000)), /BROWSER_TURN_UNCERTAIN/)
-    assert.equal(submissions.length, 2, "uncertain turn never replayed")
+    await assert.rejects(runtime.chatTurn(profile,
+      { model: byName[CUSTOM_MODELS[healthy]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+      AbortSignal.timeout(30_000)), /BROWSER_CAPTCHA_REQUIRED/)
+    assert.equal(submissions.length, 2, "uncertain turn never replayed, no dispatch into challenge")
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
 
@@ -3825,4 +3842,67 @@ test("aborted and expired gate waiters do not poison the dispatch chain", async 
     runtime.noteChallenge(profile, false, challenged)
     await runtime.probeDispatchGate(profile, undefined)
   } finally { await runtime.dispose().catch(() => {}) }
+})
+
+// Owner v0.1.8: round 1 requests reached the models, round 2 (second
+// Test models press) no request reached / no answers. Partial round 1
+// is the recurring shape: one model generates past the observation
+// bound and its turn is left uncertain; the identical "hi" fingerprint
+// is shared by every probe, so that one uncertain mark must not brick
+// the other five models in round 2. Uncertain state is scoped to the
+// model that actually dispatched; the slow model itself is never
+// replayed without evidence, and once its answer lands a later round
+// records/serves it. Host re-instantiation between rounds included.
+test("partial round 1 (one uncertain model): round 2 dispatches every other model", async () => {
+  const { context, submissions } = await fixture({
+    customPicker: true, conversationLayout: true, generationMs: 300,
+    slowModelIndex: 5, slowGenerationMs: 16_000
+  })
+  const profile = newProfileId()
+  let runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 5000 })
+  runtime.context = async () => context
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    const runRound = async () => {
+      const before = submissions.length
+      const out = new Array(CUSTOM_MODELS.length)
+      let next = 0
+      const worker = async () => {
+        while (next < CUSTOM_MODELS.length) {
+          const i = next++
+          try {
+            out[i] = (await runtime.chatTurn(profile,
+              { model: byName[CUSTOM_MODELS[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+              AbortSignal.timeout(30_000))).text
+          } catch (error) { out[i] = String(error?.message || error).split(":")[0] }
+        }
+      }
+      await Promise.all([worker(), worker(), worker(), worker()])
+      return { out, dispatched: submissions.length - before,
+        perModel: CUSTOM_MODELS.map((_, i) => submissions.slice(before).filter((e) => e.model === i).length) }
+    }
+    const round1 = await runRound()
+    console.log(`partial round1: dispatched=${round1.dispatched} perModel=${round1.perModel} results=${JSON.stringify(round1.out)}`)
+    assert.equal(round1.dispatched, 6, "round 1 every probe dispatched")
+    assert.deepEqual(round1.out.slice(0, 5), ["OK", "OK", "OK", "OK", "OK"])
+    assert.notEqual(round1.out[5], "OK", "slow model past observation bound is not a false OK")
+    // Host re-instantiates the plugin between rounds.
+    runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 5000 })
+    runtime.context = async () => context
+    const round2 = await runRound()
+    console.log(`partial round2: dispatched=${round2.dispatched} perModel=${round2.perModel} results=${JSON.stringify(round2.out)}`)
+    assert.deepEqual(round2.out.slice(0, 5), ["OK", "OK", "OK", "OK", "OK"],
+      "one model's uncertain turn must not brick the other models in round 2")
+    assert.deepEqual(round2.perModel, [1, 1, 1, 1, 1, 0],
+      "round 2 dispatches each healthy model once; uncertain slow model is not replayed")
+    assert.equal(round2.out[5], "BROWSER_TURN_UNCERTAIN")
+    // The slow answer lands; a later round records/serves it instead
+    // of refusing forever, and healthy models dispatch again.
+    await new Promise((resolve) => setTimeout(resolve, 6000))
+    const round3 = await runRound()
+    console.log(`partial round3: dispatched=${round3.dispatched} perModel=${round3.perModel} results=${JSON.stringify(round3.out)}`)
+    assert.deepEqual(round3.out, CUSTOM_MODELS.map(() => "OK"), "round 3 all answer after the slow answer lands")
+    assert.equal(round3.perModel[5], 0, "landed slow answer is recorded/served, not replayed")
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })

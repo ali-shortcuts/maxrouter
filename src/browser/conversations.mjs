@@ -64,6 +64,10 @@ export class ConversationPool {
   }
   releaseWarm(page) {
     if (!page || page.isClosed()) return
+    // A tab carrying an uncertain turn is evidence for reconciliation;
+    // warming it would let another probe navigate it home and destroy
+    // the landed-answer state before round 2 can reconcile.
+    if (this.pageHasUncertain(page)) return
     if (!this.warmPages.has(page) && this.warmPages.size >= this.warmMaximum) {
       // Beyond the warm bound a finished probe tab closes as before;
       // tabs in the window stay bounded.
@@ -74,10 +78,22 @@ export class ConversationPool {
   }
   acquireWarm() {
     for (const page of this.warmPages.keys()) {
+      // Defense in depth: never reuse a tab that carries uncertain
+      // evidence, even if it entered the warm pool before the mark.
+      if (this.pageHasUncertain(page)) continue
       this.warmPages.delete(page)
       if (!page.isClosed()) return page
     }
     return null
+  }
+  pageHasUncertain(page) {
+    return [...this.uncertain.values()].some((record) => {
+      const entry = record.entryId ? this.entries.get(record.entryId) : null
+      return entry?.page === page
+    })
+  }
+  isUncertainEntry(entry) {
+    return [...this.uncertain.values()].some((record) => record.entryId === entry.id)
   }
   isWarm(page) { return this.warmPages.has(page) }
   // A warm tab reused by a newer probe is referenced by both the old
@@ -112,6 +128,19 @@ export class ConversationPool {
     // every guard, and an uncertain identical submission is still
     // never replayed, fresh start or not.
     const fresh = freshStart && !key
+    // Uncertain scope: a keyless fresh-start probe (host model test)
+    // is blocked only by its OWN model's uncertain turn (or an
+    // unscoped keyed/agent mark for the same transcript). Every probe
+    // sends the identical "hi" transcript, so a transcript-only mark
+    // let one slow model brick all six models in round 2 with zero
+    // dispatch (owner v0.1.8). Dispatching "hi" to a different model
+    // is the owner's explicit new test, not a replay of the uncertain
+    // model's turn. Keyed/agent/continuation requests keep the
+    // transcript-wide guard: changing key or model is not permission
+    // to replay an uncertain turn there.
+    const uncertainBlocks = fresh
+      ? this.uncertainRecord(keys, agent, model) !== null
+      : this.hasUncertainTranscript(keys, agent)
     if (!key && !fresh && this.closedRequests.has(this.closedFingerprint(keys, agent, model))) throw new Error("BROWSER_CONVERSATION_CLOSED")
     let entry
     if (key) {
@@ -135,7 +164,7 @@ export class ConversationPool {
         // fresh. Exact retries stay cached and continuations keep
         // every guard; an uncertain identical submission is still
         // never replayed.
-        if (this.uncertain.has(fingerprint)) throw new Error("BROWSER_TURN_UNCERTAIN")
+        if (uncertainBlocks) throw new Error("BROWSER_TURN_UNCERTAIN")
         return { stale: entry }
       }
     } else {
@@ -148,9 +177,11 @@ export class ConversationPool {
       if (!entry && !fresh && [...this.entries.values()].some((item) => item.agent === agent && (!this.sharedPage || item.model === model) && same(keys, item.request))) throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
     }
     if (!entry) {
-      // Changing a host key or model is not permission to replay an uncertain
-      // turn. Independent agent namespaces do not inherit this guard.
-      if (this.uncertain.has(fingerprint)) throw new Error("BROWSER_TURN_UNCERTAIN")
+      // Keyed/agent: changing host key or model is not permission to
+      // replay an uncertain turn. Fresh probes: only the same model's
+      // mark blocks (see uncertainBlocks). Independent agent
+      // namespaces do not inherit this guard.
+      if (uncertainBlocks) throw new Error("BROWSER_TURN_UNCERTAIN")
       return null
     }
     if (entry.page.isClosed()) { this.rememberClosed(entry); throw new Error("BROWSER_CONVERSATION_CLOSED") }
@@ -158,7 +189,7 @@ export class ConversationPool {
     entry.lastUsed = this.clock()
     if (same(keys, entry.request)) return { entry, cached: true }
     if (entry.detached) throw new Error("BROWSER_CONVERSATION_CLOSED: the connected tab now belongs to a newer conversation")
-    if (this.uncertain.has(fingerprint)) throw new Error("BROWSER_TURN_UNCERTAIN")
+    if (uncertainBlocks) throw new Error("BROWSER_TURN_UNCERTAIN")
     if (keys.length !== entry.expected.length + 1 || !same(keys.slice(0, -1), entry.expected)) throw new Error("BROWSER_CONVERSATION_CONFLICT")
     return { entry, cached: false }
   }
@@ -168,7 +199,9 @@ export class ConversationPool {
       // Never retire a conversation whose turn is in flight on its own
       // parallel probe tab; exceeding the soft bound briefly (parallel
       // lane is capped) beats killing a live generation.
-      const oldest = [...this.entries.values()].filter((entry) => !entry.busy)
+      // Never evict an uncertain entry: retiring it closes its tab
+      // and destroys the reconciliation evidence, bricking round 2.
+      const oldest = [...this.entries.values()].filter((entry) => !entry.busy && !this.isUncertainEntry(entry))
         .sort((a, b) => a.lastUsed - b.lastUsed)[0]
       if (oldest) await this.retire(oldest)
     }
@@ -184,22 +217,40 @@ export class ConversationPool {
     this.entries.set(id, entry)
     return entry
   }
+  // Uncertain records are keyed by transcript fingerprint, plus the
+  // model when the originating turn was a keyless fresh-start probe
+  // (parallel lane passes its model). Unscoped records (keyed/agent
+  // turns, model null) guard the whole transcript. The record keeps
+  // the plain fingerprint so transcript-wide checks can find either.
+  uncertainKey(keys, agent, model) {
+    return model ? digest(JSON.stringify([agent, model, keys])) : requestFingerprint(keys, agent)
+  }
   markUncertain(keys, { agent = "", entry = null, model = null } = {}) {
-    const fingerprint = requestFingerprint(keys, agent)
-    this.uncertain.delete(fingerprint)
-    this.uncertain.set(fingerprint, { keys: [...keys], agent, model, entryId: entry?.id ?? null })
+    const key = this.uncertainKey(keys, agent, model)
+    this.uncertain.delete(key)
+    this.uncertain.set(key, { keys: [...keys], agent, model, entryId: entry?.id ?? null,
+      fingerprint: requestFingerprint(keys, agent) })
     while (this.uncertain.size > MAX_GUARDS) this.uncertain.delete(this.uncertain.keys().next().value)
   }
-  uncertainRecord(keys, agent = "") {
+  uncertainRecord(keys, agent = "", model = null) {
+    if (model) {
+      const scoped = this.uncertain.get(this.uncertainKey(keys, agent, model))
+      if (scoped) return scoped
+    }
     return this.uncertain.get(requestFingerprint(keys, agent)) ?? null
   }
-  clearUncertain(keys, agent = "") {
+  hasUncertainTranscript(keys, agent = "") {
+    const fingerprint = requestFingerprint(keys, agent)
+    return [...this.uncertain.values()].some((record) => record.fingerprint === fingerprint)
+  }
+  clearUncertain(keys, agent = "", model = null) {
     this.uncertain.delete(requestFingerprint(keys, agent))
+    if (model) this.uncertain.delete(this.uncertainKey(keys, agent, model))
   }
   complete(entry, keys, answer) {
     // A recorded completion supersedes any uncertain mark for the same
     // turn (reconciliation after a CAPTCHA-delayed answer landed).
-    this.clearUncertain(keys, entry.agent)
+    this.clearUncertain(keys, entry.agent, entry.model)
     entry.firstRequestHash ??= this.closedFingerprint(keys, entry.agent, entry.model)
     entry.request = keys
     entry.expected = [...keys, digest(JSON.stringify(["assistant", answer]))]
@@ -231,18 +282,23 @@ export class ConversationPool {
     // required, unlike the connected shared tab.
     if ((!this.sharedPage || entry.ownPage) && !this.pageSharedWithOther(entry)) await entry.page.close().catch(() => {})
   }
-  async retire(entry) {
+  async retire(entry, { force = false } = {}) {
+    // Quarantine: an uncertain entry's tab is reconciliation evidence
+    // and must survive capacity eviction, sweeps and stale-entry
+    // retirement until reconciled. Explicit close/dispose forces it.
+    if (!force && this.isUncertainEntry(entry) && !entry.page.isClosed()) return false
     this.rememberClosed(entry)
     if ((!this.sharedPage || entry.ownPage) && !this.pageSharedWithOther(entry)) await entry.page.close().catch(() => {})
   }
   async sweep() {
-    for (const entry of this.entries.values()) if (!entry.busy && (this.clock() - entry.lastUsed >= this.idleMs || entry.page.isClosed())) await this.retire(entry)
+    for (const entry of this.entries.values()) if (!entry.busy && (this.clock() - entry.lastUsed >= this.idleMs || entry.page.isClosed())
+      && !(this.isUncertainEntry(entry) && !entry.page.isClosed())) await this.retire(entry)
     // Warm probe tabs expire on the same idle bound; a tab referenced
     // by a busy entry is never closed under a live turn.
     for (const [page, releasedAt] of this.warmPages) {
       if (page.isClosed()) { this.warmPages.delete(page); continue }
       const busy = [...this.entries.values()].some((entry) => entry.busy && entry.page === page)
-      if (!busy && this.clock() - releasedAt >= this.idleMs) {
+      if (!busy && !this.pageHasUncertain(page) && this.clock() - releasedAt >= this.idleMs) {
         this.warmPages.delete(page)
         await page.close().catch(() => {})
       }
@@ -251,7 +307,7 @@ export class ConversationPool {
   async close(key, agent = "") {
     const entry = this.entries.get(key) ?? [...this.entries.values()].find((item) => item.scope === `${agent}\0${key}`)
     if (!entry || entry.agent !== agent) return false
-    await this.retire(entry)
+    await this.retire(entry, { force: true })
     return true
   }
 }

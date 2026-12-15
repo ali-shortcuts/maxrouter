@@ -625,12 +625,22 @@ export class BrowserRuntime {
   }
   async reconcileUncertainOnce(profile, identity, prompt, signal) {
     const pool = this.pool(profile)
-    const record = pool.uncertainRecord(identity.keys, identity.agent)
+    const record = pool.uncertainRecord(identity.keys, identity.agent, identity.model)
     if (!record) return null
     const entry = record.entryId ? pool.entries.get(record.entryId) : null
-    if (!entry || entry.busy || entry.page.isClosed())
+    if (!entry || entry.page.isClosed())
       throw new Error("BROWSER_TURN_UNCERTAIN")
     const deadline = Date.now() + Math.min(this.options.timeoutMs || 120_000, 30_000)
+    // The originating turn may still be under background observation
+    // (host timed out, plugin still watching): wait bounded for it to
+    // settle instead of refusing round 2 instantly. Its completion
+    // clears the mark; expiry keeps the precise refusal.
+    while (entry.busy) {
+      if (Date.now() >= deadline || signal?.aborted) throw new Error("BROWSER_TURN_UNCERTAIN")
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      if (!pool.uncertainRecord(identity.keys, identity.agent, identity.model)) return null
+      if (entry.page.isClosed()) throw new Error("BROWSER_TURN_UNCERTAIN")
+    }
     for (;;) {
       const state = await inspectTurnState(entry.page, this.selectors)
       if (!state) throw new Error("BROWSER_TURN_UNCERTAIN")
@@ -651,7 +661,7 @@ export class BrowserRuntime {
         && state.composerValue !== null
         && state.composerValue.replace(/\r\n?/g, "\n").replace(/\s+$/, "")
           === prompt.replace(/\r\n?/g, "\n").replace(/\s+$/, "")) {
-        pool.clearUncertain(identity.keys, identity.agent)
+        pool.clearUncertain(identity.keys, identity.agent, identity.model)
         // The entry never became a website conversation; drop it and
         // keep its tab warm for the fresh dispatch.
         pool.entries.delete(entry.id)
@@ -824,9 +834,16 @@ export class BrowserRuntime {
         // provably-undispatched draft) before refusing the round.
         // No evidence either way keeps the refusal; nothing replays.
         if (!parallel || !String(error?.message || "").startsWith("BROWSER_TURN_UNCERTAIN")) throw error
-        const reconciled = await this.reconcileUncertain(profile, identity, prompt, signal)
-        if (reconciled) return reconciled
-        found = pool.find(identity)
+        let reconciled
+        try {
+          reconciled = await this.reconcileUncertain(profile, identity, prompt, signal)
+          if (reconciled) return reconciled
+          found = pool.find(identity)
+        } catch (reconcileError) {
+          if (reconcileError instanceof Error && Object.isExtensible(reconcileError))
+            Object.defineProperties(reconcileError, { browserStage: { value: "reconcile-uncertain", configurable: true } })
+          throw reconcileError
+        }
       }
       if (found?.stale) {
         // Host reused its conversation key for a fresh transcript (no
@@ -1090,7 +1107,7 @@ export class BrowserRuntime {
     ])
     await Promise.race([settling, new Promise((resolve) => setTimeout(resolve, 15_000).unref?.())])
     await Promise.allSettled([...this.starting.values()])
-    await Promise.allSettled([...this.pools.values()].flatMap((pool) => [...pool.entries.values()].map((entry) => pool.retire(entry))))
+    await Promise.allSettled([...this.pools.values()].flatMap((pool) => [...pool.entries.values()].map((entry) => pool.retire(entry, { force: true }))))
     await Promise.allSettled([...this.contexts.values()].map((context) => context.close()))
     this.contexts.clear()
     this.catalogues.clear()
