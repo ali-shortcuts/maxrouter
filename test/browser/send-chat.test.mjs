@@ -36,9 +36,17 @@ function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill
     }
     return locator
   }
+  const challengeActive = () =>
+    challengeClearAfterMs && Date.now() - startedAt < challengeClearAfterMs
+    || challengeBeforeSend && !state.sentAt || challengeUntilMs && state.sentAt && Date.now() - state.sentAt < challengeUntilMs
   const page = {
     url: () => "https://gemmaai.online/chat",
     keyboard: { press: async () => {} },
+    // Interactive-challenge detection is evaluate-based (badge/invisible
+    // frames excluded); the mock models a real interactive challenge.
+    evaluate: async (_fn, arg) =>
+      typeof arg === "string" && arg.includes("recaptcha") ? Boolean(challengeActive())
+        : { width: 1280, height: 800 },
     locator: (selector) => {
       if (selector.includes("recaptcha")) return control({ count: async () =>
         challengeClearAfterMs && Date.now() - startedAt < challengeClearAfterMs

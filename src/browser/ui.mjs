@@ -160,9 +160,45 @@ const CHALLENGE_SELECTOR = [
   'iframe[src*="challenges.cloudflare.com"]', ".cf-turnstile",
   'iframe[src*="turnstile"]'
 ].join(", ")
+// A challenge counts only when it is INTERACTIVE: a real widget the
+// human can see and solve. Duck.ai loads invisible reCAPTCHA, whose
+// permanent badge iframe (256x60, pinned to a viewport corner, inside
+// .grecaptcha-badge, src size=invisible) is Playwright-"visible" on
+// every page load. Counting it false-positived forever: probes filled
+// the composer and then waited at the dispatch gate, send never
+// pressed (owner v0.1.7). Excluded: badge ancestors, size=invisible
+// frames, zero/tiny boxes, display/visibility/opacity-hidden nodes,
+// and fixed overlays with no substantial viewport intersection. An
+// in-flow checkbox widget counts even below the fold (the human can
+// scroll to it); a fixed modal must actually intersect the viewport.
 export async function hasVisibleChallenge(page) {
-  try { return await page.locator(CHALLENGE_SELECTOR).filter({ visible: true }).count() > 0 }
-  catch { return false }
+  try {
+    return await page.evaluate((selector) => {
+      for (const node of document.querySelectorAll(selector)) {
+        const src = node.getAttribute("src") || ""
+        if (src.includes("size=invisible")) continue
+        if (node.closest(".grecaptcha-badge")) continue
+        const rect = node.getBoundingClientRect()
+        if (rect.width < 140 || rect.height < 60) continue
+        const style = getComputedStyle(node)
+        if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) continue
+        let fixed = style.position === "fixed"
+        for (let parent = node.parentElement; !fixed && parent; parent = parent.parentElement)
+          fixed = getComputedStyle(parent).position === "fixed"
+        if (fixed) {
+          const ix = Math.max(0, Math.min(rect.right, innerWidth) - Math.max(rect.left, 0))
+          const iy = Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0))
+          // Badge shape: short corner strip. Interactive fixed widgets
+          // (checkbox 302x76, Turnstile 300x65, challenge modal) are
+          // taller and substantially inside the viewport.
+          if (rect.height <= 62) continue
+          if (ix * iy < rect.width * rect.height * 0.5) continue
+        }
+        return true
+      }
+      return false
+    }, CHALLENGE_SELECTOR)
+  } catch { return false }
 }
 export const CAPTCHA_MESSAGE = "BROWSER_CAPTCHA_REQUIRED: the website is showing a CAPTCHA/bot check. Solve it yourself in the open plugin browser window, then send again. It is never solved or bypassed automatically"
 // Tagged so the host banner says a challenge is waiting for the human
@@ -776,7 +812,58 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
     signal?.throwIfAborted()
   // Exactly one submit. No retries or alternate provider fallback after a click.
   onSubmit?.()
-  await clickUIControl(send, { stage: "send-click" })
+  // Dispatch confirmation (owner v0.1.7: message entered, send never
+  // pressed, plugin waiting): a click can land without the site
+  // submitting (overlay/icon child, disabled-looking state), and the
+  // old code then waited out the full response timeout on a filled
+  // composer and marked the turn uncertain. After the click, require
+  // dispatch evidence within a bound: generation busy, a new answer
+  // element, the composer cleared, a challenge, or a site error. With
+  // NO evidence and the composer still holding the exact draft, the
+  // turn provably never dispatched, so one bounded Enter recovery is
+  // allowed; with evidence, never re-send. Still nothing after the
+  // recovery: precise BROWSER_SEND_NOT_DISPATCHED tagged notDispatched
+  // so the runtime clears the draft instead of poisoning the turn as
+  // uncertain.
+  const dispatchEvidence = async () => {
+    if (await hasActiveGeneration(page, selectors.busy).catch(() => false)) return true
+    if (await page.locator(selectors.assistant).filter({ visible: true }).count().catch(() => expectedAnswers) !== expectedAnswers) return true
+    if (await hasVisibleChallenge(page)) return true
+    if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count().catch(() => 0)) return true
+    const value = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
+    return value !== null && !String(value).trim()
+  }
+  const confirmDispatch = async (boundMs) => {
+    const confirmDeadline = Date.now() + boundMs
+    for (;;) {
+      if (await dispatchEvidence()) return true
+      if (Date.now() >= confirmDeadline) return false
+      await delay(100)
+    }
+  }
+  let clickError = null
+  try { await clickUIControl(send, { stage: "send-click" }) }
+  catch (error) { clickError = error }
+  if (!await confirmDispatch(3000)) {
+    // An obstructed click means a site overlay (consent/payment) is in
+    // the way: never route around it with Enter. Surface it precise.
+    if (String(clickError?.message || "").startsWith("BROWSER_CONTROL_OBSTRUCTED")) throw clickError
+    const value = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
+    if (value === null || normalize(value) !== normalize(prompt)) {
+      // Composer changed without dispatch evidence: state is ambiguous,
+      // never guess a second submit. Surface the click failure or a
+      // precise timeout; the turn stays uncertain as before.
+      if (clickError) throw clickError
+    } else {
+      await input.focus().catch(() => {})
+      await page.keyboard.press("Enter").catch(() => {})
+      if (!await confirmDispatch(3000)) {
+        const error = new Error("BROWSER_SEND_NOT_DISPATCHED: the website did not accept the send click or Enter; nothing was dispatched")
+        Object.defineProperties(error, { notDispatched: { value: true, configurable: true } })
+        throw error
+      }
+    }
+  }
   // After the single submit, a host abort (model-test timeout while
   // queued behind earlier probes) must not abandon completion
   // observation: the turn is already dispatched, and marking it

@@ -30,8 +30,8 @@ const selectors = {
   composer: "#prompt", send: "#send", newChat: "#new", assistant: ".answer",
   busy: "#busy", error: "#error", modelSelect: "#models"
 }
-function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, modelCount = 0, challengeOnDispatch = 0, challengeSolveMs = 0 } = {}) {
-  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways, narrowSend, dupComposer, dupSend, narrowAfterFirstSend, dupNewChat, challengeOnDispatch, challengeSolveMs })
+function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, modelCount = 0, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, badgeOnDispatch = 0 } = {}) {
+  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways, narrowSend, dupComposer, dupSend, narrowAfterFirstSend, dupNewChat, challengeOnDispatch, challengeSolveMs, badgeAlways, sendNoop, sendDead, badgeOnDispatch })
   return `<!doctype html><meta charset="utf-8">
   <button id="new">New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
   <select id="models">${modelCount ? Array.from({ length: modelCount }, (_, i) => `<option value="value-${i}">Fixture model ${i}</option>`).join("") : '<option value="a">Model A</option><option value="b">Model B</option><option value="paid" disabled>Locked model</option>'}</select>
@@ -69,7 +69,7 @@ const customSelectors = {
   modelTrigger: "#trigger", modelOptions: 'button[role="menuitemradio"]', modelIdAttribute: "data-testid"
 }
 const CUSTOM_MODELS = ["Model A", "Model B", "Model C", "Model D", "Model E", "Model F"]
-function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, challengeOnDispatch = 0, challengeSolveMs = 0 } = {}) {
+function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, badgeOnDispatch = 0 } = {}) {
   return `<!doctype html><meta charset="utf-8">
   <button id="new" ${newChatHiddenAlways ? "hidden" : ""}>New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
   <h1 id="heading" hidden>Conversation</h1>
@@ -105,6 +105,12 @@ function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversat
     // (challengeSolveMs simulates the human; 0 = never solved).
     const dispatchCount = Number(localStorage.getItem('dispatches') || 0) + 1;
     localStorage.setItem('dispatches', String(dispatchCount));
+    if (${badgeOnDispatch} > 0 && dispatchCount === ${badgeOnDispatch}) {
+      const badge = document.createElement('div'); badge.className = 'grecaptcha-badge';
+      badge.style.cssText = 'position:fixed;right:0;bottom:10px;width:256px;height:60px;z-index:9';
+      badge.innerHTML = '<iframe title="reCAPTCHA" src="https://www.google.com/recaptcha/api2/anchor?size=invisible" width="256" height="60"></iframe>';
+      document.body.append(badge);
+    }
     if (${challengeOnDispatch} > 0 && dispatchCount === ${challengeOnDispatch}) {
       const frame = document.createElement('iframe');
       frame.title = 'reCAPTCHA'; frame.src = 'https://www.google.com/recaptcha/api2/anchor';
@@ -142,6 +148,29 @@ function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversat
   if (${narrowAfterFirstSend}) {
     if (localStorage.getItem('narrow')) applyNarrow();
     document.getElementById('send').addEventListener('click', () => localStorage.setItem('narrow', '1'));
+  }
+  // Permanent invisible-reCAPTCHA badge (owner v0.1.7 suspect): a visible
+  // 256x60 badge iframe pinned bottom-right on every page load. It is NOT
+  // an interactive challenge and must never gate dispatch.
+  if (${badgeAlways}) {
+    const badge = document.createElement('div'); badge.className = 'grecaptcha-badge';
+    badge.style.cssText = 'position:fixed;right:0;bottom:10px;width:256px;height:60px;z-index:9';
+    badge.innerHTML = '<iframe title="reCAPTCHA" src="https://www.google.com/recaptcha/api2/anchor?size=invisible" width="256" height="60"></iframe>';
+    document.body.append(badge);
+    const badge2 = document.createElement('div'); badge2.className = 'grecaptcha-badge';
+    badge2.style.cssText = 'position:fixed;left:0;bottom:10px;width:256px;height:60px;z-index:9';
+    badge2.innerHTML = '<iframe title="reCAPTCHA" src="https://www.google.com/recaptcha/api2/anchor" width="256" height="60"></iframe>';
+    document.body.append(badge2);
+  }
+  // Send click no-op: the button click lands but the site does not submit
+  // (overlay/icon-child shape); Enter in the composer submits. sendDead:
+  // neither path submits.
+  if (${sendNoop} || ${sendDead}) {
+    const real = document.getElementById('send').onclick;
+    document.getElementById('send').onclick = () => {};
+    if (!${sendDead}) document.getElementById('prompt').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); real(); }
+    });
   }
   </script>`
 }
@@ -3623,4 +3652,177 @@ test("CAPTCHA never solved: precise failure, gated dispatches, no replay", async
       AbortSignal.timeout(30_000)), /BROWSER_TURN_UNCERTAIN/)
     assert.equal(submissions.length, 2, "uncertain turn never replayed")
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+
+// Owner v0.1.7: message entered in the composer, send never pressed,
+// plugin waiting. Prime suspect: Duck.ai's permanent invisible-
+// reCAPTCHA badge iframe is Playwright-visible, so structural challenge
+// detection false-positives forever and the site-wide dispatch gate
+// never releases. A badge is not an interactive challenge: dispatch
+// must proceed, two full rounds, every probe actually submitted.
+test("permanent reCAPTCHA badge never gates dispatch: two 6-model rounds", async () => {
+  const { context, submissions } = await fixture({
+    customPicker: true, conversationLayout: true, generationMs: 300, badgeAlways: true
+  })
+  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 6000, captchaWaitMs: 4000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    for (let round = 1; round <= 2; round++) {
+      const before = submissions.length
+      const out = new Array(CUSTOM_MODELS.length)
+      let next = 0
+      const worker = async () => {
+        while (next < CUSTOM_MODELS.length) {
+          const i = next++
+          try {
+            out[i] = (await runtime.chatTurn(profile,
+              { model: byName[CUSTOM_MODELS[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+              AbortSignal.timeout(30_000))).text
+          } catch (error) { out[i] = String(error?.message || error).slice(0, 160) }
+        }
+      }
+      await Promise.all([worker(), worker(), worker(), worker()])
+      console.log(`badge round ${round}: dispatched=${submissions.length - before} results=${JSON.stringify(out)}`)
+      assert.deepEqual(out, CUSTOM_MODELS.map(() => "OK"), `round ${round} all answer despite badge`)
+      assert.equal(submissions.length - before, 6, `round ${round} every probe dispatched`)
+    }
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+
+// Send click lands but the site does not submit (composer still holds
+// the exact draft, no busy, no answer): one bounded Enter recovery,
+// exactly one dispatch, answer recorded.
+test("send click no-op recovers once via Enter, exactly one dispatch", async () => {
+  const { context, page, submissions } = await fixture({ customPicker: true, generationMs: 300, sendNoop: true })
+  try {
+    await freshChat(page, site, customSelectors)
+    const text = await sendChat(page, site, customSelectors, { prompt: "hi", timeoutMs: 15_000 })
+    assert.equal(text, "OK")
+    assert.equal(submissions.length, 1, "exactly one dispatch")
+  } finally { await context.close() }
+})
+
+// Neither click nor Enter submits: precise not-dispatched error inside
+// a bound, never a silent filled wait or a response timeout, and the
+// error must carry notDispatched so the runtime does not mark the
+// turn uncertain.
+test("dead send fails precise BROWSER_SEND_NOT_DISPATCHED, bounded", async () => {
+  const { context, page, submissions } = await fixture({ customPicker: true, generationMs: 300, sendDead: true })
+  try {
+    await freshChat(page, site, customSelectors)
+    const started = Date.now()
+    const error = await sendChat(page, site, customSelectors, { prompt: "hi", timeoutMs: 30_000 })
+      .then(() => null, (e) => e)
+    assert.match(String(error?.message || ""), /BROWSER_SEND_NOT_DISPATCHED/)
+    assert.equal(error?.notDispatched, true)
+    assert.ok(Date.now() - started < 15_000, `bounded, took ${Date.now() - started}ms`)
+    assert.equal(submissions.length, 0)
+  } finally { await context.close() }
+})
+
+// Stale gate: the human solves the challenge AFTER the plugin's bound
+// expired and the owning probe already failed. Nobody calls
+// noteChallenge(false); the gate must re-validate and release, or
+// every later probe fills and waits/errors at beforeSubmit forever.
+test("challenge solved after bound expiry releases the dispatch gate", async () => {
+  const { context, submissions } = await fixture({
+    customPicker: true, conversationLayout: true, generationMs: 300,
+    challengeOnDispatch: 2, challengeSolveMs: 7000
+  })
+  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 6000, captchaWaitMs: 3000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    const runRound = async () => {
+      const out = new Array(CUSTOM_MODELS.length)
+      let next = 0
+      const worker = async () => {
+        while (next < CUSTOM_MODELS.length) {
+          const i = next++
+          try {
+            out[i] = (await runtime.chatTurn(profile,
+              { model: byName[CUSTOM_MODELS[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+              AbortSignal.timeout(30_000))).text
+          } catch (error) { out[i] = String(error?.message || error).split(":")[0] }
+        }
+      }
+      await Promise.all([worker(), worker(), worker(), worker()])
+      return out
+    }
+    const round1 = await runRound()
+    console.log(`stale-gate round1: dispatched=${submissions.length} results=${JSON.stringify(round1)}`)
+    // Human solves at 7 s; wait past it, then round 2 must dispatch.
+    await new Promise((resolve) => setTimeout(resolve, 5000))
+    const before = submissions.length
+    const round2 = await runRound()
+    console.log(`stale-gate round2: dispatched=${submissions.length - before} results=${JSON.stringify(round2)}`)
+    assert.equal(round2.filter((result) => result === "BROWSER_CAPTCHA_REQUIRED").length, 0,
+      "gate released after late solve, no filled-and-waiting probes")
+    assert.ok(submissions.length - before >= 5, "round 2 probes actually dispatched")
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+
+// Owner v0.1.7 clarified shape, NO visible CAPTCHA at all: round 1
+// requests reached 2 models; round 2 no request reached the site,
+// message entered in the composer but send never pressed. Mechanism:
+// invisible-reCAPTCHA badge renders after the 2nd dispatch; structural
+// detection counted it as a challenge, the site-wide gate noted it and
+// never released (owning probe died at its bound, nobody cleared the
+// note), so round-2 probes filled then waited/errored at beforeSubmit
+// with zero dispatch. Green: badge is not a challenge, gate state
+// re-validates, both rounds dispatch every probe.
+test("no-CAPTCHA badge after 2 dispatches: round 2 still dispatches every probe", async () => {
+  const { context, submissions } = await fixture({
+    customPicker: true, conversationLayout: true, generationMs: 300, badgeOnDispatch: 3
+  })
+  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 6000, captchaWaitMs: 4000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    for (let round = 1; round <= 2; round++) {
+      const before = submissions.length
+      const out = new Array(CUSTOM_MODELS.length)
+      let next = 0
+      const worker = async () => {
+        while (next < CUSTOM_MODELS.length) {
+          const i = next++
+          try {
+            out[i] = (await runtime.chatTurn(profile,
+              { model: byName[CUSTOM_MODELS[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+              AbortSignal.timeout(30_000))).text
+          } catch (error) { out[i] = String(error?.message || error).slice(0, 160) }
+        }
+      }
+      await Promise.all([worker(), worker(), worker(), worker()])
+      console.log(`badge-on-dispatch round ${round}: dispatched=${submissions.length - before} results=${JSON.stringify(out)}`)
+      assert.deepEqual(out, CUSTOM_MODELS.map(() => "OK"), `round ${round} all answer, no visible CAPTCHA`)
+      assert.equal(submissions.length - before, 6, `round ${round} every probe dispatched`)
+    }
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+
+// Gate chain robustness: a user-cancelled waiter and a CAPTCHA-bound
+// expiry inside the dispatch-gate chain must not poison later probes;
+// once the challenge note clears, the next gate turn dispatches.
+test("aborted and expired gate waiters do not poison the dispatch chain", async () => {
+  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, captchaWaitMs: 1500 })
+  const profile = newProfileId()
+  const challenged = { isClosed: () => false, evaluate: async () => true }
+  try {
+    runtime.noteChallenge(profile, true, challenged)
+    const cancel = new AbortController()
+    const first = runtime.probeDispatchGate(profile, cancel.signal)
+    setTimeout(() => cancel.abort(), 200)
+    await assert.rejects(first, (error) => error?.name === "AbortError")
+    await assert.rejects(runtime.probeDispatchGate(profile, undefined), /BROWSER_CAPTCHA_REQUIRED/)
+    runtime.noteChallenge(profile, false, challenged)
+    await runtime.probeDispatchGate(profile, undefined)
+  } finally { await runtime.dispose().catch(() => {}) }
 })
