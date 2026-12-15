@@ -2,7 +2,7 @@ import { chromium } from "playwright-core"
 import { siteById, selectorMap, requireChatMapping, manualGoogleStatus } from "./sites.mjs"
 import { navigateSite, navigationFailureCode, navigationFailureMessage, recordedNavigationFailure } from "./navigation.mjs"
 import { newProfileId, profilePath, validProfileId, removeProfile } from "./profiles.mjs"
-import { assertReady, freshChat, waitForIdle, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, observeAuthenticatedSession, describeSessionObservation, attachLayoutDiagnostics, inspectTurnState, captchaError } from "./ui.mjs"
+import { assertReady, freshChat, waitForIdle, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, observeAuthenticatedSession, describeSessionObservation, attachLayoutDiagnostics, inspectTurnState, captchaError, hasVisibleChallenge } from "./ui.mjs"
 import { confirmationPage } from "./confirmation.mjs"
 import { createSiteCookieImporter, parseSiteCookies } from "./cookies.mjs"
 import { ConversationPool, messageKeys, validConversationKey } from "./conversations.mjs"
@@ -62,7 +62,7 @@ function sharedState(siteId) {
     sharedBySite.set(siteId, {
       contexts: new Map(), starting: new Map(), queues: new Map(), queueDepths: new Map(),
       cataloguePages: new Map(), catalogues: new Map(), pools: new Map(),
-      connectedPages: new Map(), closedContexts: new Set(), probeLanes: new Map(), challengeGates: new Map(), refs: 0, reaper: null
+      connectedPages: new Map(), closedContexts: new Set(), probeLanes: new Map(), challengeGates: new Map(), reconcileChains: new Map(), refs: 0, reaper: null
     })
   }
   return sharedBySite.get(siteId)
@@ -95,6 +95,7 @@ export class BrowserRuntime {
     this.closedContexts = shared.closedContexts
     this.probeLanes = shared.probeLanes
     this.challengeGates = shared.challengeGates
+    this.reconcileChains = shared.reconcileChains
     this.inflight = new Set()
     this.disposed = false
     if (!shared.reaper) {
@@ -556,13 +557,38 @@ export class BrowserRuntime {
       // One shared human window from the challenge's first sighting,
       // not a fresh window per queued probe in the gate chain.
       const deadline = (gate.since ?? Date.now()) + captchaWaitMs
+      // Re-validate challenged tabs instead of trusting the note
+      // forever: if the owning probe already failed at its bound and
+      // the human solves the challenge afterwards, nobody calls
+      // noteChallenge(false) and a stale gate would leave every later
+      // probe filled and waiting at beforeSubmit (owner v0.1.7).
+      // A tab is pruned when closed, or when its challenge is gone on
+      // two consecutive checks (one clear read can be a remount).
+      const clearReads = new Map()
+      let lastRecheck = 0
+      let confirmedActive = true
       for (;;) {
         if (signal?.aborted && signal.reason?.name !== "TimeoutError") throw signal.reason
-        // A challenged tab the user closed no longer gates dispatch.
         for (const challenged of gate.pages) if (challenged.isClosed()) gate.pages.delete(challenged)
+        if (gate.pages.size && Date.now() - lastRecheck >= 500) {
+          lastRecheck = Date.now()
+          confirmedActive = false
+          for (const challenged of [...gate.pages]) {
+            if (await hasVisibleChallenge(challenged).catch(() => true)) {
+              confirmedActive = true
+              clearReads.delete(challenged)
+            } else if ((clearReads.get(challenged) || 0) + 1 >= 2) { gate.pages.delete(challenged); clearReads.delete(challenged) }
+            else clearReads.set(challenged, (clearReads.get(challenged) || 0) + 1)
+          }
+          if (!gate.pages.size) gate.since = null
+        }
         const staggerWait = gate.lastDispatchAt + PROBE_STAGGER_MS - Date.now()
         if (!gate.pages.size && staggerWait <= 0) break
-        if (gate.pages.size && Date.now() >= deadline) throw captchaError()
+        // Deadline expiry fails precise only while a challenge is
+        // confirmed present on the latest recheck. A stale note whose
+        // challenge already cleared must prune and release, not throw
+        // on the first waiter that arrives after the old deadline.
+        if (gate.pages.size && confirmedActive && Date.now() >= deadline) throw captchaError()
         await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(10, staggerWait))))
       }
       gate.lastDispatchAt = Date.now()
@@ -586,10 +612,23 @@ export class BrowserRuntime {
   // with a fresh dispatch, and throws BROWSER_TURN_UNCERTAIN when the
   // refusal stands. Keyed/continuation semantics never reach here.
   async reconcileUncertain(profile, identity, prompt, signal) {
+    // Serialize reconciliation per profile: identical probes share one
+    // uncertain fingerprint, and concurrent reconcilers raced — the
+    // winner recorded the landed answer while losers saw the entry
+    // already completed, matched neither evidence branch, and died
+    // TURN_UNCERTAIN at the bound (round-2 partial failure). Queued
+    // reconcilers re-read the record after the winner clears it.
+    const previous = this.reconcileChains.get(profile) || Promise.resolve()
+    const current = previous.catch(() => {}).then(() => this.reconcileUncertainOnce(profile, identity, prompt, signal))
+    this.reconcileChains.set(profile, current.catch(() => {}))
+    return current
+  }
+  async reconcileUncertainOnce(profile, identity, prompt, signal) {
     const pool = this.pool(profile)
     const record = pool.uncertainRecord(identity.keys, identity.agent)
-    const entry = record?.entryId ? pool.entries.get(record.entryId) : null
-    if (!record || !entry || entry.busy || entry.page.isClosed())
+    if (!record) return null
+    const entry = record.entryId ? pool.entries.get(record.entryId) : null
+    if (!entry || entry.busy || entry.page.isClosed())
       throw new Error("BROWSER_TURN_UNCERTAIN")
     const deadline = Date.now() + Math.min(this.options.timeoutMs || 120_000, 30_000)
     for (;;) {
@@ -936,6 +975,11 @@ export class BrowserRuntime {
         signal?.throwIfAborted()
         return { text, conversationId: entry.id, cached: false }
       } catch (error) {
+        // Provably never dispatched (send click + Enter both no-op with
+        // the exact draft still in the composer): not an uncertain
+        // turn. Un-mark submitted so the draft is cleared, the tab
+        // stays warm, and the next probe is not poisoned.
+        if (error?.notDispatched && entry) entry.submitted = false
         // Bounded structural diagnostics only; never export page content,
         // selectors, URLs, profile IDs, prompts or raw browser exception text.
         if (error instanceof Error && Object.isExtensible(error)) {
