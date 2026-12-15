@@ -1,4 +1,14 @@
-# Gemma / Duck.ai single-tab model tests
+# Gemma / Duck.ai model-test tabs
+
+> Superseded in part 2026-12-15 (owner request): keyless fresh-start
+> model-test probes now run on bounded parallel tabs (max 4) in the
+> same isolated browser window, because serializing them on the one
+> connected tab burned queued probes' host timeouts under slow
+> generation (filled-but-never-sent drafts, round-2 zero dispatch).
+> Keyed/agent/continuation turns remain serial on their conversation
+> tab with exact memory continuity. A closed connected tab is still a
+> retained stop and is never replaced or adopted from a probe tab.
+> The historical single-tab design below is kept for context.
 
 ## Cause and scope
 

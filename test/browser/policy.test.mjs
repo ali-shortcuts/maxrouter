@@ -170,6 +170,10 @@ test("browser action timeouts expose a bounded actionable code, never raw URLs o
   error.name = "TimeoutError"
   expect(safeFailure(error)).toBe("BROWSER_UI_TIMEOUT")
   expect(safeFailure(new Error("BROWSER_UI_TIMEOUT: private diagnostic"))).toBe("BROWSER_UI_TIMEOUT")
+  const hostTimeout = new Error("The operation was aborted due to timeout")
+  hostTimeout.name = "TimeoutError"
+  Object.defineProperties(hostTimeout, { hostAborted: { value: true } })
+  expect(safeFailure(hostTimeout)).toBe("BROWSER_CANCELLED")
 })
 
 test("overlay diagnostics are classified without exporting the browser call log", () => {

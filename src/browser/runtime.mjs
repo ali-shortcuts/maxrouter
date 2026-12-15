@@ -12,6 +12,14 @@ export { validateOptions } from "./options.mjs"
 
 export const MAX_PROFILE_QUEUE = 32
 export const MAX_RUNTIME_QUEUE = 64
+// Keyless fresh-start probes (host model tests) run on bounded parallel
+// tabs in the same isolated context, matching the host's own probe
+// parallelism (Magpie semaphore 4). Serializing them on the one
+// connected tab meant slow generation burned queued probes' host
+// timeouts before dispatch: filled-but-never-sent drafts and round-2
+// zero dispatch (owner v0.1.5). Keyed/agent/continuation turns stay
+// serial on their conversation tab, preserving memory continuity.
+export const MAX_PARALLEL_PROBES = 4
 
 export function profileOf(auth, siteId) {
   if (auth?.type !== "oauth" || auth.refresh !== `browser:${siteId}` || !validProfileId(auth.access)) return null
@@ -37,7 +45,7 @@ function sharedState(siteId) {
     sharedBySite.set(siteId, {
       contexts: new Map(), starting: new Map(), queues: new Map(), queueDepths: new Map(),
       cataloguePages: new Map(), catalogues: new Map(), pools: new Map(),
-      connectedPages: new Map(), closedContexts: new Set(), refs: 0, reaper: null
+      connectedPages: new Map(), closedContexts: new Set(), probeLanes: new Map(), refs: 0, reaper: null
     })
   }
   return sharedBySite.get(siteId)
@@ -60,11 +68,15 @@ export class BrowserRuntime {
     this.cataloguePages = shared.cataloguePages
     this.catalogues = shared.catalogues
     this.pools = shared.pools
-    // These two sites must keep the owner's connected tab, not create a
-    // fresh tab/navigation for every Magpie model probe. Not a saved option.
+    // These two sites keep the owner's connected tab for keyed/agent/
+    // continuation turns; keyless fresh-start probes use bounded
+    // parallel tabs in the same isolated window (owner request
+    // 2026-12-15: a new tab in the same browser, not a new browser).
+    // Never the user's everyday Chrome/profile. Not a saved option.
     this.reuseConnectedTab = ["gemma", "duckai"].includes(siteId)
     this.connectedPages = shared.connectedPages
     this.closedContexts = shared.closedContexts
+    this.probeLanes = shared.probeLanes
     this.inflight = new Set()
     this.disposed = false
     if (!shared.reaper) {
@@ -445,6 +457,55 @@ export class BrowserRuntime {
     try { return await Promise.race([current, cancelled]) }
     finally { signal.removeEventListener("abort", onAbort) }
   }
+  // Caller-visible cancellation race shared by both lanes: the host
+  // stops waiting on abort, but the operation itself continues in the
+  // background so a dispatched turn is observed and recorded truthfully
+  // instead of poisoning later identical probes as uncertain.
+  async raceAbort(current, signal) {
+    this.inflight.add(current)
+    current.then(() => this.inflight.delete(current), () => this.inflight.delete(current))
+    if (!signal) return current
+    let onAbort
+    const cancelled = new Promise((_, reject) => {
+      onAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+      signal.addEventListener("abort", onAbort, { once: true })
+      if (signal.aborted) onAbort()
+    })
+    try { return await Promise.race([current, cancelled]) }
+    finally { signal.removeEventListener("abort", onAbort) }
+  }
+  async parallelProbe(profile, operation, signal) {
+    if (!validProfileId(profile)) throw new Error("BROWSER_LOGIN_REQUIRED")
+    if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
+    signal?.throwIfAborted()
+    let lane = this.probeLanes.get(profile)
+    if (!lane) { lane = { active: 0, waiters: [] }; this.probeLanes.set(profile, lane) }
+    if (lane.active + lane.waiters.length >= MAX_PROFILE_QUEUE) throw new Error("BROWSER_SESSION_CAPACITY")
+    if (lane.active >= MAX_PARALLEL_PROBES) {
+      await new Promise((resolve, reject) => {
+        const waiter = { resolve, reject }
+        lane.waiters.push(waiter)
+        signal?.addEventListener("abort", () => {
+          const index = lane.waiters.indexOf(waiter)
+          if (index >= 0) { lane.waiters.splice(index, 1); reject(signal.reason ?? new DOMException("Aborted", "AbortError")) }
+        }, { once: true })
+      })
+      // Slot was handed off by the releaser; active already counts us.
+    } else lane.active++
+    const current = (async () => {
+      if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
+      signal?.throwIfAborted()
+      return operation()
+    })()
+    const release = () => {
+      const waiter = lane.waiters.shift()
+      if (waiter) waiter.resolve()
+      else lane.active--
+      if (!lane.active && !lane.waiters.length) this.probeLanes.delete(profile)
+    }
+    current.then(release, release)
+    return this.raceAbort(current, signal)
+  }
   async models(profile, signal) { return this.serial(profile, () => this.readModels(profile, signal), signal) }
   // Catalogue for a chat turn: reuse the last live discovery for this
   // profile instead of opening the model picker twice per probe
@@ -456,13 +517,16 @@ export class BrowserRuntime {
   // cached model that vanished fails there, invalidates the cache,
   // and the next turn rediscovers. A model absent from the cache
   // forces one fresh discovery, so newly offered models appear.
-  async catalogueFor(profile, modelId, signal) {
+  async catalogueFor(profile, modelId, signal, { serialDiscovery = false } = {}) {
     const cached = this.catalogues.get(profile)
     if (cached?.has(modelId)) {
       if (this.reuseConnectedTab) await this.connectedPage(profile)
       return cached
     }
-    return this.readModels(profile, signal)
+    // Parallel probes must not race discovery on the connected tab;
+    // a cache miss discovers through the serial lane exactly once.
+    return serialDiscovery ? this.serial(profile, () => this.readModels(profile, signal), signal)
+      : this.readModels(profile, signal)
   }
   async connectedPage(profile) {
     let page = this.connectedPages.get(profile) || this.cataloguePages.get(profile)
@@ -474,7 +538,11 @@ export class BrowserRuntime {
       // TAB_CLOSED while the site sits open in front of the owner is
       // the reported failure. No same-origin tab: retained stop.
       const context = this.contexts.get(profile) ?? page.context?.() ?? null
-      const adopted = context?.pages().find((candidate) => !candidate.isClosed()
+      // Managed parallel-probe tabs are not a user reopening: adopting
+      // one would silently replace the closed connected tab and break
+      // the retained-stop contract.
+      const managed = new Set([...this.pool(profile).entries.values()].map((entry) => entry.page))
+      const adopted = context?.pages().find((candidate) => !candidate.isClosed() && !managed.has(candidate)
         && new URL(candidate.url()).origin === new URL(this.site.url).origin)
       if (!adopted) throw new Error("BROWSER_SESSION_TAB_CLOSED: the connected website tab was closed; no new tab was opened")
       this.pool(profile).detachPage(page)
@@ -582,7 +650,12 @@ export class BrowserRuntime {
     identity.freshStart = !request.messages.some((message) => message.role === "assistant")
     if (identity.key !== null && !validConversationKey(identity.key) || identity.agent && !/^[a-f0-9]{64}$/.test(identity.agent)) throw new Error("BROWSER_INVALID_CONVERSATION")
     requireChatMapping(this.selectors)
-    return this.serial(profile, async () => {
+    // Keyless fresh-start = host model-test probe shape. Those run on
+    // bounded parallel tabs in the same isolated context; everything
+    // with a conversation key, agent scope continuation, or assistant
+    // history stays serial so memory continuity is exact.
+    const parallel = this.reuseConnectedTab && identity.freshStart && !identity.key
+    const operation = async () => {
       const pool = this.pool(profile)
       await pool.sweep()
       let found = pool.find(identity)
@@ -599,13 +672,13 @@ export class BrowserRuntime {
       const context = this.reuseConnectedTab ? null : await this.context(profile)
       let entry = found?.entry
       let model, nextPrompt, available
-      if (entry) entry.submitted = false
+      if (entry) { entry.submitted = false; entry.busy = true }
       let page = entry?.page
       if (!page) {
         if (pool.usedScopes.size >= 1024) throw new Error("BROWSER_SESSION_CAPACITY: conversation-scope limit reached for this runtime; restart the host/plugin to reset it")
         signal?.throwIfAborted()
         try {
-          available = await this.catalogueFor(profile, request.model, signal)
+          available = await this.catalogueFor(profile, request.model, signal, { serialDiscovery: parallel })
         } catch (error) {
           if (error instanceof Error && Object.isExtensible(error))
             Object.defineProperties(error, { browserStage: { value: "catalogue", configurable: true } })
@@ -618,7 +691,13 @@ export class BrowserRuntime {
         // Reserve pool capacity BEFORE opening a new tab; never transiently
         // grow unbounded when many distinct host sessions arrive.
         if (!this.reuseConnectedTab && pool.entries.size >= pool.maximum) await pool.retire([...pool.entries.values()].sort((a, b) => a.lastUsed - b.lastUsed)[0])
-        page = this.reuseConnectedTab ? await this.connectedPage(profile) : await context.newPage()
+        if (parallel) {
+          // Retained stop first: a closed connected tab is never
+          // replaced by a probe tab. Only then open this probe's own
+          // tab in the same isolated context/window.
+          const connected = await this.connectedPage(profile)
+          page = await connected.context().newPage()
+        } else page = this.reuseConnectedTab ? await this.connectedPage(profile) : await context.newPage()
       }
       const abort = () => { if (!this.reuseConnectedTab) void page.close().catch(() => {}) }
       signal?.addEventListener("abort", abort, { once: true })
@@ -626,7 +705,15 @@ export class BrowserRuntime {
       try {
         signal?.throwIfAborted()
         if (!entry) {
-          if (this.reuseConnectedTab) {
+          if (parallel) {
+            // Own fresh tab: navigate to the site home (allowlisted,
+            // 403/429 preserved) and prove readiness; no New Chat
+            // click, no reload of the connected tab, no detach of a
+            // serial conversation. sendChat still proves empty chat.
+            browserStage = "new-chat"
+            signal?.throwIfAborted()
+            await navigateSite(page, this.site)
+          } else if (this.reuseConnectedTab) {
             // Await natural idle between sends: a queued probe must not
             // fail instantly because the previous turn is still
             // finishing on the website, and a live generation is never
@@ -637,9 +724,11 @@ export class BrowserRuntime {
             signal?.throwIfAborted()
             pool.detachPage(page)
           } else await navigateSite(page, this.site)
-          browserStage = "new-chat"
-          signal?.throwIfAborted()
-          await freshChat(page, this.site, this.selectors, { signal })
+          if (!parallel) {
+            browserStage = "new-chat"
+            signal?.throwIfAborted()
+            await freshChat(page, this.site, this.selectors, { signal })
+          }
           // The catalogue read before New Chat is reused: New Chat
           // resets the picker selection, not the offered models, and
           // selectModel verifies the exact option live before submit.
@@ -665,7 +754,8 @@ export class BrowserRuntime {
             signal?.throwIfAborted()
             await selectModel(page, this.selectors, model, { signal })
           }
-          entry = await pool.create(page, identity)
+          entry = await pool.create(page, identity, { ownPage: parallel })
+          entry.busy = true
         } else {
           browserStage = "validate-continuation"
           await assertReady(page, this.site, this.selectors, { signal })
@@ -684,6 +774,12 @@ export class BrowserRuntime {
         browserStage = "send-and-wait"
         const text = await this.sendTurn(page, {
           prompt: nextPrompt, signal, timeoutMs: this.options.timeoutMs || 120_000,
+          // Fresh-start probes: a host per-probe timeout landing after
+          // fill still dispatches once and observes to completion
+          // (bounded by the turn deadline), recording the turn instead
+          // of leaving a filled draft. User cancels still stop.
+          dispatchAfterTimeoutAbort: identity.freshStart && !identity.key,
+          abortObserveMs: identity.freshStart && !identity.key ? (this.options.timeoutMs || 120_000) : 15_000,
           expectedAnswers: entry.answers, expectedAnswerHashes: [...entry.answerHashes], expectedModel: model, onSubmit: () => { entry.submitted = true }
         })
         // Record the confirmed answer before honouring a late abort:
@@ -739,10 +835,23 @@ export class BrowserRuntime {
                 }
               }, nextPrompt).catch(() => {})
           }
-        } else if (!this.reuseConnectedTab) await page.close().catch(() => {})
+        } else if (!this.reuseConnectedTab || parallel) await page?.close().catch(() => {})
         throw error
-      } finally { signal?.removeEventListener("abort", abort) }
-    }, signal)
+      } finally {
+        signal?.removeEventListener("abort", abort)
+        if (entry) entry.busy = false
+      }
+    }
+    try {
+      return await (parallel ? this.parallelProbe(profile, operation, signal)
+        : this.serial(profile, operation, signal))
+    } catch (error) {
+      // Precise banner: a host abort/timeout is BROWSER_CANCELLED with
+      // its stage, never a misleading layout/UI-timeout code.
+      if (signal?.aborted && error instanceof Error && Object.isExtensible(error))
+        Object.defineProperties(error, { hostAborted: { value: true, configurable: true } })
+      throw error
+    }
   }
   async sendTurn(page, options) {
     return sendChat(page, this.site, this.selectors, options)

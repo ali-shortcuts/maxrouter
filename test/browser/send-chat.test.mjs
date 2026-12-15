@@ -319,6 +319,36 @@ test("abort after submit with no landed answer fails bounded as response timeout
   expect(state.sent).toBe(1)
 })
 
+// Owner v0.1.5 screenshot: probe filled, model selected, Send visible,
+// never dispatched — host per-probe timeout landed after fill. A
+// fresh-start probe opting in dispatches once on host TIMEOUT abort
+// and observes completion; a user cancel still stops pre-submit.
+test("host timeout after fill still dispatches a fresh-start probe once", async () => {
+  const { page, state } = mockPage({ clearOnSend: true })
+  const signal = AbortSignal.timeout(1)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  expect(signal.aborted).toBe(true)
+  const text = await sendChat(page, site, SELECTORS, {
+    prompt: "hello", signal, timeoutMs: 10_000, abortObserveMs: 10_000,
+    dispatchAfterTimeoutAbort: true, onSubmit: () => { state.submitted++ }
+  })
+  expect(text).toBe("OK")
+  expect(state.sent).toBe(1)
+  expect(state.submitted).toBe(1)
+})
+
+test("user cancel after fill never dispatches, even for a fresh-start probe", async () => {
+  const { page, state } = mockPage({ clearOnSend: true })
+  const controller = new AbortController()
+  controller.abort()
+  await expect(sendChat(page, site, SELECTORS, {
+    prompt: "hello", signal: controller.signal, timeoutMs: 10_000,
+    dispatchAfterTimeoutAbort: true, onSubmit: () => { state.submitted++ }
+  })).rejects.toThrow()
+  expect(state.sent).toBe(0)
+  expect(state.submitted).toBe(0)
+})
+
 // Owner v0.1.4: banner said only "stage new-chat" (the runtime's outer
 // stage) while the broken control inside freshChat stayed unknown.
 // Layout errors must carry inner stage + visible counts + viewport,

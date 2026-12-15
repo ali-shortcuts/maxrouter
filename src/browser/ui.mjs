@@ -207,12 +207,15 @@ export async function freshChat(page, site, selectors, { settleTimeoutMs = 10_00
     // button, but waiting the full window per probe only burns the
     // host's per-probe timeout, and the navigation fallback below is
     // equally correct when the button never becomes unique.
-    button = await uniqueVisible(page, selectors.newChat, { stage: "new-chat", settleMs: 600, signal })
+    button = await usableVisible(page, selectors.newChat, { stage: "new-chat", settleMs: 600, signal })
   } catch (error) {
-    // Missing or duplicated New Chat is responsive layout, not proof the
-    // map is wrong: collapsed sidebar (count 0) or a second control in a
-    // wide window (count 2) bricked every later model test with stage
-    // new-chat and zero sends (owner, v0.1.3). Fall through to the
+    // Missing or equally-usable duplicated New Chat is responsive
+    // layout, not proof the map is wrong: collapsed sidebar (count 0)
+    // bricked every later model test with stage new-chat and zero
+    // sends (owner, v0.1.3), and a duplicated control (sidebar plus a
+    // second variant) forced a full home reload per probe even with a
+    // usable button visible (owner, v0.1.5). usableVisible clicks the
+    // one usable button; only no usable button falls through to the
     // same-tab home navigation below instead of guessing a selector.
     // Aborts and every other error still propagate.
     if (!String(error?.message || "").startsWith("BROWSER_LAYOUT_CHANGED: new-chat")) throw error
@@ -315,7 +318,7 @@ export async function waitForIdle(page, selector, { timeoutMs = 15_000, signal }
 const modelId = (value) => `ui-${createHash("sha256").update(value).digest("hex").slice(0, 32)}`
 async function openModelPicker(page, selectors, signal) {
   signal?.throwIfAborted()
-  const trigger = await uniqueVisible(page, selectors.modelTrigger, { stage: "model-trigger", signal })
+  const trigger = await usableVisible(page, selectors.modelTrigger, { stage: "model-trigger", signal })
   const options = page.locator(selectors.modelOptions).filter({ visible: true })
   // Connection/continuation may find the reviewed menu already open. Toggling
   // it again would close it and produce a misleading catalogue timeout.
@@ -504,7 +507,7 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
     if (!await nativeModelSelected(page, selectors, model)) throw new Error("BROWSER_MODEL_UNAVAILABLE: website selection was not confirmed")
     return
   }
-  const trigger = await uniqueVisible(page, selectors.modelTrigger, { stage: "model-trigger", signal })
+  const trigger = await usableVisible(page, selectors.modelTrigger, { stage: "model-trigger", signal })
   const displayedName = async () => withUiTimeoutStage("model-trigger-label", async () => (await trigger.innerText()).replace(/\s+/g, " ").trim())
   if (selectors.modelIdAttribute === "text" && await displayedName() === model.name) {
     if (await page.locator(selectors.modelOptions).filter({ visible: true }).count()) await dismissModelPicker(page, selectors)
@@ -605,13 +608,24 @@ export async function assertAnswerHistory(page, selectors, hashes, { additional 
     if (hash !== hashes[index]) throw new Error("BROWSER_CONVERSATION_CONFLICT")
   }
 }
-export async function sendChat(page, site, selectors, { prompt, signal, timeoutMs = 120_000, abortObserveMs = 15_000, expectedAnswers = 0, expectedAnswerHashes, expectedModel, onSubmit }) {
-  signal?.throwIfAborted()
-  await assertReady(page, site, selectors, { signal })
+export async function sendChat(page, site, selectors, { prompt, signal, timeoutMs = 120_000, abortObserveMs = 15_000, expectedAnswers = 0, expectedAnswerHashes, expectedModel, onSubmit, dispatchAfterTimeoutAbort = false }) {
+  // Fresh-start probe dispatch-after-host-timeout (see final gate):
+  // preparation ignores a host TIMEOUT abort so the filled probe still
+  // dispatches once; a user cancel (AbortError) still stops pre-submit.
+  let prepSignal = signal
+  if (dispatchAfterTimeoutAbort && signal) {
+    const controller = new AbortController()
+    const forward = () => { if (signal.reason?.name !== "TimeoutError") controller.abort(signal.reason) }
+    if (signal.aborted) forward()
+    else signal.addEventListener("abort", forward, { once: true })
+    prepSignal = controller.signal
+  }
+  prepSignal?.throwIfAborted()
+  await assertReady(page, site, selectors, { signal: prepSignal })
   if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
   if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
   if (await page.locator(selectors.assistant).filter({ visible: true }).count() !== expectedAnswers) throw new Error("BROWSER_CHAT_NOT_EMPTY")
-  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true })
+  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal: prepSignal, editable: true })
   // The trial click only probes actionability; it was the tightest gate in
   // the submit path at 2 s while the fill right after it waits 10 s. Gemma
   // needs ~10 s after load before typing works (see sites.mjs), so a slow
@@ -624,21 +638,21 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   // the composer is non-empty, and duplicated variants resolve to the
   // one usable control. No Send even after fill fails precisely here,
   // pre-submit; the runtime clears our exact-match draft on failure.
-  const send = await usableVisible(page, selectors.send, { stage: "send", settleMs: 5000, signal })
+  const send = await usableVisible(page, selectors.send, { stage: "send", settleMs: 5000, signal: prepSignal })
   // React/debounced composers can enable Send after the input event returns.
   // Only observe that same control; never click a disabled button or retry Send.
   const enabledDeadline = Date.now() + 5000
   while (!await send.isEnabled() && Date.now() < enabledDeadline) {
-    signal?.throwIfAborted()
+    prepSignal?.throwIfAborted()
     if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
-    await delay(50, undefined, { signal })
+    await delay(50, undefined, { signal: prepSignal })
   }
   if (!await send.isEnabled()) throw new Error("BROWSER_SEND_DISABLED: finish site consent or sign-in manually")
   if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
   // A reactive input handler can change the selected model after the runtime's
   // initial validation. Observe either reviewed picker without reselecting it.
   // Do this before the final gate/history checks; never silently switch it back.
-  if (expectedModel) await selectModel(page, selectors, expectedModel, { preserveCurrent: true, signal })
+  if (expectedModel) await selectModel(page, selectors, expectedModel, { preserveCurrent: true, signal: prepSignal })
   // Filling a reactive composer may synchronously reveal a gate or restore an
   // old thread, even when Send was already enabled. Recheck before marking the
   // turn submitted; the debounce loop alone does not cover that path.
@@ -665,7 +679,18 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   const refilled = await withUiTimeoutStage("composer-readback", () => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value))
   if (normalize(refilled) !== normalize(prompt)) throw new Error("BROWSER_COMPOSER_MISMATCH: the website composer altered the prompt; nothing was sent")
   assertSite(page, site)
-  signal?.throwIfAborted()
+  // Host-timeout abort landing after fill but before the click left the
+  // filled draft unsent in the owner's window while the host moved to
+  // the next model (v0.1.5 screenshot: probe filled, model selected,
+  // Send visible, never dispatched). For a fresh-start probe the
+  // caller opts in: when the abort is the host's per-probe TIMEOUT
+  // (not a user cancel, whose AbortError still stops here), every
+  // final gate above has already passed, so dispatch the single
+  // submit and observe completion like the post-submit abort path;
+  // the recorded turn makes the exact retry/next round truthful
+  // instead of a poisoned draft. Continuations never opt in.
+  if (!(dispatchAfterTimeoutAbort && signal?.aborted && signal.reason?.name === "TimeoutError"))
+    signal?.throwIfAborted()
   // Exactly one submit. No retries or alternate provider fallback after a click.
   onSubmit?.()
   await clickUIControl(send, { stage: "send-click" })

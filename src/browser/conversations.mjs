@@ -56,6 +56,13 @@ export class ConversationPool {
   }
   find({ key = null, agent = "", model, keys, freshStart = false }) {
     const fingerprint = requestFingerprint(keys, agent)
+    // A turn still in flight on its own parallel tab is already
+    // dispatched: an identical repeat must not match it as a
+    // continuation or dispatch again. It is uncertain until the
+    // background observation records completion or failure.
+    if ([...this.entries.values()].some((item) => item.busy && item.submitted
+      && item.agent === agent && item.model === model && item.fingerprint === fingerprint))
+      throw new Error("BROWSER_TURN_UNCERTAIN")
     // A keyless request with no assistant history is a fresh start (for
     // example a host model-test probe, including pressing Test again):
     // there is no conversation to continue or history to lose, so the
@@ -95,7 +102,7 @@ export class ConversationPool {
     } else {
       // Detached entries (superseded on the shared tab) cannot continue;
       // counting them bricks keyless follow-up after a retest.
-      const matches = [...this.entries.values()].filter((item) => !item.detached && item.agent === agent && item.model === model
+      const matches = [...this.entries.values()].filter((item) => !item.detached && !item.busy && item.agent === agent && item.model === model
         && keys.length === item.expected.length + 1 && same(keys.slice(0, -1), item.expected))
       if (matches.length > 1) throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
       entry = matches[0]
@@ -116,11 +123,15 @@ export class ConversationPool {
     if (keys.length !== entry.expected.length + 1 || !same(keys.slice(0, -1), entry.expected)) throw new Error("BROWSER_CONVERSATION_CONFLICT")
     return { entry, cached: false }
   }
-  async create(page, { key = null, agent = "", model }) {
+  async create(page, { key = null, agent = "", model, keys = [] }, { ownPage = false } = {}) {
     if (this.usedScopes.size >= 1024) throw new Error("BROWSER_SESSION_CAPACITY: conversation-scope limit reached for this runtime; restart the host/plugin to reset it")
     if (this.entries.size >= this.maximum) {
-      const oldest = [...this.entries.values()].sort((a, b) => a.lastUsed - b.lastUsed)[0]
-      await this.retire(oldest)
+      // Never retire a conversation whose turn is in flight on its own
+      // parallel probe tab; exceeding the soft bound briefly (parallel
+      // lane is capped) beats killing a live generation.
+      const oldest = [...this.entries.values()].filter((entry) => !entry.busy)
+        .sort((a, b) => a.lastUsed - b.lastUsed)[0]
+      if (oldest) await this.retire(oldest)
     }
     this.detachPage(page)
     const id = `conv-${randomUUID()}`
@@ -130,7 +141,7 @@ export class ConversationPool {
     // Remembering every generated scope bricked the pool after 1024
     // keyless probes (model tests) for the runtime's lifetime.
     if (key) this.usedScopes.add(scope)
-    const entry = { id, scope, agent, model, page, lastUsed: this.clock(), answers: 0, request: [], expected: [], answer: "", answerHash: null, answerHashes: [], submitted: false }
+    const entry = { id, scope, agent, model, page, ownPage, busy: false, fingerprint: requestFingerprint(keys, agent), lastUsed: this.clock(), answers: 0, request: [], expected: [], answer: "", answerHash: null, answerHashes: [], submitted: false }
     this.entries.set(id, entry)
     return entry
   }
@@ -164,14 +175,16 @@ export class ConversationPool {
     this.usedScopes.delete(entry.scope)
     entry.answer = ""
     entry.answerHashes = []
-    if (!this.sharedPage) await entry.page.close().catch(() => {})
+    // A parallel probe's own tab is managed and bounded: closing it on
+    // discard/retire is required, unlike the connected shared tab.
+    if (!this.sharedPage || entry.ownPage) await entry.page.close().catch(() => {})
   }
   async retire(entry) {
     this.rememberClosed(entry)
-    if (!this.sharedPage) await entry.page.close().catch(() => {})
+    if (!this.sharedPage || entry.ownPage) await entry.page.close().catch(() => {})
   }
   async sweep() {
-    for (const entry of this.entries.values()) if (this.clock() - entry.lastUsed >= this.idleMs || entry.page.isClosed()) await this.retire(entry)
+    for (const entry of this.entries.values()) if (!entry.busy && (this.clock() - entry.lastUsed >= this.idleMs || entry.page.isClosed())) await this.retire(entry)
   }
   async close(key, agent = "") {
     const entry = this.entries.get(key) ?? [...this.entries.values()].find((item) => item.scope === `${agent}\0${key}`)

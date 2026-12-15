@@ -31,6 +31,7 @@ const CODES = new Set([
 // Precise next-step guidance per allowlisted code. Fixed local strings
 // only; never page text, selectors, URLs or raw browser messages.
 const GUIDANCE = {
+  BROWSER_CANCELLED: "The host cancelled or timed out this request; if it had already been dispatched, its completion is still observed and recorded, never replayed.",
   BROWSER_CONVERSATION_BUSY: "A generation is already running in the website tab; wait for it to finish, then send again.",
   BROWSER_TURN_UNCERTAIN: "The previous turn may already have been sent; inspect the website tab before sending anything else. It will not be replayed.",
   BROWSER_CONVERSATION_CLOSED: "That conversation is closed and will not be silently reopened; start a new conversation.",
@@ -57,6 +58,10 @@ const GUIDANCE = {
   BROWSER_UNSUPPORTED_PARAMETER: "Remove unsupported request parameters (tools/functions/response_format) and retry."
 }
 export function safeFailure(error) {
+  // A host abort/timeout is a cancellation with its stage detail, not
+  // a layout or UI-timeout failure (owner banner showed the first
+  // failing model's layout code while later probes died on timeout).
+  if (error?.hostAborted) return "BROWSER_CANCELLED"
   const code = String(error?.message || "").split(":", 1)[0]
   return CODES.has(code) ? code : error?.name === "AbortError" ? "BROWSER_CANCELLED" : error?.name === "TimeoutError" ? "BROWSER_UI_TIMEOUT" : "BROWSER_OPERATION_FAILED"
 }
