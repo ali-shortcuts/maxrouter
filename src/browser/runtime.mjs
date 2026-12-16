@@ -38,6 +38,16 @@ export const PROBE_STAGGER_MS = 2000
 // BROWSER_CAPTCHA_REQUIRED. Never solved or bypassed automatically.
 export const CAPTCHA_WAIT_MS = 300_000
 
+// The host oauth credential carries only a local browser-profile
+// reference; it does not expire. An epoch expiry reads as expired in
+// host oauth semantics: a host that caches the loader within a round
+// but revalidates the stored credential between rounds/turns drops it
+// as invalid (owner v0.1.9: round 1 reached 2 models, round 2 zero
+// dispatch, dsh agent turn "API key is invalid" AUTH). Far-future
+// expiry keeps the profile reference valid across rounds and turns;
+// reconnecting replaces it explicitly.
+export function credentialExpires() { return Date.now() + 10 * 365 * 24 * 3600 * 1000 }
+
 export function profileOf(auth, siteId) {
   if (auth?.type !== "oauth" || auth.refresh !== `browser:${siteId}` || !validProfileId(auth.access)) return null
   return auth.access
@@ -267,7 +277,7 @@ export class BrowserRuntime {
       // Record which path actually confirmed (Gap G9). The host must
       // never record a guest confirmation as a Google login, or a
       // cookie confirmation as a Google login.
-      return { type: "success", access: profile, refresh: `browser:${this.site.id}`, expires: 0, method: "cookie-paste" }
+      return { type: "success", access: profile, refresh: `browser:${this.site.id}`, expires: credentialExpires(), method: "cookie-paste" }
     }).catch(async (error) => {
       finished = true
       await cleanup()
@@ -342,7 +352,7 @@ export class BrowserRuntime {
           const models = await discoverModels(candidate, this.site, this.selectors)
           this.cataloguePages.set(profile, candidate)
           this.catalogues.set(profile, models)
-          return { type: "success", access: profile, refresh: `browser:${this.site.id}`, expires: 0, method: "cookie-paste" }
+          return { type: "success", access: profile, refresh: `browser:${this.site.id}`, expires: credentialExpires(), method: "cookie-paste" }
         } catch {}
       }
       await cleanup()
@@ -408,7 +418,7 @@ export class BrowserRuntime {
       this.helpers.add(helper)
       const completed = helper.completion.then(() => ({
         // Record which path actually confirmed (Gap G9).
-        type: "success", access: profile, refresh: `browser:${this.site.id}`, expires: 0, method: mode
+        type: "success", access: profile, refresh: `browser:${this.site.id}`, expires: credentialExpires(), method: mode
       })).catch(async (error) => {
         await context.close().catch(() => {})
         this.cataloguePages.delete(profile)

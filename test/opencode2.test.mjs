@@ -55,8 +55,26 @@ test("profile reference survives 2.x credential metadata", () => {
   const profile = newProfileId()
   const c = credentialOf("v1-0", { type: "success", access: profile, refresh: "browser:duckai", expires: 0 })
   expect(c.type).toBe("oauth")
-  expect(c.metadata.v1).toEqual({ type: "oauth", access: profile, refresh: "browser:duckai", expires: 0 })
+  expect(c.metadata.v1.type).toBe("oauth")
+  expect(c.metadata.v1.access).toBe(profile)
+  expect(c.metadata.v1.refresh).toBe("browser:duckai")
+  expect(c.metadata.v1.expires).toBeGreaterThan(Date.now())
   expect(() => credentialOf("v1-0", { type: "failed" })).toThrow()
+})
+test("browser credential never reads as expired to a revalidating host (round 2 / agent AUTH)", () => {
+  // Owner v0.1.9: round 1 reached 2 models, round 2 zero dispatch and
+  // a dsh agent turn failed "API key is invalid" (AUTH). The sign-in
+  // result carried expires: 0 — epoch-expired in host oauth semantics.
+  // A host that caches the loader within a round but revalidates the
+  // stored credential between rounds/turns drops it as invalid, so
+  // profileOf sees no credential and every later request 401s before
+  // any dispatch. The browser-profile credential does not expire.
+  const profile = newProfileId()
+  const c = credentialOf("v1-0", { type: "success", access: profile, refresh: "browser:duckai", expires: 0 })
+  const hostKeeps = (cred) => cred.expires > Date.now()
+  expect(hostKeeps(c)).toBe(true)
+  expect(hostKeeps(c.metadata.v1)).toBe(true)
+  expect(c.expires).toBeGreaterThan(Date.now() + 365 * 24 * 3600 * 1000)
 })
 test("loader never falls back to network, even if incoming URL requests an API", async () => {
   const hooks = await plugins.DuckAIPlugin({})
@@ -64,7 +82,7 @@ test("loader never falls back to network, even if incoming URL requests an API",
     const loader = await hooks.auth.loader(async () => undefined)
     expect((await loader.fetch("https://api.evil.test/v1/chat/completions", { method: "POST", body: "{}" })).status).toBe(400)
     const response = await loader.fetch("https://multiverse-browser.invalid/v1/chat/completions", { method: "POST", body: "{}" })
-    expect(response.status).toBe(401)
+    expect(response.status).toBe(502)
     expect((await response.json()).error.code).toBe("BROWSER_LOGIN_REQUIRED")
   } finally { await hooks.dispose() }
 })
@@ -75,7 +93,7 @@ test("loader reads current account for every request, never captures the previou
     const loader = await hooks.auth.loader(async () => auth)
     auth = { type: "oauth", access: newProfileId(), refresh: "browser:arena" }
     const response = await loader.fetch(new Request("https://multiverse-browser.invalid/v1/chat/completions", { method: "POST", body: "{}" }))
-    expect(response.status).toBe(401)
+    expect(response.status).toBe(502)
   } finally { await hooks.dispose() }
 })
 test("2.x fetch wrapper delegates instead of issuing a second network request", async () => {
@@ -102,7 +120,7 @@ test("2.x SDK unauthenticated requests fail locally and have retry disabled", as
     await sdk[0]({ options })
     expect(options.maxRetries).toBe(0)
     const response = await options.fetch("https://multiverse-browser.invalid/v1/chat/completions", { method: "POST", body: "{}" })
-    expect(response.status).toBe(401)
+    expect(response.status).toBe(502)
   } finally { await cleanup() }
 })
 test("host chat headers scope conversations by session, provider and agent", async () => {

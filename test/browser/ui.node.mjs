@@ -2083,6 +2083,9 @@ test("OpenCode 2 setup routes streamed Requests locally, reuses conversations an
       return active
     }
     const a = await connect()
+    // Host revalidation between rounds/turns must not drop the
+    // browser-profile credential as expired (owner v0.1.9 AUTH).
+    assert.ok(a.expires > Date.now() + 365 * 24 * 3600 * 1000, `credential expires ${a.expires}`)
     const models = await hooks.provider.models({}, { auth: active.metadata.v1 })
     const model = Object.keys(models)[0]
     assert.ok(model)
@@ -2128,7 +2131,7 @@ test("OpenCode 2 setup routes streamed Requests locally, reuses conversations an
     assert.equal((await retry.json()).conversation_id, first.conversation_id)
     assert.equal(fa.submissions.length, 2)
     active = undefined
-    assert.equal((await send(firstMessages)).status, 401)
+    assert.equal((await send(firstMessages)).status, 502)
     assert.equal(fa.submissions.length, 2)
     assert.equal(fb.submissions.length, 1)
     assert.equal(options.maxRetries, 0)
