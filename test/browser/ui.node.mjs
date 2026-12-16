@@ -4089,7 +4089,7 @@ test("aborted and expired gate waiters do not poison the dispatch chain", async 
 test("partial round 1 (one uncertain model): round 2 dispatches every other model", async () => {
   const { context, submissions } = await fixture({
     customPicker: true, conversationLayout: true, generationMs: 300,
-    slowModelIndex: 5, slowGenerationMs: 16_000
+    slowModelIndex: 5, slowGenerationMs: 22_000
   })
   const profile = newProfileId()
   let runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 5000 })
@@ -4132,7 +4132,7 @@ test("partial round 1 (one uncertain model): round 2 dispatches every other mode
     assert.equal(round2.out[5], "BROWSER_TURN_UNCERTAIN")
     // The slow answer lands; a later round records/serves it instead
     // of refusing forever, and healthy models dispatch again.
-    await new Promise((resolve) => setTimeout(resolve, 6000))
+    await new Promise((resolve) => setTimeout(resolve, 9000))
     const round3 = await runRound()
     console.log(`partial round3: dispatched=${round3.dispatched} perModel=${round3.perModel} results=${JSON.stringify(round3.out)}`)
     assert.deepEqual(round3.out, CUSTOM_MODELS.map(() => "OK"), "round 3 all answer after the slow answer lands")
