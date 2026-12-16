@@ -359,11 +359,20 @@ async function setupPlugin(ctx, fn, live, options) {
 // A 1.x sign-in result as a 2.x credential: OAuth for both kinds, the 1.x
 // auth kept whole in its metadata. No refresh is registered, so 2.x hands
 // the credential over as it is and the plugin's own loader renews it.
+// Heal epoch-expired browser-profile credentials from older sign-ins:
+// hosts revalidating between rounds/turns dropped them as "API key is
+// invalid" (owner v0.1.9 round-2/agent AUTH). The profile reference
+// does not expire; normalize to far future.
+function credentialExpires(value) {
+  const n = int(value)
+  return n > Date.now() ? n : Date.now() + 10 * 365 * 24 * 3600 * 1000
+}
 export function credentialOf(methodID, r) {
   if (!r || r.type !== "success")
     throw new Error(r?.error || r?.message || "the sign-in failed")
   const { type: _t, provider: _p, ...rest } = r
   const saved = json("key" in r ? { type: "api", ...rest } : { type: "oauth", ...rest })
+  if (saved && typeof saved === "object") saved.expires = credentialExpires(saved.expires)
   if (!saved || typeof saved !== "object") throw new Error("the sign-in failed")
   if (saved.type === "api")
     return {
@@ -371,7 +380,7 @@ export function credentialOf(methodID, r) {
       methodID,
       access: String(saved.key ?? ""),
       refresh: "",
-      expires: 0,
+      expires: credentialExpires(saved.expires),
       metadata: { v1: saved }
     }
   return {
@@ -379,7 +388,7 @@ export function credentialOf(methodID, r) {
     methodID,
     access: String(saved.access ?? ""),
     refresh: String(saved.refresh ?? ""),
-    expires: int(saved.expires),
+    expires: credentialExpires(saved.expires),
     metadata: { v1: saved }
   }
 }

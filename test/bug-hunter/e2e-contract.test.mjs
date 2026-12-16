@@ -78,7 +78,7 @@ test("e2e: routing, auth and policy hops surface precise codes", async () => {
   const { hooks, loader } = await loaderFor("duckai", false)
   try {
     const noAuth = await post(loader, okBody)
-    expect(noAuth.status).toBe(401)
+    expect(noAuth.status).toBe(502)
     expect((await noAuth.json()).error.code).toBe("BROWSER_LOGIN_REQUIRED")
     const wrongPath = await loader.fetch("https://multiverse-browser.invalid/v1/models", { method: "POST", body: "{}" })
     expect(wrongPath.status).toBe(400)
@@ -87,9 +87,9 @@ test("e2e: routing, auth and policy hops surface precise codes", async () => {
     expect((await wrongMethod.json()).error.code).toBe("BROWSER_ONLY_POLICY")
     const remote = await loader.fetch("https://api.example.com/v1/chat/completions", { method: "POST", body: "{}" })
     expect((await remote.json()).error.code).toBe("BROWSER_ONLY_POLICY")
-    // Auth precedes body parsing: malformed + unauthenticated is 401.
+    // Auth precedes body parsing: malformed + unauthenticated is login-required (502, never 401 API-key masking).
     const malformed = await loader.fetch(url, { method: "POST", body: "{not json" })
-    expect(malformed.status).toBe(401)
+    expect(malformed.status).toBe(502)
   } finally { await hooks.dispose() }
 })
 
