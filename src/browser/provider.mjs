@@ -66,6 +66,11 @@ export function safeFailure(error) {
   // with no hint a CAPTCHA was waiting in the browser window).
   const code = String(error?.message || "").split(":", 1)[0]
   if (code === "BROWSER_CAPTCHA_REQUIRED") return code
+  // A host timeout while a challenge waits for the human is the
+  // challenge state, not a generic cancellation: the banner must
+  // tell the owner to solve it in the browser window (owner rounds
+  // 4-5 sent nothing and the bare timeout named no cause).
+  if (error?.challengeWaiting) return "BROWSER_CAPTCHA_REQUIRED"
   // A host abort/timeout is a cancellation with its stage detail, not
   // a layout or UI-timeout failure (owner banner showed the first
   // failing model's layout code while later probes died on timeout).
@@ -233,10 +238,13 @@ export function defineBrowserProvider(siteId) {
                 const snifferDetail = typeof error?.snifferDetail === "string"
                   && /^btns=[A-Za-z0-9_.\-|]{1,140}$/.test(error.snifferDetail)
                   ? error.snifferDetail : null
+                const stateDetail = typeof error?.stateDetail === "string"
+                  && /^state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+$/.test(error.stateDetail)
+                  ? error.stateDetail : null
                 const detail = [uiStage, browserStage ? `stage ${browserStage}` : null,
                   innerStage && innerStage !== browserStage ? `inner ${innerStage}` : null,
                   error?.challengeWaiting ? "challenge-waiting" : null,
-                  layoutDetail, snifferDetail].filter(Boolean).join(" ")
+                  layoutDetail, snifferDetail, stateDetail].filter(Boolean).join(" ")
                 return Response.json({ error: { code, message: `${code}${detail ? `: ${detail}` : ""}. Check the browser window and selector mapping; no automatic retry was sent.${GUIDANCE[code] ? ` ${GUIDANCE[code]}` : ""}`, type: "browser_bridge_error" } }, {
                   // Not 401: there is no API key here, and hosts render
                   // 401 as generic "API key is invalid", masking the

@@ -179,6 +179,13 @@ test("browser action timeouts expose a bounded actionable code, never raw URLs o
   const captcha = new Error("BROWSER_CAPTCHA_REQUIRED: solve it in the browser window")
   Object.defineProperties(captcha, { hostAborted: { value: true }, challengeWaiting: { value: true } })
   expect(safeFailure(captcha)).toBe("BROWSER_CAPTCHA_REQUIRED")
+  // Host timeout while queued behind a waiting challenge (no captcha
+  // code on the abort itself) still names the challenge, never a
+  // bare cancellation (owner v0.1.11 rounds 4-5).
+  const queued = new Error("The operation was aborted due to timeout")
+  queued.name = "TimeoutError"
+  Object.defineProperties(queued, { hostAborted: { value: true }, challengeWaiting: { value: true } })
+  expect(safeFailure(queued)).toBe("BROWSER_CAPTCHA_REQUIRED")
 })
 
 test("overlay diagnostics are classified without exporting the browser call log", () => {

@@ -49,6 +49,23 @@ export const CAPTCHA_WAIT_MS = 300_000
 // reconnecting replaces it explicitly.
 export function credentialExpires() { return Date.now() + 10 * 365 * 24 * 3600 * 1000 }
 
+// Fresh-start probe signal that ignores a host per-probe TIMEOUT abort
+// (dispatch-after-timeout, owner v0.1.5) while still honouring a user
+// cancel. Applied to the whole probe preparation, not only after
+// fill: a timeout landing while the probe was queued for a lane slot
+// or still navigating/selecting dropped it before dispatch, so later
+// model-test rounds sent nothing to the site at all (owner v0.1.11
+// rounds 4-5) while filled probes dispatched. One rule for every
+// stage: timeout never drops a fresh-start probe; cancel always does.
+export function timeoutIgnoringSignal(signal) {
+  if (!signal) return signal
+  const controller = new AbortController()
+  const forward = () => { if (signal.reason?.name !== "TimeoutError") controller.abort(signal.reason) }
+  if (signal.aborted) forward()
+  else signal.addEventListener("abort", forward, { once: true })
+  return controller.signal
+}
+
 export function profileOf(auth, siteId) {
   if (auth?.type !== "oauth" || auth.refresh !== `browser:${siteId}` || !validProfileId(auth.access)) return null
   return auth.access
@@ -504,10 +521,10 @@ export class BrowserRuntime {
     try { return await Promise.race([current, cancelled]) }
     finally { signal.removeEventListener("abort", onAbort) }
   }
-  async parallelProbe(profile, operation, signal) {
+  async parallelProbe(profile, operation, signal, opSignal = signal) {
     if (!validProfileId(profile)) throw new Error("BROWSER_LOGIN_REQUIRED")
     if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
-    signal?.throwIfAborted()
+    opSignal?.throwIfAborted()
     let lane = this.probeLanes.get(profile)
     if (!lane) { lane = { active: 0, waiters: [] }; this.probeLanes.set(profile, lane) }
     if (lane.active + lane.waiters.length >= MAX_PROFILE_QUEUE) throw new Error("BROWSER_SESSION_CAPACITY")
@@ -516,15 +533,30 @@ export class BrowserRuntime {
         const waiter = { resolve, reject }
         lane.waiters.push(waiter)
         signal?.addEventListener("abort", () => {
+          // Host per-probe timeout must not drop a queued probe: it
+          // stays queued, dispatches once when a slot frees, and its
+          // completion is recorded (same rule as a filled probe).
+          // Only a user cancel removes the waiter.
+          if (signal.reason?.name === "TimeoutError" && opSignal !== signal) return
           const index = lane.waiters.indexOf(waiter)
-          if (index >= 0) { lane.waiters.splice(index, 1); reject(signal.reason ?? new DOMException("Aborted", "AbortError")) }
+          if (index >= 0) {
+            lane.waiters.splice(index, 1)
+            const error = signal.reason ?? new DOMException("Aborted", "AbortError")
+            if (error instanceof Error && Object.isExtensible(error))
+              Object.defineProperties(error, {
+                browserStage: { value: "probe-lane-wait", configurable: true },
+                ...(this.challengeGates.get(profile)?.pages.size
+                  ? { challengeWaiting: { value: true, configurable: true } } : {})
+              })
+            reject(error)
+          }
         }, { once: true })
       })
       // Slot was handed off by the releaser; active already counts us.
     } else lane.active++
     const current = (async () => {
       if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
-      signal?.throwIfAborted()
+      opSignal?.throwIfAborted()
       return operation()
     })()
     const release = () => {
@@ -806,9 +838,49 @@ export class BrowserRuntime {
   // Sniffer evidence sink: append the sanitized structural snapshot
   // to the bounded local diagnostics log (docs/DIAGNOSTICS.md).
   // Best-effort only; a log failure never replaces the real error.
-  async recordDiagnostics(error) {
-    if (!error?.snifferSnapshot) return
-    await appendDiagnosticsLog(this.site.id, error.snifferSnapshot).catch(() => {})
+  // Sanitized runtime state counts: the sniffer evidence for a wedge
+  // that never reaches a page (lane queue behind a challenge gate,
+  // pool/uncertain growth). Counts only, never identifiers.
+  stateCounts(profile) {
+    const pool = this.pools.get(profile)
+    const lane = this.probeLanes.get(profile)
+    const context = this.contexts.get(profile)
+    return {
+      laneActive: lane?.active || 0,
+      laneWaiters: lane?.waiters.length || 0,
+      gatePages: this.challengeGates.get(profile)?.pages.size || 0,
+      entries: pool?.entries.size || 0,
+      warmPages: pool?.warmPages.size || 0,
+      uncertain: pool?.uncertain.size || 0,
+      pages: context ? context.pages().filter((page) => !page.isClosed()).length : 0,
+      queueDepth: this.queueDepths.get(profile) || 0
+    }
+  }
+  attachStateDiagnostics(error, profile) {
+    if (!(error instanceof Error) || !Object.isExtensible(error) || error.stateDetail) return error
+    let state
+    try { state = this.stateCounts(profile) } catch { return error }
+    Object.defineProperties(error, {
+      snifferState: { value: state, configurable: true },
+      stateDetail: { value: `state=lane${state.laneActive}/${state.laneWaiters},gate${state.gatePages},entries${state.entries},warm${state.warmPages},uncertain${state.uncertain},pages${state.pages}`, configurable: true }
+    })
+    return error
+  }
+  async recordDiagnostics(error, profile) {
+    if (!(error instanceof Error) || error.diagnosticsRecorded) return
+    if (profile) this.attachStateDiagnostics(error, profile)
+    const snapshot = error.snifferSnapshot
+      ? { ...error.snifferSnapshot, state: error.snifferState }
+      : error.snifferState ? {
+          stage: error.browserStage || null,
+          code: error.name === "TimeoutError" || error.name === "AbortError"
+            ? "BROWSER_CANCELLED" : String(error.message || "").split(":", 1)[0] || null,
+          challenge: !!error.challengeWaiting || (error.snifferState.gatePages > 0),
+          state: error.snifferState
+        } : null
+    if (!snapshot) return
+    Object.defineProperties(error, { diagnosticsRecorded: { value: true, configurable: true } })
+    await appendDiagnosticsLog(this.site.id, snapshot).catch(() => {})
   }
   async chatTurn(profile, request, signal, scope = {}) {
     if (request.tools?.length || request.tool_choice && request.tool_choice !== "none") throw new Error("BROWSER_TEXT_ONLY: tool calling is not supported")
@@ -841,7 +913,10 @@ export class BrowserRuntime {
     // with a conversation key, agent scope continuation, or assistant
     // history stays serial so memory continuity is exact.
     const parallel = this.reuseConnectedTab && identity.freshStart && !identity.key
+    const opSignal = parallel ? timeoutIgnoringSignal(signal) : signal
+    const holder = { stage: parallel ? "probe-lane-wait" : "queued" }
     const operation = async () => {
+      const signal = opSignal
       const pool = this.pool(profile)
       await pool.sweep()
       let found
@@ -890,7 +965,7 @@ export class BrowserRuntime {
           const diagPage = this.cataloguePages?.get?.(profile) || this.connectedPages?.get?.(profile)
           if (diagPage && !diagPage.isClosed?.())
             await attachLayoutDiagnostics(error, diagPage, this.selectors).catch(() => {})
-          await this.recordDiagnostics(error)
+          await this.recordDiagnostics(error, profile)
           throw error
         }
         if (!available.has(request.model)) throw new Error("BROWSER_MODEL_UNAVAILABLE")
@@ -911,7 +986,7 @@ export class BrowserRuntime {
       }
       const abort = () => { if (!this.reuseConnectedTab) void page.close().catch(() => {}) }
       signal?.addEventListener("abort", abort, { once: true })
-      let browserStage = "open-conversation", completedTurn = false
+      let browserStage = holder.stage = "open-conversation", completedTurn = false
       try {
         signal?.throwIfAborted()
         if (!entry) {
@@ -920,7 +995,7 @@ export class BrowserRuntime {
             // 403/429 preserved) and prove readiness; no New Chat
             // click, no reload of the connected tab, no detach of a
             // serial conversation. sendChat still proves empty chat.
-            browserStage = "new-chat"
+            browserStage = holder.stage = "new-chat"
             signal?.throwIfAborted()
             await navigateSite(page, this.site)
           } else if (this.reuseConnectedTab) {
@@ -928,14 +1003,14 @@ export class BrowserRuntime {
             // fail instantly because the previous turn is still
             // finishing on the website, and a live generation is never
             // cleared to run a probe. Bounded; still-busy fails precise.
-            browserStage = "await-idle"
+            browserStage = holder.stage = "await-idle"
             await waitForIdle(page, this.selectors.busy, { signal })
             // A cancelled request must not clear the connected tab.
             signal?.throwIfAborted()
             pool.detachPage(page)
           } else await navigateSite(page, this.site)
           if (!parallel) {
-            browserStage = "new-chat"
+            browserStage = holder.stage = "new-chat"
             signal?.throwIfAborted()
             await freshChat(page, this.site, this.selectors, { signal })
           }
@@ -945,7 +1020,7 @@ export class BrowserRuntime {
           model = available.get(request.model)
           if (!model) throw new Error("BROWSER_MODEL_UNAVAILABLE: refresh the model list")
           model = { ...model, labelUnique: [...available.values()].filter((m) => m.name === model.name).length === 1 }
-          browserStage = "select-model"
+          browserStage = holder.stage = "select-model"
           signal?.throwIfAborted()
           try {
             await selectModel(page, this.selectors, model, { signal })
@@ -954,20 +1029,20 @@ export class BrowserRuntime {
             // Stale cache (model vanished or values changed): one fresh
             // discovery and selection retry, still before any submit.
             this.catalogues.delete(profile)
-            browserStage = "conversation-catalogue"
+            browserStage = holder.stage = "conversation-catalogue"
             const models = await discoverModels(page, this.site, this.selectors, { signal })
             this.catalogues.set(profile, models)
             model = models.get(request.model)
             if (!model) throw new Error("BROWSER_MODEL_UNAVAILABLE: refresh the model list")
             model = { ...model, labelUnique: [...models.values()].filter((m) => m.name === model.name).length === 1 }
-            browserStage = "select-model"
+            browserStage = holder.stage = "select-model"
             signal?.throwIfAborted()
             await selectModel(page, this.selectors, model, { signal })
           }
           entry = await pool.create(page, identity, { ownPage: parallel })
           entry.busy = true
         } else {
-          browserStage = "validate-continuation"
+          browserStage = holder.stage = "validate-continuation"
           await assertReady(page, this.site, this.selectors, { signal })
           await assertAnswerHistory(page, this.selectors, entry.answerHashes)
           const models = await this.catalogueFor(profile, entry.model, signal)
@@ -976,12 +1051,13 @@ export class BrowserRuntime {
           model = { ...model, labelUnique: [...models.values()].filter((m) => m.name === model.name).length === 1 }
           if (this.selectors.modelSelect && model.value !== null) await selectModel(page, this.selectors, model, { preserveCurrent: true, signal })
           if (this.selectors.modelTrigger && model.value !== null) {
-            await selectModel(page, this.selectors, model, { preserveCurrent: true, signal })
+            await selectModel(page, this.selectors, model,
+              { preserveCurrent: true, allowAbsentTrigger: entry.answers > 0, signal })
             await assertAnswerHistory(page, this.selectors, entry.answerHashes)
           }
         }
         nextPrompt = found ? transcriptOf([request.messages.at(-1)]) : prompt
-        browserStage = "send-and-wait"
+        browserStage = holder.stage = "send-and-wait"
         const text = await this.sendTurn(page, {
           prompt: nextPrompt, signal, timeoutMs: this.options.timeoutMs || 120_000,
           // Fresh-start probes: a host per-probe timeout landing after
@@ -1032,7 +1108,7 @@ export class BrowserRuntime {
           await attachLayoutDiagnostics(error, page, this.selectors).catch(() => {})
           await attachSnifferDiagnostics(error, page, this.selectors, { stage: browserStage }).catch(() => {})
         }
-        await this.recordDiagnostics(error)
+        await this.recordDiagnostics(error, profile)
         if (entry) {
           if (completedTurn) {
             // The answer was confirmed and recorded; a late host abort
@@ -1091,13 +1167,26 @@ export class BrowserRuntime {
       }
     }
     try {
-      return await (parallel ? this.parallelProbe(profile, operation, signal)
+      return await (parallel ? this.parallelProbe(profile, operation, signal, opSignal)
         : this.serial(profile, operation, signal))
     } catch (error) {
       // Precise banner: a host abort/timeout is BROWSER_CANCELLED with
-      // its stage, never a misleading layout/UI-timeout code.
-      if (signal?.aborted && error instanceof Error && Object.isExtensible(error))
-        Object.defineProperties(error, { hostAborted: { value: true, configurable: true } })
+      // its stage, never a misleading layout/UI-timeout code. The
+      // stage holder names where the turn actually was when the host
+      // stopped waiting (lane queue, gate wait, send-and-wait), a
+      // waiting challenge is named as such, and the sniffer state
+      // counts ride the banner + diagnostics log — a bare timeout
+      // with no stage is what left owner rounds 4-5 unexplained.
+      if (error instanceof Error && Object.isExtensible(error)) {
+        Object.defineProperties(error, {
+          ...(signal?.aborted ? { hostAborted: { value: true, configurable: true } } : {}),
+          ...(!error.browserStage && holder.stage
+            ? { browserStage: { value: holder.stage, configurable: true } } : {}),
+          ...(this.challengeGates.get(profile)?.pages.size && !error.challengeWaiting
+            ? { challengeWaiting: { value: true, configurable: true } } : {})
+        })
+        await this.recordDiagnostics(error, profile)
+      }
       throw error
     }
   }

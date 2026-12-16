@@ -173,7 +173,7 @@ export function compactSnifferDetail(snapshot) {
   const detail = `btns=${labels.join("|")}`
   return detail.length <= 140 ? detail : detail.slice(0, 140)
 }
-const SNIFFER_CODES = /^BROWSER_(LAYOUT_CHANGED|SEND_DISABLED|SEND_NOT_DISPATCHED|UI_TIMEOUT|RESPONSE_TIMEOUT|CONTROL_OBSTRUCTED|CHAT_NOT_EMPTY|SITE_ERROR)/
+const SNIFFER_CODES = /^BROWSER_(LAYOUT_CHANGED|SEND_DISABLED|SEND_NOT_DISPATCHED|UI_TIMEOUT|RESPONSE_TIMEOUT|CONTROL_OBSTRUCTED|CHAT_NOT_EMPTY|SITE_ERROR|CAPTCHA_REQUIRED|TURN_UNCERTAIN|SESSION_CAPACITY|RATE_LIMITED|ACCESS_DENIED|SESSION_TAB_CLOSED|MODEL_UNAVAILABLE|CATALOGUE_UNAVAILABLE|CATALOGUE_AMBIGUOUS|CONVERSATION_BUSY|LOGIN_REQUIRED)/
 // Attach the sniffer snapshot to a failure. Layout errors always get
 // one (attachLayoutDiagnostics below); send/dispatch failures get one
 // through this entry. Fail-soft: diagnostics never replace the error.
@@ -760,7 +760,7 @@ async function nativeModelSelected(page, selectors, model) {
       && (option.label || option.textContent || "").replace(/\s+/g, " ").trim().slice(0, 160) === expected.name
   }, model)
 }
-export async function selectModel(page, selectors, model, { preserveCurrent = false, signal } = {}) {
+export async function selectModel(page, selectors, model, { preserveCurrent = false, allowAbsentTrigger = false, signal } = {}) {
   signal?.throwIfAborted()
   if (model.value === null) return
   if (selectors.modelSelect) {
@@ -772,6 +772,16 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
     if (!await nativeModelSelected(page, selectors, model)) throw new Error("BROWSER_MODEL_UNAVAILABLE: website selection was not confirmed")
     return
   }
+  // Conversation-page preserve-check: Duck.ai's Reply composer has no
+  // model picker button at all (live evidence 2026-12-16), so a
+  // continuation cannot re-prove the model through a trigger that the
+  // site does not render there. The caller opts in only for an exact
+  // history-bound continuation (entry model + answer hashes already
+  // proved); with no picker rendered the model cannot have been
+  // switched in this tab either. A rendered trigger still goes
+  // through every check below, and a fresh start never opts in.
+  if (preserveCurrent && allowAbsentTrigger
+    && !await page.locator(selectors.modelTrigger).filter({ visible: true }).count()) return
   const trigger = await usableVisible(page, selectors.modelTrigger, { stage: "model-trigger", signal, nearSelector: selectors.send })
   const displayedName = async () => withUiTimeoutStage("model-trigger-label", async () => (await trigger.innerText()).replace(/\s+/g, " ").trim())
   if (selectors.modelIdAttribute === "text" && await displayedName() === model.name) {
@@ -1043,7 +1053,8 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   // A reactive input handler can change the selected model after the runtime's
   // initial validation. Observe either reviewed picker without reselecting it.
   // Do this before the final gate/history checks; never silently switch it back.
-  if (expectedModel) await selectModel(page, selectors, expectedModel, { preserveCurrent: true, signal: prepSignal })
+  if (expectedModel) await selectModel(page, selectors, expectedModel,
+    { preserveCurrent: true, allowAbsentTrigger: expectedAnswers > 0, signal: prepSignal })
   // Filling a reactive composer may synchronously reveal a gate or restore an
   // old thread, even when Send was already enabled. Recheck before marking the
   // turn submitted; the debounce loop alone does not cover that path.

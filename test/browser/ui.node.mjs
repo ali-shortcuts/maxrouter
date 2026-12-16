@@ -1120,7 +1120,7 @@ test("loader surfaces the staged UI wait and runtime stage, and never leaks raw 
     assert.equal(staged.status, 502)
     const stagedBody = await staged.json()
     assert.equal(stagedBody.error.code, "BROWSER_UI_TIMEOUT")
-    assert.match(stagedBody.error.message, /BROWSER_UI_TIMEOUT: composer-fill stage send-and-wait btns=Send\|New_Chat\./)
+    assert.match(stagedBody.error.message, /BROWSER_UI_TIMEOUT: composer-fill stage send-and-wait btns=Send\|New_Chat state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+\./)
     assert.equal(submissions.length, 0)
     const raw = new Error("TimeoutError: locator('textarea#secret-selector') timed out at https://private.example/token")
     raw.name = "TimeoutError"
@@ -1129,7 +1129,7 @@ test("loader surfaces the staged UI wait and runtime stage, and never leaks raw 
     assert.equal(unstaged.status, 502)
     const unstagedBody = await unstaged.json()
     assert.equal(unstagedBody.error.code, "BROWSER_UI_TIMEOUT")
-    assert.equal(unstagedBody.error.message, "BROWSER_UI_TIMEOUT: stage send-and-wait. Check the browser window and selector mapping; no automatic retry was sent.")
+    assert.match(unstagedBody.error.message, /^BROWSER_UI_TIMEOUT: stage send-and-wait state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+\. Check the browser window and selector mapping; no automatic retry was sent\.$/)
     assert.ok(!JSON.stringify(unstagedBody).includes("secret-selector"))
     assert.ok(!JSON.stringify(unstagedBody).includes("private.example"))
   } finally {
@@ -1168,7 +1168,7 @@ test("loader banner composes outer stage, inner stage and layout counts", async 
     const body = await response.json()
     assert.equal(body.error.code, "BROWSER_LAYOUT_CHANGED")
     assert.match(body.error.message,
-      /BROWSER_LAYOUT_CHANGED: stage send-and-wait inner send composer=1 send=0 new-chat=0 viewport=800x600 btns=Send\|New_Chat\./)
+      /BROWSER_LAYOUT_CHANGED: stage send-and-wait inner send composer=1 send=0 new-chat=0 viewport=800x600 btns=Send\|New_Chat state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+\./)
     assert.ok(!JSON.stringify(body).includes("#send"))
     assert.equal(submissions.length, 0)
   } finally {
@@ -3661,6 +3661,159 @@ test("duck send label: empty composer has no send, filled reveals Send, two 6-mo
     { customPicker: true, conversationLayout: true, duckSendLabel: true, generationMs: 300 },
     6, { ...customSelectors, send: siteById("duckai").selectors.send })
 })
+// Owner v0.1.11 endurance: rounds 1-2 exact, rounds 4-5 zero requests
+// reached the site. Six consecutive rounds through the real runtime
+// (parallel keyless probes, warm tabs, warm catalogue cache,
+// production Send selector) must dispatch every round, with pool /
+// warm-tab / page counts staying bounded — no exhaustion wedge.
+test("endurance: six 6-model rounds all dispatch, state stays bounded", async () => {
+  const { context, submissions } = await fixture(
+    { customPicker: true, conversationLayout: true, duckSendLabel: true, generationMs: 150 })
+  const runtime = new BrowserRuntime("duckai",
+    { selectors: { ...customSelectors, send: siteById("duckai").selectors.send }, timeoutMs: 60_000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    for (let round = 1; round <= 6; round++) {
+      const before = submissions.length
+      const out = new Array(CUSTOM_MODELS.length)
+      let next = 0
+      const worker = async () => {
+        while (next < CUSTOM_MODELS.length) {
+          const i = next++
+          try {
+            out[i] = (await runtime.chatTurn(profile,
+              { model: byName[CUSTOM_MODELS[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+              AbortSignal.timeout(60_000))).text
+          } catch (error) { out[i] = String(error?.message || error).slice(0, 160) }
+        }
+      }
+      await Promise.all([worker(), worker(), worker(), worker()])
+      assert.deepEqual(out, CUSTOM_MODELS.map(() => "OK"), `round ${round} all answer: ${out}`)
+      assert.equal(submissions.length - before, 6, `round ${round} every probe dispatched`)
+      const pool = runtime.pool(profile)
+      assert.ok(context.pages().length <= 5, `round ${round} pages bounded: ${context.pages().length}`)
+      assert.ok(pool.entries.size <= 8, `round ${round} entries bounded: ${pool.entries.size}`)
+      assert.ok(pool.warmPages.size <= 4, `round ${round} warm bounded: ${pool.warmPages.size}`)
+      assert.equal(pool.uncertain.size, 0, `round ${round} no uncertain residue`)
+      assert.equal(runtime.probeLanes.get(profile), undefined, `round ${round} lane drained`)
+    }
+    assert.equal(submissions.length, 36)
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+// Mixed endurance: probe rounds interleaved with keyed agent turns on
+// one session (memory continuity). The agent follow-up runs on the
+// conversation page, where Duck.ai's Reply composer has NO model
+// picker button (live evidence 2026-12-16); continuation must not die
+// model-trigger layout-changed there.
+test("endurance mixed: probe rounds interleaved with agent continuation", async () => {
+  const { context, submissions } = await fixture(
+    { customPicker: true, conversationLayout: true, duckSendLabel: true, generationMs: 150 })
+  const runtime = new BrowserRuntime("duckai",
+    { selectors: { ...customSelectors, send: siteById("duckai").selectors.send }, timeoutMs: 60_000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    const agentMessages = []
+    for (let round = 1; round <= 3; round++) {
+      const before = submissions.length
+      const out = new Array(CUSTOM_MODELS.length)
+      let next = 0
+      const worker = async () => {
+        while (next < CUSTOM_MODELS.length) {
+          const i = next++
+          out[i] = (await runtime.chatTurn(profile,
+            { model: byName[CUSTOM_MODELS[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+            AbortSignal.timeout(60_000))).text
+        }
+      }
+      await Promise.all([worker(), worker(), worker(), worker()])
+      assert.deepEqual(out, CUSTOM_MODELS.map(() => "OK"), `round ${round} probes answer`)
+      assert.equal(submissions.length - before, 6, `round ${round} probes dispatched`)
+      agentMessages.push({ role: "user", content: `agent turn ${round}` })
+      const agentBefore = submissions.length
+      const reply = await runtime.chatTurn(profile,
+        { model: byName[CUSTOM_MODELS[0]], messages: [...agentMessages] },
+        AbortSignal.timeout(60_000), { key: "agent-session-1" })
+      assert.equal(reply.text, "OK", `agent turn ${round} answers`)
+      assert.equal(submissions.length - agentBefore, 1, `agent turn ${round} dispatched exactly once`)
+      agentMessages.push({ role: "assistant", content: reply.text })
+    }
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+// Endurance with the site pushing back mid-way (owner shape: rounds
+// 1-2 exact, then nothing reaches the site): an interactive challenge
+// on dispatch 13 pauses dispatches site-wide; the human solves it
+// after the host per-probe timeout has fired. Queued probes must not
+// vanish on that timeout — like filled probes, they dispatch once
+// after the solve and record completion — and the next round must
+// dispatch normally. Caller errors during the pause must name the
+// stage and the waiting challenge (sniffer), not a bare timeout.
+test("endurance challenge at dispatch 13: queued probes survive host timeout, next round dispatches", async () => {
+  const { context, submissions } = await fixture({
+    customPicker: true, conversationLayout: true, duckSendLabel: true, generationMs: 150,
+    challengeOnDispatch: 13, challengeSolveMs: 20_000
+  })
+  const runtime = new BrowserRuntime("duckai",
+    { selectors: { ...customSelectors, send: siteById("duckai").selectors.send }, timeoutMs: 60_000, captchaWaitMs: 120_000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  const runRound = async (hostTimeoutMs) => {
+    const out = new Array(CUSTOM_MODELS.length)
+    let next = 0
+    const worker = async () => {
+      while (next < CUSTOM_MODELS.length) {
+        const i = next++
+        try {
+          out[i] = { text: (await runtime.chatTurn(profile,
+            { model: byName[CUSTOM_MODELS[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+            AbortSignal.timeout(hostTimeoutMs))).text }
+        } catch (error) {
+          out[i] = { error: String(error?.message || error).split(":")[0],
+            stage: error?.browserStage || null, challengeWaiting: !!error?.challengeWaiting,
+            stateDetail: error?.stateDetail || null }
+        }
+      }
+    }
+    await Promise.all([worker(), worker(), worker(), worker()])
+    return out
+  }
+  let byName
+  try {
+    const listed = await runtime.models(profile)
+    byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    for (let round = 1; round <= 2; round++) {
+      const before = submissions.length
+      const out = await runRound(60_000)
+      assert.deepEqual(out.map((r) => r.text), CUSTOM_MODELS.map(() => "OK"), `round ${round} all answer`)
+      assert.equal(submissions.length - before, 6, `round ${round} dispatched`)
+    }
+    const round3 = await runRound(12_000)
+    console.log(`endurance challenge round3: dispatched=${submissions.length} results=${JSON.stringify(round3)}`)
+    assert.ok(round3.some((r) => r.challengeWaiting && r.stage),
+      `round 3 caller errors name stage + waiting challenge: ${JSON.stringify(round3)}`)
+    assert.ok(round3.some((r) => r.stateDetail),
+      `round 3 caller errors carry sniffer state counts: ${JSON.stringify(round3)}`)
+    // Human solves at +20 s; every round-3 probe must still dispatch
+    // exactly once in the background (18 total), none dropped queued.
+    const deadline = Date.now() + 75_000
+    while (submissions.length < 18 && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    assert.equal(submissions.length, 18,
+      `all round-3 probes dispatched after solve, got ${submissions.length}`)
+    while (runtime.probeLanes.get(profile)?.active)
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    const before = submissions.length
+    const round4 = await runRound(60_000)
+    assert.deepEqual(round4.map((r) => r.text), CUSTOM_MODELS.map(() => "OK"),
+      `round 4 all answer after solve: ${JSON.stringify(round4)}`)
+    assert.equal(submissions.length - before, 6, "round 4 dispatched")
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
 // Sniffer proof (owner request 2026-12-16): when send resolution
 // fails, the structural snapshot names the buttons actually present
 // near the composer, carries no prompt text, and compacts into the
@@ -4089,7 +4242,7 @@ test("aborted and expired gate waiters do not poison the dispatch chain", async 
 test("partial round 1 (one uncertain model): round 2 dispatches every other model", async () => {
   const { context, submissions } = await fixture({
     customPicker: true, conversationLayout: true, generationMs: 300,
-    slowModelIndex: 5, slowGenerationMs: 22_000
+    slowModelIndex: 5, slowGenerationMs: 25_000
   })
   const profile = newProfileId()
   let runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 5000 })
@@ -4129,10 +4282,14 @@ test("partial round 1 (one uncertain model): round 2 dispatches every other mode
       "one model's uncertain turn must not brick the other models in round 2")
     assert.deepEqual(round2.perModel, [1, 1, 1, 1, 1, 0],
       "round 2 dispatches each healthy model once; uncertain slow model is not replayed")
-    assert.equal(round2.out[5], "BROWSER_TURN_UNCERTAIN")
+    // Either refusal stands (answer not landed yet) or reconciliation
+    // already recorded/served the landed answer — timing decides
+    // which; both are correct and neither replays (perModel above).
+    assert.ok(["BROWSER_TURN_UNCERTAIN", "OK"].includes(round2.out[5]),
+      `slow model refused or served from landed answer, got ${round2.out[5]}`)
     // The slow answer lands; a later round records/serves it instead
     // of refusing forever, and healthy models dispatch again.
-    await new Promise((resolve) => setTimeout(resolve, 9000))
+    await new Promise((resolve) => setTimeout(resolve, 12000))
     const round3 = await runRound()
     console.log(`partial round3: dispatched=${round3.dispatched} perModel=${round3.perModel} results=${JSON.stringify(round3.out)}`)
     assert.deepEqual(round3.out, CUSTOM_MODELS.map(() => "OK"), "round 3 all answer after the slow answer lands")
