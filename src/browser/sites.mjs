@@ -242,6 +242,24 @@ const definitions = [
     // hardcode the 23-item catalogue. Every load throws one uncaught
     // ReferenceError ("e is not defined", inline chat:2:2254) yet the app
     // still works after hydration; no failed requests, no error element seen.
+    // LIVE 2026-12-16, guest, one "hi" sent, reply completed (owner
+    // parity order: every Duck.ai fix must reach Gemma): send is
+    // "Send message", present but DISABLED in the empty composer,
+    // enabled after typing, disabled again post-answer — readiness must
+    // tolerate disabled Send and resolve it after fill (candidate tier
+    // 2 also covers the label). Composer textbox "Ask Gemma AI";
+    // composer buttons Add files / picker labelled with the current
+    // model / Search Pro / Send message; suggestion chips below
+    // (Summary/Code/Design/Research/Get Inspired/Think Deeply/Learn
+    // Gently) must never be clicked as send/model. TWO new-chat
+    // controls: the mapped sidebar aria-label plus "New Chat ⌘⇧U";
+    // freshChat resolves the text-labelled alt when the sidebar is
+    // hidden instead of reloading home. Picker: 23 items, NONE marked
+    // disabled; 13 carry a clickable UPGRADE badge, excluded by badge
+    // text (:not(:has-text("Upgrade")) is case-insensitive), never by
+    // disabled state. Generic composer/trigger selectors are bounded
+    // to the send-button neighbourhood so a decoy textarea/menu cannot
+    // shadow them; a pre-hydration fill wipe is refilled pre-submit.
     selectors: {
       composer: "textarea", send: 'button[aria-label="Send message"]',
       newChat: 'button[aria-label="Start a new chat from the sidebar"]',

@@ -214,7 +214,7 @@ export async function uniqueVisible(page, selector, { settleMs = 2000, stage = "
 // area (>=2x the runner-up) wins; equally usable duplicates stay
 // ambiguous and fail closed after the settle window (a transient
 // remount duplicate still settles, as with uniqueVisible).
-export async function usableVisible(page, selector, { settleMs = 2000, stage = "control", signal, editable = false } = {}) {
+export async function usableVisible(page, selector, { settleMs = 2000, stage = "control", signal, editable = false, nearSelector = null } = {}) {
   const deadline = Date.now() + settleMs
   for (;;) {
     signal?.throwIfAborted()
@@ -225,23 +225,44 @@ export async function usableVisible(page, selector, { settleMs = 2000, stage = "
       const usable = []
       for (let i = 0; i < count; i++) {
         const candidate = target.nth(i)
-        const box = await candidate.evaluate((node) => {
+        const box = await candidate.evaluate((node, anchorSelector) => {
           const rect = node.getBoundingClientRect()
           const width = Math.max(0, Math.min(rect.right, innerWidth) - Math.max(rect.left, 0))
           const height = Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0))
+          // Neighbourhood proof for generic selectors (Gemma composer is
+          // a bare "textarea", its picker trigger a bare
+          // button[aria-haspopup="menu"]): a decoy search textarea or
+          // profile menu elsewhere on the page must not shadow the real
+          // composer-row control. Near = close geometry to a visible
+          // anchor control (the send button), same bound the send
+          // candidate resolution uses.
+          let near = false
+          if (anchorSelector) {
+            const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2
+            for (const anchor of document.querySelectorAll(anchorSelector)) {
+              const a = anchor.getBoundingClientRect()
+              if (a.width <= 0 || a.height <= 0) continue
+              if (Math.abs(cx - (a.left + a.width / 2)) < 700 && Math.abs(cy - (a.top + a.height / 2)) <= 160) { near = true; break }
+            }
+          }
           return {
-            viewportArea: width * height,
+            viewportArea: width * height, near,
             disabled: node.matches(":disabled") || node.getAttribute("aria-disabled") === "true",
             readOnly: node.readOnly === true || node.getAttribute("aria-readonly") === "true"
           }
-        }).catch(() => null)
+        }, nearSelector).catch(() => null)
         if (box && box.viewportArea > 0 && !box.disabled && !(editable && box.readOnly))
-          usable.push({ candidate, area: box.viewportArea })
+          usable.push({ candidate, area: box.viewportArea, near: box.near })
       }
-      if (usable.length === 1) return usable[0].candidate
-      if (usable.length > 1) {
-        usable.sort((a, b) => b.area - a.area)
-        if (usable[0].area >= usable[1].area * 2) return usable[0].candidate
+      // Prefer the composer-neighbourhood pool when it is non-empty;
+      // otherwise fall back to every usable candidate (a header picker
+      // far from the composer still resolves when it is unique).
+      const nearPool = usable.filter((entry) => entry.near)
+      const pool = nearPool.length ? nearPool : usable
+      if (pool.length === 1) return pool[0].candidate
+      if (pool.length > 1) {
+        pool.sort((a, b) => b.area - a.area)
+        if (pool[0].area >= pool[1].area * 2) return pool[0].candidate
       }
     }
     if (Date.now() >= deadline) throw layoutError(stage)
@@ -401,7 +422,7 @@ export async function assertReady(page, site, selectors, { signal } = {}) {
   assertSite(page, site)
   requireChatMapping(selectors)
   if (await hasVisibleChallenge(page)) throw captchaError()
-  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true })
+  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true, nearSelector: selectors.send })
   if (!await input.isEditable()) throw new Error("BROWSER_LOGIN_REQUIRED: composer is not editable")
   // Send visibility is deliberately NOT readiness either: narrow layouts
   // reveal Send/Ask only after the composer is non-empty, so requiring it
@@ -449,6 +470,20 @@ export async function freshChat(page, site, selectors, { settleTimeoutMs = 10_00
     // same-tab home navigation below instead of guessing a selector.
     // Aborts and every other error still propagate.
     if (!String(error?.message || "").startsWith("BROWSER_LAYOUT_CHANGED: new-chat")) throw error
+    // Second reviewed new-chat form (Gemma live 2026-12-16: sidebar
+    // aria-label control plus a "New Chat ⌘⇧U" header button). When the
+    // mapped control is hidden with a collapsed sidebar, the visible
+    // text-labelled control is equally reviewed evidence; using it
+    // avoids a home reload (hydration race, restored history). Bounded:
+    // short visible text starting "New Chat", exactly one usable, and
+    // never a node the map selector already matched. Ambiguity still
+    // falls through to home navigation.
+    try {
+      const alt = await usableVisible(page, 'button:has-text("New Chat")', { stage: "new-chat", settleMs: 600, signal })
+      const altText = (await alt.innerText().catch(() => "")).trim().replace(/\s+/g, " ")
+      const isMapped = await alt.evaluate((node, selector) => { try { return node.matches(selector) } catch { return false } }, selectors.newChat).catch(() => true)
+      if (!isMapped && /^New Chat\b/.test(altText) && altText.length <= 30) button = alt
+    } catch { /* no usable alt control: home navigation below */ }
   }
   if (button) {
     try {
@@ -504,7 +539,7 @@ async function waitEmptyChat(page, site, selectors, { settleTimeoutMs, signal })
   for (;;) {
     signal?.throwIfAborted()
     assertSite(page, site)
-    const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true })
+    const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true, nearSelector: selectors.send })
     const value = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value)
     const answers = await page.locator(selectors.assistant).filter({ visible: true }).count()
     const busy = await hasActiveGeneration(page, selectors.busy)
@@ -548,7 +583,7 @@ export async function waitForIdle(page, selector, { timeoutMs = 15_000, signal }
 const modelId = (value) => `ui-${createHash("sha256").update(value).digest("hex").slice(0, 32)}`
 async function openModelPicker(page, selectors, signal) {
   signal?.throwIfAborted()
-  const trigger = await usableVisible(page, selectors.modelTrigger, { stage: "model-trigger", signal })
+  const trigger = await usableVisible(page, selectors.modelTrigger, { stage: "model-trigger", signal, nearSelector: selectors.send })
   const options = page.locator(selectors.modelOptions).filter({ visible: true })
   // Connection/continuation may find the reviewed menu already open. Toggling
   // it again would close it and produce a misleading catalogue timeout.
@@ -566,7 +601,7 @@ export async function discoverUIModels(page, site, selectors, { signal } = {}) {
   signal?.throwIfAborted()
   assertNavigationAllowed(page)
   assertSite(page, site)
-  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true })
+  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true, nearSelector: selectors.send })
   if (!await input.isEditable()) throw new Error("BROWSER_LOGIN_REQUIRED")
   let rows
   if (selectors.modelSelect) {
@@ -737,7 +772,7 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
     if (!await nativeModelSelected(page, selectors, model)) throw new Error("BROWSER_MODEL_UNAVAILABLE: website selection was not confirmed")
     return
   }
-  const trigger = await usableVisible(page, selectors.modelTrigger, { stage: "model-trigger", signal })
+  const trigger = await usableVisible(page, selectors.modelTrigger, { stage: "model-trigger", signal, nearSelector: selectors.send })
   const displayedName = async () => withUiTimeoutStage("model-trigger-label", async () => (await trigger.innerText()).replace(/\s+/g, " ").trim())
   if (selectors.modelIdAttribute === "text" && await displayedName() === model.name) {
     if (await page.locator(selectors.modelOptions).filter({ visible: true }).count()) await dismissModelPicker(page, selectors)
@@ -965,7 +1000,7 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
   if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
   if (await page.locator(selectors.assistant).filter({ visible: true }).count() !== expectedAnswers) throw new Error("BROWSER_CHAT_NOT_EMPTY")
-  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal: prepSignal, editable: true })
+  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal: prepSignal, editable: true, nearSelector: selectors.send })
   // The trial click only probes actionability; it was the tightest gate in
   // the submit path at 2 s while the fill right after it waits 10 s. Gemma
   // needs ~10 s after load before typing works (see sites.mjs), so a slow
@@ -973,7 +1008,23 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   // Align the probe with the 10 s default; a composer that never becomes
   // actionable still fails staged, with no submit.
   await clickUIControl(input, { timeoutMs: 10_000, trial: true, stage: "composer-trial-click" })
-  await withUiTimeoutStage("composer-fill", () => input.fill(prompt, { timeout: 10_000 }))
+  // Hydration stability (Gemma evidence 2026-12-10: submit is flaky
+  // until the app hydrates; a fill landing pre-hydration is wiped by
+  // the framework remount). Fill, then require the exact value to HOLD
+  // across a short window; a wiped/altered value pre-submit is refilled
+  // a bounded number of times — nothing has dispatched, so this is not
+  // a resend. A composer that keeps altering the prompt (maxlength,
+  // normalization) still fails closed at the read-back gate below.
+  const normalizeFill = (text) => String(text ?? "").replace(/\r\n?/g, "\n").replace(/\s+$/, "")
+  for (let attempt = 0; ; attempt++) {
+    await withUiTimeoutStage("composer-fill", () => input.fill(prompt, { timeout: 10_000 }))
+    await delay(300, undefined, { signal: prepSignal })
+    const held = await withUiTimeoutStage("composer-readback", () =>
+      input.evaluate((node) => node.isContentEditable ? node.innerText : node.value)).catch(() => null)
+    if (held !== null && normalizeFill(held) === normalizeFill(prompt)) break
+    if (attempt >= 2) break // read-back gate below fails precise
+    prepSignal?.throwIfAborted()
+  }
   // Resolve Send only after fill: narrow layouts reveal Send/Ask once
   // the composer is non-empty, and duplicated variants resolve to the
   // one usable control. No Send even after fill fails precisely here,

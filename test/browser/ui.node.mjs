@@ -396,6 +396,128 @@ test("gemma stale turn-2 text never completes when no new element appears", asyn
     assert.equal(await page.locator(gemma.selectors.assistant).filter({ visible: true }).count(), 2)
   } finally { await context.close() }
 })
+// Gemma parity (owner 2026-12-16: every Duck.ai fix must reach Gemma).
+// Live guest evidence same day: send is "Send message", present but
+// DISABLED in the empty composer, enabled after typing; composer
+// textbox "Ask Gemma AI"; composer buttons Add files / model picker
+// labelled with the current model / Search Pro / Send message;
+// suggestion chips below; TWO new-chat controls (sidebar aria-label
+// plus "New Chat ⌘⇧U"); 23 picker items, none disabled, 13 carrying a
+// clickable UPGRADE badge that discovery must exclude by badge text.
+const GEMMA_FREE = ["GPT-5.4 Mini", "Gemini 3.1 Flash Lite Preview", "Gemma 4 26B", "Llama 4 Maverick", "Llama 4 Scout", "DeepSeek V4 Flash"]
+async function gemmaParityFixture({ decoys = false, sidebarHidden = false, hydrationWipe = false } = {}) {
+  const gemma = siteById("gemma")
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
+  const submissions = [], clicks = []
+  await context.exposeBinding("recordSubmit", (_s, entry) => submissions.push(entry))
+  await context.exposeBinding("recordClick", (_s, entry) => clicks.push(entry))
+  const upgrade = ["GPT-5.4", "Claude Sonnet 4.6", "Gemini 3.1 Pro Preview"]
+  await context.route("**/*", (route) => {
+    if (route.request().url() !== gemma.url) return route.abort()
+    return route.fulfill({ contentType: "text/html", body: `<!doctype html><meta charset="utf-8">
+  <style>button{width:150px;height:36px}textarea{width:500px;height:60px}</style>
+  ${decoys ? `<div style="position:fixed;top:0;left:0"><button aria-haspopup="menu" aria-expanded="false">Profile</button>
+  <textarea aria-label="Search chats"></textarea></div>` : ""}
+  <aside style="margin-top:300px"><button aria-label="Start a new chat from the sidebar" ${sidebarHidden ? "hidden" : ""}>New chat</button>
+  <button id="alt-new">New Chat ⌘⇧U</button></aside>
+  <main><section id="answers"></section>
+  <div id="composer"><button aria-label="Add files">+</button>
+  <textarea aria-label="Ask Gemma AI" placeholder="Ask Gemma AI"></textarea>
+  <button id="trigger" aria-haspopup="menu" aria-expanded="false">${GEMMA_FREE[0]}</button>
+  <button id="search-pro">Search Pro</button>
+  <button id="send" aria-label="Send message" disabled>Send</button></div>
+  <div id="menu" hidden>${GEMMA_FREE.map((m) => `<button role="menuitem">${m}</button>`).join("")}${upgrade.map((m) => `<button role="menuitem">${m} <span>UPGRADE</span></button>`).join("")}</div>
+  <div>${["Summary", "Code", "Design", "Research", "Get Inspired", "Think Deeply", "Learn Gently"].map((c) => `<button class="chip">${c}</button>`).join("")}</div>
+  <button aria-label="Stop generating" hidden>Stop</button></main>
+  <script>
+  let current = ${JSON.stringify(GEMMA_FREE[0])};
+  const ta = document.querySelector('#composer textarea'), send = document.getElementById('send'),
+    trigger = document.getElementById('trigger'), menu = document.getElementById('menu');
+  const sync = () => { send.disabled = !ta.value.trim() };
+  ta.addEventListener('input', sync); setInterval(sync, 50);
+  ${hydrationWipe ? `let wiped = false; ta.addEventListener('input', () => {
+    if (!wiped && ta.value) { wiped = true; setTimeout(() => { ta.value = ''; sync(); }, 120); } });` : ""}
+  trigger.onclick = () => { menu.hidden = !menu.hidden; trigger.setAttribute('aria-expanded', String(!menu.hidden)); };
+  [...menu.children].forEach((b) => b.onclick = () => {
+    current = b.textContent.replace('UPGRADE', '').trim(); trigger.textContent = current;
+    menu.hidden = true; trigger.setAttribute('aria-expanded', 'false'); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { menu.hidden = true; trigger.setAttribute('aria-expanded', 'false'); } });
+  const fresh = () => { document.getElementById('answers').replaceChildren(); ta.value = ''; sync(); };
+  document.querySelector('[aria-label="Start a new chat from the sidebar"]').onclick = fresh;
+  document.getElementById('alt-new').onclick = fresh;
+  document.querySelectorAll('.chip').forEach((c) => c.onclick = () => window.recordClick?.(c.textContent));
+  document.getElementById('search-pro').onclick = () => window.recordClick?.('Search Pro');
+  document.querySelector('[aria-label="Add files"]').onclick = () => window.recordClick?.('Add files');
+  send.onclick = () => { if (send.disabled) return;
+    window.recordSubmit?.({ model: current, prompt: ta.value }); ta.value = ''; sync();
+    const stop = document.querySelector('[aria-label^="Stop"]'); stop.hidden = false;
+    const a = document.createElement('div'); a.className = 'chat-markdown bg-transparent text-foreground'; a.textContent = 'par';
+    document.getElementById('answers').append(a);
+    setTimeout(() => { a.textContent = 'OK'; stop.hidden = true; }, 350); };
+  </script>` })
+  })
+  const page = await context.newPage()
+  await page.goto(gemma.url)
+  return { context, page, submissions, clicks }
+}
+test("gemma parity: production map, 6 models x 3 rounds plus keyed continuation, UPGRADE excluded", async () => {
+  const { context, submissions, clicks } = await gemmaParityFixture()
+  const runtime = new BrowserRuntime("gemma", { timeoutMs: 20000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    // Clickable UPGRADE-badged items are never advertised as usable.
+    assert.deepEqual([...listed.values()].map((m) => m.name), GEMMA_FREE)
+    const byName = Object.fromEntries([...listed.values()].map((m) => [m.name, m.id]))
+    for (let round = 1; round <= 3; round++) {
+      const before = submissions.length
+      const results = await Promise.all(GEMMA_FREE.map((name) =>
+        runtime.chatTurn(profile, { model: byName[name], max_tokens: 16, messages: [{ role: "user", content: "hi" }] })))
+      assert.deepEqual(results.map((r) => r.text), Array(6).fill("OK"), `round ${round}`)
+      assert.equal(submissions.length - before, 6, `round ${round} dispatched`)
+      assert.deepEqual(submissions.slice(before).map((s) => s.model).sort(), [...GEMMA_FREE].sort())
+    }
+    const first = await runtime.chatTurn(profile, { model: byName[GEMMA_FREE[2]], messages: [{ role: "user", content: "remember ORCHID" }] }, undefined, { key: "agent-1" })
+    const second = await runtime.chatTurn(profile, { model: byName[GEMMA_FREE[2]], conversation_id: first.conversationId,
+      messages: [{ role: "user", content: "remember ORCHID" }, { role: "assistant", content: first.text }, { role: "user", content: "what word?" }] })
+    assert.equal(second.conversationId, first.conversationId)
+    assert.equal(submissions.length, 20)
+    assert.deepEqual(clicks, [], "chips, Search Pro and Add files are never clicked")
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+test("gemma parity: decoy menu button and decoy textarea never shadow composer or picker", async () => {
+  const { context, page, submissions } = await gemmaParityFixture({ decoys: true })
+  const gemma = siteById("gemma")
+  try {
+    const models = await discoverModels(page, gemma, gemma.selectors)
+    assert.deepEqual([...models.values()].map((m) => m.name), GEMMA_FREE)
+    await selectModel(page, gemma.selectors, [...models.values()][2])
+    assert.equal(await sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 8000, expectedModel: [...models.values()][2] }), "OK")
+    assert.deepEqual(submissions.map((s) => s.model), [GEMMA_FREE[2]])
+  } finally { await context.close() }
+})
+test("gemma parity: hydration wiping the first fill is refilled pre-submit, exactly one dispatch", async () => {
+  const { context, page, submissions } = await gemmaParityFixture({ hydrationWipe: true })
+  const gemma = siteById("gemma")
+  try {
+    assert.equal(await sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 8000 }), "OK")
+    assert.equal(submissions.length, 1)
+    assert.equal(submissions[0].prompt, "hi")
+  } finally { await context.close() }
+})
+test("gemma parity: hidden sidebar resolves the second New Chat control without a home reload", async () => {
+  const { context, page, submissions } = await gemmaParityFixture({ sidebarHidden: true })
+  const gemma = siteById("gemma")
+  try {
+    assert.equal(await sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 8000 }), "OK")
+    await page.evaluate(() => { window.__parityMarker = 1 })
+    await freshChat(page, gemma, gemma.selectors)
+    assert.equal(await page.evaluate(() => window.__parityMarker), 1, "alt New Chat used, no reload")
+    assert.equal(await page.locator(gemma.selectors.assistant).filter({ visible: true }).count(), 0)
+    assert.equal(submissions.length, 1)
+  } finally { await context.close() }
+})
 test("old answer must be cleared by new-chat control before sending", async () => {
   const { context, page, submissions } = await fixture()
   try {
