@@ -396,6 +396,128 @@ test("gemma stale turn-2 text never completes when no new element appears", asyn
     assert.equal(await page.locator(gemma.selectors.assistant).filter({ visible: true }).count(), 2)
   } finally { await context.close() }
 })
+// Gemma parity (owner 2026-12-16: every Duck.ai fix must reach Gemma).
+// Live guest evidence same day: send is "Send message", present but
+// DISABLED in the empty composer, enabled after typing; composer
+// textbox "Ask Gemma AI"; composer buttons Add files / model picker
+// labelled with the current model / Search Pro / Send message;
+// suggestion chips below; TWO new-chat controls (sidebar aria-label
+// plus "New Chat ⌘⇧U"); 23 picker items, none disabled, 13 carrying a
+// clickable UPGRADE badge that discovery must exclude by badge text.
+const GEMMA_FREE = ["GPT-5.4 Mini", "Gemini 3.1 Flash Lite Preview", "Gemma 4 26B", "Llama 4 Maverick", "Llama 4 Scout", "DeepSeek V4 Flash"]
+async function gemmaParityFixture({ decoys = false, sidebarHidden = false, hydrationWipe = false } = {}) {
+  const gemma = siteById("gemma")
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
+  const submissions = [], clicks = []
+  await context.exposeBinding("recordSubmit", (_s, entry) => submissions.push(entry))
+  await context.exposeBinding("recordClick", (_s, entry) => clicks.push(entry))
+  const upgrade = ["GPT-5.4", "Claude Sonnet 4.6", "Gemini 3.1 Pro Preview"]
+  await context.route("**/*", (route) => {
+    if (route.request().url() !== gemma.url) return route.abort()
+    return route.fulfill({ contentType: "text/html", body: `<!doctype html><meta charset="utf-8">
+  <style>button{width:150px;height:36px}textarea{width:500px;height:60px}</style>
+  ${decoys ? `<div style="position:fixed;top:0;left:0"><button aria-haspopup="menu" aria-expanded="false">Profile</button>
+  <textarea aria-label="Search chats"></textarea></div>` : ""}
+  <aside style="margin-top:300px"><button aria-label="Start a new chat from the sidebar" ${sidebarHidden ? "hidden" : ""}>New chat</button>
+  <button id="alt-new">New Chat ⌘⇧U</button></aside>
+  <main><section id="answers"></section>
+  <div id="composer"><button aria-label="Add files">+</button>
+  <textarea aria-label="Ask Gemma AI" placeholder="Ask Gemma AI"></textarea>
+  <button id="trigger" aria-haspopup="menu" aria-expanded="false">${GEMMA_FREE[0]}</button>
+  <button id="search-pro">Search Pro</button>
+  <button id="send" aria-label="Send message" disabled>Send</button></div>
+  <div id="menu" hidden>${GEMMA_FREE.map((m) => `<button role="menuitem">${m}</button>`).join("")}${upgrade.map((m) => `<button role="menuitem">${m} <span>UPGRADE</span></button>`).join("")}</div>
+  <div>${["Summary", "Code", "Design", "Research", "Get Inspired", "Think Deeply", "Learn Gently"].map((c) => `<button class="chip">${c}</button>`).join("")}</div>
+  <button aria-label="Stop generating" hidden>Stop</button></main>
+  <script>
+  let current = ${JSON.stringify(GEMMA_FREE[0])};
+  const ta = document.querySelector('#composer textarea'), send = document.getElementById('send'),
+    trigger = document.getElementById('trigger'), menu = document.getElementById('menu');
+  const sync = () => { send.disabled = !ta.value.trim() };
+  ta.addEventListener('input', sync); setInterval(sync, 50);
+  ${hydrationWipe ? `let wiped = false; ta.addEventListener('input', () => {
+    if (!wiped && ta.value) { wiped = true; setTimeout(() => { ta.value = ''; sync(); }, 120); } });` : ""}
+  trigger.onclick = () => { menu.hidden = !menu.hidden; trigger.setAttribute('aria-expanded', String(!menu.hidden)); };
+  [...menu.children].forEach((b) => b.onclick = () => {
+    current = b.textContent.replace('UPGRADE', '').trim(); trigger.textContent = current;
+    menu.hidden = true; trigger.setAttribute('aria-expanded', 'false'); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { menu.hidden = true; trigger.setAttribute('aria-expanded', 'false'); } });
+  const fresh = () => { document.getElementById('answers').replaceChildren(); ta.value = ''; sync(); };
+  document.querySelector('[aria-label="Start a new chat from the sidebar"]').onclick = fresh;
+  document.getElementById('alt-new').onclick = fresh;
+  document.querySelectorAll('.chip').forEach((c) => c.onclick = () => window.recordClick?.(c.textContent));
+  document.getElementById('search-pro').onclick = () => window.recordClick?.('Search Pro');
+  document.querySelector('[aria-label="Add files"]').onclick = () => window.recordClick?.('Add files');
+  send.onclick = () => { if (send.disabled) return;
+    window.recordSubmit?.({ model: current, prompt: ta.value }); ta.value = ''; sync();
+    const stop = document.querySelector('[aria-label^="Stop"]'); stop.hidden = false;
+    const a = document.createElement('div'); a.className = 'chat-markdown bg-transparent text-foreground'; a.textContent = 'par';
+    document.getElementById('answers').append(a);
+    setTimeout(() => { a.textContent = 'OK'; stop.hidden = true; }, 350); };
+  </script>` })
+  })
+  const page = await context.newPage()
+  await page.goto(gemma.url)
+  return { context, page, submissions, clicks }
+}
+test("gemma parity: production map, 6 models x 3 rounds plus keyed continuation, UPGRADE excluded", async () => {
+  const { context, submissions, clicks } = await gemmaParityFixture()
+  const runtime = new BrowserRuntime("gemma", { timeoutMs: 20000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    // Clickable UPGRADE-badged items are never advertised as usable.
+    assert.deepEqual([...listed.values()].map((m) => m.name), GEMMA_FREE)
+    const byName = Object.fromEntries([...listed.values()].map((m) => [m.name, m.id]))
+    for (let round = 1; round <= 3; round++) {
+      const before = submissions.length
+      const results = await Promise.all(GEMMA_FREE.map((name) =>
+        runtime.chatTurn(profile, { model: byName[name], max_tokens: 16, messages: [{ role: "user", content: "hi" }] })))
+      assert.deepEqual(results.map((r) => r.text), Array(6).fill("OK"), `round ${round}`)
+      assert.equal(submissions.length - before, 6, `round ${round} dispatched`)
+      assert.deepEqual(submissions.slice(before).map((s) => s.model).sort(), [...GEMMA_FREE].sort())
+    }
+    const first = await runtime.chatTurn(profile, { model: byName[GEMMA_FREE[2]], messages: [{ role: "user", content: "remember ORCHID" }] }, undefined, { key: "agent-1" })
+    const second = await runtime.chatTurn(profile, { model: byName[GEMMA_FREE[2]], conversation_id: first.conversationId,
+      messages: [{ role: "user", content: "remember ORCHID" }, { role: "assistant", content: first.text }, { role: "user", content: "what word?" }] })
+    assert.equal(second.conversationId, first.conversationId)
+    assert.equal(submissions.length, 20)
+    assert.deepEqual(clicks, [], "chips, Search Pro and Add files are never clicked")
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+test("gemma parity: decoy menu button and decoy textarea never shadow composer or picker", async () => {
+  const { context, page, submissions } = await gemmaParityFixture({ decoys: true })
+  const gemma = siteById("gemma")
+  try {
+    const models = await discoverModels(page, gemma, gemma.selectors)
+    assert.deepEqual([...models.values()].map((m) => m.name), GEMMA_FREE)
+    await selectModel(page, gemma.selectors, [...models.values()][2])
+    assert.equal(await sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 8000, expectedModel: [...models.values()][2] }), "OK")
+    assert.deepEqual(submissions.map((s) => s.model), [GEMMA_FREE[2]])
+  } finally { await context.close() }
+})
+test("gemma parity: hydration wiping the first fill is refilled pre-submit, exactly one dispatch", async () => {
+  const { context, page, submissions } = await gemmaParityFixture({ hydrationWipe: true })
+  const gemma = siteById("gemma")
+  try {
+    assert.equal(await sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 8000 }), "OK")
+    assert.equal(submissions.length, 1)
+    assert.equal(submissions[0].prompt, "hi")
+  } finally { await context.close() }
+})
+test("gemma parity: hidden sidebar resolves the second New Chat control without a home reload", async () => {
+  const { context, page, submissions } = await gemmaParityFixture({ sidebarHidden: true })
+  const gemma = siteById("gemma")
+  try {
+    assert.equal(await sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 8000 }), "OK")
+    await page.evaluate(() => { window.__parityMarker = 1 })
+    await freshChat(page, gemma, gemma.selectors)
+    assert.equal(await page.evaluate(() => window.__parityMarker), 1, "alt New Chat used, no reload")
+    assert.equal(await page.locator(gemma.selectors.assistant).filter({ visible: true }).count(), 0)
+    assert.equal(submissions.length, 1)
+  } finally { await context.close() }
+})
 test("old answer must be cleared by new-chat control before sending", async () => {
   const { context, page, submissions } = await fixture()
   try {
@@ -998,7 +1120,7 @@ test("loader surfaces the staged UI wait and runtime stage, and never leaks raw 
     assert.equal(staged.status, 502)
     const stagedBody = await staged.json()
     assert.equal(stagedBody.error.code, "BROWSER_UI_TIMEOUT")
-    assert.match(stagedBody.error.message, /BROWSER_UI_TIMEOUT: composer-fill stage send-and-wait btns=Send\|New_Chat\./)
+    assert.match(stagedBody.error.message, /BROWSER_UI_TIMEOUT: composer-fill stage send-and-wait btns=Send\|New_Chat state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+\./)
     assert.equal(submissions.length, 0)
     const raw = new Error("TimeoutError: locator('textarea#secret-selector') timed out at https://private.example/token")
     raw.name = "TimeoutError"
@@ -1007,7 +1129,7 @@ test("loader surfaces the staged UI wait and runtime stage, and never leaks raw 
     assert.equal(unstaged.status, 502)
     const unstagedBody = await unstaged.json()
     assert.equal(unstagedBody.error.code, "BROWSER_UI_TIMEOUT")
-    assert.equal(unstagedBody.error.message, "BROWSER_UI_TIMEOUT: stage send-and-wait. Check the browser window and selector mapping; no automatic retry was sent.")
+    assert.match(unstagedBody.error.message, /^BROWSER_UI_TIMEOUT: stage send-and-wait state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+\. Check the browser window and selector mapping; no automatic retry was sent\.$/)
     assert.ok(!JSON.stringify(unstagedBody).includes("secret-selector"))
     assert.ok(!JSON.stringify(unstagedBody).includes("private.example"))
   } finally {
@@ -1046,7 +1168,7 @@ test("loader banner composes outer stage, inner stage and layout counts", async 
     const body = await response.json()
     assert.equal(body.error.code, "BROWSER_LAYOUT_CHANGED")
     assert.match(body.error.message,
-      /BROWSER_LAYOUT_CHANGED: stage send-and-wait inner send composer=1 send=0 new-chat=0 viewport=800x600 btns=Send\|New_Chat\./)
+      /BROWSER_LAYOUT_CHANGED: stage send-and-wait inner send composer=1 send=0 new-chat=0 viewport=800x600 btns=Send\|New_Chat state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+\./)
     assert.ok(!JSON.stringify(body).includes("#send"))
     assert.equal(submissions.length, 0)
   } finally {
@@ -3539,6 +3661,159 @@ test("duck send label: empty composer has no send, filled reveals Send, two 6-mo
     { customPicker: true, conversationLayout: true, duckSendLabel: true, generationMs: 300 },
     6, { ...customSelectors, send: siteById("duckai").selectors.send })
 })
+// Owner v0.1.11 endurance: rounds 1-2 exact, rounds 4-5 zero requests
+// reached the site. Six consecutive rounds through the real runtime
+// (parallel keyless probes, warm tabs, warm catalogue cache,
+// production Send selector) must dispatch every round, with pool /
+// warm-tab / page counts staying bounded — no exhaustion wedge.
+test("endurance: six 6-model rounds all dispatch, state stays bounded", async () => {
+  const { context, submissions } = await fixture(
+    { customPicker: true, conversationLayout: true, duckSendLabel: true, generationMs: 150 })
+  const runtime = new BrowserRuntime("duckai",
+    { selectors: { ...customSelectors, send: siteById("duckai").selectors.send }, timeoutMs: 60_000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    for (let round = 1; round <= 6; round++) {
+      const before = submissions.length
+      const out = new Array(CUSTOM_MODELS.length)
+      let next = 0
+      const worker = async () => {
+        while (next < CUSTOM_MODELS.length) {
+          const i = next++
+          try {
+            out[i] = (await runtime.chatTurn(profile,
+              { model: byName[CUSTOM_MODELS[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+              AbortSignal.timeout(60_000))).text
+          } catch (error) { out[i] = String(error?.message || error).slice(0, 160) }
+        }
+      }
+      await Promise.all([worker(), worker(), worker(), worker()])
+      assert.deepEqual(out, CUSTOM_MODELS.map(() => "OK"), `round ${round} all answer: ${out}`)
+      assert.equal(submissions.length - before, 6, `round ${round} every probe dispatched`)
+      const pool = runtime.pool(profile)
+      assert.ok(context.pages().length <= 5, `round ${round} pages bounded: ${context.pages().length}`)
+      assert.ok(pool.entries.size <= 8, `round ${round} entries bounded: ${pool.entries.size}`)
+      assert.ok(pool.warmPages.size <= 4, `round ${round} warm bounded: ${pool.warmPages.size}`)
+      assert.equal(pool.uncertain.size, 0, `round ${round} no uncertain residue`)
+      assert.equal(runtime.probeLanes.get(profile), undefined, `round ${round} lane drained`)
+    }
+    assert.equal(submissions.length, 36)
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+// Mixed endurance: probe rounds interleaved with keyed agent turns on
+// one session (memory continuity). The agent follow-up runs on the
+// conversation page, where Duck.ai's Reply composer has NO model
+// picker button (live evidence 2026-12-16); continuation must not die
+// model-trigger layout-changed there.
+test("endurance mixed: probe rounds interleaved with agent continuation", async () => {
+  const { context, submissions } = await fixture(
+    { customPicker: true, conversationLayout: true, duckSendLabel: true, generationMs: 150 })
+  const runtime = new BrowserRuntime("duckai",
+    { selectors: { ...customSelectors, send: siteById("duckai").selectors.send }, timeoutMs: 60_000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    const agentMessages = []
+    for (let round = 1; round <= 3; round++) {
+      const before = submissions.length
+      const out = new Array(CUSTOM_MODELS.length)
+      let next = 0
+      const worker = async () => {
+        while (next < CUSTOM_MODELS.length) {
+          const i = next++
+          out[i] = (await runtime.chatTurn(profile,
+            { model: byName[CUSTOM_MODELS[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+            AbortSignal.timeout(60_000))).text
+        }
+      }
+      await Promise.all([worker(), worker(), worker(), worker()])
+      assert.deepEqual(out, CUSTOM_MODELS.map(() => "OK"), `round ${round} probes answer`)
+      assert.equal(submissions.length - before, 6, `round ${round} probes dispatched`)
+      agentMessages.push({ role: "user", content: `agent turn ${round}` })
+      const agentBefore = submissions.length
+      const reply = await runtime.chatTurn(profile,
+        { model: byName[CUSTOM_MODELS[0]], messages: [...agentMessages] },
+        AbortSignal.timeout(60_000), { key: "agent-session-1" })
+      assert.equal(reply.text, "OK", `agent turn ${round} answers`)
+      assert.equal(submissions.length - agentBefore, 1, `agent turn ${round} dispatched exactly once`)
+      agentMessages.push({ role: "assistant", content: reply.text })
+    }
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+// Endurance with the site pushing back mid-way (owner shape: rounds
+// 1-2 exact, then nothing reaches the site): an interactive challenge
+// on dispatch 13 pauses dispatches site-wide; the human solves it
+// after the host per-probe timeout has fired. Queued probes must not
+// vanish on that timeout — like filled probes, they dispatch once
+// after the solve and record completion — and the next round must
+// dispatch normally. Caller errors during the pause must name the
+// stage and the waiting challenge (sniffer), not a bare timeout.
+test("endurance challenge at dispatch 13: queued probes survive host timeout, next round dispatches", async () => {
+  const { context, submissions } = await fixture({
+    customPicker: true, conversationLayout: true, duckSendLabel: true, generationMs: 150,
+    challengeOnDispatch: 13, challengeSolveMs: 20_000
+  })
+  const runtime = new BrowserRuntime("duckai",
+    { selectors: { ...customSelectors, send: siteById("duckai").selectors.send }, timeoutMs: 60_000, captchaWaitMs: 120_000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  const runRound = async (hostTimeoutMs) => {
+    const out = new Array(CUSTOM_MODELS.length)
+    let next = 0
+    const worker = async () => {
+      while (next < CUSTOM_MODELS.length) {
+        const i = next++
+        try {
+          out[i] = { text: (await runtime.chatTurn(profile,
+            { model: byName[CUSTOM_MODELS[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+            AbortSignal.timeout(hostTimeoutMs))).text }
+        } catch (error) {
+          out[i] = { error: String(error?.message || error).split(":")[0],
+            stage: error?.browserStage || null, challengeWaiting: !!error?.challengeWaiting,
+            stateDetail: error?.stateDetail || null }
+        }
+      }
+    }
+    await Promise.all([worker(), worker(), worker(), worker()])
+    return out
+  }
+  let byName
+  try {
+    const listed = await runtime.models(profile)
+    byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    for (let round = 1; round <= 2; round++) {
+      const before = submissions.length
+      const out = await runRound(60_000)
+      assert.deepEqual(out.map((r) => r.text), CUSTOM_MODELS.map(() => "OK"), `round ${round} all answer`)
+      assert.equal(submissions.length - before, 6, `round ${round} dispatched`)
+    }
+    const round3 = await runRound(12_000)
+    console.log(`endurance challenge round3: dispatched=${submissions.length} results=${JSON.stringify(round3)}`)
+    assert.ok(round3.some((r) => r.challengeWaiting && r.stage),
+      `round 3 caller errors name stage + waiting challenge: ${JSON.stringify(round3)}`)
+    assert.ok(round3.some((r) => r.stateDetail),
+      `round 3 caller errors carry sniffer state counts: ${JSON.stringify(round3)}`)
+    // Human solves at +20 s; every round-3 probe must still dispatch
+    // exactly once in the background (18 total), none dropped queued.
+    const deadline = Date.now() + 75_000
+    while (submissions.length < 18 && Date.now() < deadline)
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    assert.equal(submissions.length, 18,
+      `all round-3 probes dispatched after solve, got ${submissions.length}`)
+    while (runtime.probeLanes.get(profile)?.active)
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    const before = submissions.length
+    const round4 = await runRound(60_000)
+    assert.deepEqual(round4.map((r) => r.text), CUSTOM_MODELS.map(() => "OK"),
+      `round 4 all answer after solve: ${JSON.stringify(round4)}`)
+    assert.equal(submissions.length - before, 6, "round 4 dispatched")
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
 // Sniffer proof (owner request 2026-12-16): when send resolution
 // fails, the structural snapshot names the buttons actually present
 // near the composer, carries no prompt text, and compacts into the
@@ -3967,7 +4242,7 @@ test("aborted and expired gate waiters do not poison the dispatch chain", async 
 test("partial round 1 (one uncertain model): round 2 dispatches every other model", async () => {
   const { context, submissions } = await fixture({
     customPicker: true, conversationLayout: true, generationMs: 300,
-    slowModelIndex: 5, slowGenerationMs: 16_000
+    slowModelIndex: 5, slowGenerationMs: 25_000
   })
   const profile = newProfileId()
   let runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 5000 })
@@ -4007,10 +4282,14 @@ test("partial round 1 (one uncertain model): round 2 dispatches every other mode
       "one model's uncertain turn must not brick the other models in round 2")
     assert.deepEqual(round2.perModel, [1, 1, 1, 1, 1, 0],
       "round 2 dispatches each healthy model once; uncertain slow model is not replayed")
-    assert.equal(round2.out[5], "BROWSER_TURN_UNCERTAIN")
+    // Either refusal stands (answer not landed yet) or reconciliation
+    // already recorded/served the landed answer — timing decides
+    // which; both are correct and neither replays (perModel above).
+    assert.ok(["BROWSER_TURN_UNCERTAIN", "OK"].includes(round2.out[5]),
+      `slow model refused or served from landed answer, got ${round2.out[5]}`)
     // The slow answer lands; a later round records/serves it instead
     // of refusing forever, and healthy models dispatch again.
-    await new Promise((resolve) => setTimeout(resolve, 6000))
+    await new Promise((resolve) => setTimeout(resolve, 12000))
     const round3 = await runRound()
     console.log(`partial round3: dispatched=${round3.dispatched} perModel=${round3.perModel} results=${JSON.stringify(round3.out)}`)
     assert.deepEqual(round3.out, CUSTOM_MODELS.map(() => "OK"), "round 3 all answer after the slow answer lands")

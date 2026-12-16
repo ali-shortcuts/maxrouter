@@ -17,6 +17,20 @@ import { profileRoot } from "./profiles.mjs"
 // Never page text, prompt text, composer value, URLs, chat IDs,
 // profile IDs, cookies or tokens. See docs/DIAGNOSTICS.md.
 export const DIAGNOSTICS_MAX_ENTRIES = 50
+// Runtime state counts (queue/lane/gate/pool sizes) are the evidence
+// that names an exhaustion wedge — a probe queued behind a challenge
+// gate or a full lane never reaches a page, so it has no structural
+// snapshot. Numeric counts only, fixed keys; anything else dropped.
+const STATE_KEYS = ["laneActive", "laneWaiters", "gatePages", "entries", "warmPages", "uncertain", "pages", "queueDepth"]
+export function sanitizedStateCounts(state) {
+  if (!state || typeof state !== "object") return null
+  const counts = {}
+  for (const key of STATE_KEYS) {
+    const value = state[key]
+    if (Number.isFinite(value) && value >= 0) counts[key] = Math.min(100_000, Math.round(value))
+  }
+  return Object.keys(counts).length ? counts : null
+}
 export function diagnosticsLogPath(siteId, { root = profileRoot() } = {}) {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(String(siteId || ""))) throw new Error("INVALID_DIAGNOSTICS_SITE")
   return join(root, "diagnostics", `${siteId}.jsonl`)
@@ -28,6 +42,7 @@ export async function appendDiagnosticsLog(siteId, snapshot, { root, maxEntries 
     stage: snapshot?.stage ?? null, code: snapshot?.code ?? null,
     viewport: snapshot?.viewport ?? null, counts: snapshot?.counts ?? {},
     challenge: snapshot?.challenge ?? null,
+    state: sanitizedStateCounts(snapshot?.state),
     composer: snapshot?.composer ?? null, buttons: snapshot?.buttons ?? []
   })
   await mkdir(join(path, ".."), { recursive: true, mode: 0o700 })
