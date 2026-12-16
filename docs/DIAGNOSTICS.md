@@ -6,6 +6,13 @@ website UI looked like at the failure — and appends it to a local
 diagnostics log. Send that one file instead of screenshots; the next
 fix then reads evidence instead of guessing.
 
+Failures that never reach a page are recorded too: a model-test probe
+queued behind a waiting CAPTCHA/bot challenge, a full probe lane, an
+uncertain turn, a rate limit, or a host timeout during any of those.
+Those entries carry the runtime stage (for example `probe-lane-wait`
+or `send-and-wait`), whether a challenge was waiting for the human,
+and sanitized state counts (below) instead of a bare timeout.
+
 ## Location
 
 ```text
@@ -34,6 +41,9 @@ no log file means no such failure has been recorded yet.
   `aria-label`, `type`, `data-testid`, disabled state, pixel size,
   and position bucket relative to the composer
   (`left`/`right`/`center`/`above`/`below`).
+- Runtime state counts: active/waiting probe-lane slots, challenge
+  gate pages, conversation entries, warm probe tabs, uncertain
+  turns, open tabs, serial queue depth. Numbers only.
 
 A compact form also rides the host error banner, for example:
 
@@ -43,7 +53,18 @@ send=0 new-chat=1 model-trigger=1 viewport=1280x585 btns=Tools|Send
 ```
 
 `btns=` lists the button labels actually found near the composer, so
-a stale send selector names itself in the banner.
+a stale send selector names itself in the banner. A queued/gated
+failure instead rides the banner as, for example:
+
+```text
+BROWSER_CAPTCHA_REQUIRED: stage probe-lane-wait challenge-waiting
+state=lane4/2,gate1,entries8,warm4,uncertain1,pages5
+```
+
+That reads as: four probe slots busy, two probes queued, one tab
+waiting on a human-solved challenge — solve it in the open plugin
+browser window and the queued probes dispatch; nothing is solved or
+bypassed automatically.
 
 ## Privacy bounds
 

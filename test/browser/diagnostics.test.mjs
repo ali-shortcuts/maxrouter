@@ -37,3 +37,19 @@ test("diagnostics log path rejects unsafe site ids", () => {
   expect(() => diagnosticsLogPath("../escape")).toThrow("INVALID_DIAGNOSTICS_SITE")
   expect(() => diagnosticsLogPath("")).toThrow("INVALID_DIAGNOSTICS_SITE")
 })
+
+test("diagnostics log keeps sanitized runtime state counts, drops the rest", async () => {
+  const root = await mkdtemp(join(tmpdir(), "oma-diagnostics-state-"))
+  try {
+    const path = await appendDiagnosticsLog("duckai", {
+      stage: "probe-lane-wait", code: "BROWSER_CANCELLED", challenge: true,
+      state: { laneActive: 4, laneWaiters: 2, gatePages: 1, entries: 8, warmPages: 4,
+        uncertain: 1, pages: 5, queueDepth: 0, profile: "SECRET-PROFILE", laneActiveNote: "x" }
+    }, { root })
+    const entry = JSON.parse((await readFile(path, "utf8")).trim())
+    expect(entry.stage).toBe("probe-lane-wait")
+    expect(entry.state).toEqual({ laneActive: 4, laneWaiters: 2, gatePages: 1, entries: 8,
+      warmPages: 4, uncertain: 1, pages: 5, queueDepth: 0 })
+    expect(JSON.stringify(entry)).not.toContain("SECRET-PROFILE")
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
