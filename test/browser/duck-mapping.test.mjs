@@ -18,7 +18,7 @@ describe("duckai map is complete from live DOM evidence", () => {
     expect(duck.url).toBe("https://duck.ai/")
     expect(duck.anonymous).toBe(true)
     expect(duck.selectors.composer).toBe('textarea[name="user-prompt"]')
-    expect(duck.selectors.send).toBe('button[type="submit"][aria-label="Ask"]')
+    expect(duck.selectors.send).toBe('button[aria-label="Send"]')
     expect(duck.selectors.newChat).toBe('button:has-text("New Chat")')
     expect(duck.selectors.busy).toBe('button[aria-label="Stop generating"]')
     expect(duck.selectors.assistant).toBe('h3[data-response-heading="active"] ~ div div.space-y-4.whitespace-normal')

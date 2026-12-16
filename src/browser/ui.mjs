@@ -39,6 +39,156 @@ export async function attachLayoutDiagnostics(error, page, selectors) {
     parts.push(`viewport=${Math.round(viewport.width)}x${Math.round(viewport.height)}`)
   if (parts.length)
     Object.defineProperties(error, { layoutDetail: { value: parts.join(" "), configurable: true } })
+  // Deep sniffer snapshot alongside the counts: which buttons actually
+  // sit near the composer, with what labels — the evidence that names
+  // a stale send selector instead of another guess (owner v0.1.10).
+  await attachSnifferDiagnostics(error, page, selectors).catch(() => {})
+  return error
+}
+// Structural error sniffer (owner request 2026-12-16: "put a powerful
+// error listener in the plugin that detects exactly what the site is
+// doing when errors occur"). On a layout/send/dispatch failure this
+// captures a SANITIZED structural snapshot of the composer area so the
+// next failure is read directly instead of guessed from screenshots:
+// for each button near the composer its role, aria-label, type,
+// data-testid, disabled state, size and position bucket; composer
+// tag/name/placeholder-presence; per-selector visible counts; viewport;
+// stage; challenge/busy/error presence. NEVER page text, prompt text,
+// composer value, placeholder value, URLs or chat IDs. Labels/testids
+// pass a strict token allowlist (UI control names like "Send"/"Tools"
+// only); anything else becomes null. A compact form rides the host
+// banner; the full snapshot is appended by the runtime to a bounded
+// local diagnostics log the owner can send as one file.
+const SNIFFER_TOKEN = /^[A-Za-z0-9][A-Za-z0-9 _.\-:/]{0,39}$/
+function snifferToken(value) {
+  if (typeof value !== "string") return null
+  const trimmed = value.trim().replace(/\s+/g, " ")
+  return SNIFFER_TOKEN.test(trimmed) ? trimmed : null
+}
+export async function captureStructuralSnapshot(page, selectors, { stage = null, code = null } = {}) {
+  const count = async (selector) => {
+    if (!selector) return null
+    try { return await page.locator(selector).filter({ visible: true }).count() } catch { return null }
+  }
+  const counts = {}
+  for (const [label, selector] of [["composer", selectors?.composer], ["send", selectors?.send],
+    ["newChat", selectors?.newChat], ["modelTrigger", selectors?.modelTrigger],
+    ["assistant", selectors?.assistant], ["busy", selectors?.busy], ["error", selectors?.error]]) {
+    const value = await count(selector)
+    if (value !== null) counts[label] = value
+  }
+  let viewport = null
+  try { viewport = page.viewportSize?.() } catch { viewport = null }
+  if (!viewport) {
+    try { viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight })) } catch { viewport = null }
+  }
+  let structure = null
+  try {
+    structure = await page.evaluate((composerSelector) => {
+      const visible = (node) => {
+        const rect = node.getBoundingClientRect()
+        if (rect.width <= 0 || rect.height <= 0) return false
+        const style = getComputedStyle(node)
+        return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) !== 0
+      }
+      const composer = composerSelector
+        ? [...document.querySelectorAll(composerSelector)].find(visible) || null : null
+      const cRect = composer?.getBoundingClientRect()
+      const center = cRect ? { x: cRect.left + cRect.width / 2, y: cRect.top + cRect.height / 2 } : null
+      const buttons = [...document.querySelectorAll('button, input[type="submit"], [role="button"]')]
+        .filter(visible)
+        .map((node) => {
+          const rect = node.getBoundingClientRect()
+          const dx = center ? (rect.left + rect.width / 2) - center.x : 0
+          const dy = center ? (rect.top + rect.height / 2) - center.y : 0
+          // Accessible-name fallback: short visible text of a button
+          // in the composer neighbourhood only (Tools/Fast/model
+          // trigger). Far buttons (sidebar chat titles) never
+          // contribute text; the Node-side token allowlist still
+          // applies to whatever is captured here.
+          const nearComposer = center && Math.abs(dy) <= 120 && Math.abs(dx) < 700
+          const textLabel = nearComposer ? (node.innerText || "").trim().replace(/\s+/g, " ") : ""
+          return {
+            role: node.getAttribute("role") || (node.tagName === "BUTTON" || node.tagName === "INPUT" ? "button" : null),
+            label: (node.getAttribute("aria-label") || (textLabel.length <= 24 ? textLabel : "")).slice(0, 80) || null,
+            type: node.getAttribute("type") || node.type || null,
+            testid: (node.getAttribute("data-testid") || "").slice(0, 80) || null,
+            disabled: node.matches(":disabled") || node.getAttribute("aria-disabled") === "true",
+            w: Math.round(rect.width), h: Math.round(rect.height),
+            pos: !center ? "unknown"
+              : Math.abs(dy) <= 80 ? (dx < -40 ? "left" : dx > 40 ? "right" : "center")
+              : dy < 0 ? "above" : "below",
+            dist: Math.round(Math.hypot(dx, dy))
+          }
+        })
+        .sort((a, b) => a.dist - b.dist)
+        .slice(0, 16)
+        .map(({ dist, ...rest }) => rest)
+      return {
+        composer: composer ? {
+          tag: composer.tagName.toLowerCase(),
+          name: (composer.getAttribute("name") || "").slice(0, 80) || null,
+          placeholderPresent: composer.hasAttribute("placeholder"),
+          editable: !composer.matches(":disabled") && composer.readOnly !== true
+        } : null,
+        buttons
+      }
+    }, selectors?.composer || null)
+  } catch { structure = null }
+  return {
+    stage, code,
+    viewport: viewport && Number.isFinite(viewport.width)
+      ? { width: Math.round(viewport.width), height: Math.round(viewport.height) } : null,
+    counts,
+    challenge: await hasVisibleChallenge(page).catch(() => null),
+    composer: structure?.composer ? {
+      tag: snifferToken(structure.composer.tag),
+      name: snifferToken(structure.composer.name),
+      placeholderPresent: structure.composer.placeholderPresent === true,
+      editable: structure.composer.editable === true
+    } : null,
+    buttons: (structure?.buttons || []).map((button) => ({
+      role: snifferToken(button.role),
+      label: snifferToken(button.label),
+      type: snifferToken(button.type),
+      testid: snifferToken(button.testid),
+      disabled: button.disabled === true,
+      w: Number.isFinite(button.w) ? button.w : null,
+      h: Number.isFinite(button.h) ? button.h : null,
+      pos: snifferToken(button.pos)
+    }))
+  }
+}
+// Compact banner form: the send-candidate labels actually found near
+// the composer, e.g. btns=Tools|Send. Allowlisted tokens only, bounded.
+export function compactSnifferDetail(snapshot) {
+  const labels = []
+  for (const button of snapshot?.buttons || []) {
+    if (!button.label) continue
+    const token = button.label.replace(/ /g, "_")
+    if (!labels.includes(token)) labels.push(token)
+    if (labels.length >= 6) break
+  }
+  if (!labels.length) return null
+  const detail = `btns=${labels.join("|")}`
+  return detail.length <= 140 ? detail : detail.slice(0, 140)
+}
+const SNIFFER_CODES = /^BROWSER_(LAYOUT_CHANGED|SEND_DISABLED|SEND_NOT_DISPATCHED|UI_TIMEOUT|RESPONSE_TIMEOUT|CONTROL_OBSTRUCTED|CHAT_NOT_EMPTY|SITE_ERROR)/
+// Attach the sniffer snapshot to a failure. Layout errors always get
+// one (attachLayoutDiagnostics below); send/dispatch failures get one
+// through this entry. Fail-soft: diagnostics never replace the error.
+export async function attachSnifferDiagnostics(error, page, selectors, { stage = null } = {}) {
+  if (!(error instanceof Error) || !Object.isExtensible(error) || error.snifferSnapshot) return error
+  const code = String(error.message || "").split(":", 1)[0]
+  if (!SNIFFER_CODES.test(code)) return error
+  try {
+    const snapshot = await captureStructuralSnapshot(page, selectors, { stage: stage || error.innerStage || null, code })
+    const detail = compactSnifferDetail(snapshot)
+    Object.defineProperties(error, {
+      snifferSnapshot: { value: snapshot, configurable: true },
+      ...(detail ? { snifferDetail: { value: detail, configurable: true } } : {})
+    })
+  } catch { /* diagnostics are best-effort */ }
   return error
 }
 export async function uniqueVisible(page, selector, { settleMs = 2000, stage = "control", signal } = {}) {
@@ -688,6 +838,104 @@ export async function assertAnswerHistory(page, selectors, hashes, { additional 
     if (hash !== hashes[index]) throw new Error("BROWSER_CONVERSATION_CONFLICT")
   }
 }
+// Send resolution must not depend on one exact aria-label: Duck.ai's
+// arrow is named "Send", the stale map said "Ask", and the empty
+// composer has no send button at all (live evidence 2026-12-16;
+// owner v0.1.10 banner send=0 with the arrow visible). Ordered
+// candidate tiers, all bounded to the composer neighbourhood (same
+// form, shared container, or close geometry) so Tools/attach/model
+// picker/voice controls can never be clicked:
+//   0 map selector match
+//   1 aria-label "Send"
+//   2 aria-label "Ask" / "Send message" / "Submit" / "Send prompt"
+//   3 submit-typed control of the composer's own form
+//   4 submit-typed control near the composer
+// Exactly one usable candidate in the best tier wins (enabled
+// preferred; a lone disabled candidate is returned so the caller
+// fails precise BROWSER_SEND_DISABLED; clear area dominance wins
+// among duplicates). Equally usable duplicates fail closed ambiguous
+// after the settle window, with the sniffer snapshot attached by the
+// runtime. Never a guessed click.
+export async function resolveSendControl(page, selectors, { settleMs = 5000, signal } = {}) {
+  const deadline = Date.now() + settleMs
+  let ambiguous = false
+  for (;;) {
+    signal?.throwIfAborted()
+    const token = `send-${Date.now()}-${Math.floor(Math.random() * 1e9)}`
+    const candidates = await page.evaluate(({ composerSelector, sendSelector, excludeSelectors, token }) => {
+      for (const stale of document.querySelectorAll("[data-multiverse-send]"))
+        stale.removeAttribute("data-multiverse-send")
+      const visible = (node) => {
+        const rect = node.getBoundingClientRect()
+        if (rect.width <= 0 || rect.height <= 0) return false
+        const style = getComputedStyle(node)
+        return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) !== 0
+      }
+      const composer = composerSelector
+        ? [...document.querySelectorAll(composerSelector)].find(visible) || null : null
+      const cRect = composer?.getBoundingClientRect()
+      const near = (node, rect) => {
+        if (!composer || !cRect) return false
+        if (composer.form && node.form === composer.form) return true
+        let ancestor = composer.parentElement
+        for (let depth = 0; ancestor && depth < 5; depth++, ancestor = ancestor.parentElement)
+          if (ancestor.contains(node)) return true
+        const dx = (rect.left + rect.width / 2) - (cRect.left + cRect.width / 2)
+        const dy = (rect.top + rect.height / 2) - (cRect.top + cRect.height / 2)
+        return Math.abs(dx) < 700 && Math.abs(dy) < 220
+      }
+      const found = []
+      const nodes = [...document.querySelectorAll('button, input[type="submit"], [role="button"]')]
+      nodes.forEach((node, index) => {
+        if (!visible(node)) return
+        if (excludeSelectors.some((selector) => { try { return node.matches(selector) } catch { return false } })) return
+        const rect = node.getBoundingClientRect()
+        const ix = Math.max(0, Math.min(rect.right, innerWidth) - Math.max(rect.left, 0))
+        const iy = Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0))
+        const label = (node.getAttribute("aria-label") || "").trim().toLowerCase()
+        const submitTyped = node.type === "submit"
+        let tier = null
+        try { if (sendSelector && node.matches(sendSelector)) tier = 0 } catch { /* reviewed map only */ }
+        if (tier === null && label === "send") tier = 1
+        if (tier === null && ["ask", "send message", "submit", "send prompt"].includes(label)) tier = 2
+        if (tier === null && submitTyped && composer?.form && node.form === composer.form) tier = 3
+        if (tier === null && submitTyped) tier = 4
+        if (tier === null) return
+        if (!near(node, rect)) return
+        node.setAttribute("data-multiverse-send", `${token}-${index}`)
+        found.push({
+          index, tier,
+          disabled: node.matches(":disabled") || node.getAttribute("aria-disabled") === "true",
+          area: ix * iy
+        })
+      })
+      return found
+    }, {
+      composerSelector: selectors?.composer || null,
+      sendSelector: selectors?.send || null,
+      excludeSelectors: [selectors?.modelTrigger, selectors?.newChat, selectors?.busy].filter(Boolean),
+      token
+    }).catch(() => [])
+    const usable = candidates.filter((candidate) => candidate.area > 0)
+    if (usable.length) {
+      const bestTier = Math.min(...usable.map((candidate) => candidate.tier))
+      const tiered = usable.filter((candidate) => candidate.tier === bestTier)
+      const enabled = tiered.filter((candidate) => !candidate.disabled)
+      const pool = enabled.length ? enabled : tiered
+      let winner = null
+      if (pool.length === 1) winner = pool[0]
+      else {
+        const sorted = [...pool].sort((a, b) => b.area - a.area)
+        if (sorted[0].area >= sorted[1].area * 2) winner = sorted[0]
+      }
+      if (winner) return page.locator(`[data-multiverse-send="${token}-${winner.index}"]`)
+      ambiguous = true
+    }
+    if (Date.now() >= deadline)
+      throw layoutError("send", ambiguous ? "send control is duplicated" : "send control is missing")
+    await delay(100, undefined, { signal })
+  }
+}
 export async function sendChat(page, site, selectors, { prompt, signal, timeoutMs = 120_000, abortObserveMs = 15_000, expectedAnswers = 0, expectedAnswerHashes, expectedModel, onSubmit, dispatchAfterTimeoutAbort = false, captchaPause = false, captchaWaitMs = 300_000, onChallenge, beforeSubmit }) {
   // Fresh-start probe dispatch-after-host-timeout (see final gate):
   // preparation ignores a host TIMEOUT abort so the filled probe still
@@ -730,7 +978,7 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   // the composer is non-empty, and duplicated variants resolve to the
   // one usable control. No Send even after fill fails precisely here,
   // pre-submit; the runtime clears our exact-match draft on failure.
-  const send = await usableVisible(page, selectors.send, { stage: "send", settleMs: 5000, signal: prepSignal })
+  const send = await resolveSendControl(page, selectors, { settleMs: 5000, signal: prepSignal })
   // React/debounced composers can enable Send after the input event returns.
   // Only observe that same control; never click a disabled button or retry Send.
   const enabledDeadline = Date.now() + 5000

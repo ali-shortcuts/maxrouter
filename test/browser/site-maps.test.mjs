@@ -3,7 +3,7 @@ import { SITES, siteById, selectorMap, requireChatMapping } from "../../src/brow
 import { BrowserRuntime } from "../../src/browser/runtime.mjs"
 
 const duck = {
-  composer: 'textarea[name="user-prompt"]', send: 'button[type="submit"][aria-label="Ask"]',
+  composer: 'textarea[name="user-prompt"]', send: 'button[aria-label="Send"]',
   newChat: 'button:has-text("New Chat")', busy: 'button[aria-label="Stop generating"]',
   assistant: 'h3[data-response-heading="active"] ~ div div.space-y-4.whitespace-normal',
   error: 'p[role="alert"]',

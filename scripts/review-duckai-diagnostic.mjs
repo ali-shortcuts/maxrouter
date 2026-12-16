@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { mkdirSync, writeFileSync, renameSync } from "node:fs"
 import { pathToFileURL } from "node:url"
 import { siteById, isSitePage } from "../src/browser/sites.mjs"
-import { discoverUIModels, selectModel, uniqueVisible, clickUIControl, hasActiveGeneration } from "../src/browser/ui.mjs"
+import { discoverUIModels, selectModel, uniqueVisible, clickUIControl, hasActiveGeneration, resolveSendControl } from "../src/browser/ui.mjs"
 import { DUCKAI_UI, VERIFIED_USER_MESSAGE } from "./review-duckai-ui.mjs"
 import { observeBrowserNetwork } from "./browser-network-summary.mjs"
 import { messageStructure } from "./review-live-flow.mjs"
@@ -75,7 +75,7 @@ export async function inspectDuckDiagnostic(page, report = { id: "duckai", liveC
   await clickUIControl(input, { timeoutMs: 2000, trial: true })
   signal?.throwIfAborted()
   await input.fill(DUCK_DIAGNOSTIC_PROMPT)
-  const send = await uniqueVisible(page, DUCKAI_UI.send)
+  const send = await resolveSendControl(page, DUCKAI_UI)
   const enabledAt = Date.now() + 2000
   while (!await send.isEnabled() && Date.now() < enabledAt) { signal?.throwIfAborted(); await delay(50) }
   if (!await send.isEnabled() || !isSitePage(site, page.url())) throw new Error("BROWSER_SEND_DISABLED")

@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { siteById, isSitePage } from "../src/browser/sites.mjs"
 import { BrowserRuntime } from "../src/browser/runtime.mjs"
 import { newProfileId } from "../src/browser/profiles.mjs"
-import { uniqueVisible, hasActiveGeneration } from "../src/browser/ui.mjs"
+import { uniqueVisible, hasActiveGeneration, resolveSendControl } from "../src/browser/ui.mjs"
 import { GEMMA_CANDIDATE } from "./review-gemma-bridge.mjs"
 import { DUCKAI_UI, VERIFIED_USER_MESSAGE } from "./review-duckai-ui.mjs"
 
@@ -63,7 +63,7 @@ export async function runLiveFlow(context, id, { preparationOnly = false } = {})
       const input = await uniqueVisible(page, DUCKAI_UI.composer)
       if (!await input.isEditable() || await input.inputValue()) throw new Error("BROWSER_FLOW_NOT_EMPTY_IDLE")
       await input.fill(LIVE_FLOW_PROMPT, { timeout: 5000 })
-      const send = await uniqueVisible(page, DUCKAI_UI.send)
+      const send = await resolveSendControl(page, DUCKAI_UI)
       if (!await send.isEnabled() || !isSitePage(site, page.url())) throw new Error("BROWSER_SEND_DISABLED")
       report.dispatchCount++
       await send.click({ timeout: 5000 })

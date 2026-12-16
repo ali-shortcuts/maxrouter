@@ -46,7 +46,11 @@ function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill
     // frames excluded); the mock models a real interactive challenge.
     evaluate: async (_fn, arg) =>
       typeof arg === "string" && arg.includes("recaptcha") ? Boolean(challengeActive())
-        : { width: 1280, height: 800 },
+        // Send-candidate scan (ui.mjs resolveSendControl): the mock's
+        // one send control is the map-tier candidate.
+        : arg && typeof arg === "object" && arg.token
+          ? [{ index: 0, tier: 0, disabled: false, area: 1000 }]
+          : { width: 1280, height: 800 },
     locator: (selector) => {
       if (selector.includes("recaptcha")) return control({ count: async () =>
         challengeClearAfterMs && Date.now() - startedAt < challengeClearAfterMs
@@ -57,7 +61,7 @@ function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill
         (busyAfterFill && state.filledAt && !state.sentAt) || (busyUntilMs && state.sentAt && Date.now() - state.sentAt < busyUntilMs)
           ? [{ matches: () => false, getAttribute: () => null, parentElement: null, getRootNode: () => ({}) }] : []) })
       if (selector === SELECTORS.composer) return control({ fill: async (text) => { state.composerValue = fillTransform(text); state.filledAt = Date.now() } })
-      if (selector === SELECTORS.send) return control({
+      if (selector === SELECTORS.send || selector.startsWith("[data-multiverse-send=")) return control({
         isEnabled: async () => !sendEnableDelayMs || (state.filledAt && Date.now() - state.filledAt >= sendEnableDelayMs),
         click: async () => { state.sent++; state.sentAt = Date.now(); if (clearOnSend) state.composerValue = ""; state.answers.push(answer) }
       })

@@ -14,7 +14,10 @@ import { newProfileId, profilePath } from "../../src/browser/profiles.mjs"
 import { mkdtemp, rm, realpath, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { clickUIControl, assertReady, freshChat, discoverModels, discoverUIModels, sendChat, selectModel } from "../../src/browser/ui.mjs"
+import { clickUIControl, assertReady, freshChat, discoverModels, discoverUIModels, sendChat, selectModel, attachLayoutDiagnostics, compactSnifferDetail } from "../../src/browser/ui.mjs"
+// Sniffer diagnostics log must never write into the real profile root
+// during fixture runs.
+process.env.MULTIVERSE_BROWSER_DIR ||= join(tmpdir(), "oma-ui-node-diagnostics")
 
 let browser
 before(async () => {
@@ -30,8 +33,8 @@ const selectors = {
   composer: "#prompt", send: "#send", newChat: "#new", assistant: ".answer",
   busy: "#busy", error: "#error", modelSelect: "#models"
 }
-function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, modelCount = 0, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, badgeOnDispatch = 0, slowModelIndex = -1, slowGenerationMs = 0 } = {}) {
-  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways, narrowSend, dupComposer, dupSend, narrowAfterFirstSend, dupNewChat, challengeOnDispatch, challengeSolveMs, badgeAlways, sendNoop, sendDead, badgeOnDispatch, slowModelIndex, slowGenerationMs })
+function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, modelCount = 0, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, badgeOnDispatch = 0, slowModelIndex = -1, slowGenerationMs = 0, duckSendLabel = false } = {}) {
+  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways, narrowSend, dupComposer, dupSend, narrowAfterFirstSend, dupNewChat, challengeOnDispatch, challengeSolveMs, badgeAlways, sendNoop, sendDead, badgeOnDispatch, slowModelIndex, slowGenerationMs, duckSendLabel })
   return `<!doctype html><meta charset="utf-8">
   <button id="new">New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
   <select id="models">${modelCount ? Array.from({ length: modelCount }, (_, i) => `<option value="value-${i}">Fixture model ${i}</option>`).join("") : '<option value="a">Model A</option><option value="b">Model B</option><option value="paid" disabled>Locked model</option>'}</select>
@@ -69,9 +72,11 @@ const customSelectors = {
   modelTrigger: "#trigger", modelOptions: 'button[role="menuitemradio"]', modelIdAttribute: "data-testid"
 }
 const CUSTOM_MODELS = ["Model A", "Model B", "Model C", "Model D", "Model E", "Model F"]
-function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, badgeOnDispatch = 0, slowModelIndex = -1, slowGenerationMs = 0 } = {}) {
+function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, badgeOnDispatch = 0, slowModelIndex = -1, slowGenerationMs = 0, duckSendLabel = false } = {}) {
   return `<!doctype html><meta charset="utf-8">
-  <button id="new" ${newChatHiddenAlways ? "hidden" : ""}>New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
+  <button id="new" ${newChatHiddenAlways ? "hidden" : ""}>New Chat</button><textarea id="prompt"></textarea>${duckSendLabel
+    ? '<button id="tools" type="button">Tools</button><button id="dictate" type="button" aria-label="Dictate"></button><button id="voice" type="button" aria-label="Start voice chat"></button><button id="send" type="button" aria-label="Send" hidden></button>'
+    : '<button id="send">Send</button>'}
   <h1 id="heading" hidden>Conversation</h1>
   <button id="trigger" aria-haspopup="menu" aria-expanded="false">Model A</button>
   <div id="menu" hidden>${CUSTOM_MODELS.map((m, i) =>
@@ -171,6 +176,14 @@ function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversat
   // Send click no-op: the button click lands but the site does not submit
   // (overlay/icon-child shape); Enter in the composer submits. sendDead:
   // neither path submits.
+  if (${duckSendLabel}) {
+    const syncSend = () => { const filled = !!document.getElementById('prompt').value;
+      document.getElementById('send').hidden = !filled;
+      document.getElementById('voice').hidden = filled;
+      document.getElementById('dictate').hidden = filled; };
+    document.getElementById('prompt').addEventListener('input', syncSend);
+    setInterval(syncSend, 50); syncSend();
+  }
   if (${sendNoop} || ${sendDead}) {
     const real = document.getElementById('send').onclick;
     document.getElementById('send').onclick = () => {};
@@ -985,7 +998,7 @@ test("loader surfaces the staged UI wait and runtime stage, and never leaks raw 
     assert.equal(staged.status, 502)
     const stagedBody = await staged.json()
     assert.equal(stagedBody.error.code, "BROWSER_UI_TIMEOUT")
-    assert.match(stagedBody.error.message, /BROWSER_UI_TIMEOUT: composer-fill stage send-and-wait\./)
+    assert.match(stagedBody.error.message, /BROWSER_UI_TIMEOUT: composer-fill stage send-and-wait btns=Send\|New_Chat\./)
     assert.equal(submissions.length, 0)
     const raw = new Error("TimeoutError: locator('textarea#secret-selector') timed out at https://private.example/token")
     raw.name = "TimeoutError"
@@ -1033,7 +1046,7 @@ test("loader banner composes outer stage, inner stage and layout counts", async 
     const body = await response.json()
     assert.equal(body.error.code, "BROWSER_LAYOUT_CHANGED")
     assert.match(body.error.message,
-      /BROWSER_LAYOUT_CHANGED: stage send-and-wait inner send composer=1 send=0 new-chat=0 viewport=800x600\./)
+      /BROWSER_LAYOUT_CHANGED: stage send-and-wait inner send composer=1 send=0 new-chat=0 viewport=800x600 btns=Send\|New_Chat\./)
     assert.ok(!JSON.stringify(body).includes("#send"))
     assert.equal(submissions.length, 0)
   } finally {
@@ -3471,9 +3484,9 @@ test("post-answer conversation layout: 6-model round and second round all send",
 // uniqueVisible(stage "new-chat") killed every later probe. freshChat
 // must fall back to navigating the same tab to the site's own home URL
 // and then prove the fresh page empty/idle, never guessing a selector.
-async function twoModelTestRounds(fixtureOptions, modelCount = 6) {
+async function twoModelTestRounds(fixtureOptions, modelCount = 6, roundSelectors = customSelectors) {
   const { context, submissions } = await fixture(fixtureOptions)
-  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 60_000 })
+  const runtime = new BrowserRuntime("duckai", { selectors: roundSelectors, timeoutMs: 60_000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -3516,6 +3529,101 @@ test("New Chat never visible (narrow window): discovery and two rounds still sen
 // narrow home page breaks assertReady/waitEmptyChat uniqueness after
 // the navigation fallback: Send hidden until typing, and/or duplicated
 // composer/send controls (one usable in viewport, one off-viewport).
+// Owner v0.1.10 banner: stage send-and-wait inner send composer=1
+// send=0 new-chat=1 model-trigger=1 viewport=1280x585, composer filled,
+// blue send arrow visible. Live evidence: the arrow's accessible name
+// is "Send", not "Ask", and the empty composer has no send button at
+// all. Production map send selector must dispatch both rounds.
+test("duck send label: empty composer has no send, filled reveals Send, two 6-model rounds all send", async () => {
+  await twoModelTestRounds(
+    { customPicker: true, conversationLayout: true, duckSendLabel: true, generationMs: 300 },
+    6, { ...customSelectors, send: siteById("duckai").selectors.send })
+})
+// Sniffer proof (owner request 2026-12-16): when send resolution
+// fails, the structural snapshot names the buttons actually present
+// near the composer, carries no prompt text, and compacts into the
+// banner form. Broken label "Launch" models the next stale map.
+test("sniffer snapshot names found buttons, sanitized, banner-compact", async () => {
+  const { context, page, submissions } = await fixture({ customPicker: true, conversationLayout: true, duckSendLabel: true, generationMs: 300 })
+  try {
+    await page.evaluate(() => document.getElementById("send").setAttribute("aria-label", "Launch"))
+    const error = await sendChat(page, site,
+      { ...customSelectors, send: siteById("duckai").selectors.send },
+      { prompt: "SECRET-PROMPT-TEXT" }).then(() => null, (caught) => caught)
+    assert.match(String(error?.message), /^BROWSER_LAYOUT_CHANGED: send/)
+    await attachLayoutDiagnostics(error, page, { ...customSelectors, send: siteById("duckai").selectors.send })
+    const labels = error.snifferSnapshot.buttons.map((button) => button.label)
+    assert.ok(labels.includes("Launch"), `snapshot labels: ${labels}`)
+    assert.ok(labels.includes("Tools"), `snapshot labels: ${labels}`)
+    assert.equal(error.snifferSnapshot.counts.send, 0)
+    assert.equal(error.snifferSnapshot.composer.tag, "textarea")
+    assert.ok(!JSON.stringify(error.snifferSnapshot).includes("SECRET-PROMPT-TEXT"))
+    assert.match(compactSnifferDetail(error.snifferSnapshot), /^btns=[A-Za-z0-9_.\-|]*Launch/)
+    assert.equal(error.snifferDetail, compactSnifferDetail(error.snifferSnapshot))
+    assert.equal(submissions.length, 0)
+  } finally { await context.close() }
+})
+
+// Ambiguity fails closed: two equally usable Send buttons near the
+// composer must refuse with zero dispatch, never guess a click.
+test("two equally usable Send buttons refuse ambiguous, zero dispatch", async () => {
+  const { context, page, submissions } = await fixture({ customPicker: true, conversationLayout: true, duckSendLabel: true, generationMs: 300 })
+  try {
+    await page.evaluate(() => {
+      const clone = document.getElementById("send").cloneNode(true)
+      clone.removeAttribute("id"); clone.removeAttribute("hidden")
+      document.getElementById("send").after(clone)
+    })
+    await assert.rejects(sendChat(page, site,
+      { ...customSelectors, send: siteById("duckai").selectors.send },
+      { prompt: "hi" }), /BROWSER_LAYOUT_CHANGED: send send control is duplicated/)
+    assert.equal(submissions.length, 0)
+  } finally { await context.close() }
+})
+
+// Candidate fallbacks: an "Ask"-labelled button (other states/sites)
+// and an unlabeled submit control of the composer's own form both
+// dispatch; Tools (type=button, non-send label) is never clicked.
+test("send candidates: Ask label and unlabeled form submit dispatch, Tools never clicked", async () => {
+  const { context, page } = await fixture({ customPicker: true, generationMs: 300 })
+  try {
+    let variantBody = ""
+    await context.route("**/*", (route) => route.fulfill({ contentType: "text/html", body: variantBody }))
+    for (const variant of ["ask", "form-submit"]) {
+      variantBody = `<!doctype html><meta charset="utf-8">
+        <button id="new">New Chat</button>
+        <form id="composer-form"><textarea id="prompt"></textarea>
+        <button id="tools" type="button">Tools</button>
+        ${variant === "ask"
+          ? '<button id="arrow" type="button" aria-label="Ask"></button>'
+          : '<button id="arrow" type="submit"></button>'}
+        </form>
+        <div id="busy" hidden>Generating</div><div id="error" hidden>Error</div>
+        <section id="answers"></section>
+        <script>
+        window.__toolsClicked = 0; window.__sent = 0;
+        document.getElementById('tools').onclick = () => { window.__toolsClicked++; };
+        const arrow = document.getElementById('arrow');
+        if (arrow.type === 'button') arrow.onclick = () => document.getElementById('composer-form').requestSubmit();
+        document.getElementById('composer-form').addEventListener('submit', (e) => {
+          e.preventDefault(); window.__sent++;
+          document.getElementById('prompt').value = '';
+          document.getElementById('busy').hidden = false;
+          const a = document.createElement('div'); a.className = 'answer'; a.textContent = 'par';
+          document.getElementById('answers').append(a);
+          setTimeout(() => { a.textContent = 'OK'; document.getElementById('busy').hidden = true; }, 300);
+        });
+        </script>`
+      await page.goto(site.url)
+      const text = await sendChat(page, site,
+        { ...customSelectors, send: siteById("duckai").selectors.send },
+        { prompt: "hi" })
+      assert.equal(text, "OK", variant)
+      assert.equal(await page.evaluate(() => window.__sent), 1, variant)
+      assert.equal(await page.evaluate(() => window.__toolsClicked), 0, variant)
+    }
+  } finally { await context.close() }
+})
 test("narrow home, Send hidden until typing: two 6-model rounds all send", async () => {
   await twoModelTestRounds({ customPicker: true, conversationLayout: true, narrowSend: true, generationMs: 300 })
 })

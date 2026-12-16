@@ -2,12 +2,13 @@ import { chromium } from "playwright-core"
 import { siteById, selectorMap, requireChatMapping, manualGoogleStatus } from "./sites.mjs"
 import { navigateSite, navigationFailureCode, navigationFailureMessage, recordedNavigationFailure } from "./navigation.mjs"
 import { newProfileId, profilePath, validProfileId, removeProfile } from "./profiles.mjs"
-import { assertReady, freshChat, waitForIdle, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, observeAuthenticatedSession, describeSessionObservation, attachLayoutDiagnostics, inspectTurnState, captchaError, hasVisibleChallenge } from "./ui.mjs"
+import { assertReady, freshChat, waitForIdle, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, observeAuthenticatedSession, describeSessionObservation, attachLayoutDiagnostics, attachSnifferDiagnostics, inspectTurnState, captchaError, hasVisibleChallenge } from "./ui.mjs"
 import { confirmationPage } from "./confirmation.mjs"
 import { createSiteCookieImporter, parseSiteCookies } from "./cookies.mjs"
 import { ConversationPool, messageKeys, validConversationKey } from "./conversations.mjs"
 
 import { validateOptions } from "./options.mjs"
+import { appendDiagnosticsLog } from "./diagnostics.mjs"
 export { validateOptions } from "./options.mjs"
 
 export const MAX_PROFILE_QUEUE = 32
@@ -801,6 +802,14 @@ export class BrowserRuntime {
     return models
   }
   async chat(profile, request, signal) { return (await this.chatTurn(profile, request, signal)).text }
+
+  // Sniffer evidence sink: append the sanitized structural snapshot
+  // to the bounded local diagnostics log (docs/DIAGNOSTICS.md).
+  // Best-effort only; a log failure never replaces the real error.
+  async recordDiagnostics(error) {
+    if (!error?.snifferSnapshot) return
+    await appendDiagnosticsLog(this.site.id, error.snifferSnapshot).catch(() => {})
+  }
   async chatTurn(profile, request, signal, scope = {}) {
     if (request.tools?.length || request.tool_choice && request.tool_choice !== "none") throw new Error("BROWSER_TEXT_ONLY: tool calling is not supported")
     const prompt = transcriptOf(request.messages)
@@ -881,6 +890,7 @@ export class BrowserRuntime {
           const diagPage = this.cataloguePages?.get?.(profile) || this.connectedPages?.get?.(profile)
           if (diagPage && !diagPage.isClosed?.())
             await attachLayoutDiagnostics(error, diagPage, this.selectors).catch(() => {})
+          await this.recordDiagnostics(error)
           throw error
         }
         if (!available.has(request.model)) throw new Error("BROWSER_MODEL_UNAVAILABLE")
@@ -1018,8 +1028,11 @@ export class BrowserRuntime {
         // Inner stage + visible-control counts + viewport, so the host
         // banner identifies the broken control instead of only the
         // outer runtime stage (owner v0.1.4 stage new-chat guesswork).
-        if (page && !page.isClosed?.())
+        if (page && !page.isClosed?.()) {
           await attachLayoutDiagnostics(error, page, this.selectors).catch(() => {})
+          await attachSnifferDiagnostics(error, page, this.selectors, { stage: browserStage }).catch(() => {})
+        }
+        await this.recordDiagnostics(error)
         if (entry) {
           if (completedTurn) {
             // The answer was confirmed and recorded; a late host abort

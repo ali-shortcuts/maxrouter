@@ -64,6 +64,11 @@ function mockPage({ answer = "OK", truncateAt = Infinity } = {}) {
   const page = {
     url: () => "https://gemmaai.online/chat",
     keyboard: { press: async () => {} },
+    // Send-candidate scan (ui.mjs resolveSendControl): one map-tier
+    // candidate; challenge scan reports no interactive challenge.
+    evaluate: async (_fn, arg) =>
+      arg && typeof arg === "object" && arg.token
+        ? [{ index: 0, tier: 0, disabled: false, area: 1000 }] : false,
     locator: (selector) => {
       if (selector.includes("recaptcha")) return control({ count: async () => 0 })
       if (selector === SELECTORS.assistant) {
@@ -82,7 +87,7 @@ function mockPage({ answer = "OK", truncateAt = Infinity } = {}) {
       if (selector === SELECTORS.composer) return control({
         fill: async (text) => { state.composerValue = text.slice(0, truncateAt) }
       })
-      if (selector === SELECTORS.send) return control({
+      if (selector === SELECTORS.send || selector.startsWith("[data-multiverse-send=")) return control({
         click: async () => { state.sent++; state.sentPrompt = state.composerValue; state.answers.push(answer) }
       })
       return control()
