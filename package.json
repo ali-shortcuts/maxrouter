@@ -1,6 +1,6 @@
 {
   "name": "opencode-multiverse-auth",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "description": "Browser-only Magpie/OpenCode plugin for Duck.ai, G4F Chat, AskAI.free, T3 Chat, Gemma AI, Infinall and Arena. Local browser profiles; no upstream API adapters.",
   "type": "module",
   "main": "./opencode.mjs",

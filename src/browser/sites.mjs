@@ -36,8 +36,19 @@ const definitions = [
     // is NOT pinned, and no alert was present in the completed chat.
     // Guest-only for this integration: manualGoogleStatus("duckai") is
     // "not-offered". Never invent Google support for Duck.ai.
+    // Send control, live guest evidence 2026-12-16: the empty composer
+    // has NO send button (rightmost is Start voice chat, plus Dictate);
+    // typing hides voice/dictate and reveals an enabled blue up-arrow
+    // whose accessible name is "Send" (role button), NOT "Ask". The
+    // post-answer Reply composer repeats the empty state. The previous
+    // map selector button[type="submit"][aria-label="Ask"] matched zero
+    // visible elements after fill (owner v0.1.10 banner send=0).
+    // Readiness/discovery must never require Send in an empty composer;
+    // sendChat resolves it after fill through the candidate set in
+    // ui.mjs (map selector, Send/Ask/Submit labels, composer-form
+    // submit), failing closed on ambiguity.
     selectors: {
-      composer: 'textarea[name="user-prompt"]', send: 'button[type="submit"][aria-label="Ask"]',
+      composer: 'textarea[name="user-prompt"]', send: 'button[aria-label="Send"]',
       newChat: 'button:has-text("New Chat")', busy: 'button[aria-label="Stop generating"]',
       assistant: 'h3[data-response-heading="active"] ~ div div.space-y-4.whitespace-normal',
       error: 'p[role="alert"]',

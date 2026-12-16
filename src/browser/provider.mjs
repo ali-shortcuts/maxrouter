@@ -47,6 +47,7 @@ const GUIDANCE = {
   BROWSER_CATALOGUE_AMBIGUOUS: "The model picker showed duplicate identities; check the browser window, then refresh models.",
   BROWSER_CAPTCHA_REQUIRED: "Solve the CAPTCHA/bot check yourself in the open plugin browser window, then send again. It is never solved or bypassed automatically.",
   BROWSER_SEND_DISABLED: "Finish site consent or sign-in manually in the browser window so Send becomes enabled.",
+  BROWSER_LAYOUT_CHANGED: "The website layout no longer matches the reviewed map. A sanitized structural snapshot was appended to the local diagnostics log (docs/DIAGNOSTICS.md); send that file instead of screenshots.",
   BROWSER_SEND_NOT_DISPATCHED: "The website did not accept the send click or Enter and nothing was dispatched; check the browser window for an overlay, then send again.",
   BROWSER_CHAT_NOT_EMPTY: "The website tab is not on an empty chat; finish or clear it manually, then retry.",
   BROWSER_SITE_ERROR: "The website showed an error; inspect the browser window before sending again.",
@@ -229,10 +230,13 @@ export function defineBrowserProvider(siteId) {
                 const layoutDetail = typeof error?.layoutDetail === "string"
                   && /^(?:(?:composer|send|new-chat|model-trigger)=\d+ ?)+$|^(?:(?:composer|send|new-chat|model-trigger)=\d+ )*viewport=\d+x\d+$/.test(error.layoutDetail)
                   ? error.layoutDetail : null
+                const snifferDetail = typeof error?.snifferDetail === "string"
+                  && /^btns=[A-Za-z0-9_.\-|]{1,140}$/.test(error.snifferDetail)
+                  ? error.snifferDetail : null
                 const detail = [uiStage, browserStage ? `stage ${browserStage}` : null,
                   innerStage && innerStage !== browserStage ? `inner ${innerStage}` : null,
                   error?.challengeWaiting ? "challenge-waiting" : null,
-                  layoutDetail].filter(Boolean).join(" ")
+                  layoutDetail, snifferDetail].filter(Boolean).join(" ")
                 return Response.json({ error: { code, message: `${code}${detail ? `: ${detail}` : ""}. Check the browser window and selector mapping; no automatic retry was sent.${GUIDANCE[code] ? ` ${GUIDANCE[code]}` : ""}`, type: "browser_bridge_error" } }, {
                   // Not 401: there is no API key here, and hosts render
                   // 401 as generic "API key is invalid", masking the

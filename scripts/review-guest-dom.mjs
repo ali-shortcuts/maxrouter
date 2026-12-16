@@ -5,12 +5,14 @@ import { setTimeout as delay } from "node:timers/promises"
 import { mkdir, writeFile } from "node:fs/promises"
 import { pathToFileURL } from "node:url"
 import { siteById, isSitePage } from "../src/browser/sites.mjs"
-import { uniqueVisible } from "../src/browser/ui.mjs"
+import { uniqueVisible, resolveSendControl } from "../src/browser/ui.mjs"
 import { publicControlMetadata } from "./review-public-ui.mjs"
 
 // Observed controls from runs 48336236978 and 48337491704; no invented defaults.
 export const GUEST_CONTROLS = Object.freeze({
-  duckai: { composer: 'textarea[name="user-prompt"]', send: 'button[type="submit"][aria-label="Ask"]' },
+  // Live evidence 2026-12-16: empty composer has no send button;
+  // typing reveals an enabled arrow named "Send" (not "Ask").
+  duckai: { composer: 'textarea[name="user-prompt"]', send: 'button[aria-label="Send"]' },
   gemma: { composer: 'textarea', send: 'button[aria-label="Send message"]' }
 })
 export const GUEST_PROMPT = "Reply with the single word OK."
@@ -46,9 +48,11 @@ export async function inspectOneGuestTurn(page, siteId) {
   const baselineExact = baseline.filter((row) => row.exactExpectedReply).length
   const result = { id: siteId, liveChatVerified: false, dispatchAttempted: false, exactReplyObserved: false, sawEnabledStop: false }
   const input = await uniqueVisible(page, controls.composer)
-  const send = await uniqueVisible(page, controls.send)
   if (!await input.isEditable() || await input.inputValue()) throw new Error("GUEST_COMPOSER_NOT_EMPTY_AND_EDITABLE")
   await input.fill(GUEST_PROMPT, { timeout: 5000 })
+  // Send may exist only after typing (Duck.ai empty composer has no
+  // send button); resolve through the candidate set after fill.
+  const send = await resolveSendControl(page, controls)
   if (!await send.isEnabled()) { result.status = "send-disabled-no-dispatch"; return result }
   if (!isSitePage(site, page.url())) throw new Error("GUEST_ORIGIN_NOT_REVIEWED")
   // Set BEFORE click: any dispatch exception is uncertain; never retry it.

@@ -1,0 +1,39 @@
+import { test, expect } from "bun:test"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { appendDiagnosticsLog, diagnosticsLogPath, DIAGNOSTICS_MAX_ENTRIES } from "../../src/browser/diagnostics.mjs"
+
+const snapshot = (stage) => ({
+  stage, code: "BROWSER_LAYOUT_CHANGED",
+  viewport: { width: 1280, height: 585 },
+  counts: { composer: 1, send: 0 },
+  challenge: false,
+  composer: { tag: "textarea", name: "user-prompt", placeholderPresent: true, editable: true },
+  buttons: [{ role: "button", label: "Send", type: "button", testid: null, disabled: false, w: 36, h: 36, pos: "right" }]
+})
+
+test("diagnostics log rotates to the last 50 entries and whitelists fields", async () => {
+  const root = await mkdtemp(join(tmpdir(), "oma-diagnostics-"))
+  try {
+    let path
+    for (let i = 0; i < DIAGNOSTICS_MAX_ENTRIES + 5; i++)
+      path = await appendDiagnosticsLog("duckai",
+        { ...snapshot(`stage-${i}`), prompt: "SECRET-PROMPT", url: "https://example.invalid/chat", profile: "SECRET-PROFILE" },
+        { root })
+    expect(path).toBe(join(root, "diagnostics", "duckai.jsonl"))
+    const text = await readFile(path, "utf8")
+    const lines = text.trim().split("\n")
+    expect(lines.length).toBe(DIAGNOSTICS_MAX_ENTRIES)
+    expect(JSON.parse(lines[0]).stage).toBe("stage-5")
+    expect(JSON.parse(lines.at(-1)).buttons[0].label).toBe("Send")
+    expect(text).not.toContain("SECRET-PROMPT")
+    expect(text).not.toContain("example.invalid")
+    expect(text).not.toContain("SECRET-PROFILE")
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("diagnostics log path rejects unsafe site ids", () => {
+  expect(() => diagnosticsLogPath("../escape")).toThrow("INVALID_DIAGNOSTICS_SITE")
+  expect(() => diagnosticsLogPath("")).toThrow("INVALID_DIAGNOSTICS_SITE")
+})
