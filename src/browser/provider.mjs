@@ -236,7 +236,8 @@ export function defineBrowserProvider(siteId) {
                   && /^(?:(?:composer|send|new-chat|model-trigger)=\d+ ?)+$|^(?:(?:composer|send|new-chat|model-trigger)=\d+ )*viewport=\d+x\d+$/.test(error.layoutDetail)
                   ? error.layoutDetail : null
                 const snifferDetail = typeof error?.snifferDetail === "string"
-                  && /^btns=[A-Za-z0-9_.\-|]{1,140}$/.test(error.snifferDetail)
+                  && /^(?:ans=\d+ )?(?:busy=\d+ )?(?:err=\d+ )?(?:btns=[A-Za-z0-9_.\-|]{1,140})?$/.test(error.snifferDetail)
+                  && error.snifferDetail.length <= 160
                   ? error.snifferDetail : null
                 const stateDetail = typeof error?.stateDetail === "string"
                   && /^state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+$/.test(error.stateDetail)

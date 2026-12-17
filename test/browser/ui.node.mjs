@@ -33,8 +33,9 @@ const selectors = {
   composer: "#prompt", send: "#send", newChat: "#new", assistant: ".answer",
   busy: "#busy", error: "#error", modelSelect: "#models"
 }
-function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, modelCount = 0, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, badgeOnDispatch = 0, slowModelIndex = -1, slowGenerationMs = 0, duckSendLabel = false } = {}) {
-  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways, narrowSend, dupComposer, dupSend, narrowAfterFirstSend, dupNewChat, challengeOnDispatch, challengeSolveMs, badgeAlways, sendNoop, sendDead, badgeOnDispatch, slowModelIndex, slowGenerationMs, duckSendLabel })
+function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, modelCount = 0, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, badgeOnDispatch = 0, slowModelIndex = -1, slowGenerationMs = 0, duckSendLabel = false, duckProduction = false, lunaMs = 300, otherMs = 300, duckPushback = "none" } = {}) {
+  if (duckProduction) return duckProductionHtml({ lunaMs, otherMs, duckPushback })
+  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways, narrowSend, dupComposer, dupSend, narrowAfterFirstSend, dupNewChat, challengeOnDispatch, challengeSolveMs, badgeAlways, sendNoop, sendDead, badgeOnDispatch, slowModelIndex, slowGenerationMs, duckSendLabel, resetModelOnInput })
   return `<!doctype html><meta charset="utf-8">
   <button id="new">New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
   <select id="models">${modelCount ? Array.from({ length: modelCount }, (_, i) => `<option value="value-${i}">Fixture model ${i}</option>`).join("") : '<option value="a">Model A</option><option value="b">Model B</option><option value="paid" disabled>Locked model</option>'}</select>
@@ -72,7 +73,7 @@ const customSelectors = {
   modelTrigger: "#trigger", modelOptions: 'button[role="menuitemradio"]', modelIdAttribute: "data-testid"
 }
 const CUSTOM_MODELS = ["Model A", "Model B", "Model C", "Model D", "Model E", "Model F"]
-function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, badgeOnDispatch = 0, slowModelIndex = -1, slowGenerationMs = 0, duckSendLabel = false } = {}) {
+function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, badgeOnDispatch = 0, slowModelIndex = -1, slowGenerationMs = 0, duckSendLabel = false, resetModelOnInput = false } = {}) {
   return `<!doctype html><meta charset="utf-8">
   <button id="new" ${newChatHiddenAlways ? "hidden" : ""}>New Chat</button><textarea id="prompt"></textarea>${duckSendLabel
     ? '<button id="tools" type="button">Tools</button><button id="dictate" type="button" aria-label="Dictate"></button><button id="voice" type="button" aria-label="Start voice chat"></button><button id="send" type="button" aria-label="Send" hidden></button>'
@@ -87,6 +88,7 @@ function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversat
   const trigger = document.getElementById('trigger'), menu = document.getElementById('menu');
   const setModel = (i) => { current = i; trigger.textContent = ${JSON.stringify(CUSTOM_MODELS)}[i];
     [...menu.children].forEach((b, j) => b.setAttribute('aria-checked', String(j === i))); };
+  if (${resetModelOnInput}) document.getElementById('prompt').addEventListener('input', () => setModel(0));
   trigger.onclick = () => { menu.hidden = !menu.hidden; trigger.setAttribute('aria-expanded', String(!menu.hidden)); };
   [...menu.children].forEach((b, i) => b.onclick = () => { setModel(i); menu.hidden = true; trigger.setAttribute('aria-expanded', 'false'); });
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { menu.hidden = true; trigger.setAttribute('aria-expanded', 'false'); } });
@@ -191,6 +193,83 @@ function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversat
       if (e.key === 'Enter') { e.preventDefault(); real(); }
     });
   }
+  </script>`
+}
+// Production-shaped Duck.ai (owner Luna red-X, v0.1.12): production
+// selectors end to end, default model preselected with an ABBREVIATED
+// trigger label ("6 Luna" vs catalogue "GPT-6 Luna" — the preserve
+// fast path can never hit), picker resets to the default on New Chat,
+// Send appears only after fill, Reply composer has no picker, answer
+// under h3[data-response-heading="active"], PLUS option disabled.
+const DUCK_MODELS = [
+  { name: "GPT-6 Luna", abbrev: "6 Luna" },
+  { name: "Claude Haiku 5.5", abbrev: "Haiku 5.5" },
+  { name: "GPT-5.4 mini", abbrev: "5.4 mini" },
+  { name: "gpt-oss 120B", abbrev: "oss 120B" },
+  { name: "Gemma 4 31B", abbrev: "Gemma 31B" },
+  { name: "Mistral Small 4", abbrev: "Mistral 4" }
+]
+function duckProductionHtml({ lunaMs = 300, otherMs = 300, duckPushback = "none" } = {}) {
+  return `<!doctype html><meta charset="utf-8"><title>Duck.ai</title>
+  <button id="new">New Chat</button><section id="answers"></section>
+  <form><textarea name="user-prompt" placeholder="Ask anything privately"></textarea>
+  <button type="button">Tools</button>
+  <button type="button" aria-label="Dictate"></button>
+  <button type="button" aria-label="Start voice chat"></button>
+  <button type="button" data-testid="model-picker-button" aria-expanded="false">${DUCK_MODELS[0].abbrev}</button>
+  <button type="button" aria-label="Send" hidden></button></form>
+  <div id="menu" hidden>${DUCK_MODELS.map((m, i) =>
+    `<button role="menuitemradio" data-testid="ui-model-${i}" aria-checked="${i === 0}">${m.name}</button>`).join("")}
+    <button role="menuitemradio" data-testid="ui-plus" aria-checked="false" disabled>GPT-6 Pro PLUS</button></div>
+  <button aria-label="Stop generating" hidden>Stop</button>
+  <script>
+  const MODELS = ${JSON.stringify(DUCK_MODELS)};
+  let current = 0;
+  const trigger = document.querySelector('[data-testid="model-picker-button"]');
+  const menu = document.getElementById('menu');
+  const prompt = document.querySelector('textarea[name="user-prompt"]');
+  const send = document.querySelector('button[aria-label="Send"]');
+  const busy = document.querySelector('button[aria-label="Stop generating"]');
+  const setModel = (i) => { current = i; trigger.textContent = MODELS[i].abbrev;
+    [...menu.querySelectorAll('[role="menuitemradio"]')].forEach((b, j) => b.setAttribute('aria-checked', String(j === i))); };
+  trigger.onclick = () => { window.__pickerOpens = (window.__pickerOpens || 0) + 1;
+    menu.hidden = !menu.hidden; trigger.setAttribute('aria-expanded', String(!menu.hidden)); };
+  [...menu.querySelectorAll('[role="menuitemradio"]')].forEach((b, i) => b.onclick = () => {
+    if (i < MODELS.length) setModel(i); menu.hidden = true; trigger.setAttribute('aria-expanded', 'false'); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { menu.hidden = true; trigger.setAttribute('aria-expanded', 'false'); } });
+  const syncSend = () => { const filled = !!prompt.value; send.hidden = !filled;
+    document.querySelector('button[aria-label="Dictate"]').hidden = filled;
+    document.querySelector('button[aria-label="Start voice chat"]').hidden = filled; };
+  prompt.addEventListener('input', syncSend); setInterval(syncSend, 50); syncSend();
+  document.getElementById('new').onclick = () => {
+    document.getElementById('answers').replaceChildren(); prompt.value = ''; setModel(0);
+    trigger.hidden = false; prompt.placeholder = 'Ask anything privately'; syncSend(); };
+  send.onclick = () => {
+    window.recordSubmit?.({ model: current, prompt: prompt.value });
+    prompt.value = ''; syncSend();
+    trigger.hidden = true; menu.hidden = true; prompt.placeholder = 'Reply to Duck.ai';
+    const dispatchCount = Number(localStorage.getItem('dispatches') || 0) + 1;
+    localStorage.setItem('dispatches', String(dispatchCount));
+    if (${JSON.stringify(duckPushback)} === 'rate-limit' && dispatchCount > 12) {
+      const alert = document.createElement('p'); alert.setAttribute('role', 'alert');
+      alert.textContent = 'Rate limited'; document.body.append(alert);
+      return;
+    }
+    busy.hidden = false;
+    const turn = document.createElement('div');
+    turn.innerHTML = '<h3 data-response-heading="active">Duck.ai said</h3>' +
+      '<div><div class="space-y-4 whitespace-normal"><p></p></div></div>';
+    if (${JSON.stringify(duckPushback)} === 'thinking-match' && current === 0) {
+      const thinking = document.createElement('div');
+      thinking.innerHTML = '<h3 data-response-heading="active">Duck.ai said</h3>' +
+        '<div><div class="space-y-4 whitespace-normal"><p>Thinking</p></div></div>';
+      document.getElementById('answers').append(thinking);
+    }
+    document.getElementById('answers').append(turn);
+    setTimeout(() => { turn.querySelector('p').textContent = 'OK';
+      if (!(${JSON.stringify(duckPushback)} === 'busy-stuck-luna' && current === 0)) busy.hidden = true; },
+      current === 0 ? ${lunaMs} : ${otherMs});
+  };
   </script>`
 }
 async function fixture(options = {}, targetSite = site) {
@@ -1120,7 +1199,7 @@ test("loader surfaces the staged UI wait and runtime stage, and never leaks raw 
     assert.equal(staged.status, 502)
     const stagedBody = await staged.json()
     assert.equal(stagedBody.error.code, "BROWSER_UI_TIMEOUT")
-    assert.match(stagedBody.error.message, /BROWSER_UI_TIMEOUT: composer-fill stage send-and-wait btns=Send\|New_Chat state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+\./)
+    assert.match(stagedBody.error.message, /BROWSER_UI_TIMEOUT: composer-fill stage send-and-wait ans=\d+ busy=\d+ err=\d+ btns=Send\|New_Chat state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+\./)
     assert.equal(submissions.length, 0)
     const raw = new Error("TimeoutError: locator('textarea#secret-selector') timed out at https://private.example/token")
     raw.name = "TimeoutError"
@@ -1168,7 +1247,7 @@ test("loader banner composes outer stage, inner stage and layout counts", async 
     const body = await response.json()
     assert.equal(body.error.code, "BROWSER_LAYOUT_CHANGED")
     assert.match(body.error.message,
-      /BROWSER_LAYOUT_CHANGED: stage send-and-wait inner send composer=1 send=0 new-chat=0 viewport=800x600 btns=Send\|New_Chat state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+\./)
+      /BROWSER_LAYOUT_CHANGED: stage send-and-wait inner send composer=1 send=0 new-chat=0 viewport=800x600 ans=\d+ busy=\d+ err=\d+ btns=Send\|New_Chat state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+\./)
     assert.ok(!JSON.stringify(body).includes("#send"))
     assert.equal(submissions.length, 0)
   } finally {
@@ -2459,8 +2538,25 @@ test("runtime refuses native model drift caused by filling the first turn before
   } finally { await runtime.dispose(); await context.close() }
 })
 
-test("runtime refuses post-input native model drift on a continuation without a second Send", async () => {
-  const { context, submissions } = await fixture({ resetModelOnFollowup: true })
+// Trigger-label fast path guard: a fill-induced reset to the default
+// model changes the trigger label, so sendChat must fall through to
+// the full checked-state proof and refuse, never dispatch on the
+// wrong model.
+test("custom picker refuses fill-induced reset to default model", async () => {
+  const { context, submissions } = await fixture({ customPicker: true, conversationLayout: true, resetModelOnInput: true, generationMs: 200 })
+  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 10_000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const modelB = [...listed.values()].find((model) => model.name === "Model B").id
+    await assert.rejects(runtime.chatTurn(profile,
+      { model: modelB, messages: [{ role: "user", content: "hi" }] }, AbortSignal.timeout(20_000)),
+      /BROWSER_CONVERSATION_CONFLICT/)
+    assert.equal(submissions.length, 0, "nothing dispatched on the wrong model")
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+test("runtime refuses post-input native model drift on a continuation without a second Send", async () => {  const { context, submissions } = await fixture({ resetModelOnFollowup: true })
   const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 2000 })
   runtime.context = async () => context
   const profile = newProfileId()
@@ -3814,6 +3910,189 @@ test("endurance challenge at dispatch 13: queued probes survive host timeout, ne
     assert.equal(submissions.length - before, 6, "round 4 dispatched")
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
+// Owner v0.1.12 Luna red-X: five models green, default GPT-6 Luna
+// red, manual Luna request answers. Production-shaped page (above)
+// with Luna generating past the host per-probe timeout while the
+// others answer fast. Round 1 must name the cause in the sniffer
+// (ans=0 busy=1: still generating, not an extraction miss), the
+// single-turn probe must reach the site raw ("hi", no transcript
+// wrapper), picker cycles stay at two per probe despite abbreviated
+// trigger labels, round 2 is served the late-landed answer exactly
+// once without replay, and round 3 dispatches Luna fresh again.
+test("duck production: slow default Luna times out named, late answer served once, then fresh", async () => {
+  const { context, submissions } = await fixture({ duckProduction: true, lunaMs: 16_000, otherMs: 200 })
+  const runtime = new BrowserRuntime("duckai", { timeoutMs: 60_000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  const runRound = async (hostTimeoutMs) => {
+    const out = new Array(DUCK_MODELS.length)
+    let next = 0
+    const worker = async () => {
+      while (next < DUCK_MODELS.length) {
+        const i = next++
+        try {
+          out[i] = { text: (await runtime.chatTurn(profile,
+            { model: byName[DUCK_MODELS[i].name], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+            AbortSignal.timeout(hostTimeoutMs))).text }
+        } catch (error) {
+          out[i] = { error: String(error?.message || error).split(":")[0],
+            stage: error?.browserStage || null, snifferDetail: error?.snifferDetail || null,
+            counts: error?.snifferSnapshot?.counts || null }
+        }
+      }
+    }
+    await Promise.all([worker(), worker(), worker(), worker()])
+    return out
+  }
+  let byName
+  try {
+    const listed = await runtime.models(profile)
+    assert.deepEqual([...listed.values()].map((model) => model.name),
+      DUCK_MODELS.map((model) => model.name), "catalogue excludes disabled PLUS option")
+    byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    const round1 = await runRound(10_000)
+    console.log(`duck production round1: dispatched=${submissions.length} results=${JSON.stringify(round1)}`)
+    assert.equal(submissions.length, 6, "round 1 every probe dispatched")
+    assert.deepEqual(submissions.map((entry) => entry.model).sort(), [0, 1, 2, 3, 4, 5])
+    assert.ok(submissions.every((entry) => entry.prompt === "hi"),
+      `single-turn probe reaches the site raw, got ${JSON.stringify(submissions.map((e) => e.prompt))}`)
+    assert.deepEqual(round1.slice(1).map((r) => r.text), DUCK_MODELS.slice(1).map(() => "OK"),
+      `round 1 other five answer: ${JSON.stringify(round1)}`)
+    assert.ok(round1[0].error, `round 1 Luna host-times-out: ${JSON.stringify(round1[0])}`)
+    assert.equal(round1[0].stage, "send-and-wait")
+    assert.equal(round1[0].counts?.busy, 1, `sniffer names still-generating: ${JSON.stringify(round1[0])}`)
+    assert.equal(round1[0].counts?.assistant, 0)
+    assert.match(round1[0].snifferDetail || "", /ans=0 busy=1 err=0/)
+    const pickerOpens = await Promise.all(context.pages().map((page) =>
+      page.evaluate(() => window.__pickerOpens || 0).catch(() => 0)))
+    assert.ok(Math.max(...pickerOpens) <= 2,
+      `picker cycles bounded despite abbreviated labels: ${pickerOpens}`)
+    const before2 = submissions.length
+    const round2 = await runRound(30_000)
+    console.log(`duck production round2: dispatched=${submissions.length - before2} results=${JSON.stringify(round2)}`)
+    assert.deepEqual(round2.map((r) => r.text), DUCK_MODELS.map(() => "OK"),
+      `round 2 all answer: ${JSON.stringify(round2)}`)
+    assert.equal(submissions.slice(before2).filter((entry) => entry.model === 0).length, 0,
+      "round 2 Luna served the late-landed answer, not replayed")
+    assert.equal(submissions.length - before2, 5, "round 2 other five dispatch fresh")
+    const before3 = submissions.length
+    const round3 = await runRound(10_000)
+    console.log(`duck production round3: dispatched=${submissions.length - before3} results=${JSON.stringify(round3)}`)
+    assert.equal(submissions.slice(before3).filter((entry) => entry.model === 0).length, 1,
+      "round 3 Luna dispatches fresh again (undelivered serve was exactly once)")
+    assert.deepEqual(round3.slice(1).map((r) => r.text), DUCK_MODELS.slice(1).map(() => "OK"))
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+// Owner rounds 5-6 zero dispatch: eight consecutive production-shape
+// rounds must dispatch every model every round with bounded state —
+// no entries/warm/page exhaustion wedge.
+test("duck production endurance: eight 6-model rounds all dispatch, state bounded", async () => {
+  const { context, submissions } = await fixture({ duckProduction: true, lunaMs: 150, otherMs: 150 })
+  const runtime = new BrowserRuntime("duckai", { timeoutMs: 60_000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    for (let round = 1; round <= 8; round++) {
+      const before = submissions.length
+      const out = new Array(DUCK_MODELS.length)
+      let next = 0
+      const worker = async () => {
+        while (next < DUCK_MODELS.length) {
+          const i = next++
+          try {
+            out[i] = (await runtime.chatTurn(profile,
+              { model: byName[DUCK_MODELS[i].name], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+              AbortSignal.timeout(60_000))).text
+          } catch (error) { out[i] = String(error?.message || error).split(":")[0] }
+        }
+      }
+      await Promise.all([worker(), worker(), worker(), worker()])
+      const dispatched = submissions.slice(before)
+      console.log(`duck endurance round ${round}: dispatched=${dispatched.length} perModel=${DUCK_MODELS.map((_, i) => dispatched.filter((e) => e.model === i).length).join("/")} out=${out.join(",")}`)
+      assert.deepEqual(out, DUCK_MODELS.map(() => "OK"), `round ${round} all answer`)
+      assert.equal(dispatched.length, 6, `round ${round} every probe dispatched`)
+      const pool = runtime.pool(profile)
+      assert.ok(context.pages().length <= 5, `round ${round} pages bounded`)
+      assert.ok(pool.entries.size <= 8, `round ${round} entries bounded: ${pool.entries.size}`)
+      assert.ok(pool.warmPages.size <= 4, `round ${round} warm bounded`)
+      assert.equal(pool.uncertain.size, 0, `round ${round} no uncertain residue`)
+    }
+    assert.equal(submissions.length, 48)
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+// Site pushback variants beyond interactive CAPTCHA: a busy marker
+// that never detaches for the default model, a thinking panel that
+// also matches the assistant selector, and a silent rate-limit alert
+// after 12 dispatches. None may degrade into silent zero dispatch:
+// every round either answers or fails with a named code, and later
+// rounds keep dispatching.
+test("duck production pushback: busy-stuck Luna and thinking-match Luna still answer", async () => {
+  for (const duckPushback of ["busy-stuck-luna", "thinking-match"]) {
+    const { context, submissions } = await fixture({ duckProduction: true, lunaMs: 200, otherMs: 200, duckPushback })
+    const runtime = new BrowserRuntime("duckai", { timeoutMs: 60_000 })
+    runtime.context = async () => context
+    const profile = newProfileId()
+    try {
+      const listed = await runtime.models(profile)
+      const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+      for (let round = 1; round <= 2; round++) {
+        const before = submissions.length
+        const out = new Array(DUCK_MODELS.length)
+        let next = 0
+        const worker = async () => {
+          while (next < DUCK_MODELS.length) {
+            const i = next++
+            try {
+              out[i] = (await runtime.chatTurn(profile,
+                { model: byName[DUCK_MODELS[i].name], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+                AbortSignal.timeout(60_000))).text
+            } catch (error) { out[i] = String(error?.message || error).split(":")[0] }
+          }
+        }
+        await Promise.all([worker(), worker(), worker(), worker()])
+        console.log(`duck pushback ${duckPushback} round ${round}: dispatched=${submissions.length - before} out=${out.join(",")}`)
+        assert.deepEqual(out, DUCK_MODELS.map(() => "OK"), `${duckPushback} round ${round} all answer`)
+        assert.equal(submissions.length - before, 6, `${duckPushback} round ${round} dispatched`)
+      }
+    } finally { await runtime.dispose().catch(() => {}); await context.close() }
+  }
+})
+test("duck production pushback: rate-limit after round 2 names SITE_ERROR, rounds keep dispatching", async () => {
+  const { context, submissions } = await fixture({ duckProduction: true, lunaMs: 150, otherMs: 150, duckPushback: "rate-limit" })
+  const runtime = new BrowserRuntime("duckai", { timeoutMs: 60_000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    for (let round = 1; round <= 8; round++) {
+      const before = submissions.length
+      const out = new Array(DUCK_MODELS.length)
+      let next = 0
+      const worker = async () => {
+        while (next < DUCK_MODELS.length) {
+          const i = next++
+          try {
+            out[i] = (await runtime.chatTurn(profile,
+              { model: byName[DUCK_MODELS[i].name], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
+              AbortSignal.timeout(60_000))).text
+          } catch (error) {
+            out[i] = `${String(error?.message || error).split(":")[0]}@${error?.browserStage || "-"}`
+          }
+        }
+      }
+      await Promise.all([worker(), worker(), worker(), worker()])
+      const dispatched = submissions.length - before
+      console.log(`duck rate-limit round ${round}: dispatched=${dispatched} out=${out.join(",")} uncertain=${runtime.pool(profile).uncertain.size}`)
+      assert.equal(dispatched, 6, `round ${round} every probe dispatched, never silent zero`)
+      if (round <= 2) assert.deepEqual(out, DUCK_MODELS.map(() => "OK"), `round ${round} all answer`)
+      else assert.ok(out.every((entry) => entry.startsWith("BROWSER_SITE_ERROR")),
+        `round ${round} every failure named SITE_ERROR: ${out}`)
+    }
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
 // Sniffer proof (owner request 2026-12-16): when send resolution
 // fails, the structural snapshot names the buttons actually present
 // near the composer, carries no prompt text, and compacts into the
@@ -3833,7 +4112,7 @@ test("sniffer snapshot names found buttons, sanitized, banner-compact", async ()
     assert.equal(error.snifferSnapshot.counts.send, 0)
     assert.equal(error.snifferSnapshot.composer.tag, "textarea")
     assert.ok(!JSON.stringify(error.snifferSnapshot).includes("SECRET-PROMPT-TEXT"))
-    assert.match(compactSnifferDetail(error.snifferSnapshot), /^btns=[A-Za-z0-9_.\-|]*Launch/)
+    assert.match(compactSnifferDetail(error.snifferSnapshot), /^ans=\d+ busy=\d+ err=\d+ btns=[A-Za-z0-9_.\-|]*Launch/)
     assert.equal(error.snifferDetail, compactSnifferDetail(error.snifferSnapshot))
     assert.equal(submissions.length, 0)
   } finally { await context.close() }

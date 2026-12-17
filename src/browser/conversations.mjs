@@ -232,6 +232,16 @@ export class ConversationPool {
       fingerprint: requestFingerprint(keys, agent) })
     while (this.uncertain.size > MAX_GUARDS) this.uncertain.delete(this.uncertain.keys().next().value)
   }
+  // The still-generating entry for an identical keyless probe, if any:
+  // a host timeout leaves the background turn observing, and the next
+  // identical probe must reconcile against it instead of refusing
+  // instantly (owner Luna shape: slow default model red in round 1,
+  // instant TURN_UNCERTAIN in round 2 while its answer was landing).
+  inFlightEntry(keys, agent = "", model = null) {
+    const fingerprint = requestFingerprint(keys, agent)
+    return [...this.entries.values()].find((entry) => entry.busy && entry.submitted
+      && entry.agent === agent && entry.model === model && entry.fingerprint === fingerprint) || null
+  }
   uncertainRecord(keys, agent = "", model = null) {
     if (model) {
       const scoped = this.uncertain.get(this.uncertainKey(keys, agent, model))

@@ -159,9 +159,19 @@ export async function captureStructuralSnapshot(page, selectors, { stage = null,
     }))
   }
 }
-// Compact banner form: the send-candidate labels actually found near
-// the composer, e.g. btns=Tools|Send. Allowlisted tokens only, bounded.
+// Compact banner form: answer/busy/error counts plus the
+// send-candidate labels actually found near the composer, e.g.
+// ans=1 busy=1 err=0 btns=Tools|Send. The counts are what separate a
+// slow generation (ans=0/1 busy=1) from a stuck completion marker
+// (ans=1 busy=1 long after the answer landed) from an extraction
+// miss (ans=0 busy=0) on a host timeout — the owner Luna red-X shape
+// carried none of this. Allowlisted tokens only, bounded.
 export function compactSnifferDetail(snapshot) {
+  const counts = snapshot?.counts || {}
+  const parts = []
+  if (Number.isFinite(counts.assistant)) parts.push(`ans=${counts.assistant}`)
+  if (Number.isFinite(counts.busy)) parts.push(`busy=${counts.busy}`)
+  if (Number.isFinite(counts.error)) parts.push(`err=${counts.error}`)
   const labels = []
   for (const button of snapshot?.buttons || []) {
     if (!button.label) continue
@@ -169,18 +179,19 @@ export function compactSnifferDetail(snapshot) {
     if (!labels.includes(token)) labels.push(token)
     if (labels.length >= 6) break
   }
-  if (!labels.length) return null
-  const detail = `btns=${labels.join("|")}`
-  return detail.length <= 140 ? detail : detail.slice(0, 140)
+  if (labels.length) parts.push(`btns=${labels.join("|")}`)
+  if (!parts.length) return null
+  const detail = parts.join(" ")
+  return detail.length <= 160 ? detail : detail.slice(0, 160)
 }
 const SNIFFER_CODES = /^BROWSER_(LAYOUT_CHANGED|SEND_DISABLED|SEND_NOT_DISPATCHED|UI_TIMEOUT|RESPONSE_TIMEOUT|CONTROL_OBSTRUCTED|CHAT_NOT_EMPTY|SITE_ERROR|CAPTCHA_REQUIRED|TURN_UNCERTAIN|SESSION_CAPACITY|RATE_LIMITED|ACCESS_DENIED|SESSION_TAB_CLOSED|MODEL_UNAVAILABLE|CATALOGUE_UNAVAILABLE|CATALOGUE_AMBIGUOUS|CONVERSATION_BUSY|LOGIN_REQUIRED)/
 // Attach the sniffer snapshot to a failure. Layout errors always get
 // one (attachLayoutDiagnostics below); send/dispatch failures get one
 // through this entry. Fail-soft: diagnostics never replace the error.
-export async function attachSnifferDiagnostics(error, page, selectors, { stage = null } = {}) {
+export async function attachSnifferDiagnostics(error, page, selectors, { stage = null, forceCode = null } = {}) {
   if (!(error instanceof Error) || !Object.isExtensible(error) || error.snifferSnapshot) return error
-  const code = String(error.message || "").split(":", 1)[0]
-  if (!SNIFFER_CODES.test(code)) return error
+  const code = forceCode || String(error.message || "").split(":", 1)[0]
+  if (!forceCode && !SNIFFER_CODES.test(code)) return error
   try {
     const snapshot = await captureStructuralSnapshot(page, selectors, { stage: stage || error.innerStage || null, code })
     const detail = compactSnifferDetail(snapshot)
@@ -344,7 +355,12 @@ const CHALLENGE_SELECTOR = [
 // scroll to it); a fixed modal must actually intersect the viewport.
 export async function hasVisibleChallenge(page) {
   try {
-    return await page.evaluate((selector) => {
+    // Bounded read: a wedged page evaluate must never hold the
+    // dispatch gate (and every later round) forever. On timeout the
+    // conservative answer is challenge-present, so dispatch pauses
+    // named instead of silently never arriving.
+    return await Promise.race([
+      page.evaluate((selector) => {
       for (const node of document.querySelectorAll(selector)) {
         const src = node.getAttribute("src") || ""
         if (src.includes("size=invisible")) continue
@@ -368,7 +384,9 @@ export async function hasVisibleChallenge(page) {
         return true
       }
       return false
-    }, CHALLENGE_SELECTOR)
+      }, CHALLENGE_SELECTOR),
+      new Promise((resolve) => setTimeout(() => resolve(true), 5000).unref?.())
+    ])
   } catch { return false }
 }
 export const CAPTCHA_MESSAGE = "BROWSER_CAPTCHA_REQUIRED: the website is showing a CAPTCHA/bot check. Solve it yourself in the open plugin browser window, then send again. It is never solved or bypassed automatically"
@@ -412,6 +430,8 @@ export async function inspectTurnState(page, selectors) {
       lastAnswer,
       busy: await hasActiveGeneration(page, selectors.busy).catch(() => true),
       challenge: await hasVisibleChallenge(page),
+      errors: selectors.error
+        ? await page.locator(selectors.error).filter({ visible: true }).count().catch(() => 0) : 0,
       composerValue
     }
   } catch { return null }
@@ -1010,6 +1030,21 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
   if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
   if (await page.locator(selectors.assistant).filter({ visible: true }).count() !== expectedAnswers) throw new Error("BROWSER_CHAT_NOT_EMPTY")
+  // Trigger label before fill: the runtime proved the exact model by
+  // checked radio immediately before this call, but Duck.ai's trigger
+  // shows an abbreviated label ("6 Luna", "5.4 mini") that never equals
+  // the catalogue name, so the preserve-check below always paid a
+  // second full picker open/dismiss cycle per probe. If the label is
+  // unchanged across the fill, no fill-induced switch happened and the
+  // picker cycle is redundant; any change (reactive reset to the
+  // default model) falls through to the full checked-state proof.
+  const triggerLabel = async () => {
+    if (!expectedModel || !selectors.modelTrigger) return null
+    const trigger = page.locator(selectors.modelTrigger).filter({ visible: true })
+    if (await trigger.count().catch(() => 0) !== 1) return null
+    return (await trigger.innerText({ timeout: 2_000 }).catch(() => "")).replace(/\s+/g, " ").trim() || null
+  }
+  const labelBeforeFill = await triggerLabel()
   const input = await usableVisible(page, selectors.composer, { stage: "composer", signal: prepSignal, editable: true, nearSelector: selectors.send })
   // The trial click only probes actionability; it was the tightest gate in
   // the submit path at 2 s while the fill right after it waits 10 s. Gemma
@@ -1053,8 +1088,9 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   // A reactive input handler can change the selected model after the runtime's
   // initial validation. Observe either reviewed picker without reselecting it.
   // Do this before the final gate/history checks; never silently switch it back.
-  if (expectedModel) await selectModel(page, selectors, expectedModel,
-    { preserveCurrent: true, allowAbsentTrigger: expectedAnswers > 0, signal: prepSignal })
+  if (expectedModel && !(labelBeforeFill && await triggerLabel() === labelBeforeFill))
+    await selectModel(page, selectors, expectedModel,
+      { preserveCurrent: true, allowAbsentTrigger: expectedAnswers > 0, signal: prepSignal })
   // Filling a reactive composer may synchronously reveal a gate or restore an
   // old thread, even when Send was already enabled. Recheck before marking the
   // turn submitted; the debounce loop alone does not cover that path.
@@ -1189,7 +1225,7 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   const noteAbort = () => { abortAt ??= Date.now() }
   signal?.addEventListener("abort", noteAbort, { once: true })
   const deadline = Date.now() + timeoutMs
-  let sawBusy = false, completionCandidate = null, overCountSince = null, alertSince = null, emptySince = null, challengeSeen = false
+  let sawBusy = false, completionCandidate = null, overCountSince = null, alertSince = null, emptySince = null, challengeSeen = false, busyStable = null, busyStuck = false
   // A post-submit challenge extends observation by the human window
   // (owner v0.1.6: solved manually, but the abort+15 s / turn bound
   // expired first, the landed answer was never recorded, and round 2
@@ -1229,9 +1265,27 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
       challengeDeadline = Math.max(challengeDeadline ?? 0,
         Date.now() + Math.max(abortObserveMs, Math.min(30_000, captchaWaitMs)))
     }
-    const busy = await hasActiveGeneration(page, selectors.busy)
+    let busy = await hasActiveGeneration(page, selectors.busy)
     sawBusy ||= busy
-    if (busy) completionCandidate = null
+    if (busy) {
+      if (!busyStuck) completionCandidate = null
+      // Busy marker stuck after the answer landed (Stop never
+      // detaches): answer text stable across reads spanning 6 s with
+      // the composer cleared is completion evidence; without this the
+      // turn burns the full observation bound, marks uncertain, and
+      // poisons later rounds for that model.
+      const landedAnswers = page.locator(selectors.assistant).filter({ visible: true })
+      const landedCount = await landedAnswers.count().catch(() => 0)
+      if (landedCount >= expectedAnswers + 1) {
+        const landedText = ((await landedAnswers.nth(landedCount - 1).innerText({ timeout: 5_000 }).catch(() => "")) || "").trim()
+        if (landedText && busyStable?.text === landedText) {
+          if (Date.now() - busyStable.since >= 6000) {
+            const composerValue = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
+            if (composerValue !== null && !String(composerValue).trim()) { busy = false; busyStuck = true }
+          }
+        } else busyStable = landedText ? { text: landedText, since: Date.now() } : null
+      } else busyStable = null
+    } else busyStable = null
     // A transient alert during a live generation (retry notice, model
     // switch) must not kill a recoverable turn; a persistent alert with
     // no generation running is terminal. Bounded either way, no retry.
@@ -1248,12 +1302,27 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
     // the text must hold 300 ms. A stable last-answer text with a
     // stuck count is a stalled turn, not a completion.
     const answers = page.locator(selectors.assistant).filter({ visible: true })
-    if (await answers.count() === expectedAnswers + 1) {
-      const answer = answers.nth(expectedAnswers)
+    const answerCount = await answers.count()
+    if (answerCount >= expectedAnswers + 1) {
+      // Surplus elements in one turn (a thinking panel also matching
+      // the assistant selector) land the final answer last; identical
+      // surplus text is a duplicated answer column and stays
+      // ambiguous fail-closed.
+      if (answerCount > expectedAnswers + 1) {
+        const texts = await answers.evaluateAll((nodes) => nodes.map((node) => (node.innerText || "").trim())).catch(() => [])
+        if (texts.length !== answerCount || texts.slice(expectedAnswers, -1).includes(texts.at(-1))) {
+          completionCandidate = null
+          overCountSince ??= Date.now()
+          if (Date.now() - overCountSince >= 600) throw new Error("BROWSER_AMBIGUOUS_RESPONSE: more than one answer; refusing to guess")
+          await delay(100)
+          continue
+        }
+      }
+      const answer = answers.nth(answerCount - 1)
       overCountSince = null
       const explicitlyDone = selectors.done && await answer.locator(selectors.done).filter({ visible: true }).count() > 0
       if (!busy) {
-        const text = (await withUiTimeoutStage("answer-text", () => answer.innerText({ timeout: 5_000 }))).trim()
+        const text = ((await withUiTimeoutStage("answer-text", () => answer.innerText({ timeout: 5_000 }))) || "").trim()
         if (text.length > 2_000_000) throw new Error("BROWSER_RESPONSE_TOO_LARGE: the completed answer exceeds the local size bound; no retry was sent")
         if (text) {
           emptySince = null
@@ -1273,23 +1342,23 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
             const composerValue = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
             if (composerValue === null || String(composerValue).trim()) { await delay(100); continue }
           }
-          if (await hasActiveGeneration(page, selectors.busy)) { completionCandidate = null; continue }
+          if (!busyStuck && await hasActiveGeneration(page, selectors.busy)) { completionCandidate = null; continue }
           // The site may expose its error in the same render that hides Stop,
           // after the loop's initial error check. Do not return it as success.
           if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR: inspect the website; no retry was sent")
-          if (expectedAnswerHashes) await assertAnswerHistory(page, selectors, expectedAnswerHashes, { additional: 1 })
+          if (expectedAnswerHashes) await assertAnswerHistory(page, selectors, expectedAnswerHashes, { additional: answerCount - expectedAnswers })
           // Prior-history reads yield to the website. It can render new text,
           // another response column, a resumed generation or an error during
           // that validation. Never cache the earlier candidate without a fresh
           // terminal check and one atomic count/text snapshot afterwards.
           if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR: inspect the website; no retry was sent")
-          if (await hasActiveGeneration(page, selectors.busy)
+          if (!busyStuck && await hasActiveGeneration(page, selectors.busy)
             || completionCandidate.terminal && !sawBusy && (!selectors.done || !await answer.locator(selectors.done).filter({ visible: true }).count())) {
             completionCandidate = null
             continue
           }
           const final = await withUiTimeoutStage("answer-snapshot", () => answers.evaluateAll((nodes) => ({ count: nodes.length, text: (nodes.at(-1)?.innerText || "").trim() })))
-          if (final.count !== expectedAnswers + 1) { completionCandidate = null; continue }
+          if (final.count !== answerCount) { completionCandidate = null; continue }
           if (final.text !== text) { completionCandidate = null; continue }
           assertSite(page, site)
           return final.text
@@ -1303,12 +1372,6 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
           }
         }
       } else { completionCandidate = null; emptySince = null }
-    } else if (await answers.count() > expectedAnswers + 1) {
-      // A SPA remount can briefly duplicate the answer node; only a
-      // persistent surplus is ambiguous. Bounded settle, then fail closed.
-      completionCandidate = null
-      overCountSince ??= Date.now()
-      if (Date.now() - overCountSince >= 600) throw new Error("BROWSER_AMBIGUOUS_RESPONSE: more than one answer; refusing to guess")
     } else { completionCandidate = null; overCountSince = null; emptySince = null }
     await delay(100)
   }

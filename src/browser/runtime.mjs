@@ -668,33 +668,82 @@ export class BrowserRuntime {
   }
   async reconcileUncertainOnce(profile, identity, prompt, signal) {
     const pool = this.pool(profile)
+    const deadline = Date.now() + Math.min(this.options.timeoutMs || 120_000, 30_000)
+    // No uncertain mark yet, but the identical probe is still
+    // generating in the background (host timed out round 1, plugin
+    // still observing — the slow default-model shape): wait bounded
+    // for it to settle instead of refusing this round instantly.
+    // A landed answer serves this exact probe (same transcript, same
+    // model, recorded completion); a discarded entry means nothing
+    // dispatched and the caller proceeds fresh; an uncertain mark
+    // appearing meanwhile falls through to the evidence logic below;
+    // still generating at the bound keeps the precise refusal and
+    // nothing is replayed.
+    if (!pool.uncertainRecord(identity.keys, identity.agent, identity.model)) {
+      const inFlight = pool.inFlightEntry(identity.keys, identity.agent, identity.model)
+      if (inFlight) {
+        while (inFlight.busy) {
+          if (Date.now() >= deadline || signal?.aborted) throw new Error("BROWSER_TURN_UNCERTAIN")
+          await new Promise((resolve) => setTimeout(resolve, 250))
+        }
+        if (!pool.entries.has(inFlight.id)) return null
+        if (inFlight.answers > 0 && inFlight.answer
+          && inFlight.request.length === identity.keys.length
+          && inFlight.request.every((key, index) => key === identity.keys[index])) {
+          return { text: inFlight.answer, conversationId: inFlight.id, cached: true }
+        }
+        if (!pool.uncertainRecord(identity.keys, identity.agent, identity.model)) return null
+      } else return null
+    }
     const record = pool.uncertainRecord(identity.keys, identity.agent, identity.model)
     if (!record) return null
     const entry = record.entryId ? pool.entries.get(record.entryId) : null
+    // Every refusal carries the sniffer snapshot from the originating
+    // tab: an uncertain probe that silently never dispatches again
+    // (owner Luna zero-dispatch, rounds 5-6 zero) must name its
+    // ans/busy/err counts in the banner and diagnostics log.
+    const uncertainError = async () => {
+      const error = new Error("BROWSER_TURN_UNCERTAIN")
+      if (entry && !entry.page.isClosed())
+        await attachSnifferDiagnostics(error, entry.page, this.selectors,
+          { stage: "reconcile-uncertain" }).catch(() => {})
+      return error
+    }
     if (!entry || entry.page.isClosed())
-      throw new Error("BROWSER_TURN_UNCERTAIN")
-    const deadline = Date.now() + Math.min(this.options.timeoutMs || 120_000, 30_000)
+      throw await uncertainError()
     // The originating turn may still be under background observation
     // (host timed out, plugin still watching): wait bounded for it to
     // settle instead of refusing round 2 instantly. Its completion
     // clears the mark; expiry keeps the precise refusal.
     while (entry.busy) {
-      if (Date.now() >= deadline || signal?.aborted) throw new Error("BROWSER_TURN_UNCERTAIN")
+      if (Date.now() >= deadline || signal?.aborted) throw await uncertainError()
       await new Promise((resolve) => setTimeout(resolve, 250))
       if (!pool.uncertainRecord(identity.keys, identity.agent, identity.model)) return null
-      if (entry.page.isClosed()) throw new Error("BROWSER_TURN_UNCERTAIN")
+      if (entry.page.isClosed()) throw await uncertainError()
     }
+    // Evidence loop. Terminal evidence decides quickly; only a live
+    // generation or an active challenge justifies waiting. A stable
+    // terminal state with no deciding evidence fails fast precise
+    // instead of holding the reconcile chain (and every later round)
+    // for the full bound while the host timeout masks the cause —
+    // that chain wedge is how rounds degrade to silent zero dispatch.
+    let stableSince = null, stableKey = null
     for (;;) {
       const state = await inspectTurnState(entry.page, this.selectors)
-      if (!state) throw new Error("BROWSER_TURN_UNCERTAIN")
-      if (state.answers === entry.answers + 1 && !state.busy && !state.challenge && state.lastAnswer) {
+      if (!state) throw await uncertainError()
+      const landed = state.answers >= entry.answers + 1 && state.lastAnswer && !state.challenge
+      if (landed && !state.busy) {
         // Require the landed text to hold across a second read so a
         // still-streaming partial is never recorded as the answer.
+        // Count may exceed entry.answers + 1 when a thinking panel
+        // also matches the assistant selector; the last answer is
+        // still the landed turn's text.
         await new Promise((resolve) => setTimeout(resolve, 400))
         const confirm = await inspectTurnState(entry.page, this.selectors)
-        if (confirm && confirm.answers === entry.answers + 1 && !confirm.busy
+        if (confirm && confirm.answers === state.answers && !confirm.busy
           && confirm.lastAnswer === state.lastAnswer) {
           pool.complete(entry, record.keys, state.lastAnswer)
+          entry.answers = state.answers
           pool.releaseWarm(entry.page)
           if (record.model === identity.model)
             return { text: state.lastAnswer, conversationId: entry.id, cached: true }
@@ -710,8 +759,34 @@ export class BrowserRuntime {
         pool.entries.delete(entry.id)
         pool.releaseWarm(entry.page)
         return null
+      } else if (!state.busy && !state.challenge && state.errors > 0
+        && state.answers === entry.answers) {
+        // Site refused the submitted turn (rate-limit/error alert, no
+        // answer): terminal evidence, not an uncertain success. Clear
+        // the mark so an explicit retest can dispatch fresh instead
+        // of poisoning every later round for this model.
+        pool.clearUncertain(identity.keys, identity.agent, identity.model)
+        pool.entries.delete(entry.id)
+        pool.releaseWarm(entry.page)
+        return null
       }
-      if (Date.now() >= deadline || signal?.aborted) throw new Error("BROWSER_TURN_UNCERTAIN")
+      if (Date.now() >= deadline || signal?.aborted) throw await uncertainError()
+      const key = `${state.answers}|${state.busy}|${state.challenge}|${state.errors}|${state.lastAnswer}|${state.composerValue === null ? "null" : state.composerValue ? "filled" : "empty"}`
+      if (key !== stableKey) { stableKey = key; stableSince = Date.now() }
+      // Busy-stuck landed answer: text stable across reads spanning
+      // 3 s with the composer cleared is completion evidence even if
+      // the busy marker never detaches.
+      if (landed && state.busy && Date.now() - stableSince >= 3000
+        && !(state.composerValue || "").trim()) {
+        pool.complete(entry, record.keys, state.lastAnswer)
+        entry.answers = state.answers
+        pool.releaseWarm(entry.page)
+        if (record.model === identity.model)
+          return { text: state.lastAnswer, conversationId: entry.id, cached: true }
+        return null
+      }
+      if (!state.busy && !state.challenge && Date.now() - stableSince >= 2000)
+        throw await uncertainError()
       await new Promise((resolve) => setTimeout(resolve, 500))
     }
   }
@@ -884,7 +959,19 @@ export class BrowserRuntime {
   }
   async chatTurn(profile, request, signal, scope = {}) {
     if (request.tools?.length || request.tool_choice && request.tool_choice !== "none") throw new Error("BROWSER_TEXT_ONLY: tool calling is not supported")
-    const prompt = transcriptOf(request.messages)
+    // A single user turn needs no transcript wrapper: there are no
+    // roles to preserve, and wrapping a host probe's "hi" in a
+    // transcript instruction makes the default reasoning model think
+    // about the wrapper instead of answering like the owner's manual
+    // request (sidebar titles proved the wrapper was what reached
+    // the site). Multi-message requests keep the exact transcript.
+    // transcriptOf still validates shape/size first either way.
+    const wrapped = transcriptOf(request.messages)
+    const prompt = request.messages.length === 1 && request.messages[0].role === "user"
+      ? (typeof request.messages[0].content === "string"
+        ? request.messages[0].content
+        : request.messages[0].content.map((part) => part.text).join("\n"))
+      : wrapped
     const keys = messageKeys(request.messages)
     if (typeof request.model !== "string") throw new Error("BROWSER_MODEL_REQUIRED")
     if (request.n !== undefined && request.n !== 1) throw new Error("BROWSER_SINGLE_RESPONSE_ONLY")
@@ -914,7 +1001,7 @@ export class BrowserRuntime {
     // history stays serial so memory continuity is exact.
     const parallel = this.reuseConnectedTab && identity.freshStart && !identity.key
     const opSignal = parallel ? timeoutIgnoringSignal(signal) : signal
-    const holder = { stage: parallel ? "probe-lane-wait" : "queued" }
+    const holder = { stage: parallel ? "probe-lane-wait" : "queued", hostSignal: signal, page: null }
     const operation = async () => {
       const signal = opSignal
       const pool = this.pool(profile)
@@ -929,6 +1016,7 @@ export class BrowserRuntime {
         // No evidence either way keeps the refusal; nothing replays.
         if (!parallel || !String(error?.message || "").startsWith("BROWSER_TURN_UNCERTAIN")) throw error
         let reconciled
+        holder.stage = "reconcile-uncertain"
         try {
           reconciled = await this.reconcileUncertain(profile, identity, prompt, signal)
           if (reconciled) return reconciled
@@ -957,6 +1045,7 @@ export class BrowserRuntime {
       if (!page) {
         if (pool.usedScopes.size >= 1024) throw new Error("BROWSER_SESSION_CAPACITY: conversation-scope limit reached for this runtime; restart the host/plugin to reset it")
         signal?.throwIfAborted()
+        holder.stage = "catalogue"
         try {
           available = await this.catalogueFor(profile, request.model, signal, { serialDiscovery: parallel })
         } catch (error) {
@@ -984,6 +1073,7 @@ export class BrowserRuntime {
           page = pool.acquireWarm() || await connected.context().newPage()
         } else page = this.reuseConnectedTab ? await this.connectedPage(profile) : await context.newPage()
       }
+      holder.page = page
       const abort = () => { if (!this.reuseConnectedTab) void page.close().catch(() => {}) }
       signal?.addEventListener("abort", abort, { once: true })
       let browserStage = holder.stage = "open-conversation", completedTurn = false
@@ -1075,7 +1165,7 @@ export class BrowserRuntime {
           // Gentle dispatch at the submit instant itself: stagger
           // probe submits and pause while any probe tab waits on a
           // human-solved challenge.
-          beforeSubmit: parallel ? () => this.probeDispatchGate(profile, signal) : undefined,
+          beforeSubmit: parallel ? async () => { holder.stage = "dispatch-gate"; try { await this.probeDispatchGate(profile, signal) } finally { holder.stage = "send-and-wait" } } : undefined,
           expectedAnswers: entry.answers, expectedAnswerHashes: [...entry.answerHashes], expectedModel: model, onSubmit: () => { entry.submitted = true }
         })
         // Record the confirmed answer before honouring a late abort:
@@ -1185,6 +1275,17 @@ export class BrowserRuntime {
           ...(this.challengeGates.get(profile)?.pages.size && !error.challengeWaiting
             ? { challengeWaiting: { value: true, configurable: true } } : {})
         })
+        // Host timeout during send-and-wait is the one failure shape
+        // with no snapshot: the operation keeps observing in the
+        // background, so the caller error carried stage+state but
+        // never ans/busy counts — slow generation, stuck busy marker
+        // and extraction miss were indistinguishable (owner Luna
+        // red X, no banner cause). Capture the sanitized structural
+        // snapshot read-only from the probe tab at the timeout
+        // instant; it rides the banner and the diagnostics log.
+        if (signal?.aborted && holder.page && !holder.page.isClosed?.())
+          await attachSnifferDiagnostics(error, holder.page, this.selectors,
+            { stage: holder.stage, forceCode: "BROWSER_CANCELLED" }).catch(() => {})
         await this.recordDiagnostics(error, profile)
       }
       throw error
