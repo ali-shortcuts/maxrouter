@@ -1225,7 +1225,7 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   const noteAbort = () => { abortAt ??= Date.now() }
   signal?.addEventListener("abort", noteAbort, { once: true })
   const deadline = Date.now() + timeoutMs
-  let sawBusy = false, completionCandidate = null, overCountSince = null, alertSince = null, emptySince = null, challengeSeen = false, busyStable = null, busyStuck = false
+  let sawBusy = false, completionCandidate = null, overCountSince = null, alertSince = null, emptySince = null, challengeSeen = false, busyStable = null, busyStuck = false, landedSeenText = null, landedTextChanged = false
   // A post-submit challenge extends observation by the human window
   // (owner v0.1.6: solved manually, but the abort+15 s / turn bound
   // expired first, the landed answer was never recorded, and round 2
@@ -1270,16 +1270,26 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
     if (busy) {
       if (!busyStuck) completionCandidate = null
       // Busy marker stuck after the answer landed (Stop never
-      // detaches): answer text stable across reads spanning 6 s with
-      // the composer cleared is completion evidence; without this the
-      // turn burns the full observation bound, marks uncertain, and
-      // poisons later rounds for that model.
+      // detaches): completion evidence only when the landed text was
+      // OBSERVED to change (empty -> text, or streaming growth) and
+      // then held stable for 12 s with the composer cleared. A
+      // partial answer that never changes while generation runs
+      // (slow burst: 'par' stable for the whole 8 s generation) must
+      // never complete on stability alone — the previous 6 s
+      // stable-only rule returned that partial as the answer. Text
+      // that never changed at all (answer landed complete before the
+      // first poll, marker stuck) needs 30 s stability, beyond any
+      // slow-generation chunk cadence. Without this the turn burns
+      // the full observation bound, marks uncertain, and poisons
+      // later rounds for that model.
       const landedAnswers = page.locator(selectors.assistant).filter({ visible: true })
       const landedCount = await landedAnswers.count().catch(() => 0)
       if (landedCount >= expectedAnswers + 1) {
         const landedText = ((await landedAnswers.nth(landedCount - 1).innerText({ timeout: 5_000 }).catch(() => "")) || "").trim()
+        if (landedSeenText === null) landedSeenText = landedText
+        else if (landedText !== landedSeenText) { landedTextChanged = true; landedSeenText = landedText }
         if (landedText && busyStable?.text === landedText) {
-          if (Date.now() - busyStable.since >= 6000) {
+          if (Date.now() - busyStable.since >= (landedTextChanged ? 12_000 : 30_000)) {
             const composerValue = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
             if (composerValue !== null && !String(composerValue).trim()) { busy = false; busyStuck = true }
           }

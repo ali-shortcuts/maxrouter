@@ -774,9 +774,12 @@ export class BrowserRuntime {
       const key = `${state.answers}|${state.busy}|${state.challenge}|${state.errors}|${state.lastAnswer}|${state.composerValue === null ? "null" : state.composerValue ? "filled" : "empty"}`
       if (key !== stableKey) { stableKey = key; stableSince = Date.now() }
       // Busy-stuck landed answer: text stable across reads spanning
-      // 3 s with the composer cleared is completion evidence even if
-      // the busy marker never detaches.
-      if (landed && state.busy && Date.now() - stableSince >= 3000
+      // 12 s with the composer cleared is completion evidence even if
+      // the busy marker never detaches. Shorter windows return
+      // still-streaming partials as answers (slow generation holds a
+      // partial stable for its whole run), so the window must exceed
+      // streaming chunk cadence; the 30 s reconcile deadline bounds it.
+      if (landed && state.busy && Date.now() - stableSince >= 12_000
         && !(state.composerValue || "").trim()) {
         pool.complete(entry, record.keys, state.lastAnswer)
         entry.answers = state.answers

@@ -4231,6 +4231,41 @@ test("slow generation burst: two 6-model rounds every probe dispatched within ho
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
 
+// Slow streaming with a long chunk pause: partial text grows, holds
+// stable for 7 s while the busy marker stays up, then the final text
+// lands and busy detaches. Busy-stuck stable-text completion must
+// never return the partial; only the full final text is the answer.
+test("slow streaming chunk pause: full text returned, never partial", async () => {
+  const { context, page } = await fixture({ customPicker: true, generationMs: 300 })
+  try {
+    await context.route("**/*", (route) => route.fulfill({
+      contentType: "text/html",
+      body: `<!doctype html><meta charset="utf-8">
+        <button id="new">New Chat</button>
+        <textarea id="prompt"></textarea>
+        <button id="send" type="button" aria-label="Send">Send</button>
+        <div id="busy" hidden>Generating</div><div id="error" hidden>Error</div>
+        <section id="answers"></section>
+        <script>
+        window.__sent = 0;
+        document.getElementById('send').onclick = () => {
+          window.__sent++;
+          document.getElementById('prompt').value = '';
+          document.getElementById('busy').hidden = false;
+          const a = document.createElement('div'); a.className = 'answer'; a.textContent = 'par';
+          document.getElementById('answers').append(a);
+          setTimeout(() => { a.textContent = 'partial answer'; }, 2000);
+          setTimeout(() => { a.textContent = 'OK full answer'; document.getElementById('busy').hidden = true; }, 9000);
+        };
+        </script>`
+    }))
+    await page.goto(site.url)
+    const text = await sendChat(page, site, customSelectors, { prompt: "hi" })
+    assert.equal(text, "OK full answer")
+    assert.equal(await page.evaluate(() => window.__sent), 1)
+  } finally { await context.close() }
+})
+
 // Owner v0.1.6: parallel tabs dispatch and models answer, but a CAPTCHA
 // appears mid-burst; the owner solves it manually and the plugin does
 // not wait — answers are not returned/recorded, and round 2 fails 6/6
