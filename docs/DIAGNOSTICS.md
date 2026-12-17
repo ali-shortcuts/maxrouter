@@ -53,7 +53,12 @@ send=0 new-chat=1 model-trigger=1 viewport=1280x585 btns=Tools|Send
 ```
 
 `btns=` lists the button labels actually found near the composer, so
-a stale send selector names itself in the banner. A queued/gated
+a stale send selector names itself in the banner. A host timeout
+during generation also captures a snapshot at the timeout instant,
+with answer/busy/error counts in the banner, for example
+`ans=0 busy=1 err=0` (still generating — the model is slow, not an
+extraction miss) versus `ans=1 busy=1` (answer landed, completion
+marker stuck) versus `ans=0 busy=0` (nothing rendered). A queued/gated
 failure instead rides the banner as, for example:
 
 ```text
