@@ -30,7 +30,7 @@ test("OpenCode MCP example uses a local stdio server and documents host-owned to
   expect(server.command).toEqual(["node", "/absolute/path/to/opencode-multiverse-auth/bin/multiverse-mcp.mjs"])
   expect(server.environment.MULTIVERSE_CONFIG_DIR).toBe("/absolute/path/to/private/multiverse-config")
   const guide = read("docs/INSTALL-OPENCODE.md")
-  const jsonConfig = guide.match(/```json\n([\s\S]*?)\n```/)
+  const jsonConfig = guide.match(/```json\r?\n([\s\S]*?)\r?\n```/)
   expect(jsonConfig).not.toBeNull()
   expect(JSON.parse(jsonConfig[1])).toEqual(config)
   expect(guide).toContain("OpenCode's primary model/provider")
