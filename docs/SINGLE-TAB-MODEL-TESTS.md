@@ -6,24 +6,26 @@
 > connected tab burned queued probes' host timeouts under slow
 > generation (filled-but-never-sent drafts, round-2 zero dispatch).
 > Keyed/agent/continuation turns remain serial on their conversation
-> tab with exact memory continuity. A closed connected tab is still a
-> retained stop and is never replaced or adopted from a probe tab.
-> The historical single-tab design below is kept for context.
+> tab with exact memory continuity. If the connected tab closes, an
+> already-open same-origin warm probe may be promoted only when it has
+> no uncertain turn or recorded navigation failure; no replacement
+> tab/context is opened. With no safe existing page, the retained stop
+> remains. The historical single-tab design below is kept for context.
 
 ## Cause and scope
 
 The previous new-conversation path always called `context.newPage()` and navigated the fixed site root, even when discovery had already connected to a usable website tab. A host's multi-model test therefore created a tab/navigation per model. The owner screenshots show ten discovered Gemma choices followed by `BROWSER_NAVIGATION_FAILED` test failures. That error identifies a navigation-stage failure, not proof of a particular model-picker failure or a backend model identity.
 
-Gemma and Duck.ai now pin the existing connected tab per profile. Their profile queue serializes independent probes; each new conversation uses reviewed New Chat, checks empty history, rediscovers enabled choices, selects the exact requested UI identity and verifies it before Send. There is no per-test `newPage()` or `goto()`, no automatic retry, no alternative model/provider and no direct website HTTP/API request. Existing exact-selection safeguards are retained rather than replaced by permissive matching. Other sites' conversation-tab lifecycle is unchanged. No saved configuration, login flow, cookie policy or production selector was changed.
+Gemma and Duck.ai keep the connected page for keyed agent conversations and continuations. Keyless model-test probes run on bounded parallel tabs in the same isolated browser context; they reuse completed warm probe tabs when possible and otherwise open a page inside that existing context. Each probe checks an empty chat, selects the exact requested UI identity and verifies it before its single Send. The connected tab is not navigated for parallel probe dispatch. There is no automatic retry, alternative model/provider or direct website HTTP/API request. Existing exact-selection safeguards are retained rather than replaced by permissive matching. Other sites' conversation-tab lifecycle is unchanged. No saved configuration, login flow, cookie policy or production selector was changed.
 
 ## Safety and limits
 
 - One tab can carry **one live website conversation**, not arbitrarily interleaved agent histories. A new conversation detaches older ones; old continuations stop with `BROWSER_CONVERSATION_CLOSED`. Retained explicit-ID cached replies remain readable locally. No guessed URL replay or silent transcript injection.
 - Same initial probe text can be sent to distinct UI models without a completed-model duplicate collision. Exact uncertain-turn guards remain independent of model and host ID, preventing replay after timeout/cancellation.
 - Busy generation prevents resetting the connected chat. Abort does not close the tab or promise server-side cancellation. No automatic stop click or resend.
-- Sequencing (owner report 2026-12-14, Duck.ai in Magpie: first model answered, later tests failed in ~50 ms without reaching the website): New Chat settling is awaited, bounded, until the empty idle chat renders and holds across a stability window; reading the DOM once, instantly, after the click mistook the SPA transition's still-rendered previous chat for a non-empty chat. A queued probe also awaits natural idle (bounded) while the previous turn finishes. A repeated no-ID probe with no assistant history (pressing Test again) is a fresh start and begins a new conversation instead of failing for the runtime's lifetime; uncertain identical submissions are still never replayed, and a closed connected tab still stops with `BROWSER_SESSION_TAB_CLOSED` until explicit reconnection.
+- Sequencing (owner report 2026-12-14, Duck.ai in Magpie: first model answered, later tests failed in ~50 ms without reaching the website): New Chat settling is awaited, bounded, until the empty idle chat renders and holds across a stability window; reading the DOM once, instantly, after the click mistook the SPA transition's still-rendered previous chat for a non-empty chat. A queued probe also awaits natural idle (bounded) while the previous turn finishes. A repeated no-ID probe with no assistant history (pressing Test again) is a fresh start and begins a new conversation instead of failing for the runtime's lifetime; uncertain identical submissions are still never replayed. When the connected tab is gone, a clean same-origin warm probe may be promoted in place; without one, `BROWSER_SESSION_TAB_CLOSED` still requires explicit reconnection.
 - Close, idle expiry, eviction and failed-turn cleanup retire local metadata without closing the connected tab. Explicit runtime disposal still closes its owned browser contexts normally.
-- Closing the connected tab/browser stops; subsequent model tests do not start a replacement. Explicit connection/setup is separate. On a fresh runtime opening a saved profile, its initial existing blank page can navigate to the fixed root once.
+- If the connected tab closes but the same isolated context remains open, recovery may adopt an unmanaged same-origin tab the user reopened or promote an existing same-origin warm probe. The candidate must be idle, certain, and free of a recorded navigation failure; a warm page in its brief cleanup window is waited on for at most five seconds and is never reused while busy. Recovery itself opens no replacement tab/context. If no safe page appears, or the context closes, `BROWSER_SESSION_TAB_CLOSED` remains the stop. A later independent model probe may open its own page within the still-open context. On a fresh runtime opening a saved profile, its initial existing blank page can navigate to the fixed root once.
 - This is same-instance reuse of the isolated website profile, not attachment to personal Chrome or cross-process sharing.
 
 ## Regression evidence (intercepted Chromium, not live acceptance)

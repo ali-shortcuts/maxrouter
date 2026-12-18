@@ -1,6 +1,6 @@
 {
   "name": "opencode-multiverse-auth",
-  "version": "0.1.14",
+  "version": "0.1.15",
   "description": "Browser-only Magpie/OpenCode plugin for Duck.ai, G4F Chat, AskAI.free, T3 Chat, Gemma AI, Infinall and Arena. Local browser profiles; no upstream API adapters.",
   "type": "module",
   "main": "./opencode.mjs",
@@ -73,7 +73,7 @@
     "test:browser": "node --test test/browser/*.node.mjs"
   },
   "magpie": {
-    "name": "Multiverse \u00b7 Browser only",
+    "name": "Multiverse · Browser only",
     "icon": "https://app.infinall.ai/favicon.ico",
     "summary": {
       "en": "Seven browser-only website connections. Browser/guest or masked own-site cookie entry (local-helper fallback), lazy isolated profiles, live UI model discovery and bounded conversation-ID tab reuse. Selector setup required for five sites."

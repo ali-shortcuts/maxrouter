@@ -231,9 +231,10 @@ const definitions = [
     // Acceptance round 2, 2026-12-10, guest-only Playwright, 2 sends:
     // multi-turn AND model-switch now re-verified in this VM. Turn 1 on
     // Gemma 4 26B -> exact "OK" (~3 s); picker opened with 23 menuitems
-    // (no aria-disabled/aria-checked on any item; UPGRADE is text only,
-    // so :not(:has-text("Upgrade")) stays the enabled-ness signal and
-    // the trigger label the only selection proof); switched to GPT-5.4
+    // (no aria-disabled/aria-checked on any item; UPGRADE is a visible
+    // badge. The picker maps every menuitem and the UI parser excludes the
+    // explicit badge element, never a model name; trigger label is the
+    // selection proof); switched to GPT-5.4
     // Mini (label changed); turn 2 same tab on the new model -> exact
     // "OK" (~2 s) recalling the prior word. Stop detached both turns,
     // no error text, no failed requests. Open, not claimed: only one
@@ -255,9 +256,10 @@ const definitions = [
     // controls: the mapped sidebar aria-label plus "New Chat ⌘⇧U";
     // freshChat resolves the text-labelled alt when the sidebar is
     // hidden instead of reloading home. Picker: 23 items, NONE marked
-    // disabled; 13 carry a clickable UPGRADE badge, excluded by badge
-    // text (:not(:has-text("Upgrade")) is case-insensitive), never by
-    // disabled state. Generic composer/trigger selectors are bounded
+    // disabled; 13 carry a clickable UPGRADE badge. The role-only map
+    // leaves them visible to the UI parser, which excludes the explicit
+    // nested/sibling badge rather than guessing from a model name. Generic
+    // composer/trigger selectors are bounded
     // to the send-button neighbourhood so a decoy textarea/menu cannot
     // shadow them; a pre-hydration fill wipe is refilled pre-submit.
     selectors: {
@@ -266,7 +268,7 @@ const definitions = [
       // Reasoning uses chat-markdown too; never combine it with final answers.
       assistant: ".chat-markdown.bg-transparent.text-foreground", busy: 'button[aria-label^="Stop"]',
       modelTrigger: 'button[aria-haspopup="menu"]',
-      modelOptions: '[role="menuitem"]:not(:has-text("Upgrade"))', modelIdAttribute: "text"
+      modelOptions: '[role="menuitem"]', modelIdAttribute: "text"
     }
   },
   { id: "infinall", label: "Infinall", url: "https://app.infinall.ai/", anonymous: false, cookieDomains: Object.freeze(["app.infinall.ai", "infinall.ai"]) },

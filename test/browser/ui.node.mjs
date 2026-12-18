@@ -484,13 +484,16 @@ test("gemma stale turn-2 text never completes when no new element appears", asyn
 // plus "New Chat ⌘⇧U"); 23 picker items, none disabled, 13 carrying a
 // clickable UPGRADE badge that discovery must exclude by badge text.
 const GEMMA_FREE = ["GPT-5.4 Mini", "Gemini 3.1 Flash Lite Preview", "Gemma 4 26B", "Llama 4 Maverick", "Llama 4 Scout", "DeepSeek V4 Flash"]
-async function gemmaParityFixture({ decoys = false, sidebarHidden = false, hydrationWipe = false } = {}) {
+async function gemmaParityFixture({ decoys = false, sidebarHidden = false, hydrationWipe = false, externalUpgradeBadge = false } = {}) {
   const gemma = siteById("gemma")
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
   const submissions = [], clicks = []
   await context.exposeBinding("recordSubmit", (_s, entry) => submissions.push(entry))
   await context.exposeBinding("recordClick", (_s, entry) => clicks.push(entry))
   const upgrade = ["GPT-5.4", "Claude Sonnet 4.6", "Gemini 3.1 Pro Preview"]
+  const upgradeRows = upgrade.map((m) => externalUpgradeBadge
+    ? `<div class="model-row"><button role="menuitem">${m}</button><span class="upgrade-badge">UPGRADE</span></div>`
+    : `<button role="menuitem">${m} <span>UPGRADE</span></button>`).join("")
   await context.route("**/*", (route) => {
     if (route.request().url() !== gemma.url) return route.abort()
     return route.fulfill({ contentType: "text/html", body: `<!doctype html><meta charset="utf-8">
@@ -505,7 +508,7 @@ async function gemmaParityFixture({ decoys = false, sidebarHidden = false, hydra
   <button id="trigger" aria-haspopup="menu" aria-expanded="false">${GEMMA_FREE[0]}</button>
   <button id="search-pro">Search Pro</button>
   <button id="send" aria-label="Send message" disabled>Send</button></div>
-  <div id="menu" hidden>${GEMMA_FREE.map((m) => `<button role="menuitem">${m}</button>`).join("")}${upgrade.map((m) => `<button role="menuitem">${m} <span>UPGRADE</span></button>`).join("")}</div>
+  <div id="menu" hidden>${GEMMA_FREE.map((m) => `<button role="menuitem">${m}</button>`).join("")}${upgradeRows}</div>
   <div>${["Summary", "Code", "Design", "Research", "Get Inspired", "Think Deeply", "Learn Gently"].map((c) => `<button class="chip">${c}</button>`).join("")}</div>
   <button aria-label="Stop generating" hidden>Stop</button></main>
   <script>
@@ -520,6 +523,8 @@ async function gemmaParityFixture({ decoys = false, sidebarHidden = false, hydra
   [...menu.children].forEach((b) => b.onclick = () => {
     current = b.textContent.replace('UPGRADE', '').trim(); trigger.textContent = current;
     menu.hidden = true; trigger.setAttribute('aria-expanded', 'false'); });
+  window.upgradeOptionClicks = 0;
+  document.querySelectorAll('.model-row [role="menuitem"]').forEach((option) => option.addEventListener('click', () => window.upgradeOptionClicks++));
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { menu.hidden = true; trigger.setAttribute('aria-expanded', 'false'); } });
   const fresh = () => { document.getElementById('answers').replaceChildren(); ta.value = ''; sync(); };
   document.querySelector('[aria-label="Start a new chat from the sidebar"]').onclick = fresh;
@@ -565,6 +570,24 @@ test("gemma parity: production map, 6 models x 3 rounds plus keyed continuation,
     assert.deepEqual(clicks, [], "chips, Search Pro and Add files are never clicked")
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
+test("Gemma excludes a paid model when Upgrade is a sibling badge and refuses direct selection", async () => {
+  const { context, page, submissions } = await gemmaParityFixture({ externalUpgradeBadge: true })
+  const gemma = siteById("gemma")
+  try {
+    const models = await discoverModels(page, gemma, gemma.selectors)
+    assert.deepEqual([...models.values()].map((model) => model.name), GEMMA_FREE)
+    await assert.rejects(selectModel(page, gemma.selectors,
+      { id: "paid-fixture", name: "GPT-5.4", value: "GPT-5.4" }), /BROWSER_MODEL_UNAVAILABLE/)
+    assert.equal(await page.evaluate(() => window.upgradeOptionClicks), 0)
+    assert.equal(submissions.length, 0)
+    await page.locator("#menu").evaluate((menu) => {
+      menu.innerHTML = '<button role="menuitem">Upgrade Preview</button><button role="menuitem">Only free model</button><div class="model-row"><button role="menuitem">Paid row</button><span class="upgrade-badge">UPGRADE</span></div>'
+    })
+    const singleFree = await discoverModels(page, gemma, gemma.selectors)
+    assert.deepEqual([...singleFree.values()].map((model) => model.name), ["Upgrade Preview", "Only free model"])
+  } finally { await context.close() }
+})
+
 test("gemma parity: decoy menu button and decoy textarea never shadow composer or picker", async () => {
   const { context, page, submissions } = await gemmaParityFixture({ decoys: true })
   const gemma = siteById("gemma")
@@ -739,7 +762,7 @@ test("host abort mid-generation: completion is observed, next probes are not poi
     assert.deepEqual(submissions.map((entry) => entry.model), ["a", "b", "a"])
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
-test("tab closed mid-sequence fails precisely, opens no replacement, and sends nothing more", async () => {
+test("tab closed mid-sequence promotes a clean warm probe and round two still dispatches", async () => {
   const { context, page, submissions } = await fixture({ asyncNewChatMs: 300 })
   const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 15000 })
   runtime.context = async () => context
@@ -749,13 +772,47 @@ test("tab closed mid-sequence fails precisely, opens no replacement, and sends n
     const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
     const probe = (model) => ({ model, max_tokens: 16, messages: [{ role: "user", content: "hi" }] })
     assert.equal((await runtime.chatTurn(profile, probe(byName["Model A"]))).text, "Fixture answer")
+    assert.equal(context.pages().length, 2, "connected tab plus completed warm probe")
     await page.close()
-    await assert.rejects(runtime.chatTurn(profile, probe(byName["Model B"])), /BROWSER_SESSION_TAB_CLOSED/)
-    await assert.rejects(runtime.chatTurn(profile, probe(byName["Model A"])), /BROWSER_SESSION_TAB_CLOSED/)
-    assert.equal(submissions.length, 1)
-    assert.equal(context.pages().length, 1, "only the retained probe tab remains; no replacement connected tab")
+    assert.equal(context.pages().length, 1, "the open warm probe keeps this browser context alive")
+    assert.equal((await runtime.chatTurn(profile, probe(byName["Model B"]))).text, "Fixture answer")
+    assert.equal((await runtime.chatTurn(profile, probe(byName["Model A"]))).text, "Fixture answer")
+    assert.deepEqual(submissions.map((entry) => entry.model), ["a", "b", "a"])
+    assert.equal(context.pages().length, 2, "warm promotion did not create a replacement browser window")
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
+test("closed anchor waits for warm cleanup, then dispatches concurrent round two safely", async () => {
+  const { context, page, submissions } = await fixture({ asyncNewChatMs: 300, modelCount: 3 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 15_000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const listed = await runtime.models(profile)
+    const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
+    const probe = (model) => ({ model, max_tokens: 16, messages: [{ role: "user", content: "same harmless fixture probe" }] })
+    assert.equal((await runtime.chatTurn(profile, probe(byName["Fixture model 0"]))).text, "Fixture answer")
+    const entry = [...runtime.pool(profile).entries.values()][0]
+    const warm = entry.page
+    assert.equal(runtime.pool(profile).isWarm(warm), true)
+    entry.busy = true // simulate the bounded post-answer cleanup window
+    await page.close()
+    const pending = Promise.all([
+      runtime.chatTurn(profile, probe(byName["Fixture model 1"])),
+      runtime.chatTurn(profile, probe(byName["Fixture model 2"]))
+    ])
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(submissions.length, 1, "the busy warm page is not reused or dispatched to")
+    assert.equal(context.pages().length, 1, "no replacement tab is opened while recovery waits")
+    entry.busy = false
+    const results = await pending
+    assert.deepEqual(results.map((result) => result.text), ["Fixture answer", "Fixture answer"])
+    assert.equal(submissions.length, 3, "both independent round-two probes dispatch once")
+    assert.deepEqual(submissions.slice(1).map((row) => row.model).sort(), ["value-1", "value-2"])
+    assert.equal(context.pages().length, 3, "the safe warm tab is promoted inside the existing context")
+    assert.equal(runtime.connectedPages.get(profile), warm)
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+
 test("abort after submit observes boundedly, then times out without another send", async () => {
   const { context, page, submissions } = await fixture({ neverDone: true })
   const controller = new AbortController()
@@ -789,29 +846,38 @@ test("runtime runs same-profile fresh turns with bounded retained conversation t
     assert.ok(context.pages().length <= 3) // Connected tab plus bounded probe tabs.
   } finally { await runtime.dispose(); await context.close() }
 })
-test("unknown model and tool calls fail before submit; sampling/token parameters are ignored", async () => {
+test("optional tool metadata does not block a text-only turn; required tools fail before submit", async () => {
   const { context, submissions } = await fixture()
   const runtime = new BrowserRuntime("duckai", { selectors })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
-    const base = { model: "not-a-model", messages: [{ role: "user", content: "hello" }] }
-    await assert.rejects(runtime.chat(profile, base), /BROWSER_MODEL_UNAVAILABLE/)
-    await assert.rejects(runtime.chat(profile, { ...base, tools: [{}] }), /BROWSER_TEXT_ONLY/)
-    assert.equal(submissions.length, 0)
-    // Sampling/token parameters the website UI cannot honor are accepted
-    // and ignored, never rejected: Magpie's "Test models" always sends
-    // max_tokens: 16 on its Chat probe, and rejecting it failed every
-    // model with 400 BROWSER_UNSUPPORTED_PARAMETER although discovery
-    // worked. The site decides sampling and reply length.
     const model = [...(await runtime.models(profile)).values()].find((entry) => entry.name === "Model B").id
+    const messages = [{ role: "system", content: "Reply concisely." }, { role: "user", content: "hello" }]
+    await assert.rejects(runtime.chat(profile, { model: "not-a-model", messages }), /BROWSER_MODEL_UNAVAILABLE/)
+    await assert.rejects(runtime.chat(profile, { model, messages, tools: [{ type: "function", function: { name: "context7" } }], tool_choice: "required" }), /BROWSER_TEXT_ONLY/)
+    await assert.rejects(runtime.chat(profile, { model, messages: [
+      { role: "assistant", content: null, tool_calls: [{ id: "fixture", type: "function" }] },
+      { role: "tool", content: "fixture result" }, { role: "user", content: "continue" }
+    ] }), /BROWSER_TEXT_ONLY/)
+    await assert.rejects(runtime.chat(profile, { model, messages: [{ role: "user", content: [{ type: "image_url", image_url: {} }] }] }), /BROWSER_TEXT_ONLY/)
+    assert.equal(submissions.length, 0)
+    // OpenCode/MCP agent hosts can advertise optional host tools on every
+    // call. The website has no native tool execution, so automatic tool
+    // catalogs are ignored while the plain text transcript still dispatches.
+    // Sampling/token parameters are likewise accepted and ignored.
     const answer = await runtime.chat(profile, {
-      model, messages: [{ role: "user", content: "hello" }],
+      model, messages,
+      tools: [{ type: "function", function: { name: "context7", parameters: { type: "object" } } }],
+      tool_choice: "auto", parallel_tool_calls: true,
       temperature: 0, top_p: 1, max_tokens: 16, max_completion_tokens: 100,
       seed: 7, stop: ["never"], response_format: { type: "json_object" }
     })
     assert.equal(answer, "Fixture answer")
     assert.equal(submissions.length, 1)
+    assert.ok(submissions[0].prompt.includes("SYSTEM:\nReply concisely."))
+    assert.ok(submissions[0].prompt.includes("USER:\nhello"))
+    assert.equal(submissions[0].prompt.includes("context7"), false)
     assert.equal(context.pages().length, 2) // Connected tab plus the probe's own tab.
   } finally { await runtime.dispose(); await context.close() }
 })
@@ -1146,8 +1212,8 @@ test("host bridge preserves identity across two turns and exposes close/list act
 })
 
 test("Magpie Test-models probe shape (max_tokens: 16) reaches the browser instead of 400", async () => {
-  // User-observed 2026-12-10 in installed Magpie on Windows: discovery
-  // worked, but "Test models" failed EVERY model with 400
+  // Reported in installed Magpie on Windows: discovery worked, but
+  // "Test models" failed EVERY model with 400
   // BROWSER_UNSUPPORTED_PARAMETER. Magpie's Chat probe always sends
   // {"model","messages":[{"role":"user","content":"hi"}],"max_tokens":16}
   // (yetone/magpie internal/provider/test.go tinyBody); the bridge used to
@@ -1776,7 +1842,7 @@ test("new live-flow runner proves runtime same-tab continuation and cached retry
   await context.route("**/*", (route) => route.request().url() === siteById("gemma").url
     ? route.fulfill({ contentType: "text/html", body: `<!doctype html><button aria-label="Start a new chat from the sidebar">New chat</button>
     <textarea></textarea><button aria-label="Send message">Send</button><button aria-label="Stop" hidden>Stop</button>
-    <button aria-haspopup="menu">Model A</button><section id="options" hidden><div role="menuitem"><div>Model A</div><div>Basic</div></div><div role="menuitem">Paid Upgrade</div></section><main></main>
+    <button aria-haspopup="menu">Model A</button><section id="options" hidden><div role="menuitem"><div>Model A</div><div>Basic</div></div><div role="menuitem"><div>Paid model</div><span class="upgrade-badge">UPGRADE</span></div></section><main></main>
     <script>
       document.querySelector('[aria-haspopup="menu"]').onclick=()=>document.getElementById('options').hidden=false;
       document.addEventListener('keydown',e=>{if(e.key==='Escape')document.getElementById('options').hidden=true});
@@ -2404,6 +2470,58 @@ test("MCP agent tools use actual browser runtime, isolate agent conversations an
   }
 })
 
+test("MCP agent recovers a new Duck.ai session only on a safe same-origin reopened tab", async () => {
+  const { BrowserHarness } = await import("../../src/browser/harness.mjs")
+  const { createMcpServer } = await import("../../src/browser/mcp.mjs")
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js")
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js")
+  const { context, page, submissions } = await fixture({}, siteById("duckai"))
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 3000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  const harness = new BrowserHarness({ connections: { duckai: profile }, runtimeFactory: () => runtime })
+  const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair()
+  const server = createMcpServer(harness)
+  const client = new Client({ name: "duckai-agent-fixture", version: "1.0.0" })
+  const call = async (name, arguments_) => {
+    const result = await client.callTool({ name, arguments: arguments_ })
+    assert.notEqual(result.isError, true, result.content?.[0]?.text)
+    return JSON.parse(result.content[0].text)
+  }
+  try {
+    await server.connect(serverTransport)
+    await client.connect(clientTransport)
+    const { models } = await call("multiverse_models", { site: "duckai" })
+    const firstInput = {
+      site: "duckai", model: models[0].id, agent: "planner", conversationId: "mcp-session-one",
+      messages: [{ role: "user", content: "first local MCP fixture turn" }]
+    }
+    const first = await call("multiverse_chat", firstInput)
+    assert.equal(first.text, "Fixture answer")
+    assert.equal(submissions.length, 1)
+    const entry = [...runtime.pool(profile).entries.values()][0]
+    assert.equal(entry.page, page)
+    assert.equal(entry.scope.endsWith("mcp-session-one"), true)
+    await page.close()
+    assert.equal(entry.page.isClosed(), true)
+    const closedContinuation = await client.callTool({ name: "multiverse_chat", arguments: firstInput })
+    assert.equal(closedContinuation.isError, true)
+    assert.equal(JSON.parse(closedContinuation.content[0].text).error, "BROWSER_SESSION_TAB_CLOSED")
+    assert.equal(submissions.length, 1, "the previous turn is never replayed on a different page")
+    const reopened = await context.newPage()
+    await reopened.goto(site.url)
+    const second = await call("multiverse_chat", {
+      ...firstInput, conversationId: "mcp-session-two",
+      messages: [{ role: "user", content: "independent local MCP fixture turn" }]
+    })
+    assert.equal(second.text, "Fixture answer")
+    assert.equal(submissions.length, 2)
+    assert.equal(submissions[1].prompt.includes("independent local MCP fixture turn"), true)
+  } finally {
+    await client.close(); await server.close(); await harness.dispose(); await context.close()
+  }
+})
+
 test("uncertain agent turn cannot be resent by changing host ID or UI model and creates no replacement tab", async () => {
   const { context, submissions } = await fixture({ neverDone: true })
   const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 1000 })
@@ -2686,7 +2804,7 @@ async function gemmaProductionFixture({ markerReplies = false } = {}) {
     <button aria-label="Start a new chat from the sidebar">New Chat</button><textarea></textarea>
     <button aria-label="Send message" disabled>Send</button><button aria-label="Stop generating" hidden>Stop</button>
     <button aria-haspopup="menu" aria-expanded="false">Fixture model 1</button><section id="choices" hidden>${options}
-      <button role="menuitem">Upgrade premium</button><button role="menuitem" aria-disabled="true">Unavailable</button></section><main></main>
+      <div class="model-row"><button role="menuitem">GPT-5.4</button><span class="upgrade-badge">UPGRADE</span></div><button role="menuitem" aria-disabled="true">Unavailable</button></section><main></main>
     <script>
       const input=document.querySelector('textarea'), send=document.querySelector('[aria-label="Send message"]');
       const stop=document.querySelector('[aria-label="Stop generating"]'), trigger=document.querySelector('[aria-haspopup="menu"]'), menu=document.getElementById('choices');
@@ -3393,6 +3511,39 @@ test("Gemma production custom picker selects all ten models on bounded parallel 
   }
 })
 
+test("Gemma round two dispatches on a safe warm tab when its recorded tab closes", async () => {
+  const { context, page, submissions } = await gemmaProductionFixture({ markerReplies: true })
+  const runtime = new BrowserRuntime("gemma", { timeoutMs: 4000 })
+  const profile = newProfileId()
+  runtime.context = async () => { runtime.contexts.set(profile, context); return context }
+  try {
+    const models = [...(await runtime.models(profile)).values()]
+    const request = (model) => ({ model: model.id, max_tokens: 16,
+      messages: [{ role: "user", content: "same harmless fixture probe" }] })
+    const first = await runtime.chatTurn(profile, request(models[0]))
+    assert.equal(first.text, "ORCHID")
+    const afterRoundOne = runtime.stateCounts(profile)
+    assert.equal(afterRoundOne.entries, 1)
+    assert.equal(afterRoundOne.warmPages, 1)
+    assert.equal(afterRoundOne.uncertain, 0)
+    assert.equal(afterRoundOne.pages, 2)
+    await page.close()
+    const closedState = runtime.stateCounts(profile)
+    assert.equal(closedState.entries, 1)
+    assert.equal(closedState.warmPages, 1)
+    assert.equal(closedState.uncertain, 0)
+    assert.equal(closedState.pages, 1)
+    // Force the failing stage to rediscover from the surviving warm page,
+    // rather than relying only on the previous round's cached catalogue.
+    runtime.catalogues.delete(profile)
+    const second = await runtime.chatTurn(profile, request(models[1]))
+    assert.equal(second.text, "ORCHID")
+    assert.equal(submissions.length, 2, "both rounds dispatched exactly once")
+    assert.deepEqual(submissions.map(({ model }) => model), [models[0].name, models[1].name])
+    assert.equal(runtime.stateCounts(profile).uncertain, 0)
+  } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+
 test("Gemma Test Models wait for fresh-tab hydration before the single dispatch", async () => {
   const { context, submissions } = await gemmaProductionFixture({ markerReplies: true })
   const runtime = new BrowserRuntime("gemma", { timeoutMs: 4000 })
@@ -3657,9 +3808,8 @@ test("fresh runtime per model test serializes on the shared tab", async () => {
   } finally { await warm.dispose().catch(() => {}); await context.close() }
 })
 
-// Closing the connected tab stays a retained stop, but a same-origin
-// tab the user reopened themselves in the isolated window is adopted
-// instead of bricking every later test with TAB_CLOSED.
+// With no completed warm probe to reuse, a closed connected tab remains
+// a retained stop. A same-origin tab the user explicitly reopens is adopted.
 test("user-reopened same-origin tab is adopted after the connected tab closes", async () => {
   const { context, page, submissions } = await fixture({ customPicker: true, generationMs: 800 })
   const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 60_000 })
@@ -3669,13 +3819,12 @@ test("user-reopened same-origin tab is adopted after the connected tab closes", 
     const listed = await runtime.models(profile)
     const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
     const probe = (name) => ({ model: byName[name], max_tokens: 16, messages: [{ role: "user", content: "hi" }] })
-    assert.equal((await runtime.chatTurn(profile, probe("Model A"))).text, "OK")
     await page.close()
-    await assert.rejects(runtime.chatTurn(profile, probe("Model B")), /BROWSER_SESSION_TAB_CLOSED/)
+    await assert.rejects(runtime.chatTurn(profile, probe("Model A")), /BROWSER_SESSION_TAB_CLOSED/)
     const reopened = await context.newPage()
     await reopened.goto(site.url)
     assert.equal((await runtime.chatTurn(profile, probe("Model B"))).text, "OK")
-    assert.deepEqual(submissions.map((entry) => entry.model), [0, 1])
+    assert.deepEqual(submissions.map((entry) => entry.model), [1])
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
 

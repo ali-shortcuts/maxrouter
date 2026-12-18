@@ -68,7 +68,7 @@ test("Gemma keeps final-answer separation and the reviewed production picker", (
   const map = selectorMap(siteById("gemma"))
   expect(map.assistant).toBe(".chat-markdown.bg-transparent.text-foreground")
   expect(map.modelTrigger).toBe('button[aria-haspopup="menu"]')
-  expect(map.modelOptions).toBe('[role="menuitem"]:not(:has-text("Upgrade"))')
+  expect(map.modelOptions).toBe('[role="menuitem"]')
   expect(map.modelIdAttribute).toBe("text")
   expect(() => requireChatMapping(map)).not.toThrow()
 })

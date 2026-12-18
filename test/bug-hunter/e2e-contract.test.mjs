@@ -1,9 +1,11 @@
-// End-to-end host-path contract: Magpie/OpenCode agent -> provider hook ->
-// request validation -> conversation routing -> (browser hop stubbed at
+// Synthetic host-shaped request contract: provider hook -> request
+// validation -> conversation routing -> (browser hop stubbed at
 // BrowserRuntime.chatTurn, the exact seam the real browser send sits
-// behind) -> response shaping back to the host. Every hop's failure must
-// surface as a precise code + status + next-step guidance; tool calling
-// is refused honestly, never emulated. Real-browser hops are proven by
+// behind) -> response shaping. This exercises the local plugin path, not
+// a request captured from a running Magpie/OpenCode Agent. Every failure must
+// surface as a precise code + status + next-step guidance; optional host
+// tool catalogs are ignored, while actual/required native calls fail closed.
+// Real-browser hops are proven by
 // the Chromium fixture suite (npm run test:browser), not here.
 import { test, expect } from "bun:test"
 import { defineBrowserProvider } from "../../src/browser/provider.mjs"
@@ -21,7 +23,7 @@ const post = (loader, body, init = {}) =>
   loader.fetch(url, { method: "POST", body: JSON.stringify(body), ...init })
 const okBody = { model: "current", messages: [{ role: "user", content: "hi" }] }
 
-test("e2e: agent request returns OpenAI shape with conversation id, stream and non-stream", async () => {
+test("e2e-contract: synthetic chat request returns OpenAI shape, stream and non-stream", async () => {
   const original = BrowserRuntime.prototype.chatTurn
   let seen
   BrowserRuntime.prototype.chatTurn = async (profile, request, signal, scope) => {
@@ -30,13 +32,19 @@ test("e2e: agent request returns OpenAI shape with conversation id, stream and n
   }
   const { hooks, loader } = await loaderFor()
   try {
-    const response = await post(loader, okBody)
+    const response = await post(loader, {
+      ...okBody,
+      tools: [{ type: "function", function: { name: "context7", parameters: { type: "object" } } }],
+      tool_choice: "auto"
+    })
     expect(response.status).toBe(200)
     expect(response.headers.get("x-multiverse-conversation-id")).toBe("conv-abc")
     const payload = await response.json()
     expect(payload.choices[0].message.content).toBe("OK")
     expect(payload.model).toBe("current")
     expect(seen.request.messages[0].content).toBe("hi")
+    expect(seen.request.tool_choice).toBe("auto")
+    expect(seen.request.tools[0].function.name).toBe("context7")
     const streamed = await post(loader, { ...okBody, stream: true })
     expect(streamed.headers.get("content-type")).toContain("text/event-stream")
     expect(await streamed.text()).toContain("data: [DONE]")
@@ -49,8 +57,8 @@ test("e2e: every validation hop fails precisely before any browser dispatch", as
   const { hooks, loader } = await loaderFor()
   try {
     const cases = [
-      [{ ...okBody, tools: [{ type: "function" }] }, "BROWSER_TEXT_ONLY", 400],
-      [{ ...okBody, tool_choice: "auto" }, "BROWSER_TEXT_ONLY", 400],
+      [{ ...okBody, tools: [{ type: "function" }], tool_choice: "required" }, "BROWSER_TEXT_ONLY", 400],
+      [{ model: "current", messages: [{ role: "assistant", content: null, tool_calls: [{ id: "fixture" }] }, { role: "tool", content: "fixture result" }, { role: "user", content: "continue" }] }, "BROWSER_TEXT_ONLY", 400],
       [{ model: "current", messages: [] }, "INVALID_MESSAGES", 400],
       [{ model: "current", messages: [{ role: "assistant", content: "x" }] }, "BROWSER_USER_TURN_REQUIRED", 502],
       [{ messages: okBody.messages }, "BROWSER_MODEL_REQUIRED", 502],

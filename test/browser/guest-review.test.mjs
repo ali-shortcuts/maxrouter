@@ -107,7 +107,7 @@ test("Gemma guest-validated production map is the same one exercised by research
   expect(GEMMA_CANDIDATE).toBe(siteById("gemma").selectors)
   expect(() => requireChatMapping(GEMMA_CANDIDATE)).not.toThrow()
   expect(GEMMA_CANDIDATE.assistant).toBe(".chat-markdown.bg-transparent.text-foreground")
-  expect(GEMMA_CANDIDATE.modelOptions).toContain(':not(:has-text("Upgrade"))')
+  expect(GEMMA_CANDIDATE.modelOptions).toBe('[role="menuitem"]')
 })
 
 test("focused Duck diagnostic has its own opt-in, one explicit choice and no transport or credential access", async () => {

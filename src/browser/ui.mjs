@@ -660,6 +660,30 @@ export async function discoverUIModels(page, site, selectors, { signal } = {}) {
       await openModelPicker(page, selectors, signal)
       const readRows = () => page.locator(selectors.modelOptions).filter({ visible: true }).evaluateAll((options, attribute) => options
         .filter((option) => {
+          const hasUpgradeMarker = (node, excluded = null) => {
+            const labelHasUpgrade = (candidate) => [candidate.getAttribute("aria-label"),
+              candidate.getAttribute("title"), candidate.getAttribute("aria-description")]
+              .some((value) => typeof value === "string" && /\bupgrade\b/i.test(value))
+            if (labelHasUpgrade(node)) return true
+            return [...node.querySelectorAll("*")].some((candidate) => {
+              if (excluded && (candidate === excluded || excluded.contains(candidate))) return false
+              const text = typeof candidate.innerText === "string" ? candidate.innerText.trim() : ""
+              return labelHasUpgrade(candidate) || /^upgrade$/i.test(text)
+            })
+          }
+          if (hasUpgradeMarker(option)) return false
+          // Some pickers render the Upgrade badge beside (not inside) the
+          // role=menuitem. Trust that marker only on the immediate row
+          // container when it has exactly this one selectable model; never
+          // inspect the whole menu or guess from a model's name.
+          const row = option.parentElement
+          if (row) {
+            const optionRoles = '[role="menuitem"],[role="menuitemradio"],[role="option"]'
+            const rowOptions = [...row.querySelectorAll(optionRoles)]
+            const directOptions = [...row.children].filter((candidate) => candidate.matches(optionRoles))
+            if (rowOptions.length === 1 && rowOptions[0] === option
+              && directOptions.length <= 1 && hasUpgradeMarker(row, option)) return false
+          }
           // Disabled/hidden semantics can be inherited from the containing
           // group, not just attached to the option itself. A disabled model
           // must not enter the host catalogue, and aria-hidden/inert content
@@ -754,6 +778,26 @@ async function exactModelOption(options, selectors, model) {
   }
   if (matches.length !== 1) throw new Error("BROWSER_MODEL_UNAVAILABLE")
   const selectable = await matches[0].evaluate((option) => {
+    const hasUpgradeMarker = (node, excluded = null) => {
+      const labelHasUpgrade = (candidate) => [candidate.getAttribute("aria-label"),
+        candidate.getAttribute("title"), candidate.getAttribute("aria-description")]
+        .some((value) => typeof value === "string" && /\bupgrade\b/i.test(value))
+      if (labelHasUpgrade(node)) return true
+      return [...node.querySelectorAll("*")].some((candidate) => {
+        if (excluded && (candidate === excluded || excluded.contains(candidate))) return false
+        const text = typeof candidate.innerText === "string" ? candidate.innerText.trim() : ""
+        return labelHasUpgrade(candidate) || /^upgrade$/i.test(text)
+      })
+    }
+    if (hasUpgradeMarker(option)) return false
+    const row = option.parentElement
+    if (row) {
+      const optionRoles = '[role="menuitem"],[role="menuitemradio"],[role="option"]'
+      const rowOptions = [...row.querySelectorAll(optionRoles)]
+      const directOptions = [...row.children].filter((candidate) => candidate.matches(optionRoles))
+      if (rowOptions.length === 1 && rowOptions[0] === option
+        && directOptions.length <= 1 && hasUpgradeMarker(row, option)) return false
+    }
     let ariaDisabledOverridden = false
     for (let node = option; node; node = node.parentElement || node.getRootNode()?.host) {
       if (node.matches(":disabled") || node.hasAttribute("inert") || node.getAttribute("aria-hidden") === "true") return false

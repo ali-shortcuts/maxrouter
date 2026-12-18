@@ -1,6 +1,6 @@
 # Multiverse Auth — seven-site browser bridge for Magpie / OpenCode
 
-**Current version: 0.1.14** · Browser-only · No API keys · No direct-HTTP fallback
+**Current version: 0.1.15** · Browser-only · No API keys · No direct-HTTP fallback
 
 Multiverse Auth connects Magpie / OpenCode to seven AI chat websites through a
 **visible local browser window**. Every model list, message and answer goes
@@ -83,9 +83,12 @@ your everyday Chrome or profile — so slow generation cannot burn queued
 probes' host timeouts before dispatch. Each probe selects its exact model,
 sends once, and waits for completion on its own tab. Pressing Test again
 starts fresh probes instead of failing. Keep the plugin browser window open
-during tests; if the connected tab was closed, reconnect first — the plugin
-reports `BROWSER_SESSION_TAB_CLOSED` precisely instead of silently replacing
-it.
+during tests. If the connected tab closes but a completed or provably
+undispatched warm probe remains on the same site in that isolated profile, the
+plugin may promote that existing tab as its anchor; it never opens a replacement
+window for this recovery. With no safe same-origin tab, reconnect first — the
+plugin reports `BROWSER_SESSION_TAB_CLOSED` instead of silently relaunching.
+Uncertain-turn evidence tabs are never promoted or replayed.
 
 ## Conversations
 

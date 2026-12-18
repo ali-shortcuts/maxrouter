@@ -56,8 +56,8 @@ const GUIDANCE = {
   BROWSER_SESSION_CAPACITY: "Restart the host/plugin to reset the local conversation-scope limit.",
   BROWSER_COMPOSER_MISMATCH: "The website composer altered the prompt; nothing was sent. Shorten the prompt and retry.",
   BROWSER_TRANSCRIPT_TOO_LARGE: "Shorten the conversation history and retry.",
-  BROWSER_TEXT_ONLY: "This browser bridge is text-only; remove attachments/images from the request.",
-  BROWSER_UNSUPPORTED_PARAMETER: "Remove unsupported request parameters (tools/functions/response_format) and retry."
+  BROWSER_TEXT_ONLY: "This browser bridge accepts text only and has no native tool execution; remove images/attachments, tool-role history, and required function calls. Optional tool schemas are ignored when selection is absent, automatic or none.",
+  BROWSER_UNSUPPORTED_PARAMETER: "Remove unsupported request parameters. Sampling options and optional tool schemas are ignored; required native tool calls are not supported."
 }
 export function safeFailure(error) {
   // A challenge waiting for the human is the precise state even when
