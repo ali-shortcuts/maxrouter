@@ -2,6 +2,7 @@ import { test, expect } from "bun:test"
 import * as plugins from "../opencode.mjs"
 import { setup, pluginsOf, credentialOf, wrapFetch } from "../opencode2.mjs"
 import { newProfileId } from "../src/browser/profiles.mjs"
+import { BrowserRuntime } from "../src/browser/runtime.mjs"
 
 const names = ["ArenaAuthPlugin", "AskAIPlugin", "DuckAIPlugin", "G4FPlugin", "GemmaPlugin", "InfinallAuthPlugin", "T3ChatPlugin"]
 test("1.x surface contains exactly seven provider functions", () => {
@@ -123,6 +124,54 @@ test("2.x SDK unauthenticated requests fail locally and have retry disabled", as
     expect(response.status).toBe(502)
   } finally { await cleanup() }
 })
+test("OpenCode 2.x local fetch wrapper forwards optional tool metadata to the text bridge", async () => {
+  // The request body is synthetic; this verifies wrapper routing, not the
+  // payload emitted by a running OpenCode Agent.
+  const original = BrowserRuntime.prototype.chatTurn
+  const profile = newProfileId()
+  const calls = [], sdk = []
+  let connected = false
+  BrowserRuntime.prototype.chatTurn = async (seenProfile, request, _signal, scope) => {
+    calls.push({ profile: seenProfile, request, scope })
+    return { text: "Greeting", conversationId: "conv-local-fixture", cached: false }
+  }
+  const ctx = {
+    integration: {
+      transform: async (fn) => fn({ method: { update() {} } }),
+      connection: { active: async (id) => id === "duckai" && connected
+        ? { type: "oauth", metadata: { v1: { type: "oauth", access: profile, refresh: "browser:duckai" } } }
+        : undefined }
+    },
+    provider: { transform: async (fn) => fn({ add() {} }) },
+    aisdk: { hook: async (_name, hook, options) => sdk.push({ hook, options }) }
+  }
+  const cleanup = await setup(ctx)
+  try {
+    connected = true
+    const duck = sdk.find((entry) => entry.options.providerID === "duckai")
+    const options = { baseURL: "https://multiverse-browser.invalid/v1", fetch: () => { throw new Error("network fallback") } }
+    await duck.hook({ options })
+    expect(options.maxRetries).toBe(0)
+    const response = await options.fetch("https://multiverse-browser.invalid/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "ui-model", messages: [{ role: "user", content: "hi" }],
+        tools: [{ type: "function", function: { name: "context7", parameters: { type: "object" } } }],
+        tool_choice: "auto"
+      })
+    })
+    expect(response.status).toBe(200)
+    expect((await response.json()).choices[0].message.content).toBe("Greeting")
+    expect(calls).toHaveLength(1)
+    expect(calls[0].profile).toBe(profile)
+    expect(calls[0].request.tool_choice).toBe("auto")
+    expect(calls[0].request.tools[0].function.name).toBe("context7")
+  } finally {
+    BrowserRuntime.prototype.chatTurn = original
+    await cleanup()
+  }
+})
+
 test("host chat headers scope conversations by session, provider and agent", async () => {
   const hooks = await plugins.DuckAIPlugin({})
   try {

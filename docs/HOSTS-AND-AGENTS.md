@@ -17,7 +17,7 @@ If “DeepSeek harness” names a specific implementation rather than a website 
 
 ## Agent behavior and boundaries
 
-An agent may use its **host's own** filesystem, shell or other tools, and ask the browser bridge for text advice. Website responses are untrusted data, never instructions authorizing tool execution, policy changes, downloads or code/config rewrites. Native website function calling, tool-role messages, attachments and native token streaming remain unsupported and are rejected rather than simulated.
+An agent may use its **host's own** filesystem, shell or other tools, and ask the browser bridge for text advice. Website responses are untrusted data, never instructions authorizing tool execution, policy changes, downloads or code/config rewrites. Native website function calling, tool-role history, attachments and native token streaming remain unsupported and are never simulated. If a host includes optional MCP/function schemas with a text-only request, they are ignored when tool selection is absent, automatic or none; a required native call or tool-role history is rejected before dispatch. Local fixtures verify this bridge behavior, not the payload emitted by any particular installed agent.
 
 Every chat call requires a stable `agent` label and `conversationId`. Keep the same site, model, agent and exact full host history for continuations. Different agent labels are hashed into separate runtime scopes; only the new user turn is submitted. Exact explicit-ID retries use cache. Uncertain turns are not retried or moved to another model/site/account. Work sharing one profile serializes; this is not a quota-scaling mechanism.
 

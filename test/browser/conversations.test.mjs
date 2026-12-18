@@ -1,5 +1,7 @@
 import { test, expect } from "bun:test"
 import { ConversationPool, messageKeys, conversationScope, CONVERSATION_HEADER } from "../../src/browser/conversations.mjs"
+import { navigateSite } from "../../src/browser/navigation.mjs"
+import { siteById } from "../../src/browser/sites.mjs"
 const page = () => ({ closed: false, isClosed() { return this.closed }, async close() { this.closed = true } })
 const first = [{ role: "user", content: "hello" }]
 const follow = [...first, { role: "assistant", content: "answer" }, { role: "user", content: "next" }]
@@ -342,6 +344,7 @@ test("uncertain entry is quarantined from eviction, sweep, retire and warm reuse
   expect(pool.isWarm(uncertainPage)).toBe(false)
   pool.warmPages.set(uncertainPage, Date.now())
   expect(pool.acquireWarm()).toBeNull()
+  expect(pool.promoteWarm(uncertainPage)).toBe(false)
   pool.warmPages.delete(uncertainPage)
   // Capacity eviction and idle sweep skip the quarantined entry;
   // other entries are evicted instead and its tab stays open.
@@ -359,6 +362,46 @@ test("uncertain entry is quarantined from eviction, sweep, retire and warm reuse
   await pool.retire(entry, { force: true })
   expect(uncertainPage.closed).toBe(true)
   expect(third).toBeTruthy()
+})
+
+test("a clean warm probe can become the connected anchor without closing a retained entry", async () => {
+  const pool = new ConversationPool({ sharedPage: true })
+  const warm = page()
+  const entry = await pool.create(warm, { key: null, agent: "", model: "model", keys: messageKeys(first) }, { ownPage: true })
+  pool.complete(entry, messageKeys(first), "answer")
+  pool.releaseWarm(warm)
+  expect(pool.promoteWarm(warm)).toBe(true)
+  expect(pool.isWarm(warm)).toBe(false)
+  expect(entry.ownPage).toBe(false)
+  await pool.retire(entry)
+  expect(warm.closed).toBe(false)
+  expect(pool.promoteWarm(warm)).toBe(false)
+})
+
+test("a warm tab is neither promoted nor reused while its originating operation cleans up", async () => {
+  const pool = new ConversationPool({ sharedPage: true })
+  const warm = page()
+  const entry = await pool.create(warm, { key: null, agent: "", model: "model", keys: messageKeys(first) }, { ownPage: true })
+  pool.releaseWarm(warm)
+  entry.busy = true
+  expect(pool.acquireWarm()).toBeNull()
+  expect(pool.promoteWarm(warm)).toBe(false)
+  entry.busy = false
+  expect(pool.promoteWarm(warm)).toBe(true)
+})
+
+test("warm tabs with a recorded navigation failure are never reused or promoted", async () => {
+  const pool = new ConversationPool({ sharedPage: true })
+  const failed = page()
+  failed.goto = async () => ({ status: () => 429 })
+  await expect(navigateSite(failed, siteById("duckai"))).rejects.toThrow("BROWSER_RATE_LIMITED")
+  pool.releaseWarm(failed)
+  expect(pool.isWarm(failed)).toBe(false)
+  // Even an accidental stale pool entry cannot bypass the failure guard.
+  pool.warmPages.set(failed, Date.now())
+  expect(pool.promoteWarm(failed)).toBe(false)
+  expect(pool.acquireWarm()).toBeNull()
+  expect(pool.isWarm(failed)).toBe(false)
 })
 
 test("warm probe tabs are bounded, reused, and pruned when user-closed", async () => {

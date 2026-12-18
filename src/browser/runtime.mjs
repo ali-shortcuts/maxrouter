@@ -22,6 +22,12 @@ export const MAX_RUNTIME_QUEUE = 64
 // zero dispatch (owner v0.1.5). Keyed/agent/continuation turns stay
 // serial on their conversation tab, preserving memory continuity.
 export const MAX_PARALLEL_PROBES = 4
+// After the recorded anchor closes, a completed warm probe can appear
+// busy for the short interval in which its originating operation clears
+// diagnostics/drafts and releases its entry. Wait boundedly for that
+// cleanup; never promote or reuse the page while it is busy.
+const CONNECTED_PAGE_RECOVERY_WAIT_MS = 5_000
+const CONNECTED_PAGE_RECOVERY_POLL_MS = 25
 // Gentle dispatch (owner v0.1.6): four tabs dispatching in the same
 // instant looks bot-like and Duck.ai answered with a CAPTCHA mid-burst.
 // Probe SUBMIT instants are staggered at least this far apart, and a
@@ -813,7 +819,7 @@ export class BrowserRuntime {
   async catalogueFor(profile, modelId, signal, { serialDiscovery = false } = {}) {
     const cached = this.catalogues.get(profile)
     if (cached?.has(modelId)) {
-      if (this.reuseConnectedTab) await this.connectedPage(profile)
+      if (this.reuseConnectedTab) await this.connectedPage(profile, signal)
       return cached
     }
     // Parallel probes must not race discovery on the connected tab;
@@ -821,28 +827,62 @@ export class BrowserRuntime {
     return serialDiscovery ? this.serial(profile, () => this.readModels(profile, signal), signal)
       : this.readModels(profile, signal)
   }
-  async connectedPage(profile) {
+  async connectedPage(profile, signal) {
     let page = this.connectedPages.get(profile) || this.cataloguePages.get(profile)
     if (page?.isClosed()) {
-      // The recorded tab is gone, but the user may have reopened the
-      // site themselves in this isolated browser window. Adopt that
-      // existing same-origin tab (never open a replacement, never
-      // navigate a user tab): bricking every later test with
-      // TAB_CLOSED while the site sits open in front of the owner is
-      // the reported failure. No same-origin tab: retained stop.
+      // Prefer a safe same-origin tab the user reopened. Otherwise promote
+      // a completed/provably-undispatched warm probe from this same isolated
+      // profile. A warm page can remain marked busy for the short interval
+      // in which its operation finishes cleanup; wait boundedly for that
+      // state to clear rather than failing a concurrent independent probe.
+      // Busy, uncertain and navigation-failed pages are never promoted.
+      const closedPage = page
       const context = this.contexts.get(profile) ?? page.context?.() ?? null
-      // Managed parallel-probe tabs are not a user reopening: adopting
-      // one would silently replace the closed connected tab and break
-      // the retained-stop contract.
-      const managed = new Set([...this.pool(profile).entries.values()].map((entry) => entry.page))
-      for (const warm of this.pool(profile).warmPages.keys()) managed.add(warm)
-      const adopted = context?.pages().find((candidate) => !candidate.isClosed() && !managed.has(candidate)
-        && new URL(candidate.url()).origin === new URL(this.site.url).origin)
-      if (!adopted) throw new Error("BROWSER_SESSION_TAB_CLOSED: the connected website tab was closed; no new tab was opened")
-      this.pool(profile).detachPage(page)
-      this.cataloguePages.set(profile, adopted)
-      this.catalogues.delete(profile)
-      page = adopted
+      const pool = this.pool(profile)
+      const origin = new URL(this.site.url).origin
+      const sameOrigin = (candidate) => {
+        if (candidate.isClosed()) return false
+        try { return new URL(candidate.url()).origin === origin } catch { return false }
+      }
+      const safeCandidate = (candidate) => sameOrigin(candidate)
+        && !pool.pageHasUncertain(candidate) && !pool.pageHasBusyEntry(candidate)
+        && !recordedNavigationFailure(candidate)
+      const deadline = Date.now() + CONNECTED_PAGE_RECOVERY_WAIT_MS
+      for (;;) {
+        signal?.throwIfAborted()
+        // Another request may already have promoted the warm page while we
+        // were waiting. Reuse that established anchor, not a second tab.
+        const established = this.connectedPages.get(profile) || this.cataloguePages.get(profile)
+        if (established && established !== closedPage && safeCandidate(established)) {
+          if (!pool.warmPages.has(established) || pool.promoteWarm(established)) {
+            page = established
+            break
+          }
+        }
+        const pages = context?.pages() || []
+        const managed = new Set([...pool.entries.values()].map((entry) => entry.page))
+        for (const warm of pool.warmPages.keys()) managed.add(warm)
+        const adopted = pages.find((candidate) => !managed.has(candidate) && safeCandidate(candidate))
+        if (adopted) {
+          pool.detachPage(closedPage)
+          this.cataloguePages.set(profile, adopted)
+          this.catalogues.delete(profile)
+          page = adopted
+          break
+        }
+        const warm = pages.find((candidate) => pool.warmPages.has(candidate) && safeCandidate(candidate))
+        if (warm && pool.promoteWarm(warm)) {
+          page = warm
+          this.cataloguePages.set(profile, page)
+          break
+        }
+        const busyWarmExists = pages.some((candidate) => pool.warmPages.has(candidate)
+          && sameOrigin(candidate) && !pool.pageHasUncertain(candidate)
+          && !recordedNavigationFailure(candidate) && pool.pageHasBusyEntry(candidate))
+        if (!busyWarmExists || Date.now() >= deadline)
+          throw new Error("BROWSER_SESSION_TAB_CLOSED: the connected website tab was closed; no safe existing tab was available; no new tab was opened")
+        await delay(CONNECTED_PAGE_RECOVERY_POLL_MS, undefined, { signal })
+      }
     }
     if (!page) {
       const context = await this.context(profile)
@@ -867,7 +907,7 @@ export class BrowserRuntime {
     let page
     // A recorded 403/429 on the connected tab is a retained stop: never
     // reload it as a model probe. The user reconnects explicitly.
-    if (this.reuseConnectedTab) page = await this.connectedPage(profile)
+    if (this.reuseConnectedTab) page = await this.connectedPage(profile, signal)
     else {
       const context = await this.context(profile)
       page = this.cataloguePages.get(profile)
@@ -967,7 +1007,15 @@ export class BrowserRuntime {
     await appendDiagnosticsLog(this.site.id, snapshot).catch(() => {})
   }
   async chatTurn(profile, request, signal, scope = {}) {
-    if (request.tools?.length || request.tool_choice && request.tool_choice !== "none") throw new Error("BROWSER_TEXT_ONLY: tool calling is not supported")
+    // If a host includes optional MCP/function schemas on a text-only
+    // request, ignore them when tool selection is absent, automatic or none;
+    // this compatibility behavior is fixture-tested, not evidence of the
+    // request shape emitted by any particular installed agent. The website
+    // stays text-only: a required native call or tool-role history (rejected
+    // by transcriptOf below) fails closed before browser dispatch.
+    const nativeToolChoice = [request.tool_choice, request.function_call]
+      .some((choice) => choice !== undefined && choice !== null && choice !== "auto" && choice !== "none")
+    if (nativeToolChoice) throw new Error("BROWSER_TEXT_ONLY: required native tool calls are not supported")
     // A single user turn needs no transcript wrapper: there are no
     // roles to preserve, and wrapping a host probe's "hi" in a
     // transcript instruction makes the default reasoning model think
@@ -1078,9 +1126,9 @@ export class BrowserRuntime {
           // rounds), otherwise a new tab in that window. A warm tab
           // the user closed is pruned by acquireWarm and replaced
           // in-window.
-          const connected = await this.connectedPage(profile)
+          const connected = await this.connectedPage(profile, signal)
           page = pool.acquireWarm() || await connected.context().newPage()
-        } else page = this.reuseConnectedTab ? await this.connectedPage(profile) : await context.newPage()
+        } else page = this.reuseConnectedTab ? await this.connectedPage(profile, signal) : await context.newPage()
       }
       holder.page = page
       const abort = () => { if (!this.reuseConnectedTab) void page.close().catch(() => {}) }
@@ -1212,6 +1260,19 @@ export class BrowserRuntime {
           await attachSnifferDiagnostics(error, page, this.selectors, { stage: browserStage }).catch(() => {})
         }
         await this.recordDiagnostics(error, profile)
+        if (entry && !completedTurn && !entry.submitted && page && !page.isClosed?.()) {
+          // Clear only the exact draft we filled before releasing or
+          // discarding a warm page; another queued probe must never reuse
+          // a tab while this operation is still cleaning its composer.
+          await page.locator(this.selectors.composer).filter({ visible: true }).first()
+            .evaluate((node, prompt) => {
+              const value = node.isContentEditable ? node.innerText : node.value
+              if (value === prompt) {
+                if (node.isContentEditable) node.innerText = ""
+                else { node.value = ""; node.dispatchEvent(new Event("input", { bubbles: true })) }
+              }
+            }, nextPrompt).catch(() => {})
+        }
         if (entry) {
           if (completedTurn) {
             // The answer was confirmed and recorded; a late host abort
@@ -1244,20 +1305,6 @@ export class BrowserRuntime {
           // before any dispatch) the established conversation and its
           // DOM history are intact: keep entry and tab so the same
           // continuation can succeed on retry.
-          if (!completedTurn && !entry.submitted && page && !page.isClosed?.()) {
-            // Never leave our filled draft in the shared composer: it
-            // would brick the next fresh probe as CHAT_NOT_EMPTY.
-            // Clear only an exact match of the prompt we filled, never
-            // user-typed text.
-            await page.locator(this.selectors.composer).filter({ visible: true }).first()
-              .evaluate((node, prompt) => {
-                const value = node.isContentEditable ? node.innerText : node.value
-                if (value === prompt) {
-                  if (node.isContentEditable) node.innerText = ""
-                  else { node.value = ""; node.dispatchEvent(new Event("input", { bubbles: true })) }
-                }
-              }, nextPrompt).catch(() => {})
-          }
         } else if (parallel && page && !page.isClosed?.() && !recordedNavigationFailure(page)) {
           // Failed before entry creation (navigate/select): keep the
           // tab warm instead of closing/reopening between rounds.

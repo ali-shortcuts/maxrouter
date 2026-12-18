@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
+import { recordedNavigationFailure } from "./navigation.mjs"
 
 export const CONVERSATION_HEADER = "x-multiverse-conversation-id"
 export const AGENT_HEADER = "x-multiverse-agent-scope"
@@ -63,7 +64,7 @@ export class ConversationPool {
     this.warmMaximum = 4
   }
   releaseWarm(page) {
-    if (!page || page.isClosed()) return
+    if (!page || page.isClosed() || recordedNavigationFailure(page)) return
     // A tab carrying an uncertain turn is evidence for reconciliation;
     // warming it would let another probe navigate it home and destroy
     // the landed-answer state before round 2 can reconcile.
@@ -78,13 +79,31 @@ export class ConversationPool {
   }
   acquireWarm() {
     for (const page of this.warmPages.keys()) {
+      if (page.isClosed() || recordedNavigationFailure(page)) {
+        this.warmPages.delete(page)
+        continue
+      }
       // Defense in depth: never reuse a tab that carries uncertain
-      // evidence, even if it entered the warm pool before the mark.
-      if (this.pageHasUncertain(page)) continue
+      // evidence, or still belongs to an operation finishing cleanup.
+      if (this.pageHasUncertain(page) || this.pageHasBusyEntry(page)) continue
       this.warmPages.delete(page)
-      if (!page.isClosed()) return page
+      return page
     }
     return null
+  }
+  promoteWarm(page) {
+    // If the recorded connected tab was closed, a completed or
+    // provably-undispatched same-profile warm tab is an existing safe
+    // anchor. Remove it from the probe pool and protect it from entry
+    // retirement; never promote an uncertain turn's evidence page.
+    if (!this.warmPages.has(page) || page.isClosed() || recordedNavigationFailure(page)
+      || this.pageHasUncertain(page) || this.pageHasBusyEntry(page)) return false
+    this.warmPages.delete(page)
+    for (const entry of this.entries.values()) if (entry.page === page) entry.ownPage = false
+    return true
+  }
+  pageHasBusyEntry(page) {
+    return [...this.entries.values()].some((entry) => entry.page === page && entry.busy)
   }
   pageHasUncertain(page) {
     return [...this.uncertain.values()].some((record) => {

@@ -1,6 +1,6 @@
 # Install the experimental build in Magpie
 
-This is an experimental browser-only build, not seven accepted live integrations. The npm registry may contain an older release; no npm publication is implied by these instructions. Current evidence is in [READINESS.md](READINESS.md) and the [seven-site audit](SEVEN-SITE-COMPLETION-AUDIT.md).
+This is an experimental browser-only build, not seven accepted live integrations. The v0.1.15 GitHub release carries the exact tarball and SBOM; npm publication depends on the repository's release configuration. Verify the exact registry version before installing by package name. Current evidence is in [READINESS.md](READINESS.md) and the [seven-site audit](SEVEN-SITE-COMPLETION-AUDIT.md).
 
 ## Requirements and backup
 
@@ -21,7 +21,7 @@ npm test
 npm pack
 ```
 
-This version packs as `opencode-multiverse-auth-0.1.14.tgz`. Run tests before packing; `npm pack` alone is not a complete regression check. The archive contains compiled output and must be kept outside tracked source control.
+This version packs as `opencode-multiverse-auth-0.1.15.tgz`. Run tests before packing; `npm pack` alone is not a complete regression check. The archive contains compiled output and must be kept outside tracked source control.
 
 ## Remove the old host registration, not unrelated data
 
@@ -46,16 +46,16 @@ Choose only the command matching that installation; do not remove all plugins, u
 The following POSIX-shell commands use a permanent dedicated directory. Run from the source checkout after packing, or replace `TARBALL` with the absolute downloaded archive path:
 
 ```sh
-TARBALL="$PWD/opencode-multiverse-auth-0.1.14.tgz"
-INSTALL_ROOT="$HOME/.local/share/multiverse-0.1.14"
+TARBALL="$PWD/opencode-multiverse-auth-0.1.15.tgz"
+INSTALL_ROOT="$HOME/.local/share/multiverse-0.1.15"
 mkdir -p "$INSTALL_ROOT"
 npm install --prefix "$INSTALL_ROOT" --omit=dev --ignore-scripts --no-audit --no-fund "$TARBALL"
 magpie plugin add "$INSTALL_ROOT/node_modules/opencode-multiverse-auth"
 ```
 
-The npm installation form was tested in a separate empty consumer, including public imports, seven two-method providers, actual stdio MCP handshake and strict TypeScript declarations. That does not certify Magpie loading or a live website session. Do not put the archive inside `INSTALL_ROOT/node_modules`; keep the installation directory in place. If upgrading an existing local path, unregister its stale entry first instead of loading two copies of the same provider.
+The release workflow installs the packed tarball in a separate empty consumer and checks public imports, seven two-method providers, stdio MCP handshake and strict TypeScript declarations. That does not certify Magpie loading or a live website session. Do not put the archive inside `INSTALL_ROOT/node_modules`; keep the installation directory in place. If upgrading an existing local path, unregister its stale entry first instead of loading two copies of the same provider.
 
-Dependency installation requires internet. `--ignore-scripts` is appropriate for this already compiled archive; the plugin uses `playwright-core` and does not download a browser at installation. `magpie plugin add opencode-multiverse-auth` would install the registry version, not necessarily this unreleased source build.
+Dependency installation requires internet. `--ignore-scripts` is appropriate for this already compiled archive; the plugin uses `playwright-core` and does not download a browser at installation. A bare `magpie plugin add opencode-multiverse-auth` uses the registry package and is equivalent only if npm has the exact v0.1.15 version; this tarball pins the GitHub release.
 
 ## Restart
 
