@@ -20,6 +20,23 @@ test("per-provider host options example cannot configure HTTP transport", () => 
     expect(() => validateOptions(options)).not.toThrow()
   }
 })
+test("OpenCode MCP example uses a local stdio server and documents host-owned tools", () => {
+  const config = JSON.parse(read("examples/opencode-mcp.json"))
+  expect(config.$schema).toBe("https://opencode.ai/config.json")
+  expect(Object.keys(config.mcp)).toEqual(["servers"])
+  expect(Object.keys(config.mcp.servers)).toEqual(["multiverse-browser"])
+  const server = config.mcp.servers["multiverse-browser"]
+  expect(server.type).toBe("local")
+  expect(server.command).toEqual(["node", "/absolute/path/to/opencode-multiverse-auth/bin/multiverse-mcp.mjs"])
+  expect(server.environment.MULTIVERSE_CONFIG_DIR).toBe("/absolute/path/to/private/multiverse-config")
+  const guide = read("docs/INSTALL-OPENCODE.md")
+  const jsonConfig = guide.match(/```json\n([\s\S]*?)\n```/)
+  expect(jsonConfig).not.toBeNull()
+  expect(JSON.parse(jsonConfig[1])).toEqual(config)
+  expect(guide).toContain("OpenCode's primary model/provider")
+  expect(guide).toContain("text-only")
+  expect(guide).toContain("All seven `liveChatVerified` flags remain false")
+})
 test("offline smoke script registers exactly the seven providers with valid methods", () => {
   const run = Bun.spawnSync(["node", "examples/smoke.mjs"], { cwd: fileURLToPath(root) })
   expect(run.exitCode).toBe(0)

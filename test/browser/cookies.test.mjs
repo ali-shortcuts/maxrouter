@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test"
 import { parseSiteCookies, MAX_COOKIE_BYTES } from "../../src/browser/cookies.mjs"
-import { siteById } from "../../src/browser/sites.mjs"
+import { SITES, siteById } from "../../src/browser/sites.mjs"
 import { confirmationPage } from "../../src/browser/confirmation.mjs"
 
 const cookie = { name: "session", value: "synthetic-only", domain: ".duck.ai", path: "/", httpOnly: true, secure: true, sameSite: "lax" }
@@ -28,6 +28,20 @@ test("cookie import accepts scoped JSON, normalizes browser fields, drops unrela
   expect(parse([{ ...cookie, session: true, expires: -1 }])[0].expires).toBeUndefined()
   expect(parseSiteCookies(JSON.stringify([{ ...cookie, domain: ".infinall.ai" }]), siteById("infinall"))).toHaveLength(1)
 })
+
+for (const site of SITES) {
+  test(`${site.id} accepts only its own site's synthetic cookie`, () => {
+    const host = new URL(site.url).hostname
+    expect(parseSiteCookies("session=fixture-only", site)).toEqual([{
+      name: "session", value: "fixture-only", url: `https://${host}/`, secure: true, httpOnly: false, sameSite: "Lax"
+    }])
+    const otherSite = SITES.find((candidate) => candidate.id !== site.id)
+    expect(() => parseSiteCookies(JSON.stringify([{ name: "session", value: "fixture-only", domain: new URL(otherSite.url).hostname }]), site))
+      .toThrow("COOKIE_IMPORT_WRONG_SITE")
+    expect(() => parseSiteCookies(JSON.stringify([{ name: "session", value: "fixture-only", domain: "accounts.google.com" }]), site))
+      .toThrow("COOKIE_IMPORT_GOOGLE_NOT_ALLOWED")
+  })
+}
 for (const domain of ["duck.ai.evil.test", ".ai", "t3.chat", undefined]) {
   test(`rejects unrelated cookie domain ${domain}`, () => { expect(() => parse([{ ...cookie, domain }])).toThrow("COOKIE_IMPORT_WRONG_SITE") })
 }

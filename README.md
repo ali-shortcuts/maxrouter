@@ -55,6 +55,10 @@ installed Chrome or Edge. The package depends on `playwright-core` and does
 **not** download a browser at install time. macOS and Linux are not supported.
 Step-by-step guide: [docs/INSTALL-MAGPIE.md](docs/INSTALL-MAGPIE.md).
 
+## Use OpenCode's coding tools
+
+For local file reading/editing and shell work, use an OpenCode primary provider with native tool-calling and connect this browser bridge as a local MCP companion. The website-backed providers in this package are text-only; they do not execute OpenCode tools. See [docs/INSTALL-OPENCODE.md](docs/INSTALL-OPENCODE.md) and [examples/opencode-mcp.json](examples/opencode-mcp.json).
+
 ## Connect a site
 
 Each site has exactly two connection methods:
@@ -158,6 +162,7 @@ acceptance; live status per site is recorded honestly in
 
 ## Documentation
 
+- [Install the OpenCode MCP companion](docs/INSTALL-OPENCODE.md)
 - [Install in Magpie](docs/INSTALL-MAGPIE.md)
 - [Readiness and live evidence](docs/READINESS.md)
 - [Browser mapping guide](docs/BROWSER-MAPPING.md)

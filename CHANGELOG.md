@@ -18,6 +18,8 @@ All notable changes to this project are documented here, following
 - Text-only host compatibility: ignore optional MCP/function schemas when tool choice is absent, automatic or none. Required native calls and tool-role history still fail before dispatch. Synthetic bridge tests do not claim to capture an installed OpenCode Agent payload.
 - Gemma model discovery maps role-based options and excludes a paid choice only when an explicit nested/sibling Upgrade badge is present; names containing “Upgrade” are not filtered by substring, and direct selection is rechecked.
 - Add a regression for Magpie's `max_tokens: 16` probe shape; unsupported sampling limits are ignored because the website UI controls generation.
+- Add an OpenCode local stdio MCP example and setup guide for pairing a native tool-capable primary model with this text-only browser bridge; local file and shell actions stay owned by OpenCode.
+- Exercise own-site cookie parsing for every registered site origin using synthetic values only. This verifies domain scoping, not live login; five chat maps remain incomplete and all `liveChatVerified` values remain false.
 - Validation is local/synthetic only. No live prompts or site acceptance were performed; all `liveChatVerified` values remain false.
 
 ## [0.1.14] - 2026-12-09
