@@ -1,4 +1,5 @@
 import { chromium } from "playwright-core"
+import { setTimeout as delay } from "node:timers/promises"
 import { siteById, selectorMap, requireChatMapping, manualGoogleStatus } from "./sites.mjs"
 import { navigateSite, navigationFailureCode, navigationFailureMessage, recordedNavigationFailure } from "./navigation.mjs"
 import { newProfileId, profilePath, validProfileId, removeProfile } from "./profiles.mjs"
@@ -38,6 +39,11 @@ export const PROBE_STAGGER_MS = 2000
 // window, solving, and generation landing; expiry fails precise
 // BROWSER_CAPTCHA_REQUIRED. Never solved or bypassed automatically.
 export const CAPTCHA_WAIT_MS = 300_000
+// Gemma can expose its controls before the page's chat handlers are
+// hydrated. Its reviewed guest flow needs an approximately 10 s settle
+// after a fresh navigation; Playwright's action timeout is only a bound,
+// not a delay. Keep this wait local to fresh Gemma model-test tabs.
+export const GEMMA_HYDRATION_SETTLE_MS = 10_000
 
 // The host oauth credential carries only a local browser-profile
 // reference; it does not expire. An epoch expiry reads as expired in
@@ -1091,6 +1097,10 @@ export class BrowserRuntime {
             browserStage = holder.stage = "new-chat"
             signal?.throwIfAborted()
             await navigateSite(page, this.site)
+            if (this.site.id === "gemma") {
+              browserStage = holder.stage = "gemma-hydration"
+              await delay(GEMMA_HYDRATION_SETTLE_MS, undefined, { signal })
+            }
           } else if (this.reuseConnectedTab) {
             // Await natural idle between sends: a queued probe must not
             // fail instantly because the previous turn is still

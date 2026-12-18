@@ -21,7 +21,7 @@ npm test
 npm pack
 ```
 
-The result is `opencode-multiverse-auth-6.0.1.tgz`. Run tests before packing; `npm pack` alone is not a complete regression check. The archive contains compiled output and must be kept outside tracked source control.
+This version packs as `opencode-multiverse-auth-0.1.14.tgz`. Run tests before packing; `npm pack` alone is not a complete regression check. The archive contains compiled output and must be kept outside tracked source control.
 
 ## Remove the old host registration, not unrelated data
 
@@ -46,8 +46,8 @@ Choose only the command matching that installation; do not remove all plugins, u
 The following POSIX-shell commands use a permanent dedicated directory. Run from the source checkout after packing, or replace `TARBALL` with the absolute downloaded archive path:
 
 ```sh
-TARBALL="$PWD/opencode-multiverse-auth-6.0.1.tgz"
-INSTALL_ROOT="$HOME/.local/share/multiverse-6.0.1"
+TARBALL="$PWD/opencode-multiverse-auth-0.1.14.tgz"
+INSTALL_ROOT="$HOME/.local/share/multiverse-0.1.14"
 mkdir -p "$INSTALL_ROOT"
 npm install --prefix "$INSTALL_ROOT" --omit=dev --ignore-scripts --no-audit --no-fund "$TARBALL"
 magpie plugin add "$INSTALL_ROOT/node_modules/opencode-multiverse-auth"
