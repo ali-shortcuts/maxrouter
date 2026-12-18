@@ -1046,12 +1046,11 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   }
   const labelBeforeFill = await triggerLabel()
   const input = await usableVisible(page, selectors.composer, { stage: "composer", signal: prepSignal, editable: true, nearSelector: selectors.send })
-  // The trial click only probes actionability; it was the tightest gate in
-  // the submit path at 2 s while the fill right after it waits 10 s. Gemma
-  // needs ~10 s after load before typing works (see sites.mjs), so a slow
-  // hydration failed the probe here even though the fill would have passed.
-  // Align the probe with the 10 s default; a composer that never becomes
-  // actionable still fails staged, with no submit.
+  // The trial click only probes actionability; it returns immediately as
+  // soon as the bare textarea can be focused. It is not a hydration-settle
+  // delay. Fresh Gemma probe tabs wait after navigation in BrowserRuntime;
+  // this 10 s timeout remains only an actionability bound. A composer that
+  // never becomes actionable still fails staged, with no submit.
   await clickUIControl(input, { timeoutMs: 10_000, trial: true, stage: "composer-trial-click" })
   // Hydration stability (Gemma evidence 2026-12-10: submit is flaky
   // until the app hydrates; a fill landing pre-hydration is wiped by

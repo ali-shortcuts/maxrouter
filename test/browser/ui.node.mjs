@@ -7,7 +7,7 @@ import { chromium } from "playwright-core"
 import { inspectOneGuestTurn, summarizeGuestDOM, CANDIDATE_SELECTOR } from "../../scripts/review-guest-dom.mjs"
 import { publicControlMetadata, reviewPublicNavigation } from "../../scripts/review-public-ui.mjs"
 import { controlMetadata, ACTION_LABELS, CONTROL_SELECTOR, captureControls } from "../../bin/inspect-controls.mjs"
-import { BrowserRuntime } from "../../src/browser/runtime.mjs"
+import { BrowserRuntime, GEMMA_HYDRATION_SETTLE_MS } from "../../src/browser/runtime.mjs"
 import { siteById } from "../../src/browser/sites.mjs"
 import { optionsForSite } from "../../src/browser/config.mjs"
 import { newProfileId, profilePath } from "../../src/browser/profiles.mjs"
@@ -3388,6 +3388,31 @@ test("Gemma production custom picker selects all ten models on bounded parallel 
   } finally {
     context.newPage = newPage
     page.goto = goto
+    await runtime.dispose()
+    await context.close()
+  }
+})
+
+test("Gemma Test Models wait for fresh-tab hydration before the single dispatch", async () => {
+  const { context, submissions } = await gemmaProductionFixture({ markerReplies: true })
+  const runtime = new BrowserRuntime("gemma", { timeoutMs: 4000 })
+  runtime.context = async () => context
+  const profile = newProfileId()
+  try {
+    const models = await runtime.models(profile)
+    const model = [...models.values()][0]
+    const startedAt = Date.now()
+    const pending = runtime.chatTurn(profile, {
+      model: model.id, max_tokens: 16,
+      messages: [{ role: "user", content: "hi" }]
+    })
+    await new Promise((resolve) => setTimeout(resolve, 4000))
+    assert.equal(submissions.length, 0, "Gemma's visible composer must not be mistaken for a hydrated send path")
+    const result = await pending
+    assert.equal(result.text, "ORCHID")
+    assert.equal(submissions.length, 1, "the host probe dispatches exactly once after hydration")
+    assert.ok(Date.now() - startedAt >= GEMMA_HYDRATION_SETTLE_MS - 500)
+  } finally {
     await runtime.dispose()
     await context.close()
   }
