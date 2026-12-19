@@ -199,6 +199,41 @@ export async function reviewPublicUI() {
     const sitesToReview = arenaOnly ? SITES.filter((site) => site.id === "arena") : SITES
     for (const site of sitesToReview) {
       const row = { id: site.id, liveChatVerified: false }
+      // The focused Arena-only job must not inspect the landing page first:
+      // its public-navigation panel can time out before the five independently
+      // reviewed surfaces are reached. Each surface helper owns a fresh
+      // isolated context, records its own failure, and never sends or selects.
+      if (arenaOnly && site.id === "arena") {
+        try {
+          row.arenaSurfaces = await reviewArenaSurfaces(browser, site)
+          row.status = "arena-surface-review-finished-read-only"
+          row.surfaceCount = row.arenaSurfaces.length
+          row.surfaceControlCount = row.arenaSurfaces.reduce((total, surface) => total + (surface.controls?.length || 0), 0)
+        } catch (error) {
+          row.status = "arena-surface-review-failed"
+          row.error = String(error.message).match(/net::[A-Z_]+/)?.[0] || (error.name === "TimeoutError" ? "TIMEOUT" : "BROWSER_REVIEW_FAILED")
+        }
+        report.sites.push(row)
+        console.log(`arena: ${row.status}; surfaces=${row.surfaceCount || 0}; liveChatVerified=false`)
+        const notice = {
+          ...row,
+          arenaSurfaces: row.arenaSurfaces?.map((surface) => ({
+            id: surface.id, path: surface.path, status: surface.status,
+            httpStatus: surface.httpStatus, error: surface.error,
+            promptEntered: surface.promptEntered, modelSelected: surface.modelSelected, sendAttempted: surface.sendAttempted,
+            surfacePickers: surface.surfacePickers
+              ? Object.fromEntries(Object.entries(surface.surfacePickers).map(([kind, result]) => [kind, {
+                  status: result.status, triggerCount: result.triggerCount,
+                  controls: result.controls?.slice(0, 8),
+                  pickers: result.pickers?.map((picker) => ({ index: picker.index, status: picker.status, controls: picker.controls?.slice(0, 6) }))
+                }]))
+              : undefined
+          }))
+        }
+        const message = JSON.stringify(notice).replace(/%/g, "%25").replace(/\\r/g, "%0D").replace(/\\n/g, "%0A")
+        console.log(`::notice title=Arena surfaces (read-only, not acceptance)::${message}`)
+        continue
+      }
       if (site.id === "t3-chat") {
         row.status = "skipped-prior-429-no-retry"
         report.sites.push(row)
