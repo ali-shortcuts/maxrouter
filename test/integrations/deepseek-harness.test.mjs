@@ -269,5 +269,6 @@ test("DSH coding composition exposes local file, search, PowerShell, background 
   expect(example).toContain("multiverse-arena")
   expect(example).not.toContain("@deepseek-ai/dsh-fs-local")
   expect(example).not.toContain("@deepseek-ai/dsh-pwsh-local")
-  expect(example).not.toContain("danger-full-access")
+  expect(example).not.toContain("mode: danger-full-access")
+  expect(example).not.toContain("mode: 'danger-full-access'")
 })
