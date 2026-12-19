@@ -29,6 +29,10 @@ map never sends chat; it fails closed with a precise diagnostic instead of
 guessing selectors. Full per-site evidence: [docs/READINESS.md](docs/READINESS.md)
 and [docs/SEVEN-SITE-COMPLETION-AUDIT.md](docs/SEVEN-SITE-COMPLETION-AUDIT.md). The public Arena Mode/Modality/model-label snapshot is [here](docs/ARENA-PUBLIC-CATALOGUE.md); it is not a chat-readiness claim.
 
+## Arena: owner-local read-only menu inspection
+
+For an optional local inspection of your own Arena account, run `npm run inspect:arena` from the package checkout. It opens a fresh isolated browser so you can sign in manually and open Arena's Mode, Modality or Model menu yourself. The inspector only prints those menu labels/states; it never clicks, selects, sends, uploads, reads chat text, or exports credentials/cookies. Its temporary profile is removed on exit. This gathers catalogue evidence only; it does not make Arena chat-ready.
+
 ## Install (Magpie)
 
 Install from GitHub:
@@ -177,6 +181,7 @@ acceptance; live status per site is recorded honestly in
 - [Install in Magpie](docs/INSTALL-MAGPIE.md)
 - [Readiness and live evidence](docs/READINESS.md)
 - [Browser mapping guide](docs/BROWSER-MAPPING.md)
+- [Arena public catalogue and local read-only menu inspector](docs/ARENA-PUBLIC-CATALOGUE.md)
 - [Sessions and conversation IDs](docs/SESSIONS.md)
 - [Testing and the bug-hunter layer](docs/TESTING.md)
 - [Seven-site completion audit](docs/SEVEN-SITE-COMPLETION-AUDIT.md)

@@ -1,0 +1,192 @@
+#!/usr/bin/env node
+// Local, read-only Arena menu inspection. It never clicks, selects, submits,
+// exports credentials/cookies, or reads chat-message content.
+import { createInterface } from "node:readline/promises"
+import { stdin, stdout } from "node:process"
+import { pathToFileURL } from "node:url"
+import { setTimeout as delay } from "node:timers/promises"
+import { BrowserRuntime } from "../src/browser/runtime.mjs"
+import { optionsForSite } from "../src/browser/config.mjs"
+import { siteById, isSitePage } from "../src/browser/sites.mjs"
+import { newProfileId, removeProfile } from "../src/browser/profiles.mjs"
+
+export const ARENA_VIEWS = Object.freeze({
+  home: "/",
+  direct: "/direct",
+  text: "/text/direct",
+  side: "/side-by-side",
+  agent: "/agent",
+  code: "/code",
+  image: "/image/direct",
+  video: "/video",
+  search: "/search/direct"
+})
+export const ARENA_MENU_SELECTOR = '[role="dialog"], [role="listbox"], [role="menu"]'
+export const ARENA_OPTION_SELECTOR = '[role="option"], [role="menuitem"], [role="menuitemradio"], [role="radio"], button, option'
+
+export function safeArenaLabel(value) {
+  if (typeof value !== "string") return null
+  const text = value.replace(/\\s+/g, " ").trim()
+  if (!text || text.length > 500) return null
+  const safe = text
+    .replace(/https?:\\/\\/\\S+|[\\w.+-]+@[\\w.-]+\\.[a-z]{2,}|[a-f0-9]{8}-[a-f0-9-]{27,}|[a-f0-9]{32,}/gi, "[redacted]")
+    .slice(0, 160)
+  return safe || null
+}
+
+export function arenaMenuMetadata(containers) {
+  const clean = (value) => {
+    if (typeof value !== "string") return null
+    const text = value.replace(/\\s+/g, " ").trim()
+    if (!text || text.length > 500) return null
+    return text.replace(/https?:\\/\\/\\S+|[\\w.+-]+@[\\w.-]+\\.[a-z]{2,}|[a-f0-9]{8}-[a-f0-9-]{27,}|[a-f0-9]{32,}/gi, "[redacted]").slice(0, 160) || null
+  }
+  const visible = (node) => !!node.getClientRects?.().length && node.getAttribute("aria-hidden") !== "true"
+  const disabled = (node) => !!node.disabled || !!node.matches?.(":disabled") || node.getAttribute("aria-disabled") === "true"
+  const containersOut = []
+  for (const container of containers.slice(0, 40)) {
+    if (!visible(container)) continue
+    const controls = [...container.querySelectorAll(ARENA_OPTION_SELECTOR)].slice(0, 250)
+    const raw = controls.filter(visible).map((node) => {
+      const role = node.getAttribute("role")
+      const aria = clean(node.getAttribute("aria-label"))
+      const title = clean(node.getAttribute("title"))
+      const text = clean(node.textContent)
+      const label = aria || text || title
+      return {
+        node,
+        label,
+        role: ["option", "menuitem", "menuitemradio", "radio", "button"].includes(role) ? role
+          : node.tagName === "OPTION" ? "option" : node.tagName === "BUTTON" ? "button" : null,
+        disabled: disabled(node),
+        selected: ["true", "mixed"].includes(node.getAttribute("aria-selected")) ||
+          ["true", "mixed"].includes(node.getAttribute("aria-checked")) ||
+          ["true", "mixed"].includes(node.getAttribute("aria-pressed")),
+        hasModelMarker: !!(node.getAttribute("data-model-id") || node.getAttribute("data-value"))
+      }
+    }).filter((row) => row.label)
+    const labels = raw.map((row) => row.label.toLowerCase())
+    const accessible = clean(container.getAttribute("aria-label"))
+    const hasModelMarker = raw.some((row) => row.hasModelMarker)
+    let kind = null
+    if (hasModelMarker || /model|suggestions/i.test(accessible || "")) kind = "model"
+    else if (labels.some((label) => label.startsWith("chat")) && labels.some((label) => label.startsWith("agent"))) kind = "mode"
+    else if (labels.some((label) => /^(image|web search|code|text|auto|video)(?:\\b|[a-z])/i.test(label))) kind = "modality"
+    if (!kind) continue
+    const options = raw.filter((row) => {
+      if (kind === "model") return row.hasModelMarker || row.role === "option"
+      if (kind === "mode") return row.role === "option" || row.role === "menuitem" || row.role === "button"
+      return row.role === "button" || row.role === "option" || row.role === "menuitem"
+    }).slice(0, 120).map(({ node, hasModelMarker: _marker, ...row }) => row)
+    if (!options.length) continue
+    containersOut.push({
+      kind,
+      role: ["dialog", "listbox", "menu"].includes(container.getAttribute("role")) ? container.getAttribute("role") : null,
+      label: accessible,
+      optionCount: options.length,
+      truncated: raw.length > 120,
+      options
+    })
+  }
+  return containersOut
+}
+
+export function arenaViewForUrl(url) {
+  let pathname
+  try { pathname = new URL(url).pathname } catch { return "other" }
+  return Object.entries(ARENA_VIEWS).find(([, path]) => path === pathname)?.[0] ?? "other"
+}
+
+export function arenaInspectionCommand(answer) {
+  const value = answer.trim().toLowerCase()
+  if (value === "q") return { action: "close" }
+  if (!value || value === "capture") return { action: "capture", seconds: 0 }
+  if (/^(?:[1-9]|[12][0-9]|30)$/.test(value)) return { action: "capture", seconds: Number(value) }
+  const match = value.match(/^view (home|direct|text|side|agent|code|image|video|search)$/)
+  if (match) return { action: "view", view: match[1] }
+  return null
+}
+
+export async function captureArenaMenuSnapshot(page) {
+  const site = siteById("arena")
+  if (!isSitePage(site, page.url())) throw new Error("BROWSER_ARENA_ORIGIN_REQUIRED")
+  const menus = await page.locator(ARENA_MENU_SELECTOR).evaluateAll(arenaMenuMetadata)
+  return {
+    format: "multiverse-arena-menu-snapshot-v1",
+    site: "arena",
+    view: arenaViewForUrl(page.url()),
+    capturedAt: new Date().toISOString(),
+    menuCount: menus.length,
+    menus
+  }
+}
+
+export async function runArenaMenuInspection() {
+  const site = siteById("arena")
+  const profile = newProfileId()
+  const terminal = createInterface({ input: stdin, output: stdout })
+  let runtime
+  try {
+    runtime = new BrowserRuntime("arena", optionsForSite("arena"))
+    const context = await runtime.context(profile, { create: true })
+    const page = context.pages()[0] || await context.newPage()
+    const initial = await page.goto(site.url, { waitUntil: "domcontentloaded", timeout: 45_000 })
+    console.log("Temporary isolated Arena browser opened. You may sign in manually if you choose; never type passwords or cookie values into this terminal.")
+    console.log("The inspector reads labels only from visible Mode/Modality/Model menus. It never clicks a control, selects a model, sends a message, uploads a file, or reads chat content, cookies, local storage, network payloads or raw model IDs.")
+    console.log("Your temporary browser profile is removed when you quit. Do not use this profile for private long-term chats.")
+    console.log(`Initial navigation HTTP status: ${initial?.status() ?? "unknown"}`)
+    console.log("Commands: Enter/capture = inspect the menu you opened manually; view direct|text|side|agent|code|image|video|search = open that fixed Arena view once; 1-30 = delayed capture; q = close.")
+    console.log("The Image/Video/Search routes returned HTTP 429 in earlier anonymous CI research. A local attempt is one navigation only; stop on 429/challenge and do not retry or bypass it.")
+    let snapshot = 0
+    while (true) {
+      const answer = await terminal.question("Arena menu inspector> ")
+      const command = arenaInspectionCommand(answer)
+      if (!command) {
+        console.log("Use Enter, capture, view <known-view>, a delay from 1 to 30, or q.")
+        continue
+      }
+      if (command.action === "close") break
+      if (command.action === "view") {
+        const target = new URL(ARENA_VIEWS[command.view], site.url)
+        if (target.origin !== new URL(site.url).origin || target.search || target.hash) {
+          console.log("BROWSER_ARENA_ROUTE_REFUSED")
+          continue
+        }
+        try {
+          const response = await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 35_000 })
+          console.log(`View ${command.view}; HTTP status: ${response?.status() ?? "unknown"}. Open the desired menu manually, then press Enter to capture.`)
+          if (response && response.status() >= 400) console.log("Access stop: no retry or alternate route was attempted.")
+        } catch {
+          console.log("BROWSER_ARENA_NAVIGATION_FAILED: stop here; no retry was attempted.")
+        }
+        continue
+      }
+      if (command.seconds) {
+        console.log(`Capture in ${command.seconds} seconds. Open the desired menu in the browser now; no controls will be clicked by the inspector.`)
+        await delay(command.seconds * 1000)
+      }
+      try {
+        const report = await captureArenaMenuSnapshot(page)
+        console.log(JSON.stringify({ ...report, snapshot: ++snapshot }, null, 2))
+        if (!report.menuCount) console.log("No recognized Mode/Modality/Model menu is open. Open one manually and capture again.")
+      } catch (error) {
+        const code = String(error?.message || "").split(":")[0]
+        console.log(code === "BROWSER_ARENA_ORIGIN_REQUIRED"
+          ? "BROWSER_ARENA_ORIGIN_REQUIRED: return to arena.ai before capture."
+          : "BROWSER_ARENA_CAPTURE_FAILED: stop; no raw page data was exported.")
+      }
+    }
+  } catch {
+    console.error("BROWSER_ARENA_INSPECTION_FAILED: check local desktop, Chrome/Edge installation and Arena access.")
+    process.exitCode = 1
+  } finally {
+    terminal.close()
+    try { await runtime?.dispose() } catch { console.error("BROWSER_RUNTIME_CLEANUP_PENDING") }
+    try { await removeProfile("arena", profile) } catch { console.error("BROWSER_PROFILE_CLEANUP_FAILED: remove the temporary profile from the plugin's local browser directory after closing Chrome.") }
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  if (stdin.isTTY) await runArenaMenuInspection()
+  else { console.error("Run in an interactive local terminal: npm run inspect:arena"); process.exitCode = 1 }
+}

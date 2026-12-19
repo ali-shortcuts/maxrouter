@@ -111,3 +111,15 @@ It proves only that these labels and controls were visible in an anonymous publi
 - authenticated readiness or installed OpenCode/DSH/Magpie acceptance.
 
 The seven-site browser integration remains fail-closed. Arena is still **not chat-ready** until a permitted authenticated map, one completed non-sensitive turn, same-tab follow-up/cache and installed-host acceptance are separately verified.
+
+
+## Owner-local authenticated menu inspection
+
+The anonymous CI snapshot may differ from an owner's account, plan, rollout or current menu. To collect a fresh, account-specific **menu-only** snapshot without exposing credentials, run `npm run inspect:arena` from the repository checkout on a local graphical desktop.
+
+1. A temporary isolated Arena browser opens. If needed, sign in manually inside that browser using Arena's normal visible flow; never type a password or cookie into the terminal.
+2. Use `view direct`, `view text`, `view side`, `view code`, `view agent`, `view image`, `view video` or `view search` to navigate to a fixed first-party view. These are one-shot navigations; if the site returns 429, a challenge or an access error, stop and do not retry or bypass it.
+3. Open the desired Mode, Modality or Model menu yourself in the browser, then press Enter in the terminal. The inspector emits only visible menu labels and simple option states.
+4. Quit with `q`. The temporary browser profile is deleted on exit; it is not a persistent connection and does not replace the production browser setup.
+
+The inspector does not click or select menus, send messages, upload files, capture screenshots, read conversation text, inspect cookies/storage/network payloads, or export model IDs/opaque attributes. Review its JSON before sharing it. This is a catalogue/structure diagnostic only, not a verified Arena chat map or generation acceptance.

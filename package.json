@@ -38,7 +38,8 @@
     "docs",
     "AGENTS.md",
     "bin/multiverse-mcp.mjs",
-    "integrations"
+    "integrations",
+    "bin/inspect-arena-menus.mjs"
   ],
   "keywords": [
     "opencode",
@@ -72,7 +73,8 @@
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run build",
     "test:browser": "node --test test/browser/*.node.mjs",
-    "typecheck:dsh": "tsc --noEmit -p tsconfig.dsh.json"
+    "typecheck:dsh": "tsc --noEmit -p tsconfig.dsh.json",
+    "inspect:arena": "node bin/inspect-arena-menus.mjs"
   },
   "magpie": {
     "name": "Multiverse · Browser only",

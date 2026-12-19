@@ -110,3 +110,65 @@ test("inspection distinguishes detached nodes, deep paths and shadow paths inste
   expect(rows[2].rootKind).toBe("shadow")
   expect(rows[2].path).toContain(" >> css=button")
 })
+
+
+test("Arena menu inspector captures only visible Mode, Modality and Model labels", async () => {
+  const {
+    arenaMenuMetadata, safeArenaLabel, ARENA_MENU_SELECTOR
+  } = await import("../../bin/inspect-arena-menus.mjs")
+  expect(safeArenaLabel("vendor/model-v2")).toBe("vendor/model-v2")
+  expect(safeArenaLabel("private@example.test")).toBe("[redacted]")
+  expect(safeArenaLabel("https://example.test/private")).toBe("[redacted]")
+  expect(safeArenaLabel("a".repeat(32))).toBe("[redacted]")
+
+  const makeNode = (tagName, attrs = {}, textContent = "", children = []) => ({
+    tagName: tagName.toUpperCase(), textContent, disabled: false,
+    getAttribute: (name) => attrs[name] ?? null,
+    getClientRects: () => [{}],
+    matches: () => false,
+    querySelectorAll: (selector) => {
+      if (selector.includes("role=\\"option\\"")) return children.filter((x) => x.getAttribute("role") === "option" || x.getAttribute("role") === "menuitem")
+      if (selector === '[role="option"], [role="menuitem"], [role="menuitemradio"], [role="radio"], button, option') return children
+      return children
+    }
+  })
+  const chat = makeNode("div", { role: "option" }, "ChatCompare and test latest models")
+  const agent = makeNode("div", { role: "option" }, "AgentLet agents do work")
+  const mode = makeNode("div", { role: "listbox" }, "", [chat, agent])
+  const modelOption = makeNode("div", { role: "option", "data-model-id": "private-backend-id", "aria-selected": "true" }, "MaxRouter")
+  const model = makeNode("div", { role: "listbox", "aria-label": "Suggestions" }, "", [modelOption])
+  const modalityOption = makeNode("button", { type: "button" }, "ImageGenerate and edit images")
+  const modality = makeNode("div", { role: "dialog" }, "", [modalityOption])
+  const ignored = makeNode("div", { role: "menu" }, "", [makeNode("div", { role: "menuitem" }, "Private conversation title")])
+  const result = arenaMenuMetadata([mode, model, modality, ignored])
+  expect(result.map((x) => x.kind)).toEqual(["mode", "model", "modality"])
+  expect(result[0].options.map((x) => x.label)).toEqual(["ChatCompare and test latest models", "AgentLet agents do work"])
+  expect(result[1].options).toEqual([{ label: "MaxRouter", role: "option", disabled: false, selected: true }])
+  expect(result[2].options[0].label).toBe("ImageGenerate and edit images")
+  expect(JSON.stringify(result)).not.toContain("private-backend-id")
+  expect(JSON.stringify(result)).not.toContain("Private conversation title")
+  expect(ARENA_MENU_SELECTOR).toContain('[role="dialog"]')
+})
+
+test("Arena inspector commands allow only fixed first-party views and read-only capture", async () => {
+  const { arenaInspectionCommand, ARENA_VIEWS } = await import("../../bin/inspect-arena-menus.mjs")
+  expect(arenaInspectionCommand("")).toEqual({ action: "capture", seconds: 0 })
+  expect(arenaInspectionCommand("capture")).toEqual({ action: "capture", seconds: 0 })
+  expect(arenaInspectionCommand("10")).toEqual({ action: "capture", seconds: 10 })
+  expect(arenaInspectionCommand("view code")).toEqual({ action: "view", view: "code" })
+  expect(arenaInspectionCommand("view search")).toEqual({ action: "view", view: "search" })
+  expect(arenaInspectionCommand("q")).toEqual({ action: "close" })
+  for (const command of ["view https://evil.test", "view arbitrary", "send", "click model", "31", "-1"]) {
+    expect(arenaInspectionCommand(command)).toBeNull()
+  }
+  expect(ARENA_VIEWS).toMatchObject({ direct: "/direct", text: "/text/direct", side: "/side-by-side", agent: "/agent", code: "/code" })
+})
+
+test("Arena local inspector is manual-only and does not automate login, selection or submission", async () => {
+  const { readFileSync } = await import("node:fs")
+  const source = readFileSync(new URL("../../bin/inspect-arena-menus.mjs", import.meta.url), "utf8")
+  expect(source).toContain("You may sign in manually")
+  expect(source).toContain("never clicks a control")
+  expect(source).not.toMatch(/\\.(?:click|fill|press|addCookies|storageState|screenshot)\\s*\\(/)
+  expect(source).not.toContain("data-model-id:")
+})
