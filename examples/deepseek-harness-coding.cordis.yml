@@ -28,11 +28,12 @@
       - multiverse-infinall
       - multiverse-arena
 
-# ── One session working directory for filesystem and shell capabilities ────
+# ── Session-scoped working directory ───────────────────────────────────────
+# Choose the actual project folder as the DSH Session's initial working
+# directory in the Host UI. DSH binds this service to that Session; the
+# fallback roots below must match the same project folder.
 - id: multiverse-working-directory
   name: '@deepseek-ai/dsh-working-directory'
-  config:
-    defaultDirectory: 'C:/path/to/workspace'
 
 - id: multiverse-working-directory-context
   name: '@deepseek-ai/dsh-working-directory-context'
