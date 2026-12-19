@@ -44,7 +44,7 @@ function normalizeArenaLabel(value) {
 
 function safeArenaToken(token) {
   if (!token) return false
-  if (token.includes("://") || token.includes("@")) return false
+  if (token.includes("://") || token.includes("@")) return true
   const hex = token.replaceAll("-", "")
   return hex.length >= 24 && [...hex].every((character) => "0123456789abcdefABCDEF".includes(character))
 }
@@ -120,7 +120,7 @@ export function arenaMenuMetadata(containers) {
     else if (labels.some((label) => ["image", "web search", "code", "text", "auto", "video"].some((prefix) => label.startsWith(prefix))) kind = "modality"
     if (!kind) continue
     const options = raw.filter((row) => {
-      if (kind === "model") return row.hasModelMarker || row.role === "option"
+      if (kind === "model") return row.hasModelMarker || ["option", "menuitemradio", "radio"].includes(row.role)
       if (kind === "mode") return row.role === "option" || row.role === "menuitem" || row.role === "button"
       return row.role === "button" || row.role === "option" || row.role === "menuitem"
     }).slice(0, 120).map(({ hasModelMarker: _marker, ...row }) => row)
