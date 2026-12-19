@@ -57,13 +57,14 @@ export const ARENA_SURFACES = Object.freeze([
   { id: "search-direct", path: "/search/direct" }
 ])
 
-export async function reviewArenaSurfaces(context, site) {
+export async function reviewArenaSurfaces(browser, site) {
   const base = new URL(site.url)
   const surfaces = []
   for (const surface of ARENA_SURFACES) {
     const row = { id: surface.id, path: surface.path, liveChatVerified: false }
-    const page = await context.newPage()
+    const context = await browser.newContext({ acceptDownloads: false })
     try {
+      const page = await context.newPage()
       const target = new URL(surface.path, base)
       if (target.origin !== base.origin || target.search || target.hash) {
         row.status = "unsafe-public-route-refused"
@@ -93,7 +94,7 @@ export async function reviewArenaSurfaces(context, site) {
       row.status = "navigation-or-inspection-failed"
       row.error = String(error.message).match(/net::[A-Z_]+/)?.[0] || (error.name === "TimeoutError" ? "TIMEOUT" : "BROWSER_REVIEW_FAILED")
     } finally {
-      await page.close()
+      await context.close()
     }
     surfaces.push(row)
     console.log(`arena/${surface.id}: ${row.status || "not-reviewed"}; liveChatVerified=false`)
@@ -105,13 +106,33 @@ export async function reviewModelPicker(page, siteId) {
   const selector = REVIEW_PICKERS[siteId]
   if (!selector) return { status: "not-reviewed" }
   const trigger = page.locator(selector).filter({ visible: true })
-  if (await trigger.count() !== 1 || !await trigger.isEnabled()) return { status: "missing-or-ambiguous-trigger" }
-  await trigger.click({ timeout: 5000 })
-  try {
-    await delay(700)
-    const controls = await page.locator('[role="menu"], [role="listbox"], [role="dialog"], [role="option"], [role="menuitemradio"], [role="radio"], [role="menuitem"], [role="menuitemcheckbox"], input[type="radio"], [role="menu"] button, [role="dialog"] button').evaluateAll(publicControlMetadata)
-    return { status: "opened-no-selection-or-message", controls: controls.filter((row) => row.visible).slice(0, 30) }
-  } finally { await page.keyboard.press("Escape") }
+  const count = await trigger.count()
+  if (count === 0) return { status: "missing-trigger", triggerCount: count }
+  // Side-by-Side may present one selector per response column. Read at most
+  // two exact reviewed Model triggers; larger/unknown layouts fail closed.
+  if (count > 2) return { status: "too-many-reviewed-triggers", triggerCount: count }
+  const pickers = []
+  for (let index = 0; index < count; index++) {
+    const item = trigger.nth(index)
+    if (!await item.isEnabled()) {
+      pickers.push({ index, status: "disabled-trigger", controls: [] })
+      continue
+    }
+    await item.click({ timeout: 5000 })
+    try {
+      await delay(700)
+      const controls = await page.locator('[role="menu"], [role="listbox"], [role="dialog"], [role="option"], [role="menuitemradio"], [role="radio"], [role="menuitem"], [role="menuitemcheckbox"], input[type="radio"], [role="menu"] button, [role="dialog"] button').evaluateAll(publicControlMetadata)
+      pickers.push({ index, status: "opened-no-selection-or-message", controls: controls.filter((row) => row.visible).slice(0, 30) })
+    } finally {
+      await page.keyboard.press("Escape")
+    }
+  }
+  return {
+    status: pickers.every((picker) => picker.status === "opened-no-selection-or-message") ? "opened-no-selection-or-message" : "partial-picker-review",
+    triggerCount: count,
+    pickers,
+    controls: pickers.flatMap((picker) => picker.controls)
+  }
 }
 // Read navigation targets only from the public page. Never export query/hash,
 // cross-origin auth URLs or conversation IDs, and never follow these links here.
@@ -212,7 +233,7 @@ export async function reviewPublicUI() {
             }
           }
         }
-        if (site.id === "arena") row.arenaSurfaces = await reviewArenaSurfaces(context, site)
+        if (site.id === "arena") row.arenaSurfaces = await reviewArenaSurfaces(browser, site)
       } catch (error) {
         row.status = "navigation-or-inspection-failed"
         row.error = String(error.message).match(/net::[A-Z_]+/)?.[0] || (error.name === "TimeoutError" ? "TIMEOUT" : "BROWSER_REVIEW_FAILED")
@@ -221,9 +242,16 @@ export async function reviewPublicUI() {
       console.log(`${site.id}: ${row.status}${row.error ? ` (${row.error})` : ""}; liveChatVerified=false`)
       // Duplicate a bounded clean-public-page summary in check annotations so
       // evidence remains accessible when artifact-storage hosts are unavailable.
-      const notice = { ...row, controls: row.controls?.slice(0, 90), currentMappedCatalogue: row.currentMappedCatalogue?.slice(0, 8), modelPicker: row.modelPicker ? { ...row.modelPicker, controls: row.modelPicker.controls?.slice(0, 8) } : undefined, arenaSurfaces: row.arenaSurfaces?.map((surface) => ({ ...surface, controls: surface.controls?.slice(0, 18), modelPicker: surface.modelPicker ? { ...surface.modelPicker, controls: surface.modelPicker.controls?.slice(0, 8) } : undefined })) }
+      const notice = { ...row, controls: row.controls?.slice(0, 90), currentMappedCatalogue: row.currentMappedCatalogue?.slice(0, 8), modelPicker: row.modelPicker ? { ...row.modelPicker, controls: row.modelPicker.controls?.slice(0, 8) } : undefined, arenaSurfaces: row.arenaSurfaces?.map((surface) => ({ ...surface, controls: surface.controls?.slice(0, 6), modelPicker: surface.modelPicker ? { ...surface.modelPicker, triggerCount: surface.modelPicker.triggerCount, controls: surface.modelPicker.controls?.slice(0, 6), pickers: surface.modelPicker.pickers?.map((picker) => ({ index: picker.index, status: picker.status, controls: picker.controls?.slice(0, 4) })) } : undefined })) }
       while (Buffer.byteLength(JSON.stringify(notice)) > 3300 && notice.controls?.length) notice.controls.pop()
       while (Buffer.byteLength(JSON.stringify(notice)) > 3300 && notice.publicChatPage?.navigation?.actions?.length) notice.publicChatPage.navigation.actions.pop()
+      while (Buffer.byteLength(JSON.stringify(notice)) > 3300 && notice.arenaSurfaces?.length) {
+        const last = notice.arenaSurfaces[notice.arenaSurfaces.length - 1]
+        if (last.controls?.length) last.controls.pop()
+        else if (last.modelPicker?.controls?.length) last.modelPicker.controls.pop()
+        else if (last.modelPicker?.pickers?.some((picker) => picker.controls?.length)) last.modelPicker.pickers.find((picker) => picker.controls?.length).controls.pop()
+        else notice.arenaSurfaces.pop()
+      }
       notice.noticeTruncated = (notice.controls?.length ?? 0) < (row.controls?.length ?? 0)
       const message = JSON.stringify(notice).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A")
       console.log(`::notice title=Public UI ${site.id} (not acceptance)::${message}`)

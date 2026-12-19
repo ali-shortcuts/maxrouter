@@ -59,7 +59,9 @@ test("Arena public review covers each verified first-party UI surface without se
   for (const path of ["/direct", "/text/direct", "/side-by-side", "/agent", "/code", "/image/direct", "/video", "/search/direct"]) {
     expect(source).toContain(`path: "${path}"`)
   }
-  expect(source).toContain("reviewArenaSurfaces(context, site)")
+  expect(source).toContain("reviewArenaSurfaces(browser, site)")
+  expect(source).toContain("count > 2")
+  expect(source).toContain("pickers.flatMap")
   expect(source).toContain("row.promptEntered = false")
   expect(source).toContain("row.modelSelected = false")
   expect(source).toContain("row.sendAttempted = false")
