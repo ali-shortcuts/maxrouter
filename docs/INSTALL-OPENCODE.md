@@ -4,7 +4,7 @@ There are **two different integration modes**. Use Mode A when you want Duck.ai,
 
 ## Mode A: OpenCode provider plugin
 
-<badge>Experimental host-tool bridge</badge>
+**Experimental host-tool bridge.**
 
 In this mode, the package is loaded as an OpenCode plugin and registers the seven site-backed providers through the package root. A site model receives the function-tool schemas supplied by OpenCode. If it needs a local operation, it must return the bridge's exact text marker; the plugin converts that marker into a standard assistant `tool_calls` response. **OpenCode executes the actual tool** (read, edit, search, terminal, etc.) with its own permission and workspace rules. The tool result is then returned to the site model as untrusted data so the model can continue.
 
