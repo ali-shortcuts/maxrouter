@@ -5,6 +5,7 @@
   config:
     serverName: multiverse
     transport: stdio
+    toolCallTimeoutMs: 360000
     command: node
     args:
       - 'C:/path/to/opencode-multiverse-auth/bin/multiverse-mcp.mjs'

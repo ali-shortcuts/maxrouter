@@ -97,6 +97,7 @@ test("DeepSeek Harness example uses the official stdio MCP client without claimi
   expect(example).toContain("name: '@deepseek-ai/dsh-mcp-client'")
   expect(example).toContain("serverName: multiverse")
   expect(example).toContain("transport: stdio")
+  expect(example).toContain("toolCallTimeoutMs: 360000")
   expect(example).toContain("command: node")
   expect(example).toContain("bin/multiverse-mcp.mjs")
   expect(example).toContain("MULTIVERSE_CONFIG_DIR")

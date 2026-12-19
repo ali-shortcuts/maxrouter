@@ -55,6 +55,7 @@ Merge this row into the active DSH profile's `cordis.yml` (or its composition ov
   config:
     serverName: multiverse
     transport: stdio
+    toolCallTimeoutMs: 360000
     command: node
     args:
       - 'C:/path/to/opencode-multiverse-auth/bin/multiverse-mcp.mjs'
@@ -62,7 +63,7 @@ Merge this row into the active DSH profile's `cordis.yml` (or its composition ov
       MULTIVERSE_CONFIG_DIR: 'C:/Users/<you>/AppData/Local/multiverse-config'
 ```
 
-The `serverName` must be unique among live MCP client instances in the same registration scope. The DSH client uses its default per-call timeout (60 seconds) unless you configure an override. The browser runtime has its own site/UI timeout and still fails precisely when a site does not complete.
+The `serverName` must be unique among live MCP client instances in the same registration scope. Set `toolCallTimeoutMs: 360000` (six minutes). DSH's default is 60 seconds, but Multiverse may wait up to 120 seconds for a normal site response and up to 300 seconds for a person to clear a CAPTCHA. The six-minute MCP bound leaves room for that documented human pause plus cleanup; it does not extend the browser's own limit or bypass a challenge.
 
 A matching starting example is [`examples/deepseek-harness-mcp.cordis.yml`](../examples/deepseek-harness-mcp.cordis.yml).
 
