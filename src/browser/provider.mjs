@@ -23,6 +23,7 @@ const CODES = new Set([
   "BROWSER_RESPONSE_TIMEOUT", "BROWSER_MODEL_UNAVAILABLE", "BROWSER_CATALOGUE_UNAVAILABLE",
   "BROWSER_CATALOGUE_AMBIGUOUS", "BROWSER_TRANSCRIPT_TOO_LARGE", "BROWSER_USER_TURN_REQUIRED",
   "BROWSER_MODEL_REQUIRED", "BROWSER_SINGLE_RESPONSE_ONLY", "BROWSER_UNSUPPORTED_PARAMETER", "INVALID_MESSAGES",
+  "BROWSER_TOOL_SCHEMA_INVALID", "BROWSER_TOOL_SCHEMA_UNSUPPORTED", "BROWSER_TOOL_CALL_REQUIRED", "BROWSER_TOOL_CALL_INVALID", "BROWSER_TOOL_CALL_NOT_ALLOWED", "BROWSER_TOOL_HISTORY_INVALID", "BROWSER_TOOL_RESULT_INVALID",
   "BROWSER_INVALID_CONVERSATION", "BROWSER_CONVERSATION_CONFLICT", "BROWSER_CONVERSATION_CLOSED",
   "UNKNOWN_SITE", "INVALID_SELECTORS", "INVALID_MODEL_PICKER", "INVALID_MODEL_ATTRIBUTE",
   "INVALID_BROWSER_CHANNEL", "INVALID_BROWSER_EXECUTABLE", "BROWSER_CONFIG_INVALID",
@@ -56,7 +57,14 @@ const GUIDANCE = {
   BROWSER_SESSION_CAPACITY: "Restart the host/plugin to reset the local conversation-scope limit.",
   BROWSER_COMPOSER_MISMATCH: "The website composer altered the prompt; nothing was sent. Shorten the prompt and retry.",
   BROWSER_TRANSCRIPT_TOO_LARGE: "Shorten the conversation history and retry.",
-  BROWSER_TEXT_ONLY: "This browser bridge accepts text only and has no native tool execution; remove images/attachments, tool-role history, and required function calls. Optional tool schemas are ignored when selection is absent, automatic or none.",
+  BROWSER_TEXT_ONLY: "This browser bridge accepts text only; images and attachments remain unsupported.",
+  BROWSER_TOOL_CALL_REQUIRED: "The website model did not return the required structured tool request. No local tool was executed; retry with a supported model or perform the step manually.",
+  BROWSER_TOOL_CALL_INVALID: "The website model returned a malformed tool request. No local tool was executed.",
+  BROWSER_TOOL_CALL_NOT_ALLOWED: "The website model requested a tool not supplied by the host. No local tool was executed.",
+  BROWSER_TOOL_SCHEMA_INVALID: "The host supplied an invalid or oversized tool definition. No browser message was sent.",
+  BROWSER_TOOL_SCHEMA_UNSUPPORTED: "The browser bridge supports OpenAI-compatible function tools only; legacy function schemas and other tool types are not supported.",
+  BROWSER_TOOL_HISTORY_INVALID: "The host returned an invalid tool-call history. No browser message was sent.",
+  BROWSER_TOOL_RESULT_INVALID: "The host tool result did not match the outstanding local tool request. No browser message was sent.",
   BROWSER_UNSUPPORTED_PARAMETER: "Remove unsupported request parameters. Sampling options and optional tool schemas are ignored; required native tool calls are not supported."
 }
 export function safeFailure(error) {
@@ -79,7 +87,7 @@ export function safeFailure(error) {
 }
 function modelRecords(models) {
   return Object.fromEntries([...models.values()].map((model) => [model.id, {
-    id: model.id, name: model.name, tool_call: false, attachment: false,
+    id: model.id, name: model.name, tool_call: true, attachment: false,
     // Unknown website limits are not represented as verified provider limits.
     modalities: { input: ["text"], output: ["text"] }
   }]))
@@ -102,17 +110,24 @@ function cookiePastePromptError(value, site) {
     return "Invalid own-site cookie paste. A value alone has no cookie name. Paste it as name=value (for example session=...) or paste the JSON export."
   }
 }
-export function responseFor(text, model, stream, conversationId) {
+export function responseFor(text, model, stream, conversationId, toolCall = null) {
   const headers = conversationId ? { [CONVERSATION_HEADER]: conversationId, "cache-control": "no-store" } : { "cache-control": "no-store" }
   const conversation = conversationId ? { conversation_id: conversationId } : {}
   const id = `chatcmpl-browser-${randomUUID()}`
   const created = Math.floor(Date.now() / 1000)
+  const toolMessage = toolCall
+    ? { role: "assistant", content: null, tool_calls: [toolCall] }
+    : { role: "assistant", content: text }
+  const finish = toolCall ? "tool_calls" : "stop"
   if (!stream) return Response.json({ ...conversation, id, object: "chat.completion", created, model,
-    choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }] }, { headers })
-  // Buffered compatibility SSE. Website generation is confirmed before success;
-  // this does not pretend to be native token streaming or invent token usage.
-  const chunk = (delta, finish_reason = null) => `data: ${JSON.stringify({ ...conversation, id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`
-  return new Response(chunk({ role: "assistant", content: text }) + chunk({}, "stop") + "data: [DONE]\n\n", {
+    choices: [{ index: 0, message: toolMessage, finish_reason: finish }] }, { headers })
+  // Buffered compatibility SSE. The website itself still emits ordinary text;
+  // the validated envelope is shaped as one host-native tool call here.
+  const chunk = (delta, finish_reason = null) => `data: ${JSON.stringify({ ...conversation, id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason }] })}\\n\\n`
+  const delta = toolCall
+    ? { role: "assistant", tool_calls: [{ index: 0, ...toolCall }] }
+    : { role: "assistant", content: text }
+  return new Response(chunk(delta) + chunk({}, finish) + "data: [DONE]\\n\\n", {
     headers: { ...headers, "content-type": "text/event-stream" }
   })
 }
@@ -221,7 +236,7 @@ export function defineBrowserProvider(siteId) {
                 const headers = new Headers(init.headers ?? request?.headers)
                 const scope = conversationScope(headers, body)
                 const result = await runtime.chatTurn(profile, body, signal, scope)
-                return responseFor(result.text, body.model, body.stream === true, result.conversationId)
+                return responseFor(result.text, body.model, body.stream === true, result.conversationId, result.toolCall)
               } catch (error) {
                 const code = safeFailure(error)
                 // Surface only allowlisted diagnostic tags: the staged UI
@@ -250,7 +265,7 @@ export function defineBrowserProvider(siteId) {
                   // Not 401: there is no API key here, and hosts render
                   // 401 as generic "API key is invalid", masking the
                   // precise code + guidance above (owner dsh AUTH).
-                  status: code === "BROWSER_LOGIN_REQUIRED" ? 502 : code === "BROWSER_CANCELLED" ? 499 : code === "INVALID_MESSAGES" || code === "BROWSER_TEXT_ONLY" || code === "BROWSER_UNSUPPORTED_PARAMETER" || code === "BROWSER_INVALID_CONVERSATION" ? 400 : code.startsWith("BROWSER_CONVERSATION_") || code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_CONTROL_OBSTRUCTED" ? 409 : 502
+                  status: code === "BROWSER_LOGIN_REQUIRED" ? 502 : code === "BROWSER_CANCELLED" ? 499 : code === "INVALID_MESSAGES" || code === "BROWSER_TEXT_ONLY" || code.startsWith("BROWSER_TOOL_") || code === "BROWSER_UNSUPPORTED_PARAMETER" || code === "BROWSER_INVALID_CONVERSATION" ? 400 : code.startsWith("BROWSER_CONVERSATION_") || code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_CONTROL_OBSTRUCTED" ? 409 : 502
                 })
               }
             }
