@@ -126,7 +126,7 @@ The native website-model adapter is only the LLM route. **The local DSH capabili
 | Read, create, write, edit, apply patch | `dsh-fs-sandbox`, `dsh-tool-fs` |
 | Find files and search contents | `dsh-tool-fs-search` (glob/grep) |
 | Run tests, builds and scripts | `dsh-pwsh-sandbox`, `dsh-tool-pwsh` |
-| Start, inspect, poll and stop long tasks | `dsh-jobs-local`, `dsh-tool-jobs` |
+| Start, inspect, poll and stop long tasks (background jobs/polling) | `dsh-jobs-local`, `dsh-tool-jobs` |
 | Maintain a visible task checklist | `dsh-tool-todo` |
 | Delegate bounded tasks and interrupt children | `dsh-subagent-spawn-in-process`, `dsh-tool-subagent`, `dsh-tool-subagent-control` |
 | Discover available child-model routes | `modelDiscovery: true` on the spawn tool (`list_subagent_models`) |
