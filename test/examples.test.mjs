@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { validateOptions } from "../src/browser/runtime.mjs"
 import { siteById, selectorMap } from "../src/browser/sites.mjs"
+import { parseSiteCookies } from "../src/browser/cookies.mjs"
 const root = new URL("../", import.meta.url)
 const read = (path) => readFileSync(new URL(path, root), "utf8")
 
@@ -53,6 +54,17 @@ test("OpenCode MCP example stays a separate local text-advice mode", () => {
   expect(guide).toContain("it does not expose site models as OpenCode providers")
   expect(guide).toContain("All seven `liveChatVerified` flags remain false")
 })
+test("OpenCode cookie guide examples parse with the selected site's validator", () => {
+  const guide = read("docs/INSTALL-OPENCODE.md")
+  const section = guide.split("### Accepted paste formats")[1].split("### Infinall's narrow value-only case")[0]
+  const textExamples = [...section.matchAll(/\x60\x60\x60text\r?\n([\s\S]*?)\r?\n\x60\x60\x60/g)].map((match) => match[1])
+  expect(textExamples).toHaveLength(3)
+  for (const example of textExamples) expect(() => parseSiteCookies(example, siteById("duckai"))).not.toThrow()
+  const jsonExample = section.match(/\x60\x60\x60json\r?\n([\s\S]*?)\r?\n\x60\x60\x60/)
+  expect(jsonExample).not.toBeNull()
+  expect(() => parseSiteCookies(jsonExample[1], siteById("duckai"))).not.toThrow()
+})
+
 test("OpenCode cookie guide documents only parser-supported local formats and limits", () => {
   const guide = read("docs/INSTALL-OPENCODE.md")
   expect(guide).toContain("session=REPLACE_WITH_YOUR_OWN_COOKIE_VALUE")
