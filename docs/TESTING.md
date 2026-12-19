@@ -8,6 +8,7 @@ The experimental provider bridge has dedicated synthetic coverage:
 - `test/browser/tool-history.test.mjs` validates one assistant tool request followed by the matching result, and rejects unmatched IDs, skipped results, parallel calls, malformed arguments and unsafe JSON keys.
 - `test/browser/conversations.test.mjs` verifies that a tool call and its result continue on the same scoped conversation, that pending call IDs cannot be bypassed, and that legacy hash-only helper callers still retain their continuation/branch contract.
 - `test/bug-hunter/bug-hunter.test.mjs` verifies the non-streaming and buffered SSE response shapes, including `tool_calls` and the `tool_calls` finish reason.
+- `test/opencode2.test.mjs` verifies the package-root `id/setup` contract, that the model catalogue advertises the guarded tool capability, and that the OpenCode adapter returns the non-streaming and buffered SSE host-tool response shape when the browser runtime returns a tool call.
 
 These are local/synthetic protocol tests. They establish that the adapter can encode a website marker as a host-compatible tool request; they do **not** establish that a particular website model will reliably emit the marker, that an installed OpenCode client executed a real project tool, or that any website's live chat map is complete. No live site chat or cookie was used by these tests. See [READINESS.md](READINESS.md) and [INSTALL-OPENCODE.md](INSTALL-OPENCODE.md).
 
