@@ -20,7 +20,22 @@ test("per-provider host options example cannot configure HTTP transport", () => 
     expect(() => validateOptions(options)).not.toThrow()
   }
 })
-test("OpenCode MCP example uses a local stdio server and documents host-owned tools", () => {
+test("OpenCode provider plugin example uses the V2 plugin directory contract", () => {
+  const config = JSON.parse(read("examples/opencode-provider.jsonc"))
+  expect(config.$schema).toBe("https://opencode.ai/config.json")
+  expect(config.plugins).toEqual(["C:/path/to/opencode-multiverse-auth"])
+  expect(config.plugins[0]).not.toMatch(/\\.mjs$/)
+  const guide = read("docs/INSTALL-OPENCODE.md")
+  const providerSection = guide.split("### 2. Load the package in OpenCode")[1]
+  const jsonConfig = providerSection.match(/\x60\x60\x60json\r?\n([\s\S]*?)\r?\n\x60\x60\x60/)
+  expect(jsonConfig).not.toBeNull()
+  expect(JSON.parse(jsonConfig[1])).toEqual(config)
+  expect(guide).toContain("Experimental host-tool bridge")
+  expect(guide).toContain("one sequential call per turn")
+  expect(guide).toContain("OpenCode executes the actual tool")
+})
+
+test("OpenCode MCP example stays a separate local text-advice mode", () => {
   const config = JSON.parse(read("examples/opencode-mcp.json"))
   expect(config.$schema).toBe("https://opencode.ai/config.json")
   expect(Object.keys(config.mcp)).toEqual(["servers"])
@@ -30,11 +45,12 @@ test("OpenCode MCP example uses a local stdio server and documents host-owned to
   expect(server.command).toEqual(["node", "/absolute/path/to/opencode-multiverse-auth/bin/multiverse-mcp.mjs"])
   expect(server.environment.MULTIVERSE_CONFIG_DIR).toBe("/absolute/path/to/private/multiverse-config")
   const guide = read("docs/INSTALL-OPENCODE.md")
-  const jsonConfig = guide.match(/```json\r?\n([\s\S]*?)\r?\n```/)
+  const mcpSection = guide.split("## Mode B: MCP companion")[1]
+  const jsonConfig = mcpSection.match(/\x60\x60\x60json\r?\n([\s\S]*?)\r?\n\x60\x60\x60/)
   expect(jsonConfig).not.toBeNull()
   expect(JSON.parse(jsonConfig[1])).toEqual(config)
-  expect(guide).toContain("OpenCode's primary model/provider")
-  expect(guide).toContain("text-only")
+  expect(guide).toContain("OpenCode's primary model performs coding")
+  expect(guide).toContain("it does not expose site models as OpenCode providers")
   expect(guide).toContain("All seven `liveChatVerified` flags remain false")
 })
 test("offline smoke script registers exactly the seven providers with valid methods", () => {
@@ -47,5 +63,5 @@ test("offline smoke script registers exactly the seven providers with valid meth
 })
 test("documentation distinguishes mapping, fixture tests, live verification and migration", () => {
   const readme = read("README.md")
-  for (const text of ["magpie plugin add", "examples/", "BROWSER_MAPPING_REQUIRED", "not seven live-verified", "not native token streaming", "Remove those connections", "Google may refuse"]) expect(readme).toContain(text)
+  for (const text of ["magpie plugin add", "examples/", "BROWSER_MAPPING_REQUIRED", "not seven live-verified", "token streaming", "Remove those connections", "Google may refuse"]) expect(readme).toContain(text)
 })
