@@ -14,7 +14,7 @@ The configuration below follows DSH's official [`dsh-mcp-client` package guide](
 - Windows 10/11, Node.js 20+, a local graphical desktop and installed Chrome or Edge. These are the current browser-runtime requirements of this repository.
 - The Multiverse repository installed at a stable path with its npm dependencies installed.
 - A DSH installation with its core `@deepseek-ai/dsh-llm`, `@deepseek-ai/cordis`, `@deepseek-ai/dsh-brand` and `@deepseek-ai/schemastery` packages; `@deepseek-ai/dsh-mcp-client` is needed only for MCP companion mode.
-- A private local configuration directory shared by the connection command and the DSH MCP process.
+- A private local configuration directory shared by the connection command and the DSH process (and by its MCP child when companion mode is used).
 
 The browser must be available to the same logged-in desktop user that runs DSH or its MCP process. Do not run the login step in a remote/headless preview.
 
@@ -41,7 +41,7 @@ node 'C:\path\to\opencode-multiverse-auth\bin\opencode-multiverse-auth.mjs' conn
 
 Complete the website flow in the visible isolated browser and confirm the session/model list. Duck.ai and Gemma offer guest access; other sites may require you to sign in manually where the site permits it.
 
-A successful connection saves a local profile reference in `connections.json` beside `browser.json`. The reference is not an API key. Keep the directory private; it controls access to local browser profiles. Do not place cookies, passwords or tokens in `cordis.yml`. The native provider plugin reads this file in the DSH process itself: its environment must contain the same `MULTIVERSE_CONFIG_DIR`. Setting the variable only for the one-time connection command is not enough when DSH is launched by another process.
+A successful connection saves a local profile reference in `connections.json` beside `browser.json`. The reference is not an API key. Keep the directory private; it controls access to local browser profiles. Do not place cookies, passwords or tokens in `cordis.yml`. The native provider plugin reads this file in the DSH process itself: its environment must contain the same `MULTIVERSE_CONFIG_DIR`. Setting the variable only for the one-time connection command is not enough when DSH is launched by another process. After connecting, launch DSH from that same PowerShell session so it inherits the variable; for a desktop-launched DSH, configure the same variable in that application's environment.
 
 Only Duck.ai and Gemma currently pass the offline chat-map check. The other five sites fail closed until a reviewed map exists; authorization cannot create missing selectors or bypass CAPTCHA/rate-limit gates. See [READINESS](READINESS.md).
 
