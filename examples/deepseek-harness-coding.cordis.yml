@@ -118,7 +118,7 @@
   config:
     allowParallelInProgress: true
 
-# ── In-process subagents: bounded depth and explicit interruption ──────────
+# ── In-process subagents: independent route discovery/selection ────────────
 - id: multiverse-session-projection
   name: '@deepseek-ai/dsh-session-projection'
 
@@ -130,18 +130,26 @@
   config:
     providerName: spawn
 
-- id: multiverse-tool-subagent
-  name: '@deepseek-ai/dsh-tool-subagent'
+# DSH workflow-engine tools must be mounted in an isolated Cordis group;
+# top-level rows can load without exposing the delegation tool to the Agent.
+- id: multiverse-delegation
+  name: cordis:group
+  group: true
+  isolate:
+    workflowEngine: true
   config:
-    provider: spawn
-    toolName: subagent
-    modelDiscovery: true
-    modelSelection: true
+    - id: multiverse-tool-subagent-control
+      name: '@deepseek-ai/dsh-tool-subagent-control'
+      config:
+        interrupt: true
 
-- id: multiverse-tool-subagent-control
-  name: '@deepseek-ai/dsh-tool-subagent-control'
-  config:
-    interrupt: true
+    - id: multiverse-tool-subagent
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: spawn
+        toolName: subagent
+        modelDiscovery: true
+        modelSelection: true
 
 # Security boundary:
 # - dsh-fs-sandbox confines file mutations, but reads retain local FS behavior.
