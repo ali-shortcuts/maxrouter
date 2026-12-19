@@ -66,6 +66,7 @@ test("Arena public review covers each verified first-party UI surface without se
   expect(source).toContain("pickers.flatMap")
   expect(source).toContain("reviewArenaSurfaceMenus(page, site.id)")
   expect(source).toContain('button[aria-label="Model"][aria-haspopup="dialog"]')
+  expect(source).toContain('button[aria-haspopup="dialog"]:has-text("Model")')
   expect(source).toContain('button[role="combobox"][aria-label="Mode"]')
   expect(source).toContain('button[aria-label^="Modality:"][aria-haspopup="dialog"]')
   expect(source).toContain("row.promptEntered = false")

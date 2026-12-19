@@ -56,3 +56,8 @@ This mode does not log in, enter a prompt, select a model, submit a message, upl
 ## Focused Arena read-only follow-up
 
 A separate `[arena-surface-review]` trigger now reviews **only** the Arena site and the five views that returned HTTP 200 in the first run: Direct, Text Direct, Side-by-Side, Agent and Code. It explicitly excludes Image Direct, Video and Search because those public routes returned HTTP 429 and must not be retried by this workflow. The follow-up opens only the observed Mode, Modality and Model triggers, reads bounded visible menu metadata and dismisses each menu with Escape. It never selects an option or submits a prompt.
+
+
+## Arena Mode / Modality / Model observations
+
+Focused run **50466698271** opened only Arena's home plus Direct, Text Direct, Side-by-Side, Agent and Code. Mode was observed as Chat/Agent; Modality as Text, Code, Image, Video, Web Search and Auto. Direct/Text Direct exposed an accessible-name Model dialog trigger, Side-by-Side used one shared Model trigger in this anonymous public layout, and Agent's Model button was disabled. Code's Model button had visible text but no `aria-label`, which is why the focused selector now accepts either the exact `aria-label="Model"` or a dialog button whose own visible text is exactly matched by the reviewed `Model` text selector. All menus were closed using Escape. No options were selected and no prompt was entered or sent.

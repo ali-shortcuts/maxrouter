@@ -182,3 +182,17 @@ For missing maps, cookie entry stays enabled as step 1 ("session first, chat map
 The owner copied the Value of the refresh_token cookie, but the prior inline validator required name=value or JSON. A narrow shortcut now accepts the observed opaque three-part value only for Infinall and binds it to the app.infinall.ai refresh_token cookie with Secure/HttpOnly, without decoding or verifying the token. Other sites retain named/JSON input; an unnamed token on Arena reports COOKIE_IMPORT_NAME_REQUIRED, while guest parser/login behavior remains unchanged. No saved options, site maps, guest entry methods, provider configuration or dependency versions changed.
 
 Four new regressions failed before implementation. Final tests cover prompt acceptance, preserved explicit cookie names/domains/limits, no token reflection, one browser import/navigation and unchanged missing-map refusal. The Chromium host-to-runtime fixture uses fabricated segments and a fixture-only map; it establishes format/routing behavior, not a real account/session, complete Infinall map or seven-site readiness. A single refresh cookie is not guaranteed to establish login. No user token is stored in the repository or test fixtures.
+
+
+### Arena public UI selector evidence (2026-12-19)
+
+The focused anonymous review of five previously HTTP-200 surfaces (run 50466698271) observed the following public controls without sending any prompt or selecting any option:
+
+- The Mode dropdown offers **Chat** (compare/test models) and **Agent** (agent workflow).
+- The Modality dropdown offers **Text**, **Code**, **Image**, **Video**, **Web Search** and **Auto**.
+- Direct and Text Direct expose an accessible `Model` dialog trigger. Side-by-Side showed a single shared Model trigger in this anonymous layout, not two independent columns.
+- Agent exposes the `Agent` Mode dropdown but its Model button is disabled; it does not expose an individual agent model ID in the public selector.
+- Code exposes a Model button with visible text `Model` and no accessible-name attribute, while Direct uses `aria-label="Model"`. The read-only selector is being expanded to cover both observed forms.
+- UI-visible model names are catalogue labels only. They do not independently prove backend model identity, account entitlement, per-model tool support or successful generation.
+
+No prompt, model selection, send, login or app connection occurred; all `liveChatVerified` flags remain false. The previously rate-limited Image Direct, Video and Search page URLs were not revisited; their modality names were visible from the public Modality menu.

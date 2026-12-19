@@ -72,6 +72,8 @@ test("Arena public surfaces inspect observed Mode, Modality and up to two Model 
   const result = await reviewArenaSurfaceMenus(page, "arena")
   expect(result.mode.status).toBe("reviewed-read-only")
   expect(result.modality.status).toBe("reviewed-read-only")
+  expect(ARENA_SURFACE_PICKERS.model).toContain('button[aria-label="Model"][aria-haspopup="dialog"]')
+  expect(ARENA_SURFACE_PICKERS.model).toContain('button[aria-haspopup="dialog"]:has-text("Model")')
   expect(result.model.status).toBe("reviewed-read-only")
   expect(result.model.triggerCount).toBe(2)
   expect(result.model.pickers).toHaveLength(2)

@@ -116,7 +116,7 @@ export async function reviewArenaSurfaces(browser, site) {
 export const ARENA_SURFACE_PICKERS = Object.freeze({
   mode: 'button[role="combobox"][aria-label="Mode"]',
   modality: 'button[aria-label^="Modality:"][aria-haspopup="dialog"]',
-  model: 'button[aria-label="Model"][aria-haspopup="dialog"]'
+  model: 'button[aria-label="Model"][aria-haspopup="dialog"], button[aria-haspopup="dialog"]:has-text("Model")'
 })
 
 async function inspectObservedPicker(page, selector, maxTriggers = 1) {
