@@ -96,7 +96,7 @@ test("bug-hunter: transcript validation invariants over random message shapes", 
       expect(keys).toHaveLength(messages.length)
       for (const key of keys) expect(key).toMatch(/^[a-f0-9]{64}$/)
     } catch (error) {
-      expect(error.message.split(":")[0]).toMatch(/^(INVALID_MESSAGES|BROWSER_TEXT_ONLY|BROWSER_TRANSCRIPT_TOO_LARGE|BROWSER_USER_TURN_REQUIRED)$/)
+      expect(error.message.split(":")[0]).toMatch(/^(INVALID_MESSAGES|BROWSER_TEXT_ONLY|BROWSER_TRANSCRIPT_TOO_LARGE|BROWSER_USER_TURN_REQUIRED|BROWSER_TOOL_HISTORY_INVALID)$/)
       expect(error.message).not.toContain(MARKER)
     }
   }
