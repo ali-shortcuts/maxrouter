@@ -84,13 +84,13 @@ export class BrowserHarness {
     })
   }
   async chat(input, signal) {
-    fields(input, ["site", "model", "messages", "conversationId", "agent"])
+    fields(input, ["site", "model", "messages", "conversationId", "agent", "tools"])
     if (!validConversationKey(input.conversationId)) throw new Error("BROWSER_INVALID_CONVERSATION")
     const agent = agentScope(input.agent)
     signal?.throwIfAborted()
     return this.run(() => {
       const { runtime, profile } = this.connection(input.site)
-      return runtime.chatTurn(profile, { model: input.model, messages: input.messages }, signal, { key: input.conversationId, agent })
+      return runtime.chatTurn(profile, { model: input.model, messages: input.messages, ...(input.tools === undefined ? {} : { tools: input.tools }) }, signal, { key: input.conversationId, agent })
     })
   }
   async closeConversation(input, signal) {

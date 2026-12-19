@@ -37,7 +37,8 @@
     "SECURITY.md",
     "docs",
     "AGENTS.md",
-    "bin/multiverse-mcp.mjs"
+    "bin/multiverse-mcp.mjs",
+    "integrations"
   ],
   "keywords": [
     "opencode",
