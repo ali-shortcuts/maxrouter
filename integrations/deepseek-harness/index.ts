@@ -5,7 +5,7 @@ import { LlmAdapter, LlmError, resolveRetryPolicy } from "@deepseek-ai/dsh-llm"
 import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, ResolvedRetryPolicy, StreamChunk, ToolCallId } from "@deepseek-ai/dsh-llm"
 import { BrowserHarness } from "opencode-multiverse-auth/harness"
 import type { HarnessChat, HarnessResult } from "opencode-multiverse-auth/harness"
-import { browserChatRequest, resultKind, resolvedModelInfo, siteForProvider, unsupportedControls } from "./bridge.ts"
+import { browserChatRequest, resultKind, resolvedModelInfo, siteForProvider, unsupportedControls, validateProviderRoutes } from "./bridge.ts"
 
 export interface Config { providers: string[] }
 
@@ -100,6 +100,7 @@ export class MultiverseBrowserAdapter extends LlmAdapter {
 }
 
 export function apply(ctx: Context, config: Config): void {
+  validateProviderRoutes(config.providers)
   const adapter = new MultiverseBrowserAdapter()
   // DSH's registerAdapter owns its route registration through the LLM service lifecycle.
   // Keep only the browser harness disposal in this plugin's own scope.

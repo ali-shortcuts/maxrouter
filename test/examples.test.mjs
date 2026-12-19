@@ -148,3 +148,11 @@ test("DSH adapter explicitly overrides exact model resolution for text-only capa
   const bridge = read("integrations/deepseek-harness/bridge.ts")
   expect(bridge).toContain('inputModalities: ["text"]')
 })
+
+
+test("DSH adapter validates its provider list before constructing browser resources", () => {
+  const adapter = read("integrations/deepseek-harness/index.ts")
+  expect(adapter.indexOf("validateProviderRoutes(config.providers)")).toBeLessThan(adapter.indexOf("new MultiverseBrowserAdapter()"))
+  const bridge = read("integrations/deepseek-harness/bridge.ts")
+  expect(bridge).toContain("BROWSER_PROVIDER_CONFIG_INVALID")
+})

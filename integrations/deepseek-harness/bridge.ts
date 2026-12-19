@@ -127,3 +127,11 @@ export function resolvedModelInfo(provider: string, model: string): LlmResolvedM
   siteForProvider(provider)
   return { provider, id: model, name: model, inputModalities: ["text"] as const }
 }
+
+/** Reject unsupported or duplicated DSH route configuration during plugin setup. */
+export function validateProviderRoutes(providers: string[]): void {
+  if (!Array.isArray(providers) || providers.length === 0 || new Set(providers).size !== providers.length) {
+    throw new Error("BROWSER_PROVIDER_CONFIG_INVALID")
+  }
+  for (const provider of providers) siteForProvider(provider)
+}

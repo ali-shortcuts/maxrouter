@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test"
 import { readFileSync } from "node:fs"
-import { browserChatRequest, resultKind, resolvedModelInfo, siteForProvider, unsupportedControls } from "../../integrations/deepseek-harness/bridge.ts"
+import { browserChatRequest, resultKind, resolvedModelInfo, siteForProvider, unsupportedControls, validateProviderRoutes } from "../../integrations/deepseek-harness/bridge.ts"
 
 const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8")
 
@@ -201,4 +201,13 @@ test("DSH preserves a valid empty tool result with its original call ID", () => 
     tool_call_id: "call_empty_result",
     content: "",
   })
+})
+
+
+test("DSH plugin provider configuration is restricted to unique mapped routes", () => {
+  expect(() => validateProviderRoutes(["multiverse-duckai", "multiverse-gemma"])).not.toThrow()
+  expect(() => validateProviderRoutes(["multiverse-duckai"])).not.toThrow()
+  expect(() => validateProviderRoutes([])).toThrow("BROWSER_PROVIDER_CONFIG_INVALID")
+  expect(() => validateProviderRoutes(["multiverse-gemma", "multiverse-gemma"])).toThrow("BROWSER_PROVIDER_CONFIG_INVALID")
+  expect(() => validateProviderRoutes(["deepseek"])).toThrow("BROWSER_PROVIDER_UNSUPPORTED")
 })
