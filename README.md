@@ -61,7 +61,7 @@ Step-by-step guide: [docs/INSTALL-MAGPIE.md](docs/INSTALL-MAGPIE.md).
 
 See [the OpenCode provider setup](docs/INSTALL-OPENCODE.md#mode-a-opencode-provider-plugin) and [the local plugin config example](examples/opencode-provider.jsonc).
 
-**MCP companion mode:** alternatively, connect the local MCP server for `multiverse_sites`, `multiverse_models`, `multiverse_chat` and `multiverse_close_conversation`. This exposes site answers as tools to a separate primary model; it does not make a site model the primary coding model. See [examples/opencode-mcp.json](examples/opencode-mcp.json).
+**MCP companion mode:** connect the local MCP server for `multiverse_sites`, `multiverse_models`, `multiverse_chat` and `multiverse_close_conversation`. It exposes site answers as tools to a separate primary model; it does not make a site model that model's primary provider. This mode is documented for [OpenCode](docs/INSTALL-OPENCODE.md#mode-b-mcp-companion) and [DeepSeek Harness](docs/INSTALL-DEEPSEEK-HARNESS.md). The DSH example uses its official `@deepseek-ai/dsh-mcp-client` package and stdio.
 
 ## Connect a site
 
