@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test"
 import { readFileSync } from "node:fs"
-import { browserChatRequest, resultKind, siteForProvider } from "../../integrations/deepseek-harness/bridge.ts"
+import { browserChatRequest, resultKind, siteForProvider, unsupportedControls } from "../../integrations/deepseek-harness/bridge.ts"
 
 const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8")
 
@@ -160,4 +160,16 @@ test("DSH provider instructions require the DSH process to share the saved conne
   expect(guide).toContain("reads this file in the DSH process itself")
   expect(guide).toContain("The application that creates the Agent supplies a stable DSH `SessionId`")
   expect(guide).toContain("Setting the variable only for the one-time connection command is not enough")
+})
+
+
+test("DSH sampling and reasoning controls are explicitly identified as unsupported", () => {
+  expect(unsupportedControls(base)).toEqual([])
+  expect(unsupportedControls({ ...base, temperature: 0.2 })).toEqual(["temperature"])
+  expect(unsupportedControls({ ...base, maxTokens: 512 })).toEqual(["maxTokens"])
+  expect(unsupportedControls({ ...base, stop: ["END"] })).toEqual(["stop"])
+  expect(unsupportedControls({ ...base, reasoningEffort: "high" })).toEqual(["reasoningEffort"])
+  expect(unsupportedControls({
+    ...base, temperature: 0.2, maxTokens: 512, stop: ["END"], reasoningEffort: "high",
+  })).toEqual(["temperature", "maxTokens", "stop", "reasoningEffort"])
 })

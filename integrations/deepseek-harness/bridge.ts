@@ -112,3 +112,13 @@ export type BrowserBridgeResult =
 export function resultKind(result: BrowserBridgeResult): "text" | "tool-call" {
   return result.toolCall ? "tool-call" : "text"
 }
+
+/** DSH controls the website UI cannot honour must fail explicitly, never be silently dropped. */
+export function unsupportedControls(options: GenerateOptions): string[] {
+  const unsupported: string[] = []
+  if (options.temperature !== undefined) unsupported.push("temperature")
+  if (options.maxTokens !== undefined) unsupported.push("maxTokens")
+  if (options.stop !== undefined) unsupported.push("stop")
+  if (options.reasoningEffort !== undefined) unsupported.push("reasoningEffort")
+  return unsupported
+}

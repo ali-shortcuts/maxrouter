@@ -5,7 +5,7 @@ import { LlmAdapter, LlmError, resolveRetryPolicy } from "@deepseek-ai/dsh-llm"
 import type { GenerateOptions, LlmModelInfo, ResolvedRetryPolicy, StreamChunk, ToolCallId } from "@deepseek-ai/dsh-llm"
 import { BrowserHarness } from "opencode-multiverse-auth/harness"
 import type { HarnessChat, HarnessResult } from "opencode-multiverse-auth/harness"
-import { browserChatRequest, resultKind, siteForProvider } from "./bridge.ts"
+import { browserChatRequest, resultKind, siteForProvider, unsupportedControls } from "./bridge.ts"
 
 export interface Config { providers: string[] }
 
@@ -53,6 +53,14 @@ export class MultiverseBrowserAdapter extends LlmAdapter {
   }
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    const unsupported = unsupportedControls(options)
+    if (unsupported.length) {
+      throw LlmError.fromFailure({
+        code: "UNSUPPORTED_OPTION",
+        message: `Multiverse browser UI cannot honour these DSH controls: ${unsupported.join(", ")}.`,
+      })
+    }
+
     let request: HarnessChat
     try { request = browserChatRequest(options) }
     catch (error) { throw failureOf(error) }
