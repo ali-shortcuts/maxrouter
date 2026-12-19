@@ -120,42 +120,79 @@ export const ARENA_SURFACE_PICKERS = Object.freeze({
 })
 
 async function inspectObservedPicker(page, selector, maxTriggers = 1) {
-  const trigger = page.locator(selector).filter({ visible: true })
-  const count = await trigger.count()
-  if (count === 0) return { status: "missing-trigger", triggerCount: count, pickers: [] }
-  if (count > maxTriggers) return { status: "too-many-reviewed-triggers", triggerCount: count, pickers: [] }
-  const pickers = []
-  for (let index = 0; index < count; index++) {
-    const item = trigger.nth(index)
-    if (!await item.isEnabled()) {
-      pickers.push({ index, status: "disabled-trigger", controls: [] })
-      continue
+  const stageError = (error) => error?.name === "TimeoutError" ? "TIMEOUT"
+    : String(error?.message || "").match(/net::[A-Z_]+/)?.[0] || "PICKER_INSPECTION_FAILED"
+  try {
+    const trigger = page.locator(selector).filter({ visible: true })
+    const count = await trigger.count()
+    if (count === 0) return { status: "missing-trigger", triggerCount: 0, pickers: [] }
+    if (count > maxTriggers) return { status: "too-many-reviewed-triggers", triggerCount: count, pickers: [] }
+    const pickers = []
+    for (let index = 0; index < count; index++) {
+      const item = trigger.nth(index)
+      try {
+        if (!await item.isEnabled()) {
+          pickers.push({ index, status: "disabled-trigger", controls: [] })
+          continue
+        }
+      } catch (error) {
+        pickers.push({ index, status: "trigger-state-failed", error: stageError(error), controls: [] })
+        continue
+      }
+
+      let opened = false
+      let failure = null
+      let controls = []
+      try {
+        await item.click({ timeout: 4000 })
+        opened = true
+        // Read the newly visible dialog/menu, not all page controls. If the
+        // site exposes a nonstandard popup, still collect bounded visible
+        // menu-like metadata without selecting any option.
+        await delay(500)
+        controls = await page.locator(
+          '[role="menu"], [role="listbox"], [role="dialog"], [role="option"], [role="menuitemradio"], [role="radio"], [role="menuitem"], [role="menuitemcheckbox"], input[type="radio"], [role="menu"] button, [role="dialog"] button'
+        ).evaluateAll(publicControlMetadata, { timeout: 4000 })
+      } catch (error) {
+        failure = stageError(error)
+        // A click may have opened the chooser even when a later DOM read
+        // timed out. Keep any metadata already collected, never infer success.
+      } finally {
+        if (opened) await page.keyboard.press("Escape").catch(() => {})
+      }
+      pickers.push({
+        index,
+        status: failure ? "picker-inspection-failed" : "opened-read-only",
+        ...(failure ? { error: failure } : {}),
+        controls: controls.filter((row) => row.visible).slice(0, 40)
+      })
     }
-    await item.click({ timeout: 5000 })
-    try {
-      await delay(700)
-      const controls = await page.locator('[role="menu"], [role="listbox"], [role="dialog"], [role="option"], [role="menuitemradio"], [role="radio"], [role="menuitem"], [role="menuitemcheckbox"], input[type="radio"], [role="menu"] button, [role="dialog"] button').evaluateAll(publicControlMetadata)
-      pickers.push({ index, status: "opened-read-only", controls: controls.filter((row) => row.visible).slice(0, 40) })
-    } finally {
-      await page.keyboard.press("Escape")
+    return {
+      status: pickers.every((picker) => picker.status === "opened-read-only" || picker.status === "disabled-trigger")
+        ? "reviewed-read-only" : "partial-picker-review",
+      triggerCount: count,
+      pickers,
+      controls: pickers.flatMap((picker) => picker.controls || [])
     }
-  }
-  return {
-    status: pickers.every((picker) => picker.status === "opened-read-only" || picker.status === "disabled-trigger") ? "reviewed-read-only" : "partial-picker-review",
-    triggerCount: count,
-    pickers,
-    controls: pickers.flatMap((picker) => picker.controls)
+  } catch (error) {
+    return { status: "picker-trigger-inspection-failed", error: stageError(error), triggerCount: null, pickers: [] }
   }
 }
 
 export async function reviewArenaSurfaceMenus(page, siteId) {
   if (siteId !== "arena") return { status: "not-reviewed" }
+  // Keep each menu read independent: one slow Mode/Modality dialog must not
+  // erase the other surfaces' model inventory.
   const mode = await inspectObservedPicker(page, ARENA_SURFACE_PICKERS.mode)
   const modality = await inspectObservedPicker(page, ARENA_SURFACE_PICKERS.modality)
   // Side-by-Side can present one model chooser per response column. Never inspect
   // a larger/unknown set of triggers by clicking them.
   const model = await inspectObservedPicker(page, ARENA_SURFACE_PICKERS.model, 2)
-  return { mode, modality, model }
+  return {
+    status: [mode, modality, model].every((item) => ["reviewed-read-only", "missing-trigger", "too-many-reviewed-triggers"].includes(item.status))
+      ? "reviewed-read-only" : "partial-picker-review",
+    mode, modality, model
+  }
 }
 
 export async function reviewModelPicker(page, siteId) {
