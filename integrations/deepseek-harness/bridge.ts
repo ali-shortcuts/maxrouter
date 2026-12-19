@@ -4,11 +4,32 @@ import type { HarnessChat, HarnessMessage, HarnessTool } from "opencode-multiver
 
 const PROVIDER_SITES = Object.freeze({
   "multiverse-duckai": "duckai",
+  "multiverse-g4f": "g4f",
+  "multiverse-askai": "askai",
+  "multiverse-t3-chat": "t3-chat",
   "multiverse-gemma": "gemma",
+  "multiverse-infinall": "infinall",
+  "multiverse-arena": "arena",
+} as const)
+
+const PROVIDER_NAMES = Object.freeze({
+  "multiverse-duckai": "Multiverse · Duck.ai",
+  "multiverse-g4f": "Multiverse · G4F Chat",
+  "multiverse-askai": "Multiverse · AskAI.free",
+  "multiverse-t3-chat": "Multiverse · T3 Chat",
+  "multiverse-gemma": "Multiverse · Gemma AI",
+  "multiverse-infinall": "Multiverse · Infinall",
+  "multiverse-arena": "Multiverse · Arena",
 } as const)
 
 export type MultiverseProvider = keyof typeof PROVIDER_SITES
 export type MultiverseSite = typeof PROVIDER_SITES[MultiverseProvider]
+
+export function providerName(provider: string): string {
+  const name = PROVIDER_NAMES[provider as MultiverseProvider]
+  if (!name) throw new Error("BROWSER_PROVIDER_UNSUPPORTED")
+  return name
+}
 
 export function siteForProvider(provider: string): MultiverseSite {
   const site = PROVIDER_SITES[provider as MultiverseProvider]
