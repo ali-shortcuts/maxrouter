@@ -36,7 +36,7 @@ Merge this entry into the project's `opencode.json` / `opencode.jsonc` (or your 
 }
 ```
 
-The matching template is [examples/opencode-provider.jsonc](../examples/opencode-provider.jsonc). OpenCode loads local plugins from directories configured in the `plugins` array; a directory path is required. See the official [OpenCode Plugins guide](https://opencode.ai/docs/plugins/) for current loading behavior.
+The matching template is [examples/opencode-provider.jsonc](../examples/opencode-provider.jsonc). OpenCode loads local plugins from directories configured in the `plugins` array; a directory path is required. This package root exports the V2 `{ id, setup }` shape. See the official [Plugins guide](https://opencode.ai/docs/plugins/), [Building plugins](https://opencode.ai/docs/build/plugins/) and [V1 migration guide](https://opencode.ai/docs/build/plugins/migrate-v1/) for the current loader contract. The provider's SDK-fetch interception is an experimental adapter detail and still requires verification against your installed OpenCode build.
 
 Restart/reload OpenCode after changing the config. Confirm that the site providers appear in its provider/model picker and that the plugin loads without a setup error. If they do not appear, do not assume the provider is connected: inspect the OpenCode server/plugin log and run the repository's local checks first.
 
