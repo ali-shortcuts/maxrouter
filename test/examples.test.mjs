@@ -124,6 +124,7 @@ test("DeepSeek Harness native provider example ships the experimental DSH adapte
   expect(guide).toContain("No installed DSH process has yet loaded the adapter")
   const adapter = read("integrations/deepseek-harness/index.ts")
   expect(adapter).toContain("extends LlmAdapter")
-  expect(adapter).toContain("ctx.llm.registerAdapter")
+  expect(adapter).toContain("ctx.llm.registerAdapter(config.providers, adapter)")
+  expect(adapter).toContain("ctx.effect(() => () => adapter.dispose())")
   expect(adapter).toContain("resolveRetryPolicy")
 })

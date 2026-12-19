@@ -89,8 +89,8 @@ export class MultiverseBrowserAdapter extends LlmAdapter {
 
 export function apply(ctx: Context, config: Config): void {
   const adapter = new MultiverseBrowserAdapter()
-  ctx.effect(() => {
-    ctx.llm.registerAdapter(config.providers, adapter)
-    return () => adapter.dispose()
-  })
+  // DSH's registerAdapter owns its route registration through the LLM service lifecycle.
+  // Keep only the browser harness disposal in this plugin's own scope.
+  ctx.llm.registerAdapter(config.providers, adapter)
+  ctx.effect(() => () => adapter.dispose())
 }
