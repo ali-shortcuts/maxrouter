@@ -249,6 +249,8 @@ test("DSH coding composition exposes local file, search, PowerShell, background 
     "@deepseek-ai/dsh-jobs-local",
     "@deepseek-ai/dsh-tool-fs",
     "@deepseek-ai/dsh-tool-fs-search",
+    "@deepseek-ai/dsh-spill-local",
+    "@deepseek-ai/dsh-spill-policy",
     "@deepseek-ai/dsh-tool-pwsh",
     "@deepseek-ai/dsh-tool-jobs",
     "@deepseek-ai/dsh-tool-todo",
@@ -258,6 +260,7 @@ test("DSH coding composition exposes local file, search, PowerShell, background 
     "@deepseek-ai/dsh-tool-subagent",
     "@deepseek-ai/dsh-tool-subagent-control",
   ]) expect(example).toContain(packageName)
+  expect(example).toContain("maxInlineTokens: 12500")
   expect(example).toContain("enableRunInBackground: true")
   expect(example).toContain("allowParallelInProgress: true")
   expect(example).toContain("maxConsecutiveWakes: 2")
