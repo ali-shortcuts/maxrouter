@@ -1,0 +1,124 @@
+# Additive coding-agent composition for DeepSeek Harness.
+# Merge these rows into the active profile's cordis.yml; keep its existing
+# core agent/session/LLM, storage, permission and host rows.
+# Replace every C:/path/... value with an absolute path that already exists.
+#
+# This enables local DSH tools. The website model receives only text and tool
+# schemas/results; it never receives filesystem access or executes shell itself.
+#
+# Provider routes are registered for all seven Multiverse sites. Only sites
+# with a reviewed chat map and saved local connection currently expose models
+# (today: Duck.ai and Gemma). Other routes intentionally return an empty list.
+
+- id: multiverse-browser-provider
+  name: 'C:/path/to/opencode-multiverse-auth/integrations/deepseek-harness/index.ts'
+  config:
+    providers:
+      - multiverse-duckai
+      - multiverse-g4f
+      - multiverse-askai
+      - multiverse-t3-chat
+      - multiverse-gemma
+      - multiverse-infinall
+      - multiverse-arena
+
+# Keep the filesystem and shell workspace aligned.
+- id: multiverse-working-directory
+  name: '@deepseek-ai/dsh-working-directory'
+  config:
+    defaultDirectory: 'C:/path/to/workspace'
+
+- id: multiverse-working-directory-context
+  name: '@deepseek-ai/dsh-working-directory-context'
+
+# Local filesystem provider + observation guard + file tools.
+# The observation policy requires a fresh read/observation before edit/delete
+# and prevents a blind overwrite of an existing, unread file.
+- id: multiverse-fs-local
+  name: '@deepseek-ai/dsh-fs-local'
+  config:
+    cwd: 'C:/path/to/workspace'
+
+- id: multiverse-fs-observation-policy
+  name: '@deepseek-ai/dsh-fs-observation-policy'
+
+- id: multiverse-tool-fs
+  name: '@deepseek-ai/dsh-tool-fs'
+  config:
+    read: true
+    write: true
+    edit: true
+    applyPatch: true
+    readImage: false
+
+- id: multiverse-tool-fs-search
+  name: '@deepseek-ai/dsh-tool-fs-search'
+  config:
+    sampleOverCapGlobResults: true
+
+# Native Windows PowerShell command execution.
+# DSH probes supported Windows PowerShell 7/5.1 locations when pwshPath is
+# omitted. Use the same workspace root as the filesystem provider.
+- id: multiverse-subprocess-local
+  name: '@deepseek-ai/dsh-subprocess-local'
+
+- id: multiverse-pwsh-local
+  name: '@deepseek-ai/dsh-pwsh-local'
+  config:
+    cwd: 'C:/path/to/workspace'
+    timeoutMs: 120000
+    maxTimeoutMs: 600000
+    maxOutputBytes: 131072
+    maxSpillBytes: 10485760
+    graceMs: 1000
+
+# Background commands are managed by the jobs provider. The agent can call
+# job_list/job_output/job_kill to poll, collect and stop long-running work.
+- id: multiverse-jobs-local
+  name: '@deepseek-ai/dsh-jobs-local'
+  config:
+    maxConcurrentJobsPerOwner: 4
+    retainBytes: 262144
+    settledRetainBytes: 16384
+    pumpPollMs: 150
+
+- id: multiverse-tool-pwsh
+  name: '@deepseek-ai/dsh-tool-pwsh'
+  config:
+    enableRunInBackground: true
+    promoteOnTimeout: true
+
+- id: multiverse-tool-jobs
+  name: '@deepseek-ai/dsh-tool-jobs'
+  config:
+    waitTimeoutMs: 30000
+    maxWaitTimeoutMs: 600000
+
+# Task tracking supports multiple in-progress tasks while background jobs or
+# subagents run concurrently.
+- id: multiverse-tool-todo
+  name: '@deepseek-ai/dsh-tool-todo'
+  config:
+    allowParallelInProgress: true
+
+# Local subagents inherit the active parent route unless separately configured.
+- id: multiverse-subagent-spawn
+  name: '@deepseek-ai/dsh-subagent-spawn-in-process'
+  config:
+    providerName: spawn
+
+- id: multiverse-tool-subagent
+  name: '@deepseek-ai/dsh-tool-subagent'
+  config:
+    provider: spawn
+    toolName: subagent
+
+- id: multiverse-tool-subagent-control
+  name: '@deepseek-ai/dsh-tool-subagent-control'
+  config:
+    interrupt: true
+
+# Optional Bash alternative:
+# Add @deepseek-ai/dsh-bash-local and @deepseek-ai/dsh-tool-bash instead of
+# (or alongside) the PowerShell rows when bash is installed and intended.
+# A background run still requires the jobs rows above.
