@@ -1,4 +1,28 @@
-# Test evidence — 2026-12-09
+# Test evidence — 2026-12-19
+
+## DeepSeek Harness adapter contract (2026-12-19)
+
+The DSH integration has pure bridge and source-contract tests in `test/integrations/deepseek-harness.test.mjs`:
+
+- Projects DSH system/user/assistant/tool history into the browser harness's OpenAI-compatible transcript, preserving tool-call IDs and tool-result correlation.
+- Converts the current DSH `ToolSchema[]` into the browser bridge's bounded function schemas.
+- Keeps provider routes restricted to the two offline-mapped guest sites, scopes conversations by caller-supplied DSH `SessionId`, and rejects unsupported image/file block types if any reach the adapter.
+- Identifies `temperature`, `maxTokens`, `stop` and `reasoningEffort` as unsupported and the adapter raises DSH's stable `UNSUPPORTED_OPTION` failure rather than silently dropping explicit controls.
+- Verifies the BrowserHarness forwards the host tool schema and returns the one-call result with its scoped conversation ID.
+
+DSH core normally converts file attachments to text-only path handles and images to textual placeholders before invoking this text-only route; it does not pass their binary content through the adapter. These tests are synthetic contract checks, **not a compilation against an installed DSH package set or an installed DSH runtime acceptance test**. The separate `dsh-adapter-types` CI job runs `npm run typecheck:dsh` against pinned upstream DSH declarations (`0.3.0-rc.4`) on Node `24.22.3`; it checks compile-time API compatibility, not plugin loading or agent-loop execution. The root `tsconfig.json` includes only `src/**/*.ts`, so the TypeScript files under `integrations/deepseek-harness/` are excluded from the normal `npm run typecheck`; Bun's contract tests do not type-check those files against DSH declarations. No installed DSH process has yet loaded the plugin or completed a project-file tool call. See [INSTALL-DEEPSEEK-HARNESS.md](INSTALL-DEEPSEEK-HARNESS.md).
+
+## OpenCode host-tool bridge contract (2026-12-19)
+
+The experimental provider bridge has dedicated synthetic coverage:
+
+- `test/browser/tool-calls.test.mjs` validates the bounded OpenAI-compatible function schema, exact one-call marker format, required/forced tool choices, name allow-listing, malformed/oversized payload rejection and untrusted result framing.
+- `test/browser/tool-history.test.mjs` validates one assistant tool request followed by the matching result, and rejects unmatched IDs, skipped results, parallel calls, malformed arguments and unsafe JSON keys.
+- `test/browser/conversations.test.mjs` verifies that a tool call and its result continue on the same scoped conversation, that pending call IDs cannot be bypassed, and that legacy hash-only helper callers still retain their continuation/branch contract.
+- `test/bug-hunter/bug-hunter.test.mjs` verifies the non-streaming and buffered SSE response shapes, including `tool_calls` and the `tool_calls` finish reason.
+- `test/opencode2.test.mjs` verifies the package-root `id/setup` contract, that the model catalogue advertises the guarded tool capability, and that the OpenCode adapter returns the non-streaming and buffered SSE host-tool response shape when the browser runtime returns a tool call.
+
+These are local/synthetic protocol tests. They establish that the adapter can encode a website marker as a host-compatible tool request; they do **not** establish that a particular website model will reliably emit the marker, that an installed OpenCode client executed a real project tool, or that any website's live chat map is complete. No live site chat or cookie was used by these tests. See [READINESS.md](READINESS.md) and [INSTALL-OPENCODE.md](INSTALL-OPENCODE.md).
 
 ## Bug-hunter layer (2026-12-14)
 

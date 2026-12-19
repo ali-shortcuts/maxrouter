@@ -15,11 +15,11 @@
 //   provider.models  → the signed-in account's own model list
 //   auth.loader      → each request's base URL, key, headers and fetch
 //
-// What 2.x has no place for is left out, exactly as the reference package
-// (httpdone/magpie-aws-quick) does: chat.headers / chat.params (2.x's sdk
-// hook doesn't carry the session), magpie's usage, checkin, tools and
-// events, and provider actions. Those keep working on OpenCode 1.x and
-// magpie; this file only makes 2.x load the package instead of ignoring it.
+// Magpie-specific usage/checkin/actions and its hook map are not ported to
+// the 2.x API. The site provider's sequential host-tool marker bridge is
+// separate: it is carried by the intercepted OpenAI-compatible request and
+// returned as the standard host tool-call response, without running tools
+// inside this plugin.
 
 import { readFileSync } from "node:fs"
 import * as v1 from "./opencode.mjs"
@@ -46,6 +46,37 @@ const json = (v) => {
   }
 }
 const nonEmpty = (o) => (Object.keys(o).length ? o : undefined)
+
+// Convert the live website model catalogue to OpenCode's provider model
+// contract. tool_call is set only for this package's guarded host bridge;
+// OpenCode itself remains the executor of every local tool.
+export function modelsFrom(list, providerID) {
+  return Object.entries(record(list)).map(([key, m]) => {
+    const entry = record(m)
+    return {
+      id: String(entry.id ?? key),
+      modelID: String(entry.id ?? key),
+      providerID,
+      name: String(entry.name ?? key),
+      capabilities: {
+        tools: entry.tool_call === true,
+        input: ["text"],
+        output: ["text"]
+      },
+      variants: [],
+      time: { released: 0 },
+      cost: [],
+      status: "active",
+      enabled: true,
+      // Website limits are unknown and never invented: 0 is the 2.x
+      // "unknown" sentinel here, not a verified context/output limit.
+      limit: {
+        context: int(entry.limit?.context),
+        output: int(entry.limit?.output)
+      }
+    }
+  })
+}
 
 // The plugins this package exports, read the way magpie's host and OpenCode
 // 1.x read them: a default {server} is the plugin, else every function
@@ -139,7 +170,13 @@ async function setupPlugin(ctx, fn, live, options) {
   const authID = auth?.provider ? String(auth.provider) : undefined
   const providers = record(cfg.provider)
   const provider = record(providers[authID ?? ""])
-  const npm = provider.npm ?? "@ai-sdk/openai-compatible"
+  // V2 names AI-SDK-backed provider packages with the "aisdk:" scheme.
+  // V1's "npm" field is a bare package name, so passing it through unchanged
+  // registers a source that the V2 loader cannot classify as an AI SDK package.
+  const legacyPackage = String(provider.npm ?? provider.package ?? "@ai-sdk/openai-compatible")
+  const npm = legacyPackage.startsWith("aisdk:") || legacyPackage.startsWith("@opencode/ai/")
+    ? legacyPackage
+    : `aisdk:${legacyPackage}`
   const baseURL = provider.api ?? provider.options?.baseURL ?? hooks.provider?.baseURL
 
   // ---- sign-in methods --------------------------------------------------
@@ -207,32 +244,6 @@ async function setupPlugin(ctx, fn, live, options) {
 
   // ---- the provider -----------------------------------------------------
 
-  const modelsFrom = (list) =>
-    Object.entries(record(list)).map(([key, m]) => {
-      const entry = record(m)
-      return {
-        id: String(entry.id ?? key),
-        modelID: String(entry.id ?? key),
-        providerID: authID,
-        name: String(entry.name ?? key),
-        capabilities: {
-          tools: entry.tool_call ?? false,
-          input: ["text"],
-          output: ["text"]
-        },
-        variants: [],
-        time: { released: 0 },
-        cost: [],
-        status: "active",
-        enabled: true,
-        // Website limits are unknown and never invented: 0 is the 2.x
-        // "unknown" sentinel here, not a verified context/output limit.
-        limit: {
-          context: int(entry.limit?.context),
-          output: int(entry.limit?.output)
-        }
-      }
-    })
 
   let listed = []
   if (authID) {
@@ -244,7 +255,7 @@ async function setupPlugin(ctx, fn, live, options) {
       package: npm,
       ...(baseURL ? { settings: { baseURL: String(baseURL) } } : {})
     }
-    listed = modelsFrom(provider.models ?? hooks.provider?.models ?? {})
+    listed = modelsFrom(provider.models ?? hooks.provider?.models ?? {}, authID)
     await ctx.provider?.transform?.((editor) => {
       editor.add?.({ info, models: listed })
     })
@@ -313,7 +324,7 @@ async function setupPlugin(ctx, fn, live, options) {
       ? await hooks.provider.models({ id: authID, models: provider.models ?? {} }, { auth: a })
       : provider.models ?? {}
     if (!got || typeof got !== "object" || !current()) return
-    const models = modelsFrom(got)
+    const models = modelsFrom(got, authID)
     await ctx.provider?.transform?.((editor) => {
       if (!current()) return
       editor.add?.({

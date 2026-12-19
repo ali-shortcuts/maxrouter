@@ -40,8 +40,161 @@ export function publicControlMetadata(nodes) {
 export const REVIEW_PICKERS = Object.freeze({
   duckai: 'button[data-testid="model-picker-button"]',
   gemma: 'button[aria-haspopup="menu"]',
-  arena: 'button:has-text("Model")[aria-haspopup="dialog"]'
+  arena: 'button[aria-label="Model"][aria-haspopup="dialog"]'
 })
+
+// Public routes verified on Arena's own site. These are page destinations,
+// not API endpoints. Each is inspected in a fresh anonymous context; no
+// prompt is filled, no option is selected and no Send action is attempted.
+export const ARENA_SURFACES = Object.freeze([
+  { id: "direct", path: "/direct" },
+  { id: "text-direct", path: "/text/direct" },
+  { id: "side-by-side", path: "/side-by-side" },
+  { id: "agent", path: "/agent" },
+  { id: "code", path: "/code" },
+  { id: "image-direct", path: "/image/direct" },
+  { id: "video", path: "/video" },
+  { id: "search-direct", path: "/search/direct" }
+])
+
+// Only these surfaces returned HTTP 200 in the first public-only pass.
+// Routes that returned HTTP 429 are deliberately excluded from the focused
+// follow-up rather than being retried.
+export const ARENA_PUBLIC_REVIEW_PATHS = Object.freeze([
+  "/direct", "/text/direct", "/side-by-side", "/agent", "/code"
+])
+
+export async function reviewArenaSurfaces(browser, site) {
+  const base = new URL(site.url)
+  const surfaces = []
+  const surfacesToReview = process.env.MULTIVERSE_ARENA_SURFACE_REVIEW === "yes"
+    ? ARENA_SURFACES.filter((surface) => ARENA_PUBLIC_REVIEW_PATHS.includes(surface.path))
+    : ARENA_SURFACES
+  for (const surface of surfacesToReview) {
+    const row = { id: surface.id, path: surface.path, liveChatVerified: false }
+    const context = await browser.newContext({ acceptDownloads: false })
+    try {
+      const page = await context.newPage()
+      const target = new URL(surface.path, base)
+      if (target.origin !== base.origin || target.search || target.hash) {
+        row.status = "unsafe-public-route-refused"
+      } else {
+        const response = await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 35_000 })
+        row.httpStatus = response?.status() ?? null
+        await delay(1800)
+        row.sameOrigin = isSitePage(site, page.url())
+        if (!row.sameOrigin) row.status = "redirected-origin-requires-review"
+        else if (!Number.isInteger(row.httpStatus) || row.httpStatus >= 400) row.status = "http-access-denied-or-error"
+        else {
+          const challenge = await page.locator("body").evaluate((body) => /verify you are human|just a moment|checking your browser|security verification|captcha/i.test((body.innerText || "").slice(0, 8000)))
+          if (challenge) row.status = "possible-challenge-stop"
+          else {
+            row.status = "public-surface-controls-collected-not-chat-verified"
+            row.controls = await page.locator('button, a, input, textarea, select, label, option, [contenteditable="true"], [role="menuitemradio"], [role="option"], [role="dialog"]').evaluateAll(publicControlMetadata)
+            row.surfacePickers = await reviewArenaSurfaceMenus(page, site.id)
+            row.modelPicker = row.surfacePickers?.model
+            row.privacyNoticeVisible = await page.locator("body").evaluate((body) =>
+              /your conversations and certain other personal information will be disclosed/i.test((body.innerText || "").slice(0, 8000)))
+            row.promptEntered = false
+            row.modelSelected = false
+            row.sendAttempted = false
+          }
+        }
+      }
+    } catch (error) {
+      row.status = "navigation-or-inspection-failed"
+      row.error = String(error.message).match(/net::[A-Z_]+/)?.[0] || (error.name === "TimeoutError" ? "TIMEOUT" : "BROWSER_REVIEW_FAILED")
+    } finally {
+      await context.close()
+    }
+    surfaces.push(row)
+    console.log(`arena/${surface.id}: ${row.status || "not-reviewed"}; liveChatVerified=false`)
+  }
+  return surfaces
+}
+
+export const ARENA_SURFACE_PICKERS = Object.freeze({
+  mode: 'button[role="combobox"][aria-label="Mode"]',
+  modality: 'button[aria-label^="Modality:"][aria-haspopup="dialog"]',
+  model: 'button[aria-label="Model"][aria-haspopup="dialog"], button[aria-haspopup="dialog"]:has-text("Model")'
+})
+
+async function inspectObservedPicker(page, selector, maxTriggers = 1) {
+  const stageError = (error) => error?.name === "TimeoutError" ? "TIMEOUT"
+    : String(error?.message || "").match(/net::[A-Z_]+/)?.[0] || "PICKER_INSPECTION_FAILED"
+  try {
+    const trigger = page.locator(selector).filter({ visible: true })
+    const count = await trigger.count()
+    if (count === 0) return { status: "missing-trigger", triggerCount: 0, pickers: [] }
+    if (count > maxTriggers) return { status: "too-many-reviewed-triggers", triggerCount: count, pickers: [] }
+    const pickers = []
+    for (let index = 0; index < count; index++) {
+      const item = trigger.nth(index)
+      try {
+        if (!await item.isEnabled()) {
+          pickers.push({ index, status: "disabled-trigger", controls: [] })
+          continue
+        }
+      } catch (error) {
+        pickers.push({ index, status: "trigger-state-failed", error: stageError(error), controls: [] })
+        continue
+      }
+
+      let opened = false
+      let failure = null
+      let controls = []
+      try {
+        await item.click({ timeout: 4000 })
+        opened = true
+        // Read the newly visible dialog/menu, not all page controls. If the
+        // site exposes a nonstandard popup, still collect bounded visible
+        // menu-like metadata without selecting any option.
+        await delay(500)
+        controls = await page.locator(
+          '[role="menu"], [role="listbox"], [role="dialog"], [role="option"], [role="menuitemradio"], [role="radio"], [role="menuitem"], [role="menuitemcheckbox"], input[type="radio"], [role="menu"] button, [role="dialog"] button'
+        ).evaluateAll(publicControlMetadata, { timeout: 4000 })
+      } catch (error) {
+        failure = stageError(error)
+        // A click may have opened the chooser even when a later DOM read
+        // timed out. Keep any metadata already collected, never infer success.
+      } finally {
+        if (opened) await page.keyboard.press("Escape").catch(() => {})
+      }
+      pickers.push({
+        index,
+        status: failure ? "picker-inspection-failed" : "opened-read-only",
+        ...(failure ? { error: failure } : {}),
+        controls: controls.filter((row) => row.visible).slice(0, 40)
+      })
+    }
+    return {
+      status: pickers.every((picker) => picker.status === "opened-read-only" || picker.status === "disabled-trigger")
+        ? "reviewed-read-only" : "partial-picker-review",
+      triggerCount: count,
+      pickers,
+      controls: pickers.flatMap((picker) => picker.controls || [])
+    }
+  } catch (error) {
+    return { status: "picker-trigger-inspection-failed", error: stageError(error), triggerCount: null, pickers: [] }
+  }
+}
+
+export async function reviewArenaSurfaceMenus(page, siteId) {
+  if (siteId !== "arena") return { status: "not-reviewed" }
+  // Keep each menu read independent: one slow Mode/Modality dialog must not
+  // erase the other surfaces' model inventory.
+  const mode = await inspectObservedPicker(page, ARENA_SURFACE_PICKERS.mode)
+  const modality = await inspectObservedPicker(page, ARENA_SURFACE_PICKERS.modality)
+  // Side-by-Side can present one model chooser per response column. Never inspect
+  // a larger/unknown set of triggers by clicking them.
+  const model = await inspectObservedPicker(page, ARENA_SURFACE_PICKERS.model, 2)
+  return {
+    status: [mode, modality, model].every((item) => ["reviewed-read-only", "missing-trigger", "too-many-reviewed-triggers"].includes(item.status))
+      ? "reviewed-read-only" : "partial-picker-review",
+    mode, modality, model
+  }
+}
+
 export async function reviewModelPicker(page, siteId) {
   const selector = REVIEW_PICKERS[siteId]
   if (!selector) return { status: "not-reviewed" }
@@ -70,16 +223,54 @@ export async function reviewPublicNavigation(page) {
 }
 export async function reviewPublicUI() {
   if (process.env.CI !== "true" || process.env.MULTIVERSE_PUBLIC_UI_REVIEW !== "yes") throw new Error("PUBLIC_UI_REVIEW_OPT_IN_REQUIRED")
+  const arenaOnly = process.env.MULTIVERSE_ARENA_SURFACE_REVIEW === "yes"
   const report = { format: "multiverse-public-ui-review-v1", timestamp: new Date().toISOString(),
-    scope: process.env.MULTIVERSE_GUEST_CHAT_REVIEW === "yes" ? "one G4F guest message separately opted in; other sites public UI only; no account/login; not seven-site acceptance" : "clean anonymous public pages only; no login/typing/chat; reviewed model-picker opening only; not acceptance", sites: [] }
+    scope: arenaOnly ? "Arena only: five previously HTTP-200 public views; no prompt/login/chat; read-only model/menu inspection; routes previously returning HTTP 429 are excluded" :
+      process.env.MULTIVERSE_GUEST_CHAT_REVIEW === "yes" ? "one G4F guest message separately opted in; other sites public UI only; no account/login; not seven-site acceptance" : "clean anonymous public pages only; no login/typing/chat; reviewed model-picker opening only; not acceptance", sites: [] }
   let browser
   try {
     // CI-only disposable browser, same sandbox setting as the fixture suite.
     // Ubuntu hosted runners may deny Chromium user namespaces. This is not a
     // production sign-in browser: no account/profile can be supplied here.
     browser = await chromium.launch({ headless: false, chromiumSandbox: false })
-    for (const site of SITES) {
+    const sitesToReview = arenaOnly ? SITES.filter((site) => site.id === "arena") : SITES
+    for (const site of sitesToReview) {
       const row = { id: site.id, liveChatVerified: false }
+      // The focused Arena-only job must not inspect the landing page first:
+      // its public-navigation panel can time out before the five independently
+      // reviewed surfaces are reached. Each surface helper owns a fresh
+      // isolated context, records its own failure, and never sends or selects.
+      if (arenaOnly && site.id === "arena") {
+        try {
+          row.arenaSurfaces = await reviewArenaSurfaces(browser, site)
+          row.status = "arena-surface-review-finished-read-only"
+          row.surfaceCount = row.arenaSurfaces.length
+          row.surfaceControlCount = row.arenaSurfaces.reduce((total, surface) => total + (surface.controls?.length || 0), 0)
+        } catch (error) {
+          row.status = "arena-surface-review-failed"
+          row.error = String(error.message).match(/net::[A-Z_]+/)?.[0] || (error.name === "TimeoutError" ? "TIMEOUT" : "BROWSER_REVIEW_FAILED")
+        }
+        report.sites.push(row)
+        console.log(`arena: ${row.status}; surfaces=${row.surfaceCount || 0}; liveChatVerified=false`)
+        const notice = {
+          ...row,
+          arenaSurfaces: row.arenaSurfaces?.map((surface) => ({
+            id: surface.id, path: surface.path, status: surface.status,
+            httpStatus: surface.httpStatus, error: surface.error,
+            promptEntered: surface.promptEntered, modelSelected: surface.modelSelected, sendAttempted: surface.sendAttempted,
+            surfacePickers: surface.surfacePickers
+              ? Object.fromEntries(Object.entries(surface.surfacePickers).map(([kind, result]) => [kind, {
+                  status: result.status, triggerCount: result.triggerCount,
+                  controls: result.controls?.slice(0, 8),
+                  pickers: result.pickers?.map((picker) => ({ index: picker.index, status: picker.status, controls: picker.controls?.slice(0, 6) }))
+                }]))
+              : undefined
+          }))
+        }
+        const message = JSON.stringify(notice).replace(/%/g, "%25").replace(/\\r/g, "%0D").replace(/\\n/g, "%0A")
+        console.log(`::notice title=Arena surfaces (read-only, not acceptance)::${message}`)
+        continue
+      }
       if (site.id === "t3-chat") {
         row.status = "skipped-prior-429-no-retry"
         report.sites.push(row)
@@ -101,7 +292,12 @@ export async function reviewPublicUI() {
           else {
             row.status = "public-dom-collected-not-chat-verified"
             row.controls = await page.locator('button, a, textarea, input, select, label, option, [contenteditable="true"], [role="menuitemradio"], [role="option"]').evaluateAll(publicControlMetadata)
-            row.modelPicker = await reviewModelPicker(page, site.id)
+            if (site.id === "arena") {
+              row.surfacePickers = await reviewArenaSurfaceMenus(page, site.id)
+              row.modelPicker = row.surfacePickers?.model
+            } else {
+              row.modelPicker = await reviewModelPicker(page, site.id)
+            }
             if (["askai", "arena", "infinall"].includes(site.id)) row.publicNavigation = await reviewPublicNavigation(page)
             // Follow ONLY this observed public chat link, never a form/auth/trial.
             if (site.id === "askai" && row.publicNavigation.links.some((link) => link.path === "/ai-chat")) {
@@ -153,6 +349,7 @@ export async function reviewPublicUI() {
             }
           }
         }
+        if (site.id === "arena") row.arenaSurfaces = await reviewArenaSurfaces(browser, site)
       } catch (error) {
         row.status = "navigation-or-inspection-failed"
         row.error = String(error.message).match(/net::[A-Z_]+/)?.[0] || (error.name === "TimeoutError" ? "TIMEOUT" : "BROWSER_REVIEW_FAILED")
@@ -161,9 +358,16 @@ export async function reviewPublicUI() {
       console.log(`${site.id}: ${row.status}${row.error ? ` (${row.error})` : ""}; liveChatVerified=false`)
       // Duplicate a bounded clean-public-page summary in check annotations so
       // evidence remains accessible when artifact-storage hosts are unavailable.
-      const notice = { ...row, controls: row.controls?.slice(0, 90), currentMappedCatalogue: row.currentMappedCatalogue?.slice(0, 8), modelPicker: row.modelPicker ? { ...row.modelPicker, controls: row.modelPicker.controls?.slice(0, 8) } : undefined }
+      const notice = { ...row, controls: row.controls?.slice(0, 90), currentMappedCatalogue: row.currentMappedCatalogue?.slice(0, 8), surfacePickers: row.surfacePickers ? Object.fromEntries(Object.entries(row.surfacePickers).map(([kind, result]) => [kind, { status: result.status, triggerCount: result.triggerCount, controls: result.controls?.slice(0, 5) }])) : undefined, modelPicker: row.modelPicker ? { ...row.modelPicker, controls: row.modelPicker.controls?.slice(0, 8) } : undefined, arenaSurfaces: row.arenaSurfaces?.map((surface) => ({ ...surface, controls: surface.controls?.slice(0, 6), surfacePickers: surface.surfacePickers ? Object.fromEntries(Object.entries(surface.surfacePickers).map(([kind, result]) => [kind, { status: result.status, triggerCount: result.triggerCount, controls: result.controls?.slice(0, 6), pickers: result.pickers?.map((picker) => ({ index: picker.index, status: picker.status, controls: picker.controls?.slice(0, 4) })) }])) : undefined, modelPicker: surface.modelPicker ? { ...surface.modelPicker, triggerCount: surface.modelPicker.triggerCount, controls: surface.modelPicker.controls?.slice(0, 6), pickers: surface.modelPicker.pickers?.map((picker) => ({ index: picker.index, status: picker.status, controls: picker.controls?.slice(0, 4) })) } : undefined })) }
       while (Buffer.byteLength(JSON.stringify(notice)) > 3300 && notice.controls?.length) notice.controls.pop()
       while (Buffer.byteLength(JSON.stringify(notice)) > 3300 && notice.publicChatPage?.navigation?.actions?.length) notice.publicChatPage.navigation.actions.pop()
+      while (Buffer.byteLength(JSON.stringify(notice)) > 3300 && notice.arenaSurfaces?.length) {
+        const last = notice.arenaSurfaces[notice.arenaSurfaces.length - 1]
+        if (last.controls?.length) last.controls.pop()
+        else if (last.modelPicker?.controls?.length) last.modelPicker.controls.pop()
+        else if (last.modelPicker?.pickers?.some((picker) => picker.controls?.length)) last.modelPicker.pickers.find((picker) => picker.controls?.length).controls.pop()
+        else notice.arenaSurfaces.pop()
+      }
       notice.noticeTruncated = (notice.controls?.length ?? 0) < (row.controls?.length ?? 0)
       const message = JSON.stringify(notice).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A")
       console.log(`::notice title=Public UI ${site.id} (not acceptance)::${message}`)

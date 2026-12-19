@@ -1,6 +1,6 @@
 # Multiverse Auth — seven-site browser bridge for Magpie / OpenCode
 
-**Current version: 0.1.15** · Browser-only · No API keys · No direct-HTTP fallback
+**Current version: 0.1.16** · Browser-only · No API keys · No direct-HTTP fallback
 
 Multiverse Auth connects Magpie / OpenCode to seven AI chat websites through a
 **visible local browser window**. Every model list, message and answer goes
@@ -12,8 +12,8 @@ hidden transport: if the website UI cannot do it, the plugin does not do it.
 
 | Site | Access | Status |
 | --- | --- | --- |
-| Duck.ai | Guest, no account needed | Chat map complete; multi-model test sequence verified live as guest |
-| Gemma AI | Guest, no account needed | Chat map complete; multi-model test sequence verified live as guest |
+| Duck.ai | Guest, no account needed | Reviewed offline chat map; live reply/continuation/cache acceptance pending |
+| Gemma AI | Guest, no account needed | Reviewed map; two-turn guest runtime flows verified; installed-host/login acceptance pending |
 | G4F Chat | Guest-capable | Map incomplete — fails closed until a reviewed map exists |
 | AskAI.free | — | No map — fails closed |
 | T3 Chat | Sign-in | Map incomplete — fails closed |
@@ -27,7 +27,11 @@ Disabled or Upgrade-tagged choices are never presented as usable models, and
 model names, limits or prices are never invented. A site with an incomplete
 map never sends chat; it fails closed with a precise diagnostic instead of
 guessing selectors. Full per-site evidence: [docs/READINESS.md](docs/READINESS.md)
-and [docs/SEVEN-SITE-COMPLETION-AUDIT.md](docs/SEVEN-SITE-COMPLETION-AUDIT.md).
+and [docs/SEVEN-SITE-COMPLETION-AUDIT.md](docs/SEVEN-SITE-COMPLETION-AUDIT.md). The public Arena Mode/Modality/model-label snapshot is [here](docs/ARENA-PUBLIC-CATALOGUE.md); it is not a chat-readiness claim.
+
+## Arena: owner-local read-only menu inspection
+
+For an optional local inspection of your own Arena account, run `npm run inspect:arena` from the package checkout. It opens a fresh isolated browser so you can sign in manually and open Arena's Mode, Modality or Model menu yourself. Capture each surface with `view direct`, `view text`, `view side`, `view agent`, `view code`, `view image`, `view video` or `view search`; these are one-shot navigations, and any HTTP 429, challenge or access error is a stop condition with no retry. `summary` then prints a per-surface inventory and a deduplicated label index across the latest capture for each surface. Earlier captures remain in the history but are not merged into the current catalogue, because Arena's menu changes between views/sessions. `clear` resets the in-memory captures. The inspector only reads visible menu labels/states; it never clicks, selects, sends, uploads, reads chat text, or exports credentials/cookies. Its temporary profile is removed on exit. This gathers UI catalogue evidence only; it does not make Arena chat-ready, reveal backend IDs, or turn Agent Mode's hidden orchestrator into a selectable model.
 
 ## Install (Magpie)
 
@@ -54,6 +58,16 @@ Requirements: Windows 10/11, Node.js 20+, a local graphical desktop, and
 installed Chrome or Edge. The package depends on `playwright-core` and does
 **not** download a browser at install time. macOS and Linux are not supported.
 Step-by-step guide: [docs/INSTALL-MAGPIE.md](docs/INSTALL-MAGPIE.md).
+
+## Use Duck.ai, Gemma and other site models as OpenCode coding models
+
+**OpenCode 2.x provider mode (experimental):** load this package as an OpenCode plugin. The site model receives the host's OpenAI-compatible function-tool schemas; when it requests a local operation, this bridge returns a standard assistant `tool_calls` response. OpenCode—not this browser plugin—executes its own file, search, edit and shell tools under the workspace and permission rules you configured. The result is returned to the site model as untrusted tool output so it can continue. This is a guarded text-marker bridge, not native function calling provided by the website: a site model can fail to follow the marker format. Calls are sequential (one at a time); parallel tool calls are not supported.
+
+See [the OpenCode provider setup](docs/INSTALL-OPENCODE.md#mode-a-opencode-provider-plugin) and [the local plugin config example](examples/opencode-provider.jsonc).
+
+**DeepSeek Harness native provider mode (experimental):** load `integrations/deepseek-harness/index.ts`. It registers seven routes: `multiverse-duckai`, `multiverse-g4f`, `multiverse-askai`, `multiverse-t3-chat`, `multiverse-gemma`, `multiverse-infinall` and `multiverse-arena`. Each route discovers only the models exposed by its connected, reviewed UI map; at this revision Duck.ai and Gemma are selectable, while the other five fail closed with an empty model list. The adapter maps one site text-marker tool request to a DSH-native tool-call block, then DSH executes its own local tools. The website boundary is sequential, text-only and buffered (not token streaming); installed-DSH acceptance remains open. For file read/write/edit/patch, glob/grep, sandboxed PowerShell, background jobs/polling, todos and subagents, merge [the complete Windows coding-agent composition](examples/deepseek-harness-coding.cordis.yml) into the active DSH profile. Its spawn subagent can discover and select a different child model from the routes explicitly authorized in the DSH Host's Subagent model-selection settings. See [DSH provider setup](docs/INSTALL-DEEPSEEK-HARNESS.md#native-provider-mode-experimental).
+
+**MCP companion mode:** connect the local MCP server for `multiverse_sites`, `multiverse_models`, `multiverse_chat` and `multiverse_close_conversation`. It exposes site answers as tools to a separate primary model. The official DSH MCP-client setup remains in [the DSH guide](docs/INSTALL-DEEPSEEK-HARNESS.md#mcp-companion-mode).
 
 ## Connect a site
 
@@ -147,8 +161,13 @@ acceptance; live status per site is recorded honestly in
 
 ## Deliberate limits
 
-- No native tool calling is claimed, and answers are
-  not native token streaming; the websites offer neither through their UI.
+- The websites do not provide native function calling or token streaming.
+  OpenCode 2.x has an experimental, sequential marker bridge that maps a
+  requested host tool into a standard `tool_calls` response; it never runs
+  local tools inside the plugin. The website model must follow the exact
+  marker protocol, and the host remains responsible for schema validation,
+  permissions and execution. Buffered SSE is compatibility output, not
+  token-by-token website streaming.
 - No automatic retry of a submitted message, no failover to another provider,
   no silent model substitution.
 - A layout change fails closed with a diagnostic and requires reviewed
@@ -158,9 +177,11 @@ acceptance; live status per site is recorded honestly in
 
 ## Documentation
 
+- [OpenCode provider plugin and MCP setup](docs/INSTALL-OPENCODE.md)
 - [Install in Magpie](docs/INSTALL-MAGPIE.md)
 - [Readiness and live evidence](docs/READINESS.md)
 - [Browser mapping guide](docs/BROWSER-MAPPING.md)
+- [Arena public catalogue and local read-only menu inspector](docs/ARENA-PUBLIC-CATALOGUE.md)
 - [Sessions and conversation IDs](docs/SESSIONS.md)
 - [Testing and the bug-hunter layer](docs/TESTING.md)
 - [Seven-site completion audit](docs/SEVEN-SITE-COMPLETION-AUDIT.md)

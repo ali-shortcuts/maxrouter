@@ -96,7 +96,7 @@ test("bug-hunter: transcript validation invariants over random message shapes", 
       expect(keys).toHaveLength(messages.length)
       for (const key of keys) expect(key).toMatch(/^[a-f0-9]{64}$/)
     } catch (error) {
-      expect(error.message.split(":")[0]).toMatch(/^(INVALID_MESSAGES|BROWSER_TEXT_ONLY|BROWSER_TRANSCRIPT_TOO_LARGE|BROWSER_USER_TURN_REQUIRED)$/)
+      expect(error.message.split(":")[0]).toMatch(/^(INVALID_MESSAGES|BROWSER_TEXT_ONLY|BROWSER_TRANSCRIPT_TOO_LARGE|BROWSER_USER_TURN_REQUIRED|BROWSER_TOOL_HISTORY_INVALID)$/)
       expect(error.message).not.toContain(MARKER)
     }
   }
@@ -201,4 +201,19 @@ test("bug-hunter: response shaping contract, streaming and non-streaming", async
   const first = JSON.parse(lines[0].slice(6))
   expect(first.choices[0].delta.content).toBe("answer")
   expect(JSON.parse(lines[1].slice(6)).choices[0].finish_reason).toBe("stop")
+
+  const toolCall = {
+    id: "call_read_file_1",
+    type: "function",
+    function: { name: "read_file", arguments: JSON.stringify({ path: "README.md" }) }
+  }
+  const toolPlain = await responseFor("", "model-x", false, "conv-1", toolCall).json()
+  expect(toolPlain.choices[0].message).toEqual({ role: "assistant", content: null, tool_calls: [toolCall] })
+  expect(toolPlain.choices[0].finish_reason).toBe("tool_calls")
+  const toolStream = await responseFor("", "model-x", true, "conv-1", toolCall).text()
+  const toolLines = toolStream.trim().split("\n\n")
+  const toolDelta = JSON.parse(toolLines[0].slice(6))
+  expect(toolDelta.choices[0].delta.tool_calls).toEqual([{ index: 0, ...toolCall }])
+  expect(JSON.parse(toolLines[1].slice(6)).choices[0].finish_reason).toBe("tool_calls")
+  expect(toolLines.at(-1)).toBe("data: [DONE]")
 })

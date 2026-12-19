@@ -17,10 +17,20 @@ export function conversationScope(headers, body = {}) {
 }
 export function digest(text) { return createHash("sha256").update(text).digest("hex") }
 export function messageKeys(messages) {
-  // Call transcriptOf first: it validates role, type, count and total size.
-  return messages.map((message) => digest(JSON.stringify([message.role,
-    typeof message.content === "string" ? message.content : message.content.map((part) => part.text).join("\n")
-  ])))
+  // Call transcriptOf first: it validates each text/tool message and bounds.
+  return messages.map((message) => {
+    if (message.role === "assistant" && Array.isArray(message.tool_calls)) {
+      return digest(JSON.stringify(["assistant-tool-calls", message.tool_calls.map((call) => [
+        call.id, call.type, call.function?.name, call.function?.arguments
+      ])]))
+    }
+    const text = typeof message.content === "string" ? message.content
+      : Array.isArray(message.content) ? message.content.map((part) => part.text).join("\n")
+        : ""
+    if (message.role === "tool")
+      return digest(JSON.stringify(["tool", message.tool_call_id, message.name ?? "", text]))
+    return digest(JSON.stringify([message.role, text]))
+  })
 }
 // Only actual generated v4 IDs are reserved, not arbitrary conv-* host keys.
 const managedId = (key) => /^conv-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(key)
@@ -128,7 +138,7 @@ export class ConversationPool {
   detachPage(page) {
     if (this.sharedPage) for (const entry of this.entries.values()) if (entry.page === page) entry.detached = true
   }
-  find({ key = null, agent = "", model, keys, freshStart = false }) {
+  find({ key = null, agent = "", model, keys, messages = [], freshStart = false }) {
     const fingerprint = requestFingerprint(keys, agent)
     // A turn still in flight on its own parallel tab is already
     // dispatched: an identical repeat must not match it as a
@@ -161,6 +171,20 @@ export class ConversationPool {
       ? this.uncertainRecord(keys, agent, model) !== null
       : this.hasUncertainTranscript(keys, agent)
     if (!key && !fresh && this.closedRequests.has(this.closedFingerprint(keys, agent, model))) throw new Error("BROWSER_CONVERSATION_CLOSED")
+    const isContinuation = (candidate) => {
+      if (!candidate || keys.length <= candidate.expected.length
+        || !same(keys.slice(0, candidate.expected.length), candidate.expected)) return false
+      // Preserve the public ConversationPool helper contract for existing
+      // direct callers that supply hashes only. Runtime callers always pass
+      // messages, enabling the stricter tool-result correlation below.
+      if (!Array.isArray(messages) || messages.length === 0)
+        return keys.length === candidate.expected.length + 1
+      const tail = messages.slice(candidate.expected.length)
+      if (tail.length !== 1) return false
+      if (tail[0]?.role === "user") return true
+      return tail[0]?.role === "tool" && !!candidate.awaitingToolCallId
+        && tail[0]?.tool_call_id === candidate.awaitingToolCallId
+    }
     let entry
     if (key) {
       entry = managedId(key) ? this.entries.get(key) : [...this.entries.values()].find((item) => item.scope === `${agent}\0${key}`)
@@ -175,7 +199,7 @@ export class ConversationPool {
       }
       if (entry && freshStart && !managedId(key)
         && !(same(keys, entry.request) && entry.model === model)
-        && !(keys.length === entry.expected.length + 1 && same(keys.slice(0, -1), entry.expected))) {
+        && !isContinuation(entry)) {
         // Fresh transcript under a reused host key that neither retries
         // nor extends the old entry (model-test rounds reusing one
         // session key across models, or a new chat in the same
@@ -190,7 +214,7 @@ export class ConversationPool {
       // Detached entries (superseded on the shared tab) cannot continue;
       // counting them bricks keyless follow-up after a retest.
       const matches = [...this.entries.values()].filter((item) => !item.detached && !item.busy && item.agent === agent && item.model === model
-        && keys.length === item.expected.length + 1 && same(keys.slice(0, -1), item.expected))
+        && isContinuation(item))
       if (matches.length > 1) throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
       entry = matches[0]
       if (!entry && !fresh && [...this.entries.values()].some((item) => item.agent === agent && (!this.sharedPage || item.model === model) && same(keys, item.request))) throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
@@ -209,8 +233,22 @@ export class ConversationPool {
     if (same(keys, entry.request)) return { entry, cached: true }
     if (entry.detached) throw new Error("BROWSER_CONVERSATION_CLOSED: the connected tab now belongs to a newer conversation")
     if (uncertainBlocks) throw new Error("BROWSER_TURN_UNCERTAIN")
-    if (keys.length !== entry.expected.length + 1 || !same(keys.slice(0, -1), entry.expected)) throw new Error("BROWSER_CONVERSATION_CONFLICT")
-    return { entry, cached: false }
+    // Keep the legacy hash-only helper contract for direct callers, but
+    // require full host history whenever a tool call is outstanding. Runtime
+    // requests always include messages, so a tool result is still correlated
+    // against the exact pending call ID before the website is resumed.
+    const hasMessageHistory = Array.isArray(messages) && messages.length > 0
+    const tail = hasMessageHistory ? messages.slice(entry.expected.length) : []
+    if (keys.length !== entry.expected.length + 1 || !same(keys.slice(0, -1), entry.expected)
+      || hasMessageHistory && (tail.length !== 1 || !["user", "tool"].includes(tail[0]?.role)))
+      throw new Error("BROWSER_CONVERSATION_CONFLICT")
+    if (hasMessageHistory && tail[0]?.role === "tool") {
+      if (!entry.awaitingToolCallId || tail[0].tool_call_id !== entry.awaitingToolCallId)
+        throw new Error("BROWSER_TOOL_RESULT_INVALID")
+      return { entry, cached: false, toolResults: tail }
+    }
+    if (entry.awaitingToolCallId) throw new Error("BROWSER_TOOL_RESULT_INVALID")
+    return { entry, cached: false, toolResults: [] }
   }
   async create(page, { key = null, agent = "", model, keys = [] }, { ownPage = false } = {}) {
     if (this.usedScopes.size >= 1024) throw new Error("BROWSER_SESSION_CAPACITY: conversation-scope limit reached for this runtime; restart the host/plugin to reset it")
@@ -232,7 +270,7 @@ export class ConversationPool {
     // Remembering every generated scope bricked the pool after 1024
     // keyless probes (model tests) for the runtime's lifetime.
     if (key) this.usedScopes.add(scope)
-    const entry = { id, scope, agent, model, page, ownPage, busy: false, fingerprint: requestFingerprint(keys, agent), lastUsed: this.clock(), answers: 0, request: [], expected: [], answer: "", answerHash: null, answerHashes: [], submitted: false }
+    const entry = { id, scope, agent, model, page, ownPage, busy: false, fingerprint: requestFingerprint(keys, agent), lastUsed: this.clock(), answers: 0, request: [], expected: [], answer: "", answerHash: null, answerHashes: [], assistantMessage: null, awaitingToolCallId: null, submitted: false }
     this.entries.set(id, entry)
     return entry
   }
@@ -276,16 +314,19 @@ export class ConversationPool {
     this.uncertain.delete(requestFingerprint(keys, agent))
     if (model) this.uncertain.delete(this.uncertainKey(keys, agent, model))
   }
-  complete(entry, keys, answer) {
+  complete(entry, keys, answer, assistantMessage = { role: "assistant", content: answer }) {
     // A recorded completion supersedes any uncertain mark for the same
     // turn (reconciliation after a CAPTCHA-delayed answer landed).
     this.clearUncertain(keys, entry.agent, entry.model)
     entry.firstRequestHash ??= this.closedFingerprint(keys, entry.agent, entry.model)
     entry.request = keys
-    entry.expected = [...keys, digest(JSON.stringify(["assistant", answer]))]
+    entry.expected = [...keys, messageKeys([assistantMessage])[0]]
     entry.answer = answer
     entry.answerHash = digest(answer)
     entry.answerHashes.push(entry.answerHash)
+    entry.assistantMessage = assistantMessage
+    entry.awaitingToolCallId = assistantMessage?.tool_calls?.length === 1
+      ? assistantMessage.tool_calls[0].id : null
     entry.answers++
     entry.lastUsed = this.clock()
   }
@@ -295,6 +336,8 @@ export class ConversationPool {
     if (entry.request.length) rememberBounded(this.closedRequests, this.closedFingerprint(entry.request, entry.agent, entry.model))
     entry.answer = ""
     entry.answerHashes = []
+    entry.assistantMessage = null
+    entry.awaitingToolCallId = null
   }
   async discardUnsubmitted(entry) {
     // The first request was rejected before the single Send click. No

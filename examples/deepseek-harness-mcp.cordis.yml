@@ -1,0 +1,13 @@
+# Merge this row into the active DSH profile's cordis.yml.
+# Replace both paths; keep this config directory private.
+- id: mcp-multiverse
+  name: '@deepseek-ai/dsh-mcp-client'
+  config:
+    serverName: multiverse
+    transport: stdio
+    toolCallTimeoutMs: 360000
+    command: node
+    args:
+      - 'C:/path/to/opencode-multiverse-auth/bin/multiverse-mcp.mjs'
+    env:
+      MULTIVERSE_CONFIG_DIR: 'C:/Users/<you>/AppData/Local/multiverse-config'

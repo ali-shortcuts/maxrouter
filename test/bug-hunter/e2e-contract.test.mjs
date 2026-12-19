@@ -57,8 +57,8 @@ test("e2e: every validation hop fails precisely before any browser dispatch", as
   const { hooks, loader } = await loaderFor()
   try {
     const cases = [
-      [{ ...okBody, tools: [{ type: "function" }], tool_choice: "required" }, "BROWSER_TEXT_ONLY", 400],
-      [{ model: "current", messages: [{ role: "assistant", content: null, tool_calls: [{ id: "fixture" }] }, { role: "tool", content: "fixture result" }, { role: "user", content: "continue" }] }, "BROWSER_TEXT_ONLY", 400],
+      [{ ...okBody, tools: [{ type: "function" }], tool_choice: "required" }, "BROWSER_TOOL_SCHEMA_UNSUPPORTED", 400],
+      [{ model: "current", messages: [{ role: "assistant", content: null, tool_calls: [{ id: "fixture" }] }, { role: "tool", content: "fixture result" }, { role: "user", content: "continue" }] }, "BROWSER_TOOL_HISTORY_INVALID", 400],
       [{ model: "current", messages: [] }, "INVALID_MESSAGES", 400],
       [{ model: "current", messages: [{ role: "assistant", content: "x" }] }, "BROWSER_USER_TURN_REQUIRED", 502],
       [{ messages: okBody.messages }, "BROWSER_MODEL_REQUIRED", 502],

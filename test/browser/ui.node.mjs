@@ -846,7 +846,7 @@ test("runtime runs same-profile fresh turns with bounded retained conversation t
     assert.ok(context.pages().length <= 3) // Connected tab plus bounded probe tabs.
   } finally { await runtime.dispose(); await context.close() }
 })
-test("optional tool metadata does not block a text-only turn; required tools fail before submit", async () => {
+test("optional host tools are exposed through the marker bridge; invalid required tools fail before submit", async () => {
   const { context, submissions } = await fixture()
   const runtime = new BrowserRuntime("duckai", { selectors })
   runtime.context = async () => context
@@ -855,11 +855,11 @@ test("optional tool metadata does not block a text-only turn; required tools fai
     const model = [...(await runtime.models(profile)).values()].find((entry) => entry.name === "Model B").id
     const messages = [{ role: "system", content: "Reply concisely." }, { role: "user", content: "hello" }]
     await assert.rejects(runtime.chat(profile, { model: "not-a-model", messages }), /BROWSER_MODEL_UNAVAILABLE/)
-    await assert.rejects(runtime.chat(profile, { model, messages, tools: [{ type: "function", function: { name: "context7" } }], tool_choice: "required" }), /BROWSER_TEXT_ONLY/)
+    await assert.rejects(runtime.chat(profile, { model, messages, tools: [{ type: "function", function: { name: "context7" } }], tool_choice: "required" }), /BROWSER_TOOL_SCHEMA_INVALID/)
     await assert.rejects(runtime.chat(profile, { model, messages: [
       { role: "assistant", content: null, tool_calls: [{ id: "fixture", type: "function" }] },
       { role: "tool", content: "fixture result" }, { role: "user", content: "continue" }
-    ] }), /BROWSER_TEXT_ONLY/)
+    ] }), /BROWSER_TOOL_HISTORY_INVALID/)
     await assert.rejects(runtime.chat(profile, { model, messages: [{ role: "user", content: [{ type: "image_url", image_url: {} }] }] }), /BROWSER_TEXT_ONLY/)
     assert.equal(submissions.length, 0)
     // OpenCode/MCP agent hosts can advertise optional host tools on every
@@ -877,7 +877,9 @@ test("optional tool metadata does not block a text-only turn; required tools fai
     assert.equal(submissions.length, 1)
     assert.ok(submissions[0].prompt.includes("SYSTEM:\nReply concisely."))
     assert.ok(submissions[0].prompt.includes("USER:\nhello"))
-    assert.equal(submissions[0].prompt.includes("context7"), false)
+    assert.ok(submissions[0].prompt.includes("LOCAL AGENT TOOL BRIDGE (important):"))
+    assert.ok(submissions[0].prompt.includes("[[MULTIVERSE_TOOL_CALL]]"))
+    assert.ok(submissions[0].prompt.includes('"name":"context7"'))
     assert.equal(context.pages().length, 2) // Connected tab plus the probe's own tab.
   } finally { await runtime.dispose(); await context.close() }
 })

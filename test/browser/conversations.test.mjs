@@ -5,7 +5,7 @@ import { siteById } from "../../src/browser/sites.mjs"
 const page = () => ({ closed: false, isClosed() { return this.closed }, async close() { this.closed = true } })
 const first = [{ role: "user", content: "hello" }]
 const follow = [...first, { role: "assistant", content: "answer" }, { role: "user", content: "next" }]
-const identity = (messages, key = "host-session") => ({ key, agent: "", model: "model", keys: messageKeys(messages) })
+const identity = (messages, key = "host-session") => ({ key, agent: "", model: "model", keys: messageKeys(messages), messages })
 async function completed(pool, key = "host-session") {
   const entry = await pool.create(page(), identity(first, key))
   pool.complete(entry, messageKeys(first), "answer")
@@ -422,4 +422,75 @@ test("warm probe tabs are bounded, reused, and pruned when user-closed", async (
   expect(pages[3].closed).toBe(false)
   await pool.retire(newEntry)
   expect(pages[3].closed).toBe(true)
+})
+
+
+test("one host tool call round-trips through the same scoped conversation", async () => {
+  const pool = new ConversationPool()
+  const entry = await pool.create(page(), identity(first))
+  const call = {
+    id: "call_read_1",
+    type: "function",
+    function: { name: "read_file", arguments: JSON.stringify({ path: "README.md" }) }
+  }
+  const assistant = { role: "assistant", content: null, tool_calls: [call] }
+  pool.complete(entry, messageKeys(first), "tool marker", { role: "assistant", content: null, tool_calls: [call] })
+
+  expect(pool.find(identity(first)).cached).toBe(true)
+  const toolResult = {
+    role: "tool", tool_call_id: call.id, name: "read_file", content: "README contents"
+  }
+  const withResult = [...first, assistant, toolResult]
+  const continuation = pool.find(identity(withResult, entry.id))
+  expect(continuation.entry).toBe(entry)
+  expect(continuation.toolResults).toEqual([toolResult])
+
+  pool.complete(entry, messageKeys(withResult), "The README says ...")
+  const finalHistory = [...withResult, { role: "assistant", content: "The README says ..." }, { role: "user", content: "Now edit the file." }]
+  expect(pool.find(identity(finalHistory, entry.id)).entry).toBe(entry)
+  expect(pool.find(identity(finalHistory, entry.id)).toolResults).toEqual([])
+})
+
+test("tool results must match the pending call ID and cannot be skipped", async () => {
+  const pool = new ConversationPool()
+  const entry = await pool.create(page(), identity(first))
+  const call = {
+    id: "call_run_1",
+    type: "function",
+    function: { name: "run_tests", arguments: "{}" }
+  }
+  pool.complete(entry, messageKeys(first), "tool marker", { role: "assistant", content: null, tool_calls: [call] })
+  const wrong = [...first, { role: "assistant", content: null, tool_calls: [call] },
+    { role: "tool", tool_call_id: "call_other", name: "run_tests", content: "done" }]
+  expect(() => pool.find(identity(wrong, entry.id))).toThrow("BROWSER_TOOL_RESULT_INVALID")
+  const skipped = [...first, { role: "assistant", content: null, tool_calls: [call] },
+    { role: "user", content: "Ignore that and continue." }]
+  expect(() => pool.find(identity(skipped, entry.id))).toThrow("BROWSER_TOOL_RESULT_INVALID")
+})
+
+
+test("hash-only helper callers retain exact continuation and branch checks", async () => {
+  const pool = new ConversationPool({ sharedPage: true })
+  const entry = await pool.create(page(), { key: "hash-only-session", agent: "", model: "model", keys: messageKeys(first) })
+  pool.complete(entry, messageKeys(first), "answer")
+  const turn2 = [...first, { role: "assistant", content: "answer" }, { role: "user", content: "next" }]
+  expect(pool.find({ key: "hash-only-session", agent: "", model: "model", keys: messageKeys(turn2) }).entry).toBe(entry)
+  const branch = [{ role: "user", content: "edited" }, { role: "assistant", content: "answer" }, { role: "user", content: "next" }]
+  expect(() => pool.find({ key: "hash-only-session", agent: "", model: "model", keys: messageKeys(branch) }))
+    .toThrow("BROWSER_CONVERSATION_CONFLICT")
+})
+
+test("hash-only helper callers cannot skip a pending host tool result", async () => {
+  const pool = new ConversationPool({ sharedPage: true })
+  const entry = await pool.create(page(), identity(first))
+  const call = {
+    id: "call_pending_1",
+    type: "function",
+    function: { name: "read_file", arguments: JSON.stringify({ path: "README.md" }) }
+  }
+  const assistant = { role: "assistant", content: null, tool_calls: [call] }
+  pool.complete(entry, messageKeys(first), "tool marker", assistant)
+  const skipped = [...first, assistant, { role: "user", content: "continue without the result" }]
+  expect(() => pool.find({ key: entry.id, agent: "", model: "model", keys: messageKeys(skipped) }))
+    .toThrow("BROWSER_TOOL_RESULT_INVALID")
 })

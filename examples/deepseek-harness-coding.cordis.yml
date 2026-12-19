@@ -1,0 +1,171 @@
+# Windows coding-agent composition for DeepSeek Harness.
+# Merge into the active DSH profile's cordis.yml. Preserve its existing core
+# agent loop, LLM, session persistence, UI and permission-answerer plugins.
+# Replace both C:/path/... values with the same real workspace directory.
+# The DSH process must also inherit the same private MULTIVERSE_CONFIG_DIR
+# used by the Multiverse connect command; do not put cookies/tokens in YAML.
+#
+# Local DSH tools do the actual project work:
+# read/write/edit/apply_patch, glob/grep, PowerShell, jobs/polling, todos,
+# and subagent delegation. Multiverse website models receive only tool
+# schemas and bounded text results; they never access files or run commands.
+#
+# All seven Multiverse website-provider routes are registered. The adapter
+# returns models only when that site's connection exists and its chat map is
+# complete. At this repository revision Duck.ai and Gemma pass that gate;
+# the other five routes intentionally show no models until accepted live maps.
+
+# ── Multiverse models as the DSH primary LLM ───────────────────────────────
+- id: multiverse-browser-provider
+  name: 'C:/path/to/opencode-multiverse-auth/integrations/deepseek-harness/index.ts'
+  config:
+    providers:
+      - multiverse-duckai
+      - multiverse-g4f
+      - multiverse-askai
+      - multiverse-t3-chat
+      - multiverse-gemma
+      - multiverse-infinall
+      - multiverse-arena
+
+# ── Session-scoped working directory ───────────────────────────────────────
+# Choose the actual project folder as the DSH Session's initial working
+# directory in the Host UI. DSH binds this service to that Session; the
+# fallback roots below must match the same project folder.
+- id: multiverse-working-directory
+  name: '@deepseek-ai/dsh-working-directory'
+
+- id: multiverse-working-directory-context
+  name: '@deepseek-ai/dsh-working-directory-context'
+
+# ── Workspace-write sandbox + human approval boundary ─────────────────────
+- id: multiverse-sandbox
+  name: '@deepseek-ai/dsh-sandbox-local'
+
+- id: multiverse-sandbox-policy
+  name: '@deepseek-ai/dsh-sandbox-policy'
+  config:
+    mode: workspace-write
+    workspaceRoot: 'C:/path/to/workspace'
+
+- id: multiverse-approval
+  name: '@deepseek-ai/dsh-user-approval'
+  config:
+    policy: ask
+
+# ── File read/write/edit/patch with read-before-mutation observation ────────
+- id: multiverse-fs-sandbox
+  name: '@deepseek-ai/dsh-fs-sandbox'
+  config:
+    cwd: 'C:/path/to/workspace'
+
+# Unlike the DSH base preset, this explicitly enables the read-before-write
+# gate rather than leaving it disabled.
+- id: multiverse-fs-observation-policy
+  name: '@deepseek-ai/dsh-fs-observation-policy'
+  disabled: false
+
+- id: multiverse-tool-fs
+  name: '@deepseek-ai/dsh-tool-fs'
+  config:
+    read: true
+    write: true
+    edit: true
+    applyPatch: true
+    readImage: false
+
+# ── File discovery: glob and grep ──────────────────────────────────────────
+- id: multiverse-subprocess
+  name: '@deepseek-ai/dsh-subprocess-local'
+
+- id: multiverse-tool-fs-search
+  name: '@deepseek-ai/dsh-tool-fs-search'
+  config:
+    sampleOverCapGlobResults: true
+
+# Full over-cap search results are saved privately per Session; the model sees
+# a bounded preview and a retrieval hint instead of losing the omitted files.
+- id: multiverse-spill-local
+  name: '@deepseek-ai/dsh-spill-local'
+
+- id: multiverse-spill-policy
+  name: '@deepseek-ai/dsh-spill-policy'
+  config:
+    maxInlineTokens: 12500
+
+# ── Sandboxed Windows PowerShell and asynchronous jobs ─────────────────────
+- id: multiverse-shell-env
+  name: '@deepseek-ai/dsh-shell-env'
+
+- id: multiverse-pwsh-sandbox
+  name: '@deepseek-ai/dsh-pwsh-sandbox'
+
+- id: multiverse-jobs
+  name: '@deepseek-ai/dsh-jobs-local'
+  config:
+    maxConcurrentJobsPerOwner: 4
+    retainBytes: 262144
+    settledRetainBytes: 16384
+    pumpPollMs: 150
+
+- id: multiverse-tool-pwsh
+  name: '@deepseek-ai/dsh-tool-pwsh'
+  config:
+    enableRunInBackground: true
+    promoteOnTimeout: true
+
+- id: multiverse-tool-jobs
+  name: '@deepseek-ai/dsh-tool-jobs'
+  config:
+    waitTimeoutMs: 30000
+    maxWaitTimeoutMs: 600000
+    completionDelivery: wakeup
+    maxConsecutiveWakes: 2
+    inlineOutputBytes: 2048
+
+# ── Visible plan and progress checklist ────────────────────────────────────
+- id: multiverse-tool-todo
+  name: '@deepseek-ai/dsh-tool-todo'
+  config:
+    allowParallelInProgress: true
+
+# ── In-process subagents: independent route discovery/selection ────────────
+- id: multiverse-session-projection
+  name: '@deepseek-ai/dsh-session-projection'
+
+- id: multiverse-subagent
+  name: '@deepseek-ai/dsh-subagent'
+
+- id: multiverse-subagent-spawn
+  name: '@deepseek-ai/dsh-subagent-spawn-in-process'
+  config:
+    providerName: spawn
+
+# DSH workflow-engine tools must be mounted in an isolated Cordis group;
+# top-level rows can load without exposing the delegation tool to the Agent.
+- id: multiverse-delegation
+  name: cordis:group
+  group: true
+  isolate:
+    workflowEngine: true
+  config:
+    - id: multiverse-tool-subagent-control
+      name: '@deepseek-ai/dsh-tool-subagent-control'
+      config:
+        interrupt: true
+
+    - id: multiverse-tool-subagent
+      name: '@deepseek-ai/dsh-tool-subagent'
+      config:
+        provider: spawn
+        toolName: subagent
+        modelDiscovery: true
+        modelSelection: true
+        maxDepth: 2
+
+# Security boundary:
+# - dsh-fs-sandbox confines file mutations, but reads retain local FS behavior.
+# - dsh-pwsh-sandbox is a same-world OS sandbox, not a VM/container.
+# - dsh-user-approval needs the active DSH host's approval answerer/UI.
+# - For untrusted code or read/network isolation, run DSH in a separate OS
+#   account, container, or disposable VM; do not switch to danger-full-access.

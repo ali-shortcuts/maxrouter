@@ -6,6 +6,12 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-19
+
+- Add an experimental OpenCode 2.x provider tool bridge: site models can request one host-provided OpenAI-compatible function at a time using a strict text marker, and the adapter returns a standard assistant `tool_calls` response. OpenCode remains the only executor of local file/search/edit/shell tools and applies its own validation and permissions. Tool results are correlated to the pending call and framed as untrusted data. This is not native website function calling, does not support parallel calls, and is not yet verified in an installed OpenCode coding session.
+- Preserve legacy hash-only `ConversationPool.find` continuation compatibility while still requiring exact message history and pending-call correlation for tool-result continuations. Add response-shape, marker, conversation and history regressions.
+- Add an experimental native DeepSeek Harness `LlmAdapter` and seven allowlisted provider routes. Only Duck.ai and Gemma currently expose models through reviewed offline maps; the other five remain fail-closed. The adapter projects DSH text/tool history through the bounded single-call marker bridge, returns native DSH text/tool-call chunks, and disables automatic retries so uncertain browser turns are never replayed. Add the complete DSH coding-agent composition example and contract tests. The separate official DSH MCP-client companion remains supported. Neither integration claims native website function calling or installed-DSH acceptance.
+
 ## [0.1.15] - 2026-12-09
 
 - Fix round-2 model tests after a partial round 1 (owner v0.1.8: round 1 requests reached the models, round 2 no request reached / no answers). One model generating past the observation bound left its turn uncertain under the identical probe transcript shared by every model, so the transcript-wide uncertain mark refused all six models in round 2 with zero dispatch. Uncertain state for keyless fresh-start probes is now scoped to the model that actually dispatched (a different model's explicit test is not a replay; keyed/agent/continuation turns keep the transcript-wide guard), uncertain entries/tabs are quarantined from capacity eviction, idle sweep, retirement and warm-tab reuse so reconciliation evidence survives, and reconciliation waits bounded for background observation to settle instead of refusing instantly.
@@ -18,6 +24,8 @@ All notable changes to this project are documented here, following
 - Text-only host compatibility: ignore optional MCP/function schemas when tool choice is absent, automatic or none. Required native calls and tool-role history still fail before dispatch. Synthetic bridge tests do not claim to capture an installed OpenCode Agent payload.
 - Gemma model discovery maps role-based options and excludes a paid choice only when an explicit nested/sibling Upgrade badge is present; names containing “Upgrade” are not filtered by substring, and direct selection is rechecked.
 - Add a regression for Magpie's `max_tokens: 16` probe shape; unsupported sampling limits are ignored because the website UI controls generation.
+- Add an OpenCode local stdio MCP example and setup guide for pairing a native tool-capable primary model with this text-only browser bridge; local file and shell actions stay owned by OpenCode.
+- Exercise own-site cookie parsing for every registered site origin using synthetic values only. This verifies domain scoping, not live login; five chat maps remain incomplete and all `liveChatVerified` values remain false.
 - Validation is local/synthetic only. No live prompts or site acceptance were performed; all `liveChatVerified` values remain false.
 
 ## [0.1.14] - 2026-12-09

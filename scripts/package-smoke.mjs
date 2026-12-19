@@ -17,6 +17,8 @@ for (const entry of ["opencode-multiverse-auth", "opencode-multiverse-auth/serve
 }
 await access(resolve(pkgPath, "..", pkg.types))
 await access(resolve(pkgPath, "..", "bin/inspect-controls.mjs"))
+await access(resolve(pkgPath, "..", "integrations/deepseek-harness/index.ts"))
+await access(resolve(pkgPath, "..", "integrations/deepseek-harness/bridge.ts"))
 const plugins = await import(pathToFileURL(require.resolve("opencode-multiverse-auth/server")).href)
 assert.equal(Object.keys(plugins).length, 7)
 for (const plugin of Object.values(plugins)) {

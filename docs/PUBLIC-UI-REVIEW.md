@@ -44,3 +44,43 @@ Focused diagnostics persist atomic phase checkpoints, mark possible dispatch bef
 ## What still needs real evidence
 
 Completed response and exact follow-up for the five mapping-incomplete sites (including G4F); Duck.ai runtime/continuation acceptance; Gemma authentication/host paths beyond the recorded alternate-enabled-UI-model guest check; real selectable session models and account gates; installed Magpie/OpenCode acceptance. Host fixtures, a public model label or a successful cookie parse cannot substitute for these checks.
+
+
+## Arena multi-surface public review (added 2026-12-19)
+
+The opt-in `[public-ui-review]` job now visits these fixed same-origin Arena pages in fresh anonymous browser contexts per surface: Direct (`/direct`), Text Direct (`/text/direct`), Side-by-Side (`/side-by-side`), Agent (`/agent`), Code (`/code`), Image Direct (`/image/direct`), Video (`/video`) and Search Direct (`/search/direct`). Each page is checked for access/challenge state and bounded visible control metadata. The observed Mode, Modality and Model dropdowns may be opened and dismissed with Escape, without choosing a mode, modality or model. Up to two matching Model dropdowns may be inspected on Side-by-Side.
+
+This mode does not log in, enter a prompt, select a model, submit a message, upload a file, connect an app or invoke the remote Agent workflow. Each surface explicitly records `promptEntered=false`, `modelSelected=false`, `sendAttempted=false` and `liveChatVerified=false`. Results are added to this ledger only after the GitHub artifact/notice is read; no route is presumed accessible from its public HTML page.
+
+
+## Focused Arena read-only follow-up
+
+A separate `[arena-surface-review]` trigger now reviews **only** the Arena site and the five views that returned HTTP 200 in the first run: Direct, Text Direct, Side-by-Side, Agent and Code. It explicitly excludes Image Direct, Video and Search because those public routes returned HTTP 429 and must not be retried by this workflow. The follow-up opens only the observed Mode, Modality and Model triggers, reads bounded visible menu metadata and dismisses each menu with Escape. It never selects an option or submits a prompt.
+
+
+## Arena Mode / Modality / Model observations
+
+Focused run **50466698271** opened only Arena's home plus Direct, Text Direct, Side-by-Side, Agent and Code. Mode was observed as Chat/Agent; Modality as Text, Code, Image, Video, Web Search and Auto. Direct/Text Direct exposed an accessible-name Model dialog trigger, Side-by-Side used one shared Model trigger in this anonymous public layout, and Agent's Model button was disabled. Code's Model button had visible text but no `aria-label`, which is why the focused selector now accepts either the exact `aria-label="Model"` or a dialog button whose own visible text is exactly matched by the reviewed `Model` text selector. All menus were closed using Escape. No options were selected and no prompt was entered or sent.
+
+
+## Latest corrected Arena snapshot — run 50467212478
+
+The Arena-only job **155720019177** completed successfully on commit `f9fbe747e6a9e46bdeb6316408d37a58d240f734`. Direct, Text Direct, Side-by-Side, Agent and Code returned HTTP 200. It captured 22 visible Model labels in Direct/Text Direct/Side-by-Side and 19 in Code. Mode exposed Chat/Agent; Modality was view-specific (five options on Direct/Text Direct/Side-by-Side; Code additionally showed Video; Agent had no separate Modality picker). No enabled individual Model selector appeared in Agent in this run. The exact names and previous 32-option snapshot variation are recorded in [ARENA-PUBLIC-CATALOGUE.md](ARENA-PUBLIC-CATALOGUE.md).
+
+The review remained anonymous and read-only. No model was selected and no message was sent; `liveChatVerified=false` remains for every site.
+
+
+## 2026-12-19 bounded guest and Arena follow-up
+
+Run **50480538915** was separately opted in; all dispatches below used fresh anonymous contexts and no retries:
+
+- Guest DOM job **155761509848**: Duck.ai dispatched one harmless `OK` prompt but Stop remained active and no exact reply was confirmed within the 45-second observation bound; the turn was not repeated. Gemma dispatched one harmless `OK` prompt and the exact reply was observed with Stop inactive; a Login button remained visible. This is a one-turn DOM observation, not installed-host acceptance.
+- Arena read-only job **155761509955**: all five previously allowed pages returned HTTP 200. Text Direct/Side-by-Side exposed 22-choice Model menus; Code exposed 19; Agent's Model control was disabled; Direct exposed no visible picker controls in that capture. No prompt, model selection or Send occurred. Full per-surface details are in [ARENA-PUBLIC-CATALOGUE.md](ARENA-PUBLIC-CATALOGUE.md).
+- The separate public browser review (job 155761510048) ended cancelled before reaching the G4F guest-message step. Its artifact shows G4F's public DOM only (`promptEntered`/`sendAttempted` were absent); no G4F prompt was sent and no G4F chat result is claimed.
+
+None of these narrow observations changes any site's `liveChatVerified` flag. The uncertain Duck.ai request must not be replayed.
+
+
+## 2026-12-19 latest G4F pre-dispatch gate (run 50481173035)
+
+The public browser review job **155763413766** loaded G4F's same-origin page (HTTP 200). Its separately opted-in guest-chat step stopped at `BROWSER_MAPPING_REQUIRED` before dispatch: the native chat-model selector had one placeholder and **zero enabled values**; the provider selector had 88 entries, 40 enabled. The result recorded `guestChat.submitted=false` and `guestChat.completed=false`. No prompt was entered for submission, no Send occurred, and no G4F response was observed. The provider selector is not the model catalogue. This updates the earlier cancelled-review note: that older run ended before its guest step, while this newer run did execute the gate check but still sent no message. No uncertain turn was replayed, and this evidence does not change any `liveChatVerified` flag.
