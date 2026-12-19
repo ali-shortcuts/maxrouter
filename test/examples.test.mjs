@@ -161,6 +161,23 @@ test("DeepSeek Harness native provider example ships the experimental DSH adapte
 })
 
 
+test("Arena public UI snapshot records the 2026-12-19 labels without promoting them as chat-ready models", () => {
+  const snapshot = read("docs/ARENA-PUBLIC-CATALOGUE.md")
+  const direct = snapshot.split("## Direct / Text Direct / Side-by-Side model labels")[1].split("## Code model labels")[0]
+  const code = snapshot.split("## Code model labels")[1].split("## Agent Mode boundary")[0]
+  expect((direct.match(/^\d+\./gm) || [])).toHaveLength(22)
+  expect((code.match(/^\d+\./gm) || [])).toHaveLength(19)
+  for (const label of ["MaxRouter", "gemini-3.8-flash-high", "deepseek-v4.1-flash-max", "Metamuse-ember-max"]) {
+    expect(direct).toContain(label)
+  }
+  for (const label of ["MaxRouter", "Anthropicclaude-sonnet-5-5-high", "gpt-6.3-astra-medium"]) expect(code).toContain(label)
+  expect(snapshot).toContain("the Model button was disabled")
+  expect(snapshot).toContain("does not prove")
+  expect(snapshot).toContain("429 — not retried")
+  expect(snapshot).toContain("liveChatVerified=false")
+  expect(read("README.md")).toContain("docs/ARENA-PUBLIC-CATALOGUE.md")
+})
+
 test("DSH readiness describes the core text projection and unsupported controls accurately", () => {
   const readiness = read("docs/READINESS.md")
   expect(readiness).toContain("projects files to read-only path-handle text")

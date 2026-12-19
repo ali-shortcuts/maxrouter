@@ -27,7 +27,7 @@ Disabled or Upgrade-tagged choices are never presented as usable models, and
 model names, limits or prices are never invented. A site with an incomplete
 map never sends chat; it fails closed with a precise diagnostic instead of
 guessing selectors. Full per-site evidence: [docs/READINESS.md](docs/READINESS.md)
-and [docs/SEVEN-SITE-COMPLETION-AUDIT.md](docs/SEVEN-SITE-COMPLETION-AUDIT.md).
+and [docs/SEVEN-SITE-COMPLETION-AUDIT.md](docs/SEVEN-SITE-COMPLETION-AUDIT.md). The public Arena Mode/Modality/model-label snapshot is [here](docs/ARENA-PUBLIC-CATALOGUE.md); it is not a chat-readiness claim.
 
 ## Install (Magpie)
 

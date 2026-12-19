@@ -192,7 +192,7 @@ The focused anonymous review of five previously HTTP-200 surfaces (run 504666982
 - The Modality dropdown offers **Text**, **Code**, **Image**, **Video**, **Web Search** and **Auto**.
 - Direct and Text Direct expose an accessible `Model` dialog trigger. Side-by-Side showed a single shared Model trigger in this anonymous layout, not two independent columns.
 - Agent exposes the `Agent` Mode dropdown but its Model button is disabled; it does not expose an individual agent model ID in the public selector.
-- Code exposes a Model button with visible text `Model` and no accessible-name attribute, while Direct uses `aria-label="Model"`. The read-only selector is being expanded to cover both observed forms.
+- Code exposes a Model button with visible text `Model` and no accessible-name attribute, while Direct uses `aria-label="Model"`. The read-only selector now supports both observed forms and the follow-up CI review passed. Direct/Text Direct/Side-by-Side displayed 22 labels each; Code displayed 19. The dated label snapshot is [ARENA-PUBLIC-CATALOGUE.md](ARENA-PUBLIC-CATALOGUE.md).
 - UI-visible model names are catalogue labels only. They do not independently prove backend model identity, account entitlement, per-model tool support or successful generation.
 
 No prompt, model selection, send, login or app connection occurred; all `liveChatVerified` flags remain false. The previously rate-limited Image Direct, Video and Search page URLs were not revisited; their modality names were visible from the public Modality menu.
