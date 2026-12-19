@@ -170,7 +170,13 @@ async function setupPlugin(ctx, fn, live, options) {
   const authID = auth?.provider ? String(auth.provider) : undefined
   const providers = record(cfg.provider)
   const provider = record(providers[authID ?? ""])
-  const npm = provider.npm ?? "@ai-sdk/openai-compatible"
+  // V2 names AI-SDK-backed provider packages with the "aisdk:" scheme.
+  // V1's "npm" field is a bare package name, so passing it through unchanged
+  // registers a source that the V2 loader cannot classify as an AI SDK package.
+  const legacyPackage = String(provider.npm ?? provider.package ?? "@ai-sdk/openai-compatible")
+  const npm = legacyPackage.startsWith("aisdk:") || legacyPackage.startsWith("@opencode/ai/")
+    ? legacyPackage
+    : `aisdk:${legacyPackage}`
   const baseURL = provider.api ?? provider.options?.baseURL ?? hooks.provider?.baseURL
 
   // ---- sign-in methods --------------------------------------------------
