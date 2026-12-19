@@ -123,11 +123,11 @@ export function responseFor(text, model, stream, conversationId, toolCall = null
     choices: [{ index: 0, message: toolMessage, finish_reason: finish }] }, { headers })
   // Buffered compatibility SSE. The website itself still emits ordinary text;
   // the validated envelope is shaped as one host-native tool call here.
-  const chunk = (delta, finish_reason = null) => `data: ${JSON.stringify({ ...conversation, id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason }] })}\\n\\n`
+  const chunk = (delta, finish_reason = null) => `data: ${JSON.stringify({ ...conversation, id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`
   const delta = toolCall
     ? { role: "assistant", tool_calls: [{ index: 0, ...toolCall }] }
     : { role: "assistant", content: text }
-  return new Response(chunk(delta) + chunk({}, finish) + "data: [DONE]\\n\\n", {
+  return new Response(chunk(delta) + chunk({}, finish) + "data: [DONE]\n\n", {
     headers: { ...headers, "content-type": "text/event-stream" }
   })
 }
