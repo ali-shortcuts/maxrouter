@@ -57,6 +57,9 @@ test("2.x registers two methods per provider, routes requests locally, cleans up
     expect(methods).toHaveLength(14)
     expect(providers).toHaveLength(7)
     expect(sdk).toHaveLength(7)
+    // OpenCode V2 expects the aisdk: package scheme for npm AI SDK packages.
+    expect(providers.every(({ info }) => info.package === "aisdk:@ai-sdk/openai-compatible")).toBe(true)
+    expect(providers.every(({ info }) => info.settings.baseURL === "https://multiverse-browser.invalid/v1")).toBe(true)
     expect(methods.every(({ method }) => method.type === "oauth")).toBe(true)
     expect(methods.filter(({ method }) => method.id === "v1-1").every(({ method }) => method.label.includes("Paste own site cookies"))).toBe(true)
     // The masked cookie prompt must reach the 2.x host, not be dropped.
