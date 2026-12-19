@@ -53,6 +53,9 @@ test("required and forced tool choices are respected", () => {
     tool_choice: { type: "function", function: { name: "read_file" } }
   })
   expect(forced.forcedName).toBe("read_file")
+  expect(parseSiteToolCall(envelope({ name: "read_file", arguments: { path: "README.md" } }), forced).function.name).toBe("read_file")
+  expect(() => parseSiteToolCall(envelope({ name: "run_tests", arguments: {} }), forced))
+    .toThrow("BROWSER_TOOL_CALL_NOT_ALLOWED")
   expect(() => normalizeToolRequest({
     tools,
     tool_choice: { type: "function", function: { name: "missing" } }
