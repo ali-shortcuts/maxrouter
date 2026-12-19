@@ -150,6 +150,7 @@
         toolName: subagent
         modelDiscovery: true
         modelSelection: true
+        maxDepth: 2
 
 # Security boundary:
 # - dsh-fs-sandbox confines file mutations, but reads retain local FS behavior.
