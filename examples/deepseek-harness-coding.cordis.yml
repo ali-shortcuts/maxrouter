@@ -136,6 +136,7 @@
     provider: spawn
     toolName: subagent
     modelDiscovery: true
+    modelSelection: true
 
 - id: multiverse-tool-subagent-control
   name: '@deepseek-ai/dsh-tool-subagent-control'
