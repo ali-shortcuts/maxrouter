@@ -76,6 +76,6 @@ Run **50480538915** was separately opted in; all dispatches below used fresh ano
 
 - Guest DOM job **155761509848**: Duck.ai dispatched one harmless `OK` prompt but Stop remained active and no exact reply was confirmed within the 45-second observation bound; the turn was not repeated. Gemma dispatched one harmless `OK` prompt and the exact reply was observed with Stop inactive; a Login button remained visible. This is a one-turn DOM observation, not installed-host acceptance.
 - Arena read-only job **155761509955**: all five previously allowed pages returned HTTP 200. Text Direct/Side-by-Side exposed 22-choice Model menus; Code exposed 19; Agent's Model control was disabled; Direct exposed no visible picker controls in that capture. No prompt, model selection or Send occurred. Full per-surface details are in [ARENA-PUBLIC-CATALOGUE.md](ARENA-PUBLIC-CATALOGUE.md).
-- The separate public-page/G4F guest review was still running when this note was written; no G4F result is claimed here.
+- The separate public browser review (job 155761510048) ended cancelled before reaching the G4F guest-message step. Its artifact shows G4F's public DOM only (`promptEntered`/`sendAttempted` were absent); no G4F prompt was sent and no G4F chat result is claimed.
 
 None of these narrow observations changes any site's `liveChatVerified` flag. The uncertain Duck.ai request must not be replayed.
