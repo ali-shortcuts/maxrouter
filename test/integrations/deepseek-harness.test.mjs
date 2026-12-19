@@ -87,3 +87,43 @@ test("DSH native result kind distinguishes one host tool call from final text", 
   expect(resultKind({ text: "", toolCall: { id: "call_123", type: "function", function: { name: "read_file", arguments: '{"path":"README.md"}' } } })).toBe("tool-call")
   expect(resultKind({ text: "The file explains the project." })).toBe("text")
 })
+
+
+test("BrowserHarness forwards validated host tools to the runtime and returns tool-call state", async () => {
+  const calls = []
+  const runtime = {
+    models: async () => new Map([["gemma-ui-id", { id: "gemma-ui-id", name: "Gemma UI label" }]]),
+    chatTurn: async (_profile, request, _signal, scope) => {
+      calls.push({ request, scope })
+      return {
+        text: "",
+        toolCall: { id: "call_fixture", type: "function", function: { name: "read_file", arguments: '{"path":"README.md"}' } },
+        conversationId: "conv-fixture",
+        cached: false,
+      }
+    },
+    closeConversation: async () => true,
+    dispose: async () => {},
+  }
+  const harness = new (await import("../../src/browser/harness.mjs")).BrowserHarness({
+    connections: { gemma: "11111111-1111-4111-8111-111111111111" },
+    runtimeFactory: () => runtime,
+  })
+  const tools = [{
+    type: "function",
+    function: { name: "read_file", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } } } },
+  }]
+  try {
+    const result = await harness.chat({
+      site: "gemma", model: "gemma-ui-id", agent: "dsh-adapter",
+      conversationId: "stable-session", messages: [{ role: "user", content: "Read README" }], tools,
+    })
+    expect(calls).toHaveLength(1)
+    expect(calls[0].request.tools).toEqual(tools)
+    expect(calls[0].scope.key).toBe("stable-session")
+    expect(result.toolCall.function.name).toBe("read_file")
+    expect(result.conversationId).toBe("conv-fixture")
+  } finally {
+    await harness.dispose()
+  }
+})
