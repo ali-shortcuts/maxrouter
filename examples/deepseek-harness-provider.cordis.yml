@@ -5,4 +5,9 @@
   config:
     providers:
       - multiverse-duckai
+      - multiverse-g4f
+      - multiverse-askai
+      - multiverse-t3-chat
       - multiverse-gemma
+      - multiverse-infinall
+      - multiverse-arena
