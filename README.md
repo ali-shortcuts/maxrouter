@@ -171,7 +171,7 @@ acceptance; live status per site is recorded honestly in
 
 ## Documentation
 
-- [Install the OpenCode MCP companion](docs/INSTALL-OPENCODE.md)
+- [OpenCode provider plugin and MCP setup](docs/INSTALL-OPENCODE.md)
 - [Install in Magpie](docs/INSTALL-MAGPIE.md)
 - [Readiness and live evidence](docs/READINESS.md)
 - [Browser mapping guide](docs/BROWSER-MAPPING.md)
