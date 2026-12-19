@@ -37,7 +37,7 @@ export class MultiverseBrowserAdapter extends LlmAdapter {
   constructor(private readonly harness = new BrowserHarness()) { super() }
 
   providerInfo(provider: string) {
-    const site = siteForProvider(provider)
+    // providerName also validates the exact allowlisted route.
     return { id: provider, name: providerName(provider) }
   }
 
