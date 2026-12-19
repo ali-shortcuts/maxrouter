@@ -12,8 +12,8 @@ hidden transport: if the website UI cannot do it, the plugin does not do it.
 
 | Site | Access | Status |
 | --- | --- | --- |
-| Duck.ai | Guest, no account needed | Chat map complete; multi-model test sequence verified live as guest |
-| Gemma AI | Guest, no account needed | Chat map complete; multi-model test sequence verified live as guest |
+| Duck.ai | Guest, no account needed | Reviewed offline chat map; live reply/continuation/cache acceptance pending |
+| Gemma AI | Guest, no account needed | Reviewed map; two-turn guest runtime flows verified; installed-host/login acceptance pending |
 | G4F Chat | Guest-capable | Map incomplete — fails closed until a reviewed map exists |
 | AskAI.free | — | No map — fails closed |
 | T3 Chat | Sign-in | Map incomplete — fails closed |

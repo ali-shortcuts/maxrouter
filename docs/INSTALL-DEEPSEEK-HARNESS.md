@@ -11,12 +11,19 @@ The configuration below follows DSH's official [`dsh-mcp-client` package guide](
 
 ## Requirements
 
-- Windows 10/11, Node.js 20+, a local graphical desktop and installed Chrome or Edge. These are the current browser-runtime requirements of this repository.
+- Windows 10/11, Node.js 20+, a local graphical desktop and installed Chrome or Edge for this repository's browser runtime.
+- **The DSH host has a separate, newer Node requirement.** The official DSH CLI manifest checked on 2026-12-19 identifies version `0.3.0-rc.4` and declares Node.js `^24.22.3 || >=26.13.1`. Run DSH itself on a Node version satisfying the engine of the exact DSH release you install; the Multiverse package's Node 20 minimum does not lower DSH's requirement.
 - The Multiverse repository installed at a stable path with its npm dependencies installed.
 - A DSH installation with its core `@deepseek-ai/dsh-llm`, `@deepseek-ai/cordis`, `@deepseek-ai/dsh-brand` and `@deepseek-ai/schemastery` packages; `@deepseek-ai/dsh-mcp-client` is needed only for MCP companion mode.
 - A private local configuration directory shared by the connection command and the DSH process (and by its MCP child when companion mode is used).
 
 The browser must be available to the same logged-in desktop user that runs DSH or its MCP process. Do not run the login step in a remote/headless preview.
+
+### DSH compatibility snapshot
+
+The native adapter's API shape was reviewed against the official DSH `0.3.0-rc.4` source/package metadata available on 2026-12-19. This is a moving target, not a broad version-compatibility claim: the upstream project labels itself **Developer preview** and explicitly warns that compatibility-breaking changes will occur. Versions other than that snapshot are unverified. Check the [official DSH README](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/README.md) and [CLI package manifest](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/apps/cli/package.json) before updating DSH.
+
+The native adapter source imports DSH runtime packages from the DSH installation. The absolute plugin path below does not bundle or install those packages. They must be resolvable from the DSH runtime/plugin profile. Also note that the repository's root `tsconfig.json` currently includes only `src/**/*.ts`; the adapter files under `integrations/deepseek-harness/` are **not** part of the normal `npm run typecheck`. The Bun contract tests are not a substitute for compiling against your installed DSH package set. No installed DSH load or end-to-end tool acceptance has been completed yet.
 
 ## 1. Install Multiverse
 

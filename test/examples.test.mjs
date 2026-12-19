@@ -90,6 +90,9 @@ test("offline smoke script registers exactly the seven providers with valid meth
 test("documentation distinguishes mapping, fixture tests, live verification and migration", () => {
   const readme = read("README.md")
   for (const text of ["magpie plugin add", "examples/", "BROWSER_MAPPING_REQUIRED", "not seven live-verified", "token streaming", "Remove those connections", "Google may refuse"]) expect(readme).toContain(text)
+  expect(readme).toContain("live reply/continuation/cache acceptance pending")
+  expect(readme).toContain("two-turn guest runtime flows verified")
+  expect(readme).not.toContain("multi-model test sequence verified live as guest")
 })
 
 test("DeepSeek Harness example uses the official stdio MCP client without claiming a primary provider", () => {
@@ -122,6 +125,10 @@ test("DeepSeek Harness native provider example ships the experimental DSH adapte
   const guide = read("docs/INSTALL-DEEPSEEK-HARNESS.md")
   expect(guide).toContain("Native provider mode (experimental)")
   expect(guide).toContain("No installed DSH process has yet loaded the adapter")
+  expect(guide).toContain("0.3.0-rc.4")
+  expect(guide).toContain("^24.22.3 || >=26.13.1")
+  expect(guide).toContain("Developer preview")
+  expect(guide).toContain("not part of the normal `npm run typecheck`")
   const adapter = read("integrations/deepseek-harness/index.ts")
   expect(adapter).toContain("extends LlmAdapter")
   expect(adapter).toContain("ctx.llm.registerAdapter(config.providers, adapter)")
