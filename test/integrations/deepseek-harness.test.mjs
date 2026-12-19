@@ -158,6 +158,6 @@ test("DSH provider instructions require the DSH process to share the saved conne
   const guide = read("docs/INSTALL-DEEPSEEK-HARNESS.md")
   expect(guide).toContain("same `MULTIVERSE_CONFIG_DIR`")
   expect(guide).toContain("reads this file in the DSH process itself")
-  expect(guide).toContain("embedding application supplies a stable DSH `SessionId`")
+  expect(guide).toContain("The application that creates the Agent supplies a stable DSH `SessionId`")
   expect(guide).toContain("Setting the variable only for the one-time connection command is not enough")
 })

@@ -137,7 +137,7 @@ The adapter imports the DSH LLM, brand, Cordis and Schemastery packages from the
 
 Use the same private MULTIVERSE_CONFIG_DIR and visible browser connection procedure documented above. Only Duck.ai and Gemma currently pass the offline chat-map check. Restart DSH after connecting. The adapter's listModels(provider) reads the current enabled UI catalogue and never invents model IDs. If the site is not connected or the map is incomplete, it returns no selectable models.
 
-Select the live multiverse-gemma or multiverse-duckai provider route and an exact model ID discovered from that UI. A programmatic agent may use ctx.llm.listModels('multiverse-gemma') and then create an agent with that provider and model: models[0].id. DSH supplies a stable sessionId; the adapter hashes it into a stable, scoped local conversation identity.
+Select the live multiverse-gemma or multiverse-duckai provider route and an exact model ID discovered from that UI. A programmatic agent may use ctx.llm.listModels('multiverse-gemma') and then create an agent with that provider and model: models[0].id. The application that creates the Agent supplies a stable DSH `SessionId` in `ctx.agents.create({ sessionId, agentOptions: { provider, model } })`; the adapter hashes it into a stable, scoped local conversation identity.
 
 ### 3. Tool calls and limitations
 
