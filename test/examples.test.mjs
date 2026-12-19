@@ -60,6 +60,9 @@ test("Arena public review covers each verified first-party UI surface without se
     expect(source).toContain(`path: "${path}"`)
   }
   expect(source).toContain("reviewArenaSurfaces(browser, site)")
+  expect(source).toContain("picker-inspection-failed")
+  expect(source).toContain("partial-picker-review")
+  expect(source).toContain("mode, modality, model")
   const reviewLoop = source.slice(source.indexOf("for (const site of sitesToReview)"))
   expect(reviewLoop.indexOf('if (arenaOnly && site.id === "arena")'))
     .toBeLessThan(reviewLoop.indexOf("const context = await browser.newContext"))
