@@ -228,8 +228,17 @@ export class ConversationPool {
     if (same(keys, entry.request)) return { entry, cached: true }
     if (entry.detached) throw new Error("BROWSER_CONVERSATION_CLOSED: the connected tab now belongs to a newer conversation")
     if (uncertainBlocks) throw new Error("BROWSER_TURN_UNCERTAIN")
-    if (keys.length !== entry.expected.length + 1 || !same(keys.slice(0, -1), entry.expected)) throw new Error("BROWSER_CONVERSATION_CONFLICT")
-    return { entry, cached: false }
+    const tail = messages.slice(entry.expected.length)
+    if (keys.length !== entry.expected.length + 1 || !same(keys.slice(0, -1), entry.expected)
+      || tail.length !== 1 || !["user", "tool"].includes(tail[0]?.role))
+      throw new Error("BROWSER_CONVERSATION_CONFLICT")
+    if (tail[0].role === "tool") {
+      if (!entry.awaitingToolCallId || tail[0].tool_call_id !== entry.awaitingToolCallId)
+        throw new Error("BROWSER_TOOL_RESULT_INVALID")
+      return { entry, cached: false, toolResults: tail }
+    }
+    if (entry.awaitingToolCallId) throw new Error("BROWSER_TOOL_RESULT_INVALID")
+    return { entry, cached: false, toolResults: [] }
   }
   async create(page, { key = null, agent = "", model, keys = [] }, { ownPage = false } = {}) {
     if (this.usedScopes.size >= 1024) throw new Error("BROWSER_SESSION_CAPACITY: conversation-scope limit reached for this runtime; restart the host/plugin to reset it")
@@ -317,6 +326,8 @@ export class ConversationPool {
     if (entry.request.length) rememberBounded(this.closedRequests, this.closedFingerprint(entry.request, entry.agent, entry.model))
     entry.answer = ""
     entry.answerHashes = []
+    entry.assistantMessage = null
+    entry.awaitingToolCallId = null
   }
   async discardUnsubmitted(entry) {
     // The first request was rejected before the single Send click. No
