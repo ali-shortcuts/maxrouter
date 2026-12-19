@@ -169,6 +169,8 @@ test("Arena local inspector is manual-only and does not automate login, selectio
   const source = readFileSync(new URL("../../bin/inspect-arena-menus.mjs", import.meta.url), "utf8")
   expect(source).toContain("You may sign in manually")
   expect(source).toContain("never clicks a control")
-  expect(source).not.toMatch(/\\.(?:click|fill|press|addCookies|storageState|screenshot)\\s*\\(/)
+  for (const operation of [".click(", ".fill(", ".press(", ".addCookies(", ".storageState(", ".screenshot("]) {
+    expect(source).not.toContain(operation)
+  }
   expect(source).not.toContain("data-model-id:")
 })
