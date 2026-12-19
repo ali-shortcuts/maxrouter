@@ -53,6 +53,20 @@ test("OpenCode MCP example stays a separate local text-advice mode", () => {
   expect(guide).toContain("it does not expose site models as OpenCode providers")
   expect(guide).toContain("All seven `liveChatVerified` flags remain false")
 })
+test("OpenCode cookie guide documents only parser-supported local formats and limits", () => {
+  const guide = read("docs/INSTALL-OPENCODE.md")
+  expect(guide).toContain("session=REPLACE_WITH_YOUR_OWN_COOKIE_VALUE")
+  expect(guide).toContain("Domain=duck.ai; Path=/; Secure; HttpOnly; SameSite=Lax")
+  expect(guide).toContain('{"cookies":[...]}')
+  expect(guide).toContain("64 KiB")
+  expect(guide).toContain("100 cookie rows")
+  expect(guide).toContain("Google domains")
+  expect(guide).toContain("Infinall's narrow value-only case")
+  expect(guide).toContain("import alone does not verify login")
+  expect(guide).toContain("start a new connection with a fresh profile")
+  expect(guide).not.toContain("export your personal Chrome cookies")
+})
+
 test("offline smoke script registers exactly the seven providers with valid methods", () => {
   const run = Bun.spawnSync(["node", "examples/smoke.mjs"], { cwd: fileURLToPath(root) })
   expect(run.exitCode).toBe(0)
