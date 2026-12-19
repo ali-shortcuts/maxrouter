@@ -1,6 +1,7 @@
 import { test, expect } from "bun:test"
 import * as plugins from "../opencode.mjs"
-import { setup, pluginsOf, credentialOf, wrapFetch } from "../opencode2.mjs"
+import { setup, pluginsOf, credentialOf, wrapFetch, modelsFrom } from "../opencode2.mjs"
+import v2Plugin from "../opencode2.mjs"
 import { newProfileId } from "../src/browser/profiles.mjs"
 import { BrowserRuntime } from "../src/browser/runtime.mjs"
 
@@ -9,6 +10,21 @@ test("1.x surface contains exactly seven provider functions", () => {
   expect(Object.keys(plugins).sort()).toEqual(names)
   expect(pluginsOf(plugins)).toHaveLength(7)
   expect(Object.values(plugins).every((plugin) => typeof plugin === "function")).toBe(true)
+})
+test("package root presents the OpenCode 2.x id/setup plugin contract", () => {
+  expect(v2Plugin.id).toBe("opencode-multiverse-auth")
+  expect(typeof v2Plugin.setup).toBe("function")
+})
+
+test("OpenCode model metadata advertises only the guarded host-tool capability", () => {
+  const models = modelsFrom({
+    "duck-enabled": { id: "duck-enabled", name: "Duck enabled", tool_call: true },
+    "duck-text": { id: "duck-text", name: "Duck text only" }
+  }, "duckai")
+  expect(models.map((model) => model.id)).toEqual(["duck-enabled", "duck-text"])
+  expect(models[0].providerID).toBe("duckai")
+  expect(models[0].capabilities.tools).toBe(true)
+  expect(models[1].capabilities.tools).toBe(false)
 })
 test("each provider advertises valid OAuth host flow, no API/anonymous auth method", async () => {
   for (const plugin of Object.values(plugins)) {
@@ -131,9 +147,14 @@ test("OpenCode 2.x local fetch wrapper forwards optional tool metadata to the te
   const profile = newProfileId()
   const calls = [], sdk = []
   let connected = false
+  const toolCall = {
+    id: "call_host_fixture",
+    type: "function",
+    function: { name: "context7", arguments: JSON.stringify({ topic: "README" }) }
+  }
   BrowserRuntime.prototype.chatTurn = async (seenProfile, request, _signal, scope) => {
     calls.push({ profile: seenProfile, request, scope })
-    return { text: "Greeting", conversationId: "conv-local-fixture", cached: false }
+    return { text: "", toolCall, conversationId: "conv-local-fixture", cached: false }
   }
   const ctx = {
     integration: {
@@ -152,18 +173,29 @@ test("OpenCode 2.x local fetch wrapper forwards optional tool metadata to the te
     const options = { baseURL: "https://multiverse-browser.invalid/v1", fetch: () => { throw new Error("network fallback") } }
     await duck.hook({ options })
     expect(options.maxRetries).toBe(0)
+    const body = {
+      model: "ui-model", messages: [{ role: "user", content: "hi" }],
+      tools: [{ type: "function", function: { name: "context7", parameters: { type: "object" } } }],
+      tool_choice: "auto"
+    }
     const response = await options.fetch("https://multiverse-browser.invalid/v1/chat/completions", {
-      method: "POST",
-      body: JSON.stringify({
-        model: "ui-model", messages: [{ role: "user", content: "hi" }],
-        tools: [{ type: "function", function: { name: "context7", parameters: { type: "object" } } }],
-        tool_choice: "auto"
-      })
+      method: "POST", body: JSON.stringify(body)
     })
     expect(response.status).toBe(200)
-    expect((await response.json()).choices[0].message.content).toBe("Greeting")
-    expect(calls).toHaveLength(1)
-    expect(calls[0].profile).toBe(profile)
+    const payload = await response.json()
+    expect(payload.choices[0].message).toEqual({ role: "assistant", content: null, tool_calls: [toolCall] })
+    expect(payload.choices[0].finish_reason).toBe("tool_calls")
+
+    const streamed = await options.fetch("https://multiverse-browser.invalid/v1/chat/completions", {
+      method: "POST", body: JSON.stringify({ ...body, stream: true })
+    })
+    const events = (await streamed.text()).trim().split("\\n\\n")
+    expect(JSON.parse(events[0].slice(6)).choices[0].delta.tool_calls).toEqual([{ index: 0, ...toolCall }])
+    expect(JSON.parse(events[1].slice(6)).choices[0].finish_reason).toBe("tool_calls")
+    expect(events.at(-1)).toBe("data: [DONE]")
+
+    expect(calls).toHaveLength(2)
+    expect(calls.every((call) => call.profile === profile)).toBe(true)
     expect(calls[0].request.tool_choice).toBe("auto")
     expect(calls[0].request.tools[0].function.name).toBe("context7")
   } finally {
