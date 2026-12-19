@@ -89,6 +89,8 @@ Work only with reviewed visible UI. For each site: obtain an accessible allowed 
 ### S7 — Arena
 
 - [x] Observe a public composer and a Send attempt opening the Google/email login dialog.
+- [x] Define a read-only, anonymous review matrix for the public Direct, text Direct, Side-by-Side, Agent, Code, Image, Video and Search surfaces. The CI review only navigates to fixed same-origin public paths, records safe control metadata, may open the already-reviewed model-picker trigger and closes it with Escape; it never fills a prompt, selects a model, signs in or clicks Send.
+- [ ] Run that public-only review and record each surface's actual access/challenge/picker result. This is structural evidence only, not authenticated chat or model acceptance.
 - [ ] Obtain a permitted authenticated session, with manual website Google login if offered.
 - [ ] Review a single-response text-chat mode, model choices, final answer and completion/error controls.
 - [ ] Add the verified map and fixtures; complete the Phase 3 gates.

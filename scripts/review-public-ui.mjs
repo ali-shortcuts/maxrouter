@@ -42,6 +42,65 @@ export const REVIEW_PICKERS = Object.freeze({
   gemma: 'button[aria-haspopup="menu"]',
   arena: 'button:has-text("Model")[aria-haspopup="dialog"]'
 })
+
+// Public routes verified on Arena's own site. These are page destinations,
+// not API endpoints. Each is inspected in a fresh anonymous context; no
+// prompt is filled, no option is selected and no Send action is attempted.
+export const ARENA_SURFACES = Object.freeze([
+  { id: "direct", path: "/direct" },
+  { id: "text-direct", path: "/text/direct" },
+  { id: "side-by-side", path: "/side-by-side" },
+  { id: "agent", path: "/agent" },
+  { id: "code", path: "/code" },
+  { id: "image-direct", path: "/image/direct" },
+  { id: "video", path: "/video" },
+  { id: "search-direct", path: "/search/direct" }
+])
+
+export async function reviewArenaSurfaces(context, site) {
+  const base = new URL(site.url)
+  const surfaces = []
+  for (const surface of ARENA_SURFACES) {
+    const row = { id: surface.id, path: surface.path, liveChatVerified: false }
+    const page = await context.newPage()
+    try {
+      const target = new URL(surface.path, base)
+      if (target.origin !== base.origin || target.search || target.hash) {
+        row.status = "unsafe-public-route-refused"
+      } else {
+        const response = await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 35_000 })
+        row.httpStatus = response?.status() ?? null
+        await delay(1800)
+        row.sameOrigin = isSitePage(site, page.url())
+        if (!row.sameOrigin) row.status = "redirected-origin-requires-review"
+        else if (!Number.isInteger(row.httpStatus) || row.httpStatus >= 400) row.status = "http-access-denied-or-error"
+        else {
+          const challenge = await page.locator("body").evaluate((body) => /verify you are human|just a moment|checking your browser|security verification|captcha/i.test((body.innerText || "").slice(0, 8000)))
+          if (challenge) row.status = "possible-challenge-stop"
+          else {
+            row.status = "public-surface-controls-collected-not-chat-verified"
+            row.controls = await page.locator('button, a, input, textarea, select, label, option, [contenteditable="true"], [role="menuitemradio"], [role="option"], [role="dialog"]').evaluateAll(publicControlMetadata)
+            row.modelPicker = await reviewModelPicker(page, site.id)
+            row.privacyNoticeVisible = await page.locator("body").evaluate((body) =>
+              /your conversations and certain other personal information will be disclosed/i.test((body.innerText || "").slice(0, 8000)))
+            row.promptEntered = false
+            row.modelSelected = false
+            row.sendAttempted = false
+          }
+        }
+      }
+    } catch (error) {
+      row.status = "navigation-or-inspection-failed"
+      row.error = String(error.message).match(/net::[A-Z_]+/)?.[0] || (error.name === "TimeoutError" ? "TIMEOUT" : "BROWSER_REVIEW_FAILED")
+    } finally {
+      await page.close()
+    }
+    surfaces.push(row)
+    console.log(`arena/${surface.id}: ${row.status || "not-reviewed"}; liveChatVerified=false`)
+  }
+  return surfaces
+}
+
 export async function reviewModelPicker(page, siteId) {
   const selector = REVIEW_PICKERS[siteId]
   if (!selector) return { status: "not-reviewed" }
@@ -153,6 +212,7 @@ export async function reviewPublicUI() {
             }
           }
         }
+        if (site.id === "arena") row.arenaSurfaces = await reviewArenaSurfaces(context, site)
       } catch (error) {
         row.status = "navigation-or-inspection-failed"
         row.error = String(error.message).match(/net::[A-Z_]+/)?.[0] || (error.name === "TimeoutError" ? "TIMEOUT" : "BROWSER_REVIEW_FAILED")
@@ -161,7 +221,7 @@ export async function reviewPublicUI() {
       console.log(`${site.id}: ${row.status}${row.error ? ` (${row.error})` : ""}; liveChatVerified=false`)
       // Duplicate a bounded clean-public-page summary in check annotations so
       // evidence remains accessible when artifact-storage hosts are unavailable.
-      const notice = { ...row, controls: row.controls?.slice(0, 90), currentMappedCatalogue: row.currentMappedCatalogue?.slice(0, 8), modelPicker: row.modelPicker ? { ...row.modelPicker, controls: row.modelPicker.controls?.slice(0, 8) } : undefined }
+      const notice = { ...row, controls: row.controls?.slice(0, 90), currentMappedCatalogue: row.currentMappedCatalogue?.slice(0, 8), modelPicker: row.modelPicker ? { ...row.modelPicker, controls: row.modelPicker.controls?.slice(0, 8) } : undefined, arenaSurfaces: row.arenaSurfaces?.map((surface) => ({ ...surface, controls: surface.controls?.slice(0, 18), modelPicker: surface.modelPicker ? { ...surface.modelPicker, controls: surface.modelPicker.controls?.slice(0, 8) } : undefined })) }
       while (Buffer.byteLength(JSON.stringify(notice)) > 3300 && notice.controls?.length) notice.controls.pop()
       while (Buffer.byteLength(JSON.stringify(notice)) > 3300 && notice.publicChatPage?.navigation?.actions?.length) notice.publicChatPage.navigation.actions.pop()
       notice.noticeTruncated = (notice.controls?.length ?? 0) < (row.controls?.length ?? 0)

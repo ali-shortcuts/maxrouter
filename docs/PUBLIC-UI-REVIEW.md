@@ -44,3 +44,10 @@ Focused diagnostics persist atomic phase checkpoints, mark possible dispatch bef
 ## What still needs real evidence
 
 Completed response and exact follow-up for the five mapping-incomplete sites (including G4F); Duck.ai runtime/continuation acceptance; Gemma authentication/host paths beyond the recorded alternate-enabled-UI-model guest check; real selectable session models and account gates; installed Magpie/OpenCode acceptance. Host fixtures, a public model label or a successful cookie parse cannot substitute for these checks.
+
+
+## Arena multi-surface public review (added 2026-12-19)
+
+The opt-in `[public-ui-review]` job now visits these fixed same-origin Arena pages in fresh anonymous contexts: Direct (`/direct`), Text Direct (`/text/direct`), Side-by-Side (`/side-by-side`), Agent (`/agent`), Code (`/code`), Image Direct (`/image/direct`), Video (`/video`) and Search Direct (`/search/direct`). Each page is checked for access/challenge state and bounded visible control metadata. The already-reviewed Model dialog trigger may be opened and dismissed with Escape, without choosing a model.
+
+This mode does not log in, enter a prompt, select a model, submit a message, upload a file, connect an app or invoke the remote Agent workflow. Each surface explicitly records `promptEntered=false`, `modelSelected=false`, `sendAttempted=false` and `liveChatVerified=false`. Results are added to this ledger only after the GitHub artifact/notice is read; no route is presumed accessible from its public HTML page.

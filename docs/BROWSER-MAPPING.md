@@ -98,3 +98,10 @@ G4F has reviewed composer, Send, New Chat, busy and native model-select controls
 ## Pre-Send custom-model verification
 
 After filling the composer, verify the selected model again for native and custom pickers using `preserveCurrent`. Text-identity pickers must still show the requested reviewed trigger label; attribute-identity pickers require a unique checked matching option. An attribute alone identifies an option, not the active model: selection without observable checked state is rejected before clicking rather than assumed successful. No forced reselection, hidden dispatch, HTTP lookup or retry occurs. Prior answer history and mapped errors are checked after this read and before the conservative Send boundary. These observations do not prove backend identity or detect every hidden account change or later website race.
+
+
+## Arena public surface reconnaissance
+
+Arena now exposes multiple first-party routes (Direct, Side-by-Side, Agent, Code, Image, Video and Search). The opt-in public review visits the fixed same-origin routes listed in [PUBLIC-UI-REVIEW.md](PUBLIC-UI-REVIEW.md), records only bounded control metadata and may open the previously reviewed Model dropdown solely for read-only inspection. It never selects an option or submits a message.
+
+The Arena model picker observed on a public landing page is not sufficient to map all surfaces or authenticated sessions. Each mode needs its own reviewed composer/send/selection/response lifecycle. In Agent Mode, the visible Agent selector and remote workflow are not proof of a direct model ID or a local host tool call. Authenticated session and final-answer/completion evidence remains a prerequisite before any selector is promoted into `sites.mjs`.

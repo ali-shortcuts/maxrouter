@@ -54,6 +54,19 @@ test("OpenCode MCP example stays a separate local text-advice mode", () => {
   expect(guide).toContain("it does not expose site models as OpenCode providers")
   expect(guide).toContain("All seven `liveChatVerified` flags remain false")
 })
+test("Arena public review covers each verified first-party UI surface without sending or selecting", () => {
+  const source = read("scripts/review-public-ui.mjs")
+  for (const path of ["/direct", "/text/direct", "/side-by-side", "/agent", "/code", "/image/direct", "/video", "/search/direct"]) {
+    expect(source).toContain(`path: "${path}"`)
+  }
+  expect(source).toContain("reviewArenaSurfaces(context, site)")
+  expect(source).toContain("row.promptEntered = false")
+  expect(source).toContain("row.modelSelected = false")
+  expect(source).toContain("row.sendAttempted = false")
+  expect(source).toContain("no option is selected")
+  expect(source).toContain("possible-challenge-stop")
+})
+
 test("OpenCode cookie guide examples parse with the selected site's validator", () => {
   const guide = read("docs/INSTALL-OPENCODE.md")
   const section = guide.split("### Accepted paste formats")[1].split("### Infinall's narrow value-only case")[0]
