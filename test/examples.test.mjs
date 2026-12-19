@@ -24,7 +24,7 @@ test("OpenCode provider plugin example uses the V2 plugin directory contract", (
   const config = JSON.parse(read("examples/opencode-provider.jsonc"))
   expect(config.$schema).toBe("https://opencode.ai/config.json")
   expect(config.plugins).toEqual(["C:/path/to/opencode-multiverse-auth"])
-  expect(config.plugins[0]).not.toMatch(/\\.mjs$/)
+  expect(config.plugins[0].endsWith(".mjs")).toBe(false)
   const guide = read("docs/INSTALL-OPENCODE.md")
   const providerSection = guide.split("### 2. Load the package in OpenCode")[1]
   const jsonConfig = providerSection.match(/\x60\x60\x60json\r?\n([\s\S]*?)\r?\n\x60\x60\x60/)
