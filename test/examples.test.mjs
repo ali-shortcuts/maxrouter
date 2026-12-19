@@ -142,9 +142,15 @@ test("DeepSeek Harness native provider example ships the experimental DSH adapte
   expect(pkg.files).toContain("integrations")
   const example = read("examples/deepseek-harness-provider.cordis.yml")
   expect(example).toContain("integrations/deepseek-harness/index.ts")
-  expect(example).toContain("multiverse-duckai")
-  expect(example).toContain("multiverse-gemma")
+  for (const route of [
+    "multiverse-duckai", "multiverse-g4f", "multiverse-askai", "multiverse-t3-chat",
+    "multiverse-gemma", "multiverse-infinall", "multiverse-arena",
+  ]) expect(example).toContain(route)
   const guide = read("docs/INSTALL-DEEPSEEK-HARNESS.md")
+  expect(guide).toContain("seven registered routes")
+  expect(guide).toContain("examples/deepseek-harness-coding.cordis.yml")
+  expect(guide).toContain("workspace-write")
+  expect(guide).toContain("background jobs/polling")
   expect(guide).toContain("Native provider mode (experimental)")
   expect(guide).toContain("No installed DSH process has yet loaded the adapter")
   expect(guide).toContain("0.3.0-rc.4")
