@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test"
 import { readFileSync } from "node:fs"
-import { reviewPublicUI, REVIEW_PICKERS, reviewModelPicker } from "../../scripts/review-public-ui.mjs"
+import { reviewPublicUI, REVIEW_PICKERS, ARENA_SURFACE_PICKERS, reviewArenaSurfaceMenus, reviewModelPicker } from "../../scripts/review-public-ui.mjs"
 
 test("public review cannot accidentally inspect a local browser or run without explicit opt in", async () => {
   const previous = process.env.MULTIVERSE_PUBLIC_UI_REVIEW
@@ -30,6 +30,42 @@ test("only three observed model triggers may be opened; missing/ambiguous trigge
     const page = { locator: () => ({ filter: () => ({ count: async () => count }) }) }
     expect((await reviewModelPicker(page, "duckai")).status).toBe("missing-or-ambiguous-trigger")
   }
+})
+
+test("Arena public surfaces inspect observed Mode, Modality and up to two Model pickers without selecting", async () => {
+  const events = []
+  const menuControls = [{ tag: "button", attributes: { role: "option" }, text: "Public model option", visible: true, disabled: false }]
+  const counts = new Map([
+    [ARENA_SURFACE_PICKERS.mode, 1],
+    [ARENA_SURFACE_PICKERS.modality, 1],
+    [ARENA_SURFACE_PICKERS.model, 2]
+  ])
+  const page = {
+    locator(selector) {
+      if (selector === ARENA_SURFACE_PICKERS.mode || selector === ARENA_SURFACE_PICKERS.modality || selector === ARENA_SURFACE_PICKERS.model) {
+        return {
+          filter: () => ({
+            count: async () => counts.get(selector),
+            nth: (index) => ({
+              isEnabled: async () => true,
+              click: async () => events.push(`click:${selector}:${index}`)
+            })
+          })
+        }
+      }
+      return { evaluateAll: async () => menuControls }
+    },
+    keyboard: { press: async (key) => events.push(`key:${key}`) }
+  }
+  const result = await reviewArenaSurfaceMenus(page, "arena")
+  expect(result.mode.status).toBe("reviewed-read-only")
+  expect(result.modality.status).toBe("reviewed-read-only")
+  expect(result.model.status).toBe("reviewed-read-only")
+  expect(result.model.triggerCount).toBe(2)
+  expect(result.model.pickers).toHaveLength(2)
+  expect(events.filter((event) => event.startsWith("click:")).toHaveLength(4))
+  expect(events.filter((event) => event === "key:Escape")).toHaveLength(4)
+  expect(await reviewArenaSurfaceMenus(page, "gemma")).toEqual({ status: "not-reviewed" })
 })
 
 test("guest message research requires an independent explicit opt-in and is limited to G4F", () => {

@@ -40,7 +40,7 @@ export function publicControlMetadata(nodes) {
 export const REVIEW_PICKERS = Object.freeze({
   duckai: 'button[data-testid="model-picker-button"]',
   gemma: 'button[aria-haspopup="menu"]',
-  arena: 'button:has-text("Model")[aria-haspopup="dialog"]'
+  arena: 'button[aria-label="Model"][aria-haspopup="dialog"]'
 })
 
 // Public routes verified on Arena's own site. These are page destinations,
@@ -81,6 +81,7 @@ export async function reviewArenaSurfaces(browser, site) {
           else {
             row.status = "public-surface-controls-collected-not-chat-verified"
             row.controls = await page.locator('button, a, input, textarea, select, label, option, [contenteditable="true"], [role="menuitemradio"], [role="option"], [role="dialog"]').evaluateAll(publicControlMetadata)
+            row.surfacePickers = await reviewArenaSurfaceMenus(page, site.id)
             row.modelPicker = await reviewModelPicker(page, site.id)
             row.privacyNoticeVisible = await page.locator("body").evaluate((body) =>
               /your conversations and certain other personal information will be disclosed/i.test((body.innerText || "").slice(0, 8000)))
@@ -102,15 +103,17 @@ export async function reviewArenaSurfaces(browser, site) {
   return surfaces
 }
 
-export async function reviewModelPicker(page, siteId) {
-  const selector = REVIEW_PICKERS[siteId]
-  if (!selector) return { status: "not-reviewed" }
+export const ARENA_SURFACE_PICKERS = Object.freeze({
+  mode: 'button[role="combobox"][aria-label="Mode"]',
+  modality: 'button[aria-label^="Modality:"][aria-haspopup="dialog"]',
+  model: 'button[aria-label="Model"][aria-haspopup="dialog"]'
+})
+
+async function inspectObservedPicker(page, selector, maxTriggers = 1) {
   const trigger = page.locator(selector).filter({ visible: true })
   const count = await trigger.count()
-  if (count === 0) return { status: "missing-trigger", triggerCount: count }
-  // Side-by-Side may present one selector per response column. Read at most
-  // two exact reviewed Model triggers; larger/unknown layouts fail closed.
-  if (count > 2) return { status: "too-many-reviewed-triggers", triggerCount: count }
+  if (count === 0) return { status: "missing-trigger", triggerCount: count, pickers: [] }
+  if (count > maxTriggers) return { status: "too-many-reviewed-triggers", triggerCount: count, pickers: [] }
   const pickers = []
   for (let index = 0; index < count; index++) {
     const item = trigger.nth(index)
@@ -122,17 +125,40 @@ export async function reviewModelPicker(page, siteId) {
     try {
       await delay(700)
       const controls = await page.locator('[role="menu"], [role="listbox"], [role="dialog"], [role="option"], [role="menuitemradio"], [role="radio"], [role="menuitem"], [role="menuitemcheckbox"], input[type="radio"], [role="menu"] button, [role="dialog"] button').evaluateAll(publicControlMetadata)
-      pickers.push({ index, status: "opened-no-selection-or-message", controls: controls.filter((row) => row.visible).slice(0, 30) })
+      pickers.push({ index, status: "opened-read-only", controls: controls.filter((row) => row.visible).slice(0, 40) })
     } finally {
       await page.keyboard.press("Escape")
     }
   }
   return {
-    status: pickers.every((picker) => picker.status === "opened-no-selection-or-message") ? "opened-no-selection-or-message" : "partial-picker-review",
+    status: pickers.every((picker) => picker.status === "opened-read-only" || picker.status === "disabled-trigger") ? "reviewed-read-only" : "partial-picker-review",
     triggerCount: count,
     pickers,
     controls: pickers.flatMap((picker) => picker.controls)
   }
+}
+
+export async function reviewArenaSurfaceMenus(page, siteId) {
+  if (siteId !== "arena") return { status: "not-reviewed" }
+  const mode = await inspectObservedPicker(page, ARENA_SURFACE_PICKERS.mode)
+  const modality = await inspectObservedPicker(page, ARENA_SURFACE_PICKERS.modality)
+  // Side-by-Side can present one model chooser per response column. Never inspect
+  // a larger/unknown set of triggers by clicking them.
+  const model = await inspectObservedPicker(page, ARENA_SURFACE_PICKERS.model, 2)
+  return { mode, modality, model }
+}
+
+export async function reviewModelPicker(page, siteId) {
+  const selector = REVIEW_PICKERS[siteId]
+  if (!selector) return { status: "not-reviewed" }
+  const trigger = page.locator(selector).filter({ visible: true })
+  if (await trigger.count() !== 1 || !await trigger.isEnabled()) return { status: "missing-or-ambiguous-trigger" }
+  await trigger.click({ timeout: 5000 })
+  try {
+    await delay(700)
+    const controls = await page.locator('[role="menu"], [role="listbox"], [role="dialog"], [role="option"], [role="menuitemradio"], [role="radio"], [role="menuitem"], [role="menuitemcheckbox"], input[type="radio"], [role="menu"] button, [role="dialog"] button').evaluateAll(publicControlMetadata)
+    return { status: "opened-no-selection-or-message", controls: controls.filter((row) => row.visible).slice(0, 30) }
+  } finally { await page.keyboard.press("Escape") }
 }
 // Read navigation targets only from the public page. Never export query/hash,
 // cross-origin auth URLs or conversation IDs, and never follow these links here.
@@ -242,7 +268,7 @@ export async function reviewPublicUI() {
       console.log(`${site.id}: ${row.status}${row.error ? ` (${row.error})` : ""}; liveChatVerified=false`)
       // Duplicate a bounded clean-public-page summary in check annotations so
       // evidence remains accessible when artifact-storage hosts are unavailable.
-      const notice = { ...row, controls: row.controls?.slice(0, 90), currentMappedCatalogue: row.currentMappedCatalogue?.slice(0, 8), modelPicker: row.modelPicker ? { ...row.modelPicker, controls: row.modelPicker.controls?.slice(0, 8) } : undefined, arenaSurfaces: row.arenaSurfaces?.map((surface) => ({ ...surface, controls: surface.controls?.slice(0, 6), modelPicker: surface.modelPicker ? { ...surface.modelPicker, triggerCount: surface.modelPicker.triggerCount, controls: surface.modelPicker.controls?.slice(0, 6), pickers: surface.modelPicker.pickers?.map((picker) => ({ index: picker.index, status: picker.status, controls: picker.controls?.slice(0, 4) })) } : undefined })) }
+      const notice = { ...row, controls: row.controls?.slice(0, 90), currentMappedCatalogue: row.currentMappedCatalogue?.slice(0, 8), modelPicker: row.modelPicker ? { ...row.modelPicker, controls: row.modelPicker.controls?.slice(0, 8) } : undefined, arenaSurfaces: row.arenaSurfaces?.map((surface) => ({ ...surface, controls: surface.controls?.slice(0, 6), surfacePickers: surface.surfacePickers ? Object.fromEntries(Object.entries(surface.surfacePickers).map(([kind, result]) => [kind, { status: result.status, triggerCount: result.triggerCount, controls: result.controls?.slice(0, 6), pickers: result.pickers?.map((picker) => ({ index: picker.index, status: picker.status, controls: picker.controls?.slice(0, 4) })) }])) : undefined, modelPicker: surface.modelPicker ? { ...surface.modelPicker, triggerCount: surface.modelPicker.triggerCount, controls: surface.modelPicker.controls?.slice(0, 6), pickers: surface.modelPicker.pickers?.map((picker) => ({ index: picker.index, status: picker.status, controls: picker.controls?.slice(0, 4) })) } : undefined })) }
       while (Buffer.byteLength(JSON.stringify(notice)) > 3300 && notice.controls?.length) notice.controls.pop()
       while (Buffer.byteLength(JSON.stringify(notice)) > 3300 && notice.publicChatPage?.navigation?.actions?.length) notice.publicChatPage.navigation.actions.pop()
       while (Buffer.byteLength(JSON.stringify(notice)) > 3300 && notice.arenaSurfaces?.length) {

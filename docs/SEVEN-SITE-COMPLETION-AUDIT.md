@@ -148,3 +148,6 @@ The sandbox browser command was `LD_LIBRARY_PATH=/tmp/al2023/lib MULTIVERSE_TEST
 ## Delivery boundary
 
 The package remains 6.0.1 and unpublished. A packed consumer can verify import paths, seven two-method providers, stdio MCP and declarations, but is not an installed Magpie acceptance test. Use INSTALL-MAGPIE.md for build-specific installation and targeted replacement instructions. No invented `magpie restart` command or broad process/profile deletion is required.
+
+
+- **Read-only public multi-view result (2026-12-19, run 50464359923):** Arena home and the public Home/Code model menus opened without selecting. Eight surface paths were inspected. Direct, Text Direct, Side-by-Side, Agent and Code each returned HTTP 200; Agent's visible Model control was disabled. Image Direct, Video and Search each returned HTTP 429 and were not retried. The home menu displayed 22 selectable model labels and Code displayed 19 (UI labels only; no backend identity or entitlement was inferred). No prompt was entered, model selected or message sent; `liveChatVerified=false` remains. The first snapshot showed that Direct/Side-by-Side Model triggers are labelled by `aria-label="Model"`; the next read-only review now targets that observed attribute and inspects Mode/Modality menus too. See [PUBLIC-UI-REVIEW.md](PUBLIC-UI-REVIEW.md).
