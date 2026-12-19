@@ -157,3 +157,16 @@ The package remains 6.0.1 and unpublished. A packed consumer can verify import p
 
 
 - **Latest public catalogue (2026-12-19, run 50467212478):** five views (Direct, Text Direct, Side-by-Side, Agent, Code) returned HTTP 200. Mode showed Chat/Agent. Direct/Text Direct/Side-by-Side Modality menus showed Image, Web Search, Code, Text and Auto; Code also showed Video. Visible model labels: 22 on Direct/Text Direct/Side-by-Side and 19 in Code. Agent exposed no enabled individual Model selector in this run. The earlier run 50466698271 showed 32 labels on Direct/Side-by-Side, proving the displayed inventory varies by snapshot. Exact labels are in [ARENA-PUBLIC-CATALOGUE.md](ARENA-PUBLIC-CATALOGUE.md). No prompt/model selection/Send/login occurred; this is not chat acceptance.
+
+
+## 2026-12-19 — cross-host coding-agent integration update
+
+This owner-directed follow-up adds host integration coverage without promoting any website to live-ready:
+
+- DSH's native adapter now registers all seven allowlisted route names. Only Duck.ai and Gemma currently pass the repository's offline chat-map gate and can expose UI-discovered model IDs; G4F, AskAI, T3, Infinall and Arena remain registered but return an empty model list until their full site maps are reviewed.
+- `examples/deepseek-harness-coding.cordis.yml` composes DSH's local filesystem read/write/edit/patch tools, glob/grep, session-scoped spill recovery for large search output, Windows PowerShell sandbox, background jobs/polling, TODOs and workflow-engine-isolated subagents. Child-model discovery/selection is limited by the DSH Host's explicitly authorized routes and `maxDepth: 2`.
+- The actual DSH Session's initial working directory is selected in the Host. `sandbox-policy.workspaceRoot` and `fs-sandbox.cwd` are fallback/sandbox roots; the example does not invent a `defaultDirectory` Cordis option. `policy: ask` requires a real Host approval answerer/UI. The filesystem sandbox confines mutations, not all local reads; PowerShell sandboxing is not a VM/container.
+- OpenCode 2.x now maps the V1 bare AI SDK package name to the V2 `aisdk:` package scheme, with synthetic setup tests. Actual installed OpenCode and DSH host tool acceptance remain open.
+- Arena's read-only menu tooling now keeps Mode, Modality and Model picker results independent per surface. Public model labels remain UI labels, not backend IDs or proof of a usable chat map.
+
+**Evidence boundary:** the opted-in workflow for this revision performs one non-sensitive `OK` guest turn each on Duck.ai and Gemma, with no login, no retry after any uncertain dispatch, and only sanitized structural evidence retained. A separate Arena workflow directly inspects the five previously HTTP-200 routes (Direct, Text Direct, Side-by-Side, Agent and Code) without typing, selecting a model or sending. Neither workflow is a seven-site or installed-host acceptance test. All `liveChatVerified` flags remain false until the complete per-site and per-host acceptance matrices pass.
