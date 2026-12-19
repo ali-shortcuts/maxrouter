@@ -247,7 +247,7 @@ test("freshStart is never honoured for a keyed request", async () => {
   expect(pool.find({ ...identity(follow, "host-session"), freshStart: true }).entry.id).toBe(entry.id)
 })
 
-test("keyless probes never exhaust the scope guard; guard sets stay bounded", async () => {
+test("uncertain guards never evict older fingerprints; saturation blocks untracked and new sends", async () => {
   const pool = new ConversationPool({ maximum: 1, sharedPage: true })
   const shared = page()
   for (let i = 0; i < 1100; i++) {
@@ -258,10 +258,21 @@ test("keyless probes never exhaust the scope guard; guard sets stay bounded", as
   expect(pool.usedScopes.size).toBe(0)
   expect(pool.closedRequests.size).toBeLessThanOrEqual(1024)
   for (let i = 0; i < 1100; i++) pool.markUncertain(messageKeys([{ role: "user", content: `uncertain ${i}` }]))
-  expect(pool.uncertain.size).toBeLessThanOrEqual(1024)
-  // The most recent uncertain guard is still enforced.
-  expect(() => pool.find({ key: null, agent: "", model: "model", keys: messageKeys([{ role: "user", content: "uncertain 1099" }]), freshStart: true }))
+  expect(pool.uncertain.size).toBe(1024)
+  expect(pool.uncertainSaturated).toBe(true)
+
+  const firstKeys = messageKeys([{ role: "user", content: "uncertain 0" }])
+  expect(pool.uncertainRecord(firstKeys, "", "model")).not.toBeNull()
+  expect(() => pool.find({ key: null, agent: "", model: "model", keys: firstKeys, freshStart: true }))
     .toThrow("BROWSER_TURN_UNCERTAIN")
+
+  const overflowKeys = messageKeys([{ role: "user", content: "uncertain 1024" }])
+  expect(pool.uncertainRecord(overflowKeys, "", "model")).toBeNull()
+  expect(() => pool.find({ key: null, agent: "", model: "model", keys: overflowKeys, freshStart: true }))
+    .toThrow("BROWSER_SESSION_CAPACITY")
+  expect(() => pool.find({ key: null, agent: "", model: "model", keys: messageKeys([{ role: "user", content: "never-seen" }]), freshStart: true }))
+    .toThrow("BROWSER_SESSION_CAPACITY")
+  await expect(pool.create(shared, { key: null, agent: "", model: "new-model" })).rejects.toThrow("BROWSER_SESSION_CAPACITY")
 })
 
 test("keyless follow-up after a retest resolves to the live entry, not detached", async () => {
@@ -493,4 +504,32 @@ test("hash-only helper callers cannot skip a pending host tool result", async ()
   const skipped = [...first, assistant, { role: "user", content: "continue without the result" }]
   expect(() => pool.find({ key: entry.id, agent: "", model: "model", keys: messageKeys(skipped) }))
     .toThrow("BROWSER_TOOL_RESULT_INVALID")
+})
+
+
+test("uncertain overflow entry remains quarantined and its page is never warmed or retired", async () => {
+  const pool = new ConversationPool({ maximum: 2, sharedPage: true })
+  const uncertainPage = page()
+  const entry = await pool.create(uncertainPage, { key: null, agent: "", model: "overflow-model", keys: messageKeys(first) }, { ownPage: true })
+  for (let i = 0; i < 1024; i++)
+    pool.markUncertain(messageKeys([{ role: "user", content: `guard ${i}` }]))
+  const result = pool.markUncertain(messageKeys(first), { agent: "", entry, model: "overflow-model" })
+  expect(result).toBeNull()
+  expect(entry.uncertainSaturated).toBe(true)
+  expect(pool.isUncertainEntry(entry)).toBe(true)
+  expect(pool.pageHasUncertain(uncertainPage)).toBe(true)
+  pool.releaseWarm(uncertainPage)
+  expect(pool.isWarm(uncertainPage)).toBe(false)
+  expect(await pool.retire(entry)).toBe(false)
+  expect(uncertainPage.isClosed()).toBe(false)
+})
+
+test("saturated uncertainty still serves exact completed caches but blocks continuations", async () => {
+  const pool = new ConversationPool({ maximum: 2, sharedPage: true })
+  await completed(pool, "host-session")
+  for (let i = 0; i < 1025; i++)
+    pool.markUncertain(messageKeys([{ role: "user", content: `overflow ${i}` }]))
+  expect(pool.find(identity(first, "host-session")).cached).toBe(true)
+  expect(() => pool.find(identity(follow, "host-session"))).toThrow("BROWSER_SESSION_CAPACITY")
+  expect(() => pool.find(identity([{ role: "user", content: "new" }], "other-session"))).toThrow("BROWSER_SESSION_CAPACITY")
 })

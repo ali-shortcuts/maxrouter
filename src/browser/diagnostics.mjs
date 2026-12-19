@@ -21,7 +21,7 @@ export const DIAGNOSTICS_MAX_ENTRIES = 50
 // that names an exhaustion wedge — a probe queued behind a challenge
 // gate or a full lane never reaches a page, so it has no structural
 // snapshot. Numeric counts only, fixed keys; anything else dropped.
-const STATE_KEYS = ["laneActive", "laneWaiters", "gatePages", "entries", "warmPages", "uncertain", "pages", "queueDepth"]
+const STATE_KEYS = ["laneActive", "laneWaiters", "gatePages", "entries", "warmPages", "uncertain", "guardSaturated", "pages", "queueDepth"]
 export function sanitizedStateCounts(state) {
   if (!state || typeof state !== "object") return null
   const counts = {}

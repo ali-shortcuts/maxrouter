@@ -43,7 +43,7 @@ no log file means no such failure has been recorded yet.
   (`left`/`right`/`center`/`above`/`below`).
 - Runtime state counts: active/waiting probe-lane slots, challenge
   gate pages, conversation entries, warm probe tabs, uncertain
-  turns, open tabs, serial queue depth. Numbers only.
+  turns, the `guardSaturated` fail-closed flag, open tabs, serial queue depth. Numbers only.
 
 A compact form also rides the host error banner, for example:
 
@@ -63,11 +63,11 @@ failure instead rides the banner as, for example:
 
 ```text
 BROWSER_CAPTCHA_REQUIRED: stage probe-lane-wait challenge-waiting
-state=lane4/2,gate1,entries8,warm4,uncertain1,pages5
+state=lane4/2,gate1,entries8,warm4,uncertain1,guardSaturated0,pages5
 ```
 
 That reads as: four probe slots busy, two probes queued, one tab
-waiting on a human-solved challenge — solve it in the open plugin
+waiting on a human-solved challenge. `guardSaturated0` means the replay guard is still accepting new safety records — solve it in the open plugin
 browser window and the queued probes dispatch; nothing is solved or
 bypassed automatically.
 

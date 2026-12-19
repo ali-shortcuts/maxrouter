@@ -82,6 +82,10 @@ For Gemma/Duck.ai, keyed/agent/continuation turns stay serial on their conversat
 
 For other sites, defaults are eight managed conversation tabs plus one catalogue tab per profile, 20-minute idle expiry, 1024 remembered scopes. The profile queue bounds/sweeps activity. Metadata and the last response are memory-only; process restart does not resume website threads. Closing a tab does not delete server history.
 
+## Uncertain-turn guard capacity
+
+The runtime keeps at most 1024 detailed uncertain-turn fingerprints per site/account so it can reconcile a late answer against the originating tab. Unlike the best-effort closed-request cache, these safety records are never FIFO-evicted. If the bound is reached, the pool enters a fail-closed saturated state: existing exact cached answers remain readable, but new website sends and continuations are refused with `BROWSER_SESSION_CAPACITY` until the host/plugin restarts. An overflow entry is quarantined so its page is not warmed, evicted or silently reused. This deliberately prefers a temporary loss of availability over replaying a message that may already have reached the site. The saturation state is reported as a numeric `guardSaturated` diagnostic only; no transcript or request key is logged.
+
 ## Cancellation and agents with tools
 
 Cancellation refuses uncertain replay. For Gemma/Duck.ai a user cancel leaves the connected tab and any already-started website generation untouched; a host per-probe timeout landing after fill still dispatches a keyless fresh-start probe once and observes/records completion, while continuations never dispatch after abort. Independent probes on their own tabs neither clear nor replay another tab's generation. For other sites cancellation closes the request tab. It cannot guarantee server-side generation/billing already started is cancelled. Host retries must also be disabled; the plugin sets retry count zero on its local compatibility path.

@@ -6,6 +6,8 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+- Harden uncertain-turn replay protection: retain all 1024 detailed fingerprints without FIFO eviction, quarantine overflow evidence, and fail closed before further website dispatches when the guard reaches capacity. Exact completed caches remain readable; the saturated pool requires a host/plugin restart. Add regression tests and a sanitized saturation diagnostic.
+
 ## [0.1.16] - 2026-12-19
 
 - Add an experimental OpenCode 2.x provider tool bridge: site models can request one host-provided OpenAI-compatible function at a time using a strict text marker, and the adapter returns a standard assistant `tool_calls` response. OpenCode remains the only executor of local file/search/edit/shell tools and applies its own validation and permissions. Tool results are correlated to the pending call and framed as untrusted data. This is not native website function calling, does not support parallel calls, and is not yet verified in an installed OpenCode coding session.

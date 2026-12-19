@@ -977,6 +977,7 @@ export class BrowserRuntime {
       entries: pool?.entries.size || 0,
       warmPages: pool?.warmPages.size || 0,
       uncertain: pool?.uncertain.size || 0,
+      guardSaturated: pool?.uncertainSaturated ? 1 : 0,
       pages: context ? context.pages().filter((page) => !page.isClosed()).length : 0,
       queueDepth: this.queueDepths.get(profile) || 0
     }
@@ -987,7 +988,7 @@ export class BrowserRuntime {
     try { state = this.stateCounts(profile) } catch { return error }
     Object.defineProperties(error, {
       snifferState: { value: state, configurable: true },
-      stateDetail: { value: `state=lane${state.laneActive}/${state.laneWaiters},gate${state.gatePages},entries${state.entries},warm${state.warmPages},uncertain${state.uncertain},pages${state.pages}`, configurable: true }
+      stateDetail: { value: `state=lane${state.laneActive}/${state.laneWaiters},gate${state.gatePages},entries${state.entries},warm${state.warmPages},uncertain${state.uncertain},guardSaturated${state.guardSaturated},pages${state.pages}`, configurable: true }
     })
     return error
   }
@@ -1286,7 +1287,7 @@ export class BrowserRuntime {
               // TURN_UNCERTAIN and closed the owner's probe tab.
               pool.markUncertain(keys, { agent: identity.agent, entry, model: identity.model })
             } else {
-              pool.markUncertain(keys, { agent: identity.agent })
+              pool.markUncertain(keys, { agent: identity.agent, entry })
               await pool.retire(entry)
             }
           } else if (entry.answers === 0) {
