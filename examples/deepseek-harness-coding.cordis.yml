@@ -2,6 +2,8 @@
 # Merge into the active DSH profile's cordis.yml. Preserve its existing core
 # agent loop, LLM, session persistence, UI and permission-answerer plugins.
 # Replace both C:/path/... values with the same real workspace directory.
+# The DSH process must also inherit the same private MULTIVERSE_CONFIG_DIR
+# used by the Multiverse connect command; do not put cookies/tokens in YAML.
 #
 # Local DSH tools do the actual project work:
 # read/write/edit/apply_patch, glob/grep, PowerShell, jobs/polling, todos,
