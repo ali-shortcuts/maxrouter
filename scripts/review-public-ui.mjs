@@ -82,7 +82,7 @@ export async function reviewArenaSurfaces(browser, site) {
             row.status = "public-surface-controls-collected-not-chat-verified"
             row.controls = await page.locator('button, a, input, textarea, select, label, option, [contenteditable="true"], [role="menuitemradio"], [role="option"], [role="dialog"]').evaluateAll(publicControlMetadata)
             row.surfacePickers = await reviewArenaSurfaceMenus(page, site.id)
-            row.modelPicker = await reviewModelPicker(page, site.id)
+            row.modelPicker = row.surfacePickers?.model
             row.privacyNoticeVisible = await page.locator("body").evaluate((body) =>
               /your conversations and certain other personal information will be disclosed/i.test((body.innerText || "").slice(0, 8000)))
             row.promptEntered = false
