@@ -24,29 +24,76 @@ export const ARENA_VIEWS = Object.freeze({
 export const ARENA_MENU_SELECTOR = '[role="dialog"], [role="listbox"], [role="menu"]'
 export const ARENA_OPTION_SELECTOR = '[role="option"], [role="menuitem"], [role="menuitemradio"], [role="radio"], button, option'
 
-export function safeArenaLabel(value) {
+function normalizeArenaLabel(value) {
   if (typeof value !== "string") return null
-  const text = value.replace(/\\s+/g, " ").trim()
-  if (!text || text.length > 500) return null
-  const safe = text
-    .replace(/https?:\\/\\/\\S+|[\\w.+-]+@[\\w.-]+\\.[a-z]{2,}|[a-f0-9]{8}-[a-f0-9-]{27,}|[a-f0-9]{32,}/gi, "[redacted]")
-    .slice(0, 160)
-  return safe || null
+  let normalized = ""
+  let previousSpace = true
+  for (const character of value) {
+    const code = character.codePointAt(0)
+    const whitespace = code <= 32 || code === 160
+    if (whitespace) {
+      if (!previousSpace) normalized += " "
+      previousSpace = true
+    } else {
+      normalized += character
+      previousSpace = false
+    }
+  }
+  return normalized.trim()
+}
+
+function safeArenaToken(token) {
+  if (!token) return false
+  if (token.includes("://") || token.includes("@")) return false
+  const hex = token.replaceAll("-", "")
+  return hex.length >= 24 && [...hex].every((character) => "0123456789abcdefABCDEF".includes(character))
+}
+
+export function safeArenaLabel(value) {
+  const normalized = normalizeArenaLabel(value)
+  if (!normalized || normalized.length > 500) return null
+  const tokens = normalized.split(" ").map((token) => safeArenaToken(token) ? "[redacted]" : token)
+  return tokens.join(" ").slice(0, 160) || null
 }
 
 export function arenaMenuMetadata(containers) {
-  const clean = (value) => {
+  // This function is serialized into the page context by Playwright; keep all
+  // constants and helpers local so no Node/module closure is required there.
+  const optionSelector = '[role="option"], [role="menuitem"], [role="menuitemradio"], [role="radio"], button, option'
+  const normalize = (value) => {
     if (typeof value !== "string") return null
-    const text = value.replace(/\\s+/g, " ").trim()
+    let text = ""
+    let previousSpace = true
+    for (const character of value) {
+      const code = character.codePointAt(0)
+      const whitespace = code <= 32 || code === 160
+      if (whitespace) {
+        if (!previousSpace) text += " "
+        previousSpace = true
+      } else {
+        text += character
+        previousSpace = false
+      }
+    }
+    return text.trim()
+  }
+  const clean = (value) => {
+    const text = normalize(value)
     if (!text || text.length > 500) return null
-    return text.replace(/https?:\\/\\/\\S+|[\\w.+-]+@[\\w.-]+\\.[a-z]{2,}|[a-f0-9]{8}-[a-f0-9-]{27,}|[a-f0-9]{32,}/gi, "[redacted]").slice(0, 160) || null
+    if (text.includes("://") || text.includes("@")) return "[redacted]"
+    const parts = text.split(" ").map((token) => {
+      const hex = token.replaceAll("-", "")
+      return hex.length >= 24 && [...hex].every((character) => "0123456789abcdefABCDEF".includes(character))
+        ? "[redacted]" : token
+    })
+    return parts.join(" ").slice(0, 160) || null
   }
   const visible = (node) => !!node.getClientRects?.().length && node.getAttribute("aria-hidden") !== "true"
   const disabled = (node) => !!node.disabled || !!node.matches?.(":disabled") || node.getAttribute("aria-disabled") === "true"
   const containersOut = []
   for (const container of containers.slice(0, 40)) {
     if (!visible(container)) continue
-    const controls = [...container.querySelectorAll(ARENA_OPTION_SELECTOR)].slice(0, 250)
+    const controls = [...container.querySelectorAll(optionSelector)].slice(0, 250)
     const raw = controls.filter(visible).map((node) => {
       const role = node.getAttribute("role")
       const aria = clean(node.getAttribute("aria-label"))
@@ -54,7 +101,6 @@ export function arenaMenuMetadata(containers) {
       const text = clean(node.textContent)
       const label = aria || text || title
       return {
-        node,
         label,
         role: ["option", "menuitem", "menuitemradio", "radio", "button"].includes(role) ? role
           : node.tagName === "OPTION" ? "option" : node.tagName === "BUTTON" ? "button" : null,
@@ -71,13 +117,13 @@ export function arenaMenuMetadata(containers) {
     let kind = null
     if (hasModelMarker || /model|suggestions/i.test(accessible || "")) kind = "model"
     else if (labels.some((label) => label.startsWith("chat")) && labels.some((label) => label.startsWith("agent"))) kind = "mode"
-    else if (labels.some((label) => /^(image|web search|code|text|auto|video)(?:\\b|[a-z])/i.test(label))) kind = "modality"
+    else if (labels.some((label) => ["image", "web search", "code", "text", "auto", "video"].some((prefix) => label.startsWith(prefix))) kind = "modality"
     if (!kind) continue
     const options = raw.filter((row) => {
       if (kind === "model") return row.hasModelMarker || row.role === "option"
       if (kind === "mode") return row.role === "option" || row.role === "menuitem" || row.role === "button"
       return row.role === "button" || row.role === "option" || row.role === "menuitem"
-    }).slice(0, 120).map(({ node, hasModelMarker: _marker, ...row }) => row)
+    }).slice(0, 120).map(({ hasModelMarker: _marker, ...row }) => row)
     if (!options.length) continue
     containersOut.push({
       kind,
@@ -90,7 +136,6 @@ export function arenaMenuMetadata(containers) {
   }
   return containersOut
 }
-
 export function arenaViewForUrl(url) {
   let pathname
   try { pathname = new URL(url).pathname } catch { return "other" }

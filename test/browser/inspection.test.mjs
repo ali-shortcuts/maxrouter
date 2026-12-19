@@ -127,7 +127,7 @@ test("Arena menu inspector captures only visible Mode, Modality and Model labels
     getClientRects: () => [{}],
     matches: () => false,
     querySelectorAll: (selector) => {
-      if (selector.includes("role=\\"option\\"")) return children.filter((x) => x.getAttribute("role") === "option" || x.getAttribute("role") === "menuitem")
+      if (selector.includes('role="option"')) return children.filter((x) => x.getAttribute("role") === "option" || x.getAttribute("role") === "menuitem")
       if (selector === '[role="option"], [role="menuitem"], [role="menuitemradio"], [role="radio"], button, option') return children
       return children
     }
