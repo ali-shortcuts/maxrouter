@@ -122,12 +122,6 @@ export function unsupportedControls(options: GenerateOptions): string[] {
   return unsupported
 }
 
-/** Exact-model metadata: the website UI accepts text only, so DSH must project images before dispatch. */
-export function resolvedModelInfo(provider: string, model: string): LlmResolvedModelInfo {
-  siteForProvider(provider)
-  return { provider, id: model, name: model, inputModalities: ["text"] as const }
-}
-
 /** Reject unsupported or duplicated DSH route configuration during plugin setup. */
 export function validateProviderRoutes(providers: string[]): void {
   if (!Array.isArray(providers) || providers.length === 0 || new Set(providers).size !== providers.length) {

@@ -38,9 +38,14 @@ export class MultiverseBrowserAdapter extends LlmAdapter {
   }
 
   async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
-    const site = siteForProvider(provider)
-    const listed = await this.harness.models({ site }, signal)
-    return resolvedModelFromCatalog(provider, model, listed.models)
+    try {
+      const site = siteForProvider(provider)
+      const listed = await this.harness.models({ site }, signal)
+      return resolvedModelFromCatalog(provider, model, listed.models)
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason ?? error
+      throw failureOf(error)
+    }
   }
 
   async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
