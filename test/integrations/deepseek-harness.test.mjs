@@ -1,5 +1,8 @@
 import { test, expect } from "bun:test"
+import { readFileSync } from "node:fs"
 import { browserChatRequest, resultKind, siteForProvider } from "../../integrations/deepseek-harness/bridge.ts"
+
+const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8")
 
 const base = {
   provider: "multiverse-gemma",
