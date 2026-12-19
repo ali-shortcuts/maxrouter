@@ -68,3 +68,14 @@ Focused run **50466698271** opened only Arena's home plus Direct, Text Direct, S
 The Arena-only job **155720019177** completed successfully on commit `f9fbe747e6a9e46bdeb6316408d37a58d240f734`. Direct, Text Direct, Side-by-Side, Agent and Code returned HTTP 200. It captured 22 visible Model labels in Direct/Text Direct/Side-by-Side and 19 in Code. Mode exposed Chat/Agent; Modality was view-specific (five options on Direct/Text Direct/Side-by-Side; Code additionally showed Video; Agent had no separate Modality picker). No enabled individual Model selector appeared in Agent in this run. The exact names and previous 32-option snapshot variation are recorded in [ARENA-PUBLIC-CATALOGUE.md](ARENA-PUBLIC-CATALOGUE.md).
 
 The review remained anonymous and read-only. No model was selected and no message was sent; `liveChatVerified=false` remains for every site.
+
+
+## 2026-12-19 bounded guest and Arena follow-up
+
+Run **50480538915** was separately opted in; all dispatches below used fresh anonymous contexts and no retries:
+
+- Guest DOM job **155761509848**: Duck.ai dispatched one harmless `OK` prompt but Stop remained active and no exact reply was confirmed within the 45-second observation bound; the turn was not repeated. Gemma dispatched one harmless `OK` prompt and the exact reply was observed with Stop inactive; a Login button remained visible. This is a one-turn DOM observation, not installed-host acceptance.
+- Arena read-only job **155761509955**: all five previously allowed pages returned HTTP 200. Text Direct/Side-by-Side exposed 22-choice Model menus; Code exposed 19; Agent's Model control was disabled; Direct exposed no visible picker controls in that capture. No prompt, model selection or Send occurred. Full per-surface details are in [ARENA-PUBLIC-CATALOGUE.md](ARENA-PUBLIC-CATALOGUE.md).
+- The separate public-page/G4F guest review was still running when this note was written; no G4F result is claimed here.
+
+None of these narrow observations changes any site's `liveChatVerified` flag. The uncertain Duck.ai request must not be replayed.
