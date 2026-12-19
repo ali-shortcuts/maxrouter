@@ -1,6 +1,6 @@
-# DeepSeek Harness integration — browser sites as MCP tools
+# DeepSeek Harness integration — native provider and MCP modes
 
-This integration uses DeepSeek Harness's **native MCP client** to expose Multiverse's local browser operations as tools. It does not add an upstream API, proxy or HTTP listener.
+This integration supports two separate DSH paths: an experimental native `LlmAdapter` that can make a mapped website model the primary model, and the official DSH MCP client that exposes Multiverse browser operations as companion tools. Both reuse the same local browser runtime; neither adds an upstream API, proxy or HTTP listener.
 
 There are two distinct ways to use a website model with an agent:
 
@@ -13,10 +13,10 @@ The configuration below follows DSH's official [`dsh-mcp-client` package guide](
 
 - Windows 10/11, Node.js 20+, a local graphical desktop and installed Chrome or Edge. These are the current browser-runtime requirements of this repository.
 - The Multiverse repository installed at a stable path with its npm dependencies installed.
-- A DSH build/profile that includes `@deepseek-ai/dsh-mcp-client`.
+- A DSH installation with its core `@deepseek-ai/dsh-llm`, `@deepseek-ai/cordis`, `@deepseek-ai/dsh-brand` and `@deepseek-ai/schemastery` packages; `@deepseek-ai/dsh-mcp-client` is needed only for MCP companion mode.
 - A private local configuration directory shared by the connection command and the DSH MCP process.
 
-The browser must be available to the same logged-in desktop user that runs the MCP process. Do not run the login step in a remote/headless preview.
+The browser must be available to the same logged-in desktop user that runs DSH or its MCP process. Do not run the login step in a remote/headless preview.
 
 ## 1. Install Multiverse
 
@@ -32,7 +32,7 @@ The MCP executable is `bin/multiverse-mcp.mjs`. It uses Node.js stdio; it does n
 
 ## 2. Authorize a site outside the agent tool loop
 
-Choose one private config folder and use exactly the same path for both commands. For example:
+Choose one private config folder and use exactly the same path for the connection command and the DSH process. For example:
 
 ```powershell
 $env:MULTIVERSE_CONFIG_DIR = 'C:\Users\<you>\AppData\Local\multiverse-config'
@@ -41,7 +41,7 @@ node 'C:\path\to\opencode-multiverse-auth\bin\opencode-multiverse-auth.mjs' conn
 
 Complete the website flow in the visible isolated browser and confirm the session/model list. Duck.ai and Gemma offer guest access; other sites may require you to sign in manually where the site permits it.
 
-A successful connection saves a local profile reference in `connections.json` beside `browser.json`. The reference is not an API key. Keep the directory private; it controls access to local browser profiles. Do not place cookies, passwords or tokens in `cordis.yml`.
+A successful connection saves a local profile reference in `connections.json` beside `browser.json`. The reference is not an API key. Keep the directory private; it controls access to local browser profiles. Do not place cookies, passwords or tokens in `cordis.yml`. The native provider plugin reads this file in the DSH process itself: its environment must contain the same `MULTIVERSE_CONFIG_DIR`. Setting the variable only for the one-time connection command is not enough when DSH is launched by another process.
 
 Only Duck.ai and Gemma currently pass the offline chat-map check. The other five sites fail closed until a reviewed map exists; authorization cannot create missing selectors or bypass CAPTCHA/rate-limit gates. See [READINESS](READINESS.md).
 
@@ -131,7 +131,7 @@ The adapter is shipped at integrations/deepseek-harness/index.ts. DSH's local Ty
       - multiverse-gemma
 ~~~
 
-The adapter imports the DSH LLM, brand, Cordis and Schemastery packages from the active DSH installation, plus opencode-multiverse-auth/harness from the installed Multiverse package. It is not a stand-alone LLM API server and creates no HTTP listener.
+The adapter imports the DSH LLM, brand, Cordis and Schemastery packages from the active DSH installation, plus `opencode-multiverse-auth/harness` from the installed Multiverse package. The plugin path must be absolute (the DSH loader does not resolve it relative to `cordis.yml`). Ensure the DSH process inherits the same `MULTIVERSE_CONFIG_DIR` used when authorizing the site. It is not a stand-alone LLM API server and creates no HTTP listener.
 
 ### 2. Authorize and discover
 

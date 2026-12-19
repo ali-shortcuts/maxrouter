@@ -149,3 +149,11 @@ test("DSH message projection never interprets ordinary assistant text as a tool 
   })
   expect(request.messages.at(-1)).toEqual({ role: "assistant", content })
 })
+
+
+test("DSH provider instructions require the DSH process to share the saved connection directory", () => {
+  const guide = read("docs/INSTALL-DEEPSEEK-HARNESS.md")
+  expect(guide).toContain("same `MULTIVERSE_CONFIG_DIR`")
+  expect(guide).toContain("reads this file in the DSH process itself")
+  expect(guide).toContain("launch your normal DSH command from here")
+})
