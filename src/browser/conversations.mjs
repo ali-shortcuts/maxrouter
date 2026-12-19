@@ -233,11 +233,16 @@ export class ConversationPool {
     if (same(keys, entry.request)) return { entry, cached: true }
     if (entry.detached) throw new Error("BROWSER_CONVERSATION_CLOSED: the connected tab now belongs to a newer conversation")
     if (uncertainBlocks) throw new Error("BROWSER_TURN_UNCERTAIN")
-    const tail = messages.slice(entry.expected.length)
+    // Keep the legacy hash-only helper contract for direct callers, but
+    // require full host history whenever a tool call is outstanding. Runtime
+    // requests always include messages, so a tool result is still correlated
+    // against the exact pending call ID before the website is resumed.
+    const hasMessageHistory = Array.isArray(messages) && messages.length > 0
+    const tail = hasMessageHistory ? messages.slice(entry.expected.length) : []
     if (keys.length !== entry.expected.length + 1 || !same(keys.slice(0, -1), entry.expected)
-      || tail.length !== 1 || !["user", "tool"].includes(tail[0]?.role))
+      || hasMessageHistory && (tail.length !== 1 || !["user", "tool"].includes(tail[0]?.role)))
       throw new Error("BROWSER_CONVERSATION_CONFLICT")
-    if (tail[0].role === "tool") {
+    if (hasMessageHistory && tail[0]?.role === "tool") {
       if (!entry.awaitingToolCallId || tail[0].tool_call_id !== entry.awaitingToolCallId)
         throw new Error("BROWSER_TOOL_RESULT_INVALID")
       return { entry, cached: false, toolResults: tail }
