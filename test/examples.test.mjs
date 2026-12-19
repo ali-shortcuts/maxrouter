@@ -193,11 +193,28 @@ test("Arena public UI snapshot records the 2026-12-19 labels without promoting t
   expect(read("README.md")).toContain("docs/ARENA-PUBLIC-CATALOGUE.md")
 })
 
-test("DSH readiness describes the core text projection and unsupported controls accurately", () => {
+test("DSH readiness describes the seven routes, local coding boundary and unsupported controls accurately", () => {
   const readiness = read("docs/READINESS.md")
+  expect(readiness).toContain("registers seven allowlisted routes")
+  expect(readiness).toContain("only Duck.ai and Gemma currently pass the offline chat-map gate")
+  expect(readiness).toContain("examples/deepseek-harness-coding.cordis.yml")
+  expect(readiness).toContain("No installed DSH process has yet loaded or exercised the plugin")
   expect(readiness).toContain("projects files to read-only path-handle text")
   expect(readiness).toContain("images to text placeholders")
   expect(readiness).not.toContain("rejects image/file content")
+
+  const coding = read("examples/deepseek-harness-coding.cordis.yml")
+  expect(coding).toContain("Choose the actual project folder as the DSH Session's initial working")
+  expect(coding).toContain("workflowEngine: true")
+  expect(coding).toContain("maxDepth: 2")
+  expect(coding).toContain("dsh-spill-local")
+  expect(coding).not.toContain("defaultDirectory:")
+
+  const guide = read("docs/INSTALL-DEEPSEEK-HARNESS.md")
+  expect(guide).toContain("does not have a `defaultDirectory` Cordis option")
+  expect(guide).toContain("The DSH Session's initial working directory is authoritative")
+  expect(guide).toContain("requires an approval answerer/UI")
+
   const testing = read("docs/TESTING.md")
   expect(testing).toContain("not a compilation against an installed DSH package set")
   expect(testing).toContain("UNSUPPORTED_OPTION")
