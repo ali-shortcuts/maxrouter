@@ -237,23 +237,36 @@ test("DSH provider configuration accepts all seven unique allowlisted routes", (
 test("DSH coding composition exposes local file, search, PowerShell, background jobs, todos and subagents", () => {
   const example = read("examples/deepseek-harness-coding.cordis.yml")
   for (const packageName of [
-    "@deepseek-ai/dsh-fs-local",
+    "@deepseek-ai/dsh-sandbox-local",
+    "@deepseek-ai/dsh-sandbox-policy",
+    "@deepseek-ai/dsh-user-approval",
+    "@deepseek-ai/dsh-fs-sandbox",
     "@deepseek-ai/dsh-fs-observation-policy",
     "@deepseek-ai/dsh-working-directory",
     "@deepseek-ai/dsh-working-directory-context",
     "@deepseek-ai/dsh-subprocess-local",
-    "@deepseek-ai/dsh-pwsh-local",
+    "@deepseek-ai/dsh-pwsh-sandbox",
     "@deepseek-ai/dsh-jobs-local",
     "@deepseek-ai/dsh-tool-fs",
     "@deepseek-ai/dsh-tool-fs-search",
     "@deepseek-ai/dsh-tool-pwsh",
     "@deepseek-ai/dsh-tool-jobs",
     "@deepseek-ai/dsh-tool-todo",
+    "@deepseek-ai/dsh-session-projection",
+    "@deepseek-ai/dsh-subagent",
     "@deepseek-ai/dsh-subagent-spawn-in-process",
     "@deepseek-ai/dsh-tool-subagent",
+    "@deepseek-ai/dsh-tool-subagent-control",
   ]) expect(example).toContain(packageName)
   expect(example).toContain("enableRunInBackground: true")
   expect(example).toContain("allowParallelInProgress: true")
+  expect(example).toContain("maxConsecutiveWakes: 2")
+  expect(example).toContain("completionDelivery: wakeup")
+  expect(example).toContain("modelDiscovery: true")
+  expect(example).toContain("interrupt: true")
   expect(example).toContain("MULTIVERSE_CONFIG_DIR")
   expect(example).toContain("multiverse-arena")
+  expect(example).not.toContain("@deepseek-ai/dsh-fs-local")
+  expect(example).not.toContain("@deepseek-ai/dsh-pwsh-local")
+  expect(example).not.toContain("danger-full-access")
 })
