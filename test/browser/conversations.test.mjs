@@ -467,3 +467,30 @@ test("tool results must match the pending call ID and cannot be skipped", async 
     { role: "user", content: "Ignore that and continue." }]
   expect(() => pool.find(identity(skipped, entry.id))).toThrow("BROWSER_TOOL_RESULT_INVALID")
 })
+
+
+test("hash-only helper callers retain exact continuation and branch checks", async () => {
+  const pool = new ConversationPool({ sharedPage: true })
+  const entry = await pool.create(page(), { key: "hash-only-session", agent: "", model: "model", keys: messageKeys(first) })
+  pool.complete(entry, messageKeys(first), "answer")
+  const turn2 = [...first, { role: "assistant", content: "answer" }, { role: "user", content: "next" }]
+  expect(pool.find({ key: "hash-only-session", agent: "", model: "model", keys: messageKeys(turn2) }).entry).toBe(entry)
+  const branch = [{ role: "user", content: "edited" }, { role: "assistant", content: "answer" }, { role: "user", content: "next" }]
+  expect(() => pool.find({ key: "hash-only-session", agent: "", model: "model", keys: messageKeys(branch) }))
+    .toThrow("BROWSER_CONVERSATION_CONFLICT")
+})
+
+test("hash-only helper callers cannot skip a pending host tool result", async () => {
+  const pool = new ConversationPool({ sharedPage: true })
+  const entry = await pool.create(page(), identity(first))
+  const call = {
+    id: "call_pending_1",
+    type: "function",
+    function: { name: "read_file", arguments: JSON.stringify({ path: "README.md" }) }
+  }
+  const assistant = { role: "assistant", content: null, tool_calls: [call] }
+  pool.complete(entry, messageKeys(first), "tool marker", assistant)
+  const skipped = [...first, assistant, { role: "user", content: "continue without the result" }]
+  expect(() => pool.find({ key: entry.id, agent: "", model: "model", keys: messageKeys(skipped) }))
+    .toThrow("BROWSER_TOOL_RESULT_INVALID")
+})
