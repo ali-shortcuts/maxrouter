@@ -63,7 +63,7 @@ test("Arena public surfaces inspect observed Mode, Modality and up to two Model 
   expect(result.model.status).toBe("reviewed-read-only")
   expect(result.model.triggerCount).toBe(2)
   expect(result.model.pickers).toHaveLength(2)
-  expect(events.filter((event) => event.startsWith("click:")).toHaveLength(4))
+  expect(events.filter((event) => event.startsWith("click:")).length).toBe(4)
   expect(events.filter((event) => event === "key:Escape")).toHaveLength(4)
   expect(await reviewArenaSurfaceMenus(page, "gemma")).toEqual({ status: "not-reviewed" })
 })
