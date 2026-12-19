@@ -79,3 +79,8 @@ Run **50480538915** was separately opted in; all dispatches below used fresh ano
 - The separate public browser review (job 155761510048) ended cancelled before reaching the G4F guest-message step. Its artifact shows G4F's public DOM only (`promptEntered`/`sendAttempted` were absent); no G4F prompt was sent and no G4F chat result is claimed.
 
 None of these narrow observations changes any site's `liveChatVerified` flag. The uncertain Duck.ai request must not be replayed.
+
+
+## 2026-12-19 latest G4F pre-dispatch gate (run 50481173035)
+
+The public browser review job **155763413766** loaded G4F's same-origin page (HTTP 200). Its separately opted-in guest-chat step stopped at `BROWSER_MAPPING_REQUIRED` before dispatch: the native chat-model selector had one placeholder and **zero enabled values**; the provider selector had 88 entries, 40 enabled. The result recorded `guestChat.submitted=false` and `guestChat.completed=false`. No prompt was entered for submission, no Send occurred, and no G4F response was observed. The provider selector is not the model catalogue. This updates the earlier cancelled-review note: that older run ended before its guest step, while this newer run did execute the gate check but still sent no message. No uncertain turn was replayed, and this evidence does not change any `liveChatVerified` flag.

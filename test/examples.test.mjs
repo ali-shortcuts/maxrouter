@@ -250,3 +250,21 @@ test("DSH adapter validates its provider list before constructing browser resour
   const bridge = read("integrations/deepseek-harness/bridge.ts")
   expect(bridge).toContain("BROWSER_PROVIDER_CONFIG_INVALID")
 })
+
+
+test("v0.1.16 release metadata is aligned and latest G4F evidence stays fail-closed", () => {
+  const pkg = JSON.parse(read("package.json"))
+  const lock = JSON.parse(read("package-lock.json"))
+  expect(pkg.version).toBe("0.1.16")
+  expect(lock.version).toBe(pkg.version)
+  expect(lock.packages[""].version).toBe(pkg.version)
+  expect(read("README.md")).toContain("Current version: 0.1.16")
+  expect(read("CHANGELOG.md")).toContain("## [0.1.16] - 2026-12-19")
+
+  const readiness = read("docs/READINESS.md")
+  expect(readiness).toContain("50481173035")
+  expect(readiness).toContain("BROWSER_MAPPING_REQUIRED")
+  expect(readiness).toContain("zero enabled model values")
+  expect(readiness).toContain("guestChat.submitted=false")
+  expect(readiness).toContain("No G4F message was sent")
+})

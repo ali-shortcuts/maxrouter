@@ -1,6 +1,6 @@
 # Multiverse Auth — seven-site browser bridge for Magpie / OpenCode
 
-**Current version: 0.1.15** · Browser-only · No API keys · No direct-HTTP fallback
+**Current version: 0.1.16** · Browser-only · No API keys · No direct-HTTP fallback
 
 Multiverse Auth connects Magpie / OpenCode to seven AI chat websites through a
 **visible local browser window**. Every model list, message and answer goes
