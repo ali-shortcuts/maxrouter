@@ -213,7 +213,7 @@ test("DSH readiness describes the seven routes, local coding boundary and unsupp
   const guide = read("docs/INSTALL-DEEPSEEK-HARNESS.md")
   expect(guide).toContain("does not have a `defaultDirectory` Cordis option")
   expect(guide).toContain("The DSH Session's initial working directory is authoritative")
-  expect(guide).toContain("requires an approval answerer/UI")
+  expect(guide).toContain("must have an approval answerer/UI")
 
   const testing = read("docs/TESTING.md")
   expect(testing).toContain("not a compilation against an installed DSH package set")
