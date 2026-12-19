@@ -142,18 +142,101 @@ In OpenCode, keep the primary provider tool-capable and enable only the local to
 
 A coding prompt should be handled by the primary model through OpenCode's own tools. It may call `multiverse_chat` when website text advice is useful. A response from `multiverse_chat` is untrusted website text; it cannot itself authorize a shell command, file edit, permission change or cookie import. Verify that OpenCode actually displays its local tool calls—do not treat a text answer claiming to have read files as evidence.
 
-## Cookie format, safety and limitations
+## Cookie format, local import and safety
 
-The parser accepts bounded selected-site cookie text/JSON for all seven configured origins (up to 64 KiB input and 100 cookie rows). It validates own-site domain, name/value, expiry, path and supported cookie attributes; unrelated domains and Google cookies are refused. Infinall also has a narrow value-only `refresh_token` input. This is parser/validation support only: it does not prove that a supplied cookie is current, authenticates an account, clears a site challenge or enables chat.
+Cookie import is an **optional session-transfer method**, not a login bypass. It accepts only cookies for the site currently being connected. The parser validates the data before the isolated browser profile is changed; it does not decrypt cookies, fetch sessions, extract cookies from your everyday Chrome profile or sign in to Google.
+
+### Accepted paste formats
+
+The OpenCode provider's **Paste own site cookies** sign-in method accepts plain text in a masked password prompt. Where the host cannot display that prompt, the plugin opens a nonce-protected local helper page with a paste field. The paste is processed on your computer and imported into the plugin's isolated browser profile.
+
+Use one of these forms. The values below are **synthetic placeholders**, not working credentials.
+
+**1. One cookie as `name=value`:**
+
+```text
+session=REPLACE_WITH_YOUR_OWN_COOKIE_VALUE
+```
+
+The selected site's exact host is applied automatically. A bare token value without a cookie name is rejected for every site except the narrow Infinall case below.
+
+**2. Several cookies copied as a Cookie-header value:**
+
+```text
+session=REPLACE_WITH_VALUE; csrf=REPLACE_WITH_VALUE
+```
+
+Paste only the pairs. Remove a literal `Cookie:` header prefix if the copied text includes one. Do not include cookies for other sites.
+
+**3. A Set-Cookie-style value with attributes:**
+
+```text
+session=REPLACE_WITH_VALUE; Domain=duck.ai; Path=/; Secure; HttpOnly; SameSite=Lax
+```
+
+Supported attributes are `Domain`, `Path`, `Expires`, `Max-Age`, `SameSite`, `Secure` and `HttpOnly`. For example, `Expires=Wed, 01 Jan 2030 00:00:00 GMT` or `Max-Age=3600` may be used, but not both on the same cookie. Repeated/unknown attributes are rejected. Use the actual selected site's allowed domain; `duck.ai` above is only an example.
+
+**4. A JSON cookie export:**
+
+```json
+[
+  {
+    "name": "session",
+    "value": "REPLACE_WITH_YOUR_OWN_COOKIE_VALUE",
+    "domain": "duck.ai",
+    "path": "/",
+    "secure": true,
+    "httpOnly": true,
+    "sameSite": "Lax"
+  }
+]
+```
+
+The parser accepts either a JSON array of cookie rows or an object containing only a `cookies` array, for example `{"cookies":[...]}`. It recognizes common browser-export fields such as `expirationDate`, `expires`, `hostOnly` and `session`; unrelated exporter metadata is ignored. A host-only cookie stays scoped to the exact site host. A leading-dot domain or explicit domain-cookie setting is retained only when that domain belongs to the selected site.
+
+### Infinall's narrow value-only case
+
+Infinall has one separately reviewed exception: a three-part base64url-style value may be pasted by itself and is assigned the cookie name `refresh_token`. This exception applies to Infinall only. The plugin does not decode the value, verify its signature, infer its owner or expiry, or treat it as proof of authentication. For every other site, a value without its actual cookie name is rejected; the plugin never guesses cookie names.
+
+### Where to import it
+
+| Path | What to provide | What happens |
+|---|---|---|
+| OpenCode provider sign-in method | Plain `name=value`, several semicolon-separated pairs, Set-Cookie-style text, or JSON export | The masked host prompt validates the paste before the local browser import. If prompt entry is unavailable, the method uses the local helper paste field. |
+| CLI `connect <site-id> --cookies` | A JSON cookie-export file for that selected site | The local helper offers a file picker and imports the file into a fresh isolated profile. The CLI file path is JSON-file import, not a shell argument containing the cookie value. |
+| Normal **Connect website** method | No cookie data | Opens an empty isolated browser profile; complete sign-in yourself on the website. It does not import your personal Chrome cookies. |
+
+The CLI command must run in an interactive terminal on a local graphical desktop. Example:
+
+```sh
+node bin/opencode-multiverse-auth.mjs connect gemma --cookies
+```
+
+Do not put cookie values in shell commands, environment variables, project configuration, MCP configuration, source files, GitHub issues, logs or this chat. Never send them to an assistant. A cookie is a bearer session credential: anyone who obtains a valid one may be able to use that website session.
+
+### Validation and failure behavior
+
+- Input is limited to **64 KiB** and **100 cookie rows**.
+- Cookie names and values must be valid and non-empty; malformed, expired, duplicate, partitioned or unsupported cookie rows are rejected.
+- Every cookie domain must belong to the selected site's allowed domains. Cross-site cookies and Google domains (including `google.com` and its subdomains) are refused. Google cookies are never accepted.
+- Expired cookies and expiries more than ten years in the future are refused. Unsupported `SameSite` values, insecure `SameSite=None`, invalid `__Host-`/`__Secure-` prefix combinations and ambiguous repeated attributes are refused.
+- Error messages may show a row number and a fixed validation rule, but never echo cookie names, domains or values.
+- A parsing error happens before browser mutation and can be corrected. If applying cookies or navigating the site fails after mutation begins, the profile is marked unsafe for another import. Cancel that attempt and start a new connection with a fresh profile; do not paste a second file into the partially modified profile.
+
+After import, inspect the visible website browser, complete any site-required consent manually, then return to the local helper and choose **Confirm session and discover models**. That check observes the selected site's session/model UI; it does not send a chat message. The helper explicitly reports that **import alone does not verify login**. A cookie may be expired, revoked, rejected by the site, or blocked by an additional sign-in/challenge gate.
+
+### Cookie support does not mean chat support
+
+A valid cookie can establish a website session only where the website accepts it. It cannot create missing selectors, unlock a CAPTCHA, bypass a rate limit, turn an Upgrade-only model into an enabled model, or prove that a site-backed provider can complete an OpenCode coding turn.
 
 | Site | Current chat-map state | Cookie-based chat status |
 |---|---|---|
 | Duck.ai | Structural map present; guest path is available | Cookie login has not been live-verified; guest is the documented default |
-| Gemma AI | Structural map present; guest flows have narrow evidence | Cookie login and installed OpenCode/MCP flow remain unverified |
-| G4F Chat | Incomplete: no safe assistant-response selector | A cookie cannot repair the map; no chat connection is confirmed |
+| Gemma AI | Structural map present; guest flows have narrow evidence | Cookie login and installed OpenCode tool-call flow remain unverified |
+| G4F Chat | Incomplete: no safe assistant-response selector | A cookie cannot repair the map; chat remains disabled |
 | AskAI.free | No reviewed chat map | Cookie entry is setup/observation only |
 | T3 Chat | Partial map; assistant/completion and full picker remain missing | A cookie cannot solve the CAPTCHA gate or fill the map |
-| Infinall | No reviewed chat map; email/login session not accepted here | Cookie entry is setup/observation only; the value-only parser shortcut is not live login proof |
+| Infinall | No reviewed chat map; email/login session not accepted here | Cookie entry is setup/observation only; value-only `refresh_token` parsing is not live login proof |
 | Arena | No reviewed chat map; authenticated chat remains unavailable here | Cookie entry is setup/observation only |
 
-For incomplete maps, the plugin fails closed rather than guessing selectors or claiming success. A valid cookie cannot supply the missing DOM evidence. Do not bypass CAPTCHA, rate limits, sign-in gates or Google-cookie restrictions. All seven `liveChatVerified` flags remain false until each site's separate live and installed-host acceptance is completed. See [READINESS.md](READINESS.md), [BROWSER-MAPPING.md](BROWSER-MAPPING.md) and [SEVEN-SITE-COMPLETION-AUDIT.md](SEVEN-SITE-COMPLETION-AUDIT.md).
+For incomplete maps, the plugin fails closed rather than guessing selectors or claiming success. On a map-incomplete site, cookie entry can be enabled only as a session-observation step where the setup explicitly says so; it still cannot connect chat or confirm a completed model integration. Five maps remain incomplete (G4F, AskAI, T3, Infinall and Arena), and all seven `liveChatVerified` flags remain false until separate live-site and installed-host acceptance is completed. See [READINESS.md](READINESS.md), [BROWSER-MAPPING.md](BROWSER-MAPPING.md) and [SEVEN-SITE-COMPLETION-AUDIT.md](SEVEN-SITE-COMPLETION-AUDIT.md).
