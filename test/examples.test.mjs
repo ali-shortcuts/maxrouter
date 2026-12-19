@@ -107,7 +107,7 @@ test("DeepSeek Harness example uses the official stdio MCP client without claimi
   expect(guide).toContain("mcp__multiverse__multiverse_chat")
   expect(guide).toContain("official [\`dsh-mcp-client\` package guide]")
   const hostMatrix = read("docs/HOSTS-AND-AGENTS.md")
-  expect(hostMatrix).toContain("Experimental native LlmAdapter routes")
+  expect(hostMatrix).toContain("Experimental native `LlmAdapter` routes")
   expect(hostMatrix).toContain("installed DSH session tested")
 })
 
