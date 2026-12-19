@@ -31,7 +31,7 @@ test("OpenCode provider plugin example uses the V2 plugin directory contract", (
   expect(jsonConfig).not.toBeNull()
   expect(JSON.parse(jsonConfig[1])).toEqual(config)
   expect(guide).toContain("Experimental host-tool bridge")
-  expect(guide).toContain("one sequential call per turn")
+  expect(guide).toContain("one sequential function call per turn")
   expect(guide).toContain("OpenCode executes the actual tool")
 })
 
