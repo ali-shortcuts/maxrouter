@@ -142,9 +142,105 @@ export function arenaViewForUrl(url) {
   return Object.entries(ARENA_VIEWS).find(([, path]) => path === pathname)?.[0] ?? "other"
 }
 
+/**
+ * Build an account-local inventory from manually opened, visible Arena menus.
+ * Only the latest capture for each surface contributes to the current union;
+ * older captures remain in history so changing catalogues are not conflated.
+ */
+export function arenaModelInventory(snapshots) {
+  const latest = new Map()
+  const history = []
+  for (const snapshot of Array.isArray(snapshots) ? snapshots : []) {
+    if (!snapshot || snapshot.site !== "arena" || !Object.hasOwn(ARENA_VIEWS, snapshot.view)) continue
+    const menus = Array.isArray(snapshot.menus) ? snapshot.menus : []
+    const optionsOf = (kind) => menus.filter((menu) => menu?.kind === kind).flatMap((menu) =>
+      (Array.isArray(menu.options) ? menu.options : []).slice(0, 120).flatMap((option) => {
+        const label = safeArenaLabel(option?.label)
+        if (!label) return []
+        return [{
+          label,
+          role: typeof option.role === "string" ? option.role : null,
+          disabled: option.disabled === true,
+          selected: option.selected === true
+        }]
+      }))
+    const modelPickers = menus.filter((menu) => menu?.kind === "model").slice(0, 8).map((menu, index) => ({
+      pickerIndex: index,
+      label: safeArenaLabel(menu.label),
+      optionCount: Number.isInteger(menu.optionCount) ? menu.optionCount : (Array.isArray(menu.options) ? menu.options.length : 0),
+      truncated: menu.truncated === true,
+      options: (Array.isArray(menu.options) ? menu.options : []).slice(0, 120).flatMap((option) => {
+        const label = safeArenaLabel(option?.label)
+        if (!label) return []
+        return [{
+          label,
+          role: typeof option.role === "string" ? option.role : null,
+          disabled: option.disabled === true,
+          selected: option.selected === true
+        }]
+      })
+    }))
+    const view = {
+      path: ARENA_VIEWS[snapshot.view],
+      capturedAt: typeof snapshot.capturedAt === "string" ? snapshot.capturedAt : null,
+      modeChoices: optionsOf("mode"),
+      modalityChoices: optionsOf("modality"),
+      modelPickerCount: modelPickers.length,
+      modelPickers,
+      status: modelPickers.length ? "model-picker-observed" : "no-model-picker-observed"
+    }
+    latest.set(snapshot.view, view)
+    history.push({
+      view: snapshot.view,
+      capturedAt: view.capturedAt,
+      modelPickerCount: view.modelPickerCount,
+      modelOptionCount: modelPickers.reduce((total, picker) => total + picker.options.length, 0)
+    })
+  }
+
+  const byView = {}
+  for (const [view, path] of Object.entries(ARENA_VIEWS)) {
+    byView[view] = latest.get(view) ?? {
+      path, capturedAt: null, modeChoices: [], modalityChoices: [],
+      modelPickerCount: 0, modelPickers: [], status: "not-captured"
+    }
+  }
+
+  const labels = new Map()
+  for (const [view, result] of Object.entries(byView)) {
+    for (const picker of result.modelPickers) for (const option of picker.options) {
+      const key = option.label.toLowerCase()
+      let row = labels.get(key)
+      if (!row) {
+        row = { label: option.label, views: [], enabledInObservedMenu: false, selectedInObservedMenu: false }
+        labels.set(key, row)
+      }
+      if (!row.views.includes(view)) row.views.push(view)
+      if (!option.disabled) row.enabledInObservedMenu = true
+      if (option.selected) row.selectedInObservedMenu = true
+    }
+  }
+
+  const latestUniqueModelLabels = [...labels.values()].sort((a, b) => a.label.localeCompare(b.label))
+  return {
+    format: "multiverse-arena-model-inventory-v1",
+    site: "arena",
+    generatedAt: new Date().toISOString(),
+    source: "visible-ui-menu-labels",
+    scope: "Latest capture per surface only. Labels are not backend IDs, entitlement guarantees or proof of chat readiness.",
+    capturedSurfaceCount: [...latest.keys()].length,
+    distinctModelLabelCount: latestUniqueModelLabels.length,
+    captureHistory: history,
+    byView,
+    latestUniqueModelLabels
+  }
+}
+
 export function arenaInspectionCommand(answer) {
   const value = answer.trim().toLowerCase()
   if (value === "q") return { action: "close" }
+  if (value === "summary") return { action: "summary" }
+  if (value === "clear") return { action: "clear" }
   if (!value || value === "capture") return { action: "capture", seconds: 0 }
   if (/^(?:[1-9]|[12][0-9]|30)$/.test(value)) return { action: "capture", seconds: Number(value) }
   const match = value.match(/^view (home|direct|text|side|agent|code|image|video|search)$/)
@@ -180,9 +276,10 @@ export async function runArenaMenuInspection() {
     console.log("The inspector reads labels only from visible Mode/Modality/Model menus. It never clicks a control, selects a model, sends a message, uploads a file, or reads chat content, cookies, local storage, network payloads or raw model IDs.")
     console.log("Your temporary browser profile is removed when you quit. Do not use this profile for private long-term chats.")
     console.log(`Initial navigation HTTP status: ${initial?.status() ?? "unknown"}`)
-    console.log("Commands: Enter/capture = inspect the menu you opened manually; view direct|text|side|agent|code|image|video|search = open that fixed Arena view once; 1-30 = delayed capture; q = close.")
+    console.log("Commands: Enter/capture = inspect the menu you opened manually; view direct|text|side|agent|code|image|video|search = open that fixed Arena view once; summary = combine the latest capture per view; clear = reset captures; 1-30 = delayed capture; q = close.")
     console.log("The Image/Video/Search routes returned HTTP 429 in earlier anonymous CI research. A local attempt is one navigation only; stop on 429/challenge and do not retry or bypass it.")
     let snapshot = 0
+    const captures = []
     while (true) {
       const answer = await terminal.question("Arena menu inspector> ")
       const command = arenaInspectionCommand(answer)
@@ -191,6 +288,16 @@ export async function runArenaMenuInspection() {
         continue
       }
       if (command.action === "close") break
+      if (command.action === "summary") {
+        console.log(JSON.stringify(arenaModelInventory(captures), null, 2))
+        continue
+      }
+      if (command.action === "clear") {
+        captures.length = 0
+        snapshot = 0
+        console.log("Arena captures cleared.")
+        continue
+      }
       if (command.action === "view") {
         const target = new URL(ARENA_VIEWS[command.view], site.url)
         if (target.origin !== new URL(site.url).origin || target.search || target.hash) {
@@ -212,7 +319,8 @@ export async function runArenaMenuInspection() {
       }
       try {
         const report = await captureArenaMenuSnapshot(page)
-        console.log(JSON.stringify({ ...report, snapshot: ++snapshot }, null, 2))
+        captures.push(report)
+        console.log(JSON.stringify({ ...report, snapshot: ++snapshot, inventory: arenaModelInventory(captures) }, null, 2))
         if (!report.menuCount) console.log("No recognized Mode/Modality/Model menu is open. Open one manually and capture again.")
       } catch (error) {
         const code = String(error?.message || "").split(":")[0]
