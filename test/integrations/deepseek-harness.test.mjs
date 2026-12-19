@@ -276,6 +276,8 @@ test("DSH coding composition exposes local file, search, PowerShell, background 
   expect(delegationGroup).toContain("@deepseek-ai/dsh-tool-subagent-control")
   expect(example).toContain("MULTIVERSE_CONFIG_DIR")
   expect(example).toContain("multiverse-arena")
+  expect(example).toContain("Choose the actual project folder as the DSH Session's initial working")
+  expect(example).not.toContain("defaultDirectory:")
   expect(example).not.toContain("@deepseek-ai/dsh-fs-local")
   expect(example).not.toContain("@deepseek-ai/dsh-pwsh-local")
   expect(example).not.toContain("mode: danger-full-access")
