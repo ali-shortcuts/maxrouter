@@ -117,7 +117,7 @@ export function arenaMenuMetadata(containers) {
     let kind = null
     if (hasModelMarker || /model|suggestions/i.test(accessible || "")) kind = "model"
     else if (labels.some((label) => label.startsWith("chat")) && labels.some((label) => label.startsWith("agent"))) kind = "mode"
-    else if (labels.some((label) => ["image", "web search", "code", "text", "auto", "video"].some((prefix) => label.startsWith(prefix))) kind = "modality"
+    else if (labels.some((label) => ["image", "web search", "code", "text", "auto", "video"].some((prefix) => label.startsWith(prefix)))) kind = "modality"
     if (!kind) continue
     const options = raw.filter((row) => {
       if (kind === "model") return row.hasModelMarker || ["option", "menuitemradio", "radio"].includes(row.role)
