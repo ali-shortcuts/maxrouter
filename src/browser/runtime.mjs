@@ -7,6 +7,7 @@ import { assertReady, freshChat, waitForIdle, discoverModels, selectModel, sendC
 import { confirmationPage } from "./confirmation.mjs"
 import { createSiteCookieImporter, parseSiteCookies } from "./cookies.mjs"
 import { ConversationPool, messageKeys, validConversationKey } from "./conversations.mjs"
+import { normalizeToolRequest, toolCallInstructions, parseSiteToolCall, toolResultPrompt, hostAssistantMessage } from "./tool-calls.mjs"
 
 import { validateOptions } from "./options.mjs"
 import { appendDiagnosticsLog } from "./diagnostics.mjs"
@@ -1007,28 +1008,19 @@ export class BrowserRuntime {
     await appendDiagnosticsLog(this.site.id, snapshot).catch(() => {})
   }
   async chatTurn(profile, request, signal, scope = {}) {
-    // If a host includes optional MCP/function schemas on a text-only
-    // request, ignore them when tool selection is absent, automatic or none;
-    // this compatibility behavior is fixture-tested, not evidence of the
-    // request shape emitted by any particular installed agent. The website
-    // stays text-only: a required native call or tool-role history (rejected
-    // by transcriptOf below) fails closed before browser dispatch.
-    const nativeToolChoice = [request.tool_choice, request.function_call]
-      .some((choice) => choice !== undefined && choice !== null && choice !== "auto" && choice !== "none")
-    if (nativeToolChoice) throw new Error("BROWSER_TEXT_ONLY: required native tool calls are not supported")
-    // A single user turn needs no transcript wrapper: there are no
-    // roles to preserve, and wrapping a host probe's "hi" in a
-    // transcript instruction makes the default reasoning model think
-    // about the wrapper instead of answering like the owner's manual
-    // request (sidebar titles proved the wrapper was what reached
-    // the site). Multi-message requests keep the exact transcript.
-    // transcriptOf still validates shape/size first either way.
+    // The website remains a text UI. Host tool schemas are translated into
+    // a strict one-call text envelope; OpenCode/DSH still execute the real
+    // tool locally and enforce their own permissions. No tool runs in this
+    // plugin process. Tool history is validated and returned as untrusted
+    // result text on the next browser turn.
+    const toolPolicy = normalizeToolRequest(request)
     const wrapped = transcriptOf(request.messages)
-    const prompt = request.messages.length === 1 && request.messages[0].role === "user"
+    const userPrompt = request.messages.length === 1 && request.messages[0].role === "user"
       ? (typeof request.messages[0].content === "string"
         ? request.messages[0].content
         : request.messages[0].content.map((part) => part.text).join("\n"))
       : wrapped
+    const prompt = userPrompt + toolCallInstructions(toolPolicy)
     const keys = messageKeys(request.messages)
     if (typeof request.model !== "string") throw new Error("BROWSER_MODEL_REQUIRED")
     if (request.n !== undefined && request.n !== 1) throw new Error("BROWSER_SINGLE_RESPONSE_ONLY")
@@ -1092,7 +1084,7 @@ export class BrowserRuntime {
         await pool.retire(found.stale)
         found = null
       }
-      if (found?.cached) return { text: found.entry.answer, conversationId: found.entry.id, cached: true }
+      if (found?.cached) return { text: found.entry.answer, toolCall: found.entry.assistantMessage?.tool_calls?.[0] ?? null, conversationId: found.entry.id, cached: true }
       if (!found && !identity.key && request.messages.some((message) => message.role === "assistant")) throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
       const context = this.reuseConnectedTab ? null : await this.context(profile)
       let entry = found?.entry
@@ -1207,7 +1199,11 @@ export class BrowserRuntime {
             await assertAnswerHistory(page, this.selectors, entry.answerHashes)
           }
         }
-        nextPrompt = found ? transcriptOf([request.messages.at(-1)]) : prompt
+        nextPrompt = found
+          ? found.toolResults?.length
+            ? toolResultPrompt(found.toolResults, entry.awaitingToolCallId) + toolCallInstructions(toolPolicy)
+            : transcriptOf([request.messages.at(-1)]) + toolCallInstructions(toolPolicy)
+          : prompt
         browserStage = holder.stage = "send-and-wait"
         const text = await this.sendTurn(page, {
           prompt: nextPrompt, signal, timeoutMs: this.options.timeoutMs || 120_000,
@@ -1232,12 +1228,14 @@ export class BrowserRuntime {
         // Record the confirmed answer before honouring a late abort:
         // discarding it would brick the exact retry as uncertain even
         // though the reply was actually received.
-        pool.complete(entry, keys, text)
+        const toolCall = parseSiteToolCall(text, toolPolicy)
+        const assistantMessage = toolCall ? hostAssistantMessage(toolCall) : { role: "assistant", content: text }
+        pool.complete(entry, keys, text, assistantMessage)
         completedTurn = true
         // Keep the probe tab warm in the window for the next round.
         if (parallel) pool.releaseWarm(page)
         signal?.throwIfAborted()
-        return { text, conversationId: entry.id, cached: false }
+        return { text, toolCall, conversationId: entry.id, cached: false }
       } catch (error) {
         // Provably never dispatched (send click + Enter both no-op with
         // the exact draft still in the composer): not an uncertain
