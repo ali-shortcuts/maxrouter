@@ -264,7 +264,13 @@ test("DSH coding composition exposes local file, search, PowerShell, background 
   expect(example).toContain("completionDelivery: wakeup")
   expect(example).toContain("modelDiscovery: true")
   expect(example).toContain("modelSelection: true")
+  expect(example).toContain("maxDepth: 2")
   expect(example).toContain("interrupt: true")
+  const delegationGroup = example.split("- id: multiverse-delegation")[1].split("# Security boundary:")[0]
+  expect(delegationGroup).toContain("name: cordis:group")
+  expect(delegationGroup).toContain("workflowEngine: true")
+  expect(delegationGroup).toContain("@deepseek-ai/dsh-tool-subagent")
+  expect(delegationGroup).toContain("@deepseek-ai/dsh-tool-subagent-control")
   expect(example).toContain("MULTIVERSE_CONFIG_DIR")
   expect(example).toContain("multiverse-arena")
   expect(example).not.toContain("@deepseek-ai/dsh-fs-local")
