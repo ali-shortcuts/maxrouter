@@ -5,7 +5,7 @@ This integration supports two separate DSH paths: an experimental native `LlmAda
 There are two distinct ways to use a website model with an agent:
 
 - **MCP companion mode:** DSH's selected primary model stays in charge and calls Multiverse browser tools as separate text-advice tools; it then continues with its own filesystem, shell and other DSH tools.
-- **Also available experimentally: website model as DSH's primary LLM provider.** This repository now includes a separate DSH `LlmAdapter` plugin for Duck.ai and Gemma. It is a browser text bridge, not native website function calling, and still needs acceptance in an installed DSH session.
+- **Also available experimentally: website model as DSH's primary LLM provider.** This repository includes a DSH `LlmAdapter` plugin with seven registered routes (Duck.ai, G4F, AskAI, T3, Gemma, Infinall and Arena). Only connected sites with complete reviewed chat maps expose models; at this revision Duck.ai and Gemma pass that gate. This is a browser text bridge, not native website function calling, and still needs acceptance in an installed DSH session.
 
 The configuration below follows DSH's official [`dsh-mcp-client` package guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md), which documents stdio servers, the `serverName` namespace and the `mcp__<serverName>__<tool>` model-facing tool names.
 
@@ -50,7 +50,7 @@ Complete the website flow in the visible isolated browser and confirm the sessio
 
 A successful connection saves a local profile reference in `connections.json` beside `browser.json`. The reference is not an API key. Keep the directory private; it controls access to local browser profiles. Do not place cookies, passwords or tokens in `cordis.yml`. The native provider plugin reads this file in the DSH process itself: its environment must contain the same `MULTIVERSE_CONFIG_DIR`. Setting the variable only for the one-time connection command is not enough when DSH is launched by another process. After connecting, launch DSH from that same PowerShell session so it inherits the variable; for a desktop-launched DSH, configure the same variable in that application's environment.
 
-Only Duck.ai and Gemma currently pass the offline chat-map check. The other five sites fail closed until a reviewed map exists; authorization cannot create missing selectors or bypass CAPTCHA/rate-limit gates. See [READINESS](READINESS.md).
+All seven provider route names are registered in the native adapter. Only Duck.ai and Gemma currently pass the offline chat-map check and can expose selectable models; G4F, AskAI, T3, Infinall and Arena remain registered but return no model options and refuse chat until each map is reviewed. Authorization cannot create missing selectors or bypass CAPTCHA/rate-limit gates. See [READINESS](READINESS.md).
 
 ## 3. Add the MCP client row to the active DSH composition
 
@@ -117,13 +117,32 @@ The model ID must come from the live UI list; never invent one. Keep the same `s
 
 Close another host using the same browser profile before starting DSH. A profile lock is not bypassed. After changing local connection references, restart the MCP process so it reloads them.
 
+## Coding-agent composition (Windows)
+
+The native website-model adapter is only the LLM route. **The local DSH capabilities perform the actual coding work.** Merge [`examples/deepseek-harness-coding.cordis.yml`](../examples/deepseek-harness-coding.cordis.yml) into the active DSH profile's `cordis.yml`; do not replace the core profile. Change both absolute workspace paths to the same existing project directory and the adapter plugin path to the real package location.
+
+| Capability | DSH tools/services |
+|---|---|
+| Read, create, write, edit, apply patch | `dsh-fs-sandbox`, `dsh-tool-fs` |
+| Find files and search contents | `dsh-tool-fs-search` (glob/grep) |
+| Run tests, builds and scripts | `dsh-pwsh-sandbox`, `dsh-tool-pwsh` |
+| Start, inspect, poll and stop long tasks | `dsh-jobs-local`, `dsh-tool-jobs` |
+| Maintain a visible task checklist | `dsh-tool-todo` |
+| Delegate bounded tasks and interrupt children | `dsh-subagent-spawn-in-process`, `dsh-tool-subagent`, `dsh-tool-subagent-control` |
+| Discover available child-model routes | `modelDiscovery: true` on the spawn tool |
+
+The example uses `workspace-write` as the default sandbox mode, asks the DSH host to approve sensitive operations, enables read-before-mutation checks, limits background jobs, bounds automatic job-completion wakeups, and permits one subagent level. The DSH host must have an approval answerer/UI for `policy: ask`; otherwise approval requests fail closed. On Windows, DSH's PowerShell sandbox must report that enforcement is available; a sandbox failure must never be worked around by switching to unrestricted mode.
+
+Important security limit: DSH's filesystem sandbox constrains mutations, while its read path still follows local filesystem behavior. Its PowerShell sandbox is an OS-level same-world restriction, not a disposable VM/container. For untrusted repositories or complete read/network isolation, run DSH inside a separate OS account, container or disposable VM. See the official [filesystem sandbox guide](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/fs/fs-sandbox), [process sandbox guide](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/sandbox/sandbox-local), [background-jobs guide](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/jobs/tool-jobs) and [subagent guide](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/subagent/tool-subagent).
+
+The example intentionally does not enable image reads for the website route: the Multiverse site bridge is text-only. DSH's own file tools may read files, but image reading also requires attachment storage and an image-capable selected DSH route.
 ## Provider adapter status
 
-The experimental DSH-native provider adapter is included in this package at `integrations/deepseek-harness/index.ts`. It implements the official `LlmAdapter.stream()` / `GenerateOptions` / `StreamChunk` contract and registers the `multiverse-duckai` and `multiverse-gemma` routes with `ctx.llm.registerAdapter()`. See the native provider section below and DSH's official [LLM adapter guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/practice/llm-adapter.md).
+The experimental DSH-native provider adapter is included in this package at `integrations/deepseek-harness/index.ts`. It implements the official `LlmAdapter.stream()` / `GenerateOptions` / `StreamChunk` contract and registers all seven allowlisted routes with `ctx.llm.registerAdapter()`: `multiverse-duckai`, `multiverse-g4f`, `multiverse-askai`, `multiverse-t3-chat`, `multiverse-gemma`, `multiverse-infinall` and `multiverse-arena`. A route being registered does not mean it has selectable models or a complete chat map. See the native provider section below and DSH's official [LLM adapter guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/practice/llm-adapter.md).
 
 ## Native provider mode (experimental)
 
-This mode makes a connected Duck.ai or Gemma website model the DSH agent's selected LLM provider. The adapter registers two stable routes, discovers actual model IDs from the website UI, converts DSH messages and active tool schemas to the existing browser bridge, and maps one returned website tool marker into the DSH-native tool-call block. DSH's own agent loop executes the local tools and sends the correlated result on the next model turn.
+This mode makes a connected website model the DSH agent's selected LLM provider. The adapter registers seven stable routes, but only a site with both a saved connection and a reviewed chat map exposes model IDs. It discovers exact enabled IDs from the website UI, converts DSH messages and active tool schemas to the existing browser bridge, and maps one returned website tool marker into the DSH-native tool-call block. DSH's own agent loop executes the local tools and sends the correlated result on the next model turn.
 
 ### 1. Add the provider adapter plugin
 
@@ -135,14 +154,19 @@ The adapter is shipped at integrations/deepseek-harness/index.ts. DSH's local Ty
   config:
     providers:
       - multiverse-duckai
+      - multiverse-g4f
+      - multiverse-askai
+      - multiverse-t3-chat
       - multiverse-gemma
+      - multiverse-infinall
+      - multiverse-arena
 ~~~
 
 The adapter imports the DSH LLM, brand, Cordis and Schemastery packages from the active DSH installation, plus `opencode-multiverse-auth/harness` from the installed Multiverse package. The plugin path must be absolute (the DSH loader does not resolve it relative to `cordis.yml`). Ensure the DSH process inherits the same `MULTIVERSE_CONFIG_DIR` used when authorizing the site. It is not a stand-alone LLM API server and creates no HTTP listener.
 
 ### 2. Authorize and discover
 
-Use the same private MULTIVERSE_CONFIG_DIR and visible browser connection procedure documented above. Only Duck.ai and Gemma currently pass the offline chat-map check. Restart DSH after connecting. The adapter's listModels(provider) reads the current enabled UI catalogue and never invents model IDs. If the site is not connected or the map is incomplete, it returns no selectable models.
+Use the same private MULTIVERSE_CONFIG_DIR and visible browser connection procedure documented above. All seven routes are present, but only Duck.ai and Gemma currently pass the offline chat-map check. Restart DSH after connecting. The adapter's listModels(provider) reads the current enabled UI catalogue and never invents model IDs. If the site is not connected or the map is incomplete, it returns no selectable models.
 
 Select the live multiverse-gemma or multiverse-duckai provider route and an exact model ID discovered from that UI. A programmatic agent may use ctx.llm.listModels('multiverse-gemma') and then create an agent with that provider and model: models[0].id. The application that creates the Agent supplies a stable DSH `SessionId` in `ctx.agents.create({ sessionId, agentOptions: { provider, model } })`; the adapter hashes it into a stable, scoped local conversation identity.
 
