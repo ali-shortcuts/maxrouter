@@ -125,7 +125,7 @@ try {
 }
 ```
 
-Optional AbortSignal arguments are accepted by `models`, `chat` and `closeConversation`. The browser runtime retains its existing text-only validation, completion checks, profile queues, history hashes, cache, tab bounds and fail-closed maps. No host adapter upgrades unverified website access into readiness.
+Optional AbortSignal arguments are accepted by `models`, `chat` and `closeConversation`. The browser runtime retains strict message/content validation, completion checks, profile queues, history hashes, cache, tab bounds and fail-closed maps, while allowing only bounded sequential host-tool history with exact call/result correlation. Attachments and native website token streaming remain unsupported. No host adapter upgrades unverified website access into readiness.
 
 ## Registry cleanup versus committed authorization
 
