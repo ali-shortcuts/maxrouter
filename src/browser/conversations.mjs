@@ -174,6 +174,11 @@ export class ConversationPool {
     const isContinuation = (candidate) => {
       if (!candidate || keys.length <= candidate.expected.length
         || !same(keys.slice(0, candidate.expected.length), candidate.expected)) return false
+      // Preserve the public ConversationPool helper contract for existing
+      // direct callers that supply hashes only. Runtime callers always pass
+      // messages, enabling the stricter tool-result correlation below.
+      if (!Array.isArray(messages) || messages.length === 0)
+        return keys.length === candidate.expected.length + 1
       const tail = messages.slice(candidate.expected.length)
       if (tail.length !== 1) return false
       if (tail[0]?.role === "user") return true
