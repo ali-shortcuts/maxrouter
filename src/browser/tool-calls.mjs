@@ -34,12 +34,17 @@ export function normalizeToolRequest(request) {
   const raw = request?.tools
   const choice = request?.tool_choice
   if (raw === undefined || raw === null) {
-    if (choice !== undefined && choice !== null && choice !== "none")
+    if (choice === "required" || choice !== undefined && choice !== null && choice !== "auto" && choice !== "none")
       throw toolError("BROWSER_TOOL_SCHEMA_INVALID")
     return { enabled: false, tools: [], required: false, forcedName: null }
   }
-  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_TOOL_COUNT)
+  if (!Array.isArray(raw) || raw.length > MAX_TOOL_COUNT)
     throw toolError("BROWSER_TOOL_SCHEMA_INVALID")
+  if (raw.length === 0) {
+    if (choice === "required" || choice !== undefined && choice !== null && choice !== "auto" && choice !== "none")
+      throw toolError("BROWSER_TOOL_SCHEMA_INVALID")
+    return { enabled: false, tools: [], required: false, forcedName: null }
+  }
 
   const seen = new Set()
   const tools = raw.map((item) => {
