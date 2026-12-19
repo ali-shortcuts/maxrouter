@@ -122,7 +122,8 @@ Run after at least one site is accepted through the real runtime. Repeat model-l
 - [x] **H4a Claude Code offline health:** installed Linux client 2.1.337 recognizes the packed/installed stdio MCP server as Connected in a disposable, credential-free configuration. Reproducible with `scripts/claude-code-smoke.mjs`; not a live tool/session test.
 - [ ] **H4b Claude Code live tools:** load the stdio MCP configuration in the actual client; exercise sites/models/chat/close tools. Do not claim primary-model replacement or Anthropic API compatibility.
 - [ ] **H5 Agent harness:** exercise the installed typed harness with a real accepted profile; verify two logical agents cannot reuse one another's conversation. Agent labels are not an authentication boundary.
-- [ ] **H6 DeepSeek harness:** identify the actual product/version and integration contract before implementation. Until identified, retain blocked status; website DeepSeek model availability is a separate question, not an eighth provider.
+- [x] **H6a DeepSeek Harness adapter contract:** implemented an experimental native DSH `LlmAdapter` for the mapped Duck.ai and Gemma routes; pinned official DSH `0.3.0-rc.4` types compile in isolated CI and the adapter is included in the package. This is code/type compatibility, not installed-client acceptance.
+- [ ] **H6b DeepSeek Harness live acceptance:** load the adapter in the actual installed DSH process; verify provider discovery, one exact model, a completed response, one sequential host-tool call, correlated tool result and same-session continuation. Keep retries disabled and do not replay an uncertain website turn. Website DeepSeek model availability remains a separate question, not an eighth provider.
 
 Protocol, installed-package and synthetic host tests already pass; none checks these real-client boxes by itself.
 
