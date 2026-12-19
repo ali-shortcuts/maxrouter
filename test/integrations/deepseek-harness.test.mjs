@@ -184,3 +184,21 @@ test("DSH exact model resolution declares text-only modality, not just the advis
   })
   expect(() => resolvedModelInfo("deepseek", "model")).toThrow("BROWSER_PROVIDER_UNSUPPORTED")
 })
+
+
+test("DSH preserves a valid empty tool result with its original call ID", () => {
+  const request = browserChatRequest({
+    ...base,
+    tools: undefined,
+    messages: [
+      ...base.messages,
+      { role: "assistant", content: [{ type: "tool-call", id: "call_empty_result", name: "read_file", arguments: "{}" }] },
+      { role: "tool", toolCallId: "call_empty_result", content: [], isError: false },
+    ],
+  })
+  expect(request.messages.at(-1)).toEqual({
+    role: "tool",
+    tool_call_id: "call_empty_result",
+    content: "",
+  })
+})

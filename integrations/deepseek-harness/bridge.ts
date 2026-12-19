@@ -78,7 +78,6 @@ export function browserChatRequest(options: GenerateOptions): HarnessChat {
         }],
       })
     } else if (message.role === "tool") {
-      if (!projected.text.trim()) throw new Error("BROWSER_TOOL_RESULT_INVALID")
       messages.push({
         role: "tool",
         tool_call_id: String(message.toolCallId),
@@ -126,5 +125,5 @@ export function unsupportedControls(options: GenerateOptions): string[] {
 /** Exact-model metadata: the website UI accepts text only, so DSH must project images before dispatch. */
 export function resolvedModelInfo(provider: string, model: string): LlmResolvedModelInfo {
   siteForProvider(provider)
-  return { provider, id: model, name: model, inputModalities: ["text"] }
+  return { provider, id: model, name: model, inputModalities: ["text"] as const }
 }
