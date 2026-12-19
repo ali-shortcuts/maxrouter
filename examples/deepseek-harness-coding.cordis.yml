@@ -82,6 +82,16 @@
   config:
     sampleOverCapGlobResults: true
 
+# Full over-cap search results are saved privately per Session; the model sees
+# a bounded preview and a retrieval hint instead of losing the omitted files.
+- id: multiverse-spill-local
+  name: '@deepseek-ai/dsh-spill-local'
+
+- id: multiverse-spill-policy
+  name: '@deepseek-ai/dsh-spill-policy'
+  config:
+    maxInlineTokens: 12500
+
 # ── Sandboxed Windows PowerShell and asynchronous jobs ─────────────────────
 - id: multiverse-shell-env
   name: '@deepseek-ai/dsh-shell-env'
