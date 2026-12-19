@@ -71,6 +71,22 @@ The Code view displayed 19 labels:
 
 Code uses a dialog button whose visible text is `Model` but has no `aria-label`. Direct/Text/SxS use an accessible-name Model trigger. The read-only inspector handles both observed forms, and the Arena-only CI job passed.
 
+## Focused per-surface follow-up — run 50480538915
+
+The later Arena-only review opened the five allowed routes in separate anonymous contexts and recorded each surface independently. Every route returned HTTP 200 on the same origin. It entered no prompt, selected no model and attempted no Send action.
+
+| Surface | Mode menu | Modality menu | Model picker | Interpretation |
+|---|---|---|---|---|
+| Direct | No visible trigger in this capture | No visible trigger | No visible trigger | All collected controls were hidden in this viewport/session; no model inventory can be claimed for Direct from this run. |
+| Text Direct | Opened; Chat and Agent shown | Opened; Image, Web Search, Code, Text and Auto shown | Opened; 22 model choices | Read-only menu catalogue only. |
+| Side-by-Side | Opened; Chat and Agent shown | Opened; Image, Web Search, Code, Text and Auto shown | Opened; 22 model choices, one shared trigger | This layout did not expose two independently configurable model pickers in this anonymous capture. |
+| Agent | Opened; Chat and Agent shown | No separate trigger | No picker; visible Model button was disabled | No selectable individual model list was exposed. |
+| Code | Opened; Chat and Agent shown | Opened; Video, Image, Web Search, Code, Text and Auto shown | Opened; 19 model choices | Read-only menu catalogue only. |
+
+The Text Direct and Side-by-Side choices match the previously recorded 22-label menu. Code matches the previously recorded 19-label menu. The read-only artefact deliberately redacts raw `data-model-id` and `data-value` attributes; these visible labels are not backend IDs. This run does not prove that any listed model can generate a response, call tools, or be selected by an authenticated account.
+
+For every surface, `promptEntered=false`, `modelSelected=false`, `sendAttempted=false` and `liveChatVerified=false`. The run's successful status is limited to anonymous menu inspection.
+
 ## Why the earlier snapshot is not merged into the latest list
 
 The earlier focused review, run **50466698271**, captured 32 visible labels on Direct and Side-by-Side, while Text Direct showed 22. Its Direct and Side-by-Side menus included additional labels such as `gemini-4-carbon-high`, `gemini-4-neon-high`, `Anthropicclaude-opus-5.5-high`, `gpt-6.2-astra-max`, `grok-4.7-xhigh`, `mistral-large-4-high` and `MiniMax-M4`. These did not all appear in the later 22-label snapshot.
