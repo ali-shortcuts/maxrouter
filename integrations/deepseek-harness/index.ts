@@ -5,12 +5,20 @@ import { LlmAdapter, LlmError, resolveRetryPolicy } from "@deepseek-ai/dsh-llm"
 import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, ResolvedRetryPolicy, StreamChunk, ToolCallId } from "@deepseek-ai/dsh-llm"
 import { BrowserHarness } from "opencode-multiverse-auth/harness"
 import type { HarnessChat, HarnessResult } from "opencode-multiverse-auth/harness"
-import { browserChatRequest, resultKind, resolvedModelFromCatalog, siteForProvider, unsupportedControls, validateProviderRoutes } from "./bridge.ts"
+import { browserChatRequest, providerName, resultKind, resolvedModelFromCatalog, siteForProvider, unsupportedControls, validateProviderRoutes } from "./bridge.ts"
 
 export interface Config { providers: string[] }
 
 export const Config: Schema<Config> = Schema.object({
-  providers: Schema.array(Schema.string()).default(["multiverse-duckai", "multiverse-gemma"]),
+  providers: Schema.array(Schema.string()).default([
+    "multiverse-duckai",
+    "multiverse-g4f",
+    "multiverse-askai",
+    "multiverse-t3-chat",
+    "multiverse-gemma",
+    "multiverse-infinall",
+    "multiverse-arena",
+  ]),
 })
 
 export const name = "multiverse-browser-llm"
@@ -30,7 +38,7 @@ export class MultiverseBrowserAdapter extends LlmAdapter {
 
   providerInfo(provider: string) {
     const site = siteForProvider(provider)
-    return { id: provider, name: site === "duckai" ? "Multiverse · Duck.ai" : "Multiverse · Gemma" }
+    return { id: provider, name: providerName(provider) }
   }
 
   providerRetryPolicy(_provider: string): ResolvedRetryPolicy {
