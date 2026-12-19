@@ -1,6 +1,22 @@
 # Seven-site readiness report
 
-Date: 2026-12-09. **This is an experimental build, not a completed seven-site integration.** Browser launch, a model menu, synthetic tests and green CI do not establish a completed live conversation.
+Date: 2026-12-19. **This is an experimental build, not a completed seven-site integration.** Browser launch, a model menu, synthetic tests and green CI do not establish a completed live conversation.
+
+## Experimental OpenCode host-tool bridge (2026-12-19)
+
+The OpenCode 2.x package-root provider adapter now advertises the host-tool capability for discovered site models and includes an experimental sequential marker bridge:
+
+1. OpenCode supplies its usual OpenAI-compatible `tools` definitions and `tool_choice`.
+2. The website model is instructed to request at most one tool by returning the exact `[[MULTIVERSE_TOOL_CALL]]` JSON marker.
+3. The browser adapter parses the marker only when the name matches a tool in the current host request, then returns an assistant `tool_calls` item using the host's standard response shape.
+4. OpenCode decides whether and how to execute the tool using its own registered tool implementation, workspace rules and permissions.
+5. The host sends the correlated `tool` result on the same conversation. The result is framed as untrusted data before the website model is asked to continue.
+
+The bridge does **not** grant the browser plugin filesystem or shell access. It does not execute tool requests itself, bypass host approvals, invent tool results, or treat site text as authority. It supports one sequential call per response; parallel/multiple calls and legacy `functions` request shapes are unsupported. Host-side tool schema validation/permission enforcement remains authoritative. A site model may not follow the marker instructions; that limitation is inherent in translating a text-only website UI rather than calling a native provider function API.
+
+**Evidence boundary:** parser, request constraints, call-name allow-listing, tool-result correlation, conversation continuation and OpenAI-compatible non-stream/SSE response shaping have synthetic tests. The OpenCode 2.x package adapter has synthetic setup/request tests. No installed OpenCode session has yet demonstrated a real website model reading or editing a project file through OpenCode's own tools. Consequently, this is an experimental integration path, not an accepted end-to-end coding workflow. Follow [INSTALL-OPENCODE.md](INSTALL-OPENCODE.md#mode-a-opencode-provider-plugin) for a read-only host acceptance test.
+
+The website status is unchanged: Duck.ai and Gemma have reviewed offline maps, but five maps remain incomplete (G4F, AskAI, T3, Infinall and Arena). All seven `liveChatVerified` flags remain false. Cookie parsing/import support does not prove live authentication, and a cookie cannot fill a missing selector map. See [SEVEN-SITE-COMPLETION-AUDIT.md](SEVEN-SITE-COMPLETION-AUDIT.md).
 
 **Latest local validation (deep-hardening + bug-hunter pass, 2026-12-14):** `npm test` passed **371 tests / 38 files** including the bug-hunter layer (`test/bug-hunter/`: 7,081 counted matrix cases plus seeded fuzz batteries, e2e host-path contracts and agent-coding scenarios; >11,000 executed cases total, deterministic). Build and typecheck pass. The intercepted Chromium suite passed **152 tests / 0 failures** against local fixtures, plus targeted CAPTCHA-frame and agent-coding fixture tests. CAPTCHA handling is detect-pause-human-resume only (`BROWSER_CAPTCHA_REQUIRED`); it is never solved or bypassed. `npm audit` could not reach its endpoint from this environment, so no fresh audit result is claimed. Reproduced model-registry defects now have regressions and fixes: returned model arrays cannot mutate the last-good cache, and prototype-named lane keys remain data rather than inherited sources/snapshot setters. Browser-document, final-render, missing-map and model-selection guards remain covered. These local fixtures do not change the live website evidence below. The [completion audit](SEVEN-SITE-COMPLETION-AUDIT.md) records each site's root cause, evidence limits, unavailable tests and next permitted action.
 
