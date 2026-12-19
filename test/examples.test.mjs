@@ -60,6 +60,9 @@ test("Arena public review covers each verified first-party UI surface without se
     expect(source).toContain(`path: "${path}"`)
   }
   expect(source).toContain("reviewArenaSurfaces(browser, site)")
+  const reviewLoop = source.slice(source.indexOf("for (const site of sitesToReview)"))
+  expect(reviewLoop.indexOf('if (arenaOnly && site.id === "arena")'))
+    .toBeLessThan(reviewLoop.indexOf("const context = await browser.newContext"))
   expect(source).toContain("count > maxTriggers")
   expect(source).toContain("reviewModelPicker(page, siteId)")
   expect(source).toContain("reviewArenaSurfaceMenus(page, siteId)")
