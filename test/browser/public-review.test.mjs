@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test"
 import { readFileSync } from "node:fs"
-import { reviewPublicUI, REVIEW_PICKERS, ARENA_SURFACE_PICKERS, reviewArenaSurfaceMenus, reviewModelPicker } from "../../scripts/review-public-ui.mjs"
+import { reviewPublicUI, REVIEW_PICKERS, ARENA_SURFACES, ARENA_PUBLIC_REVIEW_PATHS, ARENA_SURFACE_PICKERS, reviewArenaSurfaceMenus, reviewModelPicker } from "../../scripts/review-public-ui.mjs"
 
 test("public review cannot accidentally inspect a local browser or run without explicit opt in", async () => {
   const previous = process.env.MULTIVERSE_PUBLIC_UI_REVIEW
@@ -30,6 +30,18 @@ test("only three observed model triggers may be opened; missing/ambiguous trigge
     const page = { locator: () => ({ filter: () => ({ count: async () => count }) }) }
     expect((await reviewModelPicker(page, "duckai")).status).toBe("missing-or-ambiguous-trigger")
   }
+})
+
+test("Arena-only public review excludes previously rate-limited routes and all other sites", () => {
+  expect(ARENA_PUBLIC_REVIEW_PATHS).toEqual(["/direct", "/text/direct", "/side-by-side", "/agent", "/code"])
+  expect(ARENA_SURFACES.filter((surface) => ARENA_PUBLIC_REVIEW_PATHS.includes(surface.path)).map((surface) => surface.id))
+    .toEqual(["direct", "text-direct", "side-by-side", "agent", "code"])
+  const source = readFileSync(new URL("../../scripts/review-public-ui.mjs", import.meta.url), "utf8")
+  expect(source).toContain('process.env.MULTIVERSE_ARENA_SURFACE_REVIEW === "yes"')
+  expect(source).toContain('SITES.filter((site) => site.id === "arena")')
+  const workflow = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8")
+  expect(workflow).toContain("[arena-surface-review]")
+  expect(workflow).toContain("Arena public modes and model pickers (read-only)")
 })
 
 test("Arena public surfaces inspect observed Mode, Modality and up to two Model pickers without selecting", async () => {

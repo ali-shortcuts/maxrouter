@@ -51,3 +51,8 @@ Completed response and exact follow-up for the five mapping-incomplete sites (in
 The opt-in `[public-ui-review]` job now visits these fixed same-origin Arena pages in fresh anonymous browser contexts per surface: Direct (`/direct`), Text Direct (`/text/direct`), Side-by-Side (`/side-by-side`), Agent (`/agent`), Code (`/code`), Image Direct (`/image/direct`), Video (`/video`) and Search Direct (`/search/direct`). Each page is checked for access/challenge state and bounded visible control metadata. The observed Mode, Modality and Model dropdowns may be opened and dismissed with Escape, without choosing a mode, modality or model. Up to two matching Model dropdowns may be inspected on Side-by-Side.
 
 This mode does not log in, enter a prompt, select a model, submit a message, upload a file, connect an app or invoke the remote Agent workflow. Each surface explicitly records `promptEntered=false`, `modelSelected=false`, `sendAttempted=false` and `liveChatVerified=false`. Results are added to this ledger only after the GitHub artifact/notice is read; no route is presumed accessible from its public HTML page.
+
+
+## Focused Arena read-only follow-up
+
+A separate `[arena-surface-review]` trigger now reviews **only** the Arena site and the five views that returned HTTP 200 in the first run: Direct, Text Direct, Side-by-Side, Agent and Code. It explicitly excludes Image Direct, Video and Search because those public routes returned HTTP 429 and must not be retried by this workflow. The follow-up opens only the observed Mode, Modality and Model triggers, reads bounded visible menu metadata and dismisses each menu with Escape. It never selects an option or submits a prompt.

@@ -90,7 +90,8 @@ Work only with reviewed visible UI. For each site: obtain an accessible allowed 
 
 - [x] Observe a public composer and a Send attempt opening the Google/email login dialog.
 - [x] Define a read-only, anonymous review matrix for the public Direct, text Direct, Side-by-Side, Agent, Code, Image, Video and Search surfaces. The CI review only navigates to fixed same-origin public paths, records safe control metadata, may open the already-reviewed model-picker trigger and closes it with Escape; it never fills a prompt, selects a model, signs in or clicks Send.
-- [ ] Run that public-only review and record each surface's actual access/challenge/picker result. This is structural evidence only, not authenticated chat or model acceptance.
+- [x] Run that public-only review and record each surface's access/challenge result. The first snapshot found five HTTP-200 views (Direct, Text Direct, Side-by-Side, Agent, Code) and three HTTP-429 views (Image Direct, Video, Search); the latter are not retried. This is structural evidence only, not authenticated chat or model acceptance.
+- [ ] Run the separate Arena-only follow-up against the five previously HTTP-200 views to confirm the observed Mode, Modality and Model menus with the accessibility-label selectors.
 - [ ] Obtain a permitted authenticated session, with manual website Google login if offered.
 - [ ] Review a single-response text-chat mode, model choices, final answer and completion/error controls.
 - [ ] Add the verified map and fixtures; complete the Phase 3 gates.

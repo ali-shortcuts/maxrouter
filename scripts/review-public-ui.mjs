@@ -57,10 +57,20 @@ export const ARENA_SURFACES = Object.freeze([
   { id: "search-direct", path: "/search/direct" }
 ])
 
+// Only these surfaces returned HTTP 200 in the first public-only pass.
+// Routes that returned HTTP 429 are deliberately excluded from the focused
+// follow-up rather than being retried.
+export const ARENA_PUBLIC_REVIEW_PATHS = Object.freeze([
+  "/direct", "/text/direct", "/side-by-side", "/agent", "/code"
+])
+
 export async function reviewArenaSurfaces(browser, site) {
   const base = new URL(site.url)
   const surfaces = []
-  for (const surface of ARENA_SURFACES) {
+  const surfacesToReview = process.env.MULTIVERSE_ARENA_SURFACE_REVIEW === "yes"
+    ? ARENA_SURFACES.filter((surface) => ARENA_PUBLIC_REVIEW_PATHS.includes(surface.path))
+    : ARENA_SURFACES
+  for (const surface of surfacesToReview) {
     const row = { id: surface.id, path: surface.path, liveChatVerified: false }
     const context = await browser.newContext({ acceptDownloads: false })
     try {
@@ -176,15 +186,18 @@ export async function reviewPublicNavigation(page) {
 }
 export async function reviewPublicUI() {
   if (process.env.CI !== "true" || process.env.MULTIVERSE_PUBLIC_UI_REVIEW !== "yes") throw new Error("PUBLIC_UI_REVIEW_OPT_IN_REQUIRED")
+  const arenaOnly = process.env.MULTIVERSE_ARENA_SURFACE_REVIEW === "yes"
   const report = { format: "multiverse-public-ui-review-v1", timestamp: new Date().toISOString(),
-    scope: process.env.MULTIVERSE_GUEST_CHAT_REVIEW === "yes" ? "one G4F guest message separately opted in; other sites public UI only; no account/login; not seven-site acceptance" : "clean anonymous public pages only; no login/typing/chat; reviewed model-picker opening only; not acceptance", sites: [] }
+    scope: arenaOnly ? "Arena only: five previously HTTP-200 public views; no prompt/login/chat; read-only model/menu inspection; routes previously returning HTTP 429 are excluded" :
+      process.env.MULTIVERSE_GUEST_CHAT_REVIEW === "yes" ? "one G4F guest message separately opted in; other sites public UI only; no account/login; not seven-site acceptance" : "clean anonymous public pages only; no login/typing/chat; reviewed model-picker opening only; not acceptance", sites: [] }
   let browser
   try {
     // CI-only disposable browser, same sandbox setting as the fixture suite.
     // Ubuntu hosted runners may deny Chromium user namespaces. This is not a
     // production sign-in browser: no account/profile can be supplied here.
     browser = await chromium.launch({ headless: false, chromiumSandbox: false })
-    for (const site of SITES) {
+    const sitesToReview = arenaOnly ? SITES.filter((site) => site.id === "arena") : SITES
+    for (const site of sitesToReview) {
       const row = { id: site.id, liveChatVerified: false }
       if (site.id === "t3-chat") {
         row.status = "skipped-prior-429-no-retry"
@@ -207,7 +220,12 @@ export async function reviewPublicUI() {
           else {
             row.status = "public-dom-collected-not-chat-verified"
             row.controls = await page.locator('button, a, textarea, input, select, label, option, [contenteditable="true"], [role="menuitemradio"], [role="option"]').evaluateAll(publicControlMetadata)
-            row.modelPicker = await reviewModelPicker(page, site.id)
+            if (site.id === "arena") {
+              row.surfacePickers = await reviewArenaSurfaceMenus(page, site.id)
+              row.modelPicker = row.surfacePickers?.model
+            } else {
+              row.modelPicker = await reviewModelPicker(page, site.id)
+            }
             if (["askai", "arena", "infinall"].includes(site.id)) row.publicNavigation = await reviewPublicNavigation(page)
             // Follow ONLY this observed public chat link, never a form/auth/trial.
             if (site.id === "askai" && row.publicNavigation.links.some((link) => link.path === "/ai-chat")) {
@@ -268,7 +286,7 @@ export async function reviewPublicUI() {
       console.log(`${site.id}: ${row.status}${row.error ? ` (${row.error})` : ""}; liveChatVerified=false`)
       // Duplicate a bounded clean-public-page summary in check annotations so
       // evidence remains accessible when artifact-storage hosts are unavailable.
-      const notice = { ...row, controls: row.controls?.slice(0, 90), currentMappedCatalogue: row.currentMappedCatalogue?.slice(0, 8), modelPicker: row.modelPicker ? { ...row.modelPicker, controls: row.modelPicker.controls?.slice(0, 8) } : undefined, arenaSurfaces: row.arenaSurfaces?.map((surface) => ({ ...surface, controls: surface.controls?.slice(0, 6), surfacePickers: surface.surfacePickers ? Object.fromEntries(Object.entries(surface.surfacePickers).map(([kind, result]) => [kind, { status: result.status, triggerCount: result.triggerCount, controls: result.controls?.slice(0, 6), pickers: result.pickers?.map((picker) => ({ index: picker.index, status: picker.status, controls: picker.controls?.slice(0, 4) })) }])) : undefined, modelPicker: surface.modelPicker ? { ...surface.modelPicker, triggerCount: surface.modelPicker.triggerCount, controls: surface.modelPicker.controls?.slice(0, 6), pickers: surface.modelPicker.pickers?.map((picker) => ({ index: picker.index, status: picker.status, controls: picker.controls?.slice(0, 4) })) } : undefined })) }
+      const notice = { ...row, controls: row.controls?.slice(0, 90), currentMappedCatalogue: row.currentMappedCatalogue?.slice(0, 8), surfacePickers: row.surfacePickers ? Object.fromEntries(Object.entries(row.surfacePickers).map(([kind, result]) => [kind, { status: result.status, triggerCount: result.triggerCount, controls: result.controls?.slice(0, 5) }])) : undefined, modelPicker: row.modelPicker ? { ...row.modelPicker, controls: row.modelPicker.controls?.slice(0, 8) } : undefined, arenaSurfaces: row.arenaSurfaces?.map((surface) => ({ ...surface, controls: surface.controls?.slice(0, 6), surfacePickers: surface.surfacePickers ? Object.fromEntries(Object.entries(surface.surfacePickers).map(([kind, result]) => [kind, { status: result.status, triggerCount: result.triggerCount, controls: result.controls?.slice(0, 6), pickers: result.pickers?.map((picker) => ({ index: picker.index, status: picker.status, controls: picker.controls?.slice(0, 4) })) }])) : undefined, modelPicker: surface.modelPicker ? { ...surface.modelPicker, triggerCount: surface.modelPicker.triggerCount, controls: surface.modelPicker.controls?.slice(0, 6), pickers: surface.modelPicker.pickers?.map((picker) => ({ index: picker.index, status: picker.status, controls: picker.controls?.slice(0, 4) })) } : undefined })) }
       while (Buffer.byteLength(JSON.stringify(notice)) > 3300 && notice.controls?.length) notice.controls.pop()
       while (Buffer.byteLength(JSON.stringify(notice)) > 3300 && notice.publicChatPage?.navigation?.actions?.length) notice.publicChatPage.navigation.actions.pop()
       while (Buffer.byteLength(JSON.stringify(notice)) > 3300 && notice.arenaSurfaces?.length) {

@@ -122,6 +122,32 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  arena-surface-review:
+    name: Arena public modes and model pickers (read-only)
+    if: github.repository == 'ali-shortcuts/opencode-multiverse-auth' && github.event_name == 'push' && contains(github.event.head_commit.message, '[arena-surface-review]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npx playwright-core install --with-deps chromium
+      - name: Inspect only the five Arena views previously returning HTTP 200
+        env:
+          CI: 'true'
+          MULTIVERSE_PUBLIC_UI_REVIEW: 'yes'
+          MULTIVERSE_ARENA_SURFACE_REVIEW: 'yes'
+        run: xvfb-run --auto-servernum node scripts/review-public-ui.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arena-public-ui-${{ github.sha }}
+          path: test-results/public-ui/report.json
+          if-no-files-found: error
+          retention-days: 3
+
   guest-dom-review:
     name: opted-in guest DOM research (NOT full acceptance)
     if: github.repository == 'ali-shortcuts/opencode-multiverse-auth' && github.event_name == 'push' && contains(github.event.head_commit.message, '[guest-dom-review]')
