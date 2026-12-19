@@ -263,6 +263,7 @@ test("DSH coding composition exposes local file, search, PowerShell, background 
   expect(example).toContain("maxConsecutiveWakes: 2")
   expect(example).toContain("completionDelivery: wakeup")
   expect(example).toContain("modelDiscovery: true")
+  expect(example).toContain("modelSelection: true")
   expect(example).toContain("interrupt: true")
   expect(example).toContain("MULTIVERSE_CONFIG_DIR")
   expect(example).toContain("multiverse-arena")
