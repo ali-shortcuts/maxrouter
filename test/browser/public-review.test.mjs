@@ -101,8 +101,9 @@ test("Arena inspector summarizes latest model labels per surface without merging
     kind: "mode", options: [{ label, role: "option", disabled: false, selected: true }]
   })
   const snapshots = [
-    { site: "arena", view: "direct", capturedAt: "2026-12-18T10:00:00Z", menus: [modelMenu(["Old model", "Common model"])] },
+    // Deliberately out of timestamp order: the newest capture must win.
     { site: "arena", view: "direct", capturedAt: "2026-12-19T10:00:00Z", menus: [modelMenu(["Current model", "Common model"])] },
+    { site: "arena", view: "direct", capturedAt: "2026-12-18T10:00:00Z", menus: [modelMenu(["Old model", "Common model"])] },
     { site: "arena", view: "side", capturedAt: "2026-12-19T10:01:00Z", menus: [modelMenu(["Common model"]), modelMenu(["Side-only model"])] },
     { site: "arena", view: "agent", capturedAt: "2026-12-19T10:02:00Z", menus: [modeMenu("Agent")] },
     { site: "arena", view: "code", capturedAt: "2026-12-19T10:03:00Z", menus: [modelMenu(["Code model"])] }
