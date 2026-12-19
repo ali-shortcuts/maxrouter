@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test"
 import { readFileSync } from "node:fs"
-import { browserChatRequest, resultKind, siteForProvider, unsupportedControls } from "../../integrations/deepseek-harness/bridge.ts"
+import { browserChatRequest, resultKind, resolvedModelInfo, siteForProvider, unsupportedControls } from "../../integrations/deepseek-harness/bridge.ts"
 
 const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8")
 
@@ -172,4 +172,15 @@ test("DSH sampling and reasoning controls are explicitly identified as unsupport
   expect(unsupportedControls({
     ...base, temperature: 0.2, maxTokens: 512, stop: ["END"], reasoningEffort: "high",
   })).toEqual(["temperature", "maxTokens", "stop", "reasoningEffort"])
+})
+
+
+test("DSH exact model resolution declares text-only modality, not just the advisory catalogue", () => {
+  expect(resolvedModelInfo("multiverse-gemma", "gemma-ui-observed")).toEqual({
+    provider: "multiverse-gemma",
+    id: "gemma-ui-observed",
+    name: "gemma-ui-observed",
+    inputModalities: ["text"],
+  })
+  expect(() => resolvedModelInfo("deepseek", "model")).toThrow("BROWSER_PROVIDER_UNSUPPORTED")
 })

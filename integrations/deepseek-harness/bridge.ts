@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
-import type { GenerateOptions } from "@deepseek-ai/dsh-llm"
+import type { GenerateOptions, LlmResolvedModelInfo } from "@deepseek-ai/dsh-llm"
 import type { HarnessChat, HarnessMessage, HarnessTool } from "opencode-multiverse-auth/harness"
 
 const PROVIDER_SITES = Object.freeze({
@@ -121,4 +121,10 @@ export function unsupportedControls(options: GenerateOptions): string[] {
   if (options.stop !== undefined) unsupported.push("stop")
   if (options.reasoningEffort !== undefined) unsupported.push("reasoningEffort")
   return unsupported
+}
+
+/** Exact-model metadata: the website UI accepts text only, so DSH must project images before dispatch. */
+export function resolvedModelInfo(provider: string, model: string): LlmResolvedModelInfo {
+  siteForProvider(provider)
+  return { provider, id: model, name: model, inputModalities: ["text"] }
 }
