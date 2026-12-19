@@ -55,9 +55,13 @@ installed Chrome or Edge. The package depends on `playwright-core` and does
 **not** download a browser at install time. macOS and Linux are not supported.
 Step-by-step guide: [docs/INSTALL-MAGPIE.md](docs/INSTALL-MAGPIE.md).
 
-## Use OpenCode's coding tools
+## Use Duck.ai, Gemma and other site models as OpenCode coding models
 
-For local file reading/editing and shell work, use an OpenCode primary provider with native tool-calling and connect this browser bridge as a local MCP companion. The website-backed providers in this package are text-only; they do not execute OpenCode tools. See [docs/INSTALL-OPENCODE.md](docs/INSTALL-OPENCODE.md) and [examples/opencode-mcp.json](examples/opencode-mcp.json).
+**OpenCode 2.x provider mode (experimental):** load this package as an OpenCode plugin. The site model receives the host's OpenAI-compatible function-tool schemas; when it requests a local operation, this bridge returns a standard assistant `tool_calls` response. OpenCode—not this browser plugin—executes its own file, search, edit and shell tools under the workspace and permission rules you configured. The result is returned to the site model as untrusted tool output so it can continue. This is a guarded text-marker bridge, not native function calling provided by the website: a site model can fail to follow the marker format. Calls are sequential (one at a time); parallel tool calls are not supported.
+
+See [the OpenCode provider setup](docs/INSTALL-OPENCODE.md#mode-a-opencode-provider-plugin) and [the local plugin config example](examples/opencode-provider.jsonc).
+
+**MCP companion mode:** alternatively, connect the local MCP server for `multiverse_sites`, `multiverse_models`, `multiverse_chat` and `multiverse_close_conversation`. This exposes site answers as tools to a separate primary model; it does not make a site model the primary coding model. See [examples/opencode-mcp.json](examples/opencode-mcp.json).
 
 ## Connect a site
 
@@ -151,8 +155,13 @@ acceptance; live status per site is recorded honestly in
 
 ## Deliberate limits
 
-- No native tool calling is claimed, and answers are
-  not native token streaming; the websites offer neither through their UI.
+- The websites do not provide native function calling or token streaming.
+  OpenCode 2.x has an experimental, sequential marker bridge that maps a
+  requested host tool into a standard `tool_calls` response; it never runs
+  local tools inside the plugin. The website model must follow the exact
+  marker protocol, and the host remains responsible for schema validation,
+  permissions and execution. Buffered SSE is compatibility output, not
+  token-by-token website streaming.
 - No automatic retry of a submitted message, no failover to another provider,
   no silent model substitution.
 - A layout change fails closed with a diagnostic and requires reviewed
