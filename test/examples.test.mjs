@@ -102,13 +102,13 @@ test("DeepSeek Harness example uses the official stdio MCP client without claimi
   expect(example).toContain("bin/multiverse-mcp.mjs")
   expect(example).toContain("MULTIVERSE_CONFIG_DIR")
   const guide = read("docs/INSTALL-DEEPSEEK-HARNESS.md")
-  expect(guide).toContain("DSH primary model + Multiverse MCP tools")
+  expect(guide).toContain("MCP companion mode")
   expect(guide).toContain("Native provider mode (experimental)")
   expect(guide).toContain("mcp__multiverse__multiverse_chat")
   expect(guide).toContain("official [\`dsh-mcp-client\` package guide]")
   const hostMatrix = read("docs/HOSTS-AND-AGENTS.md")
-  expect(hostMatrix).toContain("Native \`@deepseek-ai/dsh-mcp-client\` stdio integration")
-  expect(hostMatrix).toContain("Making a website model the primary DSH LLM provider")
+  expect(hostMatrix).toContain("Experimental native LlmAdapter routes")
+  expect(hostMatrix).toContain("installed DSH session tested")
 })
 
 
