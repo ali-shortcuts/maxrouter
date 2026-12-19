@@ -6,6 +6,10 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+- Add an experimental OpenCode 2.x provider tool bridge: site models can request one host-provided OpenAI-compatible function at a time using a strict text marker, and the adapter returns a standard assistant `tool_calls` response. OpenCode remains the only executor of local file/search/edit/shell tools and applies its own validation and permissions. Tool results are correlated to the pending call and framed as untrusted data. This is not native website function calling, does not support parallel calls, and is not yet verified in an installed OpenCode coding session.
+- Preserve legacy hash-only `ConversationPool.find` continuation compatibility while still requiring exact message history and pending-call correlation for tool-result continuations. Add response-shape, marker, conversation and history regressions.
+- Add OpenCode provider-plugin installation instructions and a local `plugins` config example, while keeping the separate MCP companion mode documented as text advice only. Record the unchanged five incomplete website maps and all seven false live-acceptance flags.
+
 ## [0.1.15] - 2026-12-09
 
 - Fix round-2 model tests after a partial round 1 (owner v0.1.8: round 1 requests reached the models, round 2 no request reached / no answers). One model generating past the observation bound left its turn uncertain under the identical probe transcript shared by every model, so the transcript-wide uncertain mark refused all six models in round 2 with zero dispatch. Uncertain state for keyless fresh-start probes is now scoped to the model that actually dispatched (a different model's explicit test is not a replay; keyed/agent/continuation turns keep the transcript-wide guard), uncertain entries/tabs are quarantined from capacity eviction, idle sweep, retirement and warm-tab reuse so reconciliation evidence survives, and reconciliation waits bounded for background observation to settle instead of refusing instantly.
