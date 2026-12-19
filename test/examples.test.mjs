@@ -128,3 +128,14 @@ test("DeepSeek Harness native provider example ships the experimental DSH adapte
   expect(adapter).toContain("ctx.effect(() => () => adapter.dispose())")
   expect(adapter).toContain("resolveRetryPolicy")
 })
+
+
+test("DSH readiness describes the core text projection and unsupported controls accurately", () => {
+  const readiness = read("docs/READINESS.md")
+  expect(readiness).toContain("projects files to read-only path-handle text")
+  expect(readiness).toContain("images to text placeholders")
+  expect(readiness).not.toContain("rejects image/file content")
+  const testing = read("docs/TESTING.md")
+  expect(testing).toContain("not a compilation against an installed DSH package set")
+  expect(testing).toContain("UNSUPPORTED_OPTION")
+})

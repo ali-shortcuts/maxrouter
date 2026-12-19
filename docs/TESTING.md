@@ -1,5 +1,17 @@
 # Test evidence — 2026-12-19
 
+## DeepSeek Harness adapter contract (2026-12-19)
+
+The DSH integration has pure bridge and source-contract tests in `test/integrations/deepseek-harness.test.mjs`:
+
+- Projects DSH system/user/assistant/tool history into the browser harness's OpenAI-compatible transcript, preserving tool-call IDs and tool-result correlation.
+- Converts the current DSH `ToolSchema[]` into the browser bridge's bounded function schemas.
+- Keeps provider routes restricted to the two offline-mapped guest sites, scopes conversations by caller-supplied DSH `SessionId`, and rejects unsupported image/file block types if any reach the adapter.
+- Identifies `temperature`, `maxTokens`, `stop` and `reasoningEffort` as unsupported and the adapter raises DSH's stable `UNSUPPORTED_OPTION` failure rather than silently dropping explicit controls.
+- Verifies the BrowserHarness forwards the host tool schema and returns the one-call result with its scoped conversation ID.
+
+DSH core normally converts file attachments to text-only path handles and images to textual placeholders before invoking this text-only route; it does not pass their binary content through the adapter. These tests are synthetic contract checks, **not a compilation against an installed DSH package set or an installed DSH runtime acceptance test**. The integration source imports DSH packages from the user's DSH environment. No installed DSH process has yet loaded the plugin or completed a project-file tool call. See [INSTALL-DEEPSEEK-HARNESS.md](INSTALL-DEEPSEEK-HARNESS.md).
+
 ## OpenCode host-tool bridge contract (2026-12-19)
 
 The experimental provider bridge has dedicated synthetic coverage:
