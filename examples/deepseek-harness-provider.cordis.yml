@@ -1,6 +1,7 @@
 # Merge into the active DSH profile's cordis.yml.
+# Replace this placeholder with the absolute path to your installed package.
 - id: multiverse-browser-provider
-  name: './node_modules/opencode-multiverse-auth/integrations/deepseek-harness/index.ts'
+  name: 'C:/absolute/path/to/project/node_modules/opencode-multiverse-auth/integrations/deepseek-harness/index.ts'
   config:
     providers:
       - multiverse-duckai

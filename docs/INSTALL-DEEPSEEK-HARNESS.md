@@ -4,7 +4,7 @@ This integration uses DeepSeek Harness's **native MCP client** to expose Multive
 
 There are two distinct ways to use a website model with an agent:
 
-- **Supported here: DSH primary model + Multiverse MCP tools.** DSH's selected model remains the agent's primary model. It can call Duck.ai, Gemma or another mapped site as a separate text-advice tool, then continue with its own filesystem, shell and other DSH tools.
+- **MCP companion mode:** DSH's selected primary model stays in charge and calls Multiverse browser tools as separate text-advice tools; it then continues with its own filesystem, shell and other DSH tools.
 - **Also available experimentally: website model as DSH's primary LLM provider.** This repository now includes a separate DSH `LlmAdapter` plugin for Duck.ai and Gemma. It is a browser text bridge, not native website function calling, and still needs acceptance in an installed DSH session.
 
 The configuration below follows DSH's official [`dsh-mcp-client` package guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md), which documents stdio servers, the `serverName` namespace and the `mcp__<serverName>__<tool>` model-facing tool names.
@@ -112,9 +112,7 @@ Close another host using the same browser profile before starting DSH. A profile
 
 ## Provider adapter status
 
-DSH documents a separate custom provider path: implement `LlmAdapter.stream()` using its `GenerateOptions` and `StreamChunk` contracts, then register the adapter with `ctx.llm.registerAdapter()`. A proper Multiverse DSH provider would need to translate DSH message/tool-call history to the browser bridge, expose the site model catalogue, preserve stable provider/model identity, and return DSH-native text/tool-call chunks. That is a separate deliverable and is **not** claimed by this MCP integration. See DSH's official [LLM adapter guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/practice/llm-adapter.md).
-
-The present MCP mode is the supported way to use Multiverse from DSH without pretending it is a native DSH LLM provider.
+The experimental DSH-native provider adapter is included in this package at `integrations/deepseek-harness/index.ts`. It implements the official `LlmAdapter.stream()` / `GenerateOptions` / `StreamChunk` contract and registers the `multiverse-duckai` and `multiverse-gemma` routes with `ctx.llm.registerAdapter()`. See the native provider section below and DSH's official [LLM adapter guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/practice/llm-adapter.md).
 
 ## Native provider mode (experimental)
 
@@ -122,11 +120,11 @@ This mode makes a connected Duck.ai or Gemma website model the DSH agent's selec
 
 ### 1. Add the provider adapter plugin
 
-The adapter is shipped at integrations/deepseek-harness/index.ts. Merge this row into the active DSH profile's cordis.yml:
+The adapter is shipped at integrations/deepseek-harness/index.ts. DSH's local TypeScript plugin loader requires an absolute file path. Replace the placeholder below with the actual absolute path to this file inside your installed Multiverse package, then merge the row into the active DSH profile's cordis.yml:
 
 ~~~yaml
 - id: multiverse-browser-provider
-  name: './node_modules/opencode-multiverse-auth/integrations/deepseek-harness/index.ts'
+  name: 'C:/absolute/path/to/project/node_modules/opencode-multiverse-auth/integrations/deepseek-harness/index.ts'
   config:
     providers:
       - multiverse-duckai

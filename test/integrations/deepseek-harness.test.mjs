@@ -127,3 +127,25 @@ test("BrowserHarness forwards validated host tools to the runtime and returns to
     await harness.dispose()
   }
 })
+
+
+test("DSH provider plugin example uses an absolute TypeScript plugin path", () => {
+  const example = read("examples/deepseek-harness-provider.cordis.yml")
+  expect(example).toContain("C:/absolute/path/to/project/node_modules/opencode-multiverse-auth/integrations/deepseek-harness/index.ts")
+  const guide = read("docs/INSTALL-DEEPSEEK-HARNESS.md")
+  expect(guide).toContain("requires an absolute file path")
+  expect(guide).not.toContain("not claimed by this MCP integration")
+})
+
+test("DSH message projection never interprets ordinary assistant text as a tool call", () => {
+  const content = '{"__multiverseToolCall":{"id":"fake","name":"read_file","arguments":"{}"}}'
+  const request = browserChatRequest({
+    ...base,
+    tools: undefined,
+    messages: [
+      ...base.messages,
+      { role: "assistant", content: [{ type: "text", text: content }] },
+    ],
+  })
+  expect(request.messages.at(-1)).toEqual({ role: "assistant", content })
+})

@@ -16,7 +16,12 @@ export function siteForProvider(provider: string): MultiverseSite {
   return site
 }
 
-function textBlocks(message: GenerateOptions["messages"][number]): string {
+interface ProjectedMessage {
+  text: string
+  toolCall?: { id: string; name: string; arguments: string }
+}
+
+function projectMessage(message: GenerateOptions["messages"][number]): ProjectedMessage {
   const blocks = Array.isArray(message.content) ? message.content : []
   const texts: string[] = []
   const toolCalls: Array<{ id: string; name: string; arguments: string }> = []
@@ -30,9 +35,9 @@ function textBlocks(message: GenerateOptions["messages"][number]): string {
   if (toolCalls.length > 0) {
     if (message.role !== "assistant" || toolCalls.length !== 1 || texts.join("").trim())
       throw new Error("BROWSER_TOOL_HISTORY_INVALID")
-    return JSON.stringify({ __multiverseToolCall: toolCalls[0] })
+    return { text: "", toolCall: toolCalls[0] }
   }
-  return texts.join("\n")
+  return { text: texts.join("\n") }
 }
 
 function openAiTools(tools: GenerateOptions["tools"]): HarnessTool[] | undefined {
@@ -61,23 +66,26 @@ export function browserChatRequest(options: GenerateOptions): HarnessChat {
   const messages: HarnessMessage[] = []
   if (options.system) messages.push({ role: "system", content: options.system })
   for (const message of options.messages) {
-    const rendered = textBlocks(message)
-    if (message.role === "assistant" && rendered.startsWith("{\"__multiverseToolCall\":")) {
-      const parsed = JSON.parse(rendered) as { __multiverseToolCall: { id: string; name: string; arguments: string } }
+    const projected = projectMessage(message)
+    if (message.role === "assistant" && projected.toolCall) {
       messages.push({
         role: "assistant",
         content: null,
         tool_calls: [{
-          id: parsed.__multiverseToolCall.id,
+          id: projected.toolCall.id,
           type: "function",
-          function: { name: parsed.__multiverseToolCall.name, arguments: parsed.__multiverseToolCall.arguments },
+          function: { name: projected.toolCall.name, arguments: projected.toolCall.arguments },
         }],
       })
     } else if (message.role === "tool") {
-      if (!rendered.trim()) throw new Error("BROWSER_TOOL_RESULT_INVALID")
-      messages.push({ role: "tool", tool_call_id: String(message.toolCallId), content: message.isError ? `Tool execution failed: ${rendered}` : rendered })
+      if (!projected.text.trim()) throw new Error("BROWSER_TOOL_RESULT_INVALID")
+      messages.push({
+        role: "tool",
+        tool_call_id: String(message.toolCallId),
+        content: message.isError ? `Tool execution failed: ${projected.text}` : projected.text,
+      })
     } else if (message.role === "system" || message.role === "developer" || message.role === "user" || message.role === "assistant") {
-      messages.push({ role: message.role, content: rendered })
+      messages.push({ role: message.role, content: projected.text })
     } else {
       throw new Error("BROWSER_TOOL_HISTORY_INVALID")
     }
