@@ -5,7 +5,7 @@ This integration uses DeepSeek Harness's **native MCP client** to expose Multive
 There are two distinct ways to use a website model with an agent:
 
 - **Supported here: DSH primary model + Multiverse MCP tools.** DSH's selected model remains the agent's primary model. It can call Duck.ai, Gemma or another mapped site as a separate text-advice tool, then continue with its own filesystem, shell and other DSH tools.
-- **Not implemented here: website model as DSH's primary LLM provider.** DSH has a separate `LlmAdapter` provider extension contract, but this repository does not yet ship a dedicated DSH provider adapter. MCP support must not be mistaken for that capability.
+- **Also available experimentally: website model as DSH's primary LLM provider.** This repository now includes a separate DSH `LlmAdapter` plugin for Duck.ai and Gemma. It is a browser text bridge, not native website function calling, and still needs acceptance in an installed DSH session.
 
 The configuration below follows DSH's official [`dsh-mcp-client` package guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md), which documents stdio servers, the `serverName` namespace and the `mcp__<serverName>__<tool>` model-facing tool names.
 
@@ -115,3 +115,38 @@ Close another host using the same browser profile before starting DSH. A profile
 DSH documents a separate custom provider path: implement `LlmAdapter.stream()` using its `GenerateOptions` and `StreamChunk` contracts, then register the adapter with `ctx.llm.registerAdapter()`. A proper Multiverse DSH provider would need to translate DSH message/tool-call history to the browser bridge, expose the site model catalogue, preserve stable provider/model identity, and return DSH-native text/tool-call chunks. That is a separate deliverable and is **not** claimed by this MCP integration. See DSH's official [LLM adapter guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/practice/llm-adapter.md).
 
 The present MCP mode is the supported way to use Multiverse from DSH without pretending it is a native DSH LLM provider.
+
+## Native provider mode (experimental)
+
+This mode makes a connected Duck.ai or Gemma website model the DSH agent's selected LLM provider. The adapter registers two stable routes, discovers actual model IDs from the website UI, converts DSH messages and active tool schemas to the existing browser bridge, and maps one returned website tool marker into the DSH-native tool-call block. DSH's own agent loop executes the local tools and sends the correlated result on the next model turn.
+
+### 1. Add the provider adapter plugin
+
+The adapter is shipped at integrations/deepseek-harness/index.ts. Merge this row into the active DSH profile's cordis.yml:
+
+~~~yaml
+- id: multiverse-browser-provider
+  name: './node_modules/opencode-multiverse-auth/integrations/deepseek-harness/index.ts'
+  config:
+    providers:
+      - multiverse-duckai
+      - multiverse-gemma
+~~~
+
+The adapter imports the DSH LLM, brand, Cordis and Schemastery packages from the active DSH installation, plus opencode-multiverse-auth/harness from the installed Multiverse package. It is not a stand-alone LLM API server and creates no HTTP listener.
+
+### 2. Authorize and discover
+
+Use the same private MULTIVERSE_CONFIG_DIR and visible browser connection procedure documented above. Only Duck.ai and Gemma currently pass the offline chat-map check. Restart DSH after connecting. The adapter's listModels(provider) reads the current enabled UI catalogue and never invents model IDs. If the site is not connected or the map is incomplete, it returns no selectable models.
+
+Select the live multiverse-gemma or multiverse-duckai provider route and an exact model ID discovered from that UI. A programmatic agent may use ctx.llm.listModels('multiverse-gemma') and then create an agent with that provider and model: models[0].id. DSH supplies a stable sessionId; the adapter hashes it into a stable, scoped local conversation identity.
+
+### 3. Tool calls and limitations
+
+The adapter exposes the DSH request's active ToolSchema[] to the site as OpenAI-compatible function schemas. A site model may request one tool by emitting the exact Multiverse marker; the adapter returns one DSH tool-call block, then DSH's agent loop executes the tool and sends its result back. This is not a native tool API from Duck.ai/Gemma: the model can ignore or malformedly emit the marker, in which case the bridge fails closed. Parallel/multiple calls and token streaming from the site are unsupported.
+
+The provider retry policy is set to zero because a timeout can leave a website turn uncertain; do not replay an uncertain request. Image and file blocks are rejected, and the adapter does not fabricate context limits, token usage, reasoning capability or pricing. Pure bridge tests do not establish live DSH acceptance. **No installed DSH process has yet loaded the adapter or completed a project-file tool call.** See the official LLM adapter guide at https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/practice/llm-adapter.md.
+
+## MCP companion mode
+
+The separate @deepseek-ai/dsh-mcp-client integration remains available when a different primary DSH model should call Multiverse site/model/chat tools for text advice. It does not make a website model the primary LLM provider.

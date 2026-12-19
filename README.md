@@ -61,7 +61,9 @@ Step-by-step guide: [docs/INSTALL-MAGPIE.md](docs/INSTALL-MAGPIE.md).
 
 See [the OpenCode provider setup](docs/INSTALL-OPENCODE.md#mode-a-opencode-provider-plugin) and [the local plugin config example](examples/opencode-provider.jsonc).
 
-**MCP companion mode:** connect the local MCP server for `multiverse_sites`, `multiverse_models`, `multiverse_chat` and `multiverse_close_conversation`. It exposes site answers as tools to a separate primary model; it does not make a site model that model's primary provider. This mode is documented for [OpenCode](docs/INSTALL-OPENCODE.md#mode-b-mcp-companion) and [DeepSeek Harness](docs/INSTALL-DEEPSEEK-HARNESS.md). The DSH example uses its official `@deepseek-ai/dsh-mcp-client` package and stdio.
+**DeepSeek Harness native provider mode (experimental):** load `integrations/deepseek-harness/index.ts`. It registers `multiverse-duckai` and `multiverse-gemma`, discovers actual model IDs from the connected UI and maps one site text-marker tool request to a DSH-native tool-call block. DSH executes its own local tools. This is sequential, text-only, non-streaming at the website boundary, and has not yet passed installed-DSH acceptance. See [DSH provider setup](docs/INSTALL-DEEPSEEK-HARNESS.md#native-provider-mode-experimental).
+
+**MCP companion mode:** connect the local MCP server for `multiverse_sites`, `multiverse_models`, `multiverse_chat` and `multiverse_close_conversation`. It exposes site answers as tools to a separate primary model. The official DSH MCP-client setup remains in [the DSH guide](docs/INSTALL-DEEPSEEK-HARNESS.md#mcp-companion-mode).
 
 ## Connect a site
 

@@ -1,0 +1,7 @@
+# Merge into the active DSH profile's cordis.yml.
+- id: multiverse-browser-provider
+  name: './node_modules/opencode-multiverse-auth/integrations/deepseek-harness/index.ts'
+  config:
+    providers:
+      - multiverse-duckai
+      - multiverse-gemma

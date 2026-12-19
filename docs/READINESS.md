@@ -2,6 +2,12 @@
 
 Date: 2026-12-19. **This is an experimental build, not a completed seven-site integration.** Browser launch, a model menu, synthetic tests and green CI do not establish a completed live conversation.
 
+## Experimental DeepSeek Harness native provider (2026-12-19)
+
+A separate DSH `LlmAdapter` plugin registers `multiverse-duckai` and `multiverse-gemma`. It obtains only live UI-discovered model IDs, carries DSH `sessionId` into a stable scoped browser conversation, converts DSH messages/tool schemas through the text bridge, and emits DSH-native `text` or single `tool-call` blocks. Its provider retry policy is explicitly zero so uncertain browser turns are never automatically replayed. The adapter is text-only, non-streaming at the website boundary, supports one sequential tool call, rejects image/file content, and reports no fabricated token usage, context limits, reasoning capability or pricing.
+
+Pure contract tests cover message/history projection, tool schema translation, conversation identity, missing-session rejection for tool flows and DSH chunk response classification. The DSH-specific TypeScript adapter uses the official `LlmAdapter` API and is shipped in the npm tarball, but its DSH dependencies come from the user's own DSH installation. **No installed DSH process has yet loaded or exercised the plugin.** This is an experimental adapter pending live host acceptance.
+
 ## Experimental OpenCode host-tool bridge (2026-12-19)
 
 The OpenCode 2.x package-root provider adapter now advertises the host-tool capability for discovered site models and includes an experimental sequential marker bridge:
