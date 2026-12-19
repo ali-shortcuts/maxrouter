@@ -189,7 +189,17 @@ export function arenaModelInventory(snapshots) {
       modelPickers,
       status: modelPickers.length ? "model-picker-observed" : "no-model-picker-observed"
     }
-    latest.set(snapshot.view, view)
+    const previous = latest.get(snapshot.view)
+    const capturedMs = Date.parse(view.capturedAt ?? "")
+    const previousMs = Date.parse(previous?.capturedAt ?? "")
+    // Captures can be replayed/imported out of order in tests or future
+    // persisted reports. Prefer actual capture time; use insertion order
+    // only when neither snapshot has a parseable timestamp.
+    if (!previous
+      || Number.isFinite(capturedMs) && (!Number.isFinite(previousMs) || capturedMs >= previousMs)
+      || !Number.isFinite(capturedMs) && !Number.isFinite(previousMs)) {
+      latest.set(snapshot.view, view)
+    }
     history.push({
       view: snapshot.view,
       capturedAt: view.capturedAt,
