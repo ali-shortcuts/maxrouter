@@ -40,6 +40,27 @@ jobs:
       - name: only the browser driver and local MCP protocol SDK are runtime dependencies
         run: node -e "const assert=require('node:assert/strict'); assert.deepEqual(Object.keys(require('./package.json').dependencies||{}).sort(), ['@modelcontextprotocol/sdk', 'playwright-core'])"
 
+  dsh-adapter-types:
+    name: DSH adapter types (0.3.0-rc.4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.22.3
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Install pinned official DSH type packages
+        run: >
+          npm install --no-save --package-lock=false --ignore-scripts --no-audit --no-fund
+          @deepseek-ai/dsh-llm@0.3.0-rc.4
+          @deepseek-ai/dsh-brand@0.3.0-rc.4
+          @deepseek-ai/dsh-error@0.3.0-rc.4
+          @deepseek-ai/cordis@4.2.1
+          @deepseek-ai/schemastery@3.20.1
+      - run: npm run typecheck:dsh
+
   browser:
     name: real Chromium, synthetic UI only
     runs-on: ubuntu-latest

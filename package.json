@@ -71,7 +71,8 @@
     "doctor": "node bin/opencode-multiverse-auth.mjs doctor",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run build",
-    "test:browser": "node --test test/browser/*.node.mjs"
+    "test:browser": "node --test test/browser/*.node.mjs",
+    "typecheck:dsh": "tsc --noEmit -p tsconfig.dsh.json"
   },
   "magpie": {
     "name": "Multiverse · Browser only",

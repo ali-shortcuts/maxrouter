@@ -129,6 +129,8 @@ test("DeepSeek Harness native provider example ships the experimental DSH adapte
   expect(guide).toContain("^24.22.3 || >=26.13.1")
   expect(guide).toContain("Developer preview")
   expect(guide).toContain("are **not** part of the normal `npm run typecheck`")
+  expect(guide).toContain("npm run typecheck:dsh")
+  expect(guide).toContain("pinned DSH `0.3.0-rc.4` type-package snapshot")
   const adapter = read("integrations/deepseek-harness/index.ts")
   expect(adapter).toContain("extends LlmAdapter")
   expect(adapter).toContain("ctx.llm.registerAdapter(config.providers, adapter)")
