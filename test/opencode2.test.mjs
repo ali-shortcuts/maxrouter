@@ -189,7 +189,7 @@ test("OpenCode 2.x local fetch wrapper forwards optional tool metadata to the te
     const streamed = await options.fetch("https://multiverse-browser.invalid/v1/chat/completions", {
       method: "POST", body: JSON.stringify({ ...body, stream: true })
     })
-    const events = (await streamed.text()).trim().split("\\n\\n")
+    const events = (await streamed.text()).trim().split("\n\n")
     expect(JSON.parse(events[0].slice(6)).choices[0].delta.tool_calls).toEqual([{ index: 0, ...toolCall }])
     expect(JSON.parse(events[1].slice(6)).choices[0].finish_reason).toBe("tool_calls")
     expect(events.at(-1)).toBe("data: [DONE]")
