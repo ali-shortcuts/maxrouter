@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test"
 import { readFileSync } from "node:fs"
-import { browserChatRequest, resultKind, resolvedModelFromCatalog, siteForProvider, unsupportedControls, validateProviderRoutes } from "../../integrations/deepseek-harness/bridge.ts"
+import { browserChatRequest, providerName, resultKind, resolvedModelFromCatalog, siteForProvider, unsupportedControls, validateProviderRoutes } from "../../integrations/deepseek-harness/bridge.ts"
 
 const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8")
 
@@ -19,10 +19,22 @@ const base = {
   }],
 }
 
-test("DSH provider routes are explicit and limited to the mapped guest sites", () => {
-  expect(siteForProvider("multiverse-duckai")).toBe("duckai")
-  expect(siteForProvider("multiverse-gemma")).toBe("gemma")
+test("DSH registers exactly the seven approved site routes with human-readable provider labels", () => {
+  const routes = [
+    ["multiverse-duckai", "duckai", "Multiverse · Duck.ai"],
+    ["multiverse-g4f", "g4f", "Multiverse · G4F Chat"],
+    ["multiverse-askai", "askai", "Multiverse · AskAI.free"],
+    ["multiverse-t3-chat", "t3-chat", "Multiverse · T3 Chat"],
+    ["multiverse-gemma", "gemma", "Multiverse · Gemma AI"],
+    ["multiverse-infinall", "infinall", "Multiverse · Infinall"],
+    ["multiverse-arena", "arena", "Multiverse · Arena"],
+  ]
+  for (const [provider, site, label] of routes) {
+    expect(siteForProvider(provider)).toBe(site)
+    expect(providerName(provider)).toBe(label)
+  }
   expect(() => siteForProvider("deepseek")).toThrow("BROWSER_PROVIDER_UNSUPPORTED")
+  expect(() => providerName("deepseek")).toThrow("BROWSER_PROVIDER_UNSUPPORTED")
 })
 
 test("DSH request projects system/user messages, active schemas and stable session scope", () => {
@@ -209,10 +221,39 @@ test("DSH preserves a valid empty tool result with its original call ID", () => 
 })
 
 
-test("DSH plugin provider configuration is restricted to unique mapped routes", () => {
+test("DSH provider configuration accepts all seven unique allowlisted routes", () => {
+  const all = [
+    "multiverse-duckai", "multiverse-g4f", "multiverse-askai", "multiverse-t3-chat",
+    "multiverse-gemma", "multiverse-infinall", "multiverse-arena",
+  ]
+  expect(() => validateProviderRoutes(all)).not.toThrow()
   expect(() => validateProviderRoutes(["multiverse-duckai", "multiverse-gemma"])).not.toThrow()
   expect(() => validateProviderRoutes(["multiverse-duckai"])).not.toThrow()
   expect(() => validateProviderRoutes([])).toThrow("BROWSER_PROVIDER_CONFIG_INVALID")
   expect(() => validateProviderRoutes(["multiverse-gemma", "multiverse-gemma"])).toThrow("BROWSER_PROVIDER_CONFIG_INVALID")
-  expect(() => validateProviderRoutes(["deepseek"])).toThrow("BROWSER_PROVIDER_UNSUPPORTED")
+  expect(() => validateProviderRoutes([...all, "deepseek"])).toThrow("BROWSER_PROVIDER_UNSUPPORTED")
+})
+
+test("DSH coding composition exposes local file, search, PowerShell, background jobs, todos and subagents", () => {
+  const example = read("examples/deepseek-harness-coding.cordis.yml")
+  for (const packageName of [
+    "@deepseek-ai/dsh-fs-local",
+    "@deepseek-ai/dsh-fs-observation-policy",
+    "@deepseek-ai/dsh-working-directory",
+    "@deepseek-ai/dsh-working-directory-context",
+    "@deepseek-ai/dsh-subprocess-local",
+    "@deepseek-ai/dsh-pwsh-local",
+    "@deepseek-ai/dsh-jobs-local",
+    "@deepseek-ai/dsh-tool-fs",
+    "@deepseek-ai/dsh-tool-fs-search",
+    "@deepseek-ai/dsh-tool-pwsh",
+    "@deepseek-ai/dsh-tool-jobs",
+    "@deepseek-ai/dsh-tool-todo",
+    "@deepseek-ai/dsh-subagent-spawn-in-process",
+    "@deepseek-ai/dsh-tool-subagent",
+  ]) expect(example).toContain(packageName)
+  expect(example).toContain("enableRunInBackground: true")
+  expect(example).toContain("allowParallelInProgress: true")
+  expect(example).toContain("MULTIVERSE_CONFIG_DIR")
+  expect(example).toContain("multiverse-arena")
 })
