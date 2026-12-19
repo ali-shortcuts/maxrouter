@@ -142,6 +142,7 @@ export function resolvedModelFromCatalog(
   model: string,
   catalog: readonly { id: string; name: string }[],
 ): LlmResolvedModelInfo {
+  siteForProvider(provider)
   const entry = catalog.find((candidate) => candidate.id === model)
   if (!entry) throw new Error("BROWSER_MODEL_UNAVAILABLE")
   return { provider, id: model, name: entry.name, inputModalities: ["text"] as const }
