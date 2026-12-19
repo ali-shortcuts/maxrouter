@@ -61,3 +61,10 @@ A separate `[arena-surface-review]` trigger now reviews **only** the Arena site 
 ## Arena Mode / Modality / Model observations
 
 Focused run **50466698271** opened only Arena's home plus Direct, Text Direct, Side-by-Side, Agent and Code. Mode was observed as Chat/Agent; Modality as Text, Code, Image, Video, Web Search and Auto. Direct/Text Direct exposed an accessible-name Model dialog trigger, Side-by-Side used one shared Model trigger in this anonymous public layout, and Agent's Model button was disabled. Code's Model button had visible text but no `aria-label`, which is why the focused selector now accepts either the exact `aria-label="Model"` or a dialog button whose own visible text is exactly matched by the reviewed `Model` text selector. All menus were closed using Escape. No options were selected and no prompt was entered or sent.
+
+
+## Latest corrected Arena snapshot — run 50467212478
+
+The Arena-only job **155720019177** completed successfully on commit `f9fbe747e6a9e46bdeb6316408d37a58d240f734`. Direct, Text Direct, Side-by-Side, Agent and Code returned HTTP 200. It captured 22 visible Model labels in Direct/Text Direct/Side-by-Side and 19 in Code. Mode exposed Chat/Agent; Modality was view-specific (five options on Direct/Text Direct/Side-by-Side; Code additionally showed Video; Agent had no separate Modality picker). No enabled individual Model selector appeared in Agent in this run. The exact names and previous 32-option snapshot variation are recorded in [ARENA-PUBLIC-CATALOGUE.md](ARENA-PUBLIC-CATALOGUE.md).
+
+The review remained anonymous and read-only. No model was selected and no message was sent; `liveChatVerified=false` remains for every site.

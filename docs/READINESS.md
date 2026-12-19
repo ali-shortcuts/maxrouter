@@ -38,7 +38,7 @@ Execution order, remaining TODOs and completion criteria are tracked in [COMPLET
 | T3 Chat | Partial map recorded 2026-12-10 (composer/send/new-chat/busy/error reviewed in guest probes; model-picker trigger observed, options unmapped). An earlier CI browser received HTTP 429; later guest loads returned HTTP 200. | No reply has ever rendered in a probe: the chat request waits on an hCaptcha token that timed out in the headless VM (surfaced as the mapped error). Assistant/completion selectors and the complete picker mapping are missing; hCaptcha/rate limits must not be bypassed. No further VM load/send without fresh owner authorization. |
 | Gemma | **Recorded DONE guest flow plus an independent alternate-enabled-model ORCHID flow:** both completed two exact runtime replies in the same tab/ID and cache without a third Send. The new run discovered ten enabled UI choices and selected one different from the initial choice. Production final-answer map unchanged. | Google login, imported cookies and installed-Magpie/OpenCode acceptance remain unverified. UI identities do not independently establish backend model identity or entitlement. |
 | Infinall | Email field and Continue with email on the live sign-in UI. | Google was not observed there. No account created or credentials entered; authenticated chat/model mapping remains unavailable. |
-| Arena | Public Direct, text-direct, Side-by-Side, Agent and Code pages returned HTTP 200 in anonymous review run 50464359923; home and Code Model menus opened read-only, while Agent showed a disabled Model control. Image Direct, Video and Search returned HTTP 429 and were not retried. | No login or completed reply; this is public structure/model-menu evidence only. Authenticated per-mode model capabilities, response extraction and continuation remain unverified. |
+| Arena | Latest Arena-only anonymous run 50467212478 (job 155720019177): Direct, Text Direct, Side-by-Side, Agent and Code returned HTTP 200. Mode menu showed Chat/Agent. Direct/Text Direct/Side-by-Side Modality menus showed Image, Web Search, Code, Text, Auto; Code also showed Video. Visible Model-label counts: 22 on Direct/Text Direct/Side-by-Side and 19 on Code. Agent had no enabled individual Model selector in the latest review (a prior snapshot showed a disabled control). | No authenticated login or completed reply. Labels are UI snapshot data, not verified backend IDs, entitlements or capabilities. No model selected or prompt sent. Arena's assistant/final-answer/completion map and continuation remain missing. |
 
 UI model labels are not independent proof of underlying model identity, entitlement, price or quota. Disabled/Upgrade choices must not be advertised as usable models. DeepSeek is available only if the connected site's selectable UI actually offers it; it is not an eighth provider or an API fallback.
 
@@ -186,13 +186,13 @@ Four new regressions failed before implementation. Final tests cover prompt acce
 
 ### Arena public UI selector evidence (2026-12-19)
 
-The focused anonymous review of five previously HTTP-200 surfaces (run 50466698271) observed the following public controls without sending any prompt or selecting any option:
+The corrected Arena-only review, run 50467212478 (job 155720019177), inspected five public HTTP-200 views anonymously. It did not send a prompt or select an option:
 
-- The Mode dropdown offers **Chat** (compare/test models) and **Agent** (agent workflow).
-- The Modality dropdown offers **Text**, **Code**, **Image**, **Video**, **Web Search** and **Auto**.
-- Direct and Text Direct expose an accessible `Model` dialog trigger. Side-by-Side showed a single shared Model trigger in this anonymous layout, not two independent columns.
-- Agent exposes the `Agent` Mode dropdown but its Model button is disabled; it does not expose an individual agent model ID in the public selector.
-- Code exposes a Model button with visible text `Model` and no accessible-name attribute, while Direct uses `aria-label="Model"`. The read-only selector now supports both observed forms and the follow-up CI review passed. Direct/Text Direct/Side-by-Side displayed 22 labels each; Code displayed 19. The dated label snapshot is [ARENA-PUBLIC-CATALOGUE.md](ARENA-PUBLIC-CATALOGUE.md).
-- UI-visible model names are catalogue labels only. They do not independently prove backend model identity, account entitlement, per-model tool support or successful generation.
+- Mode: Chat and Agent on the reviewed views.
+- Modality: Direct/Text Direct/Side-by-Side showed Image, Web Search, Code, Text and Auto; Code view also showed Video; Agent had no separate Modality picker.
+- Visible Model labels: 22 each in Direct, Text Direct and Side-by-Side; 19 in Code. Side-by-Side showed one shared Model trigger in this public layout.
+- Agent: no enabled individual Model selector appeared in the latest run; an earlier snapshot showed a disabled Model control. No hidden orchestrator identity was captured.
 
-No prompt, model selection, send, login or app connection occurred; all `liveChatVerified` flags remain false. The previously rate-limited Image Direct, Video and Search page URLs were not revisited; their modality names were visible from the public Modality menu.
+The exact labels and the earlier differing 32-option snapshot are recorded in [ARENA-PUBLIC-CATALOGUE.md](ARENA-PUBLIC-CATALOGUE.md). These names are UI labels, not verified backend IDs, account entitlements, provider identities or tool capabilities.
+
+No prompt, model selection, send, login or app connection occurred; all `liveChatVerified` flags remain false. The Image Direct, Video and Search direct page routes returned HTTP 429 in the first route review and were not revisited in the targeted follow-up. Their modality names being visible in a menu does not establish access or generation support.

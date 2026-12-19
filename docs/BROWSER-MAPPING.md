@@ -105,3 +105,6 @@ After filling the composer, verify the selected model again for native and custo
 Arena now exposes multiple first-party routes (Direct, Side-by-Side, Agent, Code, Image, Video and Search). The opt-in public review visits the fixed same-origin routes listed in [PUBLIC-UI-REVIEW.md](PUBLIC-UI-REVIEW.md), records only bounded control metadata and may open the previously reviewed Model dropdown solely for read-only inspection. It never selects an option or submits a message.
 
 The Arena model picker observed on a public landing page is not sufficient to map all surfaces or authenticated sessions. Each mode needs its own reviewed composer/send/selection/response lifecycle. In Agent Mode, the visible Agent selector and remote workflow are not proof of a direct model ID or a local host tool call. Authenticated session and final-answer/completion evidence remains a prerequisite before any selector is promoted into `sites.mjs`.
+
+
+The latest exact Arena Mode, Modality and visible model-label snapshot is recorded in [ARENA-PUBLIC-CATALOGUE.md](ARENA-PUBLIC-CATALOGUE.md). Keep its view-specific menu contents and historical snapshots separate; none is production mapping evidence.

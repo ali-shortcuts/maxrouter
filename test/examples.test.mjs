@@ -171,8 +171,11 @@ test("Arena public UI snapshot records the 2026-12-19 labels without promoting t
     expect(direct).toContain(label)
   }
   for (const label of ["MaxRouter", "Anthropicclaude-sonnet-5-5-high", "gpt-6.3-astra-medium"]) expect(code).toContain(label)
-  expect(snapshot).toContain("the Model button was disabled")
+  expect(snapshot).toContain("one shared Model trigger")
   expect(snapshot).toContain("does not prove")
+  expect(snapshot).toContain("50466698271")
+  expect(snapshot).toContain("32 visible labels")
+  expect(snapshot).toContain("not a guarantee of current or owner-account availability")
   expect(snapshot).toContain("429 — not retried")
   expect(snapshot).toContain("liveChatVerified=false")
   expect(read("README.md")).toContain("docs/ARENA-PUBLIC-CATALOGUE.md")

@@ -52,7 +52,7 @@ Doctor is an **offline configuration check**, not a browser access, installed-Ch
 | T3 Chat | false | false | mapping incomplete | Partial map recorded 2026-12-10 (composer/send/newChat/busy/error); no reply has rendered (hCaptcha token timeout in the headless VM), so assistant/completion and the complete picker mapping are missing. Earlier HTTP 429 was route-dependent. |
 | Gemma AI | true | false | host unverified | Initial and alternate-UI-model guest flows observed; account/cookie and actual installed-host gates remain open. |
 | Infinall | false | false | site blocked / mapping incomplete | Independent email-login gate; owner separately reported CloudFront 403. No authorized chat DOM. |
-| Arena | false | false | site blocked / mapping incomplete | Independent Google/email-login gate after one Send; owner separately reported Cloudflare 403. No accepted chat/model DOM. |
+| Arena | false | false | site blocked / mapping incomplete | Earlier Send attempt opened Google/email sign-in; later anonymous UI review discovered public Mode/Modality/Model menus only. Latest snapshot: 22 labels in Direct/Text Direct/Side-by-Side, 19 in Code; Agent has no enabled individual model picker. Authenticated answer and continuation map still absent. |
 
 No row is `ready`. A site's external gate is not a plugin installation failure. `mappingReady:true` is structural only, not a claim that selectors still match an accessible live page.
 
@@ -154,3 +154,6 @@ The package remains 6.0.1 and unpublished. A packed consumer can verify import p
 
 
 - **Arena Mode/Modality selector review (2026-12-19, run 50466698271):** the public Mode selector exposes Chat and Agent; Modality exposes Text, Code, Image, Video, Web Search and Auto. Direct/Text Direct expose a Model dropdown by accessible name; Side-by-Side presented one shared Model selector in the reviewed anonymous layout. Agent's Model button is disabled. Code's Model trigger is identified by visible button text, not an aria-label; the selector has been updated to accept both observed forms. No selection, prompt, Send or login occurred. UI labels are not verified backend model IDs and do not complete the site's runtime map. See [PUBLIC-UI-REVIEW.md](PUBLIC-UI-REVIEW.md) and the exact [Arena public catalogue snapshot](ARENA-PUBLIC-CATALOGUE.md).
+
+
+- **Latest public catalogue (2026-12-19, run 50467212478):** five views (Direct, Text Direct, Side-by-Side, Agent, Code) returned HTTP 200. Mode showed Chat/Agent. Direct/Text Direct/Side-by-Side Modality menus showed Image, Web Search, Code, Text and Auto; Code also showed Video. Visible model labels: 22 on Direct/Text Direct/Side-by-Side and 19 in Code. Agent exposed no enabled individual Model selector in this run. The earlier run 50466698271 showed 32 labels on Direct/Side-by-Side, proving the displayed inventory varies by snapshot. Exact labels are in [ARENA-PUBLIC-CATALOGUE.md](ARENA-PUBLIC-CATALOGUE.md). No prompt/model selection/Send/login occurred; this is not chat acceptance.

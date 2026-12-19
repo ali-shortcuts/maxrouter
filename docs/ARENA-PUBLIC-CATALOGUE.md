@@ -6,12 +6,15 @@
 
 ## Mode and Modality menus
 
-| Menu | Visible choices |
-|---|---|
-| Mode | Chat; Agent |
-| Modality | Text; Code; Image; Video; Web Search; Auto |
+| View | Visible Mode choices | Visible Modality choices |
+|---|---|---|
+| Direct | Chat; Agent | Image; Web Search; Code; Text; Auto |
+| Text Direct | Chat; Agent | Image; Web Search; Code; Text; Auto |
+| Side-by-Side | Chat; Agent | Image; Web Search; Code; Text; Auto |
+| Code | Chat; Agent | Video; Image; Web Search; Code; Text; Auto |
+| Agent | Chat; Agent | No separate Modality picker visible |
 
-The Modality choices describe Arena work modes/capabilities; they are **not** six additional model providers.
+These are menu choices in the inspected view, not six additional model providers. A visible option does not prove that a particular signed-in account can use that modality or that its completion lifecycle is compatible with this bridge.
 
 ## Direct / Text Direct / Side-by-Side model labels
 
@@ -68,9 +71,15 @@ The Code view displayed 19 labels:
 
 Code uses a dialog button whose visible text is `Model` but has no `aria-label`. Direct/Text/SxS use an accessible-name Model trigger. The read-only inspector handles both observed forms, and the Arena-only CI job passed.
 
+## Why the earlier snapshot is not merged into the latest list
+
+The earlier focused review, run **50466698271**, captured 32 visible labels on Direct and Side-by-Side, while Text Direct showed 22. Its Direct and Side-by-Side menus included additional labels such as `gemini-4-carbon-high`, `gemini-4-neon-high`, `Anthropicclaude-opus-5.5-high`, `gpt-6.2-astra-max`, `grok-4.7-xhigh`, `mistral-large-4-high` and `MiniMax-M4`. These did not all appear in the later 22-label snapshot.
+
+Do not merge both runs into one current catalogue. The counts and labels changed between snapshots, so the menu is dynamic and likely session/rollout-dependent. The latest report is the most recent recorded snapshot, not a guarantee of current or owner-account availability.
+
 ## Agent Mode boundary
 
-The public Agent view exposed Mode `Agent`, but its Model button was disabled and no individual model list was available. The selected orchestrator is not revealed in the public picker. Do not map Agent Mode to one of the 22 Direct labels or pretend its hidden orchestrator is a selectable model.
+The public Agent view exposed the Mode `Agent`, but the latest targeted review found no matching enabled individual Model trigger; an earlier public snapshot displayed a disabled Model button. No individual model list was available. The selected orchestrator is not revealed in the public picker. Do not map Agent Mode to one of the 22 Direct labels or pretend its hidden orchestrator is a selectable model.
 
 Agent Mode is a separate remote workflow with its own workspace and agent controls. It is not the same as a local OpenCode/DSH agent using local project tools.
 
