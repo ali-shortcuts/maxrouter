@@ -135,3 +135,14 @@ export function validateProviderRoutes(providers: string[]): void {
   }
   for (const provider of providers) siteForProvider(provider)
 }
+
+/** Resolve only an exact model currently selectable in the live site catalogue. */
+export function resolvedModelFromCatalog(
+  provider: string,
+  model: string,
+  catalog: readonly { id: string; name: string }[],
+): LlmResolvedModelInfo {
+  const entry = catalog.find((candidate) => candidate.id === model)
+  if (!entry) throw new Error("BROWSER_MODEL_UNAVAILABLE")
+  return { provider, id: model, name: entry.name, inputModalities: ["text"] as const }
+}

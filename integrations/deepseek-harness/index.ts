@@ -5,7 +5,7 @@ import { LlmAdapter, LlmError, resolveRetryPolicy } from "@deepseek-ai/dsh-llm"
 import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, ResolvedRetryPolicy, StreamChunk, ToolCallId } from "@deepseek-ai/dsh-llm"
 import { BrowserHarness } from "opencode-multiverse-auth/harness"
 import type { HarnessChat, HarnessResult } from "opencode-multiverse-auth/harness"
-import { browserChatRequest, resultKind, resolvedModelInfo, siteForProvider, unsupportedControls, validateProviderRoutes } from "./bridge.ts"
+import { browserChatRequest, resultKind, resolvedModelFromCatalog, siteForProvider, unsupportedControls, validateProviderRoutes } from "./bridge.ts"
 
 export interface Config { providers: string[] }
 
@@ -37,8 +37,10 @@ export class MultiverseBrowserAdapter extends LlmAdapter {
     return resolveRetryPolicy({ mode: "normal", maxRetries: 0 }, "multiverse-browser")
   }
 
-  resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-    return Promise.resolve(resolvedModelInfo(provider, model))
+  async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
+    const site = siteForProvider(provider)
+    const listed = await this.harness.models({ site }, signal)
+    return resolvedModelFromCatalog(provider, model, listed.models)
   }
 
   async listModels(provider: string): Promise<readonly LlmModelInfo[]> {

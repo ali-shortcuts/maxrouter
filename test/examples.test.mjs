@@ -144,9 +144,11 @@ test("DSH readiness describes the core text projection and unsupported controls 
 test("DSH adapter explicitly overrides exact model resolution for text-only capability", () => {
   const adapter = read("integrations/deepseek-harness/index.ts")
   expect(adapter).toContain("resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo>")
-  expect(adapter).toContain("resolvedModelInfo(provider, model)")
+  expect(adapter).toContain("resolvedModelFromCatalog(provider, model, listed.models)")
+  expect(adapter).toContain("this.harness.models({ site }, signal)")
   const bridge = read("integrations/deepseek-harness/bridge.ts")
-  expect(bridge).toContain('inputModalities: ["text"]')
+  expect(bridge).toContain('inputModalities: ["text"] as const')
+  expect(bridge).toContain("BROWSER_MODEL_UNAVAILABLE")
 })
 
 

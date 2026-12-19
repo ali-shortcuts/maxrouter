@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test"
 import { readFileSync } from "node:fs"
-import { browserChatRequest, resultKind, resolvedModelInfo, siteForProvider, unsupportedControls, validateProviderRoutes } from "../../integrations/deepseek-harness/bridge.ts"
+import { browserChatRequest, resultKind, resolvedModelFromCatalog, siteForProvider, unsupportedControls, validateProviderRoutes } from "../../integrations/deepseek-harness/bridge.ts"
 
 const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8")
 
@@ -175,14 +175,19 @@ test("DSH sampling and reasoning controls are explicitly identified as unsupport
 })
 
 
-test("DSH exact model resolution declares text-only modality, not just the advisory catalogue", () => {
-  expect(resolvedModelInfo("multiverse-gemma", "gemma-ui-observed")).toEqual({
+test("DSH exact model resolution validates the live catalogue and preserves the UI display name", () => {
+  const catalog = [
+    { id: "gemma-fast-ui", name: "Gemma Fast" },
+    { id: "gemma-pro-ui", name: "Gemma Pro" },
+  ]
+  expect(resolvedModelFromCatalog("multiverse-gemma", "gemma-fast-ui", catalog)).toEqual({
     provider: "multiverse-gemma",
-    id: "gemma-ui-observed",
-    name: "gemma-ui-observed",
+    id: "gemma-fast-ui",
+    name: "Gemma Fast",
     inputModalities: ["text"],
   })
-  expect(() => resolvedModelInfo("deepseek", "model")).toThrow("BROWSER_PROVIDER_UNSUPPORTED")
+  expect(() => resolvedModelFromCatalog("multiverse-gemma", "removed-model", catalog)).toThrow("BROWSER_MODEL_UNAVAILABLE")
+  expect(() => resolvedModelFromCatalog("deepseek", "model", catalog)).toThrow("BROWSER_PROVIDER_UNSUPPORTED")
 })
 
 
