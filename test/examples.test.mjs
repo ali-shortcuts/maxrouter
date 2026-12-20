@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test"
 import { readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
-import { validateOptions } from "../src/browser/runtime.mjs"
+import { validateOptions, internalProtocolText } from "../src/browser/runtime.mjs"
 import { siteById, selectorMap } from "../src/browser/sites.mjs"
 import { parseSiteCookies } from "../src/browser/cookies.mjs"
 const root = new URL("../", import.meta.url)
@@ -24,7 +24,7 @@ test("per-provider host options example cannot configure HTTP transport", () => 
 test("OpenCode provider plugin example uses the V2 plugin directory contract", () => {
   const config = JSON.parse(read("examples/opencode-provider.jsonc"))
   expect(config.$schema).toBe("https://opencode.ai/config.json")
-  expect(config.plugins).toEqual(["C:/path/to/opencode-multiverse-auth"])
+  expect(config.plugins).toEqual(["C:/path/to/maxrouter"])
   expect(config.plugins[0].endsWith(".mjs")).toBe(false)
   const guide = read("docs/INSTALL-OPENCODE.md")
   const providerSection = guide.split("### 2. Load the package in OpenCode")[1]
@@ -40,11 +40,11 @@ test("OpenCode MCP example stays a separate local text-advice mode", () => {
   const config = JSON.parse(read("examples/opencode-mcp.json"))
   expect(config.$schema).toBe("https://opencode.ai/config.json")
   expect(Object.keys(config.mcp)).toEqual(["servers"])
-  expect(Object.keys(config.mcp.servers)).toEqual(["multiverse-browser"])
-  const server = config.mcp.servers["multiverse-browser"]
+  expect(Object.keys(config.mcp.servers)).toEqual(["maxrouter-browser"])
+  const server = config.mcp.servers["maxrouter-browser"]
   expect(server.type).toBe("local")
-  expect(server.command).toEqual(["node", "/absolute/path/to/opencode-multiverse-auth/bin/multiverse-mcp.mjs"])
-  expect(server.environment.MULTIVERSE_CONFIG_DIR).toBe("/absolute/path/to/private/multiverse-config")
+  expect(server.command).toEqual(["node", "/absolute/path/to/maxrouter/bin/maxrouter-mcp.mjs"])
+  expect(server.environment.MAXROUTER_CONFIG_DIR).toBe("/absolute/path/to/private/maxrouter-config")
   const guide = read("docs/INSTALL-OPENCODE.md")
   const mcpSection = guide.split("## Mode B: MCP companion")[1]
   const jsonConfig = mcpSection.match(/\x60\x60\x60json\r?\n([\s\S]*?)\r?\n\x60\x60\x60/)
@@ -118,7 +118,7 @@ test("offline smoke script registers exactly the seven providers with valid meth
 test("documentation distinguishes mapping, fixture tests, live verification and migration", () => {
   const readme = read("README.md")
   for (const text of ["magpie plugin add", "examples/", "BROWSER_MAPPING_REQUIRED", "not seven live-verified", "token streaming", "Remove those connections", "Google may refuse"]) expect(readme).toContain(text)
-  expect(readme).toContain("live reply/continuation/cache acceptance pending")
+  expect(readme).toContain("live reply/continuation/cache acceptance still pending")
   expect(readme).toContain("two-turn guest runtime flows verified")
   expect(readme).not.toContain("multi-model test sequence verified live as guest")
 })
@@ -126,16 +126,16 @@ test("documentation distinguishes mapping, fixture tests, live verification and 
 test("DeepSeek Harness example uses the official stdio MCP client without claiming a primary provider", () => {
   const example = read("examples/deepseek-harness-mcp.cordis.yml")
   expect(example).toContain("name: '@deepseek-ai/dsh-mcp-client'")
-  expect(example).toContain("serverName: multiverse")
+  expect(example).toContain("serverName: maxrouter")
   expect(example).toContain("transport: stdio")
   expect(example).toContain("toolCallTimeoutMs: 360000")
   expect(example).toContain("command: node")
-  expect(example).toContain("bin/multiverse-mcp.mjs")
-  expect(example).toContain("MULTIVERSE_CONFIG_DIR")
+  expect(example).toContain("bin/maxrouter-mcp.mjs")
+  expect(example).toContain("MAXROUTER_CONFIG_DIR")
   const guide = read("docs/INSTALL-DEEPSEEK-HARNESS.md")
   expect(guide).toContain("MCP companion mode")
   expect(guide).toContain("Native provider mode (experimental)")
-  expect(guide).toContain("mcp__multiverse__multiverse_chat")
+  expect(guide).toContain("mcp__maxrouter__maxrouter_chat")
   expect(guide).toContain("official [\`dsh-mcp-client\` package guide]")
   const hostMatrix = read("docs/HOSTS-AND-AGENTS.md")
   expect(hostMatrix).toContain("Experimental native `LlmAdapter` routes")
@@ -149,8 +149,8 @@ test("DeepSeek Harness native provider example ships the experimental DSH adapte
   const example = read("examples/deepseek-harness-provider.cordis.yml")
   expect(example).toContain("integrations/deepseek-harness/index.ts")
   for (const route of [
-    "multiverse-duckai", "multiverse-g4f", "multiverse-askai", "multiverse-t3-chat",
-    "multiverse-gemma", "multiverse-infinall", "multiverse-arena",
+    "maxrouter-duckai", "maxrouter-g4f", "maxrouter-askai", "maxrouter-t3-chat",
+    "maxrouter-gemma", "maxrouter-infinall", "maxrouter-arena",
   ]) expect(example).toContain(route)
   const guide = read("docs/INSTALL-DEEPSEEK-HARNESS.md")
   expect(guide).toContain("seven registered routes")
@@ -170,6 +170,49 @@ test("DeepSeek Harness native provider example ships the experimental DSH adapte
   expect(adapter).toContain("ctx.llm.registerAdapter(config.providers, adapter)")
   expect(adapter).toContain("ctx.effect(() => () => adapter.dispose())")
   expect(adapter).toContain("resolveRetryPolicy")
+})
+
+
+test("DSH example overlays carry checkpoint/stall guidance and keep MCP reconnect off", () => {
+  const overlays = [
+    "examples/deepseek-harness-coding.cordis.yml",
+    "examples/deepseek-harness-mcp.cordis.yml",
+    "examples/deepseek-harness-provider.cordis.yml",
+  ].map(read)
+  for (const raw of overlays) {
+    // Unwrap comment lines so guidance phrases survive re-wrapping.
+    const overlay = raw.replace(/^# ?/gm, "").replace(/\s+/g, " ")
+    // Profile patch overlays, not standalone compositions.
+    expect(overlay).toContain("cordis.patch.yml")
+    expect(overlay).toContain("- insert:")
+    // Checkpoint before long tasks: todo state + git snapshot, approval-gated.
+    expect(overlay).toContain("done / in-progress / next")
+    expect(overlay).toContain("`git status`")
+    expect(overlay).toContain("`git diff --stat`")
+    expect(overlay).toContain("explicit approval")
+    // CAPTCHA/login pause: solve in the open window, resume same Session.
+    expect(overlay).toContain("already-open browser window")
+    expect(overlay).toContain("same DSH Session")
+    // Uncertain turns are never retried/resent; switch is manual + handoff.
+    expect(overlay).toContain("uncertain turn")
+    expect(overlay).toContain("explicit and manual")
+    expect(overlay).toContain("handoff summary")
+    expect(overlay).toContain("files changed + diff stat")
+    expect(overlay).toContain("last diagnostic code")
+    expect(overlay).toContain("whether the last turn is uncertain")
+  }
+  const [coding, mcp] = overlays
+  // Coding overlay overrides canonical base rows by id; it re-mounts nothing.
+  for (const id of [
+    "sandbox-policy", "approval", "fs-sandbox", "fs-observation-policy",
+    "spill-policy", "jobs", "tool-fs", "tool-fs-search", "tool-pwsh",
+    "tool-jobs", "tool-todo", "tool-subagent-control", "tool-subagent",
+  ]) expect(coding).toContain(`- id: ${id}`)
+  expect(coding.match(/- insert:/g)).toHaveLength(1)
+  // MCP reconnect stays disabled, with the uncertain-turn rationale inline.
+  expect(mcp).toContain("reconnect:\n          enabled: false")
+  expect(mcp).toContain("auto-reconnect could silently resend an uncertain")
+  expect(mcp).toContain("never retry an uncertain turn")
 })
 
 
@@ -234,10 +277,14 @@ test("DSH readiness describes the seven routes, local coding boundary and unsupp
 test("DSH adapter explicitly overrides exact model resolution for text-only capability", () => {
   const adapter = read("integrations/deepseek-harness/index.ts")
   expect(adapter).toContain("async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo>")
-  expect(adapter).toContain("resolvedModelFromCatalog(provider, model, listed.models)")
-  expect(adapter).toContain("if (signal?.aborted) throw signal.reason ?? error")
-  expect(adapter).toContain("throw failureOf(error)")
-  expect(adapter).toContain("this.harness.models({ site }, signal)")
+  expect(adapter).toContain("resolvedModelFromCatalog(provider, model, models)")
+  // Abort surfaces a coded AbortError stub, never the raw signal.reason.
+  expect(adapter).toContain("if (signal?.aborted) throw sanitizedAbortReason()")
+  expect(adapter).not.toContain("throw signal.reason")
+  expect(adapter).toContain("throw failureOf(error, this.lastDiscoveryError(site))")
+  // Discovery is coalesced per site; one caller's abort must not
+  // cancel another caller's shared discovery.
+  expect(adapter).toContain("this.coalesceDiscovery(site, () => this.harness.models({ site }))")
   const bridge = read("integrations/deepseek-harness/bridge.ts")
   expect(bridge).toContain('inputModalities: ["text"] as const')
   expect(bridge).toContain("BROWSER_MODEL_UNAVAILABLE")
@@ -246,20 +293,20 @@ test("DSH adapter explicitly overrides exact model resolution for text-only capa
 
 test("DSH adapter validates its provider list before constructing browser resources", () => {
   const adapter = read("integrations/deepseek-harness/index.ts")
-  expect(adapter.indexOf("validateProviderRoutes(config.providers)")).toBeLessThan(adapter.indexOf("new MultiverseBrowserAdapter()"))
+  expect(adapter.indexOf("validateProviderRoutes(config.providers)")).toBeLessThan(adapter.indexOf("new MaxRouterBrowserAdapter()"))
   const bridge = read("integrations/deepseek-harness/bridge.ts")
   expect(bridge).toContain("BROWSER_PROVIDER_CONFIG_INVALID")
 })
 
 
-test("v0.1.16 release metadata is aligned and latest G4F evidence stays fail-closed", () => {
+test("v0.2.0 release metadata is aligned and latest G4F evidence stays fail-closed", () => {
   const pkg = JSON.parse(read("package.json"))
   const lock = JSON.parse(read("package-lock.json"))
-  expect(pkg.version).toBe("0.1.16")
+  expect(pkg.version).toBe("0.2.0")
   expect(lock.version).toBe(pkg.version)
   expect(lock.packages[""].version).toBe(pkg.version)
-  expect(read("README.md")).toContain("Current version: 0.1.16")
-  expect(read("CHANGELOG.md")).toContain("## [0.1.16] - 2026-12-19")
+  expect(read("README.md")).toContain("Current version: 0.2.0")
+  expect(read("CHANGELOG.md")).toContain("## [0.2.0] - 2026-12-19")
 
   const readiness = read("docs/READINESS.md")
   expect(readiness).toContain("50481173035")
@@ -267,4 +314,95 @@ test("v0.1.16 release metadata is aligned and latest G4F evidence stays fail-clo
   expect(readiness).toContain("zero enabled model values")
   expect(readiness).toContain("guestChat.submitted=false")
   expect(readiness).toContain("No G4F message was sent")
+})
+
+test("docs state sampling controls are ignored on the OpenCode/Magpie face, not honoured", () => {
+  for (const path of ["README.md", "docs/INSTALL-OPENCODE.md", "docs/INSTALL-MAGPIE.md"]) {
+    const doc = read(path)
+    for (const text of ["temperature", "top_p", "max_tokens", "max_completion_tokens", "response_format", "seed", "stop", "accepted and ignored", "UNSUPPORTED_OPTION"])
+      expect(doc).toContain(text)
+  }
+  expect(read("README.md")).toContain("does not cap the reply")
+})
+
+test("readiness does not overclaim host-tool advertisement for discovered models", () => {
+  const readiness = read("docs/READINESS.md")
+  expect(readiness).not.toContain("advertises the host-tool capability for discovered site models")
+  expect(readiness).toContain("advertised host-tool capability is **L4-gated, not discovery-based**")
+  expect(readiness).toContain("discovered, untested or L3-or-below models advertise `tool_call: false`")
+})
+
+test("header alias migration and legacy-only internal names are documented truthfully", () => {
+  const readme = read("README.md")
+  expect(readme).toContain("Legacy-only internal names (deliberate decision, no MaxRouter alias)")
+  for (const name of [
+    "x-maxrouter-conversation-id", "x-maxrouter-agent-scope",
+    "x-multiverse-conversation-id", "x-multiverse-agent-scope",
+    "https://multiverse-browser.invalid/v1",
+    "multiverse-arena-model-inventory-v1", "multiverse-arena-menu-snapshot-v1",
+    "multiverse-controls-v2"
+  ]) expect(readme).toContain(name)
+  // x-maxrouter-* is the only emitted spelling; legacy is read-accepted
+  // and both spellings present must agree exactly (WAVE7-15).
+  expect(readme).toContain("are the only spellings emitted")
+  expect(readme).toContain("remain accepted on read")
+  expect(readme).toContain("must agree exactly")
+  expect(readme).not.toContain("No `x-maxrouter-*` header is emitted or accepted")
+  const agents = read("AGENTS.md")
+  expect(agents).toContain("Legacy-only internal names with deliberately no MaxRouter alias")
+  expect(agents).toContain("emit only the `x-maxrouter-conversation-id`")
+  expect(agents).toContain("must agree exactly")
+  expect(agents).not.toContain("no MaxRouter alias — the `x-multiverse-conversation-id`")
+  const sessions = read("docs/SESSIONS.md")
+  for (const name of [
+    "x-maxrouter-conversation-id", "x-maxrouter-agent-scope",
+    "x-multiverse-conversation-id", "x-multiverse-agent-scope"
+  ]) expect(sessions).toContain(name)
+  expect(sessions).toContain("must agree exactly")
+  expect(sessions).toContain("never emitted")
+})
+
+test("chunk ack/missing markers: MAXROUTER primary, legacy dual-accepted, documented", () => {
+  const readme = read("README.md")
+  const agents = read("AGENTS.md")
+  for (const doc of [readme, agents]) {
+    expect(doc).toContain("[[MAXROUTER_TOOL_RESULT_ACK]]")
+    expect(doc).toContain("[[MAXROUTER_TOOL_RESULT_MISSING]]")
+    expect(doc).toContain("[[MULTIVERSE_TOOL_RESULT_ACK]]")
+    expect(doc).toContain("[[MULTIVERSE_TOOL_RESULT_MISSING]]")
+    expect(doc).not.toContain("no `MAXROUTER_` variant is instructed or")
+    expect(doc).not.toContain("only forms the\n    chunk prompts instruct")
+  }
+  // Runtime internal-protocol classification accepts both exact spellings
+  // (never a host final answer) and rejects near-miss brands / prose.
+  const ack = (brand) =>
+    `[[${brand}_TOOL_RESULT_ACK]] delivery=0123456789abcdef part=1/3 bytes=0-10 check=0123456789ab`
+  const missing = (brand) =>
+    `[[${brand}_TOOL_RESULT_MISSING]] delivery=0123456789abcdef parts=1,3`
+  for (const brand of ["MAXROUTER", "MULTIVERSE"]) {
+    expect(internalProtocolText(ack(brand))).toBe(true)
+    expect(internalProtocolText(missing(brand))).toBe(true)
+  }
+  expect(internalProtocolText(ack("MAXROUTERX"))).toBe(false)
+  expect(internalProtocolText(`done ${ack("MAXROUTER")}`)).toBe(false)
+})
+
+test("issue templates never instruct npx maxrouter; security link is the current repo", () => {
+  // maxrouter is not published to npm and the GitHub rename is pending:
+  // `npx maxrouter` would fetch/run an unverified third-party package.
+  for (const name of ["bug_report.md", "protocol_break.md", "security_issue.md", "config.yml"]) {
+    const text = read(`.github/ISSUE_TEMPLATE/${name}`)
+    expect(text).not.toContain("npx maxrouter")
+    expect(text).not.toContain("npx opencode-multiverse-auth")
+    expect(text).not.toContain("github.com/ali-shortcuts/maxrouter")
+  }
+  for (const name of ["bug_report.md", "protocol_break.md"]) {
+    const text = read(`.github/ISSUE_TEMPLATE/${name}`)
+    expect(text).toContain("node bin/maxrouter.mjs doctor")
+    expect(text.toLowerCase()).toContain("rename")
+    expect(text.toLowerCase()).toContain("pending")
+    expect(text.toLowerCase()).toContain("local")
+  }
+  expect(read(".github/ISSUE_TEMPLATE/config.yml")).toContain(
+    "https://github.com/ali-shortcuts/opencode-multiverse-auth/blob/main/SECURITY.md")
 })

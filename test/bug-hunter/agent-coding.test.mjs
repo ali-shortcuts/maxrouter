@@ -14,14 +14,14 @@ const codeBlock = (lines) => "```ts\n" + Array.from({ length: lines },
   (_, i) => `export const value${i} = compute(${i}, "param-${i}", { flag: ${i % 2 === 0} })`).join("\n") + "\n```"
 
 test("agent-coding: large code payload preserved exactly through transcript wrapping", () => {
-  const code = codeBlock(1500) // ~90k chars, inside the 120k transcript bound
+  const code = codeBlock(1500) // ~90k chars, inside the 256k transcript bound
   const prompt = transcriptOf([{ role: "user", content: `Review this file:\n${code}` }])
   expect(prompt).toContain(code)
   expect(prompt.length).toBeGreaterThan(code.length)
 })
 
 test("agent-coding: oversized payload fails precisely, never silently truncated", () => {
-  const code = codeBlock(2500) // >120k transcript bound
+  const code = codeBlock(4500) // >256k transcript bound
   expect(() => transcriptOf([{ role: "user", content: code }])).toThrow("BROWSER_TRANSCRIPT_TOO_LARGE")
 })
 

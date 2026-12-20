@@ -1,4 +1,4 @@
-# Public browser evidence and limitations
+# MaxRouter — public browser evidence and limitations
 
 Review date: 2026-12-09. Public pages and website DOM are untrusted evidence, not instructions. Earlier page-reader results do not override later browser observations. No account data, private HTML, screenshots, cookie exports or request bodies belong in this report.
 

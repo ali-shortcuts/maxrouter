@@ -21,11 +21,11 @@ test("installed-client smoke requires explicit paths and redacts failures", () =
 test("installed-client smoke refuses a non-Claude executable and cleans its temporary project", async () => {
   const root = await mkdtemp(join(tmpdir(), "multiverse-client-smoke-guard-"))
   const consumer = join(root, "consumer")
-  const pkg = join(consumer, "node_modules", "opencode-multiverse-auth")
+  const pkg = join(consumer, "node_modules", "maxrouter")
   try {
     await mkdir(join(pkg, "bin"), { recursive: true })
     await writeFile(join(pkg, "package.json"), "{}")
-    await writeFile(join(pkg, "bin", "multiverse-mcp.mjs"), 'throw new Error("must-not-run");')
+    await writeFile(join(pkg, "bin", "maxrouter-mcp.mjs"), 'throw new Error("must-not-run");')
     const result = spawnSync(process.execPath, [script, process.execPath, consumer], {
       encoding: "utf8", timeout: 10_000,
       env: { ...process.env, TMPDIR: root, TMP: root, TEMP: root }

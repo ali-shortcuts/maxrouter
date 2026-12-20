@@ -267,3 +267,17 @@ test("cancel settles the helper even while validation is still running", async (
     await confirming.catch(() => {})
   } finally { releaseValidate(); helper.cancel() }
 })
+
+test("confirmation helper HTML-escapes the site label on both helper pages", async () => {
+  const label = `<script>alert("x")</script> & 'Site'`
+  const escaped = "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;Site&#39;"
+  for (const options of [{}, { pasteCookies: true, importCookies: async () => {} }]) {
+    const helper = await confirmationPage({ label, ...options, validate: async () => {} })
+    try {
+      const html = await (await fetch(helper.url)).text()
+      expect(html).toContain(escaped)
+      expect(html).not.toContain(label)
+      expect(html).not.toContain("<script>")
+    } finally { helper.cancel() }
+  }
+})

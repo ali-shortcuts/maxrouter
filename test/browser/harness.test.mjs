@@ -58,7 +58,7 @@ test("harness is lazy, routes fixed profiles and hashes stable agent scopes with
   expect(harness.listSites().every((site) => site.liveChatVerified === false)).toBe(true)
   const controller = new AbortController()
   const models = await harness.models({ site: "gemma" }, controller.signal)
-  expect(models.models).toEqual([{ id: "ui-real", name: "Observed UI choice" }])
+  expect(models.models).toEqual([{ id: "ui-real", name: "Observed UI choice", tested: UNTESTED, modelTestFlags: UNTESTED }])
   expect(JSON.stringify(models)).not.toContain("private-ui-value")
   const input = { site: "gemma", model: "ui-real", messages: message, conversationId: "agent-session", agent: "planner" }
   await harness.chat(input, controller.signal)
@@ -167,4 +167,363 @@ test("simultaneous harness shutdown callers await the same cleanup instead of re
   await second
   expect(complete).toBe(true)
   expect(calls).toBe(1)
+})
+
+test("harness forwards tools and tool choice, isolates agents, and recovers after mid-loop cancellation", async () => {
+  const seen = []
+  let mode = "call"
+  const harness = new BrowserHarness({ connections: { gemma: newProfileId() }, runtimeFactory: () => ({
+    chatTurn: async (profile, request, signal, scope) => {
+      seen.push({ request, scope })
+      if (mode === "hang") await new Promise((_, reject) =>
+        signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true }))
+      return { text: "fixture", conversationId: "conv-fixture", cached: false,
+        toolCall: { id: "call_fixture", type: "function", function: { name: "read_file", arguments: "{}" } } }
+    },
+    dispose: async () => {}
+  }) })
+  const tools = [{ type: "function", function: { name: "read_file", parameters: { type: "object" } } }]
+  try {
+    const input = { site: "gemma", model: "ui-real", messages: message, conversationId: "shared-session", agent: "planner", tools, toolChoice: "required", parallelToolCalls: true }
+    const result = await harness.chat(input)
+    expect(result.toolCall.function.name).toBe("read_file")
+    expect(seen[0].request.tools).toEqual(tools)
+    expect(seen[0].request.tool_choice).toBe("required")
+    expect(seen[0].request.parallel_tool_calls).toBe(true)
+    // Same conversation key, different agent: a different scope namespace,
+    // so one agent's pending tool call can never be answered by another.
+    await harness.chat({ ...input, agent: "reviewer" })
+    expect(seen[1].scope.key).toBe(seen[0].scope.key)
+    expect(seen[1].scope.agent).not.toBe(seen[0].scope.agent)
+    // Cancellation mid-loop rejects, frees the pending slot, and the next
+    // call still works (no wedged harness).
+    mode = "hang"
+    const controller = new AbortController()
+    const pending = harness.chat(input, controller.signal)
+    controller.abort()
+    await expect(pending).rejects.toHaveProperty("name", "AbortError")
+    mode = "call"
+    expect((await harness.chat(input)).toolCall.id).toBe("call_fixture")
+  } finally { await harness.dispose() }
+})
+
+// --- WAVE2-6: model-tests protocol, capability honesty, status surface ---
+
+const UNTESTED = {
+  level: -1, listed: false, selectable: false, answers: false,
+  continues: false, toolMarker: false, codingLoop: false,
+  toolCallClaim: false, codingAgentClaim: false,
+  repairAssisted: false, expiresAt: null
+}
+const emptyCheckpointStore = { list: async () => [], load: async () => { throw new Error("BROWSER_CHECKPOINT_NOT_FOUND") } }
+
+test("capability flags are structured and honest: tested baseline, text-marker-sequential bridge, never native", async () => {
+  const harness = new BrowserHarness({ connections: { gemma: newProfileId() }, checkpointStore: emptyCheckpointStore, runtimeFactory: () => ({
+    // A runtime must not be able to invent native tools or tested tiers.
+    models: async () => new Map([["ui-real", { id: "ui-real", name: "Observed", nativeTools: true,
+      tested: { level: 5, codingLoop: true }, capabilities: { nativeTools: true } }]]),
+    chatTurn: async () => ({ text: "fixture", conversationId: "conv-fixture", cached: false,
+      toolBridge: { type: "native", native: true }, capabilities: { nativeTools: true, nativeStreaming: true } }),
+    dispose: async () => {}
+  }) })
+  try {
+    const site = harness.listSites().find((entry) => entry.id === "gemma")
+    expect(site.capabilities).toMatchObject({ textOnly: true, nativeTools: false, nativeStreaming: false, tested: UNTESTED })
+    expect(site.capabilities.toolBridge).toMatchObject({
+      type: "text-marker-sequential", kind: "text-marker", mode: "sequential",
+      native: false, parallel: false, maxCallsPerTurn: 1, hostExecutes: true
+    })
+    expect(site.lastDiscoveryError).toBeNull()
+    const listed = await harness.models({ site: "gemma" })
+    expect(listed.lastDiscoveryError).toBeNull()
+    expect(listed.capabilities.nativeTools).toBe(false)
+    expect(listed.capabilities.tested).toEqual(UNTESTED)
+    expect(listed.models).toEqual([{ id: "ui-real", name: "Observed", tested: UNTESTED, modelTestFlags: UNTESTED }])
+    const chat = await harness.chat({ site: "gemma", model: "ui-real", messages: message, conversationId: "s1", agent: "planner" })
+    expect(chat.capabilities).toMatchObject({ nativeTools: false, nativeStreaming: false, tested: UNTESTED })
+    expect(chat.toolBridge.type).toBe("text-marker-sequential")
+    expect(chat.toolBridge.native).toBe(false)
+  } finally { await harness.dispose() }
+})
+
+test("discovery failures surface a sanitized lastDiscoveryError and success clears it", async () => {
+  let fail = true
+  const harness = new BrowserHarness({ connections: { gemma: newProfileId() }, checkpointStore: emptyCheckpointStore, runtimeFactory: () => ({
+    models: async () => {
+      if (fail) throw new Error("BROWSER_CATALOGUE_UNAVAILABLE: https://private.test/?token=secret fixture-prompt")
+      return new Map([["ui-real", { id: "ui-real", name: "Observed" }]])
+    },
+    dispose: async () => {}
+  }) })
+  try {
+    await expect(harness.models({ site: "gemma" })).rejects.toThrow("BROWSER_CATALOGUE_UNAVAILABLE")
+    const recorded = harness.listSites().find((entry) => entry.id === "gemma").lastDiscoveryError
+    expect(recorded).toMatchObject({ code: "BROWSER_CATALOGUE_UNAVAILABLE", site: "gemma", operation: "models", automaticRetry: false })
+    expect(typeof recorded.at).toBe("number")
+    expect(JSON.stringify(recorded)).not.toContain("secret")
+    expect(JSON.stringify(recorded)).not.toContain("private.test")
+    expect(harness.lastDiscoveryError("gemma")).toEqual(recorded)
+    expect(harness.lastDiscoveryError("duckai")).toBeNull()
+    const status = await harness.status({ site: "gemma" })
+    expect(status.lastDiscoveryError).toEqual(recorded)
+    expect(status.checkpoint).toBeNull()
+    expect(status.stall).toBeNull()
+    fail = false
+    const listed = await harness.models({ site: "gemma" })
+    expect(listed.lastDiscoveryError).toBeNull()
+    expect(harness.listSites().find((entry) => entry.id === "gemma").lastDiscoveryError).toBeNull()
+  } finally { await harness.dispose() }
+})
+
+test("a runtime-reported lastDiscoveryError is sanitized, never passed through raw", async () => {
+  const harness = new BrowserHarness({ connections: { gemma: newProfileId() }, runtimeFactory: () => ({
+    lastDiscoveryError: { code: "BROWSER_RATE_LIMITED", site: "gemma", at: 123, automaticRetry: true, detail: "secret-detail" },
+    chatTurn: async () => ({ text: "fixture", conversationId: "conv-fixture", cached: false }),
+    dispose: async () => {}
+  }) })
+  try {
+    expect(harness.listSites().find((entry) => entry.id === "gemma").lastDiscoveryError).toBeNull()
+    await harness.chat({ site: "gemma", model: "ui-real", messages: message, conversationId: "s1", agent: "planner" })
+    const recorded = harness.listSites().find((entry) => entry.id === "gemma").lastDiscoveryError
+    expect(recorded).toEqual({ code: "BROWSER_RATE_LIMITED", site: "gemma", operation: "models", at: 123, automaticRetry: false })
+    expect(JSON.stringify(recorded)).not.toContain("secret-detail")
+  } finally { await harness.dispose() }
+})
+
+test("modelTest without a probe fails closed as blocked, dispatches nothing and claims nothing", async () => {
+  let created = 0
+  const harness = new BrowserHarness({ connections: { gemma: newProfileId() }, runtimeFactory: () => {
+    created++
+    return { models: async () => new Map(), chatTurn: async () => { throw new Error("must-not-dispatch") }, dispose: async () => {} }
+  } })
+  try {
+    const result = await harness.modelTest({ site: "gemma", model: "ui-real", auth: "guest", upTo: 2 })
+    expect(result.status).toBe("blocked")
+    expect(result.code).toBe("MODEL_TEST_PROBE_UNAVAILABLE")
+    expect(result.dispatched).toBe(false)
+    expect(result.results).toEqual([])
+    expect(result.missingProbeMethods).toEqual(["listModels", "selectModel", "sendTurn"])
+    expect(result.tested).toEqual(UNTESTED)
+    expect(result.capabilities.tested).toEqual(UNTESTED)
+    expect(result.key).toEqual({ site: "gemma", mode: "Chat", modality: "Text", provider: null, model: "ui-real", auth: "guest" })
+    expect(harness.exportModelTestClaims()).toEqual([])
+    expect(created).toBe(1)
+  } finally { await harness.dispose() }
+})
+
+test("modelTest validates the exact identity key and tier options before touching a runtime", async () => {
+  let created = 0
+  const harness = new BrowserHarness({ connections: { gemma: newProfileId(), arena: newProfileId(), g4f: newProfileId() },
+    runtimeFactory: () => { created++; throw new Error("must-not-create") } })
+  try {
+    await expect(harness.modelTest({ site: "arena", model: "m", auth: "guest" })).rejects.toThrow("MODEL_TEST_KEY_INVALID")
+    await expect(harness.modelTest({ site: "g4f", model: "m", auth: "guest" })).rejects.toThrow("MODEL_TEST_KEY_INVALID")
+    await expect(harness.modelTest({ site: "gemma", model: "m" })).rejects.toThrow("MODEL_TEST_KEY_INVALID")
+    await expect(harness.modelTest({ site: "gemma", model: "m", auth: "guest", upTo: 6 })).rejects.toThrow("MODEL_TEST_OPTION_INVALID")
+    await expect(harness.modelTest({ site: "gemma", model: "m", auth: "guest", upTo: 1, level: 1 })).rejects.toThrow("MODEL_TEST_OPTION_INVALID")
+    await expect(harness.modelTest({ site: "gemma", model: "m", auth: "guest", endpoint: "forbidden" })).rejects.toThrow("INVALID_MESSAGES")
+    await expect(harness.models({ site: "gemma", mode: "Chat" })).rejects.toThrow("MODEL_TEST_KEY_INVALID")
+    expect(created).toBe(0)
+  } finally { await harness.dispose() }
+})
+
+function perfectProbe(calls) {
+  let answers = 0, remembered = null
+  const nonceIn = (text) => text.match(/MR-[A-Z2-7]{8}/)?.[0]
+  const reverse = (text) => [...text].reverse().join("")
+  const turn = (answerText) => ({
+    answerText, dispatchCount: 1, cached: false,
+    answerCountBefore: answers, answerCountAfter: ++answers,
+    completionStable: true, challenge: false, errorCode: null,
+    conversationId: "conv-double-1", onlyNewTurnSent: true
+  })
+  return {
+    async listModels(key) {
+      calls.push("listModels")
+      return { models: [{ model: key.model, selectable: true, locked: false }],
+        completenessProof: true, checkedModel: key.model, checkedUnchanged: true, dispatchCount: 0 }
+    },
+    async selectModel(key) {
+      calls.push("selectModel")
+      return { selectedModel: key.model, identityProof: "checked-state",
+        reverifiedAfterFill: true, dispatchCount: 0, interstitial: null }
+    },
+    async sendTurn(request) {
+      calls.push(`sendTurn:${request.tier}`)
+      const nonce = nonceIn(request.prompt)
+      if (request.tier === 4) return turn(["[[MULTIVERSE_TOOL_CALL]]",
+        JSON.stringify({ name: "maxrouter_model_test_echo", arguments: { code: nonce } }),
+        "[[/MULTIVERSE_TOOL_CALL]]"].join("\n"))
+      if (request.tier === 3 && /again/.test(request.prompt)) return turn(remembered)
+      if (request.tier === 3) remembered = nonce
+      return turn(reverse(nonce))
+    },
+    async sendToolResult(request) {
+      calls.push("sendToolResult")
+      return turn(reverse(request.result.code))
+    }
+  }
+}
+
+test("modelTest runs the tiered protocol through an injected probe and tested flags stay identity-exact", async () => {
+  const calls = []
+  const harness = new BrowserHarness({ connections: { gemma: newProfileId() }, checkpointStore: emptyCheckpointStore,
+    modelTestProbeFactory: async () => perfectProbe(calls),
+    runtimeFactory: () => ({
+      models: async () => new Map([["ui-real", { id: "ui-real", name: "Observed" }]]),
+      dispose: async () => {}
+    }) })
+  try {
+    // Default run is dispatch-free: L0 Listed + L1 Selectable only.
+    const listedOnly = await harness.modelTest({ site: "gemma", model: "ui-real", auth: "guest" })
+    expect(listedOnly.status).toBe("pass")
+    expect(listedOnly.results.map((entry) => [entry.level, entry.tierId, entry.status]))
+      .toEqual([[0, "listed", "pass"], [1, "selectable", "pass"]])
+    expect(listedOnly.dispatched).toBe(false)
+    expect(listedOnly.tested).toMatchObject({ level: 1, listed: true, selectable: true, answers: false, toolCallClaim: false })
+    // Explicit opt-in dispatches nonce turns up to L4 Tool marker.
+    const full = await harness.modelTest({ site: "gemma", model: "ui-real", auth: "guest", upTo: 4 })
+    expect(full.status).toBe("pass")
+    expect(full.code).toBeNull()
+    expect(full.dispatched).toBe(true)
+    expect(full.results.map((entry) => entry.level)).toEqual([0, 1, 2, 3, 4])
+    expect(full.tested).toMatchObject({ level: 4, answers: true, continues: true, toolMarker: true,
+      codingLoop: false, toolCallClaim: true, codingAgentClaim: false })
+    expect(full.claim).toMatchObject({ level: 4, tierId: "tool-marker", nextTier: "coding-loop" })
+    expect(JSON.stringify(full)).not.toMatch(/MR-[A-Z2-7]{8}/)
+    expect(calls).toContain("sendToolResult")
+    // Exact identity sees the claim; no-auth and wrong-auth listings do not.
+    const exact = await harness.models({ site: "gemma", auth: "guest" })
+    expect(exact.models[0].tested.level).toBe(4)
+    expect((await harness.models({ site: "gemma" })).models[0].tested).toEqual(UNTESTED)
+    expect((await harness.models({ site: "gemma", auth: "signed-in" })).models[0].tested).toEqual(UNTESTED)
+    const status = await harness.status({ site: "gemma", model: "ui-real", auth: "guest" })
+    expect(status.tested.level).toBe(4)
+    expect((await harness.status({ site: "gemma" })).tested).toEqual(UNTESTED)
+    expect(harness.exportModelTestClaims()).toHaveLength(1)
+  } finally { await harness.dispose() }
+})
+
+test("modelTest single-tier runs cannot skip and never touch the probe when gated", async () => {
+  let probeBuilt = 0
+  const harness = new BrowserHarness({ connections: { gemma: newProfileId() },
+    modelTestProbeFactory: async () => { probeBuilt++; return perfectProbe([]) },
+    runtimeFactory: () => ({ dispose: async () => {} }) })
+  try {
+    const skipped = await harness.modelTest({ site: "gemma", model: "ui-real", auth: "guest", level: 2 })
+    expect(skipped.status).toBe("blocked")
+    expect(skipped.code).toBe("MODEL_TEST_TIER_SKIP_FORBIDDEN")
+    expect(skipped.dispatched).toBe(false)
+    expect(skipped.tested).toEqual(UNTESTED)
+    expect(probeBuilt).toBe(0)
+  } finally { await harness.dispose() }
+})
+
+test("status surfaces checkpoint and stall state sanitized, identity-exact, without creating a runtime", async () => {
+  const profile = newProfileId()
+  const checkpointId = "123e4567-e89b-42d3-a456-426614174000"
+  const agentHash = digest("planner")
+  const checkpoint = {
+    checkpointId, siteId: "gemma", modelId: "ui-real", phase: "paused-challenge",
+    sequence: 7, createdAt: 1000, updatedAt: 2000, expiresAt: 9_999_999_999_999,
+    profileHash: digest(`profile\0gemma\0${profile}`),
+    conversationKeyHash: digest(`conversation\0${agentHash}\0session-1`),
+    agentHash: digest(`agent\0${agentHash}`),
+    history: { messageCount: 5, answerCount: 2, messageHashes: ["a".repeat(64)], answerHashes: [] },
+    pendingToolCall: { idHash: "b".repeat(64), name: "read_file", argumentsHash: "c".repeat(64) },
+    plan: { items: [{ id: "step-1", status: "blocked", labelHash: "d".repeat(64) }] },
+    workspace: { headHash: "e".repeat(40), branch: "main", dirtyCount: 1, diffHash: "f".repeat(64), guidance: "none" },
+    stall: { kind: "challenge", atPhase: "during-generation", dispatchState: "uncertain", since: 1900, deadline: 301900 },
+    parentCheckpointId: null, switchInfo: null, lastErrorCode: "BROWSER_CAPTCHA_REQUIRED",
+    integrity: "0".repeat(64)
+  }
+  const store = {
+    list: async () => [
+      { checkpointId, corrupt: false, phase: "paused-challenge", modelId: "ui-real", sequence: 7, updatedAt: 2000, expiresAt: checkpoint.expiresAt, expired: false, parentCheckpointId: null },
+      { checkpointId: null, corrupt: true, phase: null },
+      { checkpointId: "123e4567-e89b-42d3-a456-426614174001", corrupt: false, phase: "completed", modelId: "ui-real", sequence: 3, updatedAt: 500, expiresAt: 600, expired: true, parentCheckpointId: null }
+    ],
+    load: async (site, id) => {
+      if (id !== checkpointId) throw new Error("BROWSER_CHECKPOINT_NOT_FOUND")
+      return checkpoint
+    }
+  }
+  let created = 0
+  const harness = new BrowserHarness({ connections: { gemma: profile }, checkpointStore: store,
+    runtimeFactory: () => { created++; throw new Error("must-not-create") } })
+  try {
+    const exact = await harness.status({ site: "gemma", conversationId: "session-1", agent: "planner" })
+    expect(created).toBe(0)
+    expect(exact.attributed).toBe(true)
+    expect(exact.checkpoint).toMatchObject({
+      checkpointId, site: "gemma", modelId: "ui-real", phase: "paused-challenge",
+      sequence: 7, resumable: true, expired: false, lastErrorCode: "BROWSER_CAPTCHA_REQUIRED",
+      pendingToolCall: { name: "read_file" }, history: { messageCount: 5, answerCount: 2 }
+    })
+    expect(exact.stall).toMatchObject({
+      kind: "challenge", atPhase: "during-generation", dispatchState: "uncertain",
+      since: 1900, deadline: 301900, challengeWaiting: true, paused: true,
+      resumable: true, checkpointId, phase: "paused-challenge"
+    })
+    expect(exact.checkpoints).toEqual({ total: 3, corrupt: 1, expired: 1, byPhase: { "paused-challenge": 1, completed: 1 } })
+    const serialized = JSON.stringify(exact)
+    for (const leaked of ["a".repeat(64), "b".repeat(64), "profileHash", "conversationKeyHash", "agentHash", "labelHash", "integrity"])
+      expect(serialized).not.toContain(leaked)
+    const wrongAgent = await harness.status({ site: "gemma", conversationId: "session-1", agent: "reviewer" })
+    expect(wrongAgent.checkpoint).toBeNull()
+    expect(wrongAgent.stall).toBeNull()
+    const aggregate = await harness.status({ site: "gemma" })
+    expect(aggregate.attributed).toBe(false)
+    // Unattributed status is aggregates only: no checkpoint/stall
+    // detail from another agent namespace leaks to the caller.
+    expect(aggregate.checkpoint).toBeNull()
+    expect(aggregate.stall).toBeNull()
+    expect(aggregate.checkpoints).toEqual({ total: 3, corrupt: 1, expired: 1, byPhase: { "paused-challenge": 1, completed: 1 } })
+    expect(JSON.stringify(aggregate)).not.toContain(checkpointId)
+    expect(JSON.stringify(aggregate)).not.toContain("read_file")
+    await expect(harness.status({ site: "gemma", conversationId: "session-1" })).rejects.toThrow("BROWSER_INVALID_CONVERSATION")
+    await expect(harness.status({ site: "duckai" })).rejects.toThrow("BROWSER_LOGIN_REQUIRED")
+  } finally { await harness.dispose() }
+})
+
+test("model-test claims survive export/seed, concurrent runs are refused, probe factory failure is blocked", async () => {
+  const first = new BrowserHarness({ connections: { gemma: newProfileId() },
+    modelTestProbeFactory: async () => perfectProbe([]),
+    runtimeFactory: () => ({ dispose: async () => {} }) })
+  try {
+    await first.modelTest({ site: "gemma", model: "ui-real", auth: "guest", upTo: 1 })
+    const seeded = new BrowserHarness({ connections: { gemma: newProfileId() },
+      modelTestClaims: first.exportModelTestClaims(),
+      runtimeFactory: () => ({
+        models: async () => new Map([["ui-real", { id: "ui-real", name: "Observed" }]]),
+        dispose: async () => {}
+      }) })
+    try {
+      expect((await seeded.models({ site: "gemma", auth: "guest" })).models[0].tested.level).toBe(1)
+    } finally { await seeded.dispose() }
+  } finally { await first.dispose() }
+
+  let releaseProbe
+  const gate = new Promise((resolve) => { releaseProbe = resolve })
+  const slow = new BrowserHarness({ connections: { gemma: newProfileId() },
+    modelTestProbeFactory: async () => { await gate; return perfectProbe([]) },
+    runtimeFactory: () => ({ dispose: async () => {} }) })
+  try {
+    const pending = slow.modelTest({ site: "gemma", model: "ui-real", auth: "guest", upTo: 1 })
+    await expect(slow.modelTest({ site: "gemma", model: "ui-real", auth: "guest", upTo: 1 }))
+      .rejects.toThrow("MODEL_TEST_IN_PROGRESS")
+    releaseProbe()
+    expect((await pending).status).toBe("pass")
+  } finally { releaseProbe(); await slow.dispose() }
+
+  const failing = new BrowserHarness({ connections: { gemma: newProfileId() },
+    modelTestProbeFactory: async () => { throw new Error("BROWSER_LOGIN_REQUIRED: https://private.test/?token=secret") },
+    runtimeFactory: () => ({ dispose: async () => {} }) })
+  try {
+    const result = await failing.modelTest({ site: "gemma", model: "ui-real", auth: "guest", upTo: 1 })
+    expect(result).toMatchObject({ status: "blocked", code: "MODEL_TEST_PROBE_UNAVAILABLE",
+      causeCode: "BROWSER_LOGIN_REQUIRED", dispatched: false, tested: UNTESTED })
+    expect(JSON.stringify(result)).not.toContain("secret")
+    expect(failing.exportModelTestClaims()).toEqual([])
+  } finally { await failing.dispose() }
 })

@@ -24,15 +24,17 @@ Anything pasted here is public and cannot be unpublished.
 
 ## Environment
 
-- Plugin version: <!-- `npx opencode-multiverse-auth doctor --json`, or the version in package.json -->
+- Plugin version: <!-- from your local checkout / installed package directory: `node bin/maxrouter.mjs doctor --json`, or the version in package.json. Rename pending: the GitHub repository is still `ali-shortcuts/opencode-multiverse-auth` and the package is not published to npm, so never fetch/run a `maxrouter` package by name (for example via npx) — it would not be this project. -->
 - Host: <!-- magpie / OpenCode 1.x / OpenCode 2.x, and its version -->
 - Node version: <!-- `node --version` -->
 - OS: <!-- Windows 10 / Windows 11 -->
 
 ## Doctor output
 
-<!-- Paste the output of `npx opencode-multiverse-auth doctor` here.
-It never prints a credential, so it is safe to paste. -->
+<!-- Paste the output of `node bin/maxrouter.mjs doctor`, run from your
+local checkout / installed package directory, here. It never prints a
+credential, so it is safe to paste. (Local copy only while the rename /
+npm publish is pending — see Plugin version above.) -->
 
 ```
 ```

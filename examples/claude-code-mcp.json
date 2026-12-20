@@ -1,10 +1,10 @@
 {
   "mcpServers": {
-    "multiverse-browser": {
+    "maxrouter-browser": {
       "command": "node",
-      "args": ["/absolute/path/to/installed/package/bin/multiverse-mcp.mjs"],
+      "args": ["/absolute/path/to/installed/package/bin/maxrouter-mcp.mjs"],
       "env": {
-        "MULTIVERSE_CONFIG_DIR": "/absolute/path/to/private/multiverse-config"
+        "MAXROUTER_CONFIG_DIR": "/absolute/path/to/private/maxrouter-config"
       }
     }
   }

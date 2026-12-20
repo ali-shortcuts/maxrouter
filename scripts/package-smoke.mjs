@@ -9,9 +9,9 @@ import { execFileSync } from "node:child_process"
 
 const consumer = resolve(process.argv[2] || process.cwd())
 const require = createRequire(pathToFileURL(resolve(consumer, "package.json")))
-const pkgPath = require.resolve("opencode-multiverse-auth/package.json")
+const pkgPath = require.resolve("maxrouter/package.json")
 const pkg = JSON.parse(await readFile(pkgPath, "utf8"))
-for (const entry of ["opencode-multiverse-auth", "opencode-multiverse-auth/server", "opencode-multiverse-auth/index.mjs", "opencode-multiverse-auth/plugin", "opencode-multiverse-auth/config", "opencode-multiverse-auth/harness"]) {
+for (const entry of ["maxrouter", "maxrouter/server", "maxrouter/index.mjs", "maxrouter/plugin", "maxrouter/config", "maxrouter/harness"]) {
   await import(pathToFileURL(require.resolve(entry)).href)
   console.log(`Imported ${entry}`)
 }
@@ -19,9 +19,13 @@ await access(resolve(pkgPath, "..", pkg.types))
 await access(resolve(pkgPath, "..", "bin/inspect-controls.mjs"))
 await access(resolve(pkgPath, "..", "integrations/deepseek-harness/index.ts"))
 await access(resolve(pkgPath, "..", "integrations/deepseek-harness/bridge.ts"))
-const plugins = await import(pathToFileURL(require.resolve("opencode-multiverse-auth/server")).href)
-assert.equal(Object.keys(plugins).length, 7)
-for (const plugin of Object.values(plugins)) {
+const plugins = await import(pathToFileURL(require.resolve("maxrouter/server")).href)
+// Seven V1 provider functions plus the OpenCode 2.x default {id, setup}
+// (the real 2.x host loads this ./server entrypoint).
+assert.equal(Object.keys(plugins).length, 8)
+assert.equal(plugins.default.id, "maxrouter")
+assert.equal(typeof plugins.default.setup, "function")
+for (const plugin of Object.entries(plugins).filter(([name]) => name !== "default").map(([, plugin]) => plugin)) {
   const hook = await plugin({})
   try {
     assert.equal(hook.auth.methods.length, 2)
@@ -36,12 +40,13 @@ for (const plugin of Object.values(plugins)) {
   }
   finally { await hook.dispose() }
 }
-const cliHelp = execFileSync(process.execPath, [resolve(pkgPath, "..", "bin/opencode-multiverse-auth.mjs"), "help"], { encoding: "utf8" })
+const cliHelp = execFileSync(process.execPath, [resolve(pkgPath, "..", "bin/maxrouter.mjs"), "help"], { encoding: "utf8" })
+assert.match(cliHelp, /MaxRouter/)
 assert.match(cliHelp, /--google/)
 assert.match(cliHelp, /Continue with Google \(manual\)/)
 let output
 try {
-  output = execFileSync(process.execPath, [resolve(pkgPath, "..", "bin/opencode-multiverse-auth.mjs"), "doctor", "--json"], { encoding: "utf8" })
+  output = execFileSync(process.execPath, [resolve(pkgPath, "..", "bin/maxrouter.mjs"), "doctor", "--json"], { encoding: "utf8" })
 } catch (error) {
   // Exit 1 is EXPECTED for the deliberately unmapped sites; it must still
   // produce a valid, honest diagnostic, not crash or claim live readiness.
@@ -57,26 +62,30 @@ console.log("Installed tarball: seven browser providers, declarations and offlin
 // Exercise the installed CLI using the actual MCP client/stdio protocol.
 const { Client } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/client/index.js")).href)
 const { StdioClientTransport } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/client/stdio.js")).href)
-const scratch = await mkdtemp(join(tmpdir(), "multiverse-installed-mcp-"))
+const scratch = await mkdtemp(join(tmpdir(), "maxrouter-installed-mcp-"))
 const client = new Client({ name: "installed-package-smoke", version: "1.0.0" })
-const transport = new StdioClientTransport({ command: process.execPath, args: [resolve(pkgPath, "..", "bin/multiverse-mcp.mjs")], env: { ...process.env, MULTIVERSE_CONFIG_DIR: scratch }, stderr: "pipe" })
+const transport = new StdioClientTransport({ command: process.execPath, args: [resolve(pkgPath, "..", "bin/maxrouter-mcp.mjs")], env: { ...process.env, MAXROUTER_CONFIG_DIR: scratch }, stderr: "pipe" })
 try {
   await client.connect(transport)
   const tools = await client.listTools()
-  assert.equal(tools.tools.length, 4)
-  const response = await client.callTool({ name: "multiverse_sites", arguments: {} })
+  // Six maxrouter_* tools plus their six multiverse_* compatibility aliases.
+  assert.equal(tools.tools.length, 12)
+  const toolNames = tools.tools.map((tool) => tool.name)
+  assert.equal(toolNames.filter((name) => name.startsWith("maxrouter_")).length, 6)
+  assert.equal(toolNames.filter((name) => name.startsWith("multiverse_")).length, 6)
+  const response = await client.callTool({ name: "maxrouter_sites", arguments: {} })
   const sites = JSON.parse(response.content[0].text).sites
   assert.equal(sites.length, 7)
   assert.ok(sites.every((site) => site.connectionConfigured === false && site.liveChatVerified === false))
-  console.log("Installed MCP CLI: stdio initialization, four tools and offline seven-site status OK")
+  console.log("Installed MCP CLI: stdio initialization, six maxrouter tools plus six multiverse aliases and offline seven-site status OK")
 } finally {
   await client.close()
   await transport.close()
   await rm(scratch, { recursive: true, force: true })
 }
 
-const typeSmoke = resolve(consumer, "multiverse-harness-types.mts")
-await writeFile(typeSmoke, `import { BrowserHarness, type HarnessChat, MAX_HARNESS_CALLS, rememberConnection, type ConnectionSaveResult } from "opencode-multiverse-auth/harness"
+const typeSmoke = resolve(consumer, "maxrouter-harness-types.mts")
+await writeFile(typeSmoke, `import { BrowserHarness, type HarnessChat, MAX_HARNESS_CALLS, rememberConnection, type ConnectionSaveResult } from "maxrouter/harness"
 const harness = new BrowserHarness({ connections: {} })
 const save: Promise<ConnectionSaveResult> = rememberConnection("gemma", "11111111-1111-4111-8111-111111111111")
 void save.then(result => { const pending: boolean = result.cleanupPending; void pending })

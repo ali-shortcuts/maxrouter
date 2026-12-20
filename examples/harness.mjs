@@ -1,6 +1,6 @@
 // Run from an installed package after a successful local `connect <site>`.
 // A model label (including DeepSeek) is usable only when observed selectable.
-import { BrowserHarness } from "opencode-multiverse-auth/harness"
+import { BrowserHarness } from "maxrouter/harness"
 
 const harness = new BrowserHarness()
 try {

@@ -1,13 +1,43 @@
-# Merge this row into the active DSH profile's cordis.yml.
-# Replace both paths; keep this config directory private.
-- id: mcp-multiverse
-  name: '@deepseek-ai/dsh-mcp-client'
-  config:
-    serverName: multiverse
-    transport: stdio
-    toolCallTimeoutMs: 360000
-    command: node
-    args:
-      - 'C:/path/to/opencode-multiverse-auth/bin/multiverse-mcp.mjs'
-    env:
-      MULTIVERSE_CONFIG_DIR: 'C:/Users/<you>/AppData/Local/multiverse-config'
+# Profile patch overlay: copy these rows into the active DSH profile's
+# cordis.patch.yml (or pass this file with --patch). Replace both paths;
+# keep the config directory private.
+#
+# reconnect.enabled: false is deliberate and must stay false: a lost or
+# timed-out MCP connection may mean a website chat turn was already
+# submitted, so automatic reconnect could silently resend/replay an
+# uncertain turn. After a disconnect, inspect the browser tab first to
+# see whether the turn landed — never retry an uncertain turn — then
+# reload the profile yourself to reconnect.
+#
+# Stall resilience / checkpoint guidance for the human operator:
+# - Before a long task, checkpoint first: keep the todo list current
+#   (done / in-progress / next) and snapshot the workspace state —
+#   record `git status` and review `git diff` / `git diff --stat`.
+#   Commit or stash only with explicit approval, never unrelated
+#   pre-existing work. After a stall, resume from todo state +
+#   recorded diff, not from memory of the chat.
+# - A CAPTCHA/login pause is not a failure to retry: solve the
+#   challenge or sign in yourself in the already-open browser window
+#   (never a solver/bypass), then continue in the same DSH Session.
+# - Switching route/model is explicit and manual, never automatic:
+#   select the authorized target yourself and paste a handoff summary:
+#   goal; todo state (done / in-progress / next); branch + `git status`
+#   summary; files changed + diff stat; tests/checks run + results;
+#   last diagnostic code; whether the last turn is uncertain; what
+#   remains and any blockers.
+- insert:
+    - id: mcp-maxrouter
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: maxrouter
+        transport: stdio
+        toolCallTimeoutMs: 360000
+        # Keep false: auto-reconnect could silently resend an uncertain
+        # website turn. Inspect the tab, then reload the profile manually.
+        reconnect:
+          enabled: false
+        command: node
+        args:
+          - 'C:/path/to/maxrouter/bin/maxrouter-mcp.mjs'
+        env:
+          MAXROUTER_CONFIG_DIR: 'C:/Users/<you>/AppData/Local/maxrouter-config'

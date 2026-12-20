@@ -58,8 +58,8 @@ export function buildInfo() {
   return info
 }
 
-/** banner() -> "opencode-multiverse-auth/2.1.0 bun 1.4.5" — safe to log. */
+/** banner() -> "maxrouter/2.1.0 bun 1.4.5" — safe to log. */
 export function banner() {
   const b = buildInfo()
-  return `opencode-multiverse-auth/${b.version} ${b.runtime} ${b.runtimeVersion}`
+  return `maxrouter/${b.version} ${b.runtime} ${b.runtimeVersion}`
 }

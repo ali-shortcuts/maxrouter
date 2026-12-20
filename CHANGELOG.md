@@ -6,6 +6,127 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-19
+
+- Rename the project from Multiverse Auth to **MaxRouter**: package name
+  `maxrouter`, install string `github:ali-shortcuts/maxrouter`, Magpie
+  display name "MaxRouter · Browser only", `maxrouter` /
+  `maxrouter-doctor` / `maxrouter-mcp` binaries, `maxrouter-<site>`
+  DeepSeek Harness routes, `maxrouter_*` MCP tools and the
+  `[[MAXROUTER_TOOL_CALL]]` marker. Compatibility is preserved:
+  `~/.config/opencode-multiverse-auth` is dual-read under
+  `~/.config/maxrouter` (writes go to the new directory, connection
+  references carried over), an existing legacy browser-profile root is
+  used in place, `MULTIVERSE_CONFIG_DIR` / `MULTIVERSE_BROWSER_DIR` are
+  still read, and the `multiverse-<site>` routes, `multiverse_*` MCP
+  tools, old binary names/paths and the exact legacy tool-call envelope
+  remain accepted aliases. Chunk prompts instruct
+  `[[MAXROUTER_TOOL_RESULT_ACK]]` / `[[MAXROUTER_TOOL_RESULT_MISSING]]`
+  with the exact legacy `[[MULTIVERSE_TOOL_RESULT_*]]` forms dual-accepted
+  for in-flight deliveries. Conversation/agent headers now emit only
+  `x-maxrouter-conversation-id` / `x-maxrouter-agent-scope`; the legacy
+  `x-multiverse-*` spellings remain accepted on read, never emitted, and
+  both spellings present must agree exactly (neither takes precedence;
+  a disagreeing/invalid/empty alias fails). Legacy-only internal names
+  with no alias (dummy `.invalid` base, inspector format tags) are
+  documented in README's rename section. Brand-neutral `BROWSER_*` error codes are
+  unchanged; the DSH wrapper prefix is now `MAXROUTER_<code>`. Rename
+  status: an npm registry lookup for `maxrouter` returned HTTP 404 on
+  2026-12-19 (name unclaimed at check time, not reserved) and the package
+  is **not published**; the GitHub repository rename to
+  `ali-shortcuts/maxrouter` is pending, so that install string does not
+  resolve yet.
+- Tool-calling robustness in the shared runtime: malformed site tool
+  requests are classified with at most two bounded repair rounds and
+  precise failure codes; tool arguments bounded at 128 KB, schemas at
+  96 KB, results nonce-framed as untrusted data. Sequential calls only;
+  still a guarded text-marker bridge, not native website function
+  calling. Exercised through the OpenCode, DeepSeek Harness and MCP
+  paths.
+- Stall resilience wired into the runtime: read-only preflight checks
+  before dispatch, durable hash-only checkpoints for keyed/agent turns,
+  pause/resume across a human-solved challenge or manual re-login, and
+  explicit-only provider switching. No automatic retry, failover or
+  silent model substitution; CAPTCHAs are never solved or bypassed.
+- Opt-in turn-pair selector mode (`turnMode: "turn-pair"`) with strict
+  user/assistant alternation proof, fixture-proven only. No production
+  site map enables it; G4F, AskAI, T3, Infinall and Arena still fail
+  closed and all `liveChatVerified` flags remain false.
+- `doctor` emits a per-site `mappingReport` from the declared
+  `SITE_SURFACES` inventory, naming missing surfaces instead of implying
+  them.
+- DeepSeek Harness examples corrected to profile patch overlays for the
+  active profile's `cordis.patch.yml` (insert/override-by-id rows, no
+  duplicate mounts of canonical `dsh-base` rows); MCP reconnect stays
+  disabled. Installed-DSH acceptance remains open.
+- OpenCode 2.6.4 real-host fixture proof: a real install (temporary
+  home) ran the full read/edit/write tool loop against a scripted
+  site-model double, including sequential calls, error results,
+  malformed/parallel refusals, a 60 KB write, Persian/Unicode content,
+  two-agent scope separation and stall continuation across a host
+  restart. Host-contract evidence only, not live-website acceptance.
+- Wire scoped model identity v2 into discovery (`ui2-…` binding
+  site/mode/modality/provider/UI value, router labels flagged, legacy
+  `ui-…` migration only via a unique live match, otherwise fail-closed),
+  the L0–L5 tiered model-test protocol into harness/MCP
+  `maxrouter_model_test` (dispatch-free to L1 by default, L5 blocked
+  without a host coding-loop probe; advertised `tool_call` only at
+  validated unexpired L4+, forged/expired flags read untested),
+  long-session compaction rollover (explicit host summary only, never
+  invented; validation before any stale retire/eviction, original-history
+  aliasing after rollover), oversized tool-result chunk-ack delivery
+  (exact-ack parts, missing-parts resend bounded, uncertain ack never
+  resent or served as the final answer; spill only from an explicit
+  verified descriptor, no silent truncation), and agent
+  loop/prose/marker-drift/schema guards, now **fail-closed**: guard
+  exceptions, malformed decisions and unprovable schema keywords refuse
+  with precise codes instead of passing the call to the host. Stall/
+  checkpoint/preflight remain wired as above. Fixture evidence only;
+  no site promoted, all `liveChatVerified` flags remain false.
+- Refuse untrusted local config at read time: current and legacy
+  `browser.json` that is symlinked, foreign-owned or world-writable is
+  refused (`BROWSER_CONFIG_UNTRUSTED`, nothing honored); group-writable
+  warns via `doctor`; foreign/world-writable `executablePath` targets
+  are refused. Windows ACLs are not verified.
+- Retire `BROWSER_SEND_NOT_DISPATCHED`: it is no longer emitted (the
+  0.1.8 entry below is historical). Absence of dispatch evidence after
+  a delivered Send click — or after the bounded Enter recovery allowed
+  only when the click provably never delivered — now fails
+  `BROWSER_TURN_UNCERTAIN` for reconciliation from evidence, never a
+  "nothing was dispatched, send again" verdict; the dead provider
+  guidance message for the retired code is removed.
+- Add acceptance scripts: `scripts/opencode-acceptance.mjs`
+  (`npm run acceptance:opencode`; installed-OpenCode host contract
+  against a scripted double, no live website) and
+  `scripts/dsh-acceptance.mjs` (offline overlay/route-gate checks;
+  SKIPs are never installed-DSH acceptance).
+- Durable checkpoints gain a bounded hash-only `internalPhase` marker
+  (kind, repair/send/part counts, nullable prompt hash; older checkpoints
+  without it remain readable), so a chunk-ack/marker/guard repair answer
+  that landed before a host restart fails closed instead of being served
+  as the host final or resent.
+- Reaudit R6/R7 host wiring remains open, named precisely: the chunk-ack
+  and compaction-safety runtime mechanisms are fixture-proven and
+  chunk-ack runs automatically on every tool-continuation path reaching
+  the runtime, but a spill descriptor (`spill`/`spill_summary`/
+  `spill_read_tool`) or compaction fields (`compaction_summary` +
+  `compaction_explicit`) reach the runtime only if injected into the
+  provider primary request body (standard Magpie/OpenCode generates
+  none; OpenCode auxiliary compaction fails closed) or, for message-level
+  `spill` only, a direct harness tool message. The harness top-level
+  allowlist, MCP `maxrouter_chat` schema and DSH adapter expose no such
+  fields; DSH spill-locator text and summary-in-history pass as ordinary
+  message text, not a verified descriptor or rollover.
+
+- Owner tool opt-in (`toolOptIns`): the owner may explicitly enable tools
+  for one exact `ui2-…` model identity with the exact acknowledgement
+  `"enable tools (untested)"` and a bounded `issuedAt`/`expiresAt` window
+  (default TTL 7 days). The model stays labelled
+  `· tools untested (owner enabled)` with its tested L0–L5 tier unchanged;
+  malformed, duplicate, revoked, not-yet-issued or expired entries fail
+  closed. This never fabricates an L4 claim; the guided
+  `maxrouter_model_test` L4 probe remains the path to proven tool use.
+
 ## [0.1.16] - 2026-12-19
 
 - Add an experimental OpenCode 2.x provider tool bridge: site models can request one host-provided OpenAI-compatible function at a time using a strict text marker, and the adapter returns a standard assistant `tool_calls` response. OpenCode remains the only executor of local file/search/edit/shell tools and applies its own validation and permissions. Tool results are correlated to the pending call and framed as untrusted data. This is not native website function calling, does not support parallel calls, and is not yet verified in an installed OpenCode coding session.

@@ -6,7 +6,7 @@ import { removeProfile } from "../src/browser/profiles.mjs"
 import { connectionMode, runConnection } from "../src/browser/connection-command.mjs"
 
 const [command, siteId, ...rest] = process.argv.slice(2)
-const help = "Browser-only plugin (seven sites)\n\nCommands:\n  doctor [--json]\n  connect <site-id> [--google | --cookies]  (local graphical desktop and interactive terminal)\n  inspect <site-id>  (local graphical desktop and interactive terminal)\n  forget <site-id> <profile-uuid> --confirm\n\n--google: Path 1 — Continue with Google (manual) only if offered; no automatic login or cookie fallback. --cookies: Path 2 — own-site cookies (JSON file for this site only, validated, one import into a fresh profile). The host offers the same path as a paste field.\nSee README.md and docs/BROWSER-MAPPING.md. No API-key commands. Never paste Google cookies."
+const help = "MaxRouter — browser-only plugin (seven sites)\n\nCommands:\n  doctor [--json]\n  connect <site-id> [--google | --cookies]  (local graphical desktop and interactive terminal)\n  inspect <site-id>  (local graphical desktop and interactive terminal)\n  forget <site-id> <profile-uuid> --confirm\n\n--google: Path 1 — Continue with Google (manual) only if offered; no automatic login or cookie fallback. --cookies: Path 2 — own-site cookies (JSON file for this site only, validated, one import into a fresh profile). The host offers the same path as a paste field.\nSee README.md and docs/BROWSER-MAPPING.md. No API-key commands. Never paste Google cookies."
 const usageError = (reason) => { console.error(`USAGE_ERROR: ${reason}\n\n${help}`); process.exitCode = 1 }
 if (command === "doctor" && (!siteId || siteId === "--json" && rest.length === 0)) {
   const report = await runDoctor()

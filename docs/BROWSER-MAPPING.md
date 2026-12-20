@@ -1,4 +1,4 @@
-# Browser-only mapping and acceptance guide
+# MaxRouter — browser-only mapping and acceptance guide
 
 Read [READINESS.md](READINESS.md) first. Exactly seven website origins are allowed. Defaults use site roots, never supplied private conversation URLs. A missing map does not prevent opening setup, but it prevents successful connection confirmation/model discovery and chat execution.
 
@@ -18,7 +18,7 @@ Website terms, account access and consent apply. Arena warns about conversation 
 
 ## Trusted local configuration
 
-Create `~/.config/opencode-multiverse-auth/browser.json`, or use `MULTIVERSE_CONFIG_DIR`. See [examples/browser.json](../examples/browser.json). Only `sites` and the fixed site IDs are supported. Site options are `selectors`, `channel`, `executablePath`, `timeoutMs`, `maxConversations` and `conversationIdleMs`; the public TypeScript contract is `src/config.ts`.
+Create `~/.config/maxrouter/browser.json`, or use `MAXROUTER_CONFIG_DIR`. See [examples/browser.json](../examples/browser.json). Only `sites` and the fixed site IDs are supported. Site options are `selectors`, `channel`, `executablePath`, `timeoutMs`, `maxConversations` and `conversationIdleMs`; the public TypeScript contract is `src/config.ts`.
 
 Allowed selector keys:
 

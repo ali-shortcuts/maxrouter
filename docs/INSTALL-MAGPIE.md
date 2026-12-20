@@ -1,4 +1,4 @@
-# Install the experimental build in Magpie
+# Install MaxRouter (experimental build) in Magpie
 
 This is an experimental browser-only build, not seven accepted live integrations. The v0.1.15 GitHub release carries the exact tarball and SBOM; npm publication depends on the repository's release configuration. Verify the exact registry version before installing by package name. Current evidence is in [READINESS.md](READINESS.md) and the [seven-site audit](SEVEN-SITE-COMPLETION-AUDIT.md).
 
@@ -21,7 +21,7 @@ npm test
 npm pack
 ```
 
-This version packs as `opencode-multiverse-auth-0.1.15.tgz`. Run tests before packing; `npm pack` alone is not a complete regression check. The archive contains compiled output and must be kept outside tracked source control.
+This package packs as `maxrouter-<version>.tgz` (for example `maxrouter-0.2.0.tgz` at the current version). Run tests before packing; `npm pack` alone is not a complete regression check. The archive contains compiled output and must be kept outside tracked source control.
 
 ## Remove the old host registration, not unrelated data
 
@@ -46,16 +46,16 @@ Choose only the command matching that installation; do not remove all plugins, u
 The following POSIX-shell commands use a permanent dedicated directory. Run from the source checkout after packing, or replace `TARBALL` with the absolute downloaded archive path:
 
 ```sh
-TARBALL="$PWD/opencode-multiverse-auth-0.1.15.tgz"
-INSTALL_ROOT="$HOME/.local/share/multiverse-0.1.15"
+TARBALL="$PWD/maxrouter-0.2.0.tgz"
+INSTALL_ROOT="$HOME/.local/share/maxrouter-0.2.0"
 mkdir -p "$INSTALL_ROOT"
 npm install --prefix "$INSTALL_ROOT" --omit=dev --ignore-scripts --no-audit --no-fund "$TARBALL"
-magpie plugin add "$INSTALL_ROOT/node_modules/opencode-multiverse-auth"
+magpie plugin add "$INSTALL_ROOT/node_modules/maxrouter"
 ```
 
 The release workflow installs the packed tarball in a separate empty consumer and checks public imports, seven two-method providers, stdio MCP handshake and strict TypeScript declarations. That does not certify Magpie loading or a live website session. Do not put the archive inside `INSTALL_ROOT/node_modules`; keep the installation directory in place. If upgrading an existing local path, unregister its stale entry first instead of loading two copies of the same provider.
 
-Dependency installation requires internet. `--ignore-scripts` is appropriate for this already compiled archive; the plugin uses `playwright-core` and does not download a browser at installation. A bare `magpie plugin add opencode-multiverse-auth` uses the registry package and is equivalent only if npm has the exact v0.1.15 version; this tarball pins the GitHub release.
+Dependency installation requires internet. `--ignore-scripts` is appropriate for this already compiled archive; the plugin uses `playwright-core` and does not download a browser at installation. A bare `magpie plugin add maxrouter` uses the registry package and is equivalent only if npm has the exact same version; this tarball pins the GitHub release. The pre-rename v0.1.15 release was published as `opencode-multiverse-auth`; do not mix the two registrations.
 
 ## Restart
 
@@ -74,7 +74,7 @@ After replacement, choose the intended provider and connection method in the act
 Run the installed CLI without a registry lookup:
 
 ```sh
-node "$INSTALL_ROOT/node_modules/opencode-multiverse-auth/bin/opencode-multiverse-auth.mjs" doctor --json
+node "$INSTALL_ROOT/node_modules/maxrouter/bin/maxrouter.mjs" doctor --json
 ```
 
 - Exactly seven providers: `duckai`, `g4f`, `askai`, `t3-chat`, `gemma`, `infinall`, `arena`.
@@ -87,6 +87,19 @@ node "$INSTALL_ROOT/node_modules/opencode-multiverse-auth/bin/opencode-multivers
 - Google is manual where actually offered. The host's `oauth` name is an asynchronous browser contract, not a Google OAuth implementation or mandatory registration.
 
 See [BROWSER-MAPPING.md](BROWSER-MAPPING.md), [SESSIONS.md](SESSIONS.md), [HOSTS-AND-AGENTS.md](HOSTS-AND-AGENTS.md) and [SECURITY.md](../SECURITY.md).
+
+## Sampling and output controls
+
+On the Magpie/OpenCode (OpenAI-compatible) face, `temperature`, `top_p`,
+`max_tokens`, `max_completion_tokens`, `response_format`, `seed` and `stop`
+are **accepted and ignored**: the website UI cannot honour them, so they
+have no effect — the website decides sampling and reply length, a
+`max_tokens` value does not cap the reply, and `temperature` does not
+control determinism. They are ignored rather than rejected because host
+probes send them unconditionally (Magpie's **Test models** probe always
+sends `max_tokens: 16`). Do not rely on these settings for cost, length or
+reproducibility control. (The DeepSeek Harness adapter differs: it rejects
+its sampling controls explicitly with `UNSUPPORTED_OPTION`.)
 
 ## Acceptance after installation
 

@@ -28,8 +28,12 @@ terms. Which contract failed, if the test suite names one. -->
 
 ## Doctor output
 
-<!-- `npx opencode-multiverse-auth doctor` — it never prints a
-credential, so it is safe to paste. -->
+<!-- `node bin/maxrouter.mjs doctor`, run from your local checkout /
+installed package directory — it never prints a credential, so it is
+safe to paste. Rename pending: the GitHub repository is still
+`ali-shortcuts/opencode-multiverse-auth` and the package is not
+published to npm, so never fetch/run a `maxrouter` package by name
+(for example via npx) — it would not be this project. -->
 
 ```
 ```

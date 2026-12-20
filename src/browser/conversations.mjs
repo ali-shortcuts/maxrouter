@@ -1,16 +1,38 @@
 import { createHash, randomUUID } from "node:crypto"
 import { recordedNavigationFailure } from "./navigation.mjs"
 
-export const CONVERSATION_HEADER = "x-multiverse-conversation-id"
-export const AGENT_HEADER = "x-multiverse-agent-scope"
+// Header alias migration (WAVE7-15): x-maxrouter-* is the only
+// emitted spelling; x-multiverse-* stays accepted on read so legacy
+// hosts and in-flight conversations survive the rename. When both
+// spellings are present they must agree exactly — neither spelling
+// takes precedence, and an invalid/empty alias cannot hide behind a
+// valid counterpart. Emit paths strip BOTH spellings (any casing in
+// a plain header object) before setting the new one, so a stale or
+// spoofed legacy value never rides alongside the fresh identity.
+export const CONVERSATION_HEADER = "x-maxrouter-conversation-id"
+export const AGENT_HEADER = "x-maxrouter-agent-scope"
+export const LEGACY_CONVERSATION_HEADER = "x-multiverse-conversation-id"
+export const LEGACY_AGENT_HEADER = "x-multiverse-agent-scope"
+const SCOPE_HEADERS = new Set([
+  CONVERSATION_HEADER, AGENT_HEADER, LEGACY_CONVERSATION_HEADER, LEGACY_AGENT_HEADER
+])
+export function stripScopeHeaders(headers) {
+  for (const name of Object.keys(headers))
+    if (SCOPE_HEADERS.has(name.toLowerCase())) delete headers[name]
+  return headers
+}
 export function validConversationKey(value) {
   return typeof value === "string" && /^[A-Za-z0-9._:-]{1,256}$/.test(value)
 }
 export function conversationScope(headers, body = {}) {
-  const supplied = [headers.get(CONVERSATION_HEADER), headers.get("x-opencode-session"), body.conversation_id]
+  const supplied = [headers.get(CONVERSATION_HEADER), headers.get(LEGACY_CONVERSATION_HEADER),
+    headers.get("x-opencode-session"), body.conversation_id]
     .filter((value) => value !== undefined && value !== null)
-  const agent = headers.get(AGENT_HEADER) ?? ""
+  const agents = [headers.get(AGENT_HEADER), headers.get(LEGACY_AGENT_HEADER)]
+    .filter((value) => value !== undefined && value !== null)
+  const agent = agents[0] ?? ""
   if (supplied.some((value) => !validConversationKey(value)) || new Set(supplied).size > 1
+    || new Set(agents).size > 1
     || agent && !/^[a-f0-9]{64}$/.test(agent)) throw new Error("BROWSER_INVALID_CONVERSATION")
   const key = supplied[0]
   return { key: key ?? null, agent }
@@ -41,6 +63,20 @@ const same = (a, b) => a.length === b.length && a.every((value, i) => value === 
 // unbounded closed/uncertain set is a slow memory leak. FIFO-evict the
 // oldest beyond the bound; the most recent guards always stay enforced.
 const MAX_GUARDS = 1024
+// Live answer-hash tail bound (G1): a conversation retains only the
+// most recent answer hashes, exactly the tail a durable checkpoint
+// stores (checkpoint.MAX_ANSWER_HASHES; pinned equal by test — this
+// module cannot import checkpoint.mjs, which imports digest from
+// here). entry.answers keeps the exact total, so history proof is
+// total count + retained tail at its true offset, identical to the
+// checkpoint proof; older answers are count-proven, not re-read.
+export const MAX_ANSWER_HASH_TAIL = 128
+export function appendAnswerHash(entry, hash) {
+  entry.answerHashes.push(hash)
+  if (entry.answerHashes.length > MAX_ANSWER_HASH_TAIL)
+    entry.answerHashes.splice(0, entry.answerHashes.length - MAX_ANSWER_HASH_TAIL)
+  return entry.answerHashes
+}
 function rememberBounded(set, value) {
   set.add(value)
   while (set.size > MAX_GUARDS) set.delete(set.values().next().value)
@@ -48,14 +84,36 @@ function rememberBounded(set, value) {
 
 // One pool per site/account. Only hashes + last answer stay in memory; no
 // transcript, private URL or mapping to a website chat ID is written to disk.
+//
+// F6 tab isolation: one live conversation owns one tab. Callers claim a
+// conversation through claim(), which performs find + reservation in one
+// synchronous section (no await between lookup and marking), so parallel
+// parent/child turns can never both believe they own the same entry or
+// scope. A continuation for a busy entry queues FIFO as "entry-wait"
+// without holding a turn slot; a new conversation at the tab bound queues
+// FIFO as "tab-wait" instead of evicting a live conversation or exceeding
+// maxConversations. The reservation counts toward the bound before any
+// tab is opened, and rollback of an unattached reservation does not burn
+// the host scope.
+//
+// sharedPage/detachPage/detached are deprecated: detachPage is a no-op and
+// no entry is ever detached. sharedPage is retained only so the legacy
+// runtime's connected anchor tab (ownPage:false entries) is not closed by
+// retirement until the runtime gives every conversation its own tab and
+// drops the flag. Reusing a page that a live (busy/awaiting-tool/
+// uncertain/claim-queued) entry owns fails closed with
+// BROWSER_CONVERSATION_CONFLICT; reusing a completed idle entry's page
+// retires that entry (remembered closed) instead of mixing histories.
 export class ConversationPool {
-  constructor({ maximum = 8, idleMs = 20 * 60_000, clock = Date.now, sharedPage = false } = {}) {
+  constructor({ maximum = 8, idleMs = 20 * 60_000, clock = Date.now, sharedPage = false, queueMaximum = 32 } = {}) {
     this.sharedPage = sharedPage
     this.maximum = maximum
     this.idleMs = idleMs
     this.clock = clock
+    this.queueMaximum = queueMaximum
     this.entries = new Map()
     this.usedScopes = new Set()
+    this.tabWaiters = []
     // Uncertain turns keep a bounded record (hashes + originating entry)
     // so a later identical fresh-start probe can RECONCILE against the
     // originating tab's actual state instead of refusing forever: the
@@ -73,11 +131,41 @@ export class ConversationPool {
     this.warmPages = new Map()
     this.warmMaximum = 4
   }
+  isAwaiting(entry) { return !!entry.awaitingToolCallId }
+  claimQueued(entry) { return (entry.claimWaiters?.length || 0) > 0 }
+  // Live entries own their tab: never evict, sweep, warm-reuse or
+  // page-reuse under them. Completed-idle is the only evictable shape.
+  isLiveEntry(entry) {
+    return entry.busy || entry.reservation || this.isAwaiting(entry)
+      || this.claimQueued(entry) || this.isUncertainEntry(entry)
+  }
+  isEvictable(entry) {
+    return entry.answers > 0 && !this.isLiveEntry(entry)
+  }
+  pageHasLiveEntry(page) {
+    return [...this.entries.values()].some((entry) => entry.page === page && this.isLiveEntry(entry))
+  }
+  claimCounts() {
+    const entries = [...this.entries.values()]
+    return {
+      entries: entries.length,
+      busy: entries.filter((entry) => entry.busy).length,
+      awaiting: entries.filter((entry) => this.isAwaiting(entry)).length,
+      reservations: entries.filter((entry) => entry.reservation).length,
+      entryWaiters: entries.reduce((total, entry) => total + (entry.claimWaiters?.length || 0), 0),
+      tabWaiters: this.tabWaiters.length,
+      warmPages: this.warmPages.size,
+      uncertain: this.uncertain.size
+    }
+  }
   releaseWarm(page) {
     if (!page || page.isClosed() || recordedNavigationFailure(page)) return
     // A tab carrying an uncertain turn is evidence for reconciliation;
     // warming it would let another probe navigate it home and destroy
-    // the landed-answer state before round 2 can reconcile.
+    // the landed-answer state before round 2 can reconcile. A busy
+    // completed probe may be released warm during cleanup; acquire/
+    // promote/sweep guards refuse to reuse or close it while any live
+    // entry still owns it, so histories cannot mix.
     if (this.pageHasUncertain(page)) return
     if (!this.warmPages.has(page) && this.warmPages.size >= this.warmMaximum) {
       // Beyond the warm bound a finished probe tab closes as before;
@@ -94,8 +182,9 @@ export class ConversationPool {
         continue
       }
       // Defense in depth: never reuse a tab that carries uncertain
-      // evidence, or still belongs to an operation finishing cleanup.
-      if (this.pageHasUncertain(page) || this.pageHasBusyEntry(page)) continue
+      // evidence, or still belongs to a live conversation / an
+      // operation finishing cleanup.
+      if (this.pageHasUncertain(page) || this.pageHasLiveEntry(page)) continue
       this.warmPages.delete(page)
       return page
     }
@@ -104,12 +193,15 @@ export class ConversationPool {
   promoteWarm(page) {
     // If the recorded connected tab was closed, a completed or
     // provably-undispatched same-profile warm tab is an existing safe
-    // anchor. Remove it from the probe pool and protect it from entry
-    // retirement; never promote an uncertain turn's evidence page.
+    // anchor. Remove it from the probe pool; never promote an
+    // uncertain turn's evidence page or a live conversation's tab.
+    // Completed entries still referencing the page are retired first
+    // (remembered closed): a promoted anchor must never carry a
+    // continuable entry, or catalogue recovery would detach it.
     if (!this.warmPages.has(page) || page.isClosed() || recordedNavigationFailure(page)
-      || this.pageHasUncertain(page) || this.pageHasBusyEntry(page)) return false
+      || this.pageHasUncertain(page) || this.pageHasLiveEntry(page)) return false
     this.warmPages.delete(page)
-    for (const entry of this.entries.values()) if (entry.page === page) entry.ownPage = false
+    for (const entry of [...this.entries.values()]) if (entry.page === page) this.rememberClosed(entry)
     return true
   }
   pageHasBusyEntry(page) {
@@ -125,20 +217,41 @@ export class ConversationPool {
     return [...this.uncertain.values()].some((record) => record.entryId === entry.id)
   }
   isWarm(page) { return this.warmPages.has(page) }
-  // A warm tab reused by a newer probe is referenced by both the old
-  // (detached) entry and the live one; retiring the old entry must
-  // never close the page under the live turn.
+  // A warm tab reused by a newer probe may still be referenced by a
+  // completed entry until page reuse retires it; retiring an entry
+  // must never close a page another entry or the warm pool still uses.
   pageSharedWithOther(entry) {
     return this.isWarm(entry.page)
       || [...this.entries.values()].some((other) => other !== entry && other.page === entry.page)
   }
   closedFingerprint(keys, agent, model) {
-    return this.sharedPage ? digest(JSON.stringify([model, requestFingerprint(keys, agent)])) : requestFingerprint(keys, agent)
+    // Always model-scoped: identical probe transcripts on different
+    // models are different conversations on every site, not only on
+    // the legacy shared-tab sites.
+    return digest(JSON.stringify([model, requestFingerprint(keys, agent)]))
   }
-  detachPage(page) {
-    if (this.sharedPage) for (const entry of this.entries.values()) if (entry.page === page) entry.detached = true
+  detachPage(_page) {
+    // Deprecated no-op (F6): conversations own their tabs and are
+    // never detached by a sibling, catalogue discovery or anchor
+    // adoption. Retained only so legacy runtime call sites do not
+    // crash before they are removed; it must not orphan any entry.
   }
-  find({ key = null, agent = "", model, keys, messages = [], freshStart = false }) {
+  _isContinuation(candidate, keys, messages = []) {
+    if (!candidate || !candidate.expected.length || keys.length <= candidate.expected.length
+      || !same(keys.slice(0, candidate.expected.length), candidate.expected)) return false
+    // Preserve the public ConversationPool helper contract for existing
+    // direct callers that supply hashes only. Runtime callers always pass
+    // messages, enabling the stricter tool-result correlation below.
+    if (!Array.isArray(messages) || messages.length === 0)
+      return keys.length === candidate.expected.length + 1
+    const tail = messages.slice(candidate.expected.length)
+    if (tail.length !== 1) return false
+    if (tail[0]?.role === "user") return true
+    return tail[0]?.role === "tool" && !!candidate.awaitingToolCallId
+      && tail[0]?.tool_call_id === candidate.awaitingToolCallId
+  }
+  find(identity, { allowBusy = false } = {}) {
+    const { key = null, agent = "", model, keys, messages = [], freshStart = false } = identity
     const fingerprint = requestFingerprint(keys, agent)
     // A turn still in flight on its own parallel tab is already
     // dispatched: an identical repeat must not match it as a
@@ -171,20 +284,7 @@ export class ConversationPool {
       ? this.uncertainRecord(keys, agent, model) !== null
       : this.hasUncertainTranscript(keys, agent)
     if (!key && !fresh && this.closedRequests.has(this.closedFingerprint(keys, agent, model))) throw new Error("BROWSER_CONVERSATION_CLOSED")
-    const isContinuation = (candidate) => {
-      if (!candidate || keys.length <= candidate.expected.length
-        || !same(keys.slice(0, candidate.expected.length), candidate.expected)) return false
-      // Preserve the public ConversationPool helper contract for existing
-      // direct callers that supply hashes only. Runtime callers always pass
-      // messages, enabling the stricter tool-result correlation below.
-      if (!Array.isArray(messages) || messages.length === 0)
-        return keys.length === candidate.expected.length + 1
-      const tail = messages.slice(candidate.expected.length)
-      if (tail.length !== 1) return false
-      if (tail[0]?.role === "user") return true
-      return tail[0]?.role === "tool" && !!candidate.awaitingToolCallId
-        && tail[0]?.tool_call_id === candidate.awaitingToolCallId
-    }
+    const isContinuation = (candidate) => this._isContinuation(candidate, keys, messages)
     let entry
     if (key) {
       entry = managedId(key) ? this.entries.get(key) : [...this.entries.values()].find((item) => item.scope === `${agent}\0${key}`)
@@ -207,17 +307,25 @@ export class ConversationPool {
         // fresh. Exact retries stay cached and continuations keep
         // every guard; an uncertain identical submission is still
         // never replayed.
+        // Identity collision guard (F6): scope reuse while the entry
+        // is busy, awaiting a tool result, uncertain or claim-queued
+        // is a conflict, never a stale-retire. Same-name parallel
+        // subagents that share a session key must not destroy the
+        // first child's live conversation. Stale replacement remains
+        // only for a completed idle entry.
+        if (this.isLiveEntry(entry)) throw new Error("BROWSER_CONVERSATION_CONFLICT: conversation identity is already in use by a live conversation")
         if (uncertainBlocks) throw new Error("BROWSER_TURN_UNCERTAIN")
         return { stale: entry }
       }
     } else {
-      // Detached entries (superseded on the shared tab) cannot continue;
-      // counting them bricks keyless follow-up after a retest.
-      const matches = [...this.entries.values()].filter((item) => !item.detached && !item.busy && item.agent === agent && item.model === model
+      const allMatches = [...this.entries.values()].filter((item) => item.agent === agent && item.model === model
         && isContinuation(item))
-      if (matches.length > 1) throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
-      entry = matches[0]
-      if (!entry && !fresh && [...this.entries.values()].some((item) => item.agent === agent && (!this.sharedPage || item.model === model) && same(keys, item.request))) throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
+      if (allMatches.length > 1) throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
+      entry = allMatches[0]
+      // A busy inferred continuation is never a fresh conversation:
+      // claim() queues on it (entry-wait); legacy find() fails closed.
+      if (entry?.busy && !allowBusy) throw new Error("BROWSER_CONVERSATION_BUSY")
+      if (!entry && !fresh && [...this.entries.values()].some((item) => item.agent === agent && item.model === model && same(keys, item.request))) throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
     }
     if (!entry) {
       // Keyed/agent: changing host key or model is not permission to
@@ -227,11 +335,15 @@ export class ConversationPool {
       if (uncertainBlocks) throw new Error("BROWSER_TURN_UNCERTAIN")
       return null
     }
-    if (entry.page.isClosed()) { this.rememberClosed(entry); throw new Error("BROWSER_CONVERSATION_CLOSED") }
+    if (entry.reservation) throw new Error("BROWSER_CONVERSATION_BUSY")
+    if (entry.page?.isClosed()) { this.rememberClosed(entry); throw new Error("BROWSER_CONVERSATION_CLOSED") }
     if (entry.model !== model) throw new Error("BROWSER_CONVERSATION_CONFLICT")
     entry.lastUsed = this.clock()
-    if (same(keys, entry.request)) return { entry, cached: true }
-    if (entry.detached) throw new Error("BROWSER_CONVERSATION_CLOSED: the connected tab now belongs to a newer conversation")
+    if (entry.request.length && same(keys, entry.request)) return { entry, cached: true }
+    // Legacy find() must not hand a busy entry to a second dispatcher;
+    // claim() is the queueing path. Cached exact retries above are
+    // still served while a sibling/next turn generates.
+    if (entry.busy && !allowBusy) throw new Error("BROWSER_CONVERSATION_BUSY")
     if (uncertainBlocks) throw new Error("BROWSER_TURN_UNCERTAIN")
     // Keep the legacy hash-only helper contract for direct callers, but
     // require full host history whenever a tool call is outstanding. Runtime
@@ -250,28 +362,350 @@ export class ConversationPool {
     if (entry.awaitingToolCallId) throw new Error("BROWSER_TOOL_RESULT_INVALID")
     return { entry, cached: false, toolResults: [] }
   }
-  async create(page, { key = null, agent = "", model, keys = [] }, { ownPage = false } = {}) {
-    if (this.usedScopes.size >= 1024) throw new Error("BROWSER_SESSION_CAPACITY: conversation-scope limit reached for this runtime; restart the host/plugin to reset it")
-    if (this.entries.size >= this.maximum) {
-      // Never retire a conversation whose turn is in flight on its own
-      // parallel probe tab; exceeding the soft bound briefly (parallel
-      // lane is capped) beats killing a live generation.
-      // Never evict an uncertain entry: retiring it closes its tab
-      // and destroys the reconciliation evidence, bricking round 2.
-      const oldest = [...this.entries.values()].filter((entry) => !entry.busy && !this.isUncertainEntry(entry))
-        .sort((a, b) => a.lastUsed - b.lastUsed)[0]
-      if (oldest) await this.retire(oldest)
+  _abortError(signal, stage) {
+    const error = signal?.reason ?? new DOMException("Aborted", "AbortError")
+    if (error instanceof Error && Object.isExtensible(error)) {
+      try {
+        Object.defineProperties(error, {
+          browserStage: { value: stage, configurable: true },
+          dispatchAttempted: { value: false, configurable: true }
+        })
+      } catch { /* reason object already tagged; abort still wins */ }
     }
-    this.detachPage(page)
+    return error
+  }
+  _waiterTotal() {
+    return this.tabWaiters.length
+      + [...this.entries.values()].reduce((total, entry) => total + (entry.claimWaiters?.length || 0), 0)
+  }
+  _enqueueWaiter(queue, stage, { signal, onWait } = {}) {
+    if (this._waiterTotal() >= this.queueMaximum) throw new Error("BROWSER_SESSION_CAPACITY")
+    const waiter = { stage, signal, ready: false, settled: false, resolve: null, reject: null, promise: null, onAbort: null }
+    waiter.promise = new Promise((resolve, reject) => { waiter.resolve = resolve; waiter.reject = reject })
+    waiter.onAbort = () => {
+      const index = queue.indexOf(waiter)
+      if (index < 0 || waiter.settled) return
+      queue.splice(index, 1)
+      waiter.settled = true
+      waiter.reject(this._abortError(signal, stage))
+      // Removing a head waiter may unblock the next in line.
+      if (queue === this.tabWaiters) this._wakeTabWaiter()
+    }
+    if (signal) {
+      if (signal.aborted) throw this._abortError(signal, stage)
+      signal.addEventListener("abort", waiter.onAbort, { once: true })
+    }
+    queue.push(waiter)
+    try { onWait?.(stage) } catch { /* observer must not break queueing */ }
+    return waiter
+  }
+  _removeWaiter(queue, waiter) {
+    if (!waiter) return
+    const index = queue.indexOf(waiter)
+    if (index >= 0) queue.splice(index, 1)
+    waiter.settled = true
+    if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort)
+  }
+  _wakeWaiter(queue) {
+    // Wake only the FIFO head. It stays queued until its claim loop
+    // retries, so sweep/eviction still see it as claim-queued and a
+    // later arrival cannot jump ahead of it.
+    const waiter = queue.find((candidate) => !candidate.ready && !candidate.settled)
+    if (!waiter) return
+    waiter.ready = true
+    waiter.resolve()
+  }
+  _wakeEntryWaiter(entry) { if (entry?.claimWaiters) this._wakeWaiter(entry.claimWaiters) }
+  _wakeTabWaiter() { this._wakeWaiter(this.tabWaiters) }
+  _claimHandle(kind, entry, toolResults = []) {
+    let released = false
+    const handle = {
+      kind, entry, cached: kind === "cached", toolResults,
+      attach: (page, options) => this._attachReservation(entry, page, options),
+      release: () => {
+        if (released) return
+        released = true
+        this._releaseClaim(kind, entry)
+      },
+      rollback: async () => {
+        if (released) return
+        released = true
+        await this._rollbackClaim(kind, entry)
+      }
+    }
+    return handle
+  }
+  _releaseClaim(kind, entry) {
+    if (kind === "cached") return
+    if (kind === "reservation" && !entry.page) {
+      // Unattached reservation rollback: scope was never burned
+      // (usedScopes is added only on attach), so it stays reusable.
+      this.entries.delete(entry.id)
+      this._wakeEntryWaiter(entry)
+      this._wakeTabWaiter()
+      return
+    }
+    entry.busy = false
+    entry.lastUsed = this.clock()
+    this._wakeEntryWaiter(entry)
+    this._wakeTabWaiter()
+  }
+  async _rollbackClaim(kind, entry) {
+    if (kind !== "reservation") { this._releaseClaim(kind, entry); return }
+    if (!entry.page) { this._releaseClaim(kind, entry); return }
+    if (!entry.submitted && entry.answers === 0 && !entry.request.length) {
+      entry.busy = false
+      await this.discardUnsubmitted(entry)
+      return
+    }
+    // Submitted/completed turns cannot be rolled back; just unbusy.
+    this._releaseClaim(kind, entry)
+  }
+  _attachReservation(entry, page, { ownPage = true } = {}) {
+    if (!entry.reservation || entry.page) throw new Error("BROWSER_CONVERSATION_CONFLICT")
+    if (!page || page.isClosed()) throw new Error("BROWSER_CONVERSATION_CLOSED")
+    this._reusePageGuard(page, entry)
+    this.warmPages.delete(page)
+    entry.page = page
+    entry.ownPage = ownPage
+    entry.reservation = false
+    if (entry.hostKey) this.usedScopes.add(entry.scope)
+    return entry
+  }
+  // Page reuse never mixes histories: a live owner fails closed, a
+  // completed idle owner is retired (remembered closed) first.
+  _reusePageGuard(page, except = null) {
+    const others = [...this.entries.values()].filter((entry) => entry !== except && entry.page === page)
+    if (others.some((entry) => this.isLiveEntry(entry)))
+      throw new Error("BROWSER_CONVERSATION_CONFLICT: tab already belongs to a live conversation")
+    for (const entry of others) this.rememberClosed(entry)
+  }
+  _newEntry({ key = null, agent = "", model, keys = [] }, page, ownPage, reservation) {
     const id = `conv-${randomUUID()}`
     const scope = key ? `${agent}\0${key}` : `${agent}\0${id}`
+    const entry = {
+      id, scope, hostKey: key, agent, model, page, ownPage,
+      busy: reservation, reservation, retiring: false, claimWaiters: [],
+      fingerprint: requestFingerprint(keys, agent), inFlightKeys: [...keys], lastUsed: this.clock(),
+      answers: 0, request: [], expected: [], answer: "", answerHash: null,
+      answerHashes: [], assistantMessage: null, awaitingToolCallId: null, submitted: false
+    }
+    this.entries.set(id, entry)
+    return entry
+  }
+  // One synchronous claim attempt: find + mark with no await between,
+  // so concurrent claims are atomic against each other. Returns a
+  // handle, a wait instruction, or a retirement the caller must await
+  // (the retiring/reserved entries are already marked, so no other
+  // claim can take them in the meantime).
+  _tryClaim(identity, { tabHead = false, entryHead = null } = {}) {
+    const { key = null, agent = "", model, keys, messages = [], freshStart = false } = identity
+    const fingerprint = requestFingerprint(keys, agent)
+    let target = null
+    if (key) {
+      target = managedId(key) ? this.entries.get(key)
+        : [...this.entries.values()].find((item) => item.scope === `${agent}\0${key}`)
+      if (target && target.agent !== agent) throw new Error("BROWSER_CONVERSATION_CONFLICT")
+    } else {
+      const matches = [...this.entries.values()].filter((item) => item.agent === agent
+        && item.model === model && this._isContinuation(item, keys, messages))
+      if (matches.length > 1) throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
+      target = matches[0] ?? null
+    }
+    if (target?.retiring) return { waitEntry: target }
+    if (target?.reservation) {
+      // Duplicate claim for a scope whose tab is still opening: the
+      // identical turn queues behind it; a different transcript or
+      // model under the same identity is a collision.
+      if (key && target.fingerprint === fingerprint && target.model === model) return { waitEntry: target }
+      throw new Error("BROWSER_CONVERSATION_CONFLICT: conversation identity is already in use by a live conversation")
+    }
+    if (target?.busy) {
+      if (target.submitted && target.agent === agent && target.model === model
+        && target.fingerprint === fingerprint) throw new Error("BROWSER_TURN_UNCERTAIN")
+      if (target.model !== model) throw new Error("BROWSER_CONVERSATION_CONFLICT")
+      if (target.request.length && same(keys, target.request))
+        return { handle: this._claimHandle("cached", target) }
+      if (this._isContinuation(target, keys, messages)) return { waitEntry: target }
+      // Duplicate of, or a follow-up extending, the in-flight turn
+      // queues behind it and re-validates exact history on wake
+      // (a wrong assumed answer then conflicts, nothing dispatched).
+      const inFlight = target.inFlightKeys ?? []
+      if (inFlight.length && keys.length >= inFlight.length
+        && same(keys.slice(0, inFlight.length), inFlight)) return { waitEntry: target }
+      if (key && freshStart && !managedId(key))
+        throw new Error("BROWSER_CONVERSATION_CONFLICT: conversation identity is already in use by a live conversation")
+      // Branch / skipped tool result / other precise shapes: let
+      // find() produce the exact error without queueing.
+      this.find(identity, { allowBusy: true })
+      throw new Error("BROWSER_CONVERSATION_BUSY")
+    }
+    const found = this.find(identity, { allowBusy: true })
+    if (found?.cached) return { handle: this._claimHandle("cached", found.entry) }
+    if (found?.stale) {
+      // Completed idle only (find() conflicts on live entries): mark
+      // retiring synchronously, retire outside the atomic section,
+      // then retry as a fresh reservation.
+      found.stale.retiring = true
+      found.stale.busy = true
+      return { retireStale: found.stale }
+    }
+    if (found?.entry) {
+      if (found.entry.busy) return { waitEntry: found.entry }
+      // FIFO fairness: a woken entry waiter retries before any later
+      // arrival may take the entry.
+      if (this.claimQueued(found.entry) && entryHead !== found.entry)
+        return { waitEntry: found.entry }
+      found.entry.busy = true
+      found.entry.lastUsed = this.clock()
+      // The claimed turn is the in-flight fingerprint for duplicate
+      // submitted-turn detection until completion records it.
+      found.entry.fingerprint = fingerprint
+      found.entry.inFlightKeys = [...keys]
+      return { handle: this._claimHandle("entry", found.entry, found.toolResults) }
+    }
+    if (!key && messages.some((message) => message?.role === "assistant"))
+      throw new Error("BROWSER_CONVERSATION_ID_REQUIRED")
+    // New conversation: reserve the tab slot before any tab opens.
+    if (key && !this.usedScopes.has(`${agent}\0${key}`)) {
+      const reservedScopes = [...this.entries.values()]
+        .filter((entry) => entry.reservation && entry.hostKey && !this.usedScopes.has(entry.scope)).length
+      if (this.usedScopes.size + reservedScopes >= 1024)
+        throw new Error("BROWSER_SESSION_CAPACITY: conversation-scope limit reached for this runtime; restart the host/plugin to reset it")
+    }
+    if (this.entries.size >= this.maximum) {
+      const evictable = [...this.entries.values()].filter((entry) => this.isEvictable(entry))
+        .sort((a, b) => a.lastUsed - b.lastUsed)[0]
+      if (!evictable || (this.tabWaiters.length && !tabHead)) return { waitTab: true }
+      evictable.retiring = true
+      evictable.busy = true
+      const entry = this._newEntry(identity, null, true, true)
+      return { handle: this._claimHandle("reservation", entry), evict: evictable }
+    }
+    if (this.tabWaiters.length && !tabHead) return { waitTab: true }
+    const entry = this._newEntry(identity, null, true, true)
+    return { handle: this._claimHandle("reservation", entry) }
+  }
+  // Claim a conversation turn. Outcomes: cached (serve, no tab/slot),
+  // entry (continuation marked busy), or reservation (new scope, busy,
+  // page:null — caller opens its own tab and handle.attach(page)).
+  // Busy continuations queue as entry-wait, new conversations at the
+  // tab bound queue as tab-wait; both FIFO, bounded, and abort removes
+  // the waiter so it never dispatches later. onWait(stage) observes
+  // queueing for holder.stage diagnostics. Release/rollback on every
+  // exit path.
+  async claim(identity, { signal, onWait } = {}) {
+    if (signal?.aborted) throw this._abortError(signal, "queued")
+    let entryWaiter = null, entryWaiterEntry = null, tabWaiter = null
+    const cleanupWaiters = () => {
+      if (entryWaiterEntry) this._removeWaiter(entryWaiterEntry.claimWaiters, entryWaiter)
+      this._removeWaiter(this.tabWaiters, tabWaiter)
+      entryWaiter = entryWaiterEntry = tabWaiter = null
+    }
+    try {
+      for (;;) {
+        const tabHead = !!tabWaiter && this.tabWaiters[0] === tabWaiter
+        const entryHead = entryWaiter && entryWaiterEntry?.claimWaiters?.[0] === entryWaiter
+          ? entryWaiterEntry : null
+        const result = this._tryClaim(identity, { tabHead, entryHead })
+        if (result.waitEntry) {
+          const entry = result.waitEntry
+          if (!entryWaiter || entryWaiterEntry !== entry) {
+            if (entryWaiterEntry) this._removeWaiter(entryWaiterEntry.claimWaiters, entryWaiter)
+            entry.claimWaiters ??= []
+            entryWaiter = this._enqueueWaiter(entry.claimWaiters, "entry-wait", { signal, onWait })
+            entryWaiterEntry = entry
+          } else {
+            entryWaiter.ready = false
+            entryWaiter.promise = new Promise((resolve, reject) => {
+              entryWaiter.resolve = resolve; entryWaiter.reject = reject
+            })
+          }
+          await entryWaiter.promise
+          if (signal?.aborted) throw this._abortError(signal, "entry-wait")
+          continue
+        }
+        if (result.waitTab) {
+          if (!tabWaiter) {
+            tabWaiter = this._enqueueWaiter(this.tabWaiters, "tab-wait", { signal, onWait })
+          } else {
+            tabWaiter.ready = false
+            tabWaiter.promise = new Promise((resolve, reject) => {
+              tabWaiter.resolve = resolve; tabWaiter.reject = reject
+            })
+          }
+          await tabWaiter.promise
+          if (signal?.aborted) throw this._abortError(signal, "tab-wait")
+          continue
+        }
+        if (result.retireStale) {
+          const retired = await this.retire(result.retireStale)
+          if (!retired) throw new Error("BROWSER_CONVERSATION_CONFLICT")
+          if (signal?.aborted) throw this._abortError(signal, "queued")
+          continue
+        }
+        const waitedEntry = entryWaiterEntry
+        cleanupWaiters()
+        if (waitedEntry && result.handle.entry !== waitedEntry) this._wakeEntryWaiter(waitedEntry)
+        if (result.evict) {
+          const retired = await this.retire(result.evict)
+          if (!retired || signal?.aborted) {
+            await result.handle.rollback()
+            if (signal?.aborted) throw this._abortError(signal, "tab-wait")
+            throw new Error("BROWSER_SESSION_CAPACITY")
+          }
+        }
+        return result.handle
+      }
+    } catch (error) {
+      const waitedEntry = entryWaiterEntry
+      cleanupWaiters()
+      // A removed head waiter must not strand the next in line.
+      if (waitedEntry) this._wakeEntryWaiter(waitedEntry)
+      this._wakeTabWaiter()
+      throw error
+    }
+  }
+  async create(page, identity, { ownPage, reservation = null } = {}) {
+    const { key = null, agent = "", model, keys = [] } = identity
+    if (reservation) {
+      const entry = reservation.entry ?? reservation
+      return this._attachReservation(entry, page, { ownPage: ownPage ?? true })
+    }
+    if (!page || page.isClosed()) throw new Error("BROWSER_CONVERSATION_CLOSED")
+    if (key && [...this.entries.values()].some((entry) => entry.scope === `${agent}\0${key}`))
+      throw new Error("BROWSER_CONVERSATION_CONFLICT: conversation identity is already in use by a live conversation")
+    if (key && !this.usedScopes.has(`${agent}\0${key}`) && this.usedScopes.size >= 1024)
+      throw new Error("BROWSER_SESSION_CAPACITY: conversation-scope limit reached for this runtime; restart the host/plugin to reset it")
+    // Synchronous section: page-reuse guard, eviction choice and
+    // entry insertion happen before any await, so concurrent creates
+    // cannot both pass the bound or take the same live tab. The hard
+    // bound is never exceeded once the eviction settles; when nothing
+    // completed-idle is evictable this fails closed instead of
+    // silently overflowing (claim() queues as tab-wait instead).
+    this._reusePageGuard(page)
+    let evict = null
+    if (this.entries.size >= this.maximum) {
+      evict = [...this.entries.values()].filter((entry) => this.isEvictable(entry))
+        .sort((a, b) => a.lastUsed - b.lastUsed)[0] ?? null
+      if (!evict) throw new Error("BROWSER_SESSION_CAPACITY: tab-wait; conversation tab bound reached and no completed idle conversation can be evicted")
+      evict.retiring = true
+      evict.busy = true
+    }
+    this.warmPages.delete(page)
     // Only host-supplied keys need scope memory: a generated conv-* ID is
     // already refused after retirement by the managedId branch in find().
     // Remembering every generated scope bricked the pool after 1024
     // keyless probes (model tests) for the runtime's lifetime.
-    if (key) this.usedScopes.add(scope)
-    const entry = { id, scope, agent, model, page, ownPage, busy: false, fingerprint: requestFingerprint(keys, agent), lastUsed: this.clock(), answers: 0, request: [], expected: [], answer: "", answerHash: null, answerHashes: [], assistantMessage: null, awaitingToolCallId: null, submitted: false }
-    this.entries.set(id, entry)
+    const entry = this._newEntry(identity, page, ownPage ?? !this.sharedPage, false)
+    if (key) this.usedScopes.add(entry.scope)
+    if (evict) {
+      const retired = await this.retire(evict)
+      if (!retired) {
+        this.entries.delete(entry.id)
+        throw new Error("BROWSER_SESSION_CAPACITY")
+      }
+    }
     return entry
   }
   // Uncertain records are keyed by transcript fingerprint, plus the
@@ -323,7 +757,7 @@ export class ConversationPool {
     entry.expected = [...keys, messageKeys([assistantMessage])[0]]
     entry.answer = answer
     entry.answerHash = digest(answer)
-    entry.answerHashes.push(entry.answerHash)
+    appendAnswerHash(entry, entry.answerHash)
     entry.assistantMessage = assistantMessage
     entry.awaitingToolCallId = assistantMessage?.tool_calls?.length === 1
       ? assistantMessage.tool_calls[0].id : null
@@ -331,13 +765,19 @@ export class ConversationPool {
     entry.lastUsed = this.clock()
   }
   rememberClosed(entry) {
-    this.entries.delete(entry.id)
+    const wasPresent = this.entries.delete(entry.id)
     if (entry.firstRequestHash) rememberBounded(this.closedRequests, entry.firstRequestHash)
     if (entry.request.length) rememberBounded(this.closedRequests, this.closedFingerprint(entry.request, entry.agent, entry.model))
     entry.answer = ""
     entry.answerHashes = []
     entry.assistantMessage = null
     entry.awaitingToolCallId = null
+    if (wasPresent) {
+      // Queued continuations re-validate against the closed entry
+      // (precise CLOSED, nothing dispatched); tab waiters may now fit.
+      this._wakeEntryWaiter(entry)
+      this._wakeTabWaiter()
+    }
   }
   async discardUnsubmitted(entry) {
     // The first request was rejected before the single Send click. No
@@ -349,28 +789,44 @@ export class ConversationPool {
     this.usedScopes.delete(entry.scope)
     entry.answer = ""
     entry.answerHashes = []
+    this._wakeEntryWaiter(entry)
+    this._wakeTabWaiter()
     // A parallel probe's own tab is managed and bounded. A warm tab is
     // kept for the next round; otherwise closing on discard/retire is
-    // required, unlike the connected shared tab.
-    if ((!this.sharedPage || entry.ownPage) && !this.pageSharedWithOther(entry)) await entry.page.close().catch(() => {})
+    // required, unlike the legacy connected anchor tab (ownPage:false
+    // under the deprecated sharedPage flag).
+    if (entry.page && (!this.sharedPage || entry.ownPage) && !this.pageSharedWithOther(entry))
+      await entry.page.close().catch(() => {})
   }
   async retire(entry, { force = false } = {}) {
-    // Quarantine: an uncertain entry's tab is reconciliation evidence
-    // and must survive capacity eviction, sweeps and stale-entry
-    // retirement until reconciled. Explicit close/dispose forces it.
-    if (!force && this.isUncertainEntry(entry) && !entry.page.isClosed()) return false
+    if (!this.entries.has(entry.id)) return false
+    // Quarantine/live guard: an uncertain entry's tab is reconciliation
+    // evidence, and busy/awaiting-tool/claim-queued/reservation entries
+    // are live conversations. None may be evicted, swept or
+    // stale-retired; explicit close/dispose forces uncertain/idle
+    // entries only (close() itself refuses busy entries). Entries
+    // already marked retiring by claim()/create() eviction proceed.
+    if (!force && !entry.retiring && this.isLiveEntry(entry)) return false
+    if (!force && this.isUncertainEntry(entry) && entry.page && !entry.page.isClosed()) return false
     this.rememberClosed(entry)
-    if ((!this.sharedPage || entry.ownPage) && !this.pageSharedWithOther(entry)) await entry.page.close().catch(() => {})
+    if (entry.page && (!this.sharedPage || entry.ownPage) && !this.pageSharedWithOther(entry))
+      await entry.page.close().catch(() => {})
+    return true
   }
   async sweep() {
-    for (const entry of this.entries.values()) if (!entry.busy && (this.clock() - entry.lastUsed >= this.idleMs || entry.page.isClosed())
-      && !(this.isUncertainEntry(entry) && !entry.page.isClosed())) await this.retire(entry)
+    // Exempt busy, uncertain (evidence), awaiting-tool (a parent
+    // waiting on a child/tool — precisely the F6 victim),
+    // claim-queued and reservation entries, however idle they look.
+    for (const entry of [...this.entries.values()]) {
+      if (this.isLiveEntry(entry)) continue
+      if (this.clock() - entry.lastUsed >= this.idleMs || entry.page?.isClosed())
+        await this.retire(entry)
+    }
     // Warm probe tabs expire on the same idle bound; a tab referenced
-    // by a busy entry is never closed under a live turn.
+    // by a live entry is never closed under it.
     for (const [page, releasedAt] of this.warmPages) {
       if (page.isClosed()) { this.warmPages.delete(page); continue }
-      const busy = [...this.entries.values()].some((entry) => entry.busy && entry.page === page)
-      if (!busy && !this.pageHasUncertain(page) && this.clock() - releasedAt >= this.idleMs) {
+      if (!this.pageHasLiveEntry(page) && this.clock() - releasedAt >= this.idleMs) {
         this.warmPages.delete(page)
         await page.close().catch(() => {})
       }
@@ -379,7 +835,37 @@ export class ConversationPool {
   async close(key, agent = "") {
     const entry = this.entries.get(key) ?? [...this.entries.values()].find((item) => item.scope === `${agent}\0${key}`)
     if (!entry || entry.agent !== agent) return false
+    // Explicit close of a busy/queued conversation fails closed
+    // instead of yanking its tab mid-turn; queued waiters for a
+    // closed entry wake and re-validate to precise CLOSED.
+    if (entry.busy || entry.reservation || this.claimQueued(entry))
+      throw new Error("BROWSER_CONVERSATION_BUSY")
     await this.retire(entry, { force: true })
     return true
+  }
+  async dispose() {
+    // Reject every queued waiter (nothing dispatches after dispose),
+    // roll back reservations and force-retire entries, closing own
+    // tabs. The legacy anchor (ownPage:false + sharedPage) is left
+    // for the runtime's context teardown.
+    const closed = () => {
+      const error = new Error("BROWSER_RUNTIME_CLOSED")
+      Object.defineProperties(error, {
+        browserStage: { value: "queued", configurable: true },
+        dispatchAttempted: { value: false, configurable: true }
+      })
+      return error
+    }
+    for (const waiter of this.tabWaiters.splice(0)) {
+      if (!waiter.settled) { waiter.settled = true; waiter.reject(closed()) }
+    }
+    for (const entry of [...this.entries.values()]) {
+      for (const waiter of (entry.claimWaiters ?? []).splice(0)) {
+        if (!waiter.settled) { waiter.settled = true; waiter.reject(closed()) }
+      }
+    }
+    await Promise.allSettled([...this.entries.values()].map((entry) => this.retire(entry, { force: true })))
+    for (const page of this.warmPages.keys()) await page.close().catch(() => {})
+    this.warmPages.clear()
   }
 }

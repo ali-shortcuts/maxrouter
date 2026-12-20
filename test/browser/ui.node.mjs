@@ -14,7 +14,7 @@ import { newProfileId, profilePath } from "../../src/browser/profiles.mjs"
 import { mkdtemp, rm, realpath, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { clickUIControl, assertReady, freshChat, discoverModels, discoverUIModels, sendChat, selectModel, attachLayoutDiagnostics, compactSnifferDetail } from "../../src/browser/ui.mjs"
+import { clickUIControl, assertReady, freshChat, discoverModels, discoverUIModels, probePickerWindow, sendChat, selectModel, attachLayoutDiagnostics, compactSnifferDetail } from "../../src/browser/ui.mjs"
 // Sniffer diagnostics log must never write into the real profile root
 // during fixture runs.
 process.env.MULTIVERSE_BROWSER_DIR ||= join(tmpdir(), "oma-ui-node-diagnostics")
@@ -33,9 +33,9 @@ const selectors = {
   composer: "#prompt", send: "#send", newChat: "#new", assistant: ".answer",
   busy: "#busy", error: "#error", modelSelect: "#models"
 }
-function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, modelCount = 0, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, badgeOnDispatch = 0, slowModelIndex = -1, slowGenerationMs = 0, duckSendLabel = false, duckProduction = false, lunaMs = 300, otherMs = 300, duckPushback = "none" } = {}) {
+function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, modelCount = 0, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, slowDispatchMs = 0, badgeOnDispatch = 0, slowModelIndex = -1, slowGenerationMs = 0, duckSendLabel = false, duckProduction = false, lunaMs = 300, otherMs = 300, duckPushback = "none" } = {}) {
   if (duckProduction) return duckProductionHtml({ lunaMs, otherMs, duckPushback })
-  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways, narrowSend, dupComposer, dupSend, narrowAfterFirstSend, dupNewChat, challengeOnDispatch, challengeSolveMs, badgeAlways, sendNoop, sendDead, badgeOnDispatch, slowModelIndex, slowGenerationMs, duckSendLabel, resetModelOnInput })
+  if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways, narrowSend, dupComposer, dupSend, narrowAfterFirstSend, dupNewChat, challengeOnDispatch, challengeSolveMs, badgeAlways, sendNoop, sendDead, slowDispatchMs, badgeOnDispatch, slowModelIndex, slowGenerationMs, duckSendLabel, resetModelOnInput })
   return `<!doctype html><meta charset="utf-8">
   <button id="new">New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
   <select id="models">${modelCount ? Array.from({ length: modelCount }, (_, i) => `<option value="value-${i}">Fixture model ${i}</option>`).join("") : '<option value="a">Model A</option><option value="b">Model B</option><option value="paid" disabled>Locked model</option>'}</select>
@@ -73,7 +73,7 @@ const customSelectors = {
   modelTrigger: "#trigger", modelOptions: 'button[role="menuitemradio"]', modelIdAttribute: "data-testid"
 }
 const CUSTOM_MODELS = ["Model A", "Model B", "Model C", "Model D", "Model E", "Model F"]
-function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, badgeOnDispatch = 0, slowModelIndex = -1, slowGenerationMs = 0, duckSendLabel = false, resetModelOnInput = false } = {}) {
+function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, slowDispatchMs = 0, badgeOnDispatch = 0, slowModelIndex = -1, slowGenerationMs = 0, duckSendLabel = false, resetModelOnInput = false } = {}) {
   return `<!doctype html><meta charset="utf-8">
   <button id="new" ${newChatHiddenAlways ? "hidden" : ""}>New Chat</button><textarea id="prompt"></textarea>${duckSendLabel
     ? '<button id="tools" type="button">Tools</button><button id="dictate" type="button" aria-label="Dictate"></button><button id="voice" type="button" aria-label="Start voice chat"></button><button id="send" type="button" aria-label="Send" hidden></button>'
@@ -176,8 +176,9 @@ function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversat
     document.body.append(badge2);
   }
   // Send click no-op: the button click lands but the site does not submit
-  // (overlay/icon-child shape); Enter in the composer submits. sendDead:
-  // neither path submits.
+  // (overlay/icon-child shape); Enter in the composer would submit, so
+  // submissions prove whether Enter was pressed. sendDead: neither
+  // path submits.
   if (${duckSendLabel}) {
     const syncSend = () => { const filled = !!document.getElementById('prompt').value;
       document.getElementById('send').hidden = !filled;
@@ -190,6 +191,19 @@ function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversat
     const real = document.getElementById('send').onclick;
     document.getElementById('send').onclick = () => {};
     if (!${sendDead}) document.getElementById('prompt').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); real(); }
+    });
+  }
+  // Slow dispatch evidence (R1): the Send click is accepted and queued
+  // by the site, but nothing observable happens for slowDispatchMs —
+  // composer still holds the exact draft, no busy, no answer. Enter
+  // would dispatch immediately, so an Enter "recovery" inside the
+  // evidence window submits a second identical turn when the queued
+  // click lands.
+  if (${slowDispatchMs} > 0) {
+    const real = document.getElementById('send').onclick;
+    document.getElementById('send').onclick = () => setTimeout(real, ${slowDispatchMs});
+    document.getElementById('prompt').addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); real(); }
     });
   }
@@ -713,7 +727,7 @@ test("rapid model-test sequence completes including a retest and a concurrent bu
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
 test("a probe arriving while generation is in flight dispatches on its own tab in parallel", async () => {
-  const { context, submissions } = await fixture({ generationMs: 2500 })
+  const { context, submissions } = await fixture({ generationMs: 6000 })
   const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId()
@@ -730,10 +744,14 @@ test("a probe arriving while generation is in flight dispatches on its own tab i
     assert.deepEqual(submissions.map((entry) => entry.model).sort(), ["a", "b"])
     // Dispatches overlap the first generation (parallel, not serial
     // behind slow generation) while staying staggered >= ~1.5 s
-    // apart so the burst is not bot-like simultaneous traffic.
+    // apart so the burst is not bot-like simultaneous traffic. The
+    // upper bound is the 6 s generation itself: preparation of the
+    // second tab (navigate/select/fill/preflight) legitimately adds
+    // seconds under load, but a serial dispatch could not land
+    // before the first generation finished.
     const dispatchGap = submissions[1].at - submissions[0].at
-    assert.ok(dispatchGap >= 1500 && dispatchGap < 2500, `dispatch gap ${dispatchGap}ms`)
-    assert.ok(Date.now() - started < 9000, "parallel probes must not serialize behind slow generation")
+    assert.ok(dispatchGap >= 1500 && dispatchGap < 6000, `dispatch gap ${dispatchGap}ms`)
+    assert.ok(Date.now() - started < 14000, "parallel probes must not serialize behind slow generation")
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
 test("host abort mid-generation: completion is observed, next probes are not poisoned", async () => {
@@ -778,7 +796,10 @@ test("tab closed mid-sequence promotes a clean warm probe and round two still di
     assert.equal((await runtime.chatTurn(profile, probe(byName["Model B"]))).text, "Fixture answer")
     assert.equal((await runtime.chatTurn(profile, probe(byName["Model A"]))).text, "Fixture answer")
     assert.deepEqual(submissions.map((entry) => entry.model), ["a", "b", "a"])
-    assert.equal(context.pages().length, 2, "warm promotion did not create a replacement browser window")
+    // Round two reuses the warm tab itself as the probe tab (fresh
+    // chat per probe); no replacement anchor/catalogue tab is opened
+    // until a later discovery or keyed turn needs one.
+    assert.equal(context.pages().length, 1, "warm reuse did not create a replacement browser window")
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
 test("closed anchor waits for warm cleanup, then dispatches concurrent round two safely", async () => {
@@ -878,7 +899,7 @@ test("optional host tools are exposed through the marker bridge; invalid require
     assert.ok(submissions[0].prompt.includes("SYSTEM:\nReply concisely."))
     assert.ok(submissions[0].prompt.includes("USER:\nhello"))
     assert.ok(submissions[0].prompt.includes("LOCAL AGENT TOOL BRIDGE (important):"))
-    assert.ok(submissions[0].prompt.includes("[[MULTIVERSE_TOOL_CALL]]"))
+    assert.ok(submissions[0].prompt.includes("[[MAXROUTER_TOOL_CALL]]"))
     assert.ok(submissions[0].prompt.includes('"name":"context7"'))
     assert.equal(context.pages().length, 2) // Connected tab plus the probe's own tab.
   } finally { await runtime.dispose(); await context.close() }
@@ -898,7 +919,7 @@ test("browser authorization completes only after explicit user confirmation", as
     assert.equal(response.status, 200)
     assert.match(await response.text(), /Discovered 2 enabled models/)
     const credential = await result
-    assert.equal(runtime.catalogues.get(credential.access).size, 2)
+    assert.equal(runtime.cachedCatalogue(credential.access).size, 2)
     assert.equal(credential.type, "success")
     assert.equal(credential.method, "browser")
     assert.equal(credential.refresh, "browser:duckai")
@@ -1048,7 +1069,7 @@ test("follow-up reuses its ID/tab, submits only the new turn and caches an exact
     const second = await runtime.chatTurn(profile, { model, messages: nextMessages, conversation_id: first.conversationId })
     assert.equal(first.conversationId, second.conversationId)
     assert.equal(runtime.pool(profile).entries.size, 1)
-    assert.equal(context.pages().length, 1) // catalogue and conversation share the connected tab
+    assert.equal(context.pages().length, 2) // anchor/catalogue tab plus the conversation's own tab
     assert.equal(submissions.length, 2)
     assert.ok(submissions[1].prompt.includes("follow-up question"))
     assert.ok(!submissions[1].prompt.includes("initial question"))
@@ -1058,7 +1079,7 @@ test("follow-up reuses its ID/tab, submits only the new turn and caches an exact
     assert.equal(submissions.length, 2)
     await runtime.models(profile)
     await runtime.models(profile)
-    assert.equal(context.pages().length, 1) // discovery does not create any chat/tab
+    assert.equal(context.pages().length, 2) // discovery reuses the anchor/catalogue tab, creates no chat/tab
   } finally { await runtime.dispose(); await context.close() }
 })
 test("missing host ID is inferred from an exact transcript continuation, reusing its tab (memory continuity)", async () => {
@@ -1089,7 +1110,7 @@ test("tab cap evicts LRU and old IDs cannot silently start a new website chat", 
     const model = [...(await runtime.models(profile)).keys()][0]
     const first = await runtime.chatTurn(profile, { model, conversation_id: "session-a", messages: [{ role: "user", content: "a" }] })
     await runtime.chatTurn(profile, { model, conversation_id: "session-b", messages: [{ role: "user", content: "b" }] })
-    assert.equal(context.pages().length, 1)
+    assert.equal(context.pages().length, 2) // anchor/catalogue plus the one retained conversation tab
     assert.equal(runtime.pool(profile).entries.size, 1)
     await assert.rejects(runtime.chatTurn(profile, { model, conversation_id: first.conversationId, messages: [{ role: "user", content: "a" }] }), /BROWSER_CONVERSATION_CLOSED/)
     assert.equal(submissions.length, 2)
@@ -1130,7 +1151,7 @@ test("cookie connection seeds only its isolated browser, discovers models and sa
     assert.equal(confirmed.status, 200)
     assert.match(await confirmed.text(), /Discovered 2 enabled models/)
     const credential = await flow.callback()
-    assert.equal(runtime.catalogues.get(credential.access).size, 2)
+    assert.equal(runtime.cachedCatalogue(credential.access).size, 2)
     assert.equal(JSON.stringify(credential).includes("synthetic-import"), false)
     assert.equal(credential.method, "cookies")
     assert.equal(credential.refresh, "browser:duckai")
@@ -1155,7 +1176,7 @@ test("inline cookie paste returns no URL and connects a mapped site from the pas
     assert.equal(credential.method, "cookie-paste")
     assert.equal(credential.refresh, "browser:gemma")
     assert.equal(typeof credential.access, "string")
-    assert.equal(runtime.catalogues.get(credential.access).size, 2)
+    assert.equal(runtime.cachedCatalogue(credential.access).size, 2)
     assert.equal(JSON.stringify(credential).includes("synthetic-inline"), false)
     // The callback is the same single attempt: a second call returns the same credential.
     assert.deepEqual(await flow.callback(), credential)
@@ -1192,7 +1213,8 @@ test("host bridge preserves identity across two turns and exposes close/list act
     const response = await send(firstMessages)
     assert.equal(response.status, 200)
     const first = await response.json()
-    assert.equal(response.headers.get("x-multiverse-conversation-id"), first.conversation_id)
+    assert.equal(response.headers.get("x-maxrouter-conversation-id"), first.conversation_id)
+    assert.equal(response.headers.get("x-multiverse-conversation-id"), null)
     const messages = [...firstMessages, first.choices[0].message, { role: "user", content: "next" }]
     const secondResponse = await send(messages)
     assert.equal(secondResponse.status, 200, await secondResponse.clone().text())
@@ -1560,7 +1582,7 @@ test("g4f gated-load catalogue (single empty-value option) fails closed without 
     // partial since the assistant selector was removed as disproven, so
     // discoverModels would fail on the missing map before reading the
     // catalogue. A missing assistant must not hide live catalogue facts.
-    await assert.rejects(discoverUIModels(page, g4f, g4f.selectors), /BROWSER_CATALOGUE_UNAVAILABLE/)
+    await assert.rejects(discoverUIModels(page, g4f, g4f.selectors), /BROWSER_CATALOGUE_EMPTY/)
   } finally { await context.close() }
 })
 
@@ -1615,6 +1637,78 @@ test("text-identity picker rejects duplicate displayed names even with different
       document.addEventListener("keydown", (event) => { if (event.key === "Escape") document.getElementById("text-options").hidden = true })
     })
     await assert.rejects(discoverModels(page, site, custom), /BROWSER_CATALOGUE_AMBIGUOUS/)
+  } finally { await context.close() }
+})
+
+test("virtualized picker without aria-setsize collects all rows in real Chromium; pre-filled filter fails incomplete", async () => {
+  const { context, page, submissions } = await fixture()
+  const custom = { ...selectors, modelSelect: undefined, modelTrigger: "#virt-trigger",
+    modelOptions: 'button[role="menuitemradio"]', modelIdAttribute: "data-testid" }
+  try {
+    await page.locator("body").evaluate((body) => {
+      body.insertAdjacentHTML("beforeend", '<button id="virt-trigger" aria-expanded="false">Model A</button>' +
+        '<div id="virt-menu" role="menu" hidden style="overflow-y:auto;height:64px;width:240px;position:relative">' +
+        '<div id="virt-spacer" style="height:128px"></div></div>')
+      const menu = document.getElementById("virt-menu")
+      const names = ["Model A", "Model B", "Model C", "Model D"]
+      let checked = 0
+      const render = () => {
+        menu.querySelectorAll("button").forEach((node) => node.remove())
+        const start = Math.min(2, Math.floor(menu.scrollTop / 32))
+        for (let i = start; i < start + 2; i++) {
+          const option = document.createElement("button")
+          option.setAttribute("role", "menuitemradio")
+          option.setAttribute("data-testid", `virt-${i}`)
+          option.setAttribute("aria-checked", String(i === checked))
+          option.textContent = names[i]
+          option.style.cssText = `position:absolute;top:${i * 32}px;left:0;height:32px;width:200px`
+          option.onclick = () => {
+            checked = i
+            document.getElementById("virt-trigger").textContent = names[i]
+            menu.hidden = true
+            document.getElementById("virt-trigger").setAttribute("aria-expanded", "false")
+          }
+          menu.append(option)
+        }
+      }
+      menu.addEventListener("scroll", render)
+      render()
+      document.getElementById("virt-trigger").onclick = () => {
+        menu.hidden = false
+        document.getElementById("virt-trigger").setAttribute("aria-expanded", "true")
+        render()
+      }
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") {
+          menu.hidden = true
+          document.getElementById("virt-trigger").setAttribute("aria-expanded", "false")
+        }
+      })
+      document.getElementById("prompt").value = "draft "
+    })
+    await page.locator("#virt-trigger").click()
+    const probe = await probePickerWindow(page, custom)
+    assert.equal(probe.scrollable, true)
+    assert.equal(probe.setSize, null)
+    assert.ok(probe.windowSignals.includes("spacer"))
+    const models = await discoverUIModels(page, site, custom)
+    assert.deepEqual([...models.values()].map((model) => model.name),
+      ["Model A", "Model B", "Model C", "Model D"])
+    assert.ok([...models.keys()].every((id) => /^ui2-[0-9a-f]{32}$/.test(id)))
+    assert.equal(await page.locator("#prompt").inputValue(), "draft ")
+    assert.equal(await page.locator("#virt-menu").evaluate((menu) => menu.scrollTop), 0)
+    await selectModel(page, custom, [...models.values()][3])
+    assert.equal(await page.locator("#virt-trigger").innerText(), "Model D")
+    // Pre-filled type-to-filter: incomplete, never typed into or cleared.
+    await page.locator("#virt-menu").evaluate((menu) => {
+      const filter = document.createElement("input")
+      filter.type = "search"; filter.value = "mod"; filter.id = "virt-filter"
+      menu.prepend(filter)
+    })
+    await assert.rejects(discoverUIModels(page, site, custom), /BROWSER_CATALOGUE_INCOMPLETE/)
+    assert.equal(await page.locator("#virt-filter").inputValue(), "mod")
+    assert.equal(await page.locator("#prompt").inputValue(), "draft ")
+    assert.equal(submissions.length, 0)
   } finally { await context.close() }
 })
 
@@ -2108,7 +2202,7 @@ test("two checked model radios are rejected as ambiguous before any model activa
   const report = { id: "duckai", liveChatVerified: false, dispatchCount: 0 }
   try {
     await page.locator('[data-testid="model-picker-row-mistral-small-2603"]').evaluate((node) => node.setAttribute("aria-checked", "true"))
-    await assert.rejects(inspectDuckDiagnostic(page, report), /BROWSER_MODEL_UNAVAILABLE/)
+    await assert.rejects(inspectDuckDiagnostic(page, report), /BROWSER_CATALOGUE_AMBIGUOUS/)
     assert.equal(report.dispatchCount, 0)
     assert.equal(await page.locator("textarea").inputValue(), "")
     assert.equal(submissions.length, 0)
@@ -2222,15 +2316,23 @@ test("history changed during generation is not accepted or cached, and uncertain
     })
     assert.equal(submissions.length, 2)
     assert.equal(entry.page.isClosed(), false)
-    assert.equal(runtime.pool(profile).entries.size, 0)
+    // F10 quarantine: the dispatched-but-unaccepted turn keeps its
+    // entry and tab as reconciliation evidence (retiring/closing
+    // would destroy the only proof of whether it landed), marked
+    // uncertain so no shape of retry can replay it.
+    assert.equal(runtime.pool(profile).entries.size, 1)
     assert.equal(runtime.pool(profile).uncertain.size, 1)
-    await assert.rejects(runtime.chatTurn(profile, request), /BROWSER_CONVERSATION_CLOSED/)
+    // Same-ID retry reconciles from evidence but the drifted prior
+    // answer fails history proof inside reconciliation, so the
+    // landed answer is refused as uncertain and never replayed;
+    // the unscoped shape keeps the same uncertain guard.
+    await assert.rejects(runtime.chatTurn(profile, request), /BROWSER_TURN_UNCERTAIN/)
     await assert.rejects(runtime.chatTurn(profile, { ...request, conversation_id: undefined }), /BROWSER_TURN_UNCERTAIN/)
     assert.equal(submissions.length, 2)
   } finally { await runtime.dispose(); await context.close() }
 })
 
-test("unchanged three-turn history keeps one tab and ID, sends only new turns, and caches the third retry", async () => {
+test("unchanged three-turn history keeps one conversation tab and ID, sends only new turns, and caches the third retry", async () => {
   const { context, submissions } = await fixture()
   const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 3000 })
   runtime.context = async () => context
@@ -2250,7 +2352,7 @@ test("unchanged three-turn history keeps one tab and ID, sends only new turns, a
     assert.equal(entry.page, originalPage)
     assert.equal(entry.answerHashes.length, 3)
     assert.equal(submissions.length, 3)
-    assert.equal(context.pages().length, 1)
+    assert.equal(context.pages().length, 2) // anchor/catalogue plus the one conversation tab
     assert.ok(submissions[2].prompt.includes("third question"))
     assert.ok(!submissions[2].prompt.includes("first question"))
     assert.ok(!submissions[2].prompt.includes("second question"))
@@ -2294,7 +2396,7 @@ for (const siteId of ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", 
       const retry = await runtime.chatTurn(credential.access, { model, messages, conversation_id: first.conversationId })
       assert.equal(retry.cached, true)
       assert.equal(submissions.length, 2)
-      assert.equal(context.pages().length, runtime.reuseConnectedTab ? 1 : 2)
+      assert.equal(context.pages().length, 2) // anchor/catalogue plus the conversation tab, every site
     } finally { await runtime.dispose(); await context.close() }
   })
 }
@@ -2351,10 +2453,12 @@ test("OpenCode 2 setup routes streamed Requests locally, reuses conversations an
   try {
     cleanup = await setup({
       integration: {
-        transform: async (fn) => fn({ method: { update: (entry) => methods.push(entry) } }),
+        transform: async (fn) => fn({ update: (_id, cb) => cb({}), method: { update: (entry) => methods.push(entry) } }),
         connection: { active: async () => active }
       },
-      provider: { transform: async (fn) => fn({ add() {} }) },
+      provider: { transform: async (fn) => fn({ add() {} }), reload: async () => {} },
+      model: { reload: async () => {} },
+      session: { hook: async () => ({ dispose: async () => {} }) },
       aisdk: { hook: async (_name, fn) => sdk.push(fn) }
     }, { Duck: async () => (hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 3000 })) })
     const connect = async () => {
@@ -2502,13 +2606,16 @@ test("MCP agent recovers a new Duck.ai session only on a safe same-origin reopen
     assert.equal(first.text, "Fixture answer")
     assert.equal(submissions.length, 1)
     const entry = [...runtime.pool(profile).entries.values()][0]
-    assert.equal(entry.page, page)
+    // Conversation owns its tab; the fixture page is anchor/catalogue.
+    assert.notEqual(entry.page, page)
+    assert.equal(context.pages().length, 2)
     assert.equal(entry.scope.endsWith("mcp-session-one"), true)
+    await entry.page.close()
     await page.close()
     assert.equal(entry.page.isClosed(), true)
     const closedContinuation = await client.callTool({ name: "multiverse_chat", arguments: firstInput })
     assert.equal(closedContinuation.isError, true)
-    assert.equal(JSON.parse(closedContinuation.content[0].text).error, "BROWSER_SESSION_TAB_CLOSED")
+    assert.match(JSON.parse(closedContinuation.content[0].text).error, /^BROWSER_(SESSION_TAB_CLOSED|CONVERSATION_CLOSED)$/)
     assert.equal(submissions.length, 1, "the previous turn is never replayed on a different page")
     const reopened = await context.newPage()
     await reopened.goto(site.url)
@@ -2533,15 +2640,16 @@ test("uncertain agent turn cannot be resent by changing host ID or UI model and 
   try {
     const models = [...(await runtime.models(profile)).keys()]
     const messages = [{ role: "user", content: "one uncertain fixture turn" }]
-    await assert.rejects(runtime.chatTurn(profile, { model: models[0], messages }, undefined, { key: "original-host-id", agent }), /BROWSER_RESPONSE_TIMEOUT/)
+    await assert.rejects(runtime.chatTurn(profile, { model: models[0], messages }, undefined, { key: "original-host-id", agent }), /BROWSER_TURN_UNCERTAIN/)
     assert.equal(submissions.length, 1)
-    assert.equal(context.pages().length, 1) // connected tab retained; uncertain conversation retired
+    assert.equal(context.pages().length, 2) // anchor/catalogue plus quarantined uncertain conversation tab
     for (const model of models) {
       await assert.rejects(runtime.chatTurn(profile, { model, messages }, undefined, { key: "replacement-host-id", agent }), /BROWSER_TURN_UNCERTAIN/)
     }
     assert.equal(submissions.length, 1)
-    assert.equal(context.pages().length, 1)
-    assert.equal(runtime.pool(profile).entries.size, 0)
+    assert.equal(context.pages().length, 2)
+    // Quarantined uncertain entry is retained as evidence, not retired.
+    assert.equal(runtime.pool(profile).entries.size, 1)
   } finally { await runtime.dispose(); await context.close() }
 })
 
@@ -2566,7 +2674,7 @@ test("cancelled queued close preserves the real fixture tab and its next exact c
     await assert.rejects(closing, { name: "AbortError" })
     await runtime.serial(profile, async () => {})
     assert.equal(entry.page.isClosed(), false)
-    assert.equal(context.pages().length, 1)
+    assert.equal(context.pages().length, 2) // anchor/catalogue plus conversation tab
     messages.push({ role: "assistant", content: first.text }, { role: "user", content: "follow-up after cancelled close" })
     const next = await runtime.chatTurn(profile, { model, messages, conversation_id: first.conversationId })
     assert.equal(next.conversationId, first.conversationId)
@@ -2687,7 +2795,9 @@ test("runtime refuses post-input native model drift on a continuation without a 
     messages.push({ role: "assistant", content: first.text }, { role: "user", content: "model-drift next question" })
     await assert.rejects(runtime.chatTurn(profile, { model, messages, conversation_id: first.conversationId }), /BROWSER_CONVERSATION_CONFLICT/)
     assert.equal(submissions.length, 1)
-    assert.equal(runtime.pool(profile).entries.size, 0)
+    // Pre-submit drift refusal keeps the conversation entry/tab (the
+    // user can restore the model in the open tab); nothing uncertain.
+    assert.equal(runtime.pool(profile).entries.size, 1)
     assert.equal(runtime.pool(profile).uncertain.size, 0)
   } finally { await runtime.dispose(); await context.close() }
 })
@@ -2861,7 +2971,7 @@ test("Gemma production map keeps ten enabled choices, delayed Send, final-only t
     assert.deepEqual(submissions.map(({ model }) => model), ["Fixture model 2", "Fixture model 2"])
     assert.ok(!submissions[1].prompt.includes("Gemma fixture first question"))
     assert.ok(!next.text.includes("Reasoning"))
-    assert.equal(context.pages().length, 1)
+    assert.equal(context.pages().length, 2) // anchor/catalogue plus conversation tab
     const { assertAnswerHistory } = await import("../../src/browser/ui.mjs")
     await assertAnswerHistory(entry.page, map, entry.answerHashes)
     await assert.rejects(assertAnswerHistory(entry.page, { ...map, assistant: ".chat-markdown" }, entry.answerHashes), /BROWSER_CONVERSATION_CONFLICT/)
@@ -3128,7 +3238,9 @@ for (const lateRender of ["text", "duplicate", "busy", "error", "done"]) {
       if (["duplicate", "error", "done"].includes(lateRender)) {
         const expectedError = lateRender === "error" ? /BROWSER_SITE_ERROR/ : lateRender === "done" ? /BROWSER_RESPONSE_TIMEOUT/ : /BROWSER_AMBIGUOUS_RESPONSE|BROWSER_CONVERSATION_CONFLICT/
         await assert.rejects(runtime.chatTurn(profile, request), expectedError)
-        assert.equal(runtime.pool(profile).entries.size, 0)
+        // Submitted-uncertain entry + tab are retained as
+        // reconciliation evidence (F10 quarantine), not retired.
+        assert.equal(runtime.pool(profile).entries.size, 1)
         assert.equal(runtime.pool(profile).uncertain.size, 1)
         await assert.rejects(runtime.chatTurn(profile, { ...request, conversation_id: "replacement-key" }), /BROWSER_TURN_UNCERTAIN/)
       } else {
@@ -3468,7 +3580,7 @@ for (const id of ["gemma", "duckai"]) {
   })
 }
 
-test("shared tab keeps archived exact caches but refuses to append an old agent's history into another chat", async () => {
+test("per-agent own tabs keep exact caches and continuations isolated between agents", async () => {
   const { context, page, submissions } = await fixture()
   const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 3000 })
   runtime.context = async () => context
@@ -3480,13 +3592,19 @@ test("shared tab keeps archived exact caches but refuses to append an old agent'
     const first = await runtime.chatTurn(profile, { model, messages }, undefined, { key: "planner", agent: a })
     const second = await runtime.chatTurn(profile, { model, messages: [{ role: "user", content: "reviewer fixture" }] }, undefined, { key: "reviewer", agent: b })
     assert.equal((await runtime.chatTurn(profile, { model, messages }, undefined, { key: first.conversationId, agent: a })).cached, true)
-    await assert.rejects(runtime.chatTurn(profile, { model, messages: [...messages, { role: "assistant", content: first.text }, { role: "user", content: "old followup must not send" }] }, undefined, { key: first.conversationId, agent: a }), /BROWSER_CONVERSATION_CLOSED/)
+    // Own tab per conversation: the reviewer's chat no longer
+    // detaches the planner's thread, so its exact continuation
+    // sends only the new turn on the planner tab.
+    const plannerNext = await runtime.chatTurn(profile, { model, messages: [...messages, { role: "assistant", content: first.text }, { role: "user", content: "planner followup" }] }, undefined, { key: first.conversationId, agent: a })
+    assert.equal(plannerNext.conversationId, first.conversationId)
     const next = await runtime.chatTurn(profile, { model, messages: [{ role: "user", content: "reviewer fixture" }, { role: "assistant", content: second.text }, { role: "user", content: "reviewer followup" }] }, undefined, { key: second.conversationId, agent: b })
     assert.equal(next.conversationId, second.conversationId)
-    assert.equal(submissions.length, 3)
-    assert.equal(submissions[2].prompt.includes("planner"), false)
+    assert.equal(submissions.length, 4)
+    assert.ok(submissions[2].prompt.includes("planner followup"))
+    assert.equal(submissions[3].prompt.includes("planner"), false)
     await runtime.closeConversation(profile, second.conversationId, b)
-    assert.deepEqual(context.pages(), [page])
+    assert.equal(context.pages().length, 2) // anchor/catalogue plus planner tab
+    assert.ok(context.pages().includes(page))
   } finally { await runtime.dispose(); await context.close() }
 })
 
@@ -3537,7 +3655,7 @@ test("Gemma round two dispatches on a safe warm tab when its recorded tab closes
     assert.equal(closedState.pages, 1)
     // Force the failing stage to rediscover from the surviving warm page,
     // rather than relying only on the previous round's cached catalogue.
-    runtime.catalogues.delete(profile)
+    runtime.invalidateCatalogues(profile)
     const second = await runtime.chatTurn(profile, request(models[1]))
     assert.equal(second.text, "ORCHID")
     assert.equal(submissions.length, 2, "both rounds dispatched exactly once")
@@ -3847,7 +3965,7 @@ test("post-answer conversation layout: 6-model round and second round all send",
     for (let round = 1; round <= 2; round++) {
       // Cold catalogue each round: discovery itself must survive
       // starting from the post-answer conversation page.
-      runtime.catalogues.delete(profile)
+      runtime.invalidateCatalogues(profile)
       const before = submissions.length
       const out = new Array(CUSTOM_MODELS.length)
       let next = 0
@@ -3888,7 +4006,7 @@ async function twoModelTestRounds(fixtureOptions, modelCount = 6, roundSelectors
     const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
     const names = CUSTOM_MODELS.slice(0, modelCount)
     for (let round = 1; round <= 2; round++) {
-      runtime.catalogues.delete(profile)
+      runtime.invalidateCatalogues(profile)
       const before = submissions.length
       const out = new Array(names.length)
       let next = 0
@@ -4203,8 +4321,11 @@ test("duck production endurance: eight 6-model rounds all dispatch, state bounde
 // also matches the assistant selector, and a silent rate-limit alert
 // after 12 dispatches. None may degrade into silent zero dispatch:
 // every round either answers or fails with a named code, and later
-// rounds keep dispatching.
-test("duck production pushback: busy-stuck Luna and thinking-match Luna still answer", async () => {
+// rounds keep dispatching. Distinct surplus assistant elements are
+// ambiguous fail-closed (never thinking+final guessing: the second
+// of two provider errors must not become the answer), so the
+// thinking-match Luna fails named while the other models answer.
+test("duck production pushback: busy-stuck Luna answers, thinking-match Luna fails ambiguous", async () => {
   for (const duckPushback of ["busy-stuck-luna", "thinking-match"]) {
     const { context, submissions } = await fixture({ duckProduction: true, lunaMs: 200, otherMs: 200, duckPushback })
     const runtime = new BrowserRuntime("duckai", { timeoutMs: 60_000 })
@@ -4213,7 +4334,7 @@ test("duck production pushback: busy-stuck Luna and thinking-match Luna still an
     try {
       const listed = await runtime.models(profile)
       const byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
-      for (let round = 1; round <= 2; round++) {
+      for (let round = 1; round <= (duckPushback === "thinking-match" ? 1 : 2); round++) {
         const before = submissions.length
         const out = new Array(DUCK_MODELS.length)
         let next = 0
@@ -4229,7 +4350,9 @@ test("duck production pushback: busy-stuck Luna and thinking-match Luna still an
         }
         await Promise.all([worker(), worker(), worker(), worker()])
         console.log(`duck pushback ${duckPushback} round ${round}: dispatched=${submissions.length - before} out=${out.join(",")}`)
-        assert.deepEqual(out, DUCK_MODELS.map(() => "OK"), `${duckPushback} round ${round} all answer`)
+        assert.deepEqual(out, DUCK_MODELS.map((model, index) =>
+          duckPushback === "thinking-match" && index === 0 ? "BROWSER_AMBIGUOUS_RESPONSE" : "OK"),
+          `${duckPushback} round ${round} outcomes`)
         assert.equal(submissions.length - before, 6, `${duckPushback} round ${round} dispatched`)
       }
     } finally { await runtime.dispose().catch(() => {}); await context.close() }
@@ -4586,32 +4709,79 @@ test("permanent reCAPTCHA badge never gates dispatch: two 6-model rounds", async
 })
 
 // Send click lands but the site does not submit (composer still holds
-// the exact draft, no busy, no answer): one bounded Enter recovery,
-// exactly one dispatch, answer recorded.
-test("send click no-op recovers once via Enter, exactly one dispatch", async () => {
+// the exact draft, no busy, no answer) and Enter WOULD submit. R1: a
+// delivered click is indistinguishable from a slow queued submit, so
+// Enter must never follow it. The turn fails uncertain (never
+// notDispatched, so the runtime reconciles instead of resending),
+// bounded by the evidence window, with zero Enter dispatches.
+test("send click no-op never Enter-recovers: uncertain, zero dispatch", async () => {
   const { context, page, submissions } = await fixture({ customPicker: true, generationMs: 300, sendNoop: true })
   try {
     await freshChat(page, site, customSelectors)
-    const text = await sendChat(page, site, customSelectors, { prompt: "hi", timeoutMs: 15_000 })
-    assert.equal(text, "OK")
-    assert.equal(submissions.length, 1, "exactly one dispatch")
+    const started = Date.now()
+    const error = await sendChat(page, site, customSelectors, { prompt: "hi", timeoutMs: 6000 })
+      .then(() => null, (e) => e)
+    assert.match(String(error?.message || ""), /BROWSER_TURN_UNCERTAIN/)
+    assert.equal(error?.notDispatched, undefined, "delivered click is never proven not-dispatched")
+    assert.ok(Date.now() - started < 12_000, `bounded, took ${Date.now() - started}ms`)
+    assert.equal(submissions.length, 0, "Enter was not pressed")
   } finally { await context.close() }
 })
 
-// Neither click nor Enter submits: precise not-dispatched error inside
-// a bound, never a silent filled wait or a response timeout, and the
-// error must carry notDispatched so the runtime does not mark the
-// turn uncertain.
-test("dead send fails precise BROWSER_SEND_NOT_DISPATCHED, bounded", async () => {
+// The one Enter path that remains: the click provably never delivered
+// (Send disabled at the click instant, Playwright actionability
+// timeout) and bounded negative evidence proves not-dispatched —
+// exact draft intact, no busy/answer/challenge/error, Send enabled
+// again across reads spanning the proof window, trial click clean.
+// Enter is then the first delivered submit: exactly one dispatch.
+test("proven not-dispatched click recovers once via Enter, exactly one dispatch", async () => {
+  const { context, page, submissions } = await fixture({ customPicker: true, generationMs: 300, sendNoop: true })
+  try {
+    await freshChat(page, site, customSelectors)
+    const text = await sendChat(page, site, customSelectors, {
+      prompt: "hi", timeoutMs: 20_000,
+      beforeSubmit: async () => {
+        await page.evaluate(() => {
+          const send = document.getElementById("send")
+          send.disabled = true
+          setTimeout(() => { send.disabled = false }, 5500)
+        })
+      }
+    })
+    assert.equal(text, "OK")
+    assert.equal(submissions.length, 1, "exactly one dispatch via Enter")
+  } finally { await context.close() }
+})
+
+// R1 exactly-once: the click is accepted but dispatch evidence is
+// slow (4.5 s > the old 3 s window) while the composer still holds
+// the exact draft. Absence of evidence is not proof of non-dispatch:
+// Enter here would submit a second identical turn when the queued
+// click lands. Exactly one dispatch, answer recorded.
+test("slow dispatch evidence never Enter-recovers: exactly one dispatch", async () => {
+  const { context, page, submissions } = await fixture({ customPicker: true, generationMs: 300, slowDispatchMs: 4500 })
+  try {
+    await freshChat(page, site, customSelectors)
+    const text = await sendChat(page, site, customSelectors, { prompt: "hi", timeoutMs: 20_000 })
+    assert.equal(text, "OK")
+    assert.equal(submissions.length, 1, "exactly one dispatch despite slow evidence")
+  } finally { await context.close() }
+})
+
+// Dead send (click delivered, site never submits, Enter would not
+// either): bounded BROWSER_TURN_UNCERTAIN, never a silent filled wait,
+// a response timeout, or a notDispatched tag the runtime could resend
+// on — after a delivered click, non-dispatch cannot be proven.
+test("dead send fails bounded BROWSER_TURN_UNCERTAIN, never notDispatched", async () => {
   const { context, page, submissions } = await fixture({ customPicker: true, generationMs: 300, sendDead: true })
   try {
     await freshChat(page, site, customSelectors)
     const started = Date.now()
-    const error = await sendChat(page, site, customSelectors, { prompt: "hi", timeoutMs: 30_000 })
+    const error = await sendChat(page, site, customSelectors, { prompt: "hi", timeoutMs: 6000 })
       .then(() => null, (e) => e)
-    assert.match(String(error?.message || ""), /BROWSER_SEND_NOT_DISPATCHED/)
-    assert.equal(error?.notDispatched, true)
-    assert.ok(Date.now() - started < 15_000, `bounded, took ${Date.now() - started}ms`)
+    assert.match(String(error?.message || ""), /BROWSER_TURN_UNCERTAIN/)
+    assert.equal(error?.notDispatched, undefined)
+    assert.ok(Date.now() - started < 12_000, `bounded, took ${Date.now() - started}ms`)
     assert.equal(submissions.length, 0)
   } finally { await context.close() }
 })

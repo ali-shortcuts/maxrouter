@@ -18,7 +18,7 @@ describe("version: one source of truth", () => {
   })
 
   test("the banner carries the same version", () => {
-    expect(banner()).toContain(`opencode-multiverse-auth/${pkg.version}`)
+    expect(banner()).toContain(`maxrouter/${pkg.version}`)
     expect(banner()).toContain(buildInfo().runtime)
   })
 

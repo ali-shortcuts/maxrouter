@@ -4,7 +4,9 @@ import { parseSiteCookies } from "./cookies.mjs"
 import { siteById, requireChatMapping } from "./sites.mjs"
 import { readBridgeBody } from "./request-body.mjs"
 import { optionsForSite } from "./config.mjs"
-import { conversationScope, CONVERSATION_HEADER, AGENT_HEADER, validConversationKey, digest } from "./conversations.mjs"
+import { conversationScope, stripScopeHeaders, CONVERSATION_HEADER, AGENT_HEADER, validConversationKey, digest } from "./conversations.mjs"
+import { createModelIdentity, legacyModelId, classifyModelId, matchesLegacyModelId } from "./model-identity.mjs"
+import { MAX_CLAIM_TTL_MS, CLAIM_CLOCK_SKEW_MS, activeToolOptIn } from "./model-tests.mjs"
 
 const DUMMY_BASE = "https://multiverse-browser.invalid/v1"
 const CODES = new Set([
@@ -19,15 +21,48 @@ const CODES = new Set([
   "BROWSER_CONFIG_TOO_LARGE", "BROWSER_CONFIG_UNREADABLE", "BROWSER_CONNECTIONS_INVALID",
   "BROWSER_CONNECTIONS_UNREADABLE", "INVALID_BROWSER_PROFILE", "UNSAFE_BROWSER_PROFILE_DIRECTORY",
   "INVALID_BROWSER_AUTH_MODE", "INVALID_BROWSER_OPTIONS", "BROWSER_ONLY_POLICY",
-  "BROWSER_CAPTCHA_REQUIRED", "BROWSER_SEND_DISABLED", "BROWSER_SEND_NOT_DISPATCHED", "BROWSER_CHAT_NOT_EMPTY", "BROWSER_SITE_ERROR", "BROWSER_AMBIGUOUS_RESPONSE",
+  "BROWSER_CAPTCHA_REQUIRED", "BROWSER_SEND_DISABLED", "BROWSER_CHAT_NOT_EMPTY", "BROWSER_SITE_ERROR", "BROWSER_AMBIGUOUS_RESPONSE",
   "BROWSER_RESPONSE_TIMEOUT", "BROWSER_MODEL_UNAVAILABLE", "BROWSER_CATALOGUE_UNAVAILABLE",
   "BROWSER_CATALOGUE_AMBIGUOUS", "BROWSER_TRANSCRIPT_TOO_LARGE", "BROWSER_USER_TURN_REQUIRED",
   "BROWSER_MODEL_REQUIRED", "BROWSER_SINGLE_RESPONSE_ONLY", "BROWSER_UNSUPPORTED_PARAMETER", "INVALID_MESSAGES",
   "BROWSER_TOOL_SCHEMA_INVALID", "BROWSER_TOOL_SCHEMA_UNSUPPORTED", "BROWSER_TOOL_CALL_REQUIRED", "BROWSER_TOOL_CALL_INVALID", "BROWSER_TOOL_CALL_NOT_ALLOWED", "BROWSER_TOOL_HISTORY_INVALID", "BROWSER_TOOL_RESULT_INVALID",
+  "BROWSER_TOOL_CALL_MULTIPLE", "BROWSER_TOOL_CALL_TOO_LARGE", "BROWSER_TOOL_ARGUMENTS_INVALID", "BROWSER_TOOL_RESULT_TOO_LARGE",
   "BROWSER_INVALID_CONVERSATION", "BROWSER_CONVERSATION_CONFLICT", "BROWSER_CONVERSATION_CLOSED",
   "UNKNOWN_SITE", "INVALID_SELECTORS", "INVALID_MODEL_PICKER", "INVALID_MODEL_ATTRIBUTE",
   "INVALID_BROWSER_CHANNEL", "INVALID_BROWSER_EXECUTABLE", "BROWSER_CONFIG_INVALID",
-  "BROWSER_CONVERSATION_ID_REQUIRED", "BROWSER_SESSION_CAPACITY", "BROWSER_TURN_UNCERTAIN", "BROWSER_CONVERSATION_BUSY"
+  "BROWSER_CONVERSATION_ID_REQUIRED", "BROWSER_SESSION_CAPACITY", "BROWSER_TURN_UNCERTAIN", "BROWSER_CONVERSATION_BUSY",
+  // Stall/checkpoint/preflight codes (lane A wiring of lane 7):
+  // precise resumable states, never collapsed to a generic failure.
+  "BROWSER_STALL_PAUSED_RESUMABLE", "BROWSER_SWITCH_NOT_EXPLICIT", "BROWSER_SWITCH_TARGET_NOT_READY",
+  "BROWSER_SWITCH_SAME_TARGET", "BROWSER_HANDOFF_INVALID", "BROWSER_SESSION_EXPIRED",
+  "BROWSER_PREFLIGHT_TAB_CLOSED", "BROWSER_PREFLIGHT_OFF_SITE", "BROWSER_PREFLIGHT_MODEL_MISMATCH",
+  "BROWSER_PREFLIGHT_COMPOSER_NOT_READY", "BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY", "BROWSER_PREFLIGHT_UNKNOWN",
+  "BROWSER_CHECKPOINT_INVALID", "BROWSER_CHECKPOINT_CORRUPT", "BROWSER_CHECKPOINT_NOT_FOUND",
+  "BROWSER_CHECKPOINT_EXPIRED", "BROWSER_CHECKPOINT_CAPACITY", "BROWSER_CHECKPOINT_CONFLICT",
+  "BROWSER_CHECKPOINT_SITE_MISMATCH", "BROWSER_CHECKPOINT_PROFILE_MISMATCH",
+  "BROWSER_CHECKPOINT_MODEL_MISMATCH", "BROWSER_CHECKPOINT_HISTORY_MISMATCH",
+  "BROWSER_CHECKPOINT_TERMINAL", "BROWSER_CHECKPOINT_UNSAFE_DIRECTORY",
+  // WAVE3-1 wiring codes: discovery guard, compaction bounds, chunked
+  // tool-result delivery and agent guards surface precisely, never as
+  // a generic failure or a silent empty model list.
+  "BROWSER_DISCOVERY_WOULD_DISTURB", "BROWSER_CATALOGUE_EMPTY", "BROWSER_CATALOGUE_INCOMPLETE",
+  "BROWSER_BOUNDS_EXCEEDED", "BROWSER_COMPACTION_SUMMARY_REQUIRED",
+  "BROWSER_COMPACTION_SUMMARY_TOO_LARGE", "BROWSER_COMPACTION_INSUFFICIENT",
+  "BROWSER_COMPACTION_NOTHING_TO_SUMMARIZE", "BROWSER_COMPACTION_HISTORY_PROOF_FAILED",
+  "BROWSER_COMPACTION_CONTINUATION_MISMATCH", "BROWSER_COMPACTION_PENDING_TOOL_CALL_UNPROVABLE",
+  "BROWSER_COMPACTION_RECORD_INVALID", "BROWSER_COMPACTION_BOUNDS_INVALID",
+  "BROWSER_COMPACTION_PROOF_FAILED",
+  "BROWSER_TOOL_RESULT_CHUNK_INVALID", "BROWSER_TOOL_RESULT_ACK_INVALID",
+  "BROWSER_TOOL_RESULT_CHUNK_DUPLICATE", "BROWSER_TOOL_RESULT_MISSING_PARTS",
+  "BROWSER_TOOL_RESULT_TOO_LARGE_FOR_CHUNKING", "BROWSER_TOOL_RESULT_SPILL_REQUIRED",
+  "BROWSER_TOOL_RESULT_SPILL_INVALID", "BROWSER_TOOL_RESULT_REASSEMBLY_MISMATCH",
+  "BROWSER_AGENT_LOOP_GUIDANCE", "BROWSER_AGENT_LOOP_DETECTED",
+  "BROWSER_AGENT_STEP_BUDGET_EXHAUSTED", "BROWSER_TOOL_PROSE_ACTION_CLAIM",
+  "BROWSER_TOOL_MARKER_DRIFT", "BROWSER_AGENT_GUARD_INVALID_INPUT",
+  // WAVE5-18: untrusted local config and unprovable tool-schema
+  // keywords are precise refusals, never a generic failure.
+  "BROWSER_CONFIG_UNTRUSTED", "BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED",
+  "BROWSER_TOOL_OPT_IN_INVALID"
 ])
 // Precise next-step guidance per allowlisted code. Fixed local strings
 // only; never page text, selectors, URLs or raw browser messages.
@@ -49,7 +84,6 @@ const GUIDANCE = {
   BROWSER_CAPTCHA_REQUIRED: "Solve the CAPTCHA/bot check yourself in the open plugin browser window, then send again. It is never solved or bypassed automatically.",
   BROWSER_SEND_DISABLED: "Finish site consent or sign-in manually in the browser window so Send becomes enabled.",
   BROWSER_LAYOUT_CHANGED: "The website layout no longer matches the reviewed map. A sanitized structural snapshot was appended to the local diagnostics log (docs/DIAGNOSTICS.md); send that file instead of screenshots.",
-  BROWSER_SEND_NOT_DISPATCHED: "The website did not accept the send click or Enter and nothing was dispatched; check the browser window for an overlay, then send again.",
   BROWSER_CHAT_NOT_EMPTY: "The website tab is not on an empty chat; finish or clear it manually, then retry.",
   BROWSER_SITE_ERROR: "The website showed an error; inspect the browser window before sending again.",
   BROWSER_RESPONSE_TIMEOUT: "Completion was not confirmed; inspect the website tab. The turn may have been sent and will not be replayed.",
@@ -58,14 +92,55 @@ const GUIDANCE = {
   BROWSER_COMPOSER_MISMATCH: "The website composer altered the prompt; nothing was sent. Shorten the prompt and retry.",
   BROWSER_TRANSCRIPT_TOO_LARGE: "Shorten the conversation history and retry.",
   BROWSER_TEXT_ONLY: "This browser bridge accepts text only; images and attachments remain unsupported.",
-  BROWSER_TOOL_CALL_REQUIRED: "The website model did not return the required structured tool request. No local tool was executed; retry with a supported model or perform the step manually.",
+  BROWSER_TOOL_CALL_REQUIRED: "The website model did not return the required structured tool request. No local tool was executed; retry with a supported model or perform the step manually. An untested model is offered tools only after L4 tool-marker proof or an explicit owner tool opt-in (labelled 'tools untested (owner enabled)'); neither is a native tool-calling claim.",
   BROWSER_TOOL_CALL_INVALID: "The website model returned a malformed tool request. No local tool was executed.",
   BROWSER_TOOL_CALL_NOT_ALLOWED: "The website model requested a tool not supplied by the host. No local tool was executed.",
   BROWSER_TOOL_SCHEMA_INVALID: "The host supplied an invalid or oversized tool definition. No browser message was sent.",
   BROWSER_TOOL_SCHEMA_UNSUPPORTED: "The browser bridge supports OpenAI-compatible function tools only; legacy function schemas and other tool types are not supported.",
   BROWSER_TOOL_HISTORY_INVALID: "The host returned an invalid tool-call history. No browser message was sent.",
   BROWSER_TOOL_RESULT_INVALID: "The host tool result did not match the outstanding local tool request. No browser message was sent.",
-  BROWSER_UNSUPPORTED_PARAMETER: "Remove unsupported request parameters. Sampling options and optional tool schemas are ignored; required native tool calls are not supported."
+  BROWSER_TOOL_CALL_MULTIPLE: "The website model requested several tools in one answer. Calls are sequential: no local tool was executed and none was silently dropped; ask for one call, then continue after its result.",
+  BROWSER_TOOL_CALL_TOO_LARGE: "The website model's tool call exceeded the bridge size bound. No local tool was executed; split the work into smaller sequential calls.",
+  BROWSER_TOOL_ARGUMENTS_INVALID: "The website model's tool arguments did not match the host tool schema. No local tool was executed and no argument was invented or coerced.",
+  BROWSER_TOOL_RESULT_TOO_LARGE: "The host tool result exceeded the bridge size bound. No browser message was sent; truncate or summarize the result and send it again.",
+  BROWSER_UNSUPPORTED_PARAMETER: "Remove unsupported request parameters. Sampling options and optional tool schemas are ignored; required native tool calls are not supported.",
+  BROWSER_STALL_PAUSED_RESUMABLE: "The task is paused at a durable checkpoint (see checkpoint_id) and resumes exactly where it stopped. Solve the website check yourself in the open plugin browser window, then send the same turn again. Nothing was resent, substituted or discarded.",
+  BROWSER_SWITCH_NOT_EXPLICIT: "Switching site/model mid-task requires an explicit owner decision; no automatic failover was performed and the checkpoint is preserved.",
+  BROWSER_SWITCH_TARGET_NOT_READY: "The switch target must already be connected and pass preflight; connect it explicitly first. The checkpoint is preserved.",
+  BROWSER_SWITCH_SAME_TARGET: "The switch target is the current site and model; there is nothing to switch to.",
+  BROWSER_HANDOFF_INVALID: "The switch handoff summary must be bounded text supplied by the host; nothing was switched.",
+  BROWSER_SESSION_EXPIRED: "The website session expired. Sign in again manually in the isolated browser window, then send the same turn again; the task checkpoint is preserved and resumes after re-login.",
+  BROWSER_PREFLIGHT_TAB_CLOSED: "The website tab is closed. Reopen the connection explicitly; the checkpoint is preserved and nothing was dispatched.",
+  BROWSER_PREFLIGHT_OFF_SITE: "The browser tab is not on the website (sign-in or another page). Finish signing in manually in the isolated browser window, then send the same turn again.",
+  BROWSER_PREFLIGHT_MODEL_MISMATCH: "The website UI has a different model selected than the task requires. Select the exact model in the browser window or change the task model explicitly; nothing was dispatched or substituted.",
+  BROWSER_PREFLIGHT_COMPOSER_NOT_READY: "The chat composer is not uniquely visible and editable. Check the browser window for a consent, sign-in or layout change, then send again.",
+  BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY: "The composer already holds a draft. Send or clear it manually in the browser window; nothing was edited or discarded.",
+  BROWSER_PREFLIGHT_UNKNOWN: "Session health could not be read, so nothing was dispatched. Check the browser window, then send again; the checkpoint is preserved.",
+  BROWSER_CHECKPOINT_CONFLICT: "The durable checkpoint moved or the presented history does not match it; nothing was dispatched or replayed. Resume from the checkpoint state or start a new conversation explicitly.",
+  BROWSER_CHECKPOINT_HISTORY_MISMATCH: "The presented history does not match the durable checkpoint; nothing was dispatched or replayed. Continue the exact checkpointed conversation or start a new one explicitly.",
+  BROWSER_CHECKPOINT_PROFILE_MISMATCH: "The checkpoint belongs to a different isolated browser profile; reconnect that profile or explicitly rebind after manual re-login. Nothing was dispatched.",
+  BROWSER_CHECKPOINT_MODEL_MISMATCH: "The checkpoint is bound to a different model; continue with that model or explicitly switch. No model was substituted.",
+  BROWSER_CHECKPOINT_SITE_MISMATCH: "The checkpoint belongs to a different site; continue it there or explicitly switch. Nothing was dispatched.",
+  BROWSER_CHECKPOINT_TERMINAL: "That checkpoint is completed or was explicitly switched; continue on the switch target or start a new conversation.",
+  BROWSER_CHECKPOINT_CORRUPT: "The durable checkpoint file failed integrity validation and was not trusted or deleted. Start a new conversation explicitly; nothing was replayed.",
+  BROWSER_CHECKPOINT_NOT_FOUND: "No durable checkpoint exists for this task; nothing was resumed or replayed. Start the task explicitly.",
+  BROWSER_CHECKPOINT_EXPIRED: "The checkpoint lifetime elapsed; start a new task explicitly instead of resuming stale state.",
+  BROWSER_CHECKPOINT_CAPACITY: "Too many durable checkpoints are stored for this site; finish or explicitly delete one before starting another long task.",
+  BROWSER_CHECKPOINT_INVALID: "The checkpoint state was invalid and nothing was dispatched; start a new conversation explicitly.",
+  BROWSER_CHECKPOINT_UNSAFE_DIRECTORY: "The checkpoint directory is unsafe (symlink or not a directory); fix local directory permissions. Nothing was dispatched.",
+  BROWSER_DISCOVERY_WOULD_DISTURB: "Model list was not refreshed because the connected tab holds your conversation and no separate catalogue tab could be opened; finish or close it, then refresh. Nothing was sent, cleared or detached.",
+  BROWSER_BOUNDS_EXCEEDED: "The presented history exceeds the bridge bounds and nothing was dispatched. Compact it with an explicit host summary (compaction_summary + compaction_explicit) or start a new conversation; exact continuations are bound-checked on the new tail only.",
+  BROWSER_COMPACTION_SUMMARY_REQUIRED: "Compaction needs a host-provided summary; none is invented. Supply compaction_summary with compaction_explicit, or start a new conversation.",
+  BROWSER_TOOL_RESULT_ACK_INVALID: "The website model did not acknowledge a chunked tool-result part exactly; no part was guessed and the result was not acted on as complete.",
+  BROWSER_TOOL_RESULT_CHUNK_DUPLICATE: "That chunked tool-result delivery was already completed and will not be redelivered; continue with a new deliberate message.",
+  BROWSER_TOOL_RESULT_SPILL_REQUIRED: "The tool result is too large for chunked delivery; spill it host-side and resend with a spill descriptor instead of truncating.",
+  BROWSER_AGENT_LOOP_DETECTED: "The website model repeated an identical tool call after guidance; no tool was executed for the repeat. Change approach or start a new conversation.",
+  BROWSER_AGENT_STEP_BUDGET_EXHAUSTED: "The agent tool-step budget for this conversation is exhausted; no further tool call was executed. Start a new conversation explicitly to continue.",
+  BROWSER_TOOL_PROSE_ACTION_CLAIM: "The website model claimed an action in prose without a tool call; nothing was executed on that claim.",
+  BROWSER_TOOL_MARKER_DRIFT: "The website model's tool marker drifted from the required format; no tool was executed.",
+  BROWSER_CONFIG_UNTRUSTED: "The local browser config was refused as untrusted (symlink, another owner, or world-writable) and nothing from it was honored; no path or value is shown. Fix the config file/directory ownership and permissions (remove any symlink), then reconnect or refresh models.",
+  BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED: "A host tool schema uses a keyword the bridge cannot prove (see guardEscalations: coded keyword/path only), so the tool call was refused and no local tool was executed. Simplify the tool schema to provable keywords (drop or inline constructs such as $ref/format) and send again; arguments are never reported valid unproven.",
+  BROWSER_AGENT_GUARD_INVALID_INPUT: "The agent guard refused malformed guard state or input and failed closed; no local tool was executed and nothing was guessed. Check the host tool definitions and tool-call history, or start a new conversation explicitly."
 }
 export function safeFailure(error) {
   // A challenge waiting for the human is the precise state even when
@@ -73,6 +148,12 @@ export function safeFailure(error) {
   // generic cancellation (owner v0.1.6 banner showed TURN_UNCERTAIN
   // with no hint a CAPTCHA was waiting in the browser window).
   const code = String(error?.message || "").split(":", 1)[0]
+  // Precise stall/checkpoint/preflight states win over the generic
+  // challenge-waiting/host-abort masks below: a paused resumable task
+  // with a durable checkpoint must surface as exactly that.
+  if (CODES.has(code) && /^(BROWSER_STALL_|BROWSER_SWITCH_|BROWSER_HANDOFF_|BROWSER_CHECKPOINT_|BROWSER_PREFLIGHT_|BROWSER_SESSION_EXPIRED)/.test(code))
+    return code
+  if (error?.checkpointId && error?.resumable && CODES.has(code)) return code
   if (code === "BROWSER_CAPTCHA_REQUIRED") return code
   // A host timeout while a challenge waits for the human is the
   // challenge state, not a generic cancellation: the banner must
@@ -85,12 +166,191 @@ export function safeFailure(error) {
   if (error?.hostAborted) return "BROWSER_CANCELLED"
   return CODES.has(code) ? code : error?.name === "AbortError" ? "BROWSER_CANCELLED" : error?.name === "TimeoutError" ? "BROWSER_UI_TIMEOUT" : "BROWSER_OPERATION_FAILED"
 }
-function modelRecords(models) {
-  return Object.fromEntries([...models.values()].map((model) => [model.id, {
-    id: model.id, name: model.name, tool_call: true, attachment: false,
-    // Unknown website limits are not represented as verified provider limits.
-    modalities: { input: ["text"], output: ["text"] }
-  }]))
+// Sanitized agent-guard forwarding (WAVE5-18): the runtime attaches
+// guardDecision/guardEscalations to results and refusal errors, but
+// the raw decision carries a call hash, repair prompt, prose claims
+// and free-text note messages. Only allowlisted coded fields cross
+// to a host face: action/kind/reason/code, the tool name, bounded
+// counters, and escalation/issue notes as {code, keyword, path}.
+// Anything malformed is dropped, never partially echoed.
+const GUARD_ACTIONS = new Set(["allow", "accept", "repair", "stop", "warn"])
+const GUARD_KINDS = new Set(["tool-call", "text", "tool-result", "tool-call-candidate"])
+const GUARD_CODES = new Set([
+  "BROWSER_AGENT_GUARD_INVALID_INPUT", "BROWSER_AGENT_LOOP_GUIDANCE",
+  "BROWSER_AGENT_LOOP_DETECTED", "BROWSER_AGENT_STEP_BUDGET_EXHAUSTED",
+  "BROWSER_TOOL_PROSE_ACTION_CLAIM", "BROWSER_TOOL_CALL_REQUIRED",
+  "BROWSER_TOOL_MARKER_DRIFT", "BROWSER_TOOL_ARGUMENTS_INVALID",
+  "BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED", "BROWSER_TOOL_SCHEMA_SHALLOW_GAP"
+])
+const GUARD_NOTE_CODES = new Set([
+  "BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED", "BROWSER_TOOL_SCHEMA_SHALLOW_GAP"
+])
+const GUARD_KEYWORD = /^\$?[A-Za-z][A-Za-z0-9]{0,63}$/
+const GUARD_PATH = /^\$(?:\.[A-Za-z0-9_-]{1,64}|\[\d{1,6}\])*$/
+function sanitizedGuardNotes(raw, codes) {
+  if (!Array.isArray(raw)) return []
+  const notes = []
+  for (const note of raw) {
+    if (notes.length >= 20) break
+    if (!note || typeof note !== "object" || Array.isArray(note)) continue
+    if (typeof note.code !== "string" || !codes.test(note.code)) continue
+    if (typeof note.keyword !== "string" || !GUARD_KEYWORD.test(note.keyword)) continue
+    if (typeof note.path !== "string" || note.path.length > 256
+      || !GUARD_PATH.test(note.path)) continue
+    notes.push({ code: note.code, keyword: note.keyword, path: note.path,
+      ...(typeof note.coveredByDeepValidator === "boolean"
+        ? { coveredByDeepValidator: note.coveredByDeepValidator } : {}) })
+  }
+  return notes
+}
+export function sanitizedGuardState(source) {
+  const rawDecision = source?.guardDecision
+  const rawEscalations = Array.isArray(source?.guardEscalations)
+    ? source.guardEscalations : rawDecision?.escalations
+  const guardEscalations = sanitizedGuardNotes(rawEscalations,
+    { test: (code) => GUARD_NOTE_CODES.has(code) })
+  let guardDecision = null
+  if (rawDecision && typeof rawDecision === "object" && !Array.isArray(rawDecision)
+    && GUARD_ACTIONS.has(rawDecision.action)
+    && GUARD_KINDS.has(rawDecision.kind)
+    && (rawDecision.reason === null || rawDecision.reason === undefined
+      || (typeof rawDecision.reason === "string"
+        && /^[a-z][a-z0-9-]{0,63}$/.test(rawDecision.reason)))
+    && (rawDecision.code === null || rawDecision.code === undefined
+      || GUARD_CODES.has(rawDecision.code))) {
+    const boundedInt = (value) => Number.isInteger(value) && value >= 0 && value <= 100_000
+      ? value : undefined
+    const issues = sanitizedGuardNotes(rawDecision.issues,
+      { test: (code) => /^BROWSER_TOOL_ARGUMENT_[A-Z_]{1,40}$/.test(code) })
+    guardDecision = {
+      action: rawDecision.action, kind: rawDecision.kind,
+      reason: rawDecision.reason ?? null, code: rawDecision.code ?? null,
+      ...(typeof rawDecision.toolName === "string"
+        && /^[A-Za-z0-9_-]{1,64}$/.test(rawDecision.toolName)
+        ? { toolName: rawDecision.toolName } : {}),
+      ...(typeof rawDecision.acceptedAsDone === "boolean"
+        ? { acceptedAsDone: rawDecision.acceptedAsDone } : {}),
+      ...(boundedInt(rawDecision.repeats) !== undefined
+        ? { repeats: boundedInt(rawDecision.repeats) } : {}),
+      ...(boundedInt(rawDecision.period) !== undefined
+        ? { period: boundedInt(rawDecision.period) } : {}),
+      ...(boundedInt(rawDecision.toolSteps) !== undefined
+        ? { toolSteps: boundedInt(rawDecision.toolSteps) } : {}),
+      ...(boundedInt(rawDecision.attempt) !== undefined
+        ? { attempt: boundedInt(rawDecision.attempt) } : {}),
+      ...(issues.length ? { issues } : {}),
+      escalations: sanitizedGuardNotes(rawDecision.escalations,
+        { test: (code) => GUARD_NOTE_CODES.has(code) })
+    }
+  }
+  if (!guardDecision && !guardEscalations.length) return null
+  return { guardDecision, guardEscalations }
+}
+// Tested flags are forwarded only in the exact model-tests shape;
+// anything absent, malformed, inconsistent, expired or forged reads
+// as untested (level -1, every claim false), never as a capability
+// claim. This is the one strict validator for row flags: the harness
+// reuses it instead of forwarding runtime rows on a weaker check.
+// Every tier flag and both claims must agree exactly with a level in
+// -1..5 (codingLoop/codingAgentClaim only at L5, toolMarker/
+// toolCallClaim only at L4+), repairAssisted needs L4+, a failed
+// marker cannot coexist with an L4+ claim, and expiry must be null
+// when untested or a live instant no claim could outlive (the
+// longest TTL model-tests grants, plus its clock-skew allowance):
+// an already-expired or far-future expiry is stale/forged evidence,
+// not a claim.
+const TESTED_FLAG_KEYS = ["level", "listed", "selectable", "answers", "continues",
+  "toolMarker", "codingLoop", "toolCallClaim", "codingAgentClaim", "repairAssisted", "expiresAt"]
+export const UNTESTED_FLAGS = Object.freeze({
+  level: -1, listed: false, selectable: false, answers: false, continues: false,
+  toolMarker: false, codingLoop: false, toolCallClaim: false,
+  codingAgentClaim: false, repairAssisted: false, expiresAt: null
+})
+export function testedFlagsOf(model, now = Date.now()) {
+  const raw = model?.modelTestFlags ?? model?.tested
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ...UNTESTED_FLAGS }
+  if (Object.keys(raw).some((key) => !TESTED_FLAG_KEYS.includes(key) && key !== "failed"))
+    return { ...UNTESTED_FLAGS }
+  const level = raw.level
+  const consistent = Number.isInteger(level) && level >= -1 && level <= 5
+    && raw.listed === (level >= 0) && raw.selectable === (level >= 1)
+    && raw.answers === (level >= 2) && raw.continues === (level >= 3)
+    && raw.toolMarker === (level >= 4) && raw.codingLoop === (level >= 5)
+    && raw.toolCallClaim === (level >= 4) && raw.codingAgentClaim === (level >= 5)
+    && typeof raw.repairAssisted === "boolean" && (!raw.repairAssisted || level >= 4)
+    && (raw.failed === undefined || typeof raw.failed === "boolean")
+    && !(raw.failed === true && level >= 4)
+    && (level < 0 ? raw.expiresAt === null
+      : typeof raw.expiresAt === "number" && Number.isFinite(raw.expiresAt)
+        && Number.isFinite(now) && raw.expiresAt > now
+        && raw.expiresAt <= now + MAX_CLAIM_TTL_MS + CLAIM_CLOCK_SKEW_MS)
+  if (!consistent) return { ...UNTESTED_FLAGS }
+  return Object.fromEntries([...TESTED_FLAG_KEYS.map((key) => [key, raw[key]]),
+    ...(raw.failed === true ? [["failed", true]] : [])])
+}
+// Host projection of one live catalogue row. Identity scope
+// (site/mode/modality/provider/value), the pre-v2 legacyId and tested
+// flags ride along so OpenCode/DSH can advertise the scoped ui2- id,
+// migrate a stored legacy selection exactly once, and label untested
+// models honestly. A row whose scope does not recompute to its id
+// (or whose legacyId does not match its value) is dropped, never
+// advertised under a guessed identity. The catalogue name is never
+// mutated here; capability suffixes are projection-time only.
+export function modelRecords(models, siteId = null, now = Date.now(), toolOptIns = []) {
+  const records = {}
+  for (const model of models.values()) {
+    if (!model || typeof model.id !== "string" || typeof model.name !== "string") continue
+    const rawScope = model.identity ?? model.scope ?? null
+    const value = rawScope?.value ?? model.value
+    let identity = null, id = model.id
+    if (rawScope || value !== undefined) {
+      try {
+        const scoped = createModelIdentity({
+          site: rawScope?.site ?? siteId, mode: rawScope?.mode,
+          modality: rawScope?.modality, provider: rawScope?.provider,
+          value, name: model.fullName ?? model.name, kind: model.kind
+        })
+        identity = {
+          site: scoped.site, mode: scoped.mode, modality: scoped.modality,
+          provider: scoped.provider, value: scoped.value
+        }
+        if (classifyModelId(model.id) === "scoped-v2" && model.id !== scoped.id) continue
+        if (classifyModelId(model.id) === "legacy-v1"
+          && !matchesLegacyModelId(model.id, scoped.value)) continue
+        id = scoped.id
+      } catch { continue }
+    }
+    const legacyId = identity ? legacyModelId(identity.value)
+      : typeof model.legacyId === "string" ? model.legacyId : null
+    if (legacyId && identity && !matchesLegacyModelId(legacyId, identity.value)) continue
+    const tested = testedFlagsOf(model, now)
+    // Owner tool opt-in (WAVE8B-1, model-tests.mjs): tool_call is
+    // true on exactly two bases — a validated, unexpired L4+
+    // tool-marker proof, or a live owner opt-in for this exact
+    // scoped identity. The opt-in is risk acceptance, not evidence:
+    // tested flags below are untouched, the host projection labels
+    // the model "tools untested (owner enabled)", a recorded marker
+    // failure outranks it, and expiry/revoke/identity drift turn it
+    // off. Without either basis hosts that gate tool offers on this
+    // boolean (OpenCode capabilities.tools) offer no tools — the
+    // model chats but cannot read/build — while the harness/MCP
+    // chat tools parameter can still attempt the bridge explicitly.
+    const optIn = tested.toolCallClaim === true || tested.failed === true
+      ? null : activeToolOptIn(toolOptIns, id, now)
+    records[id] = {
+      id, name: model.name,
+      tool_call: tested.toolCallClaim === true || optIn !== null,
+      ...(optIn ? { toolOptIn: { ...optIn } } : {}),
+      attachment: false,
+      // Unknown website limits are not represented as verified provider limits.
+      modalities: { input: ["text"], output: ["text"] },
+      ...(identity ? { identity } : {}),
+      ...(legacyId ? { legacyId } : {}),
+      ...(model.kind ? { kind: model.kind, orchestratorChosen: model.orchestratorChosen === true } : {}),
+      tested, modelTestFlags: tested
+    }
+  }
+  return records
 }
 // Prompt-time check for the cookie-paste method's inline field. The
 // host calls this before accepting the answer, so an invalid paste is
@@ -110,20 +370,25 @@ function cookiePastePromptError(value, site) {
     return "Invalid own-site cookie paste. A value alone has no cookie name. Paste it as name=value (for example session=...) or paste the JSON export."
   }
 }
-export function responseFor(text, model, stream, conversationId, toolCall = null) {
+export function responseFor(text, model, stream, conversationId, toolCall = null, extra = null) {
   const headers = conversationId ? { [CONVERSATION_HEADER]: conversationId, "cache-control": "no-store" } : { "cache-control": "no-store" }
   const conversation = conversationId ? { conversation_id: conversationId } : {}
+  // Hash/count-only compaction record so the host can adopt the
+  // compacted history explicitly; never summary text or transcripts.
+  const compaction = extra?.compaction?.record
+    ? { compaction: { record: extra.compaction.record } } : {}
+  const guard = sanitizedGuardState(extra) ?? {}
   const id = `chatcmpl-browser-${randomUUID()}`
   const created = Math.floor(Date.now() / 1000)
   const toolMessage = toolCall
     ? { role: "assistant", content: null, tool_calls: [toolCall] }
     : { role: "assistant", content: text }
   const finish = toolCall ? "tool_calls" : "stop"
-  if (!stream) return Response.json({ ...conversation, id, object: "chat.completion", created, model,
+  if (!stream) return Response.json({ ...conversation, ...compaction, ...guard, id, object: "chat.completion", created, model,
     choices: [{ index: 0, message: toolMessage, finish_reason: finish }] }, { headers })
   // Buffered compatibility SSE. The website itself still emits ordinary text;
   // the validated envelope is shaped as one host-native tool call here.
-  const chunk = (delta, finish_reason = null) => `data: ${JSON.stringify({ ...conversation, id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`
+  const chunk = (delta, finish_reason = null) => `data: ${JSON.stringify({ ...conversation, ...compaction, ...guard, id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`
   const delta = toolCall
     ? { role: "assistant", tool_calls: [{ index: 0, ...toolCall }] }
     : { role: "assistant", content: text }
@@ -134,29 +399,47 @@ export function responseFor(text, model, stream, conversationId, toolCall = null
 export function defineBrowserProvider(siteId) {
   const site = siteById(siteId)
   return async function plugin(_input, options = {}) {
-    const runtime = new BrowserRuntime(siteId, optionsForSite(siteId, options))
+    const resolvedOptions = optionsForSite(siteId, options)
+    const runtime = new BrowserRuntime(siteId, resolvedOptions)
     let mappingRequired = false
     try { requireChatMapping(runtime.selectors) } catch { mappingRequired = true }
     const refreshActions = [
       { id: "refresh-models", label: "Refresh models from connected session" },
       { id: "list-conversations", label: "List managed conversation IDs" },
-      { id: "close-conversation", label: "Close a managed conversation tab" }
+      { id: "close-conversation", label: "Close a managed conversation tab" },
+      { id: "discovery-status", label: "Show last model discovery error" }
     ]
     return {
       dispose: () => runtime.dispose(),
       async "chat.headers"(input, output) {
         const provider = input?.model?.providerID ?? input?.provider?.id
         if (provider !== siteId || !output?.headers) return
-        // Fail closed: stale or spoofed scope headers never survive this
-        // provider's hook, and an invalid agent identity never degrades
-        // into the shared unscoped namespace.
-        delete output.headers[CONVERSATION_HEADER]
-        delete output.headers[AGENT_HEADER]
-        if (!validConversationKey(input?.sessionID)) return
+        // Fail closed: stale or spoofed scope headers (either the
+        // x-maxrouter-* or legacy x-multiverse-* spelling, any casing)
+        // never survive this provider's hook, and an invalid agent
+        // identity never degrades into the shared unscoped namespace.
+        // Only the x-maxrouter-* spelling is emitted below.
+        stripScopeHeaders(output.headers)
         const agent = input.agent
-        if (agent !== undefined && agent !== null && agent !== "" && (typeof agent !== "string" || !agent.trim() || agent.length > 256)) return
+        const agentInvalid = agent !== undefined && agent !== null && agent !== ""
+          && (typeof agent !== "string" || !agent.trim() || agent.length > 256)
+        // Identity degradation fails closed (F11): a present-but-invalid
+        // session or agent identity is forwarded as an invalid scope
+        // the bridge refuses, never silently dropped into the shared
+        // unscoped namespace where agents would merge.
+        if (input?.sessionID !== undefined && input?.sessionID !== null
+          && !validConversationKey(input.sessionID)) {
+          output.headers[CONVERSATION_HEADER] = "invalid-conversation-identity!"
+          if (agentInvalid) output.headers[AGENT_HEADER] = "invalid-agent-identity"
+          return
+        }
+        if (!validConversationKey(input?.sessionID)) {
+          if (agentInvalid) output.headers[AGENT_HEADER] = "invalid-agent-identity"
+          return
+        }
         output.headers[CONVERSATION_HEADER] = input.sessionID
-        if (typeof agent === "string" && agent.trim()) output.headers[AGENT_HEADER] = digest(agent.trim())
+        if (agentInvalid) output.headers[AGENT_HEADER] = "invalid-agent-identity"
+        else if (typeof agent === "string" && agent.trim()) output.headers[AGENT_HEADER] = digest(agent.trim())
       },
       async config(config) {
         config.provider ||= {}
@@ -169,7 +452,16 @@ export function defineBrowserProvider(siteId) {
         actions: refreshActions,
         async action(name, getAuth, payload = {}) {
           const profile = profileOf(await getAuth?.(), siteId)
-          if (!profile) return { ok: false, message: "BROWSER_LOGIN_REQUIRED" }
+          if (name === "discovery-status")
+            return { ok: true, lastDiscoveryError: runtime.lastDiscoveryError(),
+              message: runtime.lastDiscoveryError()
+                ? `Last model discovery failed: ${runtime.lastDiscoveryError().code}; no automatic retry was sent`
+                : "No model discovery error recorded" }
+          if (!profile) {
+            runtime.noteDiscoveryError?.("BROWSER_LOGIN_REQUIRED")
+            return { ok: false, message: "BROWSER_LOGIN_REQUIRED",
+              lastDiscoveryError: runtime.lastDiscoveryError() }
+          }
           try {
             if (name === "list-conversations") return { ok: true, conversations: [...runtime.pool(profile).entries.values()].map(({ id, model, lastUsed, agent }) => ({ id, model, lastUsed, agent })) }
             if (name === "close-conversation") {
@@ -177,8 +469,12 @@ export function defineBrowserProvider(siteId) {
               return { ok: await runtime.closeConversation(profile, payload.conversationId, payload.agent || ""), message: runtime.reuseConnectedTab ? "Local conversation closed; the connected website tab stays open. Website history is not deleted" : "Only the local tab is closed; website history is not deleted" }
             }
             if (name !== "refresh-models") return { ok: false, message: "Unknown browser action" }
-            return { ok: true, models: modelRecords(await runtime.models(profile)), message: "Live browser model list refreshed" }
-          } catch (error) { return { ok: false, message: safeFailure(error) } }
+            return { ok: true, models: modelRecords(await runtime.models(profile), siteId, Date.now(), resolvedOptions.toolOptIns ?? []),
+              lastDiscoveryError: null, message: "Live browser model list refreshed" }
+          } catch (error) {
+            return { ok: false, message: safeFailure(error),
+              lastDiscoveryError: runtime.lastDiscoveryError() }
+          }
         },
         provider: siteId,
         // 'oauth' is the HOST's asynchronous browser-flow type, not a claim
@@ -236,7 +532,7 @@ export function defineBrowserProvider(siteId) {
                 const headers = new Headers(init.headers ?? request?.headers)
                 const scope = conversationScope(headers, body)
                 const result = await runtime.chatTurn(profile, body, signal, scope)
-                return responseFor(result.text, body.model, body.stream === true, result.conversationId, result.toolCall)
+                return responseFor(result.text, body.model, body.stream === true, result.conversationId, result.toolCall, result)
               } catch (error) {
                 const code = safeFailure(error)
                 // Surface only allowlisted diagnostic tags: the staged UI
@@ -261,11 +557,31 @@ export function defineBrowserProvider(siteId) {
                   innerStage && innerStage !== browserStage ? `inner ${innerStage}` : null,
                   error?.challengeWaiting ? "challenge-waiting" : null,
                   layoutDetail, snifferDetail, stateDetail].filter(Boolean).join(" ")
-                return Response.json({ error: { code, message: `${code}${detail ? `: ${detail}` : ""}. Check the browser window and selector mapping; no automatic retry was sent.${GUIDANCE[code] ? ` ${GUIDANCE[code]}` : ""}`, type: "browser_bridge_error" } }, {
+                // Sanitized stall surfacing: only a generated UUID
+                // checkpoint ID and a boolean resumable flag may ride
+                // the error; never page text, URLs or transcripts.
+                const checkpointId = typeof error?.checkpointId === "string"
+                  && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(error.checkpointId)
+                  ? error.checkpointId : null
+                const resumable = error?.resumable === true
+                const guard = sanitizedGuardState(error)
+                return Response.json({ error: {
+                  code,
+                  message: `${code}${detail ? `: ${detail}` : ""}. Check the browser window and selector mapping; no automatic retry was sent.${GUIDANCE[code] ? ` ${GUIDANCE[code]}` : ""}`,
+                  type: "browser_bridge_error",
+                  ...(checkpointId ? { checkpoint_id: checkpointId } : {}),
+                  ...(resumable ? { resumable: true } : {}),
+                  ...(error?.challengeWaiting ? { challenge_waiting: true } : {}),
+                  ...(guard ? { guardDecision: guard.guardDecision,
+                    guardEscalations: guard.guardEscalations } : {})
+                } }, {
                   // Not 401: there is no API key here, and hosts render
                   // 401 as generic "API key is invalid", masking the
                   // precise code + guidance above (owner dsh AUTH).
-                  status: code === "BROWSER_LOGIN_REQUIRED" ? 502 : code === "BROWSER_CANCELLED" ? 499 : code === "INVALID_MESSAGES" || code === "BROWSER_TEXT_ONLY" || code.startsWith("BROWSER_TOOL_") || code === "BROWSER_UNSUPPORTED_PARAMETER" || code === "BROWSER_INVALID_CONVERSATION" ? 400 : code.startsWith("BROWSER_CONVERSATION_") || code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_CONTROL_OBSTRUCTED" ? 409 : 502
+                  // Paused/conflict/switch/checkpoint states are 409:
+                  // the request conflicts with durable task state and
+                  // resumes after the owner action, not a server fault.
+                  status: code === "BROWSER_LOGIN_REQUIRED" || code === "BROWSER_SESSION_EXPIRED" ? 502 : code === "BROWSER_CANCELLED" ? 499 : code === "INVALID_MESSAGES" || code === "BROWSER_TEXT_ONLY" || code.startsWith("BROWSER_TOOL_") || code === "BROWSER_UNSUPPORTED_PARAMETER" || code === "BROWSER_INVALID_CONVERSATION" || code === "BROWSER_BOUNDS_EXCEEDED" || code.startsWith("BROWSER_COMPACTION_") || code.startsWith("BROWSER_AGENT_") ? 400 : code.startsWith("BROWSER_CONVERSATION_") || code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_CONTROL_OBSTRUCTED" || code.startsWith("BROWSER_STALL_") || code.startsWith("BROWSER_SWITCH_") || code === "BROWSER_HANDOFF_INVALID" || code.startsWith("BROWSER_CHECKPOINT_") || code === "BROWSER_PREFLIGHT_MODEL_MISMATCH" || code === "BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY" || code === "BROWSER_DISCOVERY_WOULD_DISTURB" ? 409 : 502
                 })
               }
             }
@@ -276,10 +592,16 @@ export function defineBrowserProvider(siteId) {
         id: siteId,
         async models(_provider, { auth } = {}) {
           const profile = profileOf(auth, siteId)
-          if (!profile) return {}
+          if (!profile) {
+            runtime.noteDiscoveryError?.("BROWSER_LOGIN_REQUIRED")
+            throw new Error("BROWSER_LOGIN_REQUIRED")
+          }
           // No cross-account disk catalogue, hardcoded model names, or stale
-          // executable list if the live UI is no longer readable.
-          try { return modelRecords(await runtime.models(profile)) } catch { return {} }
+          // executable list if the live UI is no longer readable. A
+          // discovery failure is a coded throw recorded as
+          // lastDiscoveryError, never a silent empty list that hosts
+          // render as "site offers no models".
+          return modelRecords(await runtime.models(profile), siteId, Date.now(), resolvedOptions.toolOptIns ?? [])
         }
       },
     }

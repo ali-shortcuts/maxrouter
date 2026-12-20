@@ -1,4 +1,4 @@
-# Arena public UI catalogue snapshot — 2026-12-19
+# MaxRouter — Arena public UI catalogue snapshot — 2026-12-19
 
 **Evidence source:** anonymous, read-only Chromium review in GitHub Actions run [50467212478](https://github.com/ali-shortcuts/opencode-multiverse-auth/actions/runs/50467212478), focused job `155720019177`, artifact `arena-public-ui-f9fbe747e6a9e46bdeb6316408d37a58d240f734`.
 
@@ -144,3 +144,5 @@ The inventory uses the latest capture for each surface; older captures are retai
 The focused CI refresh (`[arena-surface-review]`) now opens the five previously HTTP-200 routes directly in fresh anonymous contexts, without first inspecting the landing page: Direct, Text Direct, Side-by-Side, Agent and Code. Each surface is recorded independently; the previously rate-limited Image, Video and Search routes remain excluded until a separately authorized review shows they can be accessed normally. A successful review job still means menu inspection only, never chat acceptance.
 
 The inspector does not click or select menus, send messages, upload files, capture screenshots, read conversation text, inspect cookies/storage/network payloads, or export model IDs/opaque attributes. Review its JSON before sharing it. This is a catalogue/structure diagnostic only, not a verified Arena chat map or generation acceptance. The Agent surface may show Agent Mode without exposing a model picker; that remains a distinct remote workflow and is not converted into a made-up individual model.
+
+For the complete owner capture procedure and evidence bar (Chat + Text, Chat + Code, Side-by-Side; L0–L5; `MaxRouter` label proof; stop rules; evidence to send and never send), see [ARENA-RUNBOOK.md](ARENA-RUNBOOK.md). That runbook also records why arena2api-style token harvesting, cookie forwarding and direct internal-API use are rejected under the browser-UI-only policy. `liveChatVerified` remains `false`.

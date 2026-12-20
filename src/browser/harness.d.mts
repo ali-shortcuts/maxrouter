@@ -4,21 +4,205 @@ export interface HarnessToolCall { id: string; type: "function"; function: { nam
 export type HarnessMessage =
   | { role: "system" | "developer" | "user"; content: string }
   | { role: "assistant"; content: string | null; tool_calls?: HarnessToolCall[] }
-  | { role: "tool"; content: string; tool_call_id: string; name?: string }
+  | { role: "tool"; content: string; tool_call_id: string; name?: string; is_error?: boolean }
 export interface HarnessIdentity { site: SiteId; agent: string; conversationId: string }
-export interface HarnessChat extends HarnessIdentity { model: string; messages: HarnessMessage[]; tools?: HarnessTool[] }
-export interface HarnessResult { text: string; conversationId: string; cached: boolean; toolCall?: HarnessToolCall }
+export type HarnessToolChoice = "auto" | "none" | "required"
+  | { type: "function"; function: { name: string } }
+  | { type: "function"; name: string };
+export interface HarnessChat extends HarnessIdentity {
+  model: string; messages: HarnessMessage[]; tools?: HarnessTool[];
+  toolChoice?: HarnessToolChoice;
+  /** Accepted for host compatibility; calls are always sequential, one per turn. */
+  parallelToolCalls?: boolean;
+}
+/**
+ * The one tool bridge offered: sequential text markers, host executes.
+ * Website models have no native tool calling or streaming here.
+ */
+export interface HarnessToolBridge {
+  type: "text-marker-sequential"; kind: "text-marker"; mode: "sequential";
+  native: false; parallel: false; maxCallsPerTurn: 1; hostExecutes: true;
+}
+export const TOOL_BRIDGE: Readonly<HarnessToolBridge>;
+/**
+ * Structured tested flags from the tiered model-test protocol
+ * (L0 Listed .. L5 Coding loop). A flag is true only when that tier
+ * was proven, unexpired, for the exact identity key. Level -1 is the
+ * untested baseline: discovery alone claims nothing.
+ */
+export interface HarnessTested {
+  level: number; listed: boolean; selectable: boolean; answers: boolean;
+  continues: boolean; toolMarker: boolean; codingLoop: boolean;
+  toolCallClaim: boolean; codingAgentClaim: boolean;
+  repairAssisted: boolean; expiresAt: number | null;
+}
+export interface HarnessCapabilities {
+  textOnly: true; nativeTools: false; nativeStreaming: false;
+  toolBridge: HarnessToolBridge;
+  /** Exact-identity flags where an identity was supplied; the
+   *  all-false baseline where none was (no site-wide claim). */
+  tested: HarnessTested;
+}
+/** Sanitized discovery failure. Codes/timestamps only, never detail. */
+export interface HarnessDiscoveryError {
+  code: string; site: SiteId; operation: "models";
+  at: number | null; automaticRetry: false;
+}
+export interface HarnessResult {
+  text: string; conversationId: string; cached: boolean;
+  toolCall?: HarnessToolCall;
+  toolBridge: HarnessToolBridge; capabilities: HarnessCapabilities;
+}
 export type HarnessConnections = Partial<Record<SiteId, string>>;
 export const MAX_HARNESS_CALLS: 32;
+export const MODEL_TEST_TIERS: ReadonlyArray<Readonly<{
+  level: number; id: string; label: string;
+}>>;
+/** Exact model-test identity. Auth is explicit; Arena requires
+ *  mode+modality, G4F requires provider. */
+export interface HarnessModelIdentity {
+  site: SiteId; model: string; auth: "guest" | "signed-in";
+  mode?: string; modality?: string; provider?: string | null;
+}
+export interface HarnessModelTestInput extends HarnessModelIdentity {
+  /** Highest tier to prove (default 1, dispatch-free). */
+  upTo?: number;
+  /** Run one tier instead; cannot skip ahead of the proven claim. */
+  level?: number;
+}
+export interface HarnessModelTestTierResult {
+  level: number; tierId: string;
+  status: "pass" | "fail" | "blocked"; code: string | null;
+  dispatched: boolean; evidence: Record<string, unknown> | null;
+}
+export interface HarnessModelTestResult {
+  site: SiteId;
+  key: { site: SiteId; mode: string; modality: string;
+    provider: string | null; model: string; auth: "guest" | "signed-in" };
+  keyId: string;
+  status: "pass" | "fail" | "blocked"; code: string | null;
+  dispatched: boolean; results: HarnessModelTestTierResult[];
+  claim: Record<string, unknown>;
+  tested: HarnessTested; capabilities: HarnessCapabilities;
+  lastDiscoveryError: HarnessDiscoveryError | null;
+  missingProbeMethods?: string[]; causeCode?: string;
+}
+/** Model-tests probe interface (see src/browser/model-tests.mjs).
+ *  A probe that cannot prove a field reports it false/absent. */
+export interface HarnessModelTestProbe {
+  listModels?: (key: HarnessModelTestResult["key"]) => Promise<unknown>;
+  selectModel?: (key: HarnessModelTestResult["key"]) => Promise<unknown>;
+  sendTurn?: (request: Record<string, unknown>) => Promise<unknown>;
+  sendToolResult?: (request: Record<string, unknown>) => Promise<unknown>;
+  runCodingLoop?: (request: Record<string, unknown>) => Promise<unknown>;
+}
+export interface HarnessCheckpointStatus {
+  checkpointId: string | null; site: SiteId; modelId: string | null;
+  phase: string | null; sequence: number | null;
+  resumable: boolean; expired: boolean;
+  createdAt: number | null; updatedAt: number | null;
+  expiresAt: number | null; parentCheckpointId: string | null;
+  pendingToolCall: { name: string } | null;
+  history: { messageCount: number | null; answerCount: number | null } | null;
+  lastErrorCode: string | null;
+  stall: HarnessStall | null;
+}
+export interface HarnessStall {
+  kind: string; atPhase: string; dispatchState: string;
+  since: number | null; deadline: number | null;
+}
+
+/**
+ * Per-model readiness (doctor modelReadiness): proven tier, map state,
+ * whether tool_call is advertised and why, and exactly one next
+ * action. tool_call is advertised only on unexpired L4+ proof for the
+ * exact identity ("l4-proven") or a live owner tool opt-in for that
+ * exact scoped identity ("opt-in-enabled", labelled untested, never
+ * a tier claim); a missing/invalid map overrides both. When tools
+ * are not offered for an exact ui2- identity, nextAction may carry
+ * the toolOptIns configExample that owner-enables them untested.
+ */
+export interface HarnessReadiness {
+  site: SiteId; model: string | null; auth: "guest" | "signed-in" | null;
+  mode?: string; modality?: string; provider?: string;
+  identityExact: boolean;
+  tier: { level: number; id: string; label: string; display: string;
+    expiresAt: number | null };
+  toolCall: { advertised: boolean; reason: string; detail: string };
+  map: { state: "ready" | "picker-missing" | "missing" | "invalid" | "unknown";
+    chatReady: boolean; pickerReady: boolean; missing: string[];
+    error: string | null };
+  nextAction: { id: string; summary: string; command?: string;
+    steps: string[];
+    configExample?: { sites: Record<string, { toolOptIns: Array<{
+      modelId: string; acknowledged: "enable tools (untested)";
+      issuedAt: number; expiresAt: number }> }> } };
+}
+export interface HarnessStatus {
+  site: SiteId; connectionConfigured: true; attributed: boolean;
+  mappingReady: boolean; configError?: string; liveChatVerified: false;
+  readiness: HarnessReadiness;
+  capabilities: HarnessCapabilities; tested: HarnessTested;
+  toolBridge: HarnessToolBridge;
+  lastDiscoveryError: HarnessDiscoveryError | null;
+  checkpoint: HarnessCheckpointStatus | null;
+  stall: (HarnessStall & {
+    challengeWaiting: boolean; paused: boolean; resumable: boolean;
+    checkpointId: string | null; phase: string | null;
+  }) | null;
+  checkpoints: { total: number; corrupt: number; expired: number;
+    byPhase: Record<string, number> };
+}
+export interface HarnessStatusInput {
+  site: SiteId; conversationId?: string; agent?: string;
+  model?: string; auth?: "guest" | "signed-in";
+  mode?: string; modality?: string; provider?: string | null;
+}
+export interface HarnessSite {
+  id: SiteId; name: string; connectionConfigured: boolean;
+  mappingReady: boolean; configError?: string; liveChatVerified: false;
+  /** Per-site readiness; no exact model identity, so no tier claim. */
+  readiness: HarnessReadiness;
+  capabilities: HarnessCapabilities;
+  lastDiscoveryError: HarnessDiscoveryError | null;
+}
 export function connectionsFile(): string;
+export function legacyConnectionsFile(): string | null;
 export function readHarnessConnections(file?: string): Readonly<HarnessConnections>;
 export interface ConnectionSaveResult { cleanupPending: boolean }
 export function rememberConnection(site: SiteId, profile: string, file?: string): Promise<ConnectionSaveResult>;
 export class BrowserHarness {
-  constructor(options?: { connections?: HarnessConnections });
-  listSites(): Array<{ id: SiteId; name: string; connectionConfigured: boolean; mappingReady: boolean; liveChatVerified: false }>;
-  models(input: { site: SiteId }, signal?: AbortSignal): Promise<{ site: SiteId; models: Array<{ id: string; name: string }>; capabilities: { textOnly: true; nativeTools: false; nativeStreaming: false } }>;
+  constructor(options?: {
+    connections?: HarnessConnections;
+    runtimeFactory?: (site: SiteId) => unknown;
+    /** Persisted model-test claims to re-seed (exportModelTestClaims). */
+    modelTestClaims?: unknown[];
+    /** Host probe supplier; without it (and without a runtime
+     *  modelTestProbe) modelTest fails closed as blocked. */
+    modelTestProbeFactory?: (
+      site: SiteId, profile: string, signal?: AbortSignal
+    ) => Promise<HarnessModelTestProbe> | HarnessModelTestProbe;
+    checkpointStore?: {
+      list: (site: SiteId) => Promise<unknown[]>;
+      load: (site: SiteId, checkpointId: string,
+        options?: { allowExpired?: boolean }) => Promise<unknown>;
+    };
+  });
+  listSites(): HarnessSite[];
+  lastDiscoveryError(site: SiteId): HarnessDiscoveryError | null;
+  models(input: { site: SiteId; auth?: "guest" | "signed-in";
+    mode?: string; modality?: string; provider?: string | null },
+    signal?: AbortSignal): Promise<{
+      site: SiteId;
+      models: Array<{ id: string; name: string; tested: HarnessTested }>;
+      capabilities: HarnessCapabilities;
+      lastDiscoveryError: null;
+    }>;
   chat(input: HarnessChat, signal?: AbortSignal): Promise<HarnessResult>;
+  modelTest(input: HarnessModelTestInput,
+    signal?: AbortSignal): Promise<HarnessModelTestResult>;
+  exportModelTestClaims(): unknown[];
+  status(input: HarnessStatusInput, signal?: AbortSignal): Promise<HarnessStatus>;
   closeConversation(input: HarnessIdentity, signal?: AbortSignal): Promise<{ closed: boolean; message: string }>;
   dispose(): Promise<void>;
 }

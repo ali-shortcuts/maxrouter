@@ -1,13 +1,42 @@
-# Merge into the active DSH profile's cordis.yml.
-# Replace this placeholder with the absolute path to your installed package.
-- id: multiverse-browser-provider
-  name: 'C:/absolute/path/to/project/node_modules/opencode-multiverse-auth/integrations/deepseek-harness/index.ts'
-  config:
-    providers:
-      - multiverse-duckai
-      - multiverse-g4f
-      - multiverse-askai
-      - multiverse-t3-chat
-      - multiverse-gemma
-      - multiverse-infinall
-      - multiverse-arena
+# Profile patch overlay: copy these rows into the active DSH profile's
+# cordis.patch.yml (or pass this file with --patch). Inserted plugin names
+# may be absolute filesystem paths; replace the placeholder with the real
+# absolute path inside your installed MaxRouter package. The DSH process
+# must inherit the same private MAXROUTER_CONFIG_DIR used by the connect
+# command; never put cookies/tokens in YAML.
+#
+# Stall resilience / checkpoint guidance for the human operator:
+# - Before a long task, checkpoint first: keep the todo list current
+#   (done / in-progress / next) and snapshot the workspace state —
+#   record `git status` and review `git diff` / `git diff --stat` so
+#   pre-existing changes are separable from the agent's. Commit or
+#   stash only with explicit approval, never unrelated pre-existing
+#   work. After a stall, resume from todo state + recorded diff, not
+#   from memory of the chat.
+# - A CAPTCHA/login pause is not a failure to retry: solve the
+#   challenge or sign in yourself in the already-open browser window
+#   (never a solver/bypass), then send a new message in the same DSH
+#   Session to resume the same website conversation.
+# - An uncertain turn (it may already have been submitted) is never
+#   retried or resent: inspect the website tab first, then continue
+#   with a new, deliberate message. Nothing retries, resends, fails
+#   over or substitutes a model for you.
+# - Switching route/model is explicit and manual, never automatic:
+#   select the authorized target yourself (a different provider starts
+#   a different website conversation) and paste a handoff summary:
+#   goal; todo state (done / in-progress / next); branch + `git status`
+#   summary; files changed + diff stat; tests/checks run + results;
+#   last diagnostic code; whether the last turn is uncertain; what
+#   remains and any blockers.
+- insert:
+    - id: maxrouter-browser-provider
+      name: 'C:/absolute/path/to/project/node_modules/maxrouter/integrations/deepseek-harness/index.ts'
+      config:
+        providers:
+          - maxrouter-duckai
+          - maxrouter-g4f
+          - maxrouter-askai
+          - maxrouter-t3-chat
+          - maxrouter-gemma
+          - maxrouter-infinall
+          - maxrouter-arena

@@ -143,7 +143,7 @@ test("Arena menu inspector captures only visible Mode, Modality and Model labels
   const result = arenaMenuMetadata([mode, model, modality, ignored])
   expect(result.map((x) => x.kind)).toEqual(["mode", "model", "modality"])
   expect(result[0].options.map((x) => x.label)).toEqual(["ChatCompare and test latest models", "AgentLet agents do work"])
-  expect(result[1].options).toEqual([{ label: "MaxRouter", role: "option", disabled: false, selected: true }])
+  expect(result[1].options).toEqual([{ label: "MaxRouter", role: "option", disabled: false, selected: true, locked: false, upgrade: false }])
   expect(result[2].options[0].label).toBe("ImageGenerate and edit images")
   expect(JSON.stringify(result)).not.toContain("private-backend-id")
   expect(JSON.stringify(result)).not.toContain("Private conversation title")
@@ -173,4 +173,205 @@ test("Arena local inspector is manual-only and does not automate login, selectio
     expect(source).not.toContain(operation)
   }
   expect(source).not.toContain("data-model-id:")
+})
+
+const arenaMenu = (kind, options, extra = {}) => ({
+  kind, label: extra.label ?? (kind === "model" ? "Model" : null),
+  optionCount: options.length, truncated: extra.truncated === true,
+  options: options.map((option) => typeof option === "string"
+    ? { label: option, role: "option", disabled: false, selected: false }
+    : { role: "option", disabled: false, selected: false, ...option })
+})
+const arenaSnap = (view, menus, capturedAt = "2026-12-19T10:00:00Z") => ({ site: "arena", view, capturedAt, menus })
+const completeArenaSnap = (view, at) => arenaSnap(view, [
+  arenaMenu("mode", [{ label: "Chat", selected: true }, "Agent"]),
+  arenaMenu("modality", [{ label: "Text", selected: true }, "Code", "Image"]),
+  arenaMenu("model", [{ label: "MaxRouter", selected: true }, "kimi-k3.1-pro-max", "gpt-6-luna-max"])
+], at)
+
+test("Arena summary codes Text/Code/Side-by-Side completeness and merges latest capture per menu kind", async () => {
+  const { arenaModelInventory, arenaCaptureGuidance, ARENA_REQUIRED_VIEWS } =
+    await import("../../bin/inspect-arena-menus.mjs")
+  expect(ARENA_REQUIRED_VIEWS).toEqual(["text", "code", "side"])
+  const captures = [
+    // Mode/Modality captured first, Model in a later capture of the same view:
+    // guided capture must retain both instead of latest-snapshot-wins losing menus.
+    arenaSnap("text", [arenaMenu("mode", ["Chat", "Agent"]), arenaMenu("modality", ["Text", "Code"])]),
+    arenaSnap("text", [arenaMenu("model", [{ label: "MaxRouter", selected: true }])], "2026-12-19T10:05:00Z"),
+    completeArenaSnap("code", "2026-12-19T10:06:00Z"),
+    arenaSnap("side", [arenaMenu("mode", ["Chat"]), arenaMenu("model", ["MaxRouter"])], "2026-12-19T10:07:00Z")
+  ]
+  const inventory = arenaModelInventory(captures)
+  expect(inventory.byView.text.modeChoices.map((x) => x.label)).toEqual(["Chat", "Agent"])
+  expect(inventory.byView.text.modalityChoices.map((x) => x.label)).toEqual(["Text", "Code"])
+  expect(inventory.byView.text.capturedAtByKind).toEqual({
+    mode: "2026-12-19T10:00:00Z", modality: "2026-12-19T10:00:00Z", model: "2026-12-19T10:05:00Z"
+  })
+  expect(inventory.completeness.code).toBe("ARENA_CAPTURE_PARTIAL")
+  expect(inventory.completeness.complete).toBe(false)
+  expect(inventory.completeness.surfaces.text.code).toBe("ARENA_SURFACE_COMPLETE")
+  expect(inventory.completeness.surfaces.code.code).toBe("ARENA_SURFACE_COMPLETE")
+  expect(inventory.completeness.surfaces.side).toMatchObject({
+    code: "ARENA_SURFACE_PARTIAL_MISSING_MENUS", complete: false, missing: ["modality"]
+  })
+  expect(inventory.guidance).toContainEqual(expect.objectContaining({
+    code: "ARENA_GUIDE_CAPTURE_MENU", view: "side", menu: "modality", command: "view side"
+  }))
+
+  const done = arenaModelInventory([
+    completeArenaSnap("text", "2026-12-19T11:00:00Z"),
+    completeArenaSnap("code", "2026-12-19T11:01:00Z"),
+    completeArenaSnap("side", "2026-12-19T11:02:00Z")
+  ])
+  expect(done.completeness).toMatchObject({ code: "ARENA_CAPTURE_COMPLETE", complete: true, completeSurfaceCount: 3 })
+  expect(done.guidance).toEqual([expect.objectContaining({ code: "ARENA_GUIDE_SUMMARY_READY", command: "summary" })])
+
+  const empty = arenaModelInventory([])
+  expect(empty.completeness.code).toBe("ARENA_CAPTURE_NOT_STARTED")
+  expect(empty.guidance[0].code).toBe("ARENA_GUIDE_MANUAL_SIGN_IN")
+  expect(arenaCaptureGuidance([])).toEqual(empty.guidance)
+
+  const truncated = arenaModelInventory([
+    arenaSnap("text", [
+      arenaMenu("mode", ["Chat"]), arenaMenu("modality", ["Text"]),
+      arenaMenu("model", ["MaxRouter"], { truncated: true })
+    ])
+  ])
+  expect(truncated.completeness.surfaces.text.code).toBe("ARENA_SURFACE_PARTIAL_TRUNCATED_MODEL_MENU")
+  expect(truncated.guidance).toContainEqual(expect.objectContaining({
+    code: "ARENA_GUIDE_SCROLL_MODEL_MENU_MANUALLY", view: "text", menu: "model"
+  }))
+})
+
+test("Arena summary lists MaxRouter and -max labels, locked/upgrade rows and uniqueness counts", async () => {
+  const { arenaModelInventory } = await import("../../bin/inspect-arena-menus.mjs")
+  const inventory = arenaModelInventory([
+    arenaSnap("text", [
+      arenaMenu("mode", ["Chat"]), arenaMenu("modality", ["Text"]),
+      arenaMenu("model", [
+        { label: "MaxRouter", selected: true },
+        "kimi-k3.1-pro-max",
+        { label: "gpt-6-luna-max", disabled: true },
+        { label: "premium-model-max Upgrade to unlock", disabled: true },
+        "kimi-k3.1-pro-max"
+      ])
+    ]),
+    // Same label in both Side-by-Side pickers is expected, not ambiguity.
+    arenaSnap("side", [
+      arenaMenu("mode", ["Chat"]), arenaMenu("modality", ["Text"]),
+      arenaMenu("model", [{ label: "MaxRouter", selected: true }, "kimi-k3.1-pro-max"]),
+      arenaMenu("model", [{ label: "MaxRouter", selected: true }, "side-only-max"])
+    ], "2026-12-19T10:10:00Z")
+  ])
+  expect(inventory.routerLabels.maxRouter).toMatchObject({ present: true, views: ["text", "side"] })
+  expect(inventory.routerLabels.maxRouter.enabledViews).toEqual(["text", "side"])
+  expect(inventory.routerLabels.maxSuffixLabels.map((x) => x.label)).toEqual([
+    "gpt-6-luna-max", "kimi-k3.1-pro-max", "premium-model-max Upgrade to unlock", "side-only-max"
+  ])
+  expect(inventory.routerLabels.maxSuffixLabelCount).toBe(4)
+  const kimi = inventory.routerLabels.maxSuffixLabels.find((x) => x.label === "kimi-k3.1-pro-max")
+  expect(kimi.views).toEqual(["text", "side"])
+  // A "-pro-max" model suffix is a model label, never an upgrade/locked row.
+  const kimiRow = inventory.byView.text.modelPickers[0].options.find((x) => x.label === "kimi-k3.1-pro-max")
+  expect(kimiRow).toMatchObject({ locked: false, upgrade: false })
+  expect(inventory.lockedUpgrade).toMatchObject({ lockedOptionCount: 1, upgradeOptionCount: 1 })
+  expect(inventory.lockedUpgrade.rows).toEqual([
+    expect.objectContaining({ view: "text", label: "premium-model-max Upgrade to unlock", locked: true, upgrade: true, disabled: true })
+  ])
+  expect(inventory.byView.text.counts).toMatchObject({
+    modelOptionCount: 5, distinctModelLabelCount: 4, duplicateWithinPickerLabelCount: 1,
+    selectedModelCount: 1, disabledModelCount: 2, lockedModelCount: 1, upgradeModelCount: 1
+  })
+  expect(inventory.byView.text.duplicateWithinPickerLabels).toEqual([{ label: "kimi-k3.1-pro-max", count: 2 }])
+  expect(inventory.completeness.surfaces.text.code).toBe("ARENA_SURFACE_PARTIAL_AMBIGUOUS_MODEL_ROWS")
+  expect(inventory.byView.side.counts.duplicateWithinPickerLabelCount).toBe(0)
+  expect(inventory.completeness.surfaces.side.code).toBe("ARENA_SURFACE_COMPLETE")
+  expect(inventory.uniqueness).toMatchObject({ distinctModelLabelCount: inventory.distinctModelLabelCount })
+  expect(inventory.uniqueness.modelOptionRowCount).toBe(9)
+  expect(inventory.uniqueness.duplicateModelLabels).toContainEqual(
+    expect.objectContaining({ label: "MaxRouter", count: 3, views: ["text", "side"] }))
+})
+
+test("Arena summary redacts identity-shaped labels and never trusts snapshot metadata", async () => {
+  const { arenaModelInventory, safeArenaLabel } = await import("../../bin/inspect-arena-menus.mjs")
+  expect(safeArenaLabel("kimi-k3.1-pro-max")).toBe("kimi-k3.1-pro-max")
+  expect(safeArenaLabel("Anthropicclaude-sonnet-5-5-high")).toBe("Anthropicclaude-sonnet-5-5-high")
+  expect(safeArenaLabel("owner@example.test")).toBe("[redacted]")
+  expect(safeArenaLabel("call +93 700 123 4567")).not.toContain("700")
+  expect(safeArenaLabel("session=syntheticvalue123")).toBe("[redacted]")
+  expect(safeArenaLabel("Bearer syntheticTokenValue123456")).toBe("Bearer [redacted]")
+  expect(safeArenaLabel("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123")).toBe("[redacted]")
+
+  const secrets = ["owner@example.test", "+93 700 123 4567", "syntheticTokenValue123456", "Private Owner Name"]
+  const inventory = arenaModelInventory([{
+    site: "arena", view: "text", capturedAt: "owner@example.test",
+    menus: [
+      arenaMenu("mode", [{ label: "Chat owner@example.test", role: "owner@example.test" }]),
+      arenaMenu("modality", ["Text"]),
+      {
+        kind: "model", label: "Private Owner Name", optionCount: 999999, truncated: false,
+        options: [
+          { label: "MaxRouter", role: "option", disabled: false, selected: true },
+          { label: "owner@example.test", role: "option", disabled: false, selected: false },
+          { label: "model-x +93 700 123 4567", role: "option", disabled: false, selected: false },
+          { label: "x".repeat(600), role: "option", disabled: false, selected: false }
+        ]
+      }
+    ]
+  }])
+  const json = JSON.stringify(inventory)
+  for (const secret of secrets) expect(json).not.toContain(secret)
+  expect(inventory.byView.text.capturedAt).toBeNull()
+  expect(inventory.byView.text.modeChoices[0].role).toBeNull()
+  expect(inventory.byView.text.modelPickers[0].label).toBeNull()
+  expect(inventory.byView.text.modelPickers[0].optionCount).toBeLessThanOrEqual(10000)
+  expect(inventory.redaction.redactedLabelCount).toBeGreaterThanOrEqual(3)
+  expect(inventory.redaction.droppedLabelCount).toBe(1)
+})
+
+test("Arena inspector has explicit stop codes for HTTP blocks, challenges and owner stop", async () => {
+  const { arenaStopCodeForHttpStatus, arenaInspectionCommand, arenaModelInventory, ARENA_STOP_CODES } =
+    await import("../../bin/inspect-arena-menus.mjs")
+  expect(arenaStopCodeForHttpStatus(200)).toBeNull()
+  expect(arenaStopCodeForHttpStatus(302)).toBeNull()
+  expect(arenaStopCodeForHttpStatus(401)).toBe("ARENA_STOP_HTTP_401")
+  expect(arenaStopCodeForHttpStatus(403)).toBe("ARENA_STOP_HTTP_403")
+  expect(arenaStopCodeForHttpStatus(429)).toBe("ARENA_STOP_HTTP_429")
+  expect(arenaStopCodeForHttpStatus(404)).toBe("ARENA_STOP_HTTP_4XX")
+  expect(arenaStopCodeForHttpStatus(503)).toBe("ARENA_STOP_HTTP_5XX")
+  expect(arenaStopCodeForHttpStatus("403")).toBeNull()
+  expect(Object.values(ARENA_STOP_CODES)).toContain("ARENA_STOP_CHALLENGE_REPORTED")
+  expect(arenaInspectionCommand("guide")).toEqual({ action: "guide" })
+  expect(arenaInspectionCommand("stop")).toEqual({ action: "stop", stopCode: "ARENA_STOP_OWNER_REQUESTED" })
+  expect(arenaInspectionCommand("challenge")).toEqual({ action: "stop", stopCode: "ARENA_STOP_CHALLENGE_REPORTED" })
+  expect(arenaInspectionCommand("stop challenge")).toEqual({ action: "stop", stopCode: "ARENA_STOP_CHALLENGE_REPORTED" })
+  expect(arenaModelInventory([], { stopCode: "ARENA_STOP_HTTP_429" }).stopCode).toBe("ARENA_STOP_HTTP_429")
+  expect(arenaModelInventory([], { stopCode: "owner@example.test" }).stopCode).toBeNull()
+  expect(arenaModelInventory([]).stopCode).toBeNull()
+})
+
+test("Arena menu metadata flags locked/upgrade rows and drops identity-shaped picker labels", async () => {
+  const { arenaMenuMetadata } = await import("../../bin/inspect-arena-menus.mjs")
+  const makeNode = (tagName, attrs = {}, textContent = "", children = []) => ({
+    tagName: tagName.toUpperCase(), textContent, disabled: attrs.disabled === true,
+    getAttribute: (name) => attrs[name] ?? null,
+    getClientRects: () => [{}], matches: () => false,
+    querySelectorAll: () => children
+  })
+  const rows = [
+    makeNode("div", { role: "option", "data-model-id": "synthetic-backend", "aria-selected": "true" }, "MaxRouter"),
+    makeNode("div", { role: "option", "data-model-id": "synthetic-backend-2", disabled: true, title: "Upgrade to unlock" }, "locked-model-max"),
+    makeNode("div", { role: "option", "data-model-id": "synthetic-backend-3" }, "kimi-k3.1-pro-max")
+  ]
+  const menu = makeNode("div", { role: "listbox", "aria-label": "Private Owner Name" }, "", rows)
+  const [result] = arenaMenuMetadata([menu])
+  expect(result.kind).toBe("model")
+  expect(result.label).toBeNull()
+  expect(result.options[0]).toEqual({
+    label: "MaxRouter", role: "option", disabled: false, selected: true, locked: false, upgrade: false
+  })
+  expect(result.options[1]).toMatchObject({ label: "locked-model-max", locked: true, upgrade: true })
+  expect(result.options[2]).toMatchObject({ label: "kimi-k3.1-pro-max", locked: false, upgrade: false })
+  expect(JSON.stringify(result)).not.toContain("Private Owner Name")
+  expect(JSON.stringify(result)).not.toContain("synthetic-backend")
 })
