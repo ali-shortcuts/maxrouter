@@ -780,7 +780,7 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
                   && /^(?:(?:composer|send|new-chat|model-trigger)=\d+ ?)+$|^(?:(?:composer|send|new-chat|model-trigger)=\d+ )*viewport=\d+x\d+$/.test(error.layoutDetail)
                   ? error.layoutDetail : null
                 const snifferDetail = typeof error?.snifferDetail === "string"
-                  && /^(?:ans=\d+ )?(?:busy=\d+ )?(?:err=\d+ )?(?:btns=[A-Za-z0-9_.\-|]{1,140})?$/.test(error.snifferDetail)
+                  && /^(?:ans=\d+ )?(?:busy=\d+ )?(?:err=\d+ )?(?:btns=[A-Za-z0-9_.\-|]{1,140} )?(?:fp=[0-9a-f]{8})?$/.test(error.snifferDetail)
                   && error.snifferDetail.length <= 160
                   ? error.snifferDetail : null
                 const stateDetail = typeof error?.stateDetail === "string"

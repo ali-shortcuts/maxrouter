@@ -15,6 +15,7 @@ import { mkdtemp, rm, realpath, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { clickUIControl, assertReady, freshChat, discoverModels, discoverUIModels, probePickerWindow, sendChat, selectModel, attachLayoutDiagnostics, compactSnifferDetail, usableVisible, hasActiveGeneration } from "../../src/browser/ui.mjs"
+import { ARENA_SECTIONS, ArenaSectionSwitcher, createArenaSwitcherFixtureDom } from "../../src/browser/arena-switcher.mjs"
 // Sniffer diagnostics log must never write into the real profile root
 // during fixture runs.
 process.env.MULTIVERSE_BROWSER_DIR ||= join(tmpdir(), "oma-ui-node-diagnostics")
@@ -1289,7 +1290,7 @@ test("loader surfaces the staged UI wait and runtime stage, and never leaks raw 
     assert.equal(staged.status, 502)
     const stagedBody = await staged.json()
     assert.equal(stagedBody.error.code, "BROWSER_UI_TIMEOUT")
-    assert.match(stagedBody.error.message, /BROWSER_UI_TIMEOUT: composer-fill stage send-and-wait ans=\d+ busy=\d+ err=\d+ btns=Send\|New_Chat state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+\./)
+    assert.match(stagedBody.error.message, /BROWSER_UI_TIMEOUT: composer-fill stage send-and-wait ans=\d+ busy=\d+ err=\d+ btns=Send\|New_Chat(?: fp=[0-9a-f]{8})? state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+\./)
     assert.equal(submissions.length, 0)
     const raw = new Error("TimeoutError: locator('textarea#secret-selector') timed out at https://private.example/token")
     raw.name = "TimeoutError"
@@ -1337,7 +1338,7 @@ test("loader banner composes outer stage, inner stage and layout counts", async 
     const body = await response.json()
     assert.equal(body.error.code, "BROWSER_LAYOUT_CHANGED")
     assert.match(body.error.message,
-      /BROWSER_LAYOUT_CHANGED: stage send-and-wait inner send composer=1 send=0 new-chat=0 viewport=800x600 ans=\d+ busy=\d+ err=\d+ btns=Send\|New_Chat state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+\./)
+      /BROWSER_LAYOUT_CHANGED: stage send-and-wait inner send composer=1 send=0 new-chat=0 viewport=800x600 ans=\d+ busy=\d+ err=\d+ btns=Send\|New_Chat(?: fp=[0-9a-f]{8})? state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+\./)
     assert.ok(!JSON.stringify(body).includes("#send"))
     assert.equal(submissions.length, 0)
   } finally {
@@ -2373,6 +2374,18 @@ for (const siteId of ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", 
     const runtime = new BrowserRuntime(siteId, { selectors, timeoutMs: 3000,
       ...(siteId === "arena" ? { catalogueScope: { mode: "Chat", modality: "Text" } } : {}) })
     runtime.context = async () => context
+    if (siteId === "arena") {
+      // Synthetic signed-in section evidence: even a plain stay must
+      // verify the section in the visible UI before dispatch.
+      const sectionFixture = createArenaSwitcherFixtureDom(
+        { labels: { text: "Model A", code: "Model A" } })
+      runtime.arenaSectionSwitcher = new ArenaSectionSwitcher({
+        driver: sectionFixture.driver,
+        sections: Object.fromEntries(ARENA_SECTIONS.map((section) => [
+          section.id,
+          { mapped: true, evidenceSource: "signed-in-owner-machine" }]))
+      })
+    }
     try {
       const flow = await runtime.authorize("browser")
       const origin = new URL(flow.url).origin
@@ -3294,14 +3307,23 @@ for (const [status, code] of [[403, "BROWSER_ACCESS_DENIED"], [429, "BROWSER_RAT
       runtime.context = async () => context
       const profile = newProfileId()
       try {
-        const call = stage === "authorize" ? () => runtime.authorize()
-          : stage === "models" ? () => runtime.models(profile)
-          : async () => {
-            const model = [...(await runtime.models(profile)).keys()][0]
-            return runtime.chatTurn(profile, { model, messages: [{ role: "user", content: "must not send" }] })
-          }
-        await assert.rejects(call(), (error) => { assert.equal(error.message, code); return true })
-        if (stage === "models") await assert.rejects(call(), (error) => { assert.equal(error.message, code); return true })
+        if (stage === "authorize") {
+          // Connect-fix: 403/429 keep the setup window and profile so
+          // the owner can solve the challenge/sign in; the flow stays
+          // open with the precise code and nothing is dispatched.
+          const flow = await runtime.authorize()
+          assert.ok(flow.instructions.includes(code))
+          for (const helper of runtime.helpers) helper.cancel()
+          await assert.rejects(flow.callback(), /BROWSER_SIGN_IN_CANCELLED/)
+        } else {
+          const call = stage === "models" ? () => runtime.models(profile)
+            : async () => {
+              const model = [...(await runtime.models(profile)).keys()][0]
+              return runtime.chatTurn(profile, { model, messages: [{ role: "user", content: "must not send" }] })
+            }
+          await assert.rejects(call(), (error) => { assert.equal(error.message, code); return true })
+        }
+        if (stage === "models") await assert.rejects(runtime.models(profile), (error) => { assert.equal(error.message, code); return true })
         assert.equal(visits, stage === "chat" ? 2 : 1)
         assert.equal(dispatches, 0)
         assert.equal(runtime.helpers.size, 0)
