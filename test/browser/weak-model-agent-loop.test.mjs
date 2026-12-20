@@ -18,7 +18,7 @@ import {
 import {
   createAgentGuardState, observeAnswer, observeToolCall, observeToolResult,
   detectProseActionClaim, detectMarkerDrift, buildGuardRepairPrompt,
-  MAX_GUARD_REPAIRS
+  canonicalToolCallHash, MAX_GUARD_REPAIRS
 } from "../../src/browser/agent-guards.mjs"
 
 const tools = [
@@ -427,4 +427,194 @@ test("a valid call after repairs resets the shared repair bound", () => {
   state = observeToolResult(allowed.state, { content: "ok" }).state
   const again = observeAnswer(state, "Changes made to src/app.js.", { policy: p })
   expect(again.decision.action).toBe("repair")
+})
+
+// --- lane 4 review: drift shapes that must not pass as plain text ----------
+
+test("more marker drift repairs instead of passing as a final answer", () => {
+  const p = policy()
+  const drifted = [
+    env("[[MAXROUTER.TOOL.CALL]]", "[[/MAXROUTER.TOOL.CALL]]"),   // dotted
+    env("[[MAXROUTER:TOOL_CALL]]", "[[/MAXROUTER:TOOL_CALL]]"),   // colon
+    env("[[MAX\u00adROUTER_TOOL_CALL]]", TOOL_CALL_CLOSE),        // soft hyphen
+    env("[[\u00a0MAXROUTER_TOOL_CALL\u00a0]]", TOOL_CALL_CLOSE),  // NBSP padding
+    "[[\nMAXROUTER_TOOL_CALL\n]]\n" + J + "\n" + TOOL_CALL_CLOSE,  // newline padding
+    env("&#91;&#91;MAXROUTER_TOOL_CALL&#93;&#93;", TOOL_CALL_CLOSE),
+    env("&#x5b;&#x5b;MAXROUTER_TOOL_CALL&#x5d;&#x5d;", TOOL_CALL_CLOSE),
+    env("&lbrack;&lbrack;MAXROUTER_TOOL_CALL&rbrack;&rbrack;", TOOL_CALL_CLOSE),
+    env("[[/MAXROUTER_TOOL_CALL]]", "[[/MAXROUTER_TOOL_CALL]]"),  // slash on both
+    env("[[MAXROTR_TOOL_CAL]]", "[[/MAXROTR_TOOL_CAL]]"),         // 3-letter typo
+    J + "\n" + TOOL_CALL_CLOSE,                                   // opening marker missing
+    "``" + exact().replaceAll("\n", " ") + "``",                  // double-backtick code span
+    "   ```json\n" + exact() + "\n   ```"                         // indented fence
+  ]
+  for (const text of drifted) {
+    const classified = classifySiteToolResponse(text, p)
+    expect(classified.kind, text).toBe("repair")
+    expect(() => parseSiteToolCall(text, p), text).toThrow()
+    expect(observeAnswer(createAgentGuardState(), text, { policy: p }).decision.action, text)
+      .toBe("repair")
+  }
+  // Discussed dotted/escaped markers without a call body stay text.
+  for (const text of [
+    "The dotted form [[MAXROUTER.TOOL.CALL]] is not the marker.",
+    "Escaped &#91;&#91;MAXROUTER_TOOL_CALL&#93;&#93; is not the marker."
+  ]) {
+    expect(classifySiteToolResponse(text, p).kind, text).toBe("text")
+    expect(observeAnswer(createAgentGuardState(), text, { policy: p }).decision.action, text)
+      .toBe("accept")
+  }
+})
+
+test("lossy numbers are refused, never silently rewritten", () => {
+  const p = normalizeToolRequest({ tools: [{ type: "function", function: {
+    name: "measure", parameters: { type: "object",
+      properties: { n: { type: "number" } }, required: ["n"] } } }] })
+  for (const literal of ["-0", "-0.0", "1e-400", "-1e-400"]) {
+    const classified = classifySiteToolResponse(
+      exact(`{"name":"measure","arguments":{"n":${literal}}}`), p)
+    expect(classified.kind, literal).toBe("repair")
+    expect(classified.reason, literal).toBe("malformed-envelope")
+  }
+  // Ordinary values still round-trip, and the loop hash keeps -0 apart.
+  expect(classifySiteToolResponse(
+    exact('{"name":"measure","arguments":{"n":1.50}}'), p).kind).toBe("tool-call")
+  expect(canonicalToolCallHash("measure", { n: -0 }))
+    .not.toBe(canonicalToolCallHash("measure", { n: 0 }))
+})
+
+test("marker text inside a JSON string argument is a candidate, not parallel", () => {
+  const p = policy()
+  const text = exact(JSON.stringify({ name: "write_file",
+    arguments: { path: "d.md", content: TOOL_CALL_CLOSE } }))
+  expect(classifySiteToolResponse(text, p).kind).toBe("tool-call")
+  const observed = observeAnswer(createAgentGuardState(), text, { policy: p })
+  expect(observed.decision.action).toBe("accept")
+  expect(observed.decision.kind).toBe("tool-call-candidate")
+})
+
+test("more pretend-done prose repairs; plans and questions stay text", () => {
+  const p = policy()
+  for (const text of [
+    "I took care of it.",
+    "All done!",
+    "Task complete.",
+    "It's done.",
+    "Package installed.",
+    "I'm running the tests.",
+    "We're editing the file.",
+    "Running tests...",
+    "- Edited src/app.js\n- Ran the tests",
+    "I edited the file, but I will verify it next.",
+    "I will verify it, and I edited the file."
+  ]) {
+    expect(detectProseActionClaim(text, { policy: p, toolCallsCompleted: 0 }).kind, text)
+      .toBe("repair")
+    expect(observeAnswer(createAgentGuardState(), text, { policy: p }).decision.action, text)
+      .toBe("repair")
+  }
+  for (const text of [
+    "I will edit the file, then run the tests.",
+    "If I edited the file, tests pass.",
+    "Running tests is how we verify a change.",
+    "Should I edit the file?",
+    "I have not edited the file, but I will."
+  ]) expect(detectProseActionClaim(text, { policy: p, toolCallsCompleted: 0 }).kind, text)
+    .toBe("text")
+})
+
+test("Persian perfect-tense claims repair; Persian questions stay text", () => {
+  const p = policy()
+  const editedPerfect = "\u0641\u0627\u06cc\u0644 \u0631\u0627 \u0648\u06cc\u0631\u0627\u06cc\u0634 \u06a9\u0631\u062f\u0647\u200c\u0627\u0645."
+  const donePerfect = "\u0627\u0646\u062c\u0627\u0645 \u062f\u0627\u062f\u0647\u200c\u0627\u0645."
+  const madePerfect = "\u0641\u0627\u06cc\u0644 \u0631\u0627 \u0633\u0627\u062e\u062a\u0647\u200c\u0627\u0645."
+  const editingNow = "\u062f\u0627\u0631\u0645 \u0641\u0627\u06cc\u0644 \u0631\u0627 \u0648\u06cc\u0631\u0627\u06cc\u0634 \u0645\u06cc\u200c\u06a9\u0646\u0645."
+  for (const text of [editedPerfect, donePerfect, madePerfect, editingNow]) {
+    const found = detectProseActionClaim(text, { policy: p, toolCallsCompleted: 0 })
+    expect(found.kind, text).toBe("repair")
+    expect(found.claims.some((claim) => claim.language === "fa"), text).toBe(true)
+  }
+  const question = "\u0641\u0627\u06cc\u0644 \u0631\u0627 \u0648\u06cc\u0631\u0627\u06cc\u0634 \u06a9\u0631\u062f\u0645\u061f"
+  expect(detectProseActionClaim(question, { policy: p, toolCallsCompleted: 0 }).kind)
+    .toBe("text")
+})
+
+test("non-identifier required fields ride the index, reminder, example and template", () => {
+  const p = normalizeToolRequest({ tools: [{ type: "function", function: {
+    name: "read_file", description: "READ-DESC",
+    parameters: { type: "object",
+      properties: {
+        "file path": { type: "string" }, "a.b": { type: "number" },
+        count: { type: "integer" }, mode: { type: "string", enum: ["fast", "slow"] }
+      },
+      required: ["file path", "a.b", "count", "mode"],
+      additionalProperties: false } } }] })
+  const hash = toolPolicySchemaHash(p)
+  const reminder = toolCallInstructionsFor(p, { sentSchemaHash: hash }).instructions
+  expect(reminder).toContain('"file path"')
+  expect(reminder).toContain('"a.b"')
+  expect(reminder).not.toContain("READ-DESC")
+  const full = toolCallInstructionsFor(p, {}).instructions
+  const exampleLine = full.split("\n").find((line) => line.startsWith('{"name":"read_file"'))
+  const example = JSON.parse(exampleLine)
+  expect(Object.keys(example.arguments).sort())
+    .toEqual(["a.b", "count", "file path", "mode"])
+  expect(example.arguments.mode).toBe("fast")
+  expect(typeof example.arguments.count).toBe("number")
+  const bad = classifySiteToolResponse(exact('{"name":"read_file","arguments":{}}'), p)
+  expect(bad.reason).toBe("arguments-invalid")
+  const repair = toolCallRepairPrompt(bad, p, 1)
+  const templateLine = repair.split("\n").find((line) => line.startsWith('{"name":"read_file"'))
+  const template = JSON.parse(templateLine)
+  expect(Object.keys(template.arguments).sort())
+    .toEqual(["a.b", "count", "file path", "mode"])
+  expect(typeof template.arguments.count).toBe("number")
+  expect(typeof template.arguments["a.b"]).toBe("number")
+})
+
+test("guard schema-invalid repair can resend the one relevant schema", () => {
+  const p = policy()
+  const hash = toolPolicySchemaHash(p)
+  const observed = observeToolCall(createAgentGuardState(),
+    { name: "write_file", arguments: { path: "a", content: 42 } },
+    { policy: p, definition: tools[0], omitRepairFormatBlock: true })
+  expect(observed.decision.action).toBe("repair")
+  expect(observed.decision.reason).toBe("arguments-invalid")
+  const composed = observed.decision.repairPrompt
+    + toolCallInstructionsFor(p, { sentSchemaHash: hash, repair: observed.decision })
+      .instructions
+  expect(occurrences(composed, TOOL_CALL_OPEN)).toBe(1)
+  expect(occurrences(composed, "WRITE-DESC")).toBe(1)
+  expect(composed).not.toContain("SHELL-DESC")
+})
+
+test("additionalProperties agrees between shallow and deep validation", () => {
+  const p = normalizeToolRequest({ tools: [{ type: "function", function: {
+    name: "t", parameters: { type: "object",
+      properties: { a: { type: "string" } }, required: ["a", "a", "b"],
+      additionalProperties: false } } }] })
+  // "b" is required but not declared: additionalProperties:false still
+  // forbids it, so the bridge must repair, not dispatch.
+  const classified = classifySiteToolResponse(
+    exact('{"name":"t","arguments":{"a":"x","b":1}}'), p)
+  expect(classified.kind).toBe("repair")
+  expect(classified.reason).toBe("arguments-invalid")
+  // Duplicate required entries produce one issue, not two.
+  const missing = classifySiteToolResponse(exact('{"name":"t","arguments":{}}'), p)
+  expect(missing.issues.filter((issue) => issue === "missing:a").length).toBe(1)
+  // patternProperties can declare the extra name: neither layer may
+  // prove it additional (the deep layer escalates the keyword).
+  const patterned = normalizeToolRequest({ tools: [{ type: "function", function: {
+    name: "t", parameters: { type: "object",
+      properties: { a: { type: "string" } },
+      patternProperties: { "^x-": { type: "string" } },
+      required: ["a"], additionalProperties: false } } }] })
+  expect(classifySiteToolResponse(
+    exact('{"name":"t","arguments":{"a":"x","x-1":"y"}}'), patterned).kind)
+    .toBe("tool-call")
+  const observed = observeToolCall(createAgentGuardState(),
+    { name: "t", arguments: { a: "x", "x-1": "y" } },
+    { policy: patterned, definition: patterned.tools[0] })
+  expect(observed.decision.action).toBe("allow")
+  expect(observed.decision.escalations.length).toBeGreaterThan(0)
 })

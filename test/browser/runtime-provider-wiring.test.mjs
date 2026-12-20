@@ -145,7 +145,13 @@ test("provider models() never silent {}: coded throw + lastDiscoveryError surfac
 })
 
 test("catalogue cache key is profile+modelScopeKey with 10-minute TTL", async () => {
-  const runtime = new BrowserRuntime("arena")
+  // Complete fixture map: catalogueFor fail-closes on an unmapped
+  // site before cache/rediscovery, so cache TTL is proven on a
+  // mapped runtime (production Arena stays unmapped).
+  const runtime = new BrowserRuntime("arena", { selectors: {
+    composer: "#composer", send: "#send", newChat: "#new",
+    assistant: ".answer", busy: ".busy", modelSelect: "#model"
+  } })
   const profile = randomUUID()
   try {
     let now = 1_000_000
@@ -153,7 +159,7 @@ test("catalogue cache key is profile+modelScopeKey with 10-minute TTL", async ()
     const chatRow = { ...row(), id: "ui2-" + "a".repeat(32),
       scope: { site: "arena", mode: "chat", modality: "text", provider: null } }
     const codeRow = { ...row(), id: "ui2-" + "b".repeat(32),
-      scope: { site: "arena", mode: "code", modality: "text", provider: null } }
+      scope: { site: "arena", mode: "chat", modality: "code", provider: null } }
     const scoped = (r) => {
       const models = new Map([[r.id, r]])
       Object.defineProperty(models, "catalogue", { value: { complete: true, scope: r.scope } })
@@ -161,10 +167,15 @@ test("catalogue cache key is profile+modelScopeKey with 10-minute TTL", async ()
     }
     runtime.cacheCatalogue(profile, scoped(chatRow))
     runtime.cacheCatalogue(profile, scoped(codeRow))
-    expect(runtime.catalogues.size).toBe(2)
-    expect([...runtime.catalogues.keys()].every((k) => k.startsWith(profile + "\0scope2-"))).toBe(true)
+    // Catalogues are shared per site across runtime instances, so
+    // assert this profile's keys, never the shared map's total size.
+    const profileKeys = [...runtime.catalogues.keys()]
+      .filter((k) => k.startsWith(profile + "\0"))
+    expect(profileKeys).toHaveLength(2)
+    expect(profileKeys.every((k) => k.startsWith(profile + "\0scope2-"))).toBe(true)
+    expect(new Set(profileKeys).size).toBe(2)
     expect(runtime.cachedCatalogue(profile, { mode: "chat", modality: "text" })?.has(chatRow.id)).toBe(true)
-    expect(runtime.cachedCatalogue(profile, { mode: "code", modality: "text" })?.has(codeRow.id)).toBe(true)
+    expect(runtime.cachedCatalogue(profile, { mode: "chat", modality: "code" })?.has(codeRow.id)).toBe(true)
     now += 10 * 60_000 - 1
     expect(runtime.cachedCatalogue(profile, { mode: "chat", modality: "text" })).not.toBeNull()
     now += 2

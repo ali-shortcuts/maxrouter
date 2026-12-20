@@ -207,3 +207,36 @@ test("arbitrary navigationFailure text fails closed un-echoed; future pacing is 
     now, lastStallAt: now + 10 ** 12, consecutiveStalls: 99
   }).waitMs).toBe(120_000)
 })
+
+test("pageObservation with no selectors reports mapping-required instead of throwing", async () => {
+  const page = {
+    isClosed: () => false,
+    url: () => "https://duck.ai/",
+    evaluate: async () => false,
+    locator: () => {
+      const locator = {
+        filter: () => locator, count: async () => 0, first: () => locator,
+        isEditable: async () => false, evaluate: async () => null,
+        evaluateAll: async () => []
+      }
+      return locator
+    }
+  }
+  const observation = await pageObservation(page, siteById("duckai"), null)
+  expect(observation.mappingReady).toBe(false)
+  expect(assessPreflight(observation, expectation()).code)
+    .toBe("BROWSER_MAPPING_REQUIRED")
+})
+
+test("required auth with unknown login fails closed without requireKnownLogin", () => {
+  const verdict = assessPreflight(
+    healthy({ loginState: "unknown" }), expectation({ auth: "required" }))
+  expect(verdict.ok).toBe(false)
+  expect(verdict.code).toBe("BROWSER_PREFLIGHT_UNKNOWN")
+  expect(verdict.checks.find((check) => check.name === "login").status).toBe("fail")
+  // Guest-ok sites keep the unknown-login tolerance unless the caller
+  // explicitly requires known login.
+  expect(assessPreflight(healthy({ loginState: "unknown" }), expectation()).ok).toBe(true)
+  expect(assessPreflight(
+    healthy({ loginState: "unknown" }), expectation({ requireKnownLogin: true })).ok).toBe(false)
+})

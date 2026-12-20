@@ -171,6 +171,17 @@ export function internalPhaseFrom(value) {
     throw invalid("internalPhase.part exceeds internalPhase.partCount")
   if (["chunk-part", "chunk-final", "ack-repair"].includes(value.kind) && value.part === null)
     throw invalid("internalPhase chunk kinds require a part")
+  if (["chunk-part", "chunk-final", "ack-repair"].includes(value.kind)
+    && value.partCount === null)
+    throw invalid("internalPhase chunk kinds require a partCount")
+  // Coordinates must agree with the kind: a chunk-final stamp before
+  // the last part would let a landed partial-delivery answer be
+  // served as the host final after a restart, and a chunk-part stamp
+  // on the last part mislabels the final the other way.
+  if (value.kind === "chunk-final" && value.part !== value.partCount)
+    throw invalid("internalPhase chunk-final requires part === partCount")
+  if (value.kind === "chunk-part" && value.part >= value.partCount)
+    throw invalid("internalPhase chunk-part requires part < partCount")
   if (value.kind === "chunk-completion" && value.partCount === null)
     throw invalid("internalPhase chunk-completion requires a partCount")
   if (["host", "marker-repair", "guard-repair", "chunk-completion"].includes(value.kind)
@@ -467,6 +478,19 @@ function isEvictable(checkpoint) {
     || (checkpoint.phase === "ready" && !checkpoint.pendingToolCall && !checkpoint.stall
       && (!checkpoint.internalPhase || checkpoint.internalPhase.kind === "host"))
 }
+// A turn whose dispatch outcome is unrecorded must be reconciled
+// from tab evidence before any new dispatch, and its checkpoint is
+// evidence housekeeping must never erase: dispatch-pending is
+// stamped before submit (the submit may or may not have happened
+// after a restart), and a paused confirmed dispatch has no recorded
+// outcome yet.
+function requiresReconciliation(checkpoint) {
+  return checkpoint.phase === "dispatched-uncertain"
+    || checkpoint.phase === "dispatch-pending"
+    || checkpoint.stall?.dispatchState === "uncertain"
+    || (checkpoint.stall?.dispatchState === "dispatched"
+      && ["paused-challenge", "paused-login"].includes(checkpoint.phase))
+}
 function sequenceConflict(detail) {
   const error = checkpointError("BROWSER_CHECKPOINT_CONFLICT", detail)
   Object.defineProperty(error, "sequenceConflict", { value: true })
@@ -621,6 +645,12 @@ export class CheckpointStore {
     return this.#withLock(checkpoint.siteId, ".site.lock", async () => {
       await this.prune(checkpoint.siteId)
       let existing = await this.list(checkpoint.siteId)
+      // Create is exclusive: reusing a live checkpoint's ID must
+      // never overwrite it (resetting sequence/phase would launder
+      // an uncertain turn into a fresh dispatchable checkpoint).
+      if (existing.some((entry) => entry.checkpointId === checkpoint.checkpointId))
+        throw checkpointError("BROWSER_CHECKPOINT_CONFLICT",
+          "a checkpoint with this ID already exists; it was not overwritten")
       // A text-turn boundary leaves phase "ready", so ready
       // checkpoints accumulate for the whole TTL; without eviction
       // the bound bricks every new durable conversation. Evict just
@@ -869,6 +899,7 @@ export class CheckpointStore {
           expiresAt: checkpoint.expiresAt, expired: this.clock() >= checkpoint.expiresAt,
           parentCheckpointId: checkpoint.parentCheckpointId,
           internalKind: checkpoint.internalPhase?.kind ?? null,
+          requiresReconciliation: requiresReconciliation(checkpoint),
           evictable: isEvictable(checkpoint)
         })
       } catch (error) {
@@ -879,13 +910,16 @@ export class CheckpointStore {
     }
     return entries
   }
-  // Prune only expired checkpoints. Corrupt and uncertain files are
-  // evidence and are never deleted by housekeeping; terminal/clean-
-  // ready eviction happens only under capacity pressure in create.
+  // Prune only expired checkpoints. Corrupt files and checkpoints
+  // whose turn still requires reconciliation are evidence and are
+  // never deleted by housekeeping, even after expiry (expiry
+  // refuses resume; it does not erase the proof a turn may have
+  // landed — explicit deletion only). Terminal/clean-ready
+  // eviction happens only under capacity pressure in create.
   async prune(siteId) {
     let removed = 0
     for (const entry of await this.list(siteId)) {
-      if (entry.corrupt || !entry.expired) continue
+      if (entry.corrupt || !entry.expired || entry.requiresReconciliation) continue
       await this.remove(siteId, entry.checkpointId)
       removed++
     }
@@ -952,7 +986,9 @@ export function verifyResume(checkpoint, {
     // answer from a host final after a restart.
     internalPhase: checkpoint.internalPhase
       ? { ...checkpoint.internalPhase } : null,
-    requiresReconciliation: checkpoint.phase === "dispatched-uncertain"
-      || checkpoint.stall?.dispatchState === "uncertain"
+    // Exact history alone never proves a resend safe while the
+    // previous dispatch outcome is unrecorded (see
+    // requiresReconciliation above).
+    requiresReconciliation: requiresReconciliation(checkpoint)
   }
 }

@@ -799,11 +799,11 @@ test("wave2 identity: router labels are flagged, never claimed as named backends
     expect(verdict.orchestratorChosen).toBe(true)
     expect(verdict.backendModelKnown).toBe(false)
     // A router row still gets a scoped, selectable identity...
-    const identity = createModelIdentity({ site: "arena", mode: "Chat", value: label, name: label })
+    const identity = createModelIdentity({ site: "arena", mode: "Chat", modality: "Text", value: label, name: label })
     expect(identity.kind).toBe("router")
     // ...but claiming it as a named backend is refused.
     throwsCoded(() => createModelIdentity(
-      { site: "arena", mode: "Chat", value: label, name: label, kind: "named" }),
+      { site: "arena", mode: "Chat", modality: "Text", value: label, name: label, kind: "named" }),
       /^INVALID_MODEL_IDENTITY/)
   }
   for (const label of named) expect(classifyModelLabel(label).kind).toBe("named")

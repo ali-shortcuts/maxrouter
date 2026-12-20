@@ -128,8 +128,15 @@ export async function confirmationPage({ label, timeoutMs = 300_000, validate, i
           // connection. Report what the authenticated page shows; no
           // chat was sent and no model was claimed. A numeric result
           // here would be a defect, so it is refused the same way.
-          if (result && typeof result === "object") {
+          if (result && typeof result === "object" && result.observed) {
             recovery(res, 409, `BROWSER_MAPPING_REQUIRED: Cookie session established, but chat is unavailable until a reviewed chat map is configured. ${describeSessionObservation(result.observed)} No chat was sent. Keep the session open to inspect the site, or cancel; restart only after the map is implemented.`)
+            return
+          }
+          if (result && typeof result === "object") {
+            // No on-site page could be observed (off-site redirect or
+            // failed read): report that plainly instead of inventing
+            // absent controls or a generic not-ready.
+            recovery(res, 409, "BROWSER_MAPPING_REQUIRED: Cookie session established, but chat is unavailable until a reviewed chat map is configured. The authenticated page could not be observed on the site (it may have redirected to a login page), so no controls are reported. No chat was sent. Keep the session open to inspect the site, or cancel; restart only after the map is implemented.")
             return
           }
           recovery(res, 409, "BROWSER_MAPPING_REQUIRED: Cookie session established, but chat is unavailable until a reviewed chat map is configured. No chat was sent.")

@@ -272,3 +272,16 @@ test("arena router labels: MaxRouter and -max are orchestrator-chosen, never nam
   expect(verdict.answers.map((entry) => entry.pickerLabel.orchestratorChosen))
     .toEqual([true, true])
 })
+
+test("side-by-side: over-long model label is a fail-closed verdict, never a throw", () => {
+  const verdict = evaluateArenaSideBySideTurn({
+    voteRequirement: "not-required",
+    slots: [
+      { slot: "slot-a", modelLabel: "x".repeat(300), answer: "A", complete: true },
+      { slot: "slot-b", modelLabel: "fixture-model-b", answer: "B", complete: true }
+    ]
+  })
+  expect(verdict.usable).toBe(false)
+  expect(verdict.answers).toEqual([])
+  expect(verdict.reasons.join("\n")).toContain("exceeds the reviewed bound")
+})

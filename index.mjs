@@ -54,9 +54,16 @@ const CAPABILITY_SUFFIXES = [
   " · untested"
 ]
 const stripCapabilitySuffix = (name) => {
-  for (const suffix of CAPABILITY_SUFFIXES)
-    if (name.endsWith(suffix)) return name.slice(0, -suffix.length)
-  return name
+  // Repeatedly: a website-controlled catalogue name can stack our own
+  // suffix text ("… · tool marker proven (L4) · untested") to forge a
+  // claim inside the projected name; only the suffix added here, from
+  // validated evidence, may remain.
+  let stripped = name
+  for (;;) {
+    const suffix = CAPABILITY_SUFFIXES.find((candidate) => stripped.endsWith(candidate))
+    if (!suffix) return stripped
+    stripped = stripped.slice(0, -suffix.length)
+  }
 }
 
 // Capability label + tools boolean from strict tested flags only. A

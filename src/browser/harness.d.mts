@@ -14,6 +14,19 @@ export interface HarnessChat extends HarnessIdentity {
   toolChoice?: HarnessToolChoice;
   /** Accepted for host compatibility; calls are always sequential, one per turn. */
   parallelToolCalls?: boolean;
+  /** Routing hints only (Arena section/intent/explicit owner choice
+   * under `maxrouter`); validated at the dispatch boundary, unknown
+   * values fail closed. Bounded plain object. */
+  metadata?: Record<string, unknown>;
+}
+/** Arena routing decision at the dispatch boundary. A switch/fallback
+ * is announced here and happens only between turns; dispatchAllowed
+ * false means nothing was dispatched and no section/model substituted. */
+export interface HarnessArenaRouting {
+  action: "stay" | "switch" | "fail-closed";
+  code: string | null; targetSection: string | null;
+  dispatchAllowed: boolean; substitution: string;
+  announcement: string | null;
 }
 /**
  * The one tool bridge offered: sequential text markers, host executes.
@@ -35,6 +48,8 @@ export interface HarnessTested {
   continues: boolean; toolMarker: boolean; codingLoop: boolean;
   toolCallClaim: boolean; codingAgentClaim: boolean;
   repairAssisted: boolean; expiresAt: number | null;
+  /** Recorded L4 marker failure (only below L4); outranks opt-in. */
+  failed?: boolean;
 }
 export interface HarnessCapabilities {
   textOnly: true; nativeTools: false; nativeStreaming: false;
@@ -51,6 +66,7 @@ export interface HarnessDiscoveryError {
 export interface HarnessResult {
   text: string; conversationId: string; cached: boolean;
   toolCall?: HarnessToolCall;
+  arenaRouting?: HarnessArenaRouting;
   toolBridge: HarnessToolBridge; capabilities: HarnessCapabilities;
 }
 export type HarnessConnections = Partial<Record<SiteId, string>>;
@@ -194,7 +210,14 @@ export class BrowserHarness {
     mode?: string; modality?: string; provider?: string | null },
     signal?: AbortSignal): Promise<{
       site: SiteId;
-      models: Array<{ id: string; name: string; tested: HarnessTested }>;
+      models: Array<{ id: string; name: string; tested: HarnessTested;
+        modelTestFlags: HarnessTested; legacyId?: string;
+        /** Live config owner tool opt-in for this exact identity
+         *  (risk acceptance, labelled untested; never row-supplied,
+         *  never over L4 proof or a recorded marker failure). */
+        toolOptIn?: { modelId: string;
+          acknowledged: "enable tools (untested)";
+          issuedAt: number; expiresAt: number } }>;
       capabilities: HarnessCapabilities;
       lastDiscoveryError: null;
     }>;

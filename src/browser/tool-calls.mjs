@@ -238,6 +238,11 @@ function scanJsonText(raw) {
       if (!Number.isFinite(value)) return "non-finite-number"
       if (/^-?\d+$/.test(literal[0]) && Math.abs(value) > Number.MAX_SAFE_INTEGER)
         return "unsafe-integer"
+      // -0 re-serializes as 0 and a tiny literal underflows to 0:
+      // both silently rewrite the model's number, so refuse them
+      // like the other lossy forms instead of dispatching 0.
+      if (value === 0 && (/[1-9]/.test(literal[0]) || literal[0].startsWith("-")))
+        return "lossy-number"
     }
     return null
   }
@@ -337,19 +342,28 @@ export function normalizeToolRequest(request) {
 // right tool and its required fields first. Presentation only: parsing
 // and execution stay fail-closed on anything ambiguous.
 
+// Required field names ride the index/reminder/example/template.
+// Host schemas may require non-identifier names ("file path", "a.b");
+// dropping those teaches the model an incomplete call, so every
+// bounded name is kept and non-identifiers are JSON-quoted when
+// listed. Control characters and overlong names stay out (the full
+// schema still carries them verbatim).
 const requiredFieldNames = (tool) => {
   const required = tool?.function?.parameters?.required
   return Array.isArray(required)
-    ? required.filter((name) => typeof name === "string"
-      && /^[A-Za-z0-9_-]{1,64}$/.test(name)).slice(0, 32)
+    ? [...new Set(required.filter((name) => typeof name === "string"
+      && name.length >= 1 && name.length <= 128
+      && !/[\u0000-\u001f\u007f]/.test(name)))].slice(0, 32)
     : []
 }
+const formatRequiredField = (name) =>
+  /^[A-Za-z0-9_-]{1,64}$/.test(name) ? name : JSON.stringify(name)
 
 // One index line per tool: "- name (required: a, b)" or "- name".
 const toolIndexLines = (tools) => tools.map((tool) => {
   const required = requiredFieldNames(tool)
   return required.length
-    ? `- ${tool.function.name} (required: ${required.join(", ")})`
+    ? `- ${tool.function.name} (required: ${required.map(formatRequiredField).join(", ")})`
     : `- ${tool.function.name}`
 })
 
@@ -357,23 +371,36 @@ const toolIndexLines = (tools) => tools.map((tool) => {
 // declared type first, then by common field name. Example values are
 // never executed; the model must replace them with its own.
 function exampleValue(tool, field) {
-  const declared = tool.function.parameters?.properties?.[field]?.type
+  const schema = tool.function.parameters?.properties?.[field]
+  // A declared const/enum/default is a value the schema itself
+  // accepts; showing "example" for an enum field teaches a call the
+  // guard must repair. Bounded pure-JSON values only.
+  for (const candidate of [schema?.const, schema?.enum?.[0], schema?.default])
+    if (candidate !== undefined && safeJsonValue(candidate)
+      && utf8Size(JSON.stringify(candidate)) <= 256)
+      return JSON.parse(JSON.stringify(candidate))
+  const declared = Array.isArray(schema?.type)
+    ? schema.type.find((type) => type !== "null") : schema?.type
   if (declared === "number" || declared === "integer") return 1
   if (declared === "boolean") return true
   if (declared === "array") return []
   if (declared === "object") return {}
+  if (declared === "null") return null
   if (/path|file|dir/i.test(field)) return "README.md"
   if (/command|cmd|script/i.test(field)) return "ls"
   return "example"
 }
 
-// Few-shot example: prefer a read-like tool (the common first step),
-// else the first listed tool. Only its required fields are shown.
-function exampleToolCall(tools) {
-  const tool = tools.find((candidate) => /read/i.test(candidate.function.name))
+// Few-shot example: the forced tool when one is required (a weak
+// model copies the example name), else a read-like tool (the common
+// first step), else the first listed tool. Only its required fields
+// are shown.
+function exampleToolCall(tools, forcedName = null) {
+  const tool = tools.find((candidate) => candidate.function.name === forcedName)
+    || tools.find((candidate) => /read/i.test(candidate.function.name))
     || tools[0]
-  const args = {}
-  for (const field of requiredFieldNames(tool).slice(0, 16))
+  const args = Object.create(null)
+  for (const field of requiredFieldNames(tool))
     args[field] = exampleValue(tool, field)
   return JSON.stringify({ name: tool.function.name, arguments: args })
 }
@@ -395,7 +422,7 @@ export function toolCallInstructions(policy) {
     "4. Then stop and wait for its result. Read the result. Only then ask for the next tool, in a new answer.",
     "Example only (copy this shape, use your own tool and values):",
     TOOL_CALL_OPEN,
-    exampleToolCall(policy.tools),
+    exampleToolCall(policy.tools, policy.forcedName),
     TOOL_CALL_CLOSE,
     `Keep one call under ${MAX_TOOL_ARGUMENT_BYTES} bytes. For a very big file, write it in small parts, one call at a time.`,
     "The host runs the tool under its own permission and approval rules, then sends you the result. If the result says the tool failed, read the error and fix it. Do not say it worked.",
@@ -478,7 +505,7 @@ export function toolCallReminderInstructions(policy) {
   const describe = (tool) => {
     const required = requiredFieldNames(tool)
     return required.length
-      ? `${tool.function.name} (required: ${required.join(", ")})`
+      ? `${tool.function.name} (required: ${required.map(formatRequiredField).join(", ")})`
       : tool.function.name
   }
   return [
@@ -499,7 +526,12 @@ export function toolCallReminderInstructions(policy) {
 // The one tool whose schema a repair turn may resend, or null when no
 // single schema helps (unknown tool, marker drift, prose, ...).
 function repairSchemaToolName(policy, classified) {
-  if (!classified || classified.kind !== "repair") return null
+  // Both the bridge classification ({kind:"repair"}) and a guard
+  // decision ({action:"repair", reason:"arguments-invalid", toolName})
+  // name the one schema a repair turn may resend; the deep-schema
+  // guard path must not lose its schema block in composition.
+  if (!classified || (classified.kind !== "repair"
+    && classified.action !== "repair")) return null
   if (["arguments-invalid", "too-large"].includes(classified.reason))
     return typeof classified.toolName === "string" ? classified.toolName : null
   if (classified.reason === "forced-tool-mismatch")
@@ -579,12 +611,16 @@ function argumentIssues(definition, args) {
   const issues = []
   const properties = plainObject(parameters.properties) ? parameters.properties : {}
   if (Array.isArray(parameters.required))
-    for (const name of parameters.required)
+    for (const name of new Set(parameters.required))
       if (typeof name === "string" && !Object.hasOwn(args, name)) issues.push(`missing:${name}`)
-  if (parameters.additionalProperties === false)
+  // additionalProperties:false forbids every name not declared in
+  // properties, required or not (the deep guard validator agrees);
+  // patternProperties can declare extra names, so its presence makes
+  // the shallow layer unable to prove a name additional.
+  if (parameters.additionalProperties === false
+    && !plainObject(parameters.patternProperties))
     for (const name of Object.keys(args))
-      if (!Object.hasOwn(properties, name)
-        && !(Array.isArray(parameters.required) && parameters.required.includes(name)))
+      if (!Object.hasOwn(properties, name))
         issues.push(`unexpected:${/^[A-Za-z0-9_-]{1,64}$/.test(name) ? name : "(unnamed)"}`)
   const typeMatches = (type, value) => {
     switch (type) {
@@ -732,9 +768,17 @@ function editDistance(a, b, limit = 2) {
 
 const MARKER_NAMES = ["MAXROUTER_TOOL_CALL", "MULTIVERSE_TOOL_CALL"]
 // Bracketed marker-shaped tokens the near-marker regex does not cover:
-// typo'd names, padded/hyphenated/spaced separators, HTML-escaped
-// brackets. Exact markers are excluded by the caller.
-const BRACKETED_TOKEN = /(?:&lsqb;&lsqb;|&lsqb;|\[\[|\[)([ \t]*\/?[ \t]*)([A-Za-z][A-Za-z0-9 _-]{6,40}?)([ \t]*)(?:&rsqb;&rsqb;|&rsqb;|\]\]|\])/g
+// typo'd names, padded/hyphenated/spaced/dotted separators, soft
+// hyphens, HTML-escaped brackets (named, decimal and hex entities).
+// Exact markers are excluded by the caller.
+const OPEN_BRACKET = String.raw`(?:&(?:lsqb|lbrack);|&#0*91;|&#x0*5b;|\[)`
+const CLOSE_BRACKET = String.raw`(?:&(?:rsqb|rbrack);|&#0*93;|&#x0*5d;|\])`
+const BRACKETED_TOKEN = new RegExp(
+  `(?:${OPEN_BRACKET}${OPEN_BRACKET}|${OPEN_BRACKET})` +
+  String.raw`([\s\u00a0]*\/?[\s\u00a0]*)` +
+  String.raw`([A-Za-z][A-Za-z0-9 _\-.:\u00ad]{6,40}?)` +
+  String.raw`([\s\u00a0]*)` +
+  `(?:${CLOSE_BRACKET}${CLOSE_BRACKET}|${CLOSE_BRACKET})`, "gi")
 
 function bracketedTokenOccurrences(value, ranges) {
   const occurrences = []
@@ -742,16 +786,21 @@ function bracketedTokenOccurrences(value, ranges) {
     const text = match[0]
     if (ALL_MARKERS.includes(text)) continue
     const token = match[2]
-    const normalized = token.toUpperCase().replace(/[ _-]/g, "")
+    const normalized = token.toUpperCase().replace(/[ _\-.:\u00a0\u00ad]/g, "")
     const exactName = MARKER_NAMES.some(
       (name) => normalized === name.replace(/_/g, ""))
-    const typo = !exactName && MARKER_NAMES.some(
-      (name) => editDistance(normalized, name.replace(/_/g, "")) <= 2)
+    // Distance 3 on a long token is still recognizably the marker;
+    // classification is attempt-gated (a JSON body must follow), so
+    // discussed near-misses without a call body remain text.
+    const typo = !exactName && normalized.length >= 14 && MARKER_NAMES.some(
+      (name) => editDistance(normalized, name.replace(/_/g, ""), 3) <= 3)
     if (!exactName && !typo) continue
     const kinds = []
     if (typo) kinds.push("marker-typo")
     if (token.includes("-")) kinds.push("hyphenated-marker")
     if (token.includes(" ")) kinds.push("spaced-marker")
+    if (/[.:]/.test(token)) kinds.push("dotted-marker")
+    if (token.includes("\u00ad")) kinds.push("zero-width-inside-marker")
     if (match[1].replace("/", "").length || match[3].length) kinds.push("padded-marker")
     if (text.startsWith("&")) kinds.push("html-escaped-brackets")
     if (/[a-z]/.test(token)) kinds.push("lowercase-marker")
@@ -803,11 +852,13 @@ function findMarkerOccurrences(value) {
 // execute from inside the quote. Returns { inner, wrapper } or null.
 // Discussion with prose outside the wrapper is not whole-quoted.
 function wholeQuotedEnvelope(value) {
-  const fenced = /^(`{3,}|~{3,})[^\n]*\n([\s\S]*?)(?:\n?\1[ \t]*)?$/.exec(value)
-  if (fenced && !value.startsWith(fenced[1] + fenced[1]))
+  const fenced = /^ {0,3}(`{3,}|~{3,})[^\n]*\n([\s\S]*?)(?:\n {0,3}\1[ \t]*)?$/.exec(value)
+  if (fenced && !value.trimStart().startsWith(fenced[1] + fenced[1]))
     return { inner: fenced[2].trim(), wrapper: "fenced-envelope" }
-  const inline = /^`([^`]*)`$/s.exec(value)
-  if (inline) return { inner: inline[1].trim(), wrapper: "inline-code-envelope" }
+  // One, two or three backticks: a whole-answer code span is the
+  // same wrong wrapper whatever the run length.
+  const inline = /^(`{1,3})([^`]*)\1$/s.exec(value)
+  if (inline) return { inner: inline[2].trim(), wrapper: "inline-code-envelope" }
   // Blockquotes stay plain text even as a whole answer (quoted
   // markers are talked about, not issued); only code wrappers
   // (fence, inline code, indented code) are wrong-wrapper attempts.
@@ -836,6 +887,21 @@ function driftAttemptKinds(value) {
         ...innerNear.flatMap((occurrence) => occurrence.driftKinds)])]
   }
   const occurrences = findMarkerOccurrences(value)
+  // Slash on both markers: two exact closing markers around a JSON
+  // body, with no opening marker at all, is a drifted envelope.
+  const exactCloses = occurrences.filter((occurrence) =>
+    occurrence.exact && occurrence.closing && !occurrence.quoted)
+  if (exactCloses.length >= 2 && exactCloses[0].index === 0
+    && exactCloses.at(-1).end === value.length
+    && value.slice(exactCloses[0].end).includes("{"))
+    return ["missing-close-slash"]
+  // JSON body with only the closing marker: the opening marker was
+  // dropped. Prose discussion ending in a close marker (body does
+  // not start the answer) stays text.
+  if (exactCloses.length === 1 && exactCloses[0].end === value.length
+    && value.startsWith("{")
+    && !occurrences.some((occurrence) => occurrence.exact && !occurrence.closing))
+    return ["missing-open-marker"]
   const near = occurrences.filter((occurrence) => !occurrence.exact)
   if (!near.length) return null
   const unquotedNear = near.filter((occurrence) => !occurrence.quoted)
@@ -846,7 +912,14 @@ function driftAttemptKinds(value) {
   const wholeDriftedEnvelope = nearOpen?.index === 0
     && unquotedNear.some((occurrence) =>
       occurrence.closing && occurrence.end === value.length)
-  const attempt = wholeDriftedEnvelope
+  // Slash on both markers (or on neither) is still one whole
+  // envelope attempt around a JSON body, never a final answer.
+  const firstNear = unquotedNear[0]
+  const wholeEnvelopeAttempt = firstNear?.index === 0
+    && unquotedNear.length >= 2
+    && unquotedNear.at(-1).end === value.length
+    && value.slice(firstNear.end).includes("{")
+  const attempt = wholeDriftedEnvelope || wholeEnvelopeAttempt
     || (nearOpen !== undefined && value.slice(nearOpen.end).includes("{"))
     || (exactOpen !== undefined
       && unquotedNear.some((occurrence) =>
@@ -1100,9 +1173,13 @@ function repairTemplate(classified, policy) {
     ? policy.tools.find((candidate) => candidate.function.name === wanted)
     : null
   if (!tool) return '{"name":"EXACT_TOOL_NAME","arguments":{}}'
-  const args = {}
-  for (const field of requiredFieldNames(tool).slice(0, 16))
-    args[field] = `<${field}>`
+  const args = Object.create(null)
+  for (const field of requiredFieldNames(tool)) {
+    // A "<field>" string placeholder for a numeric/boolean/object
+    // field teaches the wrong type; those get a typed placeholder.
+    const placeholder = exampleValue(tool, field)
+    args[field] = typeof placeholder === "string" ? `<${field}>` : placeholder
+  }
   return JSON.stringify({ name: tool.function.name, arguments: args })
 }
 
@@ -1168,7 +1245,7 @@ export function toolCallRepairPrompt(classified, policy, attempt = 1, options = 
     lines.push(`Available tools: ${policy.tools.map((tool) => {
       const required = requiredFieldNames(tool)
       return required.length
-        ? `${tool.function.name} (required: ${required.join(", ")})`
+        ? `${tool.function.name} (required: ${required.map(formatRequiredField).join(", ")})`
         : tool.function.name
     }).join("; ")}`)
   if (options?.includeToolSchema === true) {

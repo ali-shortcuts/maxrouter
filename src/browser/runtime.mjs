@@ -1,6 +1,6 @@
 import { chromium } from "playwright-core"
 import { setTimeout as delay } from "node:timers/promises"
-import { siteById, selectorMap, requireChatMapping, manualGoogleStatus } from "./sites.mjs"
+import { siteById, selectorMap, requireChatMapping, manualGoogleStatus, isSitePage } from "./sites.mjs"
 import { navigateSite, navigationFailureCode, navigationFailureMessage, recordedNavigationFailure } from "./navigation.mjs"
 import { newProfileId, profilePath, validProfileId, removeProfile } from "./profiles.mjs"
 import { assertReady, freshChat, waitForIdle, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, observeAuthenticatedSession, describeSessionObservation, attachLayoutDiagnostics, attachSnifferDiagnostics, inspectTurnState, captchaError, hasVisibleChallenge, waitChallengeClear } from "./ui.mjs"
@@ -15,6 +15,7 @@ import { createAgentGuardState, snapshotGuardState, observeAnswer, observeToolCa
 import { CheckpointStore, verifyResume, historyHashOf, internalPhaseFrom, INTERNAL_RESUME_KINDS } from "./checkpoint.mjs"
 import { runPreflight, pageObservation, pacingDecision, preflightError } from "./preflight.mjs"
 import { pauseForChallenge, pauseForRelogin, reconcileAfterStall, applyOwnerChoice, stallError } from "./stall.mjs"
+import { routeArenaRequest } from "./arena-routing.mjs"
 import { createHash, randomUUID } from "node:crypto"
 
 import { validateOptions } from "./options.mjs"
@@ -423,6 +424,182 @@ export class BrowserRuntime {
     if (best) tracker.checkpointId = best.checkpointId
     return best
   }
+  // The one resume verdict for a durable checkpoint against the
+  // presented history. verdict.requiresReconciliation is the gate:
+  // dispatch-pending (stamped before submit, outcome unrecorded
+  // after a restart), dispatched-uncertain, and paused turns whose
+  // stall dispatchState is dispatched/uncertain must reconcile from
+  // tab evidence before any submit; exact history alone never proves
+  // a resend safe. Callers route on this, never on phase guesses.
+  checkpointVerdict(checkpoint, profile, identity, keys, messages) {
+    const tail = messages?.at(-1)
+    return verifyResume(checkpoint, {
+      siteId: this.site.id, profileId: profile, modelId: identity.model,
+      messageKeys: keys, tailRole: tail?.role ?? null,
+      tailToolCallId: tail?.tool_call_id ?? null
+    })
+  }
+  checkpointRequiresReconciliation(checkpoint, profile, identity, keys, messages) {
+    if (!checkpoint) return false
+    return this.checkpointVerdict(
+      checkpoint, profile, identity, keys, messages).requiresReconciliation
+  }
+  // Arena dispatch boundary: routeArenaRequest over real runtime
+  // state only. Mapped means a complete reviewed selector map
+  // (requireChatMapping) plus the sections evidenced by cached
+  // catalogue scopes for this profile; with no cached catalogue a
+  // complete map covers only the selectable Text/Code candidates,
+  // never Search/Auto/Agent/Side-by-Side. Locked comes from the
+  // cached catalogue rows, challenge from the live challenge gate /
+  // paused stall tracker. Production Arena has no reviewed map, so
+  // every section is unmapped and dispatch fails closed here, before
+  // any tab, catalogue or submit work. A section switch is decided
+  // only between turns and carries its announcement in the decision;
+  // the UI section switch itself stays with the reviewed map lane.
+  arenaRoutingDecision(profile, request, identity, toolPolicy) {
+    if (this.site.id !== "arena") return null
+    let mappingError = null
+    try { requireChatMapping(this.selectors) }
+    catch (error) { mappingError = error }
+    const sectionForScope = (scope) => {
+      const mode = String(scope?.mode ?? "").trim().toLowerCase()
+      const modality = String(scope?.modality ?? "").trim().toLowerCase()
+        .replace(/[\s_]+/g, "-")
+      if (mode === "agent") return "agent"
+      if (["side-by-side", "compare"].includes(mode)
+        || ["side-by-side", "compare"].includes(modality)) return "side-by-side"
+      if (["text", "code", "auto", "image", "video"].includes(modality))
+        return modality
+      if (["search", "web-search"].includes(modality)) return "search"
+      return null
+    }
+    this.pruneExpiredCatalogues()
+    const cachedSections = new Set(), lockedSections = new Set()
+    // Observed per-section picker labels from cached catalogues: the
+    // membership evidence routeArenaRequest requires before a named
+    // or router label may dispatch in a section.
+    const sectionLabels = {}
+    for (const cached of this.catalogues.values()) {
+      if (cached.profile !== profile) continue
+      const section = sectionForScope(cached.scope)
+      if (!section) continue
+      cachedSections.add(section)
+      const rows = [...cached.models.values()]
+      sectionLabels[section] = [...new Set([
+        ...(sectionLabels[section] ?? []),
+        ...rows.map((row) => row.name)
+          .filter((name) => typeof name === "string" && name)
+      ])]
+      if (rows.length && rows.every((row) =>
+        row.locked === true || row.disabled === true || row.upgrade === true))
+        lockedSections.add(section)
+    }
+    let row = null
+    try {
+      const catalogue = this.catalogueContaining(profile, identity.model)
+      row = catalogue ? this.resolveCatalogueModel(catalogue, identity.model) : null
+    } catch { row = null }
+    const modelLabel = typeof row?.name === "string" && row.name ? row.name : null
+    const lockedModelLabels = modelLabel
+      && (row.locked === true || row.disabled === true || row.upgrade === true)
+      ? [modelLabel] : []
+    const challenge = (this.challengeGates.get(profile)?.pages.size ?? 0) > 0
+      || [...this.stallTrackers.values()].some((tracker) =>
+        tracker.profile === profile && tracker.paused === "challenge")
+    const pool = this.pools.get(profile)
+    const entry = pool && identity.key
+      ? [...pool.entries.values()].find((candidate) =>
+          candidate.scope === `${identity.agent}\0${identity.key}`
+          || candidate.id === identity.key) ?? null
+      : null
+    const currentSection = typeof entry?.arenaSection === "string"
+      ? entry.arenaSection : null
+    // Explicit owner choice rides host metadata only, in one bounded
+    // shape; anything malformed fails closed as an invalid hint
+    // instead of being silently dropped or guessed.
+    const rawHints = request.metadata && typeof request.metadata === "object"
+      ? request.metadata.maxrouter ?? request.metadata.arena : null
+    const ownerRaw = rawHints && typeof rawHints === "object"
+      ? rawHints.arenaOwnerChoice ?? rawHints.arena_owner_choice : undefined
+    let ownerChoice = null
+    if (ownerRaw !== undefined) {
+      const valid = ownerRaw && typeof ownerRaw === "object"
+        && !Array.isArray(ownerRaw) && ownerRaw.explicit === true
+        && (ownerRaw.section === undefined
+          || (typeof ownerRaw.section === "string"
+            && ownerRaw.section.length <= 64))
+        && (ownerRaw.modelLabel === undefined
+          || (typeof ownerRaw.modelLabel === "string"
+            && ownerRaw.modelLabel.length <= 128))
+        && (ownerRaw.section !== undefined || ownerRaw.modelLabel !== undefined)
+      if (!valid) {
+        return Object.freeze({
+          action: "fail-closed", code: "INVALID_ARENA_ROUTING_HINT",
+          targetSection: currentSection, section: null, modelLabel,
+          modelKind: null, backendModelClaim: false, substitution: "none",
+          dispatchAllowed: false, announcement: null,
+          reason: "arenaOwnerChoice must be {section and/or modelLabel, explicit:true}",
+          identity: Object.freeze({ section: currentSection, scopeKey: null,
+            newScopeRequired: false, checkpointReusable: false })
+        })
+      }
+      ownerChoice = { explicit: true,
+        ...(ownerRaw.section !== undefined ? { section: ownerRaw.section } : {}),
+        ...(ownerRaw.modelLabel !== undefined
+          ? { modelLabel: ownerRaw.modelLabel } : {}) }
+    }
+    const tailText = [...request.messages].reverse()
+      .find((message) => message.role === "user")?.content
+    const decision = routeArenaRequest({
+      metadata: request.metadata,
+      ...(ownerChoice ? { ownerChoice } : {}),
+      ...(modelLabel ? { explicitModelLabel: modelLabel } : {}),
+      ...(toolPolicy?.enabled && toolPolicy.tools?.length
+        ? { tools: toolPolicy.tools } : {}),
+      // The text heuristic never hijacks a turn with a selected
+      // catalogue model: that selection already names its section.
+      ...(!modelLabel && typeof tailText === "string" && tailText
+        ? { text: tailText } : {}),
+      lockedModelLabels,
+      current: {
+        section: currentSection,
+        turnState: entry?.busy
+          ? (entry.submitted ? "generating" : "composing") : "between-turns",
+        conversationId: identity.key ?? null,
+        checkpointSection: currentSection
+      },
+      availability: {
+        mappedSections: mappingError ? []
+          : cachedSections.size ? [...cachedSections] : ["text", "code"],
+        lockedSections: [...lockedSections],
+        sectionLabels,
+        challenge
+      }
+    })
+    // A routed target that contradicts the selected catalogue row
+    // (owner label != selected label, or target section != the row's
+    // scoped section) would dispatch a different model/section than
+    // the decision announces: fail closed, never substitute. The
+    // announced Code->Text fallback is the one sanctioned crossing.
+    const rowSection = row ? sectionForScope(row.identity ?? row.scope) : null
+    const conflict = decision.dispatchAllowed && (
+      (ownerChoice?.modelLabel && modelLabel
+        && ownerChoice.modelLabel !== modelLabel)
+        ? "explicit owner model label does not match the selected catalogue model; select that label's model explicitly, nothing was substituted"
+        : (rowSection && decision.targetSection !== rowSection
+          && decision.substitution !== "announced-fallback")
+          ? `selected model is scoped to Arena section ${rowSection}, not ${decision.targetSection}; select a model from the target section explicitly, nothing was substituted`
+          : null)
+    if (conflict) {
+      return Object.freeze({ ...decision, action: "fail-closed",
+        code: "ARENA_ROUTING_HINT_CONFLICT", dispatchAllowed: false,
+        announcement: null, reason: conflict })
+    }
+    return mappingError && decision.code === "ARENA_SECTION_UNMAPPED"
+      ? Object.freeze({ ...decision,
+          mappingRequired: String(mappingError.message || "") })
+      : decision
+  }
   // Ensure a verified checkpoint exists before dispatch. An existing
   // checkpoint must verify exactly against the presented history
   // (verifyResume): mismatch fails closed with the precise code,
@@ -453,11 +630,8 @@ export class BrowserRuntime {
     }
     if (checkpoint?.phase === "completed") {
       if (internalResume && !stateMatches) {
-        const verdict = verifyResume(checkpoint, {
-          siteId: this.site.id, profileId: profile, modelId: identity.model,
-          messageKeys: keys, tailRole: messages.at(-1)?.role ?? null,
-          tailToolCallId: messages.at(-1)?.tool_call_id ?? null
-        })
+        const verdict = this.checkpointVerdict(
+          checkpoint, profile, identity, keys, messages)
         if (["exact", "expected"].includes(verdict.historyState)) refuseInternal()
       }
       tracker.parentCheckpointId = checkpoint.checkpointId
@@ -469,15 +643,21 @@ export class BrowserRuntime {
         "BROWSER_CHECKPOINT_TERMINAL: this task was explicitly switched to another site/model; continue it there or start a new conversation"),
         checkpoint)
     }
+    // The verdict travels with the tracker/entry so the restart path
+    // routes on requiresReconciliation itself: dispatch-pending and
+    // paused-dispatched checkpoints reconcile from tab evidence
+    // before submit and are never superseded or resent as fresh.
+    tracker.requiresReconciliation = false
+    if (entry) entry.checkpointRequiresReconciliation = false
     if (checkpoint) {
-      const tail = messages.at(-1)
-      const verdict = verifyResume(checkpoint, {
-        siteId: this.site.id, profileId: profile, modelId: identity.model,
-        messageKeys: keys, tailRole: tail?.role ?? null,
-        tailToolCallId: tail?.tool_call_id ?? null
-      })
+      const verdict = this.checkpointVerdict(
+        checkpoint, profile, identity, keys, messages)
+      tracker.requiresReconciliation = verdict.requiresReconciliation
+      if (entry) entry.checkpointRequiresReconciliation =
+        verdict.requiresReconciliation
       if (!verdict.ok) {
         const supersedable = identity.freshStart
+          && !verdict.requiresReconciliation
           && ["preflight", "ready", "awaiting-tool-result", "failed-resumable"].includes(checkpoint.phase)
           && verdict.mismatches.every((code) =>
             code === "BROWSER_CHECKPOINT_HISTORY_MISMATCH"
@@ -490,12 +670,15 @@ export class BrowserRuntime {
         }
         tracker.parentCheckpointId = checkpoint.checkpointId
         tracker.checkpointId = null
+        tracker.requiresReconciliation = false
+        if (entry) entry.checkpointRequiresReconciliation = false
         checkpoint = null
       } else if (internalResume && !stateMatches
         && ["exact", "expected"].includes(verdict.historyState)
-        && checkpoint.phase !== "dispatched-uncertain"
-        && !(checkpoint.phase === "paused-challenge"
-          && checkpoint.stall?.dispatchState === "uncertain")) {
+        && !verdict.requiresReconciliation) {
+        // A reconciliation-bound internal turn proceeds to tab
+        // evidence instead: landed repair answers fail closed there,
+        // an exact draft proves not-dispatched, ambiguity refuses.
         refuseInternal()
       }
     }
@@ -837,7 +1020,14 @@ export class BrowserRuntime {
         ? "Duck.ai does not offer Continue with Google; use guest access or paste own site cookies instead"
         : this.site.id === "g4f"
           ? "G4F Chat does not offer Continue with Google; use guest access or paste own site cookies instead"
-          : "Google sign-in is not available in the reviewed website UI"
+          : this.site.id === "t3-chat"
+            ? "T3 Chat does not offer Continue with Google; use guest access or paste own site cookies instead"
+            : this.site.id === "infinall"
+              // not-observed, not a proven absence: a Google GSI iframe
+              // and text were seen, but no visibly rendered button a
+              // user could click; the missing chat map is separate.
+              ? "no visibly rendered Continue with Google button has been observed on Infinall; use browser sign-in or paste own site cookies instead, and chat stays disabled until a reviewed map exists (BROWSER_MAPPING_REQUIRED)"
+              : "Google sign-in is not available in the reviewed website UI"
       throw new Error(`BROWSER_GOOGLE_NOT_AVAILABLE: ${reason}. No fallback was started.`)
     }
     // Fail fast for the two auth paths when the chat map is missing.
@@ -907,7 +1097,7 @@ export class BrowserRuntime {
       validate: async () => {
         if (!context || finished || this.disposed) throw new Error("BROWSER_NOT_READY")
         for (const page of context.pages()) {
-          if (new URL(page.url()).origin !== new URL(this.site.url).origin) continue
+          if (!isSitePage(this.site, page.url())) continue
           // Cookie-first (round 3): while the chat map is missing, a
           // validated paste has established the authenticated session.
           // Observe which generic controls the live page shows so the
@@ -924,6 +1114,11 @@ export class BrowserRuntime {
             return models.size
           } catch {}
         }
+        // Cookie-first with no observable on-site page (redirect to a
+        // login/auth host, or observation failed): the missing map is
+        // still the precise known blocker, never a generic not-ready
+        // that invites repeating the paste to repair it.
+        if (mappingRequired) return { observed: null }
         throw new Error("BROWSER_NOT_READY")
       }
     })
@@ -991,7 +1186,7 @@ export class BrowserRuntime {
       }
       // Same validate/observe logic as the helper path's validate().
       for (const candidate of context.pages()) {
-        if (new URL(candidate.url()).origin !== new URL(this.site.url).origin) continue
+        if (!isSitePage(this.site, candidate.url())) continue
         if (mappingRequired) {
           try {
             const observed = await observeAuthenticatedSession(candidate)
@@ -1013,6 +1208,10 @@ export class BrowserRuntime {
         } catch {}
       }
       await cleanup()
+      // As in the helper path: an unobservable landing (off-site
+      // redirect) must not mask the known missing map.
+      if (mappingRequired)
+        return { type: "failed", error: "BROWSER_MAPPING_REQUIRED: Cookie session established, but chat is unavailable until a reviewed chat map is configured. The authenticated page could not be observed on the site (it may have redirected to a login page), so no controls are reported. No chat was sent." }
       throw new Error("BROWSER_NOT_READY")
     })()
     completed.catch(() => {})
@@ -1054,7 +1253,7 @@ export class BrowserRuntime {
         ...(mode === "cookies" ? { importCookies: createSiteCookieImporter(context, page, this.site) } : {}),
         validate: async () => {
           for (const candidate of context.pages()) {
-            if (new URL(this.site.url).origin !== new URL(candidate.url()).origin) continue
+            if (!isSitePage(this.site, candidate.url())) continue
             try {
               const models = await discoverModels(candidate, this.site, this.selectors)
               this.cataloguePages.set(profile, candidate)
@@ -1434,7 +1633,16 @@ export class BrowserRuntime {
       await new Promise((resolve) => setTimeout(resolve, 500))
     }
   }
-  async models(profile, signal) { return this.serial(profile, () => this.readModels(profile, signal), signal) }
+  async models(profile, signal) {
+    // An incomplete map fails before the serial lane, any browser
+    // launch or navigation: discovery must never mask the precise
+    // BROWSER_MAPPING_REQUIRED behind a launch/login/429 failure,
+    // and a catalogue tab must not be opened for a site that cannot
+    // confirm chat (G4F/AskAI/T3/Infinall partial or empty maps).
+    try { requireChatMapping(this.selectors) }
+    catch (error) { this.noteDiscoveryError(error); throw error }
+    return this.serial(profile, () => this.readModels(profile, signal), signal)
+  }
   // Catalogue for a chat turn: reuse a fresh (TTL-bounded) live
   // discovery instead of opening the model picker twice per probe.
   // Identity is still verified exactly by selectModel against the
@@ -1444,6 +1652,11 @@ export class BrowserRuntime {
   // cache, forces one fresh discovery; expired + rediscovery
   // failure is a coded error, never dispatch on a stale catalogue.
   async catalogueFor(profile, modelId, signal, { serialDiscovery = false } = {}) {
+    // A cached catalogue never resurrects an unmapped site: model
+    // selection/probe paths reach here without chatTurn's gate, and
+    // must refuse before reading the cache or touching a page.
+    try { requireChatMapping(this.selectors) }
+    catch (error) { this.noteDiscoveryError(error); throw error }
     const cached = this.catalogueContaining(profile, modelId)
     if (cached) return cached
     // Concurrent turns must not race discovery; a cache miss
@@ -1542,6 +1755,7 @@ export class BrowserRuntime {
   async readModels(profile, signal) {
     signal?.throwIfAborted()
     try {
+      requireChatMapping(this.selectors)
       const models = await this.discoverCatalogue(profile, signal)
       return this.cacheCatalogue(profile, models)
     } catch (error) {
@@ -1891,6 +2105,25 @@ export class BrowserRuntime {
     // still never replayed.
     identity.freshStart = !request.messages.some((message) => message.role === "assistant")
     if (identity.key !== null && !validConversationKey(identity.key) || identity.agent && !/^[a-f0-9]{64}$/.test(identity.agent)) throw new Error("BROWSER_INVALID_CONVERSATION")
+    // Arena dispatch boundary: routing decision over real mapped /
+    // locked / challenge state before any claim, catalogue or tab
+    // work. Fail-closed decisions dispatch nothing and carry the
+    // decision (announced switch/fallback rides allowed results).
+    const arenaRouting = this.arenaRoutingDecision(
+      profile, request, identity, toolPolicy)
+    if (arenaRouting && !arenaRouting.dispatchAllowed) {
+      const error = new Error(
+        `${arenaRouting.code}: ${arenaRouting.reason}`
+        + (arenaRouting.mappingRequired
+          ? `; ${arenaRouting.mappingRequired}` : "")
+        + "; nothing was dispatched")
+      Object.defineProperties(error, {
+        arenaRouting: { value: arenaRouting, configurable: true },
+        ...(arenaRouting.code === "BROWSER_CAPTCHA_REQUIRED"
+          ? { challengeWaiting: { value: true, configurable: true } } : {})
+      })
+      throw error
+    }
     requireChatMapping(this.selectors)
     // Scoped ui2- ids are canonical. A legacy ui- id migrates
     // exactly once through the live catalogue row whose value
@@ -2231,7 +2464,8 @@ export class BrowserRuntime {
               return { ...landed.result, conversationId: entry.id, cached: false,
                 dispatchCount: 0, completionStable: true, onlyNewTurnSent: true,
                 answerCountBefore: answersBefore,
-                answerCountAfter: entry.answers }
+                answerCountAfter: entry.answers,
+                ...(arenaRouting ? { arenaRouting } : {}) }
             // Internal answer landed: recorded + stashed; loop to
             // claim and resume the remaining internal queue.
             continue
@@ -2277,7 +2511,8 @@ export class BrowserRuntime {
         answerCountBefore: entry.answers, answerCountAfter: entry.answers,
         guardDecision: cachedDecision,
         guardEscalations: Array.isArray(cachedDecision?.escalations)
-          ? cachedDecision.escalations : [] }
+          ? cachedDecision.escalations : [],
+        ...(arenaRouting ? { arenaRouting } : {}) }
     }
     if (!found && handle.kind === "entry")
       found = { entry: handle.entry, toolResults: handle.toolResults ?? [] }
@@ -2287,6 +2522,8 @@ export class BrowserRuntime {
       let effectiveKeys = keys
       let compactionResult = null
       let entry = handle.entry
+      if (arenaRouting?.targetSection)
+        entry.arenaSection = arenaRouting.targetSection
       const answersBefore = entry.answers
       // F2/R7 bounds/compaction assessment. Summary shape/size, the
       // rollover plan and seed bounds were already validated before
@@ -2388,6 +2625,18 @@ export class BrowserRuntime {
           profile, identity, entry, effectiveKeys, effectiveMessages)
         holder.checkpointId = checkpoint.checkpointId
       }
+      // verdict.requiresReconciliation routes dispatch-pending and
+      // paused-dispatched checkpoints to tab-evidence reconciliation
+      // before any submit, on restart and in-process alike. The one
+      // exception is a live in-process internal state machine for
+      // this exact turn, which resumes its pending item itself
+      // (its uncertain case already reconciled in the claim loop).
+      const internalStateLive = !!(entry.toolTurnState
+        && sameKeys(entry.toolTurnState.keys, effectiveKeys)
+        && (entry.toolTurnState.pending || entry.toolTurnState.landedText))
+      const reconcileFirst = durable && checkpoint && !internalStateLive
+        && this.checkpointRequiresReconciliation(
+          checkpoint, profile, identity, effectiveKeys, effectiveMessages)
       let model, nextPrompt, available, delivery = null, deliveryContent = null
       let deliveryInstructions = ""
       entry.submitted = false
@@ -2409,11 +2658,10 @@ export class BrowserRuntime {
         if (!this.resolveCatalogueModel(available, identity.model))
           throw this.tagStall(new Error("BROWSER_MODEL_UNAVAILABLE"), checkpoint)
         // Own tab per conversation (F6); the anchor is sign-in/
-        // catalogue only, except restart-uncertain evidence below.
-        const restartEvidence = durable && checkpoint
-          && (checkpoint.phase === "dispatched-uncertain"
-            || checkpoint.phase === "paused-challenge"
-              && checkpoint.stall?.dispatchState === "uncertain")
+        // catalogue only, except reconciliation evidence below: a
+        // dispatch-pending / paused-dispatched turn's tab is read,
+        // never fresh-chatted away or resent.
+        const restartEvidence = reconcileFirst
         if (restartEvidence) {
           page = await this.connectedPage(profile, signal).catch(() => null)
           if (!page)
@@ -2443,14 +2691,16 @@ export class BrowserRuntime {
       try {
         signal?.throwIfAborted()
         // Host-restart rehydration of an uncertain turn: the durable
-        // checkpoint says a dispatch may have landed, so the tab is
-        // evidence. Never freshChat it away; reconcile first.
-        const restartUncertain = durable && handle.kind === "reservation" && checkpoint
-          && (checkpoint.phase === "dispatched-uncertain"
-            || checkpoint.phase === "paused-challenge"
-              && checkpoint.stall?.dispatchState === "uncertain")
+        // checkpoint verdict requires reconciliation (dispatch-
+        // pending, dispatched-uncertain, or paused-dispatched), so
+        // the tab is evidence. Never freshChat it away; reconcile
+        // first, and submit only on exact not-dispatched proof.
+        const restartUncertain = reconcileFirst
         if (restartUncertain) {
           browserStage = holder.stage = "reconcile-uncertain"
+          if (!available)
+            available = await this.catalogueFor(profile, identity.model,
+              signal, { serialDiscovery: true })
           model = this.resolveCatalogueModel(available, identity.model)
           if (!model) throw new Error("BROWSER_MODEL_UNAVAILABLE: refresh the model list")
           model = { ...model, labelUnique: [...available.values()].filter((m) => m.name === model.name).length === 1 }
@@ -2481,7 +2731,7 @@ export class BrowserRuntime {
             if (landed.resume)
               throw this.tagStall(new Error("BROWSER_TURN_UNCERTAIN"), landed.checkpoint)
             completedTurn = true
-            return { ...landed.result, conversationId: entry.id, cached: false, dispatchCount: 0, completionStable: true, onlyNewTurnSent: true, answerCountBefore: answersBefore, answerCountAfter: entry.answers }
+            return { ...landed.result, conversationId: entry.id, cached: false, dispatchCount: 0, completionStable: true, onlyNewTurnSent: true, answerCountBefore: answersBefore, answerCountAfter: entry.answers, ...(arenaRouting ? { arenaRouting } : {}) }
           }
           if (reconciled.outcome === "site-refused") {
             entry.submitted = false
@@ -2751,6 +3001,16 @@ export class BrowserRuntime {
         }
         if (durable) {
           checkpoint = await this.lookupCheckpoint(profile, identity)
+          // Never launder a reconciliation-bound checkpoint into
+          // ready at preflight: dispatch-pending / paused-dispatched
+          // state reaching submit without tab-evidence reconciliation
+          // is an uncertain turn, refused here rather than resent.
+          if (checkpoint && !internalStateLive
+            && this.checkpointRequiresReconciliation(checkpoint, profile,
+              identity, effectiveKeys, effectiveMessages))
+            throw this.tagStall(new Error(
+              "BROWSER_TURN_UNCERTAIN: the previous turn's dispatch outcome is unrecorded and was not reconciled from tab evidence; it will not be resent"),
+              checkpoint)
           if (["preflight", "paused-login", "failed-resumable", "paused-challenge"].includes(checkpoint.phase))
             checkpoint = await this.checkpointTransition(profile, identity, checkpoint, "ready",
               { stall: null, lastErrorCode: null })
@@ -3002,7 +3262,8 @@ export class BrowserRuntime {
           guardDecision: result.guardDecision ?? entry.guardDecision ?? null,
           guardEscalations: result.guardEscalations
             ?? result.guardDecision?.escalations ?? [],
-          ...(compactionResult ? { compaction: { record: compactionResult.record } } : {}) }
+          ...(compactionResult ? { compaction: { record: compactionResult.record } } : {}),
+          ...(arenaRouting ? { arenaRouting } : {}) }
       } catch (error) {
         if (error?.notDispatched && entry) entry.submitted = false
         await entry?.stallPersistPromise?.catch(() => {})
@@ -3767,8 +4028,12 @@ export class BrowserRuntime {
           part: null, final: true, kind: "guard-repair",
           // Guard guidance only (omitRepairFormatBlock in
           // observeGuardAnswer); instructions append format once.
+          // The guard decision is the repair classification: an
+          // arguments-invalid guard repair resends the one relevant
+          // schema with the reminder, exactly like a marker repair.
           prompt: guardDecision.repairPrompt
-            + "\n" + this.toolInstructionsFor(entry, toolPolicy)
+            + "\n" + this.toolInstructionsFor(entry, toolPolicy,
+              { repair: guardDecision })
         }
         await recordRepairBoundary("agent-guard-repair",
           stampFor(guardItem, guardItem.prompt + state.instructions))
@@ -3832,6 +4097,9 @@ export class BrowserRuntime {
     }
   }
   async sendTurn(page, options) {
+    // sendChat re-checks via assertReady, but refuse before reading
+    // the page at all on an incomplete map.
+    requireChatMapping(this.selectors)
     return sendChat(page, this.site, this.selectors, options)
   }
   // ---- Model-test probe adapter (model-tests.mjs probe shape) ----

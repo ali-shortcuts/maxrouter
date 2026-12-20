@@ -213,10 +213,47 @@ export async function pauseForChallenge({
   if (!store || !checkpoint) throw stallError("BROWSER_STALL_PAUSED_RESUMABLE", { detail: "a checkpoint store and checkpoint are required to pause safely" })
   if (typeof probeChallenge !== "function")
     throw stallError("BROWSER_STALL_PAUSED_RESUMABLE", { checkpointId: checkpoint.checkpointId, detail: "a read-only challenge probe is required" })
-  const boundedWait = Math.min(Math.max(0, waitMs), MAX_CHALLENGE_WAIT_MS)
-  const boundedPoll = Math.max(MIN_CHALLENGE_POLL_MS, pollMs)
-  const startedAt = clock()
-  const deadline = startedAt + boundedWait
+  // Non-finite caller values fall back to the bounded defaults: a
+  // NaN wait must not make the durable pause itself fail validation
+  // (NaN deadline) or wait unbounded-ly.
+  const boundedWait = Number.isFinite(waitMs)
+    ? Math.min(Math.max(0, waitMs), MAX_CHALLENGE_WAIT_MS)
+    : DEFAULT_CHALLENGE_WAIT_MS
+  const boundedPoll = Number.isFinite(pollMs)
+    ? Math.max(MIN_CHALLENGE_POLL_MS, pollMs) : 500
+  const rawStartedAt = clock()
+  const startedAt = Number.isFinite(rawStartedAt)
+    ? Math.floor(rawStartedAt) : Date.now()
+  const deadline = startedAt + Math.floor(boundedWait)
+  const now = () => {
+    const value = clock()
+    return Number.isFinite(value) ? value : Date.now()
+  }
+  // A wedged surface/notify/probe/sleep must never wedge the pause:
+  // each await races a real timer (capped, and never past the human
+  // deadline) plus the host abort. The checkpoint is already durable
+  // before any of these run, so abandoning a wedged call and ending
+  // resumable loses nothing. Abandoned promises keep a catch handler
+  // so a late rejection is never unhandled.
+  const boundedCall = (invoke, capMs, clampToDeadline = true) => new Promise((resolve) => {
+    let settled = false
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener?.("abort", onAbort)
+      resolve(result)
+    }
+    const onAbort = () => finish({ status: "aborted" })
+    const remaining = deadline - now()
+    const budget = Math.max(0, clampToDeadline ? Math.min(capMs, remaining) : capMs)
+    const timer = setTimeout(() => finish({ status: "timeout" }), budget)
+    if (signal?.aborted) { finish({ status: "aborted" }); return }
+    signal?.addEventListener?.("abort", onAbort, { once: true })
+    Promise.resolve().then(invoke).then(
+      (value) => finish({ status: "ok", value }),
+      (error) => finish({ status: "error", error }))
+  })
   // Uncertainty recorded on the checkpoint (or a bogus caller state)
   // can never be downgraded by this pause: clearance then returns to
   // dispatched-uncertain for reconciliation, never to a resend.
@@ -245,14 +282,15 @@ export async function pauseForChallenge({
   //    never navigate, never click, never touch the challenge.
   let surfaced = false
   if (page && !page.isClosed?.() && typeof page.bringToFront === "function") {
-    try { await page.bringToFront(); surfaced = true } catch { surfaced = false }
+    const result = await boundedCall(() => page.bringToFront(), 5_000)
+    surfaced = result.status === "ok"
   }
 
   // 3. Notify once, sanitized: IDs, codes and the owner action only.
   //    No URL, page text, prompt or transcript ever rides this.
   if (typeof notify === "function") {
-    try {
-      await notify(Object.freeze({
+    // A broken or wedged notification surface must not lose the pause.
+    await boundedCall(() => notify(Object.freeze({
         type: "challenge-paused",
         siteId: paused.siteId,
         modelId: paused.modelId,
@@ -265,19 +303,25 @@ export async function pauseForChallenge({
         action: "solve-in-browser",
         automaticRetry: false,
         message: "The website is showing a CAPTCHA/bot check. The agent is paused at a durable checkpoint; solve it yourself in the open plugin browser window and the task resumes exactly where it stopped. Nothing was resent or discarded."
-      }))
-    } catch { /* a broken notification surface must not lose the pause */ }
+      })), 5_000)
   }
 
   // 4. Wait for clearance: two consecutive clear reads, respectful
   //    polling, bounded human window, host abort stays resumable.
+  //    The iteration cap is a second bound: a sleep/clock pair that
+  //    never advances time cannot spin this loop forever.
   let clearReads = 0
-  for (;;) {
-    if (signal?.aborted)
+  const maxPollIterations = Math.ceil(boundedWait / boundedPoll) + 4
+  for (let iteration = 0; ; iteration++) {
+    if (signal?.aborted || iteration > maxPollIterations)
       throw stallError("BROWSER_STALL_PAUSED_RESUMABLE", { checkpointId: paused.checkpointId, challengeWaiting: true })
-    let present
-    try { present = await probeChallenge() }
-    catch { present = true } // unreadable probe: assume still challenged, keep waiting bounded-ly
+    // A wedged probe is unreadable health (still challenged), never
+    // clearance and never a hang: it is abandoned at its cap and the
+    // bounded window still ends resumable.
+    const probe = await boundedCall(() => probeChallenge(), 10_000)
+    if (probe.status === "aborted")
+      throw stallError("BROWSER_STALL_PAUSED_RESUMABLE", { checkpointId: paused.checkpointId, challengeWaiting: true })
+    const present = probe.status === "ok" ? probe.value : true
     // Only a literal false is a clear read. A non-boolean result
     // (null/undefined/0 from a wedged or reshaped probe) is
     // unreadable health, never clearance.
@@ -285,21 +329,35 @@ export async function pauseForChallenge({
       clearReads++
       if (clearReads >= 2) break
     } else clearReads = 0
-    if (clock() >= deadline)
+    if (now() >= deadline)
       throw stallError("BROWSER_STALL_PAUSED_RESUMABLE", { checkpointId: paused.checkpointId, challengeWaiting: true })
-    try { await sleep(Math.min(boundedPoll, Math.max(1, deadline - clock())), signal) }
-    catch {
+    const sleepMs = Math.min(boundedPoll, Math.max(1, deadline - now()))
+    const slept = await boundedCall(() => sleep(sleepMs, signal), sleepMs + 5_000, false)
+    if (slept.status !== "ok")
       throw stallError("BROWSER_STALL_PAUSED_RESUMABLE", { checkpointId: paused.checkpointId, challengeWaiting: true })
-    }
   }
 
   // 5. Exact resume: back to the phase the dispatch state dictates.
+  //    The store is authoritative over the pause-time copy: the wait
+  //    is long, and uncertainty (or a login pause, or a terminal
+  //    move) recorded by another writer mid-wait must never be
+  //    laundered into a dispatchable phase by clearance.
+  const currentAfterWait = await loadCurrentCheckpoint(store, paused)
+  dispatchState = mostSevereDispatchState(
+    dispatchState, checkpointDispatchState(paused),
+    checkpointDispatchState(currentAfterWait))
+  if (currentAfterWait.phase !== "paused-challenge"
+    && dispatchState !== "uncertain")
+    throw stallError("BROWSER_STALL_PAUSED_RESUMABLE", {
+      checkpointId: paused.checkpointId, challengeWaiting: true,
+      detail: "the checkpoint moved while waiting for clearance; it is preserved exactly as recorded and nothing was resent"
+    })
   const resumePhase = dispatchState === "uncertain" ? "dispatched-uncertain"
-    : paused.pendingToolCall ? "awaiting-tool-result" : "ready"
-  const resumed = await transitionViaLegalPath(store, paused, resumePhase, {
+    : currentAfterWait.pendingToolCall ? "awaiting-tool-result" : "ready"
+  const resumed = await transitionViaLegalPath(store, currentAfterWait, resumePhase, {
     stall: null, lastErrorCode: null
   })
-  return { cleared: true, waitedMs: clock() - startedAt, surfaced, checkpoint: resumed, resumePhase }
+  return { cleared: true, waitedMs: Math.max(0, now() - startedAt), surfaced, checkpoint: resumed, resumePhase }
 }
 
 // Reconcile a turn whose dispatch outcome is uncertain, from tab

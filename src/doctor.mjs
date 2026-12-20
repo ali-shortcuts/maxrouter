@@ -121,20 +121,28 @@ function readinessToken(value, max = 256) {
   return typeof value === "string" && value.length <= max
     && READINESS_TOKEN_RE.test(value) && !value.includes("://") ? value : null
 }
-function modelTestCommand({ site, model, auth, mode, modality, provider }, upTo) {
-  const args = { site, model, auth,
+function modelTestCommand({ site, accountId, model, auth, mode, modality, provider }, upTo) {
+  const args = { site, ...(accountId ? { account: accountId } : {}), model, auth,
     ...(mode ? { mode } : {}), ...(modality ? { modality } : {}),
     ...(provider ? { provider } : {}), upTo }
   return `maxrouter_model_test ${JSON.stringify(args)}`
 }
+// Stable machine account selector (never an email, cookie or profile
+// UUID). Omitted/null selects the default account (Account 1), which
+// keeps every pre-multi-account MCP command byte-compatible.
+const ACCOUNT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+function validAccountId(value) {
+  return typeof value === "string" && ACCOUNT_ID_RE.test(value)
+    && !value.includes("..") ? value : null
+}
 export function modelReadiness({
-  site, model = null, auth = null, mode = null, modality = null,
+  site, accountId = null, model = null, auth = null, mode = null, modality = null,
   provider = null, tested = null, mapping = null, toolOptIn = false,
   toolOptIns = [], now = Date.now()
 } = {}) {
   const siteId = readinessToken(site, 64) ?? "unknown"
   const identity = {
-    site: siteId, model: readinessToken(model),
+    site: siteId, accountId: validAccountId(accountId), model: readinessToken(model),
     auth: auth === "guest" || auth === "signed-in" ? auth : null,
     mode: readinessToken(mode, 64), modality: readinessToken(modality, 64),
     provider: readinessToken(provider, 128)
@@ -158,7 +166,10 @@ export function modelReadiness({
   // identity counts, and a recorded marker failure outranks it.
   const activeOptIn = identityExact && flags.failed !== true
     ? activeToolOptIn(toolOptIns, identity.model, now) : null
-  const optInEnabled = toolOptIn === true || activeOptIn !== null
+  // A recorded marker failure outranks the opt-in on every basis,
+  // including a caller-precomputed boolean.
+  const optInEnabled = flags.failed !== true
+    && (toolOptIn === true || activeOptIn !== null)
   // Config-example guidance only where the identity is a real scoped
   // ui2- id on a known site; anything else gets no invented example.
   let optInGuidance = null
@@ -207,9 +218,11 @@ export function modelReadiness({
       detail: "map is ready but no exact model identity (model + guest/signed-in) was supplied and no claim is read here, so no tier or tool_call claim is made; a host may still hold an L4 claim this view cannot see" }
     nextAction = { id: "discover-exact-model",
       summary: `Discover the exact selectable model ID for ${siteId}, then check its readiness with that identity`,
-      command: `maxrouter_models ${JSON.stringify({ site: siteId })}`,
-      steps: [`Call maxrouter_models {"site":"${siteId}"} on the connected profile and pick an exact listed model ID (never invent one)`,
-        `Call maxrouter_status with that model and auth ("guest" or "signed-in") to see its proven tier`,
+      command: `maxrouter_models ${JSON.stringify({ site: siteId,
+        ...(identity.accountId ? { account: identity.accountId } : {}) })}`,
+      steps: [`Call maxrouter_models ${JSON.stringify({ site: siteId,
+          ...(identity.accountId ? { account: identity.accountId } : {}) })} on the connected profile and pick an exact listed model ID (never invent one)`,
+        `Call maxrouter_status with ${identity.accountId ? `account "${identity.accountId}", ` : ""}that model and auth ("guest" or "signed-in") to see its proven tier`,
         "Follow the next action that status returns for that exact identity"] }
   } else if (level >= 4) {
     toolCall = { advertised: true, reason: "l4-proven",
@@ -274,11 +287,184 @@ export function formatReadiness(readiness) {
     ? `${readiness.site} ${readiness.model} (${readiness.auth ?? "auth unknown"})`
     : `${readiness.site} (no exact model identity)`
   return [
-    `readiness ${who}: tier ${readiness.tier.display}; map ${readiness.map.state}; `
+    `readiness ${who}: ${readiness.account ? `account ${readiness.account.label}; ` : ""}`
+      + `tier ${readiness.tier.display}; map ${readiness.map.state}; `
       + `tool_call: ${readiness.toolCall.advertised ? "advertised" : "not advertised"} (${readiness.toolCall.reason}) — ${readiness.toolCall.detail}`,
     `  next: ${readiness.nextAction.summary}`,
     ...(readiness.nextAction.command ? [`  command: ${readiness.nextAction.command}`] : [])
   ].join("\n")
+}
+
+// ---- Multi-account projection -------------------------------------------
+// One account = one isolated browser profile on one site. The label is
+// user-chosen display text only; the accountId is the stable machine
+// selector. Neither an email address nor a cookie value (nor the
+// profile UUID) is ever part of this projection: an email/cookie/URL-
+// shaped label is refused and falls back to "Account N" instead of
+// being echoed into doctor/status/host output. Account 1 is the
+// migrated pre-multi-account connection: it keeps the legacy provider
+// route and the omitted MCP `account` selector (see hostAccountNaming
+// and docs/ACCOUNTS.md). Tested claims are per account: callers must
+// pass only this account's flags; nothing is inherited across accounts.
+const ACCOUNT_STATES = ["connected", "not-connected", "needs-sign-in", "disabled", "unknown"]
+function accountIndex(value) {
+  return Number.isInteger(value) && value >= 1 && value <= 99 ? value : 1
+}
+export function sanitizeAccountLabel(label, index = 1) {
+  const fallback = `Account ${accountIndex(index)}`
+  if (typeof label !== "string" || /[\u0000-\u001f\u007f]/.test(label)) return fallback
+  const cleaned = label.trim().replace(/\s+/g, " ")
+  if (!cleaned || cleaned.length > 40
+    || /[@=;<>\\/"'`\u0000-\u001f\u007f]/.test(cleaned)
+    || cleaned.includes("://")) return fallback
+  return cleaned
+}
+function accountProjection(account = {}) {
+  // Accept the registry shape (id/slot/isActive) and the projection
+  // shape (accountId/index/active) interchangeably.
+  const index = accountIndex(account?.index ?? account?.slot)
+  const enabled = account?.enabled !== false
+  const state = !enabled ? "disabled"
+    : ACCOUNT_STATES.includes(account?.state) ? account.state : "unknown"
+  const active = typeof account?.isActive === "boolean" ? account.isActive
+    : typeof account?.active === "boolean" ? account.active : index === 1
+  return {
+    accountId: validAccountId(account?.accountId ?? account?.id),
+    label: sanitizeAccountLabel(account?.label, index),
+    index, slot: index, enabled, state, active,
+    // The omitted MCP `account` selector means the active account
+    // (the migrated Account 1 until another account is made active).
+    isDefault: active
+  }
+}
+/**
+ * Per-account readiness: modelReadiness for this account only, with the
+ * account label named and exactly one next step. A disabled,
+ * not-connected or needs-sign-in account advertises no tool_call and
+ * its next step is the account action, whatever tier/map state says.
+ * `state: "unknown"` (offline doctor) delegates without inventing a
+ * connection state.
+ */
+export function accountReadiness({ site, account = {}, ...rest } = {}) {
+  const projected = accountProjection(account)
+  const base = modelReadiness({ site,
+    accountId: projected.isDefault ? null : projected.accountId, ...rest })
+  const named = { ...base, account: projected }
+  const siteId = base.site
+  const label = projected.label
+  if (projected.state === "disabled") return { ...named,
+    toolCall: { advertised: false, reason: "account-disabled",
+      detail: `account ${label} is disabled on ${siteId}; its models are hidden from hosts and nothing is dispatched or discovered for it` },
+    nextAction: { id: "enable-account",
+      summary: `${label}: enable this account to use its ${siteId} models again`,
+      command: null,
+      steps: [`In your host, open MaxRouter · ${siteId} · ${label} and choose Enable ${label}`,
+        "Enabling keeps the existing sign-in; no new login or cookie entry is needed",
+        "Then refresh models and follow the readiness next step for the exact model"] } }
+  if (projected.state === "not-connected") return { ...named,
+    toolCall: { advertised: false, reason: "account-not-connected",
+      detail: `account ${label} has no connected ${siteId} profile yet, so no model or tool_call is advertised for it` },
+    nextAction: { id: "connect-account",
+      summary: `${label}: connect this account on ${siteId} before choosing a model`,
+      command: null,
+      steps: [`In your host, open MaxRouter · ${siteId} · ${label} and choose Connect website (guest where the site permits it, otherwise sign in yourself in the isolated browser window)`,
+        "Or choose Paste own-site cookies and use the masked prompt for this site only; never paste a cookie into chat, config or an issue",
+        "After connecting, refresh models and pick an exact listed model ID"] } }
+  if (projected.state === "needs-sign-in") return { ...named,
+    toolCall: { advertised: false, reason: "account-needs-sign-in",
+      detail: `account ${label} is no longer signed in on ${siteId}; no model or tool_call is advertised until you sign in again` },
+    nextAction: { id: "sign-in-account",
+      summary: `${label}: sign in again on ${siteId} in this account's isolated browser window`,
+      command: null,
+      steps: [`In your host, open MaxRouter · ${siteId} · ${label} and choose Connect website`,
+        "Complete the website's own sign-in yourself (including its Google button where offered); the plugin never asks for your password",
+        "Or choose Paste own-site cookies and use the masked prompt for this site only",
+        "After signing in, refresh models; other accounts are not affected"] } }
+  return { ...named,
+    nextAction: { ...base.nextAction,
+      summary: `${label}: ${base.nextAction.summary}` } }
+}
+/**
+ * Project every account of one site, in index order. Each account may
+ * carry its own model/auth/tested identity; the site map is shared.
+ * Duplicate or missing accountIds/indexes fail closed
+ * (BROWSER_ACCOUNT_INVALID) instead of merging two accounts.
+ */
+export function accountsReadiness({ site, accounts = [], ...shared } = {}) {
+  if (!Array.isArray(accounts)) throw new Error("BROWSER_ACCOUNT_INVALID")
+  const seenIds = new Set(), seenIndexes = new Set()
+  const entries = accounts.map((account) => {
+    const { model, auth, mode, modality, provider, tested, toolOptIn, ...identity } = account ?? {}
+    const projected = accountProjection(identity)
+    if (!projected.accountId || seenIds.has(projected.accountId)
+      || seenIndexes.has(projected.index))
+      throw new Error("BROWSER_ACCOUNT_INVALID")
+    seenIds.add(projected.accountId); seenIndexes.add(projected.index)
+    return { projected, account, identity: { model, auth, mode, modality, provider, tested, toolOptIn } }
+  })
+  return entries.sort((a, b) => a.projected.index - b.projected.index)
+    .map(({ account, identity }) => accountReadiness({ site, account, ...shared, ...identity }))
+}
+/**
+ * Host/MCP naming design (docs/ACCOUNTS.md): Account 1 keeps the
+ * pre-multi-account route `maxrouter-<site>` (legacy alias
+ * `multiverse-<site>`) and is selected in MCP by omitting `account`.
+ * Later accounts get `maxrouter-<site>--<accountId>` routes and are
+ * selected with `account: "<accountId>"` on the same MCP tools; there
+ * are no per-account tool names. Renaming changes only the display
+ * name, never the route or selector.
+ */
+export function hostAccountNaming({ site, siteLabel, account = {} } = {}) {
+  const projected = accountProjection(account)
+  const siteId = readinessToken(site, 64)
+  if (!siteId || (!projected.active && !projected.accountId)
+    || (projected.index !== 1 && !projected.accountId))
+    throw new Error("BROWSER_ACCOUNT_INVALID")
+  const name = sanitizeAccountLabel(siteLabel, 1) === "Account 1" && siteLabel !== "Account 1"
+    ? siteId : String(siteLabel).trim().replace(/\s+/g, " ").slice(0, 40)
+  // The legacy route stays with slot 1 (the migrated connection);
+  // the omitted MCP selector follows the active account instead.
+  return projected.index === 1
+    ? { providerRoute: `maxrouter-${siteId}`, legacyRoute: `multiverse-${siteId}`,
+        displayName: `MaxRouter · ${name} · ${projected.label}`,
+        mcpAccount: projected.active ? null : projected.accountId,
+        isDefault: projected.active }
+    : { providerRoute: `maxrouter-${siteId}--${projected.accountId}`, legacyRoute: null,
+        displayName: `MaxRouter · ${name} · ${projected.label}`,
+        mcpAccount: projected.active ? null : projected.accountId,
+        isDefault: projected.active }
+}
+/** Add/remove/rename/enable/disable UX copy, label-sanitized. */
+export function accountManagementCopy({ siteLabel = "this site", label, index = 1 } = {}) {
+  const name = sanitizeAccountLabel(label, index)
+  const site = String(siteLabel).trim().replace(/\s+/g, " ").slice(0, 40) || "this site"
+  return {
+    add: { title: `Add account on ${site}`,
+      detail: "The new account gets its own isolated browser profile on this site; "
+        + "existing accounts keep their sign-ins, models and conversations. "
+        + "Name it with a short label you recognise (for example Work or Personal); "
+        + "do not use an email address as the label. Connect it with Connect website "
+        + "(guest where permitted, otherwise sign in yourself) or Paste own-site cookies "
+        + "through the masked prompt." },
+    remove: { title: `Remove ${name}?`, confirm: `Remove ${name}`,
+      detail: `Removing ${name} disconnects it from ${site}. You choose explicitly whether its local `
+        + "isolated browser profile (including its saved sign-in on this machine) is deleted or kept; "
+        + "nothing is deleted without that choice. It does not delete your website account "
+        + "or your website history, and it does not affect your other accounts. "
+        + "The active account cannot be removed: make another account active first. "
+        + "Conversations using this account will stop working." },
+    rename: { title: `Rename ${name}`,
+      detail: "Renaming changes only the label shown in your host, doctor and status. "
+        + "The sign-in, models, conversations and account selector stay exactly as they are." },
+    disable: { title: `Disable ${name}?`, confirm: `Disable ${name}`,
+      detail: `Disabling ${name} hides its ${site} models from hosts and stops discovery and `
+        + "chat for this account. It keeps its sign-in and profile on this machine, "
+        + "so enabling it again needs no new login. Other accounts keep working." },
+    enable: { title: `Enable ${name}`,
+      detail: `Enabling ${name} shows its ${site} models again with its existing sign-in. `
+        + "Refresh models afterwards; if the website session has expired, status will "
+        + "name signing in again as the next step." }
+  }
 }
 
 // Offline diagnostics: never reads profile contents, sends
@@ -391,7 +577,10 @@ export async function runDoctor() {
     // authModes/guestEligible/manualGoogleStatus are read from the
     // mapping report, never from site.anonymous: an anonymous
     // landing page (AskAI) is not an observed guest chat.
-    sites.push({ id: site.id, url: site.url, readiness: modelReadiness({ site: site.id, mapping, toolOptIns: optionsValid ? options.toolOptIns ?? [] : [] }), authModes: [...mapping.authModes], manualGoogleStatus: mapping.manualGoogleStatus, guestEligible: mapping.guestEligible, maxConversations: optionsValid ? options.maxConversations ?? 8 : 8, conversationIdleMs: optionsValid ? options.conversationIdleMs ?? 1200000 : 1200000, optionsValid, mappingReady, mapping, executableFound, channel: optionsValid ? options.channel ?? null : null, liveChatVerified: false })
+    // Doctor is offline and reads no connections, so it names only the
+    // migrated default account (Account 1) with state "unknown"; the
+    // host/status projection lists every account with its real state.
+    sites.push({ id: site.id, url: site.url, readiness: accountReadiness({ site: site.id, account: { label: "Account 1", index: 1, enabled: true, state: "unknown" }, mapping, toolOptIns: optionsValid ? options.toolOptIns ?? [] : [] }), authModes: [...mapping.authModes], manualGoogleStatus: mapping.manualGoogleStatus, guestEligible: mapping.guestEligible, maxConversations: optionsValid ? options.maxConversations ?? 8 : 8, conversationIdleMs: optionsValid ? options.conversationIdleMs ?? 1200000 : 1200000, optionsValid, mappingReady, mapping, executableFound, channel: optionsValid ? options.channel ?? null : null, liveChatVerified: false })
     // Every failure is named in detail; no priority order may hide
     // a mapping failure behind an executable/picker failure.
     // pickerReady blocks ok separately from mappingReady: without

@@ -327,6 +327,11 @@ function accountingBail(messages, bounds, options) {
   check("transcript-bytes", bounds.maxTranscriptBytes, transcriptLowerBound, true)
   check("bridge-body-bytes", bounds.maxBridgeBodyBytes, bridgeBodyBytes, bodyEstimated)
   violations.push(...toolViolations)
+  // A lower-bound scan that proves no violation proves nothing
+  // about shape validity or exact size (raised bounds can make the
+  // ceilings trip while every bound holds): fall through to exact
+  // accounting instead of blessing an unvalidated history.
+  if (!violations.length) return null
   return {
     messageCount: messages.length,
     contentBytes: contentChars, contentChars,
@@ -563,8 +568,13 @@ export function planCompaction(messages, options = {}) {
     return { ...parts, summarizedKeysHash, summaryMessage, compactedMessages }
   }
 
+  // bodyBytes measures the presented (pre-compaction) body; charging
+  // it to the compacted history would refuse every plan whose
+  // presented body was over the bound. The compacted estimate is
+  // its own messages JSON plus any reserved non-message bytes.
+  const { bodyBytes: _presentedBodyBytes, ...afterOptions } = options
   let built = build(recentFrom)
-  let accountingAfter = accountBudget(built.compactedMessages, { ...options, exactAccounting: true })
+  let accountingAfter = accountBudget(built.compactedMessages, { ...afterOptions, exactAccounting: true })
   // Shrink the recent tail (never past the pending call, never
   // splitting a call/result pair, never below the minimum) until
   // the compacted history fits. System text and the summary are
@@ -578,7 +588,7 @@ export function planCompaction(messages, options = {}) {
       || pendingIndex !== null && next > pendingIndex) break
     recentFrom = next
     built = build(recentFrom)
-    accountingAfter = accountBudget(built.compactedMessages, { ...options, exactAccounting: true })
+    accountingAfter = accountBudget(built.compactedMessages, { ...afterOptions, exactAccounting: true })
   }
   if (!accountingAfter.withinBounds) {
     const first = accountingAfter.violations[0]
@@ -692,8 +702,14 @@ export function validateCompactionRecord(record) {
   intIn(record.after.messageCount, "after.messageCount", 1, 1_000_000)
   intIn(record.after.transcriptBytes, "after.transcriptBytes", 0, 1_000_000_000)
   if (!Array.isArray(record.kept.systemIndices) || record.kept.systemIndices.length > 512
-    || record.kept.systemIndices.some((i) => !Number.isInteger(i) || i < 0))
-    throw compactionError("BROWSER_COMPACTION_RECORD_INVALID", "kept.systemIndices must be bounded indices")
+    || record.kept.systemIndices.some((i, position) => !Number.isInteger(i) || i < 0
+      || i >= record.before.messageCount
+      || (position > 0 && i <= record.kept.systemIndices[position - 1])))
+    throw compactionError("BROWSER_COMPACTION_RECORD_INVALID", "kept.systemIndices must be bounded increasing indices")
+  if (record.summarized.firstIndex > record.summarized.lastIndex
+    || record.summarized.lastIndex >= record.before.messageCount
+    || record.kept.recentFromIndex > record.before.messageCount)
+    throw compactionError("BROWSER_COMPACTION_RECORD_INVALID", "record indices are outside the original history")
   if (!Array.isArray(record.after.messageKeys) || record.after.messageKeys.length > 512
     || record.after.messageKeys.some((key) => typeof key !== "string" || !HASH.test(key)))
     throw compactionError("BROWSER_COMPACTION_RECORD_INVALID", "after.messageKeys must be bounded sha256 hashes")
@@ -738,6 +754,16 @@ export function verifyCompaction({ originalMessages, compactedMessages, record, 
   if (originalKeys.length !== record.before.messageCount
     || historyHashOfKeys(originalKeys) !== record.before.historyHash)
     fail("the presented original history does not match the record history hash")
+  // System/developer text survives verbatim: the record must name
+  // exactly the original's system/developer indices, in order. A
+  // self-consistent record that folds one into the summarized range
+  // (integrity recomputed) is still a proof failure.
+  const originalSystemIndices = originalMessages
+    .map((message, i) => ["system", "developer"].includes(message.role) ? i : -1)
+    .filter((i) => i >= 0)
+  if (record.kept.systemIndices.length !== originalSystemIndices.length
+    || record.kept.systemIndices.some((index, i) => index !== originalSystemIndices[i]))
+    fail("the record does not preserve exactly the original system/developer messages")
   const systemSet = new Set(record.kept.systemIndices)
   const keptRecentIndices = originalMessages
     .map((_, i) => i)

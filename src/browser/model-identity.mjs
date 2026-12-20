@@ -44,24 +44,44 @@ const digestOf = (canonical) =>
 // --- Router / orchestrator-chosen labels ------------------------------------
 
 // A label is a router when it says so: the word "router", a camel-case
-// "...Router" suffix (MaxRouter), the exact "maxrouter" token, or an
-// explicit reviewed flag/kind on the row. Detection only ever adds an
+// "...Router" suffix (MaxRouter), the exact "maxrouter" token, an
+// Arena "-max" router-tier suffix (separator -, _ or space, so
+// kimi-...-max / model_max / "Model Max"), the exact Arena "Auto"
+// orchestrator label, or an explicit reviewed flag/kind on the row.
+// This is the ONE label classifier: sites.mjs classifyArenaPickerLabel
+// delegates here so a visible label can never be a router in one
+// module and a named model in another. Detection only ever adds an
 // honesty flag; it never removes a selectable row from a catalogue.
+// Only the label fields (name/label/value) are read: a
+// description/subtitle that merely mentions a router or a -max tier
+// never reclassifies a named model. The -max/Auto conventions are
+// Arena's: an explicit non-Arena site context disables them (another
+// site's "...-max" or "Auto" may be a named variant); a bare label
+// with no site context uses the Arena rule. backendModelKnown is
+// always false: a visible UI label, named or router, never proves a
+// backend model identity.
 const ROUTER_LABEL = /(?:\bmaxrouter\b|\brouters?\b)/i
 const ROUTER_SUFFIX = /[a-z]Router\b/
+const ARENA_MAX_SUFFIX = /[a-z0-9][\s_-]+max[)\].,;:]*$/i
+const ARENA_AUTO_LABEL = /^auto$/i
 export function classifyModelLabel(input) {
   const row = input && typeof input === "object" ? input : null
   const labels = row
     ? [row.name, row.label, row.value]
     : [input]
+  const siteContext = row ? (row.site ?? row.siteId) : null
+  const arenaRulesApply = typeof siteContext !== "string" ||
+    siteContext.trim().toLowerCase() === "arena"
   const flagged = row !== null && (row.router === true ||
     row.orchestratorChosen === true || row.kind === "router")
   const router = flagged || labels.some(
     (label) => typeof label === "string" &&
-      (ROUTER_LABEL.test(label.trim()) || ROUTER_SUFFIX.test(label.trim())))
+      (ROUTER_LABEL.test(label.trim()) || ROUTER_SUFFIX.test(label.trim()) ||
+        (arenaRulesApply && (ARENA_MAX_SUFFIX.test(label.trim()) ||
+          ARENA_AUTO_LABEL.test(label.trim())))))
   return Object.freeze(router
     ? { kind: "router", orchestratorChosen: true, backendModelKnown: false }
-    : { kind: "named", orchestratorChosen: false, backendModelKnown: true })
+    : { kind: "named", orchestratorChosen: false, backendModelKnown: false })
 }
 
 // Returns copies of catalogue rows annotated with kind /
@@ -130,6 +150,27 @@ function normalizeScope(input, { requireValue = true } = {}) {
   if (site === "arena" && mode === "battle")
     throw invalidIdentity("the Arena compare surface is Side-by-Side, not Battle")
   const modality = normalizeLabel(input.modality, "modality", 64)
+  if (site === "arena") {
+    // Arena identity scope is a closed taxonomy surface (sites.mjs),
+    // not free text: an unscoped or invented-section identity would
+    // collide with / impersonate a real section (the same label in
+    // Text and Code names two identities), so it must fail instead
+    // of minting. Only surfaces with an observed picker label get
+    // identities: Chat+Text, Chat+Code, Chat+Web Search and
+    // Side-by-Side+Text (per-slot provider). "Search" is a route
+    // name, not the Web Search modality, and is never aliased;
+    // Agent mode and the Auto modality are orchestrator-chosen with
+    // no individual picker, and Image/Video are outside this text
+    // bridge, so none of them mint a model identity. Identity is
+    // not dispatch: Chat+Web Search / Side-by-Side identities still
+    // fail the routing candidate gate.
+    const valid = (mode === "chat" &&
+        ["text", "code", "web search"].includes(modality)) ||
+      (mode === "side by side" && modality === "text")
+    if (!valid)
+      throw invalidIdentity("Arena identity requires an explicit taxonomy scope: "
+        + "Chat+Text, Chat+Code, Chat+Web Search or Side-by-Side+Text")
+  }
   const provider = normalizeProvider(pickField(input, "provider", "providerValue"))
   const value = requireValue
     ? normalizeValue(pickField(input, "value", "uiValue")) : null
@@ -137,7 +178,7 @@ function normalizeScope(input, { requireValue = true } = {}) {
   let kind = input.kind
   if (kind !== undefined && kind !== "router" && kind !== "named")
     throw invalidIdentity('kind must be "router" or "named"')
-  const detected = classifyModelLabel({ name, value, router: input.router,
+  const detected = classifyModelLabel({ site, name, value, router: input.router,
     orchestratorChosen: input.orchestratorChosen }).kind
   if (kind === "named" && detected === "router")
     throw invalidIdentity("a router label cannot be claimed as a named backend model")
@@ -372,7 +413,7 @@ export function assessCatalogueCompleteness(input) {
   const classified = rawRows.map((row) => ({ row, kind: classifyCatalogueRow(row, options) }))
   for (const { kind } of classified) counts[kind === "selectable" ? "selectable" : kind]++
   counts.rawRouters = rawRows.filter(
-    (row) => classifyModelLabel(row).kind === "router").length
+    (row) => classifyModelLabel({ site: input.site, ...row }).kind === "router").length
 
   const signature = (row) => JSON.stringify([row.value, rowName(row)])
   const selectable = classified.filter((entry) => entry.kind === "selectable")
@@ -395,9 +436,15 @@ export function assessCatalogueCompleteness(input) {
   if (counts.conflictingDuplicates)
     addReason("duplicate-value-conflict", counts.conflictingDuplicates)
   if (input.requireUniqueNames === true) {
+    // Text identity is the visible label, so uniqueness is judged on
+    // the folded label a host/agent actually sees: case variants,
+    // NFC/NFD spellings and zero-width/format characters must not
+    // evade the check by being byte-distinct but visually identical.
+    const foldName = (name) => name.normalize("NFC")
+      .replace(/[\u200b-\u200d\ufeff]/g, "").toLowerCase()
     const valuesByName = new Map()
     for (const { row } of selectable) {
-      const name = rowName(row)
+      const name = foldName(rowName(row))
       if (!valuesByName.has(name)) valuesByName.set(name, new Set())
       valuesByName.get(name).add(row.value)
     }
@@ -422,7 +469,7 @@ export function assessCatalogueCompleteness(input) {
   const routerIndexes = []
   let invalidParsed = 0, notInRaw = 0
   parsedRows.forEach((row, index) => {
-    if (classifyModelLabel(row).kind === "router") routerIndexes.push(index)
+    if (classifyModelLabel({ site: input.site, ...row }).kind === "router") routerIndexes.push(index)
     if (!row || typeof row !== "object") { invalidParsed++; return }
     let value = typeof row.value === "string" && row.value ? row.value : null
     if (value === null && rowName(row) !== null)

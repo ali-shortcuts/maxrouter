@@ -128,6 +128,8 @@ test("Arena inspector summarizes latest model labels per surface without merging
 test("Arena inspector supports explicit summary and clear commands", () => {
   expect(arenaInspectionCommand("summary")).toEqual({ action: "summary" })
   expect(arenaInspectionCommand("clear")).toEqual({ action: "clear" })
-  expect(arenaInspectionCommand("view agent")).toEqual({ action: "view", view: "agent" })
+  expect(arenaInspectionCommand("view side")).toEqual({ action: "view", view: "side" })
+  expect(arenaInspectionCommand("view agent")).toBeNull()
+  expect(arenaInspectionCommand("view image")).toBeNull()
   expect(arenaInspectionCommand("view all")).toBeNull()
 })

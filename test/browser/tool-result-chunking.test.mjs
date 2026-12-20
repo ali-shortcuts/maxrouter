@@ -392,3 +392,31 @@ test("chunk ack/missing markers: MAXROUTER primary, exact legacy dual-accepted",
     spill: { locator: "spill/MAXROUTER_TOOL_RESULT_ACK" }
   })).toThrow("BROWSER_TOOL_RESULT_SPILL_INVALID")
 })
+
+test("chunk splits never end on a ZWNJ join or split a regional-indicator flag pair", () => {
+  const options = { ...base, maxPromptBytes: 4_096 }
+  const budget = chunkToolResult("a".repeat(9_000), options).parts[0].byteLength
+  // ZWNJ (3 UTF-8 bytes) ending exactly at the payload budget: the
+  // part must back off instead of ending on the joiner, leaving the
+  // joined letter to start the next part.
+  const zwnjContent = "a".repeat(budget - 3) + "\u200c" + "b".repeat(6_000)
+  const zwnj = chunkToolResult(zwnjContent, options)
+  expect(zwnj.parts.map((part) => part.payload).join("")).toBe(zwnjContent)
+  for (const part of zwnj.parts) {
+    expect(part.payload.endsWith("\u200c")).toBe(false)
+    expect(part.payload.startsWith("\u200c")).toBe(false)
+  }
+  // Three regional indicators ending exactly at the budget: cutting
+  // after the third splits the second flag pair (3/1); the split
+  // must keep flag pairs whole (2/2).
+  const flagContent = "a".repeat(budget - 12)
+    + "\u{1F1E6}\u{1F1E7}\u{1F1E8}\u{1F1E9}" + "b".repeat(6_000)
+  const flags = chunkToolResult(flagContent, options)
+  expect(flags.parts.map((part) => part.payload).join("")).toBe(flagContent)
+  const indicatorCounts = flags.parts.map((part) =>
+    [...part.payload].filter((ch) => {
+      const cp = ch.codePointAt(0)
+      return cp >= 0x1f1e6 && cp <= 0x1f1ff
+    }).length)
+  expect(indicatorCounts.filter((count) => count > 0)).toEqual([2, 2])
+})

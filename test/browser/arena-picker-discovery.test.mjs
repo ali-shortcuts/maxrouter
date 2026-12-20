@@ -5,7 +5,8 @@
 import { test, expect } from "bun:test"
 import { siteById } from "../../src/browser/sites.mjs"
 import {
-  discoverUIModels, selectModel, probePickerWindow, collectPickerRows
+  discoverUIModels, selectModel, probePickerWindow, collectPickerRows,
+  clampPickerCollectBounds, PICKER_COLLECT_BOUNDS
 } from "../../src/browser/ui.mjs"
 
 const arena = siteById("arena")
@@ -569,4 +570,52 @@ test("probe reports filter presence for searchbox and textarea shapes", async ()
     expect(probe.filter.present).toBe(true)
     expect(probe.filter.prefilled).toBe(true)
   }
+})
+
+test("picker collection bounds are clamped: Infinity/NaN/negative cannot widen the search", async () => {
+  expect(clampPickerCollectBounds({
+    maxSteps: Infinity, maxMs: Infinity, settleMs: Infinity, stabilityMs: NaN
+  })).toEqual({
+    maxSteps: PICKER_COLLECT_BOUNDS.maxSteps,
+    maxMs: PICKER_COLLECT_BOUNDS.maxMs,
+    settleMs: PICKER_COLLECT_BOUNDS.settleMs,
+    stabilityMs: PICKER_COLLECT_BOUNDS.stabilityMs
+  })
+  expect(clampPickerCollectBounds({
+    maxSteps: -5, maxMs: NaN, settleMs: -1, stabilityMs: 10 ** 9
+  })).toEqual({
+    maxSteps: 0,
+    maxMs: PICKER_COLLECT_BOUNDS.maxMs,
+    settleMs: 0,
+    stabilityMs: 5_000
+  })
+  // A stuck virtualized window with unbounded caller bounds still
+  // terminates incomplete instead of scrolling forever.
+  const rows = arenaRows(32).map((entry, i) => ({ ...entry, setsize: 32, posinset: i + 1 }))
+  const fixture = pickerFixture({ rows, windowSize: 8, stuckRow: 16 })
+  await expect(collectPickerRows(fixture.page, fixture.selectors, {
+    maxSteps: Infinity, maxMs: Infinity, settleMs: 1, stabilityMs: NaN
+  })).rejects.toThrow("BROWSER_CATALOGUE_INCOMPLETE")
+})
+
+test("text-identity fast path refuses a locked/disabled selected row in an open menu", async () => {
+  for (const extra of [{ locked: true }, { disabled: true }, { badges: ["Upgrade to Pro"] }]) {
+    const fixture = pickerFixture({
+      attribute: "text", triggerLabel: "Locked Model",
+      rows: [row("Locked Model", "Locked Model", extra), row("Foo Model", "Foo Model")]
+    })
+    await expect(selectModel(fixture.page, fixture.selectors,
+      { value: "Locked Model", name: "Locked Model", fullName: "Locked Model" }, FAST))
+      .rejects.toThrow("BROWSER_MODEL_UNAVAILABLE")
+    expect(fixture.state.clicks).toEqual([])
+  }
+  // The same label on a selectable row in an open menu still passes
+  // without a click (trigger label is the selection proof).
+  const fixture = pickerFixture({
+    attribute: "text", triggerLabel: "Foo Model",
+    rows: [row("Foo Model", "Foo Model"), row("Bar Model", "Bar Model")]
+  })
+  await selectModel(fixture.page, fixture.selectors,
+    { value: "Foo Model", name: "Foo Model", fullName: "Foo Model" }, FAST)
+  expect(fixture.state.clicks).toEqual([])
 })

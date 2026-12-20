@@ -527,3 +527,48 @@ test("model-test claims survive export/seed, concurrent runs are refused, probe 
     expect(failing.exportModelTestClaims()).toEqual([])
   } finally { await failing.dispose() }
 })
+
+test("harness models forwards only the live exact-identity owner opt-in from config", async () => {
+  const previous = [process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR]
+  const root = await mkdtemp(join(tmpdir(), "maxrouter-harness-opt-in-"))
+  process.env.MAXROUTER_CONFIG_DIR = root
+  delete process.env.MULTIVERSE_CONFIG_DIR
+  const now = Date.now()
+  const optedId = `ui2-${"a".repeat(32)}`
+  const failedId = `ui2-${"b".repeat(32)}`
+  const optInFor = (modelId) => ({ modelId, acknowledged: "enable tools (untested)",
+    issuedAt: now - 1_000, expiresAt: now + 3_600_000 })
+  const failedFlags = { level: 3, listed: true, selectable: true, answers: true,
+    continues: true, toolMarker: false, codingLoop: false, toolCallClaim: false,
+    codingAgentClaim: false, repairAssisted: false, expiresAt: now + 3_600_000, failed: true }
+  const harness = new BrowserHarness({
+    connections: { duckai: newProfileId() }, now: () => now,
+    runtimeFactory: () => ({
+      models: async () => new Map([
+        [optedId, { id: optedId, name: "Opted" }],
+        [failedId, { id: failedId, name: "Failed", modelTestFlags: failedFlags }],
+        // A row-supplied opt-in is never forwarded: only config counts.
+        [`ui2-${"c".repeat(32)}`, { id: `ui2-${"c".repeat(32)}`, name: "Row forged",
+          toolOptIn: optInFor(`ui2-${"c".repeat(32)}`) }]
+      ]),
+      dispose: async () => {}
+    })
+  })
+  try {
+    await writeFile(join(root, "browser.json"), JSON.stringify({
+      sites: { duckai: { toolOptIns: [optInFor(optedId), optInFor(failedId)] } }
+    }))
+    const listed = await harness.models({ site: "duckai" })
+    expect(listed.models[0].toolOptIn).toEqual(optInFor(optedId))
+    // Marker failure outranks the opt-in; row-forged opt-ins are dropped.
+    expect(listed.models[1].toolOptIn).toBeUndefined()
+    expect(listed.models[2].toolOptIn).toBeUndefined()
+    expect(listed.models[0].tested.level).toBe(-1)
+  } finally {
+    await harness.dispose()
+    ;[process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR] = previous
+    if (previous[0] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    if (previous[1] === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
+    await rm(root, { recursive: true, force: true })
+  }
+})

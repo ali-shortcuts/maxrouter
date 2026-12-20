@@ -1,3 +1,5 @@
+import { classifyModelLabel } from "./model-identity.mjs"
+
 // This is a closed allowlist, not a configurable endpoint registry.
 // Conversation URLs are deliberately not defaults: never reopen somebody's old chat.
 const definitions = [
@@ -416,6 +418,15 @@ function validateSelectorFields(selectors) {
   }
   if (selectors.modelIdAttribute && selectors.modelIdAttribute !== "text" && !/^(?:data-[a-z0-9-]+|value|id)$/.test(selectors.modelIdAttribute)) throw new Error("INVALID_MODEL_ATTRIBUTE")
   if (selectors.modelSelect && PICKER_KEYS.some((key) => selectors[key])) throw new Error("INVALID_MODEL_PICKER: configure one model selection mechanism")
+  // One layer must not contradict itself on extraction mode: the
+  // merge below drops the opposite mode's fields only across layers
+  // (an override switching mode wholesale), so assistant plus turn
+  // fields in the SAME layer would silently discard reviewed fields
+  // (e.g. turnExclude metadata exclusion) instead of failing closed.
+  if (selectors.assistant && TURN_KEYS.some((key) => selectors[key]))
+    throw new Error("INVALID_TURN_MODE: assistant and turn-pair fields must not be combined")
+  if (selectors.turnMode === "assistant" && TURN_KEYS.some((key) => selectors[key]))
+    throw new Error("INVALID_TURN_MODE: turn fields require turnMode turn-pair")
 }
 // Turn extraction mode. Default "assistant": one selector matches each
 // completed answer element (every production map today). Opt-in
@@ -589,19 +600,21 @@ export function classifyArenaSurface(modeName, modalityName) {
     chatMapped: false, dispatch: "fail-closed", reason
   })
 }
-// Router labels: "MaxRouter" and any label ending in a "-max" suffix
-// (separator -, _ or space) are orchestrator-chosen router-tier labels
-// scoped to the Arena picker. They may be listed as visible labels and,
+// Router labels: "MaxRouter", any label ending in a "-max" suffix
+// (separator -, _ or space), router-word/camel-Router spellings and
+// the exact "Auto" label are orchestrator-chosen router labels scoped
+// to the Arena picker. They may be listed as visible labels and,
 // after signed-in selection proof, as selectable router rows — never as
 // a named backend model, a mode, or this plugin. Every Arena picker
 // label is a visible UI label only (backendModelClaim:false); anonymous
 // visibility never proves signed-in selectability for any label.
-const ARENA_ROUTER_LABEL = /(?:\bmaxrouter\b|[-_\s]max$)/i
+// Classification delegates to model-identity's classifyModelLabel:
+// one visible label has exactly one kind across modules.
 export function classifyArenaPickerLabel(label) {
   if (typeof label !== "string" || !label.trim() || label.trim().length > 256)
     throw new Error("INVALID_ARENA_PICKER_LABEL: a non-empty visible picker label is required")
   const trimmed = label.trim()
-  const router = ARENA_ROUTER_LABEL.test(trimmed)
+  const router = classifyModelLabel({ site: "arena", name: trimmed }).kind === "router"
   return Object.freeze({
     label: trimmed,
     kind: router ? "router" : "named-label",
@@ -670,10 +683,26 @@ export function evaluateArenaSideBySideTurn(observation = {}) {
     if (typeof slot.modelLabel !== "string" || !slot.modelLabel.trim()
       || slot.modelLabel.trim().toLowerCase() === "unknown")
       reasons.push(`${slot.slot}: model attribution unknown`)
+    else if (slot.modelLabel.trim().length > 256)
+      // An over-long label is malformed attribution evidence: fail
+      // closed with a verdict, never throw out of the evaluator.
+      reasons.push(`${slot.slot}: model label exceeds the reviewed bound`)
     if (typeof slot.answer !== "string" || !slot.answer.trim())
       reasons.push(`${slot.slot}: answer missing`)
     if (slot.complete !== true)
       reasons.push(`${slot.slot}: completion unproven`)
+  }
+  // Indistinguishable slots prove nothing: one duplicated DOM node
+  // rendered twice would carry the same label and the same answer in
+  // both slots. Same label with different answers, or different
+  // labels with the same answer, remain attributable per slot.
+  if (Array.isArray(slots) && slots.length === 2 && seen.size === 2) {
+    const [a, b] = slots
+    if (typeof a.modelLabel === "string" && typeof b.modelLabel === "string"
+        && typeof a.answer === "string" && typeof b.answer === "string"
+        && a.modelLabel.trim().toLowerCase() === b.modelLabel.trim().toLowerCase()
+        && a.answer.trim() === b.answer.trim() && a.answer.trim())
+      reasons.push("slots are indistinguishable: identical model label and answer in both slots")
   }
   if (!["unknown", "not-required", "required"].includes(observation.voteRequirement))
     reasons.push("vote requirement must be observed as required or not-required")

@@ -322,6 +322,7 @@ test("g4f zero-enabled-model catalogue fails closed; provider choices are never 
       filter: () => locator, count: async () => 1,
       isEditable: async () => true, isEnabled: async () => true,
       getAttribute: async () => null,
+      evaluate: async (fn, arg) => fn({ isContentEditable: false, value: "", innerText: "" }, arg),
       locator: (selector) => {
         queried.push(selector)
         return control({ evaluateAll: async (fn) => fn(options) })

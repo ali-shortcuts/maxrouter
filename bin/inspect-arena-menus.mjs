@@ -100,8 +100,12 @@ export function safeArenaLabel(value) {
   const normalized = normalizeArenaLabel(value)
   if (!normalized || normalized.length > 500) return null
   // Phone-like runs: at least seven digits, allowing +, spaces and ().-
-  // separators. Short model version digits (gpt-6, sonnet-5-5) never match.
-  const withoutPhones = normalized.replace(/\+?\d(?:[ ().-]*\d){6,}/g, "[redacted]")
+  // separators, standing alone (not glued to a letter/hyphen label).
+  // Date-suffixed model labels (claude-3-5-sonnet-20241022) and short
+  // version digits (gpt-6, sonnet-5-5) are preserved; a standalone
+  // phone number is still redacted.
+  const withoutPhones = normalized.replace(
+    /(?<![A-Za-z0-9_-])\+?\d(?:[ ().-]*\d){6,}(?![A-Za-z0-9_-])/g, "[redacted]")
   const tokens = withoutPhones.split(" ")
   return tokens
     .map((token, index) => safeArenaToken(token, tokens[index - 1]) ? "[redacted]" : token)
@@ -161,7 +165,8 @@ export function arenaMenuMetadata(containers) {
   const clean = (value) => {
     const text = normalize(value)
     if (!text || text.length > 500) return null
-    const withoutPhones = text.replace(/\+?\d(?:[ ().-]*\d){6,}/g, "[redacted]")
+    const withoutPhones = text.replace(
+      /(?<![A-Za-z0-9_-])\+?\d(?:[ ().-]*\d){6,}(?![A-Za-z0-9_-])/g, "[redacted]")
     const tokens = withoutPhones.split(" ")
     const redacted = tokens.map((token, index) => {
       if (index > 0 && tokens[index - 1].toLowerCase() === "bearer") return "[redacted]"
@@ -181,12 +186,51 @@ export function arenaMenuMetadata(containers) {
     const vocabulary = /\b(?:model|models|suggestion|suggestions|search|select|selection|choose|picker|mode|modality|chat|agent|direct|code|text|image|video|auto)\b|side-by-side/i
     return label && vocabulary.test(label) ? label : null
   }
-  const visible = (node) => !!node.getClientRects?.().length && node.getAttribute("aria-hidden") !== "true"
+  const styleOf = (node) => {
+    try {
+      if (typeof getComputedStyle === "function") return getComputedStyle(node)
+    } catch { /* fall through to inline style */ }
+    return node.style && typeof node.style === "object" ? node.style : null
+  }
+  const parentOf = (node) => node.parentElement ||
+    (node.parentNode && node.parentNode.nodeType === 1 ? node.parentNode : null) ||
+    node.getRootNode?.()?.host || null
+  // Visible means actually shown: layout rects plus no aria-hidden /
+  // hidden / inert ancestor, no display:none or opacity:0 anywhere up
+  // the chain, and the nearest explicit visibility value (a descendant
+  // may legitimately override an ancestor's visibility:hidden) is not
+  // hidden/collapse. Hidden menus are never exported.
+  const visible = (node) => {
+    if (!node.getClientRects?.().length) return false
+    let visibilityDecided = false
+    const seen = new Set()
+    for (let current = node; current && !seen.has(current); current = parentOf(current)) {
+      seen.add(current)
+      if (current.getAttribute?.("aria-hidden") === "true") return false
+      if (current.hidden === true || current.getAttribute?.("hidden") !== null &&
+        current.getAttribute?.("hidden") !== undefined) return false
+      if (current.inert === true || current.getAttribute?.("inert") !== null &&
+        current.getAttribute?.("inert") !== undefined) return false
+      const style = styleOf(current)
+      if (style) {
+        if (style.display === "none") return false
+        if (style.opacity !== undefined && style.opacity !== "" &&
+          Number(style.opacity) === 0) return false
+        if (style.contentVisibility === "hidden") return false
+        if (!visibilityDecided && style.visibility) {
+          if (style.visibility === "hidden" || style.visibility === "collapse") return false
+          visibilityDecided = true
+        }
+      }
+    }
+    return true
+  }
   const disabled = (node) => !!node.disabled || !!node.matches?.(":disabled") || node.getAttribute("aria-disabled") === "true"
   const containersOut = []
   for (const container of containers.slice(0, 40)) {
     if (!visible(container)) continue
-    const controls = [...container.querySelectorAll(optionSelector)].slice(0, 250)
+    const allControls = [...container.querySelectorAll(optionSelector)]
+    const controls = allControls.slice(0, 250)
     const raw = controls.filter(visible).map((node) => {
       const role = node.getAttribute("role")
       const aria = node.getAttribute("aria-label")
@@ -210,6 +254,12 @@ export function arenaMenuMetadata(containers) {
           ["true", "mixed"].includes(node.getAttribute("aria-pressed")),
         locked,
         upgrade,
+        setSize: Number.isInteger(Number(node.getAttribute("aria-setsize"))) &&
+          Number(node.getAttribute("aria-setsize")) > 0
+          ? Number(node.getAttribute("aria-setsize")) : null,
+        posInset: Number.isInteger(Number(node.getAttribute("aria-posinset"))) &&
+          Number(node.getAttribute("aria-posinset")) > 0
+          ? Number(node.getAttribute("aria-posinset")) : null,
         hasModelMarker: !!(node.getAttribute("data-model-id") || node.getAttribute("data-value"))
       }
     }).filter((row) => row.label)
@@ -226,16 +276,32 @@ export function arenaMenuMetadata(containers) {
       if (kind === "mode") return row.role === "option" || row.role === "menuitem" || row.role === "button"
       return row.role === "button" || row.role === "option" || row.role === "menuitem"
     })
-    const options = filtered.slice(0, 120).map(({ hasModelMarker: _marker, ...row }) => row)
+    const options = filtered.slice(0, 120)
+      .map(({ hasModelMarker: _marker, setSize: _set, posInset: _pos, ...row }) => row)
     if (!options.length) continue
+    // Virtualization evidence: aria-setsize / aria-rowcount declares
+    // the full catalogue size, and aria-posinset positions reveal
+    // windows that never rendered the head/tail. A rendered window
+    // smaller than the declared total is truncated, never complete.
+    const declaredTotals = filtered.map((row) => row.setSize).filter(Boolean)
+    const rowCount = Number(container.getAttribute("aria-rowcount"))
+    if (Number.isInteger(rowCount) && rowCount > 0) declaredTotals.push(rowCount)
+    const declaredTotal = declaredTotals.length ? Math.max(...declaredTotals) : null
+    const posInsets = filtered.map((row) => row.posInset).filter(Boolean)
+    const posInsetWindow = posInsets.length > 0 &&
+      (Math.min(...posInsets) > 1 || Math.max(...posInsets) > filtered.length ||
+        new Set(posInsets).size !== posInsets.length ||
+        Math.max(...posInsets) - Math.min(...posInsets) + 1 !== new Set(posInsets).size)
     containersOut.push({
       kind,
       role: ["dialog", "listbox", "menu"].includes(container.getAttribute("role")) ? container.getAttribute("role") : null,
       label: menuLabel(accessibleRaw),
-      optionCount: options.length,
-      // Truncated when rows were cut by either cap, so completeness coding
-      // never calls a partially seen model menu complete.
-      truncated: filtered.length > 120 || controls.length >= 250,
+      optionCount: declaredTotal ?? Math.max(options.length, filtered.length),
+      // Truncated when rows were cut by a cap or a virtualized window
+      // never rendered the declared catalogue. Exactly at a cap
+      // (250 controls / 120 options) is not truncation.
+      truncated: filtered.length > 120 || allControls.length > 250 ||
+        (declaredTotal !== null && declaredTotal > filtered.length) || posInsetWindow,
       options
     })
   }
@@ -244,7 +310,8 @@ export function arenaMenuMetadata(containers) {
 export function arenaViewForUrl(url) {
   let pathname
   try { pathname = new URL(url).pathname } catch { return "other" }
-  return Object.entries(ARENA_VIEWS).find(([, path]) => path === pathname)?.[0] ?? "other"
+  const normalized = pathname.replace(/\/+$/, "") || "/"
+  return Object.entries(ARENA_VIEWS).find(([, path]) => path === normalized)?.[0] ?? "other"
 }
 
 const ARENA_OPTION_ROLES = new Set(["option", "menuitem", "menuitemradio", "radio", "button"])
@@ -289,10 +356,14 @@ function sanitizeArenaMenus(menus, kind) {
   const counters = { redactedLabelCount: 0, droppedLabelCount: 0 }
   const matching = menus.filter((menu) => menu?.kind === kind)
   if (kind !== "model") {
+    const truncated = matching.some((menu) => menu.truncated === true ||
+      (Array.isArray(menu.options) && menu.options.length > 120) ||
+      (Number.isInteger(menu.optionCount) && Array.isArray(menu.options) &&
+        menu.optionCount > menu.options.length))
     const options = matching.flatMap((menu) =>
       (Array.isArray(menu.options) ? menu.options : []).slice(0, 120)
         .flatMap((option) => sanitizeArenaOption(option, counters) ?? []))
-    return matching.length ? { options, counters } : null
+    return matching.length ? { options, counters, truncated } : null
   }
   const pickers = matching.slice(0, 8).map((menu, index) => {
     const rawMenuLabel = typeof menu.label === "string" ? menu.label : null
@@ -300,33 +371,117 @@ function sanitizeArenaMenus(menus, kind) {
     if (rawMenuLabel && rawMenuLabel.trim() && (!label || label.includes("[redacted]"))) {
       counters.redactedLabelCount += 1
     }
-    const options = (Array.isArray(menu.options) ? menu.options : []).slice(0, 120)
+    const rawOptions = Array.isArray(menu.options) ? menu.options : []
+    const options = rawOptions.slice(0, 120)
       .flatMap((option) => sanitizeArenaOption(option, counters) ?? [])
-    const declared = Number.isInteger(menu.optionCount) ? menu.optionCount : options.length
+    const declared = Number.isInteger(menu.optionCount)
+      ? Math.min(Math.max(menu.optionCount, 0), 10000) : options.length
+    // A declared total beyond the captured rows is a virtualized
+    // window, however the snapshot labelled it: truncated, never
+    // complete. windowTruncated marks truncation with no declared
+    // total to reconcile a scroll union against.
+    const truncated = menu.truncated === true || rawOptions.length > 120 ||
+      declared > rawOptions.length || options.length < Math.min(rawOptions.length, 120)
     return {
       pickerIndex: index,
       label,
-      optionCount: Math.min(Math.max(declared, 0), 10000),
-      truncated: menu.truncated === true,
+      optionCount: declared,
+      declaredOptionCount: declared,
+      captureWindowCount: 1,
+      truncated,
+      windowTruncated: truncated && declared <= rawOptions.length,
       options
     }
   })
-  return matching.length ? { pickers, counters } : null
+  // Pickers beyond the reviewed cap are counted, never silently
+  // dropped: their presence keeps the surface partial.
+  return matching.length
+    ? { pickers, counters, droppedPickerCount: Math.max(0, matching.length - 8) }
+    : null
 }
 
+// Union two truncated scroll windows of the same picker (by index):
+// rows are deduplicated by label with the newest state winning, and
+// truncation clears only when a consistent declared total is fully
+// covered by the union. A later complete capture replaces instead
+// (see arenaModelInventory), so stale labels never survive it.
+function mergeModelBuckets(current, bucket, capturedAt) {
+  const pickers = current.pickers.map((picker) => ({ ...picker, options: [...picker.options] }))
+  for (const incoming of bucket.pickers) {
+    const existing = pickers[incoming.pickerIndex]
+    if (!existing) { pickers.push({ ...incoming, options: [...incoming.options] }); continue }
+    const byLabel = new Map(existing.options.map((option) => [option.label.toLowerCase(), option]))
+    for (const option of incoming.options) {
+      const key = option.label.toLowerCase()
+      if (byLabel.has(key)) Object.assign(byLabel.get(key), option)
+      else { byLabel.set(key, option); existing.options.push(option) }
+    }
+    const declaredConsistent = existing.declaredOptionCount > 0 &&
+      existing.declaredOptionCount === incoming.declaredOptionCount
+    existing.label = incoming.label ?? existing.label
+    existing.optionCount = Math.max(existing.optionCount, incoming.optionCount)
+    existing.declaredOptionCount = existing.optionCount
+    existing.captureWindowCount += incoming.captureWindowCount
+    existing.windowTruncated = existing.windowTruncated || incoming.windowTruncated
+    existing.truncated = existing.options.length < existing.declaredOptionCount ||
+      (existing.windowTruncated &&
+        !(declaredConsistent && existing.options.length >= existing.declaredOptionCount))
+  }
+  const droppedPickerCount = Math.max(
+    current.droppedPickerCount ?? 0, bucket.droppedPickerCount ?? 0)
+  if (droppedPickerCount > 0)
+    for (const picker of pickers) picker.truncated = true
+  return {
+    pickers,
+    droppedPickerCount,
+    counters: {
+      redactedLabelCount: current.counters.redactedLabelCount + bucket.counters.redactedLabelCount,
+      droppedLabelCount: current.counters.droppedLabelCount + bucket.counters.droppedLabelCount
+    },
+    capturedAt
+  }
+}
+
+const ARENA_EXPECTED_SELECTION = Object.freeze({
+  text: { mode: "chat", modality: "text" },
+  code: { mode: "chat", modality: "code" },
+  // Side-by-Side records the Mode/Modality actually shown; neither is
+  // assumed, but exactly one selected value on each axis is required.
+  side: { mode: null, modality: null }
+})
+const ARENA_MODE_PREFIXES = ["chat", "agent"]
+const ARENA_MODALITY_PREFIXES = ["web search", "text", "code", "auto", "image", "video"]
+function selectedAxisValue(choices, prefixes) {
+  const selected = choices.filter((choice) => choice.selected)
+  if (selected.length !== 1) return null
+  const label = selected[0].label.toLowerCase()
+  return prefixes.find((prefix) => label.startsWith(prefix)) ?? null
+}
 function surfaceCompleteness(view, result) {
   if (!result.captured) {
-    return { view, code: "ARENA_SURFACE_NOT_CAPTURED", complete: false, missing: [...ARENA_MENU_KINDS], truncated: false, ambiguous: false }
+    return { view, code: "ARENA_SURFACE_NOT_CAPTURED", complete: false, missing: [...ARENA_MENU_KINDS], truncated: false, ambiguous: false, mismatch: false, selectedMode: null, selectedModality: null, droppedModelPickerCount: 0 }
   }
   const missing = ARENA_MENU_KINDS.filter((kind) => !result.menuKindsObserved[kind])
-  const truncated = result.modelPickers.some((picker) => picker.truncated)
+  const droppedModelPickerCount = result.droppedModelPickerCount ?? 0
+  const truncated = result.modelPickers.some((picker) => picker.truncated) ||
+    droppedModelPickerCount > 0 || result.menuTruncated === true
   const ambiguous = result.counts.duplicateWithinPickerLabelCount > 0
     || result.modelPickers.some((picker) => picker.options.filter((option) => option.selected).length > 1)
+  // Identity is bound to the selected Mode/Modality actually shown:
+  // a Text capture with Agent/Code selected (or no unique selection)
+  // is a different surface, never a complete Text capture.
+  const selectedMode = selectedAxisValue(result.modeChoices, ARENA_MODE_PREFIXES)
+  const selectedModality = selectedAxisValue(result.modalityChoices, ARENA_MODALITY_PREFIXES)
+  const expected = ARENA_EXPECTED_SELECTION[view]
+  const mismatch = !missing.length && (!selectedMode || !selectedModality ||
+    (expected.mode !== null && selectedMode !== expected.mode) ||
+    (expected.modality !== null && selectedModality !== expected.modality))
   let code = "ARENA_SURFACE_COMPLETE"
   if (missing.length) code = "ARENA_SURFACE_PARTIAL_MISSING_MENUS"
   else if (truncated) code = "ARENA_SURFACE_PARTIAL_TRUNCATED_MODEL_MENU"
   else if (ambiguous) code = "ARENA_SURFACE_PARTIAL_AMBIGUOUS_MODEL_ROWS"
-  return { view, code, complete: code === "ARENA_SURFACE_COMPLETE", missing, truncated, ambiguous }
+  else if (mismatch) code = "ARENA_SURFACE_PARTIAL_MODE_MODALITY_MISMATCH"
+  return { view, code, complete: code === "ARENA_SURFACE_COMPLETE", missing, truncated, ambiguous, mismatch, selectedMode, selectedModality, droppedModelPickerCount }
 }
 
 function guidanceFromInventory(inventory) {
@@ -350,12 +505,19 @@ function guidanceFromInventory(inventory) {
     } else if (surface.truncated) {
       steps.push({
         code: "ARENA_GUIDE_SCROLL_MODEL_MENU_MANUALLY", view, menu: "model", command: `view ${view}`,
-        instruction: `The ${ARENA_VIEW_NAMES[view]} model menu was truncated. Scroll it yourself in the browser to reveal more rows, then capture again; do not select a model.`
+        instruction: `The ${ARENA_VIEW_NAMES[view]} model menu was truncated. Scroll it yourself in the browser to reveal more rows, then capture again; scroll windows are unioned until the declared total is covered. Do not select a model.`
       })
     } else if (surface.ambiguous) {
       steps.push({
         code: "ARENA_GUIDE_REVIEW_AMBIGUOUS_ROWS", view, menu: "model", command: `view ${view}`,
         instruction: `The ${ARENA_VIEW_NAMES[view]} model menu had duplicate labels inside one picker or multiple selected rows. Recapture with exactly one model menu open; duplicates across the two Side-by-Side pickers are expected.`
+      })
+    } else if (surface.mismatch) {
+      steps.push({
+        code: "ARENA_GUIDE_SET_MODE_MODALITY", view, menu: "mode", command: `view ${view}`,
+        instruction: view === "side"
+          ? `The Side-by-Side capture does not show exactly one selected Mode and one selected Modality. Record the Mode/Modality actually shown, open each menu yourself, and capture again; do not assume Chat + Text.`
+          : `The ${ARENA_VIEW_NAMES[view]} capture does not show Chat mode with ${ARENA_VIEW_NAMES[view]} modality selected. Set Mode Chat and Modality ${ARENA_VIEW_NAMES[view]} yourself in the browser, then capture the menus again; do not select a model.`
       })
     }
   }
@@ -380,9 +542,10 @@ export function arenaCaptureGuidance(snapshots) {
  * Build the structured, redacted summary from manually opened, visible Arena
  * menus. The latest capture per view AND per menu kind contributes, so the
  * owner may capture Mode, Modality and Model menus one at a time without a
- * later capture erasing an earlier menu; a newer model capture still replaces
- * the older model catalogue instead of merging stale labels. Older captures
- * remain in history only.
+ * later capture erasing an earlier menu. Truncated model captures are
+ * scroll windows and are unioned per picker until their declared total
+ * is covered; a newer complete model capture replaces the union instead
+ * of merging stale labels. Older complete captures remain in history only.
  */
 export function arenaModelInventory(snapshots, options = {}) {
   const latestByView = new Map()
@@ -403,14 +566,22 @@ export function arenaModelInventory(snapshots, options = {}) {
       const current = entry.kinds[kind]
       if (!current || replacesCapture(capturedAt, current.capturedAt)
         || (!capturedAt && !current.capturedAt)) {
-        entry.kinds[kind] = { ...bucket, capturedAt }
+        // Truncated model window: union with the windows already
+        // captured for this view. Complete model capture: replace,
+        // so a label that disappeared is never presented as current.
+        const bucketComplete = kind === "model" &&
+          !(bucket.droppedPickerCount > 0) &&
+          bucket.pickers.every((picker) => !picker.truncated)
+        entry.kinds[kind] = kind === "model" && current && !bucketComplete
+          ? mergeModelBuckets(current, bucket, capturedAt ?? current.capturedAt)
+          : { ...bucket, capturedAt }
       }
     }
     const modelMenus = menus.filter((menu) => menu?.kind === "model")
     history.push({
       view: snapshot.view,
       capturedAt,
-      modelPickerCount: Math.min(modelMenus.length, 8),
+      modelPickerCount: modelMenus.length,
       modelOptionCount: modelMenus.slice(0, 8).reduce(
         (total, menu) => total + (Array.isArray(menu.options) ? Math.min(menu.options.length, 120) : 0), 0)
     })
@@ -467,7 +638,12 @@ export function arenaModelInventory(snapshots, options = {}) {
       },
       modeChoices,
       modalityChoices,
+      menuTruncated: entry?.kinds.mode?.truncated === true ||
+        entry?.kinds.modality?.truncated === true,
       modelPickerCount: modelPickers.length,
+      modelPickerCountObserved: modelPickers.length +
+        (entry?.kinds.model?.droppedPickerCount ?? 0),
+      droppedModelPickerCount: entry?.kinds.model?.droppedPickerCount ?? 0,
       modelPickers,
       duplicateWithinPickerLabels,
       counts: {
@@ -535,12 +711,13 @@ export function arenaModelInventory(snapshots, options = {}) {
   const maxRouterRows = []
   for (const [view, result] of Object.entries(byView)) {
     for (const picker of result.modelPickers) for (const option of picker.options) {
-      if (option.label.toLowerCase() === "maxrouter") maxRouterRows.push({ view, ...option })
+      if (/^maxrouter(?:\s*\(router\))?$/i.test(option.label.trim()))
+        maxRouterRows.push({ view, ...option })
     }
   }
   const viewsOf = (rows) => [...new Set(rows.map((row) => row.view))]
   const maxSuffixLabels = latestUniqueModelLabels
-    .filter((row) => /-max(?=$|[\s,;:)\]])/i.test(row.label))
+    .filter((row) => /[a-z0-9][\s_-]+max(?=$|[\s,;:)\].])/i.test(row.label))
     .map((row) => ({
       label: row.label, views: row.views,
       enabledInObservedMenu: row.enabledInObservedMenu,
@@ -574,7 +751,7 @@ export function arenaModelInventory(snapshots, options = {}) {
     site: "arena",
     generatedAt: new Date().toISOString(),
     source: "visible-ui-menu-labels",
-    scope: "Latest capture per surface and menu kind only. Labels are not backend IDs, entitlement guarantees or proof of chat readiness.",
+    scope: "Latest capture per surface and menu kind, with truncated model scroll windows unioned per picker until their declared total is covered. Labels are not backend IDs, entitlement guarantees or proof of chat readiness.",
     stopCode: Object.values(ARENA_STOP_CODES).includes(options.stopCode) ? options.stopCode : null,
     capturedSurfaceCount: latestByView.size,
     distinctModelLabelCount: latestUniqueModelLabels.length,
@@ -627,9 +804,24 @@ export function arenaInspectionCommand(answer) {
   }
   if (!value || value === "capture") return { action: "capture", seconds: 0 }
   if (/^(?:[1-9]|[12][0-9]|30)$/.test(value)) return { action: "capture", seconds: Number(value) }
-  const match = value.match(/^view (home|direct|text|side|agent|code|image|video|search)$/)
+  // Runbook scope only: Text, Code and Side-by-Side. Image/Video/
+  // Search routes previously returned HTTP 429 and are excluded, and
+  // Home/Direct/Agent are not capture surfaces in this runbook.
+  const match = value.match(/^view (text|side|code)$/)
   if (match) return { action: "view", view: match[1] }
   return null
+}
+
+// One navigation attempt per surface per session (runbook): a repeat
+// view command is refused without navigating, never a retry.
+export function arenaViewNavigationDecision(visitedViews, view) {
+  if (!ARENA_REQUIRED_VIEWS.includes(view))
+    return Object.freeze({ allowed: false, code: "ARENA_VIEW_OUT_OF_SCOPE" })
+  const visited = visitedViews instanceof Set ? visitedViews
+    : new Set(Array.isArray(visitedViews) ? visitedViews : [])
+  return visited.has(view)
+    ? Object.freeze({ allowed: false, code: "ARENA_VIEW_ALREADY_VISITED" })
+    : Object.freeze({ allowed: true, code: null })
 }
 
 export async function captureArenaMenuSnapshot(page) {
@@ -677,9 +869,10 @@ export async function runArenaMenuInspection() {
       return
     }
     console.log("Guided capture: for Text, Code and Side-by-Side, open the Mode menu yourself and capture, then the Modality menu, then the Model menu (scroll it yourself if it is long; never select anything). Type guide any time for the next step.")
-    console.log("Commands: Enter/capture = inspect the menu you opened manually; view text|code|side|direct|agent|image|video|search = open that fixed Arena view once; guide = next guided step; summary = structured redacted summary JSON; clear = reset captures; 1-30 = delayed capture; challenge = stop and report a challenge; stop = stop; q = close.")
+    console.log("Commands: Enter/capture = inspect the menu you opened manually; view text|code|side = open that fixed Arena view once per session (Image/Video/Search and other views are out of runbook scope); guide = next guided step; summary = structured redacted summary JSON; clear = reset captures; 1-30 = delayed capture; challenge = stop and report a challenge; stop = stop; q = close.")
     console.log("Any HTTP 401/403/429, other access error or challenge is a terminal stop with an explicit stop code: no retry, alternate route or bypass. The Image/Video/Search routes returned HTTP 429 in earlier anonymous CI research.")
     let snapshot = 0
+    const visitedViews = new Set()
     while (true) {
       const answer = await terminal.question("Arena menu inspector> ")
       const command = arenaInspectionCommand(answer)
@@ -710,6 +903,12 @@ export async function runArenaMenuInspection() {
         continue
       }
       if (command.action === "view") {
+        const decision = arenaViewNavigationDecision(visitedViews, command.view)
+        if (!decision.allowed) {
+          console.log(`${decision.code}: view ${command.view} was not navigated again; one navigation attempt per surface per session, no retry.`)
+          continue
+        }
+        visitedViews.add(command.view)
         const target = new URL(ARENA_VIEWS[command.view], site.url)
         if (target.origin !== new URL(site.url).origin || target.search || target.hash) {
           console.log("BROWSER_ARENA_ROUTE_REFUSED")

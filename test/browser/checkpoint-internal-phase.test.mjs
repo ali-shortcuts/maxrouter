@@ -12,7 +12,7 @@ import { join } from "node:path"
 import { BrowserRuntime } from "../../src/browser/runtime.mjs"
 import {
   CheckpointStore, buildCheckpoint, validateCheckpoint, verifyResume,
-  checkpointIntegrity
+  checkpointIntegrity, internalPhaseFrom
 } from "../../src/browser/checkpoint.mjs"
 import { reconcileAfterStall, applyOwnerChoice } from "../../src/browser/stall.mjs"
 import { digest, messageKeys } from "../../src/browser/conversations.mjs"
@@ -455,4 +455,26 @@ test("restart exact retry at ready internal phase refuses; host landed still com
     expect(checkpoints[0].phase).toBe("awaiting-tool-result")
     expect(checkpoints[0].internalPhase).toBeNull()
   } finally { await h.runtime.dispose() }
+})
+
+test("internalPhase chunk coordinates must agree with the chunk kind", () => {
+  const stamp = (overrides) => ({
+    kind: "chunk-part", markerRepairs: 0, guardRepairs: 0, ackRepairs: 0,
+    sends: 1, part: 1, partCount: 3, promptHash: null, ...overrides
+  })
+  // A chunk-final stamp before the last part would let a landed
+  // partial-delivery answer be served as the host final; a chunk-part
+  // stamp on the last part mislabels the final the other way.
+  expect(() => internalPhaseFrom(stamp({ kind: "chunk-final", part: 1 })))
+    .toThrow("BROWSER_CHECKPOINT_INVALID")
+  expect(() => internalPhaseFrom(stamp({ part: 3 })))
+    .toThrow("BROWSER_CHECKPOINT_INVALID")
+  expect(() => internalPhaseFrom(stamp({ partCount: null })))
+    .toThrow("BROWSER_CHECKPOINT_INVALID")
+  expect(internalPhaseFrom(stamp({ kind: "chunk-final", part: 3 })).kind)
+    .toBe("chunk-final")
+  expect(internalPhaseFrom(stamp({})).kind).toBe("chunk-part")
+  expect(internalPhaseFrom(stamp({
+    kind: "chunk-final", part: 1, partCount: 1
+  })).kind).toBe("chunk-final")
 })

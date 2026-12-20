@@ -208,7 +208,10 @@ test("model-picker dismiss failure never masks the real selection error", async 
 })
 
 test("model discovery never navigates away a user's non-site tab", async () => {
-  const runtime = new BrowserRuntime("g4f")
+  // Complete fixture map (production G4F stays unmapped and now
+  // refuses discovery before touching any tab): this test proves the
+  // mapped discovery path still leaves a user's sign-in tab alone.
+  const runtime = new BrowserRuntime("g4f", { selectors: { assistant: ".a" } })
   const navigations = []
   const signInTab = {
     url: () => "https://accounts.google.com/signin",
@@ -235,7 +238,7 @@ test("explicit model discovery re-navigates a catalogue page poisoned by an earl
   const runtime = new BrowserRuntime("g4f", { selectors: { assistant: ".a" } })
   const profile = "11111111-1111-4111-8111-111111111111"
   let status = 403, navigations = 0
-  const generic = { filter: () => generic, count: async () => 1, isEditable: async () => true, isEnabled: async () => true, getAttribute: async () => null }
+  const generic = { filter: () => generic, count: async () => 1, isEditable: async () => true, isEnabled: async () => true, getAttribute: async () => null, evaluate: async (fn, arg) => fn({ isContentEditable: false, value: "", innerText: "" }, arg) }
   const select = {
     ...generic,
     locator: () => ({ evaluateAll: async (fn) => fn([{ disabled: false, hidden: false, value: "auto", label: "Auto", closest: () => null }]) })

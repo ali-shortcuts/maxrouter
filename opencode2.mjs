@@ -413,13 +413,23 @@ async function setupPlugin(ctx, fn, live, options) {
     return opts.fetch(request)
   }
 
+  // Hooks are registered with a providerID filter; if a host event
+  // nevertheless names another provider, it is not ours to answer,
+  // veto, title or scope — seven unfiltered hooks would otherwise
+  // overwrite each other (and foreign providers' retries/titles).
+  const foreignEvent = (event) => {
+    const named = [event?.providerID, event?.model?.providerID]
+      .filter((value) => typeof value === "string" && value)
+    return named.some((value) => value !== authID)
+  }
+
   // Primary dispatch path (native package): substitute the bridge reply.
   // Only the agent loop ("primary") may become a website turn. Every
   // auxiliary kind fails closed — compaction included: compaction is
   // host-local bookkeeping, so it is never sent to the website, never
   // pollutes the site conversation, and no summary is invented for it.
   await ctx.session.hook("http.request", async (event) => {
-    if (!live.on) return
+    if (!live.on || foreignEvent(event)) return
     if (event.kind && event.kind !== "primary") {
       event.response = Response.json(
         { error: { code: "BROWSER_UNSUPPORTED_PARAMETER", message: event.kind === "compaction"
@@ -480,6 +490,7 @@ async function setupPlugin(ctx, fn, live, options) {
   // silently dropped into the shared unscoped namespace where agents
   // would merge. Absent identity stays absent.
   await ctx.session.hook("model.request", (event) => {
+    if (foreignEvent(event)) return
     if (!event.headers || typeof event.headers !== "object") return
     stripScopeHeaders(event.headers)
     const agent = event.agent
@@ -505,12 +516,14 @@ async function setupPlugin(ctx, fn, live, options) {
   // The precise bridge error code surfaces to the user instead, and the
   // same session can continue with a new prompt after a stall/challenge.
   await ctx.session.hook("retry", (event) => {
+    if (foreignEvent(event)) return
     event.decision = { retry: false }
   }, { providerID: authID })
 
   // Title generation is local bookkeeping, never a website turn.
   // Derive it from the user's own first line so sessions stay distinct.
   await ctx.session.hook("title", (event) => {
+    if (foreignEvent(event)) return
     const texts = (Array.isArray(event.messages) ? event.messages : [])
       .filter((m) => m?.role === "user")
       .map((m) => typeof m.content === "string" ? m.content

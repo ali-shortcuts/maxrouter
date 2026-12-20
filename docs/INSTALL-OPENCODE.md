@@ -58,6 +58,16 @@ Verify in OpenCode's own tool trace that:
 3. the matching tool result was passed back to the model; and
 4. the model then produced a final answer based on that result.
 
+**Tools are offered only on proof or explicit owner opt-in.** A model lists as `· untested` by default and OpenCode does not offer it tools (`capabilities.tools` is false) until either the L4 tool-marker test passes for that exact model identity (`· tool marker proven (L4)`) or you accept the risk explicitly with a per-site `toolOptIns` entry in `browser.json` (or the plugin options) naming the exact listed `ui2-…` model ID:
+
+```json
+{ "sites": { "duckai": { "toolOptIns": [
+  { "modelId": "ui2-…", "acknowledged": "enable tools (untested)",
+    "issuedAt": 0, "expiresAt": 0 } ] } } }
+```
+
+Replace `issuedAt`/`expiresAt` with epoch milliseconds for a window of at most 30 days (7 days is the suggested default; `maxrouter_status` readiness for the exact model emits a ready-made `configExample` with live timestamps). The model then lists as `· tools untested (owner enabled)`: tools are offered, but the model remains untested for tool use and no tier is claimed. The opt-in expires on its own, is revoked by deleting the entry, stops matching if the catalogue identity drifts, and never overrides a recorded tool-marker failure. Refresh models after editing the config.
+
 A sentence claiming "I read the file" is not evidence. There must be an actual host tool invocation and result. For edits, use a small, reviewable change and inspect the diff before accepting it.
 
 **Bridge constraints:** one call at a time; no parallel calls; OpenAI-compatible `tools` function schema only; legacy `functions` fields and other tool types are rejected; each result must match the pending call ID; tool outputs and website text are untrusted. The plugin itself never opens local project files or executes shell commands. The site model can only request a tool that the host already supplied in that request. Buffered SSE is compatibility output, not token-by-token streaming from the website. **Sampling/output controls are accepted and ignored on this face:** `temperature`, `top_p`, `max_tokens`, `max_completion_tokens`, `response_format`, `seed` and `stop` have no effect — the website decides sampling and reply length, so a `max_tokens` setting in OpenCode does not cap the reply and `temperature` does not control determinism. They are ignored rather than rejected because standard host probes send them unconditionally; do not rely on them for cost, length or reproducibility control. (The DeepSeek Harness adapter instead rejects its sampling controls with `UNSUPPORTED_OPTION`; requesting `n` other than 1 is still rejected here.)

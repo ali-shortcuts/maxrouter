@@ -197,6 +197,20 @@ Each site has exactly two connection methods:
 Never paste a cookie or token into a chat, an issue, or a commit. The masked
 prompt inside the plugin is the only place a cookie belongs.
 
+A site can hold several accounts, each with its own isolated profile,
+label, models and readiness; your existing connection becomes
+**Account 1** in place, keeping its route and sign-in. Doctor/status
+name the account label and the exact next step per account, and never
+show an email address or cookie value. See
+[docs/ACCOUNTS.md](docs/ACCOUNTS.md) for add/remove/rename/enable/
+disable and the host/MCP naming design. The account registry and
+doctor/status projection are implemented and tested; wiring account
+selection into every host surface is still integration work, so a host
+that does not yet show the account actions still uses Account 1 only.
+Likewise the one-browser/one-window-per-site decision layer in
+[docs/ONE-BROWSER.md](docs/ONE-BROWSER.md) is implemented and tested
+but not yet wired into the runtime's context/tab management.
+
 ## Model tests
 
 The host **Test models** probes below are the existing keyless fresh-start
@@ -289,7 +303,7 @@ including async New Chat transitions, stalls, mid-sequence tab closure, model
 drift and CAPTCHA pause/resume. Fixture evidence is never presented as live
 acceptance. Known lane count from the 2026-12-19 round: the suite grew from
 466 to 531 passing tests with 3 skipped at the lane-2B checkpoint.
-**Final counts (2026-12-19, v0.2.0 delivery):** build and typecheck pass; `npm test`: **1099 passed, 3 skipped, 0 failed** (1102 tests, 89844 expects, 81 files); `npm pack --dry-run` produced `maxrouter-0.2.0.tgz` (83 files); doctor `ok: false`, **2/7 ready**; browser `ui.node` targeted chunks all pass after fixes (184 executed; full browser suite OOM locally, not completed — CI runs the full synthetic Chromium suite).
+**Final counts (2026-12-20, post-0.2.0 integration):** build and typecheck pass; `npm test`: **1347 passed, 3 skipped, 0 failed** (1350 tests, 92040 expects, 92 files); `npm pack --dry-run` produced `maxrouter-0.2.0.tgz` (91 files); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
 Acceptance scripts: `npm run acceptance:opencode`
 (`scripts/opencode-acceptance.mjs`, real installed OpenCode against a
 scripted site-model double in a throwaway package copy — host contract only,
@@ -324,6 +338,8 @@ Live status per site is recorded honestly in
 - [Browser mapping guide](docs/BROWSER-MAPPING.md)
 - [Arena public catalogue and local read-only menu inspector](docs/ARENA-PUBLIC-CATALOGUE.md)
 - [Sessions and conversation IDs](docs/SESSIONS.md)
+- [Multiple accounts per site](docs/ACCOUNTS.md)
+- [One browser, one window per site](docs/ONE-BROWSER.md)
 - [Testing and the bug-hunter layer](docs/TESTING.md)
 - [Seven-site completion audit](docs/SEVEN-SITE-COMPLETION-AUDIT.md)
 - [Security policy](SECURITY.md) · [Changelog](CHANGELOG.md)

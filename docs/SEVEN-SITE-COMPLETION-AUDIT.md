@@ -182,7 +182,7 @@ This owner-directed follow-up adds host integration coverage without promoting a
 
 Branch `muse/seven-site-agent-completion`, version bumped to **0.2.0** for delivery (owner-authorized 2026-12-19). **No site is promoted to full live acceptance**; all seven `liveChatVerified` flags remain false and G4F, AskAI, T3, Infinall and Arena still fail closed.
 
-**Final counts (2026-12-19, v0.2.0 delivery):** build and typecheck pass; `npm test`: **1099 passed, 3 skipped, 0 failed** (1102 tests, 89844 expects, 81 files); `npm pack --dry-run` produced `maxrouter-0.2.0.tgz` (83 files); doctor `ok: false`, **2/7 ready**; browser `ui.node` targeted chunks all pass after fixes (184 executed; full browser suite OOM locally, not completed — CI runs the full synthetic Chromium suite).
+**Final counts (2026-12-20, post-0.2.0 integration):** build and typecheck pass; `npm test`: **1347 passed, 3 skipped, 0 failed** (1350 tests, 92040 expects, 92 files); `npm pack --dry-run` produced `maxrouter-0.2.0.tgz` (91 files); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
 (Known lane count: the suite grew from 466 to 531 passing tests with 3 skipped at the lane-2B checkpoint; exact round totals are on the line above.)
 
 ### Mechanism changes (fixture evidence only)

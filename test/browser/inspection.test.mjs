@@ -156,7 +156,12 @@ test("Arena inspector commands allow only fixed first-party views and read-only 
   expect(arenaInspectionCommand("capture")).toEqual({ action: "capture", seconds: 0 })
   expect(arenaInspectionCommand("10")).toEqual({ action: "capture", seconds: 10 })
   expect(arenaInspectionCommand("view code")).toEqual({ action: "view", view: "code" })
-  expect(arenaInspectionCommand("view search")).toEqual({ action: "view", view: "search" })
+  expect(arenaInspectionCommand("view text")).toEqual({ action: "view", view: "text" })
+  expect(arenaInspectionCommand("view side")).toEqual({ action: "view", view: "side" })
+  // Runbook scope only: Image/Video/Search (previously HTTP 429) and
+  // Home/Direct/Agent are not inspector navigation targets.
+  for (const view of ["image", "video", "search", "home", "direct", "agent"])
+    expect(arenaInspectionCommand(`view ${view}`)).toBeNull()
   expect(arenaInspectionCommand("q")).toEqual({ action: "close" })
   for (const command of ["view https://evil.test", "view arbitrary", "send", "click model", "31", "-1"]) {
     expect(arenaInspectionCommand(command)).toBeNull()
@@ -177,7 +182,7 @@ test("Arena local inspector is manual-only and does not automate login, selectio
 
 const arenaMenu = (kind, options, extra = {}) => ({
   kind, label: extra.label ?? (kind === "model" ? "Model" : null),
-  optionCount: options.length, truncated: extra.truncated === true,
+  optionCount: extra.optionCount ?? options.length, truncated: extra.truncated === true,
   options: options.map((option) => typeof option === "string"
     ? { label: option, role: "option", disabled: false, selected: false }
     : { role: "option", disabled: false, selected: false, ...option })
@@ -185,7 +190,9 @@ const arenaMenu = (kind, options, extra = {}) => ({
 const arenaSnap = (view, menus, capturedAt = "2026-12-19T10:00:00Z") => ({ site: "arena", view, capturedAt, menus })
 const completeArenaSnap = (view, at) => arenaSnap(view, [
   arenaMenu("mode", [{ label: "Chat", selected: true }, "Agent"]),
-  arenaMenu("modality", [{ label: "Text", selected: true }, "Code", "Image"]),
+  arenaMenu("modality", [
+    { label: "Text", selected: view !== "code" },
+    { label: "Code", selected: view === "code" }, "Image"]),
   arenaMenu("model", [{ label: "MaxRouter", selected: true }, "kimi-k3.1-pro-max", "gpt-6-luna-max"])
 ], at)
 
@@ -196,7 +203,7 @@ test("Arena summary codes Text/Code/Side-by-Side completeness and merges latest 
   const captures = [
     // Mode/Modality captured first, Model in a later capture of the same view:
     // guided capture must retain both instead of latest-snapshot-wins losing menus.
-    arenaSnap("text", [arenaMenu("mode", ["Chat", "Agent"]), arenaMenu("modality", ["Text", "Code"])]),
+    arenaSnap("text", [arenaMenu("mode", [{ label: "Chat", selected: true }, "Agent"]), arenaMenu("modality", [{ label: "Text", selected: true }, "Code"])]),
     arenaSnap("text", [arenaMenu("model", [{ label: "MaxRouter", selected: true }])], "2026-12-19T10:05:00Z"),
     completeArenaSnap("code", "2026-12-19T10:06:00Z"),
     arenaSnap("side", [arenaMenu("mode", ["Chat"]), arenaMenu("model", ["MaxRouter"])], "2026-12-19T10:07:00Z")
@@ -247,7 +254,8 @@ test("Arena summary lists MaxRouter and -max labels, locked/upgrade rows and uni
   const { arenaModelInventory } = await import("../../bin/inspect-arena-menus.mjs")
   const inventory = arenaModelInventory([
     arenaSnap("text", [
-      arenaMenu("mode", ["Chat"]), arenaMenu("modality", ["Text"]),
+      arenaMenu("mode", [{ label: "Chat", selected: true }]),
+      arenaMenu("modality", [{ label: "Text", selected: true }]),
       arenaMenu("model", [
         { label: "MaxRouter", selected: true },
         "kimi-k3.1-pro-max",
@@ -258,7 +266,8 @@ test("Arena summary lists MaxRouter and -max labels, locked/upgrade rows and uni
     ]),
     // Same label in both Side-by-Side pickers is expected, not ambiguity.
     arenaSnap("side", [
-      arenaMenu("mode", ["Chat"]), arenaMenu("modality", ["Text"]),
+      arenaMenu("mode", [{ label: "Chat", selected: true }]),
+      arenaMenu("modality", [{ label: "Text", selected: true }]),
       arenaMenu("model", [{ label: "MaxRouter", selected: true }, "kimi-k3.1-pro-max"]),
       arenaMenu("model", [{ label: "MaxRouter", selected: true }, "side-only-max"])
     ], "2026-12-19T10:10:00Z")
@@ -374,4 +383,114 @@ test("Arena menu metadata flags locked/upgrade rows and drops identity-shaped pi
   expect(result.options[2]).toMatchObject({ label: "kimi-k3.1-pro-max", locked: false, upgrade: false })
   expect(JSON.stringify(result)).not.toContain("Private Owner Name")
   expect(JSON.stringify(result)).not.toContain("synthetic-backend")
+})
+
+test("Arena inspector: virtualized windows union, declared totals and picker cap stay honest", async () => {
+  const { arenaModelInventory, arenaMenuMetadata, safeArenaLabel, arenaViewForUrl,
+    arenaViewNavigationDecision } = await import("../../bin/inspect-arena-menus.mjs")
+  const selected = (label) => ({ label, selected: true })
+  // Two truncated scroll windows covering a declared total of 4 union
+  // into a complete catalogue; neither window alone was complete.
+  const unioned = arenaModelInventory([
+    arenaSnap("text", [
+      arenaMenu("mode", [selected("Chat")]), arenaMenu("modality", [selected("Text")]),
+      arenaMenu("model", ["a-max", "b-max"], { optionCount: 4, truncated: true })
+    ]),
+    arenaSnap("text", [
+      arenaMenu("model", ["c-max", "d-max"], { optionCount: 4, truncated: true })
+    ], "2026-12-19T10:01:00Z")
+  ])
+  expect(unioned.byView.text.modelPickers[0].options.map((x) => x.label))
+    .toEqual(["a-max", "b-max", "c-max", "d-max"])
+  expect(unioned.byView.text.modelPickers[0].captureWindowCount).toBe(2)
+  expect(unioned.completeness.surfaces.text.code).toBe("ARENA_SURFACE_COMPLETE")
+  // A declared total beyond the captured rows is truncated even when
+  // the snapshot claims otherwise (virtualized window).
+  const virtualized = arenaModelInventory([arenaSnap("text", [
+    arenaMenu("mode", [selected("Chat")]), arenaMenu("modality", [selected("Text")]),
+    arenaMenu("model", ["only-max"], { optionCount: 30, truncated: false })
+  ])])
+  expect(virtualized.completeness.surfaces.text.code)
+    .toBe("ARENA_SURFACE_PARTIAL_TRUNCATED_MODEL_MENU")
+  // More than 8 pickers: counted and partial, never silently dropped.
+  const manyPickers = arenaModelInventory([arenaSnap("text", [
+    arenaMenu("mode", [selected("Chat")]), arenaMenu("modality", [selected("Text")]),
+    ...Array.from({ length: 9 }, (_, i) => arenaMenu("model", [selected(`m${i}`)]))
+  ])])
+  expect(manyPickers.byView.text.modelPickerCountObserved).toBe(9)
+  expect(manyPickers.byView.text.droppedModelPickerCount).toBe(1)
+  expect(manyPickers.completeness.surfaces.text.complete).toBe(false)
+  // Selected Mode/Modality mismatch is a different surface.
+  const mismatch = arenaModelInventory([arenaSnap("text", [
+    arenaMenu("mode", [selected("Agent")]), arenaMenu("modality", [selected("Code")]),
+    arenaMenu("model", [selected("MaxRouter")])
+  ])])
+  expect(mismatch.completeness.surfaces.text).toMatchObject({
+    code: "ARENA_SURFACE_PARTIAL_MODE_MODALITY_MISMATCH", complete: false,
+    mismatch: true, selectedMode: "agent", selectedModality: "code"
+  })
+  expect(mismatch.guidance).toContainEqual(expect.objectContaining({
+    code: "ARENA_GUIDE_SET_MODE_MODALITY", view: "text"
+  }))
+  // Date-suffixed model labels survive redaction; phones do not.
+  expect(safeArenaLabel("claude-3-5-sonnet-20241022")).toBe("claude-3-5-sonnet-20241022")
+  expect(safeArenaLabel("gpt-4-2024-08-06")).toBe("gpt-4-2024-08-06")
+  expect(safeArenaLabel("call +93 700 123 4567")).not.toContain("700")
+  // Trailing-slash URLs classify to their view.
+  expect(arenaViewForUrl("https://arena.ai/text/direct/")).toBe("text")
+  expect(arenaViewForUrl("https://arena.ai/side-by-side/")).toBe("side")
+  expect(arenaViewForUrl("https://arena.ai/")).toBe("home")
+  // MaxRouter (router) presence and underscore/space -max forms.
+  const routers = arenaModelInventory([arenaSnap("text", [
+    arenaMenu("mode", [selected("Chat")]), arenaMenu("modality", [selected("Text")]),
+    arenaMenu("model", [selected("MaxRouter (router)"), "model_one_max", "Model Two Max"])
+  ])])
+  expect(routers.routerLabels.maxRouter.present).toBe(true)
+  expect(routers.routerLabels.maxSuffixLabels.map((x) => x.label))
+    .toEqual(["Model Two Max", "model_one_max"])
+  // One navigation attempt per surface.
+  expect(arenaViewNavigationDecision(new Set(), "text").allowed).toBe(true)
+  expect(arenaViewNavigationDecision(new Set(["text"]), "text"))
+    .toEqual({ allowed: false, code: "ARENA_VIEW_ALREADY_VISITED" })
+  expect(arenaViewNavigationDecision(new Set(), "image").allowed).toBe(false)
+
+  // Metadata level: aria-setsize window is truncated with the declared
+  // total; exactly 250 controls is not false truncation; hidden rows
+  // (aria-hidden ancestor, visibility:hidden, opacity:0) never export.
+  const makeNode = (tagName, attrs = {}, textContent = "", children = [], extra = {}) => {
+    const element = {
+      tagName: tagName.toUpperCase(), textContent, disabled: false, children,
+      parentElement: null, ...extra,
+      getAttribute: (name) => attrs[name] ?? null,
+      getClientRects: () => [{}], matches: () => false,
+      querySelectorAll: () => children
+    }
+    children.forEach((child) => { child.parentElement = element })
+    return element
+  }
+  const windowRows = Array.from({ length: 20 }, (_, i) => makeNode("div",
+    { role: "option", "data-model-id": `m${i}`, "aria-setsize": "30", "aria-posinset": String(i + 1) },
+    `model-${i}`))
+  const [windowMenu] = arenaMenuMetadata([
+    makeNode("div", { role: "listbox", "aria-label": "Model" }, "", windowRows)])
+  expect(windowMenu).toMatchObject({ truncated: true, optionCount: 30 })
+  expect(windowMenu.options).toHaveLength(20)
+  const manyControls = Array.from({ length: 250 }, (_, i) => i < 10
+    ? makeNode("div", { role: "option", "data-model-id": `m${i}` }, `model-${i}`)
+    : makeNode("button", {}, `btn-${i}`))
+  const [fullMenu] = arenaMenuMetadata([
+    makeNode("div", { role: "listbox", "aria-label": "Model" }, "", manyControls)])
+  expect(fullMenu.truncated).toBe(false)
+  expect(fullMenu.options).toHaveLength(10)
+  for (const wrap of [
+    makeNode("div", { "aria-hidden": "true" }),
+    makeNode("div", {}, "", [], { style: { visibility: "hidden" } }),
+    makeNode("div", {}, "", [], { style: { opacity: "0" } })
+  ]) {
+    const option = makeNode("div", { role: "option", "data-model-id": "x" }, "HiddenModel")
+    wrap.children = [option]; option.parentElement = wrap
+    const container = makeNode("div", { role: "listbox", "aria-label": "Model" }, "", [wrap])
+    container.querySelectorAll = () => [option]
+    expect(JSON.stringify(arenaMenuMetadata([container]))).not.toContain("HiddenModel")
+  }
 })

@@ -187,9 +187,16 @@ function splitContent(content, budget, limit = Infinity) {
       while (cut > 1) {
         const prev = cps[cut - 1].cp
         const next = content.codePointAt(cps[cut - 1].cuEnd)
-        const splitFlag = isRegionalIndicator(prev) && isRegionalIndicator(next)
-          && (cut < 2 || !isRegionalIndicator(cps[cut - 2].cp))
-        if (isContinuation(next) || prev === 0x200d || splitFlag) cut--
+        // A flag is a PAIR of regional indicators: cutting after an
+        // odd-length run splits a pair, however long the run is.
+        let indicatorRun = 0
+        while (indicatorRun < cut
+          && isRegionalIndicator(cps[cut - 1 - indicatorRun].cp)) indicatorRun++
+        const splitFlag = isRegionalIndicator(next) && indicatorRun % 2 === 1
+        // ZWNJ joins the following letter to this part exactly as
+        // ZWJ does: a part must never end on either joiner.
+        if (isContinuation(next) || prev === 0x200d || prev === 0x200c
+          || splitFlag) cut--
         else break
       }
       if (cut < 1) invalid()

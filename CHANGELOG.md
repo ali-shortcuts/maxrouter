@@ -6,6 +6,37 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+- Arena section routing/switching decision layers: Text/Code/
+  Side-by-Side/Search taxonomy with explicit-only Auto/MaxRouter
+  router labels (never silent substitution, never a named backend),
+  per-section scoped identity, and fail-closed dispatch while every
+  Arena section remains unmapped. The routing gate is wired into the
+  runtime; the section switcher is fixture-proven and still needs a
+  reviewed signed-in Arena map before any live dispatch.
+- Multi-account foundation (up to 5 accounts per site): isolated
+  profile per account, account registry/routing/catalogue identity,
+  no silent account failover, and doctor/status account projection.
+  Host-surface account selection wiring is still integration work;
+  hosts without it keep using the migrated Account 1.
+- One-browser/one-window-per-site decision layer and window manager:
+  one window per site slot, models inside the site window (never a
+  window per model/agent), bounded tabs/windows and serialised
+  account switching. Runtime context/tab-management wiring is still
+  integration work.
+- Line-by-line hardening across the runtime, UI discovery, provider,
+  harness/MCP, checkpoint/compaction/stall and tool-call paths, with
+  the former GAP repros promoted to passing regressions (no
+  `test.failing` cases remain). A settled zero-selectable native
+  catalogue (for example G4F's gated `Models 0` shape) is
+  `BROWSER_CATALOGUE_EMPTY`; `BROWSER_CATALOGUE_INCOMPLETE` is
+  reserved for a catalogue that never settles or cannot be proven
+  complete.
+- Validation (2026-12-20): build and typecheck pass; `npm test`
+  1347 passed, 3 skipped, 0 failed (1350 tests, 92040 expects,
+  92 files); `npm pack --dry-run` 91 files; doctor `ok: false`,
+  2/7 ready. Five sites still fail closed and all
+  `liveChatVerified` flags remain false.
+
 ## [0.2.0] - 2026-12-19
 
 - Rename the project from Multiverse Auth to **MaxRouter**: package name

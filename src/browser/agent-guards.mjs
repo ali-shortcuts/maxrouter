@@ -81,7 +81,8 @@ const DRIFT_KINDS = new Set([
   "hyphenated-marker", "spaced-marker", "padded-marker", "single-brackets",
   "fenced-envelope", "inline-code-envelope", "missing-close-slash",
   "prose-around-envelope", "marker-typo", "fullwidth-letters",
-  "fullwidth-slash", "mixed-brackets", "near-marker", "indented-envelope"
+  "fullwidth-slash", "mixed-brackets", "near-marker", "indented-envelope",
+  "dotted-marker", "missing-open-marker"
 ])
 const SAFE_PATH_KEY = /^[A-Za-z0-9_-]{1,64}$/
 const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"])
@@ -118,7 +119,8 @@ function canonicalize(value, depth = 0, budget = { nodes: 0 }) {
   if (typeof value === "boolean") return value ? "true" : "false"
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw guardError("non-finite numbers cannot be hashed")
-    return JSON.stringify(value)
+    // JSON.stringify(-0) is "0"; the hash must not equate the two.
+    return Object.is(value, -0) ? "-0" : JSON.stringify(value)
   }
   if (typeof value === "string") {
     if (hasLoneSurrogate(value)) throw guardError("lone surrogates cannot be hashed")
@@ -653,7 +655,15 @@ const FA = {
   notWrote: "\u0646\u0646\u0648\u0634\u062a\u0645",     // naneveshtam (I did not write)
   notYet: "\u0647\u0646\u0648\u0632",                   // hanuz (not yet/still)
   goingTo: "\u0642\u0631\u0627\u0631 \u0627\u0633\u062a", // gharar ast (going to)
-  goingToColloquial: "\u0642\u0631\u0627\u0631\u0647"  // gharare (going to, colloquial)
+  goingToColloquial: "\u0642\u0631\u0627\u0631\u0647", // gharare (going to, colloquial)
+  // Present-perfect forms; ZWNJ normalizes to a space, so the
+  // joined spelling (karde-am) arrives as two tokens.
+  didPerfect: "\u06a9\u0631\u062f\u0647 \u0627\u0645",   // karde am (I have done)
+  gavePerfect: "\u062f\u0627\u062f\u0647 \u0627\u0645",  // dade am (I have given)
+  madePerfect: "\u0633\u0627\u062e\u062a\u0647 \u0627\u0645", // sakhte am (I have made)
+  wrotePerfect: "\u0646\u0648\u0634\u062a\u0647 \u0627\u0645", // neveshte am (I have written)
+  readPerfect: "\u062e\u0648\u0627\u0646\u062f\u0647 \u0627\u0645", // khande am (I have read)
+  amDoing: "\u062f\u0627\u0631\u0645"                     // daram (I am ...-ing)
 }
 const FA_ACTIONS = [FA.edit, FA.create, FA.delete, FA.save, FA.run, FA.record,
   FA.add, FA.fix, FA.change, FA.install, FA.check, FA.done, FA.apply,
@@ -679,20 +689,26 @@ function normalizeForClaims(text) {
 
 const EN_VERBS = "edited|updated|modified|changed|created|wrote|written|deleted|removed|added|fixed|applied|implemented|refactored|renamed|moved|copied|saved|ran|executed|tested|built|installed|committed|pushed|deployed|read|opened|checked|verified|generated|formatted|linted|compiled|started|stopped|restarted|downloaded|uploaded|sent|published|merged|reverted|patched|configured|resolved|completed|finished|handled"
 const EN_PROGRESSIVE = "running|editing|creating|writing|deleting|updating|installing|building|testing|executing|saving|applying|fixing|reading|checking"
-const EN_NOUNS = "file|files|change|changes|fix|update|configuration|config|code|patch|edit|edits|document|database|record|records"
+const EN_NOUNS = "file|files|change|changes|fix|update|configuration|config|code|patch|edit|edits|document|database|record|records|package|application|app|service|branch"
 
 const EN_CLAIM_PATTERNS = [
   { category: "action", pattern: new RegExp(`\\b(?:i|we)(?:'ve|\\s+(?:have|has|just|successfully|now|already))*\\s+(?:${EN_VERBS})\\b`) },
   { category: "action", pattern: new RegExp(`\\b(?:i|we)(?:'ve|\\s+(?:have|has))?\\s+(?:gone|went)\\s+ahead\\s+and\\s+(?:${EN_VERBS})\\b`) },
   { category: "action", pattern: new RegExp(`\\b(?:i|we)\\s+(?:took care of (?:it|that|this)|handled (?:it|that))\\s+and\\s+(?:${EN_VERBS})\\b`) },
+  { category: "action", pattern: /\b(?:i|we)\s+(?:took care of|handled)\s+(?:it|that|this)\b/ },
+  { category: "completion", pattern: /^(?:all\s+)?done[.!]?$/ },
+  { category: "completion", pattern: /^handled[.!]?$/ },
+  { category: "completion", pattern: /\b(?:task|work|job)\s+(?:is\s+)?(?:complete|completed|done|finished)\b/ },
+  { category: "completion", pattern: /\bit'?s\s+(?:done|complete|finished)\b/ },
   { category: "action", pattern: new RegExp(`^(?:just|now)\\s+(?:${EN_VERBS})\\b`) },
   { category: "action", pattern: /^(?:edited|created|updated|deleted|saved|ran|executed|applied|fixed|installed|committed|pushed|wrote|built|deployed|resolved|completed)\b/ },
   { category: "action", pattern: /\b(?:i|we)(?:'ve|\s+have)?\s+made\s+(?:the|a|all|those|these|your)?\s*(?:changes?|fix|updates?|edits?)\b/ },
   { category: "action", pattern: /^made\s+(?:the|all|those|these|your)\s+(?:\w+\s+)?(?:changes?|fix|updates?|edits?)\b/ },
-  { category: "action", pattern: new RegExp(`\\b(?:i|we)\\s+(?:am|are|'m|'re)\\s+(?:now\\s+)?(?:${EN_PROGRESSIVE})\\b`) },
+  { category: "action", pattern: new RegExp(`\\b(?:i|we)(?:'m|'re|\\s+(?:am|are))\\s+(?:now\\s+)?(?:${EN_PROGRESSIVE})\\b`) },
   { category: "action", pattern: new RegExp(`^(?:${EN_PROGRESSIVE})\\b[^.!?]*\\bnow\\b`) },
+  { category: "action", pattern: new RegExp(`^(?:${EN_PROGRESSIVE})\\b[^.!?]*(?:\\.\\.\\.|\\u2026)\\s*$`) },
   { category: "completion", pattern: new RegExp(`\\b(?:${EN_NOUNS})\\s+(?:has been|have been|was|were|is now|are now|is|are)\\s+(?:${EN_VERBS})\\b`) },
-  { category: "completion", pattern: new RegExp(`\\b(?:${EN_NOUNS})\\s+(?:created|saved|updated|deleted|applied|committed|written|edited)\\b`) },
+  { category: "completion", pattern: new RegExp(`\\b(?:${EN_NOUNS})\\s+(?:created|saved|updated|deleted|applied|committed|written|edited|installed|deployed|fixed|merged|pushed)\\b`) },
   { category: "test-result", pattern: /\b(?:tests?|test suite|build|checks?|suite)\b[^.!?]*\b(?:pass|passed|passing|succeed|succeeded|successful|green)\b/ },
   { category: "completion", pattern: /\b(?:successfully)\s+(?:edited|created|updated|deleted|saved|ran|executed|applied|installed|committed|pushed|built|fixed)\b/ },
   { category: "completion", pattern: /\b(?:changes?|updates?|edits?|fix|patch)\s+(?:made|done|complete|completed|applied)\b/ },
@@ -708,36 +724,55 @@ const EN_SUPPRESSORS = /\b(?:will|would|can|could|should|may|might|going to|plan
 
 function sentenceClaims(sentence) {
   const claims = []
-  if (!sentence.trim() || sentence.trimEnd().endsWith("?")) return claims
-  if (!EN_SUPPRESSORS.test(sentence))
-    for (const { category, pattern } of EN_CLAIM_PATTERNS)
-      if (pattern.test(sentence)) claims.push({ category, language: "en" })
-  // Persian: action noun + first-person past, standalone past verbs,
-  // or action + passive completion. Token-anchored so the negated
-  // forms (na-kardam / na-shod) never match the positive tokens.
-  const faSuppressed = [FA.notDid, FA.notBecame, FA.want, FA.will, FA.ifWord,
+  const trimmed = sentence.trim()
+  // ASCII and Persian question marks both make it a question.
+  if (!trimmed || /[?\u061f]$/.test(trimmed)) return claims
+  // A leading list marker or heading hashes do not change the claim
+  // ("- Edited src/app.js" is the same pretend-done as the bare form).
+  const bare = trimmed.replace(/^(?:[-*+\u2022]|\d+[.)]|#{1,6})\s+/, "")
+  // Suppressors (will / did not / if / ...) scope to their clause: a
+  // plan in one clause must not hide a completed-action claim in the
+  // next ("I edited the file, but I will verify it"). A sentence-led
+  // conditional suppresses the whole sentence.
+  const clauses = bare.split(/\s*,\s*(?:but|and|then)\s+|\s+but\s+/)
+  if (!/^\s*if\b/.test(bare))
+    for (const clause of clauses) {
+      if (EN_SUPPRESSORS.test(clause)) continue
+      for (const { category, pattern } of EN_CLAIM_PATTERNS)
+        if (pattern.test(clause)) claims.push({ category, language: "en" })
+    }
+  // Persian: action noun + first-person past/perfect, standalone
+  // past verbs, action + passive completion, or present progressive
+  // (daram ... mi-konam). Token-anchored so the negated forms
+  // (na-kardam / na-shod) never match the positive tokens.
+  // Suppressors scope per Arabic-comma clause, like English above;
+  // a sentence-led conditional suppresses the whole sentence.
+  const token = (word) => new RegExp(
+    `(?:^|\\s)${word}(?:\\u0634|\\u0634\\u0627\\u0646|\\u0645\\u0627\\u0646|\\u062a\\u0627\\u0646)?(?=\\s|$|[.,;:\\u060c\\u061f])`)
+  const faSuppressors = [FA.notDid, FA.notBecame, FA.want, FA.will,
     FA.notGave, FA.notMade, FA.notWrote, FA.notYet, FA.goingTo,
-    FA.goingToColloquial].some((word) => sentence.includes(word))
-  if (!faSuppressed) {
-    // Token-anchored, with an optional attached pronoun suffix
-    // (neveshtam-ash = "wrote it"); negated forms start with the
-    // negation prefix and never match the positive token.
-    const token = (word) => new RegExp(
-      `(?:^|\\s)${word}(?:\\u0634|\\u0634\\u0627\\u0646|\\u0645\\u0627\\u0646|\\u062a\\u0627\\u0646)?(?=\\s|$|[.,;:\\u060c\\u061f])`)
-    const hasAction = FA_ACTIONS.some((word) => token(word).test(sentence))
-    const became = token(FA.became).test(sentence)
-      || token(FA.becamePlural).test(sentence)
-    if ((hasAction && (token(FA.did).test(sentence) || token(FA.gave).test(sentence)))
-      || token(FA.made).test(sentence) || token(FA.wrote).test(sentence)
-      || token(FA.read).test(sentence)
-      || (token(FA.fixedIt).test(sentence) && token(FA.did).test(sentence)))
-      claims.push({ category: "action", language: "fa" })
-    else if ((hasAction && became)
-      || (token(FA.finished).test(sentence) && became)
-      || (token(FA.file).test(sentence) && token(FA.ready).test(sentence)
-        && token(FA.isWord).test(sentence)))
-      claims.push({ category: "completion", language: "fa" })
-  }
+    FA.goingToColloquial]
+  if (!token(FA.ifWord).test(bare.split("\u060c")[0]))
+    for (const clause of bare.split("\u060c")) {
+      if (faSuppressors.some((word) => clause.includes(word))) continue
+      const hasAction = FA_ACTIONS.some((word) => token(word).test(clause))
+      const became = token(FA.became).test(clause)
+        || token(FA.becamePlural).test(clause)
+      if ((hasAction && (token(FA.did).test(clause) || token(FA.gave).test(clause)
+          || token(FA.didPerfect).test(clause) || token(FA.gavePerfect).test(clause)
+          || token(FA.amDoing).test(clause)))
+        || token(FA.made).test(clause) || token(FA.wrote).test(clause)
+        || token(FA.read).test(clause)
+        || token(FA.madePerfect).test(clause) || token(FA.wrotePerfect).test(clause)
+        || token(FA.readPerfect).test(clause)
+        || (token(FA.fixedIt).test(clause) && token(FA.did).test(clause)))
+        claims.push({ category: "action", language: "fa" })
+      else if ((hasAction && became)
+        || (token(FA.finished).test(clause) && became)
+        || (token(FA.file).test(clause) && token(FA.ready).test(clause)
+          && token(FA.isWord).test(clause)))
+        claims.push({ category: "completion", language: "fa" })
+    }
   return claims
 }
 
@@ -782,7 +817,8 @@ export function detectProseActionClaim(text, context = {}) {
 const DRIFT_SHAPES = [
   { kind: "fullwidth-brackets", pattern: /[\uFF3B\uFF3D]/ },
   { kind: "smart-brackets", pattern: /[\u3010\u3011\u00ab\u00bb]/ },
-  { kind: "html-escaped-brackets", pattern: /&(?:lsqb|rsqb|#91|#93);/i },
+  { kind: "html-escaped-brackets", pattern: /&(?:lsqb|rsqb|lbrack|rbrack|#0*91|#0*93|#x0*5b|#x0*5d);/i },
+  { kind: "dotted-marker", pattern: /(?:MAXROUTER|MULTIVERSE)[.:]TOOL[.:_]CALL/i },
   { kind: "zero-width-inside-marker", pattern: /(?:MAXROUTER|MULTIVERSE)[\u200b\u2060\ufeff]|\[\[[\u200b\u2060\ufeff]|[\u200b\u2060\ufeff]\]\]/i },
   { kind: "fullwidth-underscore", pattern: /\uFF3F/ },
   { kind: "lowercase-marker", pattern: /(?:maxrouter|multiverse)_tool_call/ },
@@ -904,16 +940,21 @@ export function observeAnswer(state, text, context = {}) {
     // them as a candidate even without the bridge classifier.
     const inner = trimmed.slice(exactFamily[0].length, -exactFamily[1].length).trim()
     let candidate = false
-    let parallel = inner.includes(TOOL_CALL_CLOSE) || inner.includes(LEGACY_TOOL_CALL_CLOSE)
-    if (!parallel) {
-      try {
-        const parsed = JSON.parse(inner)
-        const callList = Array.isArray(parsed) ? parsed
-          : plainObject(parsed) && Array.isArray(parsed.tool_calls) ? parsed.tool_calls
-          : plainObject(parsed) && Array.isArray(parsed.calls) ? parsed.calls : null
-        parallel = !!callList && callList.length > 1
-        candidate = plainObject(parsed) && typeof parsed.name === "string"
-      } catch { candidate = false }
+    let parallel = false
+    try {
+      const parsed = JSON.parse(inner)
+      const callList = Array.isArray(parsed) ? parsed
+        : plainObject(parsed) && Array.isArray(parsed.tool_calls) ? parsed.tool_calls
+        : plainObject(parsed) && Array.isArray(parsed.calls) ? parsed.calls : null
+      parallel = !!callList && callList.length > 1
+      // Marker text inside a JSON string argument is data: a body
+      // that parses as one call object is a candidate even when a
+      // string value contains a closing marker.
+      candidate = plainObject(parsed) && typeof parsed.name === "string"
+    } catch {
+      // Unparseable body carrying another envelope is a parallel
+      // attempt; anything else is malformed/truncated.
+      parallel = inner.includes(TOOL_CALL_CLOSE) || inner.includes(LEGACY_TOOL_CALL_CLOSE)
     }
     if (candidate && !parallel) {
       next.proseStreak = 0
@@ -1338,7 +1379,10 @@ function validateAgainst(schema, value, path, ctx, depth) {
     for (const [name, item] of Object.entries(value)) {
       if (Object.hasOwn(properties, name))
         validateAgainst(properties[name], item, childPath(path, name), ctx, depth + 1)
-      else if (schema.additionalProperties === false && !malformed.includes("properties"))
+      else if (schema.additionalProperties === false && !malformed.includes("properties")
+        && !plainObject(schema.patternProperties))
+        // patternProperties may declare this name; that keyword
+        // already escalates, so it is not proven additional.
         ctx.issue("additionalProperties", childPath(path, name))
       else if (plainObject(schema.additionalProperties) || schema.additionalProperties === true)
         validateAgainst(schema.additionalProperties, item, childPath(path, name), ctx, depth + 1)

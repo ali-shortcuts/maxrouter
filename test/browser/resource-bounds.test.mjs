@@ -66,7 +66,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
 // Catalogue memory: TTL expiry, scope/profile isolation, row bound
 // ---------------------------------------------------------------------
 
-const catalogueRows = (count, scope = null) => {
+const catalogueRows = (count, scope = { site: "arena", mode: "chat", modality: "text", provider: null }) => {
   const models = new Map(Array.from({ length: count }, (_, i) => [
     `id-${i}`, { id: `id-${i}`, name: `Model ${i}`, value: `value-${i}` }
   ]))
@@ -82,7 +82,7 @@ test("catalogue cache expires on TTL, separates scopes/profiles and invalidates 
     const base = runtime.catalogues.size
     const profile = newProfileId(), other = newProfileId()
     const chatScope = { site: "arena", mode: "chat", modality: "text", provider: null }
-    const codeScope = { site: "arena", mode: "code", modality: "text", provider: null }
+    const codeScope = { site: "arena", mode: "chat", modality: "code", provider: null }
     runtime.cacheCatalogue(profile, catalogueRows(3, chatScope))
     runtime.cacheCatalogue(profile, catalogueRows(5, codeScope))
     runtime.cacheCatalogue(other, catalogueRows(2, chatScope))

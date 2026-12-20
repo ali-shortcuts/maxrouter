@@ -254,15 +254,22 @@ export async function usableVisible(page, selector, { settleMs = 2000, stage = "
     signal?.throwIfAborted()
     const target = page.locator(selector).filter({ visible: true })
     const count = await target.count()
-    if (count === 1) return target
-    if (count > 1) {
+    if (count >= 1) {
       const usable = []
       for (let i = 0; i < count; i++) {
-        const candidate = target.nth(i)
-        const box = await candidate.evaluate((node, anchorSelector) => {
-          const rect = node.getBoundingClientRect()
-          const width = Math.max(0, Math.min(rect.right, innerWidth) - Math.max(rect.left, 0))
-          const height = Math.max(0, Math.min(rect.bottom, innerHeight) - Math.max(rect.top, 0))
+        const candidate = count === 1 ? target : target.nth(i)
+        // A locator without evaluate cannot prove usability either way;
+        // real Playwright locators always have it, so only test doubles
+        // take this branch and keep their previous contract.
+        const box = typeof candidate.evaluate !== "function"
+          ? { viewportArea: 1, near: false, disabled: false, readOnly: false }
+          : await candidate.evaluate((node, anchorSelector) => {
+          const rect = node.getBoundingClientRect?.() ||
+            { left: 0, right: 1, top: 0, bottom: 1, width: 1, height: 1 }
+          const viewWidth = typeof innerWidth === "number" ? innerWidth : rect.right
+          const viewHeight = typeof innerHeight === "number" ? innerHeight : rect.bottom
+          const width = Math.max(0, Math.min(rect.right, viewWidth) - Math.max(rect.left, 0))
+          const height = Math.max(0, Math.min(rect.bottom, viewHeight) - Math.max(rect.top, 0))
           // Neighbourhood proof for generic selectors (Gemma composer is
           // a bare "textarea", its picker trigger a bare
           // button[aria-haspopup="menu"]): a decoy search textarea or
@@ -271,7 +278,7 @@ export async function usableVisible(page, selector, { settleMs = 2000, stage = "
           // anchor control (the send button), same bound the send
           // candidate resolution uses.
           let near = false
-          if (anchorSelector) {
+          if (anchorSelector && typeof document !== "undefined") {
             const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2
             for (const anchor of document.querySelectorAll(anchorSelector)) {
               const a = anchor.getBoundingClientRect()
@@ -279,15 +286,38 @@ export async function usableVisible(page, selector, { settleMs = 2000, stage = "
               if (Math.abs(cx - (a.left + a.width / 2)) < 700 && Math.abs(cy - (a.top + a.height / 2)) <= 160) { near = true; break }
             }
           }
+          // Usability is more than Playwright visibility: a disabled,
+          // aria-disabled, inert or aria-hidden control cannot be used
+          // even when it is the lone match (a lone disabled composer /
+          // trigger previously passed here and failed later, staged
+          // wrong). An explicit aria-disabled="false" on the control
+          // itself overrides an ancestor group, matching picker rows.
+          let disabled = node.matches?.(":disabled") === true
+          let ariaDisabledOverridden = false
+          for (let parent = node; parent;
+            parent = parent.parentElement || parent.getRootNode?.()?.host) {
+            const inert = parent.getAttribute?.("inert")
+            if (inert !== null && inert !== undefined) disabled = true
+            if (parent.getAttribute?.("aria-hidden") === "true") disabled = true
+            if (!ariaDisabledOverridden) {
+              const state = parent.getAttribute?.("aria-disabled")
+              if (state === "true") disabled = true
+              if (state === "false") ariaDisabledOverridden = true
+            }
+          }
           return {
-            viewportArea: width * height, near,
-            disabled: node.matches(":disabled") || node.getAttribute("aria-disabled") === "true",
-            readOnly: node.readOnly === true || node.getAttribute("aria-readonly") === "true"
+            viewportArea: width * height, near, disabled,
+            readOnly: node.readOnly === true || node.getAttribute?.("aria-readonly") === "true"
           }
         }, nearSelector).catch(() => null)
-        if (box && box.viewportArea > 0 && !box.disabled && !(editable && box.readOnly))
+        // A lone candidate needs the same enabled/editable proof; only
+        // the viewport-intersection test is duplicate-disambiguation
+        // (a lone control below the fold is still click-scrollable).
+        if (box && !box.disabled && !(editable && box.readOnly) &&
+          (count === 1 || box.viewportArea > 0))
           usable.push({ candidate, area: box.viewportArea, near: box.near })
       }
+      if (count === 1 && usable.length === 1) return target
       // Prefer the composer-neighbourhood pool when it is non-empty;
       // otherwise fall back to every usable candidate (a header picker
       // far from the composer still resolves when it is unique).
@@ -659,14 +689,25 @@ export async function freshChat(page, site, selectors, { settleTimeoutMs = 10_00
     // mapped control is hidden with a collapsed sidebar, the visible
     // text-labelled control is equally reviewed evidence; using it
     // avoids a home reload (hydration race, restored history). Bounded:
-    // short visible text starting "New Chat", exactly one usable, and
-    // never a node the map selector already matched. Ambiguity still
-    // falls through to home navigation.
+    // the exact label (plus its reviewed shortcut suffix), exactly one
+    // usable, never a node the map selector already matched, and never
+    // a chat-history entry: has-text is a substring match, so a history
+    // title like "New Chat ideas" — or one sitting in a history
+    // list/nav — must not be clicked open as if it were the control.
+    // Ambiguity still falls through to home navigation.
     try {
       const alt = await usableVisible(page, 'button:has-text("New Chat")', { stage: "new-chat", settleMs: 600, signal })
       const altText = (await alt.innerText().catch(() => "")).trim().replace(/\s+/g, " ")
-      const isMapped = await alt.evaluate((node, selector) => { try { return node.matches(selector) } catch { return false } }, selectors.newChat).catch(() => true)
-      if (!isMapped && /^New Chat\b/.test(altText) && altText.length <= 30) button = alt
+      const altShape = await alt.evaluate((node, selector) => {
+        let isMapped = true
+        try { isMapped = node.matches(selector) } catch { isMapped = true }
+        const inHistoryList = Boolean(node.closest?.(
+          'ul, ol, [role="list"], [role="listbox"], [role="tree"], [role="menu"]'))
+        const current = node.getAttribute?.("aria-current")
+        return { isMapped, inHistoryList, current: current !== null && current !== undefined && current !== "false" }
+      }, selectors.newChat).catch(() => ({ isMapped: true, inHistoryList: true, current: true }))
+      if (!altShape.isMapped && !altShape.inHistoryList && !altShape.current &&
+        /^New Chat(?:\s*(?:⌘⇧U|⌃⇧U|Ctrl\+Shift\+U|⌘\+Shift\+U))?$/.test(altText)) button = alt
     } catch { /* no usable alt control: home navigation below */ }
   }
   if (button) {
@@ -1183,17 +1224,26 @@ const rawRowKey = (row) => row.posinset
 // reconciliation) or throws BROWSER_CATALOGUE_INCOMPLETE; target mode
 // stops when the target is rendered, and only reports absence when
 // the whole window space was provably searched.
+// Caller-supplied collection bounds are clamped to the reviewed
+// maxima: Infinity/NaN/negative/huge values can never widen the
+// bounded scroll search (or hang a settle delay) past its proof
+// budget. Non-finite values fall back to the reviewed defaults.
+export function clampPickerCollectBounds({ maxSteps, maxMs, settleMs, stabilityMs } = {}) {
+  const clamp = (value, fallback, min, max) => Number.isFinite(value)
+    ? Math.min(max, Math.max(min, Math.floor(value))) : fallback
+  return Object.freeze({
+    maxSteps: clamp(maxSteps, PICKER_COLLECT_BOUNDS.maxSteps, 0, PICKER_COLLECT_BOUNDS.maxSteps),
+    maxMs: clamp(maxMs, PICKER_COLLECT_BOUNDS.maxMs, 0, PICKER_COLLECT_BOUNDS.maxMs),
+    settleMs: clamp(settleMs, PICKER_COLLECT_BOUNDS.settleMs, 0, 5_000),
+    stabilityMs: clamp(stabilityMs, PICKER_COLLECT_BOUNDS.stabilityMs, 0, 5_000)
+  })
+}
 export async function collectPickerRows(page, selectors, {
   signal, targetValue = null, maxSteps, maxMs, settleMs, stabilityMs,
   restoreScroll = targetValue === null, pickerSearch = null,
   enforceFilterFact = false, proveCheckedUnion = false
 } = {}) {
-  const bounds = {
-    maxSteps: maxSteps ?? PICKER_COLLECT_BOUNDS.maxSteps,
-    maxMs: maxMs ?? PICKER_COLLECT_BOUNDS.maxMs,
-    settleMs: settleMs ?? PICKER_COLLECT_BOUNDS.settleMs,
-    stabilityMs: stabilityMs ?? PICKER_COLLECT_BOUNDS.stabilityMs
-  }
+  const bounds = clampPickerCollectBounds({ maxSteps, maxMs, settleMs, stabilityMs })
   const startedAt = Date.now()
   const union = new Map()
   const unionChecked = new Set()
@@ -1387,15 +1437,121 @@ export async function collectPickerRows(page, selectors, {
         { scrollTop: firstProbe.scrollTop }).catch(() => {})
   }
 }
+// Picker ownership: the option selectors are generic (Gemma
+// [role="menuitem"]), so visible options are not proof they belong to
+// the model picker — a profile/settings menu shares the role. Options
+// are trusted only when the trigger claims them open
+// (aria-expanded="true"), when they appear causally after our trigger
+// click, or when a pre-visible unowned menu is replaced/closed by that
+// click. Dismissal likewise Escapes only a menu we opened or the
+// trigger claims; an unowned foreign menu is never read or dismissed.
+// Ownership is tracked per page+selector pair; an explicit false
+// (mixed foreign+picker options) also blocks cleanup Escape.
+const pickerOwnership = new WeakMap()
+const pickerKey = (selectors) => `${selectors.modelTrigger}\n${selectors.modelOptions}`
+function setPickerOwned(page, selectors, owned) {
+  try {
+    let entries = pickerOwnership.get(page)
+    if (!entries) { entries = new Map(); pickerOwnership.set(page, entries) }
+    if (owned === null) entries.delete(pickerKey(selectors))
+    else entries.set(pickerKey(selectors), owned)
+  } catch { /* non-object page doubles: ownership proof falls back to aria state */ }
+}
+function pickerOwnedState(page, selectors) {
+  try { return pickerOwnership.get(page)?.get(pickerKey(selectors)) } catch { return undefined }
+}
+// Visible options spanning two distinct menu/listbox containers means
+// two menus are open at once; the union is not a model catalogue.
+async function assertSinglePickerContainer(options) {
+  if (typeof options.evaluateAll !== "function") return
+  const containers = await options.evaluateAll((nodes) => {
+    const seen = new Set()
+    for (const node of nodes) {
+      const container = node.closest?.('[role="menu"],[role="listbox"],[role="dialog"]')
+      if (container) seen.add(container)
+    }
+    return seen.size
+  }).catch(() => 0)
+  if (containers > 1)
+    throw layoutError("model-picker", "visible options span multiple menus and cannot be proven to be the model picker")
+}
 async function openModelPicker(page, selectors, signal) {
   signal?.throwIfAborted()
   const trigger = await usableVisible(page, selectors.modelTrigger, { stage: "model-trigger", signal, nearSelector: selectors.send })
   const options = page.locator(selectors.modelOptions).filter({ visible: true })
-  // Connection/continuation may find the reviewed menu already open. Toggling
-  // it again would close it and produce a misleading catalogue timeout.
-  if (await withUiTimeoutStage("model-trigger-state", () => trigger.getAttribute("aria-expanded")) !== "true" && !await options.count()) await clickUIControl(trigger, { stage: "model-picker-open" })
-  await withUiTimeoutStage("model-options-visible", () => options.first().waitFor({ state: "visible", timeout: 10_000 }))
-  return options
+  const expanded = await withUiTimeoutStage("model-trigger-state", () => trigger.getAttribute("aria-expanded"))
+  const preCount = await options.count()
+  // Connection/continuation may find the reviewed menu already open, with
+  // the trigger claiming it. Toggling it again would close it and produce
+  // a misleading catalogue timeout.
+  if (expanded === "true") {
+    await withUiTimeoutStage("model-options-visible", () => options.first().waitFor({ state: "visible", timeout: 10_000 }))
+    try { await assertSinglePickerContainer(options) }
+    catch (error) { setPickerOwned(page, selectors, false); throw error }
+    setPickerOwned(page, selectors, true)
+    return options
+  }
+  if (!preCount) {
+    await clickUIControl(trigger, { stage: "model-picker-open" })
+    await withUiTimeoutStage("model-options-visible", () => options.first().waitFor({ state: "visible", timeout: 10_000 }))
+    try { await assertSinglePickerContainer(options) }
+    catch (error) { setPickerOwned(page, selectors, false); throw error }
+    setPickerOwned(page, selectors, true)
+    return options
+  }
+  // Options are visible but the trigger does not claim them: they may be
+  // a foreign menu, or our picker open without aria-expanded. Tag the
+  // pre-existing rows, then click the trigger and let causality decide:
+  // foreign rows replaced by new rows, the trigger now claiming open
+  // with no foreign rows left, or everything closing (our picker was
+  // toggled shut; reopen it) all prove ownership. Foreign rows that
+  // stay, alone or mixed with ours, prove nothing: fail closed and
+  // leave both menus untouched.
+  const token = `picker-${Date.now()}-${Math.floor(Math.random() * 1e9)}`
+  if (typeof options.evaluateAll === "function")
+    await options.evaluateAll((nodes, value) => {
+      for (const node of nodes) node.setAttribute?.("data-maxrouter-preexisting", value)
+    }, token).catch(() => {})
+  await clickUIControl(trigger, { stage: "model-picker-open" })
+  const deadline = Date.now() + 2000
+  let emptySince = null
+  for (;;) {
+    signal?.throwIfAborted()
+    const count = await options.count()
+    const expandedNow = await trigger.getAttribute("aria-expanded").catch(() => null)
+    let tagged = 0, untagged = count
+    if (typeof options.evaluateAll === "function") {
+      const split = await options.evaluateAll((nodes, value) => ({
+        tagged: nodes.filter((node) =>
+          node.getAttribute?.("data-maxrouter-preexisting") === value).length,
+        total: nodes.length
+      }), token).catch(() => null)
+      if (split) { tagged = split.tagged; untagged = split.total - split.tagged }
+    }
+    if (count && tagged === 0 && (untagged > 0 || expandedNow === "true")) {
+      try { await assertSinglePickerContainer(options) }
+      catch (error) { setPickerOwned(page, selectors, false); throw error }
+      setPickerOwned(page, selectors, true)
+      return options
+    }
+    if (!count) {
+      emptySince ??= Date.now()
+      if (Date.now() - emptySince >= 300) {
+        // The click toggled our already-open picker shut; reopen it.
+        await clickUIControl(trigger, { stage: "model-picker-open" })
+        await withUiTimeoutStage("model-options-visible", () => options.first().waitFor({ state: "visible", timeout: 10_000 }))
+        try { await assertSinglePickerContainer(options) }
+        catch (error) { setPickerOwned(page, selectors, false); throw error }
+        setPickerOwned(page, selectors, true)
+        return options
+      }
+    } else emptySince = null
+    if (Date.now() >= deadline) {
+      setPickerOwned(page, selectors, false)
+      throw layoutError("model-picker", "visible options could not be proven to belong to the model picker")
+    }
+    await delay(100, undefined, { signal })
+  }
 }
 export async function discoverModels(page, site, selectors, options = {}) {
   await assertReady(page, site, selectors, { signal: options.signal })
@@ -1428,7 +1584,7 @@ function buildCatalogue(site, selectors, scope, rawRows, {
   const parsedRows = [...parsedByValue.values()]
     .map((row) => ({ value: row.value, name: row.name }))
   const assessment = assessCatalogueCompleteness({
-    rawRows, parsedRows, secondReadRows, setSize,
+    site: site?.id, rawRows, parsedRows, secondReadRows, setSize,
     allowExactDuplicates, requireUniqueNames: textIdentity,
     requireStabilityProof
   })
@@ -1543,7 +1699,13 @@ export async function discoverUIModels(page, site, selectors, {
   const composerBefore = await composerSnapshot(input)
   const assertComposerUnchanged = async () => {
     const after = await composerSnapshot(input)
-    if (composerBefore !== null && after !== null && after !== composerBefore)
+    // Fail closed on an unreadable snapshot: discovery is read-only
+    // only if the composer provably stayed byte-identical. A null
+    // before/after read (detached composer, evaluate failure) is
+    // unknown, never proof of unchanged.
+    if (composerBefore === null || after === null)
+      throw incompleteCatalogue("the chat composer could not be read during read-only model discovery, so it cannot be proven unchanged; no catalogue is advertised")
+    if (after !== composerBefore)
       throw incompleteCatalogue("the chat composer changed during read-only model discovery; it was not cleared or typed into")
   }
   if (selectors.modelSelect) {
@@ -1619,7 +1781,7 @@ export async function discoverUIModels(page, site, selectors, {
   try {
     await openModelPicker(page, selectors, signal)
     collected = await collectPickerRows(page, selectors, {
-      signal, ...pickerCollect,
+      ...pickerCollect, signal, targetValue: null, proveCheckedUnion: false,
       pickerSearch: pickerSearch ?? selectors.pickerSearchFact ?? null,
       enforceFilterFact: true
     })
@@ -1651,15 +1813,45 @@ async function dismissModelPickerAfter(page, selectors, failed) {
   if (!failed) return dismissModelPicker(page, selectors)
   await dismissModelPicker(page, selectors).catch(() => {})
 }
+// Is the currently visible option set provably the model picker's?
+// Tracked ownership from openModelPicker, a trigger claiming open
+// (aria-expanded="true"), or a trigger naming the container via
+// aria-controls/aria-owns. Visible options alone prove nothing: they
+// may be an unrelated profile/consent menu sharing the generic role.
+async function pickerMenuOwned(page, selectors, options) {
+  let owned = pickerOwnedState(page, selectors)
+  if (owned !== undefined) return owned
+  const trigger = page.locator(selectors.modelTrigger).filter({ visible: true })
+  owned = await trigger.count() === 1 &&
+    await trigger.getAttribute("aria-expanded") === "true"
+  if (!owned && typeof options.evaluateAll === "function") {
+    owned = await options.evaluateAll((nodes, triggerSelector) => {
+      if (typeof document === "undefined" || !nodes.length) return false
+      for (const triggerNode of document.querySelectorAll(triggerSelector)) {
+        const ids = [triggerNode.getAttribute?.("aria-controls"),
+          triggerNode.getAttribute?.("aria-owns")]
+          .filter(Boolean).flatMap((value) => value.split(/\s+/))
+        for (const id of ids) {
+          const container = document.getElementById?.(id)
+          if (container && nodes.every((node) => container.contains?.(node)))
+            return true
+        }
+      }
+      return false
+    }, selectors.modelTrigger).catch(() => false)
+  }
+  return owned
+}
 async function dismissModelPicker(page, selectors) {
   const options = page.locator(selectors.modelOptions).filter({ visible: true })
-  const trigger = page.locator(selectors.modelTrigger).filter({ visible: true })
-  const expanded = await trigger.count() === 1 && await trigger.getAttribute("aria-expanded") === "true"
-  // Own only the mapped menu. If opening was blocked by a different overlay,
-  // Escape must not silently dismiss that unrelated consent/payment dialog.
-  if (!expanded && !await options.count()) return
+  if (!await options.count()) { setPickerOwned(page, selectors, null); return }
+  // Own only the mapped menu: Escape must not silently dismiss an
+  // unrelated consent/profile dialog sharing the option role.
+  if (!await pickerMenuOwned(page, selectors, options)) return
   await page.keyboard.press("Escape")
-  await withUiTimeoutStage("model-options-hidden", () => options.first().waitFor({ state: "hidden", timeout: 5000 }))
+  try {
+    await withUiTimeoutStage("model-options-hidden", () => options.first().waitFor({ state: "hidden", timeout: 5000 }))
+  } finally { setPickerOwned(page, selectors, null) }
 }
 async function exactModelOption(options, selectors, model, knownRow = null) {
   return withUiTimeoutStage("model-option-read", async () => {
@@ -1680,9 +1872,31 @@ async function exactModelOption(options, selectors, model, knownRow = null) {
         // for rows discovered before name-line identity.
         const text = await option.innerText({ timeout: 2_000 })
         const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
-        while (lines.length > 1 &&
-          /^(pro|plus|premium|locked|paywall|subscribe|subscription|sign in|log in|upgrade|members only|paid plan|billing required)\b/i.test(lines[0]) &&
-          lines[0].length <= 40) lines.shift()
+        // Strip leading badge lines with the SAME rule discovery uses
+        // (pickerProbeInPage badgePhrase): an exact badge word, or a
+        // badge word governing an access phrase ("Upgrade to Pro").
+        // A model actually named "Pro Max" / "Upgrade Preview" is not
+        // a badge; the previous prefix regex stripped its name line
+        // and made a discovered model unselectable.
+        const badgeLine = (line) => {
+          const stripped = line.replace(/\s+/g, " ").trim().toLowerCase()
+            .replace(/^[^a-z0-9]+/, "").replace(/[^a-z0-9]+$/, "")
+          if (!stripped || stripped.length > 40) return false
+          if (["pro", "plus", "premium", "locked", "paywall", "subscribe",
+            "subscription", "sign in", "log in", "upgrade", "members only",
+            "paid plan", "billing required"].includes(stripped)) return true
+          const match = /^(upgrade|locked|pro|plus|premium|subscribe|subscription|sign in|log in|members only|paid plan|billing required|paywall)\b\s*(.*)$/
+            .exec(stripped)
+          return Boolean(match) &&
+            /^(to|for|only|plan|required|needed|unlock|access|feature|features|model|models|tier|subscription|users?|members?)\b/
+              .test(match[2])
+        }
+        while (lines.length > 1) {
+          const iconOnly = lines[0].includes("\u{1F512}") &&
+            !/[a-z0-9]/i.test(lines[0].replace(/\u{1F512}/gu, ""))
+          if (!badgeLine(lines[0]) && !iconOnly) break
+          lines.shift()
+        }
         const nameLine = (lines[0] || "").replace(/\u{1F512}/gu, " ")
           .replace(/\s+/g, " ").trim()
         value = nameLine === model.value ||
@@ -1809,17 +2023,36 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
     const displayed = await displayedName()
     return displayed === (model.fullName || model.name) || displayed === model.name
   }
-  if (selectors.modelIdAttribute === "text" && await labelMatches()) {
-    if (await page.locator(selectors.modelOptions).filter({ visible: true }).count()) await dismissModelPicker(page, selectors)
-    return
-  }
-  // Preserve-check fast path: the trigger label is the selected model's
-  // name, and the caller proved that name unique in the live catalogue,
-  // so a matching label is exact identity proof without another picker
-  // open/dismiss cycle per probe. A mismatch falls through to the full
-  // checked-state verification (and conflict refusal) below.
-  if (preserveCurrent && model.labelUnique && await labelMatches()) {
-    if (await page.locator(selectors.modelOptions).filter({ visible: true }).count()) await dismissModelPicker(page, selectors)
+  // Trigger-label fast paths (text identity, and preserve-check with a
+  // catalogue-proven unique label): a matching label is selection
+  // proof without another picker open/dismiss cycle per turn. It is
+  // never proof the selected row is selectable, though: a flagged
+  // model, or a locked/disabled/upgrade row in an already-open menu,
+  // must refuse instead of being accepted as the current model. With
+  // the menu closed the catalogue that minted the model already
+  // excluded locked rows, so the label proof stands.
+  const textSelected = selectors.modelIdAttribute === "text" && await labelMatches()
+  if (textSelected || (preserveCurrent && model.labelUnique && await labelMatches())) {
+    if (model.locked === true || model.disabled === true || model.upgrade === true)
+      throw new Error("BROWSER_MODEL_UNAVAILABLE")
+    const visibleOptions = page.locator(selectors.modelOptions).filter({ visible: true })
+    // Only a provably-owned open menu is verified/dismissed here; a
+    // foreign menu sharing the generic option role is neither read as
+    // the picker nor Escaped.
+    if (await visibleOptions.count() &&
+      await pickerMenuOwned(page, selectors, visibleOptions)) {
+      let verifyFailed = false
+      try {
+        let collected = null
+        if (typeof visibleOptions.evaluateAll === "function") {
+          collected = await collectPickerRows(page, selectors,
+            { ...pickerCollect, signal, targetValue: model.value, proveCheckedUnion: false })
+          if (!collected.targetFound) throw new Error("BROWSER_MODEL_UNAVAILABLE")
+        }
+        await exactModelOption(visibleOptions, selectors, model, collected?.targetRow)
+      } catch (error) { verifyFailed = true; throw error }
+      finally { await dismissModelPickerAfter(page, selectors, verifyFailed) }
+    }
     return
   }
   if (preserveCurrent && selectors.modelIdAttribute === "text") throw new Error("BROWSER_CONVERSATION_CONFLICT")
@@ -1835,7 +2068,7 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
     let collected = null
     if (typeof options.evaluateAll === "function") {
       collected = await collectPickerRows(page, selectors,
-        { signal, targetValue: model.value, proveCheckedUnion: selectors.modelIdAttribute !== "text", ...pickerCollect })
+        { ...pickerCollect, signal, targetValue: model.value, proveCheckedUnion: selectors.modelIdAttribute !== "text" })
       if (!collected.targetFound) throw new Error("BROWSER_MODEL_UNAVAILABLE")
       if (collected.checkedValues.length > 1) throw new Error("BROWSER_MODEL_UNAVAILABLE")
     }
@@ -1868,7 +2101,7 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
       let collected = null
       if (typeof options.evaluateAll === "function") {
         collected = await collectPickerRows(page, selectors,
-          { signal, targetValue: model.value, proveCheckedUnion: selectors.modelIdAttribute !== "text", ...pickerCollect })
+          { ...pickerCollect, signal, targetValue: model.value, proveCheckedUnion: selectors.modelIdAttribute !== "text" })
         if (!collected.targetFound) throw new Error("BROWSER_MODEL_UNAVAILABLE: website selection was not confirmed")
       }
       const match = await exactModelOption(options, selectors, model, collected?.targetRow)
@@ -1961,13 +2194,21 @@ export async function hasActiveGeneration(page, selector) {
   // nth().isEnabled() can wait for the entire action timeout when Stop hides
   // between those calls, instead of simply observing the generation finish.
   return withUiTimeoutStage("busy-state", () => page.locator(selector).filter({ visible: true }).evaluateAll((nodes) => nodes.some((node) => {
-    if (node.matches(":disabled")) return false
+    if (node.matches?.(":disabled")) return false
     // Honour explicit ARIA state and inherited disabled groups, including an
     // explicit false override. Walk shadow hosts as well as light-DOM parents.
-    for (let parent = node; parent; parent = parent.parentElement || parent.getRootNode()?.host) {
-      const state = parent.getAttribute("aria-disabled")
-      if (state === "true") return false
-      if (state === "false") break
+    // An inert or aria-hidden ancestor (a Stop parked behind a modal)
+    // is not a live generation, matching picker-row classification.
+    let ariaDisabledOverridden = false
+    for (let parent = node; parent; parent = parent.parentElement || parent.getRootNode?.()?.host) {
+      const inert = parent.getAttribute?.("inert")
+      if (inert !== null && inert !== undefined) return false
+      if (parent.getAttribute?.("aria-hidden") === "true") return false
+      if (!ariaDisabledOverridden) {
+        const state = parent.getAttribute?.("aria-disabled")
+        if (state === "true") return false
+        if (state === "false") ariaDisabledOverridden = true
+      }
     }
     return true
   })))
@@ -2265,27 +2506,33 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   // preserve-check above can take seconds (picker open/dismiss), and in
   // that window a manual send in the shared tab, a late picker reset or
   // a quota gate must not turn into our dispatch or our answer. Recheck
-  // busy, error, answer count, Send enabled and the composer contents.
-  // A challenge appearing in this window pauses a probe (bounded human
-  // window) and then re-runs the whole bundle: state may have changed
-  // while the human solved it. Never dispatch into an active challenge.
-  for (;;) {
-    if (await hasVisibleChallenge(page)) {
-      if (!captchaPause) throw captchaError("dispatch-gate")
-      if (!await waitChallengeClear(page, { timeoutMs: captchaWaitMs, signal: prepSignal, onChallenge }))
-        throw captchaError("dispatch-gate")
-      prepSignal?.throwIfAborted()
-      continue
+  // busy, error, answer count/history, Send enabled, the composer
+  // contents and the site. A challenge appearing in this window pauses
+  // a probe (bounded human window) and then re-runs the whole bundle:
+  // state may have changed while the human solved it. Never dispatch
+  // into an active challenge.
+  const finalGate = async () => {
+    for (;;) {
+      if (await hasVisibleChallenge(page)) {
+        if (!captchaPause) throw captchaError("dispatch-gate")
+        if (!await waitChallengeClear(page, { timeoutMs: captchaWaitMs, signal: prepSignal, onChallenge }))
+          throw captchaError("dispatch-gate")
+        prepSignal?.throwIfAborted()
+        continue
+      }
+      break
     }
-    break
+    assertSite(page, site)
+    if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
+    if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
+    if (await elementCount(page, selectors) !== expectedElements(selectors, expectedAnswers)) throw new Error("BROWSER_CHAT_NOT_EMPTY")
+    if (expectedAnswerHashes) await assertAnswerHistory(page, selectors, expectedAnswerHashes, { answerCount: expectedAnswers })
+    if (!await send.isEnabled()) throw new Error("BROWSER_SEND_DISABLED: finish site consent or sign-in manually")
+    const refilled = await withUiTimeoutStage("composer-readback", () => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value))
+    if (normalize(refilled) !== normalize(prompt)) throw new Error("BROWSER_COMPOSER_MISMATCH: the website composer altered the prompt; nothing was sent")
+    assertSite(page, site)
   }
-  if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
-  if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
-  if (await elementCount(page, selectors) !== expectedElements(selectors, expectedAnswers)) throw new Error("BROWSER_CHAT_NOT_EMPTY")
-  if (!await send.isEnabled()) throw new Error("BROWSER_SEND_DISABLED: finish site consent or sign-in manually")
-  const refilled = await withUiTimeoutStage("composer-readback", () => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value))
-  if (normalize(refilled) !== normalize(prompt)) throw new Error("BROWSER_COMPOSER_MISMATCH: the website composer altered the prompt; nothing was sent")
-  assertSite(page, site)
+  await finalGate()
   // Host-timeout abort landing after fill but before the click left the
   // filled draft unsent in the owner's window while the host moved to
   // the next model (v0.1.5 screenshot: probe filled, model selected,
@@ -2298,18 +2545,27 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   // instead of a poisoned draft. Continuations never opt in.
   // Caller dispatch gate (probe stagger / site-wide challenge pause)
   // at the submit instant itself, after every final gate above. The
-  // wait can be long, so re-prove no challenge appeared on this tab
-  // before the single click.
+  // wait can be long — the shared tab may be edited, the model reset,
+  // Send disabled or the tab navigated meanwhile — so the WHOLE final
+  // bundle is re-proved after it, model identity included, not just
+  // challenge/busy/error/count. A model drift during the wait is a
+  // preserve-check conflict, never a silent dispatch on the new model
+  // and never a silent switch back.
   if (beforeSubmit) {
     await beforeSubmit()
-    if (await hasVisibleChallenge(page)) {
-      if (!captchaPause) throw captchaError("dispatch-gate")
-      if (!await waitChallengeClear(page, { timeoutMs: captchaWaitMs, signal: prepSignal, onChallenge }))
-        throw captchaError("dispatch-gate")
+    prepSignal?.throwIfAborted()
+    for (let attempt = 0; ; attempt++) {
+      if (expectedModel && !(labelBeforeFill && await triggerLabel() === labelBeforeFill))
+        await selectModel(page, selectors, expectedModel,
+          { preserveCurrent: true, allowAbsentTrigger: expectedAnswers > 0, signal: prepSignal })
+      const labelAtGate = expectedModel ? await triggerLabel() : null
+      await finalGate()
+      // The gate itself can wait (challenge pause): if the trigger
+      // label moved during it, re-prove the model once; a second
+      // drift fails closed instead of dispatching on an unproven model.
+      if (!expectedModel || await triggerLabel() === labelAtGate) break
+      if (attempt >= 1) throw new Error("BROWSER_CONVERSATION_CONFLICT")
     }
-    if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
-    if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
-    if (await elementCount(page, selectors) !== expectedElements(selectors, expectedAnswers)) throw new Error("BROWSER_CHAT_NOT_EMPTY")
   }
   if (!(dispatchAfterTimeoutAbort && signal?.aborted && signal.reason?.name === "TimeoutError"))
     signal?.throwIfAborted()

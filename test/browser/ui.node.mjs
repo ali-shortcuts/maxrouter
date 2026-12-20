@@ -14,7 +14,7 @@ import { newProfileId, profilePath } from "../../src/browser/profiles.mjs"
 import { mkdtemp, rm, realpath, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { clickUIControl, assertReady, freshChat, discoverModels, discoverUIModels, probePickerWindow, sendChat, selectModel, attachLayoutDiagnostics, compactSnifferDetail } from "../../src/browser/ui.mjs"
+import { clickUIControl, assertReady, freshChat, discoverModels, discoverUIModels, probePickerWindow, sendChat, selectModel, attachLayoutDiagnostics, compactSnifferDetail, usableVisible, hasActiveGeneration } from "../../src/browser/ui.mjs"
 // Sniffer diagnostics log must never write into the real profile root
 // during fixture runs.
 process.env.MULTIVERSE_BROWSER_DIR ||= join(tmpdir(), "oma-ui-node-diagnostics")
@@ -4955,4 +4955,251 @@ test("partial round 1 (one uncertain model): round 2 dispatches every other mode
     assert.deepEqual(round3.out, CUSTOM_MODELS.map(() => "OK"), "round 3 all answer after the slow answer lands")
     assert.equal(round3.perModel[5], 0, "landed slow answer is recorded/served, not replayed")
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
+})
+
+// ---- Duck/Gemma lane-2 gaps (2026-12-20 review) ----
+// Local fixture DOM only; no live website traffic.
+
+test("lane2: beforeSubmit wait re-proves composer contents before dispatch", async () => {
+  const { context, page, submissions } = await fixture({ customPicker: true })
+  try {
+    await assert.rejects(sendChat(page, site, customSelectors, {
+      prompt: "hello", timeoutMs: 5000,
+      beforeSubmit: async () => {
+        await page.evaluate(() => { document.getElementById("prompt").value = "tampered" })
+      }
+    }), /BROWSER_COMPOSER_MISMATCH/)
+    assert.equal(submissions.length, 0)
+  } finally { await context.close() }
+})
+
+test("lane2: beforeSubmit wait re-proves Send enabled before dispatch", async () => {
+  const { context, page, submissions } = await fixture({ customPicker: true })
+  try {
+    await assert.rejects(sendChat(page, site, customSelectors, {
+      prompt: "hello", timeoutMs: 5000,
+      beforeSubmit: async () => {
+        await page.evaluate(() => { document.getElementById("send").disabled = true })
+      }
+    }), /BROWSER_SEND_DISABLED/)
+    assert.equal(submissions.length, 0)
+  } finally { await context.close() }
+})
+
+test("lane2: beforeSubmit wait re-proves the selected model before dispatch", async () => {
+  const { context, page, submissions } = await fixture({ customPicker: true })
+  try {
+    const models = await discoverModels(page, site, customSelectors)
+    const modelA = [...models.values()][0]
+    await assert.rejects(sendChat(page, site, customSelectors, {
+      prompt: "hello", timeoutMs: 5000, expectedModel: modelA,
+      beforeSubmit: async () => {
+        // A reactive reset / manual switch during the stagger wait.
+        await page.evaluate(() => {
+          document.getElementById("trigger").textContent = "Model B"
+          const rows = [...document.querySelectorAll('[role="menuitemradio"]')]
+          rows.forEach((row, i) => row.setAttribute("aria-checked", String(i === 1)))
+        })
+      }
+    }), /BROWSER_CONVERSATION_CONFLICT|BROWSER_MODEL_UNAVAILABLE/)
+    assert.equal(submissions.length, 0)
+  } finally { await context.close() }
+})
+
+test("lane2: beforeSubmit wait re-proves the site before dispatch", async () => {
+  const { context, page, submissions } = await fixture({ customPicker: true })
+  try {
+    await assert.rejects(sendChat(page, site, customSelectors, {
+      prompt: "hello", timeoutMs: 5000,
+      beforeSubmit: async () => { await page.goto("about:blank") }
+    }), /BROWSER_LOGIN_REQUIRED/)
+    assert.equal(submissions.length, 0)
+  } finally { await context.close() }
+})
+
+test("lane2: usableVisible lone candidate still needs usability proof", async () => {
+  const { context, page } = await fixture()
+  try {
+    await page.evaluate(() => {
+      document.body.insertAdjacentHTML("beforeend",
+        '<button id="lone-disabled" disabled>Disabled</button>' +
+        '<button id="lone-aria-disabled" aria-disabled="true">Aria disabled</button>' +
+        '<textarea id="lone-readonly" readonly></textarea>' +
+        '<div inert><button id="lone-inert">Inert</button></div>' +
+        '<button id="lone-ok">OK</button>')
+    })
+    await assert.rejects(usableVisible(page, "#lone-disabled", { settleMs: 300 }), /BROWSER_LAYOUT_CHANGED/)
+    await assert.rejects(usableVisible(page, "#lone-aria-disabled", { settleMs: 300 }), /BROWSER_LAYOUT_CHANGED/)
+    await assert.rejects(usableVisible(page, "#lone-readonly", { settleMs: 300, editable: true }), /BROWSER_LAYOUT_CHANGED/)
+    await assert.rejects(usableVisible(page, "#lone-inert", { settleMs: 300 }), /BROWSER_LAYOUT_CHANGED/)
+    const ok = await usableVisible(page, "#lone-ok", { settleMs: 300 })
+    assert.equal(await ok.innerText(), "OK")
+  } finally { await context.close() }
+})
+
+async function gemmaLaneFixture(setup) {
+  const gemma = siteById("gemma")
+  const { context, page, submissions } = await fixture({}, gemma)
+  await page.evaluate(setup)
+  return { gemma, context, page, submissions }
+}
+
+test("lane2: openModelPicker does not trust a foreign menu's options as models", async () => {
+  const { gemma, context, page } = await gemmaLaneFixture(() => {
+    document.body.innerHTML =
+      '<textarea aria-label="Ask Gemma AI"></textarea>' +
+      '<button aria-label="Send message">Send</button>' +
+      '<button id="trigger" aria-haspopup="menu" aria-expanded="false">Model A</button>' +
+      '<div id="foreign"><button role="menuitem">Profile</button>' +
+      '<button role="menuitem">Settings</button></div>' +
+      '<div id="menu" hidden><button role="menuitem">Model A</button>' +
+      '<button role="menuitem">Model B</button></div>'
+    const trigger = document.getElementById("trigger")
+    trigger.onclick = () => {
+      // Outside-click closes the foreign menu; the picker opens.
+      document.getElementById("foreign").hidden = true
+      const menu = document.getElementById("menu")
+      menu.hidden = !menu.hidden
+      trigger.setAttribute("aria-expanded", String(!menu.hidden))
+    }
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return
+      document.getElementById("menu").hidden = true
+      document.getElementById("foreign").hidden = true
+      trigger.setAttribute("aria-expanded", "false")
+    })
+  })
+  try {
+    const models = await discoverUIModels(page, gemma, gemma.selectors)
+    assert.deepEqual([...models.values()].map((m) => m.name), ["Model A", "Model B"])
+    assert.equal(await page.locator("#menu").isVisible(), false)
+  } finally { await context.close() }
+})
+
+test("lane2: picker options that stay mixed with a foreign menu fail closed, foreign menu untouched", async () => {
+  const { gemma, context, page } = await gemmaLaneFixture(() => {
+    document.body.innerHTML =
+      '<textarea aria-label="Ask Gemma AI"></textarea>' +
+      '<button aria-label="Send message">Send</button>' +
+      '<button id="trigger" aria-haspopup="menu" aria-expanded="false">Model A</button>' +
+      '<div id="foreign"><button role="menuitem">Profile</button></div>' +
+      '<div id="menu" hidden><button role="menuitem">Model A</button></div>'
+    const trigger = document.getElementById("trigger")
+    trigger.onclick = () => {
+      document.getElementById("menu").hidden = false
+      trigger.setAttribute("aria-expanded", "true")
+    }
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return
+      document.getElementById("menu").hidden = true
+      document.getElementById("foreign").hidden = true
+      trigger.setAttribute("aria-expanded", "false")
+    })
+  })
+  try {
+    await assert.rejects(discoverUIModels(page, gemma, gemma.selectors), /BROWSER_LAYOUT_CHANGED/)
+    assert.equal(await page.locator("#foreign").isVisible(), true,
+      "cleanup Escape must not dismiss the unowned foreign menu")
+  } finally { await context.close() }
+})
+
+test("lane2: dismissModelPicker never Escapes an unowned foreign menu", async () => {
+  const { gemma, context, page } = await gemmaLaneFixture(() => {
+    document.body.innerHTML =
+      '<textarea aria-label="Ask Gemma AI"></textarea>' +
+      '<button aria-label="Send message">Send</button>' +
+      '<button id="trigger" aria-haspopup="menu" aria-expanded="false">Model A</button>' +
+      '<div id="foreign"><button role="menuitem">Profile</button></div>' +
+      '<div id="menu" hidden><button role="menuitem">Model A</button></div>'
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") document.getElementById("foreign").hidden = true
+    })
+  })
+  try {
+    // Trigger label already matches: the fast path must not Escape the
+    // foreign menu that happens to share the generic menuitem role.
+    await selectModel(page, gemma.selectors, { value: "Model A", name: "Model A", fullName: "Model A" })
+    assert.equal(await page.locator("#foreign").isVisible(), true)
+  } finally { await context.close() }
+})
+
+test("lane2: exactModelOption badge stripping matches discovery for Pro/Upgrade model names", async () => {
+  const { gemma, context, page } = await gemmaLaneFixture(() => {
+    document.body.innerHTML =
+      '<textarea aria-label="Ask Gemma AI"></textarea>' +
+      '<button aria-label="Send message">Send</button>' +
+      '<button id="trigger" aria-haspopup="menu" aria-expanded="false">Other</button>' +
+      '<div id="menu" hidden>' +
+      '<button role="menuitem">Other</button>' +
+      '<button role="menuitem"><div>Pro Max</div><div>Fast coding</div></button>' +
+      '<button role="menuitem"><div>Upgrade Preview</div><div>Sneak peek</div></button>' +
+      '</div>'
+    const trigger = document.getElementById("trigger"), menu = document.getElementById("menu")
+    trigger.onclick = () => {
+      menu.hidden = !menu.hidden
+      trigger.setAttribute("aria-expanded", String(!menu.hidden))
+    }
+    menu.querySelectorAll('[role="menuitem"]').forEach((item) => {
+      item.onclick = () => {
+        trigger.textContent = item.innerText.split("\n")[0]
+        menu.hidden = true
+        trigger.setAttribute("aria-expanded", "false")
+      }
+    })
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { menu.hidden = true; trigger.setAttribute("aria-expanded", "false") }
+    })
+  })
+  try {
+    const models = await discoverUIModels(page, gemma, gemma.selectors)
+    assert.deepEqual([...models.values()].map((m) => m.name),
+      ["Other", "Pro Max", "Upgrade Preview"])
+    const proMax = [...models.values()].find((m) => m.name === "Pro Max")
+    await selectModel(page, gemma.selectors, proMax)
+    assert.equal((await page.locator("#trigger").innerText()).trim(), "Pro Max")
+    const preview = [...models.values()].find((m) => m.name === "Upgrade Preview")
+    await selectModel(page, gemma.selectors, preview)
+    assert.equal((await page.locator("#trigger").innerText()).trim(), "Upgrade Preview")
+  } finally { await context.close() }
+})
+
+test("lane2: hasActiveGeneration ignores inert and aria-hidden ancestors", async () => {
+  const { context, page } = await fixture()
+  try {
+    await page.evaluate(() => {
+      document.body.insertAdjacentHTML("beforeend",
+        '<div inert><button class="stop-inert">Stop</button></div>' +
+        '<div aria-hidden="true"><button class="stop-hidden">Stop</button></div>' +
+        '<button class="stop-live">Stop</button>')
+    })
+    assert.equal(await hasActiveGeneration(page, ".stop-inert"), false)
+    assert.equal(await hasActiveGeneration(page, ".stop-hidden"), false)
+    assert.equal(await hasActiveGeneration(page, ".stop-live"), true)
+  } finally { await context.close() }
+})
+
+test("lane2: freshChat alt New Chat never clicks a chat-history title", async () => {
+  const { gemma, context, page } = await gemmaLaneFixture(() => {
+    localStorage.removeItem("historyClicked")
+    document.body.innerHTML =
+      '<aside><button aria-label="Start a new chat from the sidebar" hidden>New chat</button>' +
+      '<ul><li><button id="history">New Chat ideas</button></li></ul></aside>' +
+      '<main><section id="answers"></section>' +
+      '<textarea aria-label="Ask Gemma AI"></textarea>' +
+      '<button aria-haspopup="menu" aria-expanded="false">Model A</button>' +
+      '<button aria-label="Send message">Send</button>' +
+      '<button aria-label="Stop generating" hidden>Stop</button></main>'
+    document.getElementById("history").onclick = () => {
+      localStorage.setItem("historyClicked", "1")
+      const answer = document.createElement("div")
+      answer.className = "chat-markdown bg-transparent text-foreground"
+      answer.textContent = "old answer"
+      document.getElementById("answers").append(answer)
+    }
+  })
+  try {
+    // No usable alt control: home navigation fallback, history untouched.
+    await freshChat(page, gemma, gemma.selectors, { settleTimeoutMs: 1500 })
+    assert.equal(await page.evaluate(() => localStorage.getItem("historyClicked")), null)
+  } finally { await context.close() }
 })

@@ -388,3 +388,67 @@ test("two processes updating one checkpoint lose no writes", async () => {
   expect(loaded.sequence).toBe(created.sequence + 16)
   expect(loaded.workspace.dirtyCount).toBe(created.workspace.dirtyCount + 16)
 })
+
+test("create cannot overwrite an existing checkpoint by reusing its id", async () => {
+  const { store } = await tempStore()
+  const created = await store.create(baseInput())
+  await store.transition("duckai", created.checkpointId, "dispatch-pending")
+  const uncertain = await store.transition(
+    "duckai", created.checkpointId, "dispatched-uncertain")
+  // A second create naming the same id must not reset sequence/phase
+  // and launder the uncertain turn into a fresh ready checkpoint.
+  await expect(store.create(baseInput({ checkpointId: created.checkpointId })))
+    .rejects.toThrow("BROWSER_CHECKPOINT_CONFLICT")
+  const loaded = await store.load("duckai", created.checkpointId)
+  expect(loaded.phase).toBe("dispatched-uncertain")
+  expect(loaded.sequence).toBe(uncertain.sequence)
+})
+
+test("verifyResume requires reconciliation for dispatch-pending and paused dispatched turns", async () => {
+  const { store } = await tempStore()
+  const history = keys(["task", "answer"])
+  const verdictFor = (checkpoint) => verifyResume(checkpoint, {
+    siteId: "duckai", profileId: PROFILE, modelId: "ui-abc123",
+    messageKeys: history
+  })
+  const created = await store.create(baseInput({ messageKeys: history }))
+  expect(verdictFor(created).requiresReconciliation).toBe(false)
+  // Stamped before submit: after a restart the submit may or may not
+  // have happened, so exact history alone never proves a resend safe.
+  const pending = await store.transition("duckai", created.checkpointId, "dispatch-pending")
+  expect(verdictFor(pending).requiresReconciliation).toBe(true)
+  // Submitted, then paused: the outcome is unrecorded until tab
+  // evidence reconciles it, in either pause flavour.
+  const pausedChallenge = await store.transition(
+    "duckai", created.checkpointId, "paused-challenge", {
+      stall: {
+        kind: "challenge", atPhase: "during-generation",
+        dispatchState: "dispatched", since: created.createdAt, deadline: null
+      },
+      lastErrorCode: "BROWSER_CAPTCHA_REQUIRED"
+    })
+  expect(verdictFor(pausedChallenge).requiresReconciliation).toBe(true)
+  const pausedLogin = await store.transition(
+    "duckai", created.checkpointId, "paused-login", {
+      stall: {
+        kind: "login-expired", atPhase: "during-generation",
+        dispatchState: "dispatched", since: created.createdAt, deadline: null
+      },
+      lastErrorCode: "BROWSER_SESSION_EXPIRED"
+    })
+  expect(verdictFor(pausedLogin).requiresReconciliation).toBe(true)
+})
+
+test("prune never deletes expired uncertain evidence", async () => {
+  let now = 1_700_000_000_000
+  const { store } = await tempStore({ clock: () => now })
+  const created = await store.create(baseInput({ ttlMs: 60_000 }))
+  await store.transition("duckai", created.checkpointId, "dispatch-pending")
+  await store.transition("duckai", created.checkpointId, "dispatched-uncertain")
+  now += 61_000
+  // Expiry refuses resume, but housekeeping must not silently erase
+  // the only proof the turn may have landed; explicit deletion only.
+  expect(await store.prune("duckai")).toBe(0)
+  const loaded = await store.load("duckai", created.checkpointId, { allowExpired: true })
+  expect(loaded.phase).toBe("dispatched-uncertain")
+})

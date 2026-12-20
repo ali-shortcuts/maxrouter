@@ -481,3 +481,13 @@ test("readiness: configured toolOptIns flip exact ui2- identity; absent opt-in n
   expect(expired.toolCall.advertised).toBe(false)
   expect(expired.nextAction.configExample).toBeDefined()
 })
+
+test("readiness: a recorded marker failure outranks even a precomputed opt-in boolean", () => {
+  const now = Date.now()
+  const model = `ui2-${"b".repeat(32)}`
+  const r = modelReadiness({ site: "duckai", model, auth: "guest",
+    tested: { ...flagsAt(3, now), failed: true }, mapping: readyMap,
+    toolOptIn: true, now })
+  expect(r.toolCall.advertised).toBe(false)
+  expect(r.toolCall.reason).not.toBe("opt-in-enabled")
+})

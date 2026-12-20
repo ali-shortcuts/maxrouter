@@ -309,15 +309,24 @@ export interface ModelTestFlags {
  * still resolve exactly); any other id shape is dropped, never listed
  * or resolved. `legacyId` is the pre-v2 ui- id of the same row, the
  * only sound bridge for migrating a stored legacy selection, because the
- * scoped hash cannot be reversed. The harness strips rows to {id, name}
- * today, so both extra fields are optional and absent flags read as
- * untested, never as a capability claim.
+ * scoped hash cannot be reversed. `toolOptIn` is the owner's explicit
+ * risk acceptance for this exact identity (model-tests.mjs), forwarded
+ * by the harness only from validated site config; it is re-validated
+ * here and labelled "tools untested, owner enabled", never a tier
+ * claim. Absent flags/opt-in read as untested, never as a capability.
  */
 export interface CatalogEntry {
   id: string
   name: string
   legacyId?: string
   modelTestFlags?: ModelTestFlags
+  toolOptIn?: {
+    modelId: string
+    acknowledged?: string
+    issuedAt?: number
+    expiresAt?: number
+    revoked?: boolean
+  }
 }
 
 const SCOPED_MODEL_ID = /^ui2-[0-9a-f]{32}$/
@@ -348,41 +357,103 @@ const FLAG_KEYS = new Set([
 ])
 
 /**
- * Honest display suffix derived only from validated model-test flags.
- * Inconsistent, expired, far-future-dated (past the claim TTL cap) or
- * malformed flags fail closed to "(untested)";
- * partial proof (L0-L3) is "(untested for tools)", never upgraded.
+ * Live owner tool opt-in for this exact row, mirroring
+ * activeToolOptIn/normalizeToolOptIn in src/browser/model-tests.mjs:
+ * exact acknowledgement, exact scoped identity, bounded integer
+ * window (at most the 30-day TTL cap, not yet issued beyond clock
+ * skew, not expired), no unknown fields, never revoked. Anything
+ * else proves nothing. Kept as literals so this adapter stays
+ * loadable standalone by the DSH host; keep in sync.
+ */
+const TOOL_OPT_IN_KEYS = new Set(["modelId", "acknowledged", "issuedAt", "expiresAt", "revoked"])
+function hasLiveToolOptIn(entry: CatalogEntry, now: number): boolean {
+  const optIn = entry.toolOptIn
+  if (!optIn || typeof optIn !== "object" || Array.isArray(optIn)) return false
+  if (Object.keys(optIn).some((key) => !TOOL_OPT_IN_KEYS.has(key))) return false
+  if (optIn.modelId !== entry.id || !SCOPED_MODEL_ID.test(entry.id)) return false
+  if (optIn.revoked !== undefined && optIn.revoked !== false) return false
+  if (optIn.acknowledged !== "enable tools (untested)") return false
+  return Number.isInteger(optIn.issuedAt) && Number.isInteger(optIn.expiresAt)
+    && Number.isFinite(now)
+    && (optIn.expiresAt as number) > (optIn.issuedAt as number)
+    && (optIn.expiresAt as number) - (optIn.issuedAt as number) <= MAX_CLAIM_TTL_MS
+    && (optIn.issuedAt as number) <= now + CLAIM_CLOCK_SKEW_MS
+    && (optIn.expiresAt as number) > now
+}
+
+/**
+ * Honest display suffix derived only from validated model-test flags
+ * or a live exact-identity owner tool opt-in. Inconsistent, expired,
+ * far-future-dated (past the claim TTL cap) or malformed flags read
+ * as the untested baseline (mirroring testedFlagsOf); partial proof
+ * (L0-L3) is "(untested for tools)", never upgraded, and an opt-in
+ * over L2/L3 proof keeps both facts. A recorded marker failure and
+ * L4+ proof both outrank the opt-in label.
  */
 function capabilitySuffix(entry: CatalogEntry, now: number): string {
   const flags = entry.modelTestFlags
-  if (!flags || typeof flags !== "object" || Array.isArray(flags)) return "(untested)"
-  if (Object.keys(flags).some((key) => !FLAG_KEYS.has(key))) return "(untested)"
-  const { level } = flags
-  if (!Number.isInteger(level) || level < -1 || level > 5) return "(untested)"
-  const consistent =
-    flags.listed === (level >= 0) && flags.selectable === (level >= 1) &&
-    flags.answers === (level >= 2) && flags.continues === (level >= 3) &&
-    flags.toolMarker === (level >= 4) && flags.codingLoop === (level >= 5) &&
-    flags.toolCallClaim === (level >= 4) && flags.codingAgentClaim === (level >= 5) &&
-    typeof flags.repairAssisted === "boolean" &&
-    (!flags.repairAssisted || level >= 4) &&
-    (flags.failed === undefined || typeof flags.failed === "boolean") &&
-    !(flags.failed === true && level >= 4) &&
-    (level < 0 ? flags.expiresAt === null
-      : typeof flags.expiresAt === "number" && Number.isFinite(flags.expiresAt)
-        && Number.isFinite(now) && flags.expiresAt > now
-        && flags.expiresAt <= now + MAX_CLAIM_TTL_MS + CLAIM_CLOCK_SKEW_MS)
-  if (!consistent) return "(untested)"
-  if (flags.failed === true) return level >= 4 ? "(untested)" : "(tool test failed)"
-  const repair = flags.repairAssisted ? ", repair-assisted" : ""
+  let level = -1
+  let failed = false
+  let repairAssisted = false
+  if (flags && typeof flags === "object" && !Array.isArray(flags)
+    && !Object.keys(flags).some((key) => !FLAG_KEYS.has(key))
+    && Number.isInteger(flags.level) && flags.level >= -1 && flags.level <= 5) {
+    const candidate = flags.level
+    const consistent =
+      flags.listed === (candidate >= 0) && flags.selectable === (candidate >= 1) &&
+      flags.answers === (candidate >= 2) && flags.continues === (candidate >= 3) &&
+      flags.toolMarker === (candidate >= 4) && flags.codingLoop === (candidate >= 5) &&
+      flags.toolCallClaim === (candidate >= 4) && flags.codingAgentClaim === (candidate >= 5) &&
+      typeof flags.repairAssisted === "boolean" &&
+      (!flags.repairAssisted || candidate >= 4) &&
+      (flags.failed === undefined || typeof flags.failed === "boolean") &&
+      !(flags.failed === true && candidate >= 4) &&
+      (candidate < 0 ? flags.expiresAt === null
+        : typeof flags.expiresAt === "number" && Number.isFinite(flags.expiresAt)
+          && Number.isFinite(now) && flags.expiresAt > now
+          && flags.expiresAt <= now + MAX_CLAIM_TTL_MS + CLAIM_CLOCK_SKEW_MS)
+    if (consistent) {
+      level = candidate
+      failed = flags.failed === true
+      repairAssisted = flags.repairAssisted
+    }
+  }
+  if (failed) return "(tool test failed)"
+  const repair = repairAssisted ? ", repair-assisted" : ""
   if (level >= 5) return `(L5 coding proven${repair})`
   if (level >= 4) return `(L4 tool proven${repair})`
+  if (hasLiveToolOptIn(entry, now))
+    return level >= 2
+      ? `(L${level} proven; tools untested, owner enabled)`
+      : "(tools untested, owner enabled)"
   if (level >= 0) return "(untested for tools)"
   return "(untested)"
 }
 
+// Suffixes this face ever emits. A website-controlled catalogue name
+// can carry our own suffix text (once or stacked) to forge a claim;
+// strip it before appending the honest suffix, mirroring index.mjs.
+const CAPABILITY_SUFFIXES = [
+  " (L3 proven; tools untested, owner enabled)",
+  " (L2 proven; tools untested, owner enabled)",
+  " (tools untested, owner enabled)",
+  " (L5 coding proven, repair-assisted)",
+  " (L4 tool proven, repair-assisted)",
+  " (L5 coding proven)",
+  " (L4 tool proven)",
+  " (untested for tools)",
+  " (tool test failed)",
+  " (untested)",
+]
+
 function displayName(entry: CatalogEntry, now: number): string {
-  return `${entry.name} ${capabilitySuffix(entry, now)}`
+  let base = entry.name
+  for (;;) {
+    const suffix = CAPABILITY_SUFFIXES.find((candidate) => base.endsWith(candidate))
+    if (!suffix) break
+    base = base.slice(0, -suffix.length)
+  }
+  return `${base.trim() || entry.name.trim()} ${capabilitySuffix(entry, now)}`
 }
 
 /**

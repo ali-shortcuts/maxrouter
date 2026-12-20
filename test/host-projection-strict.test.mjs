@@ -21,7 +21,9 @@ const flagsAt = (level, extra = {}) => ({
   expiresAt: level >= 0 ? Date.now() + HOUR : null,
   ...extra
 })
-const scopeFor = (value, site = "duckai") => ({ site, value })
+const scopeFor = (value, site = "duckai") => site === "arena"
+  ? { site, mode: "Chat", modality: "Text", value }
+  : { site, value }
 const entryFor = (value, extra = {}) => {
   const identity = scopeFor(value)
   const id = modelIdFor(identity)

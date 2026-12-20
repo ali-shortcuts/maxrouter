@@ -316,3 +316,49 @@ test("re-login never erases uncertainty; bogus classification fails closed; no s
   })).rejects.toThrow("BROWSER_CHECKPOINT_CONFLICT")
   expect(await switchStore.list("gemma")).toEqual([])
 })
+
+test("uncertainty recorded during the challenge wait is never laundered by clearance", async () => {
+  const { store, checkpoint, clock, sleep } = await fixture()
+  let probes = 0
+  const result = await pauseForChallenge({
+    store, checkpoint, clock, sleep,
+    probeChallenge: async () => {
+      probes++
+      if (probes === 1) {
+        // Another writer proves mid-wait that the turn may already
+        // have been dispatched; clearance must route to evidence
+        // reconciliation, never back to a dispatchable phase.
+        await store.transition("duckai", checkpoint.checkpointId,
+          "dispatched-uncertain", {
+            stall: {
+              kind: "challenge", atPhase: "after-dispatch-uncertain",
+              dispatchState: "uncertain", since: clock(), deadline: null
+            },
+            lastErrorCode: "BROWSER_CAPTCHA_REQUIRED"
+          })
+        return true
+      }
+      return false
+    },
+    waitMs: 60_000, pollMs: 250, dispatchState: "not-dispatched"
+  })
+  expect(result.resumePhase).toBe("dispatched-uncertain")
+  expect(result.checkpoint.phase).toBe("dispatched-uncertain")
+  expect((await store.load("duckai", checkpoint.checkpointId)).phase)
+    .toBe("dispatched-uncertain")
+})
+
+test("non-finite wait/poll values still pause durably inside a bounded window", async () => {
+  const { store, checkpoint, clock, sleep } = await fixture()
+  let probes = 0
+  const notifications = []
+  const result = await pauseForChallenge({
+    store, checkpoint, clock, sleep,
+    probeChallenge: async () => ++probes <= 1,
+    notify: async (payload) => notifications.push(payload),
+    waitMs: Number.NaN, pollMs: Number.NaN, dispatchState: "not-dispatched"
+  })
+  expect(result.cleared).toBe(true)
+  expect(Number.isFinite(notifications[0].deadline)).toBe(true)
+  expect(notifications[0].deadline).toBeGreaterThan(clock())
+})

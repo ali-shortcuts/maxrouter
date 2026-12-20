@@ -17,11 +17,11 @@ import { SITES, siteById, selectorMap, mappingReport } from "./sites.mjs"
 import { modelReadiness } from "../doctor.mjs"
 import { digest, validConversationKey } from "./conversations.mjs"
 import { CheckpointStore, CHECKPOINT_PHASES } from "./checkpoint.mjs"
-import { testedFlagsOf } from "./provider.mjs"
+import { testedFlagsOf, sanitizedArenaRouting } from "./provider.mjs"
 import {
   MODEL_TEST_TIERS, normalizeClaimKey, createClaim, createClaimStore,
   canRunTier, claimSummary, modelTestCapabilityFlags,
-  runModelTestTier, runModelTestProtocol
+  runModelTestTier, runModelTestProtocol, activeToolOptIn
 } from "./model-tests.mjs"
 
 export { MODEL_TEST_TIERS }
@@ -338,11 +338,12 @@ export class BrowserHarness {
       }
       signal?.throwIfAborted()
       this.recordDiscovery(input.site, null)
+      const toolOptIns = this.toolOptInsFor(input.site)
       return {
         site: input.site,
-        // Only id/name leave the harness, plus tested flags for the
-        // exact identity when one was supplied. Runtime-supplied
-        // capability/tested claims are never passed through.
+        // Only id/name leave the harness, plus validated tested flags
+        // and a live config owner tool opt-in (below). Runtime-supplied
+        // capability/tested/opt-in claims are never passed through.
         models: [...models.values()].map((entry) => {
           const { id, name } = entry ?? {}
           // Forward the catalogue row's legacyId + modelTestFlags
@@ -357,8 +358,17 @@ export class BrowserHarness {
             && /^ui-[0-9a-f]{32}$/.test(entry.legacyId) ? entry.legacyId : null
           const flags = testedFlagsOf(entry, this.now())
           const tested = keyFor ? this.testedFor(keyFor(id)) : flags
+          // Owner tool opt-in (model-tests.mjs): forwarded only from
+          // this site's validated config for this exact scoped
+          // identity, never from the catalogue row, and never over
+          // L4 proof or a recorded marker failure — mirroring
+          // provider.modelRecords so DSH labels it exactly like the
+          // OpenCode faces ("tools untested, owner enabled").
+          const optIn = tested.toolCallClaim === true || tested.failed === true
+            ? null : activeToolOptIn(toolOptIns, id, this.now())
           return { id, name, tested, modelTestFlags: tested,
-            ...(legacyId ? { legacyId } : {}) }
+            ...(legacyId ? { legacyId } : {}),
+            ...(optIn ? { toolOptIn: { ...optIn } } : {}) }
         }),
         capabilities: capabilities(),
         lastDiscoveryError: null
@@ -366,7 +376,15 @@ export class BrowserHarness {
     })
   }
   async chat(input, signal) {
-    fields(input, ["site", "model", "messages", "conversationId", "agent", "tools", "toolChoice", "parallelToolCalls"])
+    fields(input, ["site", "model", "messages", "conversationId", "agent", "tools", "toolChoice", "parallelToolCalls", "metadata"])
+    // Host metadata carries routing hints only (Arena section/intent/
+    // explicit owner choice); the runtime validates every hint value
+    // and fails closed on unknown ones. Shape is bounded here so a
+    // malformed blob never reaches the dispatch boundary.
+    if (input.metadata !== undefined
+      && (!plainObject(input.metadata)
+        || JSON.stringify(input.metadata).length > 4096))
+      throw new Error("INVALID_MESSAGES")
     if (!validConversationKey(input.conversationId)) throw new Error("BROWSER_INVALID_CONVERSATION")
     const agent = agentScope(input.agent)
     signal?.throwIfAborted()
@@ -380,13 +398,18 @@ export class BrowserHarness {
         model: input.model, messages: input.messages,
         ...(input.tools === undefined ? {} : { tools: input.tools }),
         ...(input.toolChoice === undefined ? {} : { tool_choice: input.toolChoice }),
-        ...(input.parallelToolCalls === undefined ? {} : { parallel_tool_calls: input.parallelToolCalls })
+        ...(input.parallelToolCalls === undefined ? {} : { parallel_tool_calls: input.parallelToolCalls }),
+        ...(input.metadata === undefined ? {} : { metadata: input.metadata })
       }, signal, { key: input.conversationId, agent })
       if (!plainObject(result)) return result
       // Honesty fields are harness-owned: a runtime result cannot
       // upgrade the bridge to native or claim a tested tier (chat
       // carries no auth identity, so tested stays at baseline).
-      return { ...result, toolBridge: { ...TOOL_BRIDGE }, capabilities: capabilities() }
+      // Arena routing crosses only in its sanitized coded shape.
+      const { arenaRouting: _rawRouting, ...rest } = result
+      const arena = sanitizedArenaRouting(result)
+      return { ...rest, ...(arena ?? {}),
+        toolBridge: { ...TOOL_BRIDGE }, capabilities: capabilities() }
     })
   }
   modelTestResult({ key, claim, status, code, dispatched, results, extra = {} }) {

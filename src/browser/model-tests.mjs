@@ -182,6 +182,12 @@ export function normalizeClaimKey(input) {
   let modality = cleanField(input.modality, 64)
   if (site === "arena") {
     if (!mode || !modality) invalid("arena requires explicit mode and modality")
+    // Closed Arena modality taxonomy: a bogus modality scope must
+    // not mint a claim identity for a surface that does not exist.
+    const normalizedModality = modality.toLowerCase().replace(/[-_]+/g, " ").replace(/\s+/g, " ")
+    if (!["text", "code", "auto", "image", "web search", "search", "video"]
+      .includes(normalizedModality))
+      invalid("arena modality must be Text, Code, Auto, Image, Web Search or Video")
   } else {
     if (input.mode !== undefined && !mode) invalid("invalid mode")
     if (input.modality !== undefined && !modality) invalid("invalid modality")

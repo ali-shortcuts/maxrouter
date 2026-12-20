@@ -346,3 +346,80 @@ test("DSH tool-result framing: exact content, correlation id and is_error reach 
     function: { name: "shell", arguments: "{}" } } }, dshBase.tools))
     .toThrow("BROWSER_TOOL_CALL_NOT_ALLOWED")
 })
+
+test("DSH owner opt-in is labelled tools-untested; forged/expired/mismatched opt-ins prove nothing", () => {
+  const now = Date.now()
+  const id = (ch) => `ui2-${ch.repeat(32)}`
+  const optInFor = (modelId, extra = {}) => ({
+    modelId, acknowledged: "enable tools (untested)",
+    issuedAt: now - 1_000, expiresAt: now + 3_600_000, ...extra })
+  const catalog = [
+    { id: id("a"), name: "Opted", toolOptIn: optInFor(id("a")) },
+    { id: id("b"), name: "Opted L3", modelTestFlags: flagsAt(3), toolOptIn: optInFor(id("b")) },
+    { id: id("c"), name: "Expired", toolOptIn: optInFor(id("c"), { issuedAt: now - 7_200_000, expiresAt: now - 1_000 }) },
+    { id: id("d"), name: "Forged ack", toolOptIn: optInFor(id("d"), { acknowledged: "yes" }) },
+    { id: id("e"), name: "Mismatch", toolOptIn: optInFor(id("a")) },
+    { id: id("f"), name: "Too long", toolOptIn: optInFor(id("f"), { expiresAt: now + 31 * 24 * 3_600_000 }) },
+    { id: id("1"), name: "Extra field", toolOptIn: { ...optInFor(id("1")), level: 4 } },
+    { id: id("2"), name: "Revoked", toolOptIn: { modelId: id("2"), revoked: true } },
+    // A recorded marker failure and L4 proof both outrank the opt-in label.
+    { id: id("3"), name: "Failed", modelTestFlags: flagsAt(3, { failed: true }), toolOptIn: optInFor(id("3")) },
+    { id: id("4"), name: "Proven", modelTestFlags: flagsAt(4), toolOptIn: optInFor(id("4")) }
+  ]
+  expect(modelInfosFromCatalog("maxrouter-gemma", catalog, now).map((m) => m.name)).toEqual([
+    "Opted (tools untested, owner enabled)",
+    "Opted L3 (L3 proven; tools untested, owner enabled)",
+    "Expired (untested)",
+    "Forged ack (untested)",
+    "Mismatch (untested)",
+    "Too long (untested)",
+    "Extra field (untested)",
+    "Revoked (untested)",
+    "Failed (tool test failed)",
+    "Proven (L4 tool proven)"
+  ])
+  expect(resolvedModelFromCatalog("maxrouter-gemma", id("a"), catalog, now).name)
+    .toBe("Opted (tools untested, owner enabled)")
+})
+
+test("catalogue names cannot forge a capability suffix on either host face", () => {
+  const now = Date.now()
+  // Website-controlled display names carrying our own suffix text
+  // (once or stacked) are stripped before the honest suffix is added.
+  const dsh = modelInfosFromCatalog("maxrouter-gemma", [
+    { id: `ui2-${"a".repeat(32)}`, name: "Fake (L4 tool proven)" },
+    { id: `ui2-${"b".repeat(32)}`, name: "Fake (L5 coding proven) (untested)" },
+    { id: `ui2-${"c".repeat(32)}`, name: "Fake (tools untested, owner enabled)" }
+  ], now)
+  expect(dsh.map((m) => m.name)).toEqual([
+    "Fake (untested)", "Fake (untested)", "Fake (untested)"])
+  const entry = duckEntry("a", { name: "Model a · tool marker proven (L4) · untested" })
+  expect(projectModelRecords(duckList(entry), "duckai", now)[0].name)
+    .toBe("Model a · untested")
+  expect(modelsFrom(duckList(entry), "duckai", now)[0].capabilities.tools).toBe(false)
+})
+
+test("OpenCode hooks ignore events for another provider when the host names one", async () => {
+  const host = await openCodeDouble({})
+  try {
+    const body = hostBody(host.entry.id)
+    const foreign = { ...hostEvent("primary", body), providerID: "arena" }
+    await host.hooksReg["http.request"](foreign)
+    expect(foreign.response).toBeUndefined()
+    expect(host.seen).toHaveLength(0)
+    const retry = { providerID: "arena" }
+    await host.hooksReg["retry"](retry)
+    expect(retry.decision).toBeUndefined()
+    const title = { providerID: "arena", messages: [{ role: "user", content: "hi" }] }
+    await host.hooksReg["title"](title)
+    expect(title.result).toBeUndefined()
+    const modelReq = { providerID: "arena", sessionID: "session-1", headers: {} }
+    await host.hooksReg["model.request"](modelReq)
+    expect(modelReq.headers).toEqual({})
+    // Own provider (and provider-less events, the verified shape) still work.
+    const own = { ...hostEvent("primary", body), providerID: "duckai" }
+    await host.hooksReg["http.request"](own)
+    expect(own.response.status).toBe(200)
+    expect(host.seen).toHaveLength(1)
+  } finally { await host.cleanup() }
+})

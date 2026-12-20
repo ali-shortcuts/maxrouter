@@ -28,7 +28,7 @@ const CODES = new Set([
   "BROWSER_TOOL_SCHEMA_INVALID", "BROWSER_TOOL_SCHEMA_UNSUPPORTED", "BROWSER_TOOL_CALL_REQUIRED", "BROWSER_TOOL_CALL_INVALID", "BROWSER_TOOL_CALL_NOT_ALLOWED", "BROWSER_TOOL_HISTORY_INVALID", "BROWSER_TOOL_RESULT_INVALID",
   "BROWSER_TOOL_CALL_MULTIPLE", "BROWSER_TOOL_CALL_TOO_LARGE", "BROWSER_TOOL_ARGUMENTS_INVALID", "BROWSER_TOOL_RESULT_TOO_LARGE",
   "BROWSER_INVALID_CONVERSATION", "BROWSER_CONVERSATION_CONFLICT", "BROWSER_CONVERSATION_CLOSED",
-  "UNKNOWN_SITE", "INVALID_SELECTORS", "INVALID_MODEL_PICKER", "INVALID_MODEL_ATTRIBUTE",
+  "UNKNOWN_SITE", "INVALID_SELECTORS", "INVALID_MODEL_PICKER", "INVALID_MODEL_ATTRIBUTE", "INVALID_TURN_MODE",
   "INVALID_BROWSER_CHANNEL", "INVALID_BROWSER_EXECUTABLE", "BROWSER_CONFIG_INVALID",
   "BROWSER_CONVERSATION_ID_REQUIRED", "BROWSER_SESSION_CAPACITY", "BROWSER_TURN_UNCERTAIN", "BROWSER_CONVERSATION_BUSY",
   // Stall/checkpoint/preflight codes (lane A wiring of lane 7):
@@ -62,7 +62,18 @@ const CODES = new Set([
   // WAVE5-18: untrusted local config and unprovable tool-schema
   // keywords are precise refusals, never a generic failure.
   "BROWSER_CONFIG_UNTRUSTED", "BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED",
-  "BROWSER_TOOL_OPT_IN_INVALID"
+  "BROWSER_TOOL_OPT_IN_INVALID",
+  // Arena routing boundary codes: precise fail-closed section state,
+  // never a generic failure or a silent section/model substitution.
+  "ARENA_SECTION_UNMAPPED", "ARENA_SECTION_LOCKED", "ARENA_MODEL_LOCKED",
+  "ARENA_ROUTER_REQUIRES_OWNER_CHOICE", "ARENA_COMPARISON_NO_NAMED_MODEL",
+  "ARENA_ORCHESTRATOR_NO_NAMED_MODEL", "ARENA_TOOLS_REQUIRE_SELECTABLE_SECTION",
+  "ARENA_SWITCH_MID_TURN", "ARENA_SECTION_OUT_OF_SCOPE",
+  "ARENA_LOGIN_REQUIRED", "ARENA_RATE_LIMITED", "ARENA_ACCESS_DENIED",
+  "ARENA_ROUTING_HINT_CONFLICT", "INVALID_ARENA_ROUTING_HINT",
+  "INVALID_ARENA_SECTION", "ARENA_LABEL_CATALOGUE_REQUIRED",
+  "ARENA_LABEL_NOT_IN_SECTION", "ARENA_LABEL_SECTION_AMBIGUOUS",
+  "ARENA_SECTION_NOT_AGENT_CANDIDATE"
 ])
 // Precise next-step guidance per allowlisted code. Fixed local strings
 // only; never page text, selectors, URLs or raw browser messages.
@@ -77,6 +88,10 @@ const GUIDANCE = {
   BROWSER_ACCESS_DENIED: "The site refused this browser/network (403). Finish any site check manually in the browser window, then refresh models.",
   BROWSER_RATE_LIMITED: "The site rate-limited this session (429). Wait, then refresh models; limits are never bypassed.",
   BROWSER_MAPPING_REQUIRED: "This site's chat map is not reviewed yet; cookie sign-in can establish the session, but chat stays disabled until the map exists.",
+  ARENA_SECTION_UNMAPPED: "That Arena section has no reviewed signed-in chat map; dispatch stays fail-closed and no section or model was substituted.",
+  ARENA_ROUTER_REQUIRES_OWNER_CHOICE: "Auto, Agent and router labels are orchestrator-chosen; only an explicit owner choice may select them, never inference.",
+  ARENA_SWITCH_MID_TURN: "Arena section switches happen only between turns and are announced; finish or stop the current turn first. Nothing was dispatched.",
+  INVALID_TURN_MODE: "The custom selector map mixes assistant and turn-pair extraction fields; fix browser.json locally (docs/BROWSER-MAPPING.md). Site defaults are not substituted and nothing was dispatched.",
   BROWSER_LOGIN_REQUIRED: "Sign in manually in the isolated browser window (or paste your own site cookie), then reconnect.",
   BROWSER_MODEL_UNAVAILABLE: "That model is not selectable in the website UI right now; refresh models and pick a listed one.",
   BROWSER_CATALOGUE_UNAVAILABLE: "No selectable models were readable; check the browser window is on the chat page, then refresh models.",
@@ -148,6 +163,12 @@ export function safeFailure(error) {
   // generic cancellation (owner v0.1.6 banner showed TURN_UNCERTAIN
   // with no hint a CAPTCHA was waiting in the browser window).
   const code = String(error?.message || "").split(":", 1)[0]
+  // Arena section-unmapped on a site with no reviewed chat map keeps
+  // the established host code; the precise routing decision rides
+  // sanitizedArenaRouting beside it, never a silent substitution.
+  if (code === "ARENA_SECTION_UNMAPPED"
+    && String(error?.message || "").includes("BROWSER_MAPPING_REQUIRED"))
+    return "BROWSER_MAPPING_REQUIRED"
   // Precise stall/checkpoint/preflight states win over the generic
   // challenge-waiting/host-abort masks below: a paused resumable task
   // with a durable checkpoint must surface as exactly that.
@@ -245,6 +266,49 @@ export function sanitizedGuardState(source) {
   }
   if (!guardDecision && !guardEscalations.length) return null
   return { guardDecision, guardEscalations }
+}
+// Sanitized Arena routing forwarding: the runtime decision carries a
+// model label, free-text reason and a hash scope key; only the coded
+// action/code/section/substitution, the dispatch flag and the bounded
+// generated announcement cross to a host face. Anything malformed is
+// dropped whole, never partially echoed.
+const ARENA_ROUTING_ACTIONS = new Set(["stay", "switch", "fail-closed"])
+const ARENA_ROUTING_SECTIONS = new Set(["text", "code", "side-by-side",
+  "search", "auto", "agent", "maxrouter-label", "image", "video"])
+const ARENA_ROUTING_CODES = new Set([
+  "ARENA_SECTION_UNMAPPED", "ARENA_SECTION_LOCKED", "ARENA_MODEL_LOCKED",
+  "ARENA_ROUTER_REQUIRES_OWNER_CHOICE", "ARENA_COMPARISON_NO_NAMED_MODEL",
+  "ARENA_ORCHESTRATOR_NO_NAMED_MODEL", "ARENA_TOOLS_REQUIRE_SELECTABLE_SECTION",
+  "ARENA_SWITCH_MID_TURN", "ARENA_SECTION_OUT_OF_SCOPE",
+  "ARENA_LOGIN_REQUIRED", "ARENA_RATE_LIMITED", "ARENA_ACCESS_DENIED",
+  "ARENA_ROUTING_HINT_CONFLICT", "INVALID_ARENA_ROUTING_HINT",
+  "INVALID_ARENA_SECTION", "BROWSER_CAPTCHA_REQUIRED",
+  "ARENA_LABEL_CATALOGUE_REQUIRED", "ARENA_LABEL_NOT_IN_SECTION",
+  "ARENA_LABEL_SECTION_AMBIGUOUS", "ARENA_SECTION_NOT_AGENT_CANDIDATE"
+])
+export function sanitizedArenaRouting(source) {
+  const raw = source?.arenaRouting
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+  if (!ARENA_ROUTING_ACTIONS.has(raw.action)) return null
+  if (!(raw.code === null || raw.code === undefined
+    || ARENA_ROUTING_CODES.has(raw.code))) return null
+  if (!(raw.targetSection === null || raw.targetSection === undefined
+    || ARENA_ROUTING_SECTIONS.has(raw.targetSection))) return null
+  if (typeof raw.dispatchAllowed !== "boolean") return null
+  if (!["none", "announced-fallback"].includes(raw.substitution)) return null
+  const announcement = typeof raw.announcement === "string"
+    && raw.announcement.length <= 512
+    && /^Arena section switch: [a-z-]+( -> [a-z-]+)?( between turns|.*)?\.$/
+      .test(raw.announcement)
+    ? raw.announcement : null
+  if (raw.announcement !== null && raw.announcement !== undefined
+    && !announcement) return null
+  return { arenaRouting: {
+    action: raw.action, code: raw.code ?? null,
+    targetSection: raw.targetSection ?? null,
+    dispatchAllowed: raw.dispatchAllowed, substitution: raw.substitution,
+    announcement
+  } }
 }
 // Tested flags are forwarded only in the exact model-tests shape;
 // anything absent, malformed, inconsistent, expired or forged reads
@@ -367,7 +431,7 @@ function cookiePastePromptError(value, site) {
     if (error?.message === "COOKIE_IMPORT_GOOGLE_NOT_ALLOWED") return `Google cookies are never accepted.${rowDetail}`
     if (error?.message === "COOKIE_IMPORT_WRONG_SITE") return `Cookies must belong to this site.${rowDetail}`
     if (error?.message === "COOKIE_IMPORT_EXPIRED") return `A cookie has expired.${rowDetail}`
-    return "Invalid own-site cookie paste. A value alone has no cookie name. Paste it as name=value (for example session=...) or paste the JSON export."
+    return `Invalid own-site cookie paste.${rowDetail} Paste it as name=value (for example session=...) or paste the JSON export.`
   }
 }
 export function responseFor(text, model, stream, conversationId, toolCall = null, extra = null) {
@@ -378,17 +442,18 @@ export function responseFor(text, model, stream, conversationId, toolCall = null
   const compaction = extra?.compaction?.record
     ? { compaction: { record: extra.compaction.record } } : {}
   const guard = sanitizedGuardState(extra) ?? {}
+  const arena = sanitizedArenaRouting(extra) ?? {}
   const id = `chatcmpl-browser-${randomUUID()}`
   const created = Math.floor(Date.now() / 1000)
   const toolMessage = toolCall
     ? { role: "assistant", content: null, tool_calls: [toolCall] }
     : { role: "assistant", content: text }
   const finish = toolCall ? "tool_calls" : "stop"
-  if (!stream) return Response.json({ ...conversation, ...compaction, ...guard, id, object: "chat.completion", created, model,
+  if (!stream) return Response.json({ ...conversation, ...compaction, ...guard, ...arena, id, object: "chat.completion", created, model,
     choices: [{ index: 0, message: toolMessage, finish_reason: finish }] }, { headers })
   // Buffered compatibility SSE. The website itself still emits ordinary text;
   // the validated envelope is shaped as one host-native tool call here.
-  const chunk = (delta, finish_reason = null) => `data: ${JSON.stringify({ ...conversation, ...compaction, ...guard, id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`
+  const chunk = (delta, finish_reason = null) => `data: ${JSON.stringify({ ...conversation, ...compaction, ...guard, ...arena, id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`
   const delta = toolCall
     ? { role: "assistant", tool_calls: [{ index: 0, ...toolCall }] }
     : { role: "assistant", content: text }
@@ -565,6 +630,7 @@ export function defineBrowserProvider(siteId) {
                   ? error.checkpointId : null
                 const resumable = error?.resumable === true
                 const guard = sanitizedGuardState(error)
+                const arena = sanitizedArenaRouting(error)
                 return Response.json({ error: {
                   code,
                   message: `${code}${detail ? `: ${detail}` : ""}. Check the browser window and selector mapping; no automatic retry was sent.${GUIDANCE[code] ? ` ${GUIDANCE[code]}` : ""}`,
@@ -573,7 +639,8 @@ export function defineBrowserProvider(siteId) {
                   ...(resumable ? { resumable: true } : {}),
                   ...(error?.challengeWaiting ? { challenge_waiting: true } : {}),
                   ...(guard ? { guardDecision: guard.guardDecision,
-                    guardEscalations: guard.guardEscalations } : {})
+                    guardEscalations: guard.guardEscalations } : {}),
+                  ...(arena ? { arenaRouting: arena.arenaRouting } : {})
                 } }, {
                   // Not 401: there is no API key here, and hosts render
                   // 401 as generic "API key is invalid", masking the

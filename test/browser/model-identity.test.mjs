@@ -16,7 +16,7 @@ import {
 // Pure functions only: no browser, no website traffic, no invented models.
 
 const arenaChat = { site: "arena", mode: "Chat", modality: "Text", value: "model-x" }
-const arenaCode = { site: "arena", mode: "Code", modality: "Text", value: "model-x" }
+const arenaCode = { site: "arena", mode: "Chat", modality: "Code", value: "model-x" }
 const g4fA = { site: "g4f", mode: "Chat", provider: "provider-a", value: "model-x" }
 const g4fB = { site: "g4f", mode: "Chat", provider: "provider-b", value: "model-x" }
 const row = (value, name = value, extra = {}) => ({ value, name, ...extra })
@@ -25,7 +25,7 @@ const codes = (result) => result.reasons.map((reason) => reason.code)
 test("scoped identity differs across site, mode, modality and provider for the same UI value", () => {
   const ids = new Set([
     modelIdFor(arenaChat), modelIdFor(arenaCode),
-    modelIdFor({ ...arenaChat, modality: "Code" }),
+    modelIdFor({ site: "arena", mode: "Side-by-Side", modality: "Text", value: "model-x" }),
     modelIdFor({ ...arenaChat, site: "duckai" }),
     modelIdFor(g4fA), modelIdFor(g4fB),
     modelIdFor({ ...g4fA, provider: null })
@@ -50,8 +50,11 @@ test("scoped identity is stable within scope and carries a versioned prefix", ()
 })
 
 test("field boundaries cannot be forged by separator tricks in scope fields", () => {
-  expect(modelIdFor({ site: "arena", mode: "Chat|Text", value: "v" }))
-    .not.toBe(modelIdFor({ site: "arena", mode: "Chat", modality: "Text", value: "v" }))
+  // Arena scope is a closed taxonomy: forged/unscoped sections throw.
+  expect(() => modelIdFor({ site: "arena", mode: "Chat|Text", value: "v" }))
+    .toThrow(/INVALID_MODEL_IDENTITY/)
+  expect(() => modelIdFor({ site: "arena", value: "v" }))
+    .toThrow(/INVALID_MODEL_IDENTITY/)
   expect(modelIdFor({ site: "g4f", provider: "a", value: "b|c" }))
     .not.toBe(modelIdFor({ site: "g4f", provider: "a|b", value: "c" }))
   // The UI value is exact: case and surrounding space are identity.
@@ -397,20 +400,21 @@ test("router labels are listed and scoped, flagged orchestrator-chosen, never na
   expect(validateModelIdentity(identity)).toBe(true)
   expect(validateModelIdentity({ ...identity, kind: "named", orchestratorChosen: false })).toBe(false)
   // Opaque UI value plus a router display label is still a router.
-  expect(createModelIdentity({ site: "arena", mode: "Chat", value: "opaque-1", name: "MaxRouter" }).kind)
+  expect(createModelIdentity({ site: "arena", mode: "Chat", modality: "Text", value: "opaque-1", name: "MaxRouter" }).kind)
     .toBe("router")
   // Explicit reviewed router flag wins; explicit "named" cannot
   // override a router label into a claimed backend model.
-  expect(createModelIdentity({ site: "arena", value: "opaque-2", kind: "router" }).orchestratorChosen).toBe(true)
-  expect(() => createModelIdentity({ site: "arena", value: "MaxRouter", kind: "named" }))
+  expect(createModelIdentity({ site: "arena", mode: "Chat", modality: "Text", value: "opaque-2", kind: "router" }).orchestratorChosen).toBe(true)
+  expect(() => createModelIdentity({ site: "arena", mode: "Chat", modality: "Text", value: "MaxRouter", kind: "named" }))
     .toThrow(/INVALID_MODEL_IDENTITY/)
   expect(classifyModelLabel("MaxRouter")).toEqual({
     kind: "router", orchestratorChosen: true, backendModelKnown: false
   })
   expect(classifyModelLabel({ value: "v", name: "Some Router" }).kind).toBe("router")
   expect(classifyModelLabel({ value: "v", name: "Alpha", router: true }).kind).toBe("router")
+  // A visible named label still never proves a backend model.
   expect(classifyModelLabel("Alpha")).toEqual({
-    kind: "named", orchestratorChosen: false, backendModelKnown: true
+    kind: "named", orchestratorChosen: false, backendModelKnown: false
   })
   // Annotation preserves listing while flagging router rows.
   const annotated = annotateCatalogueRows([row("MaxRouter"), row("alpha", "Alpha")])
@@ -432,6 +436,28 @@ test("Arena compare surface is Side-by-Side, never Battle", () => {
   const scoped = modelIdFor({ site: "arena", mode: "Side-by-Side", modality: "Text", value: "MaxRouter" })
   expect(modelIdFor({ site: "arena", mode: "side by side", modality: "Text", value: "MaxRouter" })).toBe(scoped)
   expect(modelIdFor({ site: "arena", mode: "Side_By_Side", modality: "Text", value: "MaxRouter" })).toBe(scoped)
-  expect(() => createModelIdentity({ site: "arena", mode: "Battle", value: "MaxRouter" }))
+  expect(() => createModelIdentity({ site: "arena", mode: "Battle", modality: "Text", value: "MaxRouter" }))
     .toThrow(/INVALID_MODEL_IDENTITY.*Side-by-Side/)
+})
+
+test("Arena -max labels are orchestrator-chosen routers; description mentions are not", () => {
+  for (const label of ["kimi-k3.1-pro-max", "model_one_max", "Model Two Max"]) {
+    expect(classifyModelLabel({ site: "arena", name: label, value: label }))
+      .toMatchObject({ kind: "router", orchestratorChosen: true })
+    expect(createModelIdentity({
+      site: "arena", mode: "Chat", modality: "Text", value: label, name: label
+    })).toMatchObject({ kind: "router", orchestratorChosen: true })
+  }
+  // A description mentioning a router/-max tier never reclassifies a
+  // named model, and -max inside a name is not a router suffix.
+  expect(classifyModelLabel({
+    site: "arena", name: "Alpha", value: "alpha",
+    description: "Powered by MaxRouter routing, kimi-max tier"
+  }).kind).toBe("named")
+  expect(classifyModelLabel({ site: "arena", name: "minimax-fixture" }).kind).toBe("named")
+  expect(classifyModelLabel({ site: "arena", name: "fixture-max-high" }).kind).toBe("named")
+  // Bogus Arena modality scope mints no identity.
+  expect(() => createModelIdentity({
+    site: "arena", mode: "Chat", modality: "Banana", value: "model-x"
+  })).toThrow(/INVALID_MODEL_IDENTITY/)
 })

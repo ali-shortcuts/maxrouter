@@ -146,7 +146,13 @@ export function assessPreflight(observation, expectation = {}) {
   if (loginState === "expired") fail("login", "BROWSER_SESSION_EXPIRED")
   else if (loginState === "login-required") fail("login", "BROWSER_LOGIN_REQUIRED")
   else if (loginState === "guest" && auth === "required") fail("login", "BROWSER_LOGIN_REQUIRED")
-  else if (loginState === "unknown" && requireKnownLogin) fail("login", "BROWSER_PREFLIGHT_UNKNOWN")
+  // Unknown login can never satisfy a required-auth expectation,
+  // with or without requireKnownLogin (that flag additionally makes
+  // unknown fail closed for guest-ok sites). The only production
+  // caller (runtime turnPreflight) is guest-ok; Arena-style required
+  // auth must prove authenticated, not merely not-proven-guest.
+  else if (loginState === "unknown" && (requireKnownLogin || auth === "required"))
+    fail("login", "BROWSER_PREFLIGHT_UNKNOWN")
   else if (loginState === "unknown") check("login", "unknown")
   else pass("login")
 
@@ -166,14 +172,23 @@ export function assessPreflight(observation, expectation = {}) {
     skip("model-selected")
   }
 
+  // Without a reviewed chat map the composer/busy selectors may not
+  // exist at all (AskAI/Infinall) or must not be read as chat proof
+  // (G4F/T3 partial maps): dependent checks with no observation are
+  // skipped, not invented UNKNOWN failures beside the precise
+  // chat-map failure. Known facts (busy, a counted composer, foreign
+  // draft text) are still reported exactly as observed.
+  const mapMissing = obs.mappingReady === false
   if (obs.busy === false) pass("idle")
   else if (obs.busy === true) fail("idle", "BROWSER_CONVERSATION_BUSY")
+  else if (mapMissing) skip("idle")
   else fail("idle", "BROWSER_PREFLIGHT_UNKNOWN")
 
   const composer = obs.composer && typeof obs.composer === "object" ? obs.composer : {}
   if (composer.count === 1 && composer.editable === true) pass("composer-ready")
   else if (Number.isInteger(composer.count) || composer.editable === false)
     fail("composer-ready", "BROWSER_PREFLIGHT_COMPOSER_NOT_READY")
+  else if (mapMissing) skip("composer-ready")
   else fail("composer-ready", "BROWSER_PREFLIGHT_UNKNOWN")
   if (!requireEmptyComposer) skip("composer-empty")
   else if (composer.empty === true) pass("composer-empty")
@@ -184,6 +199,7 @@ export function assessPreflight(observation, expectation = {}) {
   else if (composer.empty === false && composer.draftMatchesExpected === true)
     pass("composer-empty")
   else if (composer.empty === false) fail("composer-empty", "BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY")
+  else if (mapMissing) skip("composer-empty")
   else fail("composer-empty", "BROWSER_PREFLIGHT_UNKNOWN")
 
   const firstFailure = checks.find((entry) => entry.status === "fail")
@@ -269,11 +285,15 @@ export async function pageObservation(page, site, selectors, {
     return { tabOpen: false, onSite: false, mappingReady: false, challenge: null,
       loginState: "unknown", busy: null, composer: {}, navigationFailure: null,
       selectedModelId: null, catalogueHasModel: null }
+  // No selector map at all is the extreme incomplete map: report
+  // mapping-required, never throw a raw TypeError at the caller.
+  const map = selectors && typeof selectors === "object" && !Array.isArray(selectors)
+    ? selectors : {}
   let mappingReady = true
-  try { requireChatMapping(selectors) } catch { mappingReady = false }
+  try { requireChatMapping(map) } catch { mappingReady = false }
   const navigationFailure = recordedNavigationFailure(page)
   let composer = {}
-  if (mappingReady && selectors.composer) {
+  if (mappingReady && map.composer) {
     try {
       // Resolve the composer exactly as the send path does
       // (usableVisible): narrow/responsive layouts render an
@@ -283,8 +303,8 @@ export async function pageObservation(page, site, selectors, {
       // BROWSER_LOGIN_REQUIRED (owner narrow-window shape) even
       // though sendChat dispatches fine. Equally usable duplicates
       // still fail closed here as composer-not-ready.
-      const input = await usableVisible(page, selectors.composer,
-        { stage: "composer", editable: true, nearSelector: selectors.send })
+      const input = await usableVisible(page, map.composer,
+        { stage: "composer", editable: true, nearSelector: map.send })
       const editable = await input.isEditable().catch(() => false)
       const value = await input
         .evaluate((node) => node.isContentEditable ? node.innerText : node.value)
@@ -299,7 +319,7 @@ export async function pageObservation(page, site, selectors, {
       // Missing or ambiguous composer: report the visible count so
       // the verdict is the precise composer-not-ready, never a
       // guessed login state.
-      const count = await page.locator(selectors.composer)
+      const count = await page.locator(map.composer)
         .filter({ visible: true }).count().catch(() => null)
       composer = Number.isInteger(count)
         ? { count, editable: false, empty: null, draftMatchesExpected: null }
@@ -323,9 +343,9 @@ export async function pageObservation(page, site, selectors, {
     loginState: loginState ?? (!onSite
       || (composer.count === 1 && composer.editable === false)
       ? "login-required" : "unknown"),
-    busy: selectors.busy
-      ? await hasActiveGeneration(page, selectors.busy).catch(() => null)
-      : selectors.done ? false : null,
+    busy: map.busy
+      ? await hasActiveGeneration(page, map.busy).catch(() => null)
+      : map.done ? false : null,
     composer,
     navigationFailure: navigationFailure ? String(navigationFailure).split(":")[0] : null,
     selectedModelId,

@@ -501,3 +501,26 @@ test("explicit wait returns the stored checkpoint; explicit switch hands off exa
     }
   }
 })
+
+test("pauseForChallenge: NaN wait/poll and wedged probe/notify/bringToFront terminate resumable", async () => {
+  const wedged = () => new Promise(() => {})
+  const cases = [
+    { probeChallenge: async () => true, waitMs: NaN, pollMs: NaN, sleep: async () => {} },
+    { probeChallenge: wedged, waitMs: 300, pollMs: 250 },
+    { probeChallenge: async () => true, notify: wedged, waitMs: 300, pollMs: 250 },
+    { probeChallenge: async () => true, waitMs: 300, pollMs: 250,
+      page: { isClosed: () => false, bringToFront: wedged } },
+    { probeChallenge: async () => true, waitMs: Infinity, pollMs: Infinity, sleep: async () => {} }
+  ]
+  for (const options of cases) {
+    const { store, checkpoint } = await fixture()
+    const error = await pauseForChallenge({ store, checkpoint, ...options })
+      .then(() => null, (caught) => caught)
+    expect(error?.message).toContain("BROWSER_STALL_PAUSED_RESUMABLE")
+    expect(error.resumable).toBe(true)
+    expect(error.checkpointId).toBe(checkpoint.checkpointId)
+    const stored = await store.load("arena", checkpoint.checkpointId, { allowExpired: true })
+    expect(stored.phase).toBe("paused-challenge")
+    expect(Number.isFinite(stored.stall.deadline)).toBe(true)
+  }
+})
