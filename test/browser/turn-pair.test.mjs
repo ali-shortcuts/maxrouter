@@ -1,6 +1,9 @@
 // Opt-in turn-pair mode fixtures (G4F mechanism). Synthetic DOM only:
 // no website traffic, and the G4F production map stays fail-closed.
-import { test, expect } from "bun:test"
+import { test as bunTest, expect } from "bun:test"
+// Real-time fixture waits sit near Bun's 5s default per-test timeout;
+// slow Windows runners flake without the explicit budget (repo pattern).
+const test = (name, fn) => bunTest(name, fn, 20_000)
 import { createHash } from "node:crypto"
 import { sendChat, assertAnswerHistory, inspectTurnState, freshChat } from "../../src/browser/ui.mjs"
 import { siteById, selectorMap, requireChatMapping } from "../../src/browser/sites.mjs"
