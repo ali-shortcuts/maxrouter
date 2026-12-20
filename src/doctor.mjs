@@ -8,6 +8,7 @@ import { validateOptions } from "./browser/runtime.mjs"
 import { buildInfo } from "./core/version.mjs"
 import { MODEL_TEST_TIERS, activeToolOptIn, toolOptInGuidance } from "./browser/model-tests.mjs"
 import { testedFlagsOf } from "./browser/provider.mjs"
+import { bugMonitorSummary, readBugMonitorSummary } from "./browser/bug-monitor.mjs"
 
 // Security warnings are checks with ok:true and warning:true: they
 // never fail the report by themselves, but they are always shown.
@@ -597,6 +598,16 @@ export function browserPresenceCheck({
       + 'set "channel": "msedge" for the site in browser.json if you use Microsoft Edge, '
       + "then run doctor again." }
 }
+async function bugMonitorReport() {
+  try { return await bugMonitorSummary() }
+  catch (error) {
+    return { schemaVersion: 1, version: buildInfo().version, paths: null,
+      error: errorCode(error, "BROWSER_BUG_MONITOR_UNSAFE"),
+      totals: { events: 0, failures: 0, successes: 0 },
+      bySite: {}, byOperation: {}, byOutcome: {}, byStage: {}, byErrorCode: {},
+      latest: [], latestFailures: [] }
+  }
+}
 export async function runDoctor({ browserProbe = null } = {}) {
   const checks = []
   // A relative/control-char env directory is refused before any file
@@ -609,6 +620,7 @@ export async function runDoctor({ browserProbe = null } = {}) {
   } catch (error) {
     const code = errorCode(error, "INVALID_BROWSER_ENV_PATH")
     return { ok: false, version: buildInfo().version, transport: "browser-ui-only",
+      bugMonitor: await bugMonitorReport(),
       sites: [], checks: [{ id: "config", ok: false,
         detail: `${code}: a MaxRouter environment directory (config, browser profile or home) is not an absolute path, so nothing was read or honored. Set it to an absolute path locally; the value is not shown.` }] }
   }
@@ -630,6 +642,7 @@ export async function runDoctor({ browserProbe = null } = {}) {
       : `${code}: invalid browser.json; see docs/BROWSER-MAPPING.md`
     const union = (key) => [...new Set(trust.sources.flatMap((source) => source[key]))]
     return { ok: false, version: buildInfo().version, transport: "browser-ui-only", sites: [],
+      bugMonitor: await bugMonitorReport(),
       checks: [{ id: "config", ok: false, detail },
         ...securityWarnings({ profileDirMode, configSources: trust.sources,
           executableSiteIds: union("executableSiteIds"),
@@ -699,7 +712,11 @@ export async function runDoctor({ browserProbe = null } = {}) {
     // Doctor is offline and reads no connections, so it names only the
     // migrated default account (Account 1) with state "unknown"; the
     // host/status projection lists every account with its real state.
-    sites.push({ id: site.id, url: site.url, readiness: accountReadiness({ site: site.id, account: { label: "Account 1", index: 1, enabled: true, state: "unknown" }, mapping, toolOptIns: optionsValid ? options.toolOptIns ?? [] : [] }), authModes: [...mapping.authModes], manualGoogleStatus: mapping.manualGoogleStatus, guestEligible: mapping.guestEligible, maxConversations: optionsValid ? options.maxConversations ?? 8 : 8, conversationIdleMs: optionsValid ? options.conversationIdleMs ?? 1200000 : 1200000, optionsValid, mappingReady, mapping, executableFound, channel: optionsValid ? options.channel ?? null : null, liveChatVerified: false })
+    // Bug monitor summary (Arena): basename/count/last stage only —
+    // never the path, event contents, or any credential. Offline.
+    const bugMonitor = site.id === "arena"
+      ? await readBugMonitorSummary("arena").catch(() => null) : null
+    sites.push({ id: site.id, url: site.url, bugMonitor, readiness: accountReadiness({ site: site.id, account: { label: "Account 1", index: 1, enabled: true, state: "unknown" }, mapping, toolOptIns: optionsValid ? options.toolOptIns ?? [] : [] }), authModes: [...mapping.authModes], manualGoogleStatus: mapping.manualGoogleStatus, guestEligible: mapping.guestEligible, maxConversations: optionsValid ? options.maxConversations ?? 8 : 8, conversationIdleMs: optionsValid ? options.conversationIdleMs ?? 1200000 : 1200000, optionsValid, mappingReady, mapping, executableFound, channel: optionsValid ? options.channel ?? null : null, liveChatVerified: false })
     // Every failure is named in detail; no priority order may hide
     // a mapping failure behind an executable/picker failure.
     // pickerReady blocks ok separately from mappingReady: without
@@ -742,11 +759,17 @@ export async function runDoctor({ browserProbe = null } = {}) {
   }
   checks.push(...securityWarnings({ profileDirMode, executableSiteIds, selectorSiteIds,
     executablePermissionSiteIds, configSources: trust.sources }))
-  return { ok: checks.every((check) => check.ok), version: buildInfo().version, transport: "browser-ui-only", sites, checks }
+  return { ok: checks.every((check) => check.ok), version: buildInfo().version, transport: "browser-ui-only", sites, checks,
+    bugMonitor: await bugMonitorReport() }
 }
 export function formatReport(report) {
+  const bug = report.bugMonitor
+  const bugLine = bug ? [bug.paths
+    ? `${bug.totals?.failures ? "WARN" : "OK"} bug-monitor: ${bug.paths.events} events=${bug.totals?.events ?? 0} failures=${bug.totals?.failures ?? 0} summary=${bug.paths.summary} export: maxrouter bugs export`
+    : `WARN bug-monitor: ${bug.error || "BROWSER_BUG_MONITOR_UNSAFE"} (file was not read)`] : []
   return [`MaxRouter doctor: ${report.ok ? "configuration ready (not a live test)" : "setup required"}`,
     ...report.checks.map((check) => `${check.warning ? "WARN" : check.ok ? "OK" : "FAIL"} ${check.id}${check.detail ? `: ${check.detail}` : ""}`),
+    ...bugLine,
     ...(report.sites ?? []).filter((site) => site.readiness)
       .map((site) => formatReadiness(site.readiness))].join("\n")
 }

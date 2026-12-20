@@ -6,6 +6,64 @@ All notable changes to this project are documented here, following
 
 ## [0.3] - 2026-12-20
 
+- Duck.ai stall diagnosis: the live guest turn (GPT-6 Luna, Fast
+  mode) dispatched in under a second, then held heading=1 ans=0
+  actions=0 with Stop generating present for the full bound, and the
+  persisted chat afterwards held only the user turn — a genuine
+  generation/site stall, not an extraction miss. Turn events now
+  record a closed-enum `detail.diagnosis` (`site-http-refusal`,
+  `stream-no-token`, `chat-request-failed`, `no-chat-request`,
+  `heading-only`, `answer-partial`), last chat-POST HTTP status,
+  Fast/Reasoning mode, and chat request/response/refusal plus
+  heading/actions/partial-length counts (statuses/counts only, never
+  URL/query/headers/body or prompt/answer content). Repeated
+  chat-POST refusals (403/418/429/5xx) with no later success fail
+  precise and early; a single refusal still allows the site's own
+  token-refresh retry to complete. Uncertain turns are still never
+  resent.
+
+- Bug monitor: bounded `maxrouter-bugs.jsonl` + summary JSON under
+  the diagnostics directory record connect/discovery/chat/tool-loop/
+  Arena-section stage, timing, model identity, error class/code,
+  structural fingerprint and retry/resend safety (allowlist-only; no
+  prompt/reply content, credentials, cookies, tokens, IDs, URLs or
+  error messages). `doctor` surfaces the file path and totals;
+  `maxrouter bugs` / `maxrouter bugs export` print/write the summary
+  for support. Atomic locked replacement, rotation, planted-line
+  dropping and symlink refusal included.
+- Duck.ai busy detection + bug monitor: a Stop control parked at
+  `opacity:0` (self or ancestor) no longer counts as active
+  generation, and the structural snapshot's busy count uses the same
+  active-generation semantics (the live stall read `busy=1` with no
+  Stop among the composer-nearest buttons). Every website turn now
+  records structured JSON step events (site, step, model identity
+  hash, timing, error class, page-state fingerprint/counts, outcome;
+  never prompt/answer content or credentials) to
+  the canonical `diagnostics/maxrouter-bugs.jsonl`, so a busy/uncertain turn is
+  recorded precisely for the next fix.
+- Arena bug monitor (OMNIX-style): connect, Google-path, cookie-paste,
+  inspector, model-discovery, routing and section-switch stages now
+  record structured events in
+  `~/.local/share/maxrouter/browser/diagnostics/maxrouter-bugs.jsonl`
+  (the one canonical JSONL monitor, schema 1,
+  capped/deduped/atomic, planted/corrupt lines dropped) with site/step/section/model-label/timing/
+  error-class/HTTP-status/page-fingerprint/outcome and window/profile
+  state — no credentials, cookies, personal data or prompt/page
+  content. A Cloudflare HTTP 403 on Connect website now states
+  precisely that Continue with Google was not reached, preserves the
+  isolated window/profile open for a manual website check (never
+  bypassed, reloaded or retried), and the helper's Observe button
+  reports generic controls or the access stop with
+  `BROWSER_MAPPING_REQUIRED` without connecting or sending. The Arena
+  inspector stops guidance after 403/429/challenge, preserves its
+  window until quit, requires an owner-declared signed-in state for
+  owner-mapping readiness, and records every stop in the bug monitor.
+  Section switching additionally refuses router labels without an
+  explicit exact-label owner choice and null/guest/malformed picker
+  identities, and no longer echoes untrusted routing/switcher values.
+  Arena remains unmapped and fail-closed; `liveChatVerified` stays
+  false pending owner signed-in mapping on his machine.
+
 - Sign-in registration fix (live-reproduced in Magpie 0.1.6914): the
   dual-face package entry carried a default `{ id, ... }` export, which
   Magpie/OpenCode 1.x loaders treat as the single plugin, ignoring the
@@ -17,9 +75,23 @@ All notable changes to this project are documented here, following
   listed with both connect methods; Arena connect opens the isolated
   browser (Cloudflare check in the test environment, manual Google
   sign-in on the owner's machine); Gemma AI and Duck.ai guest connect
-  discovered 23 and 6 models in Magpie, Gemma chat and a read/write
-  tool loop completed through the Magpie gateway.
+  discovered 23 and 6 models in Magpie, Gemma chat answered exactly and a read/write
+  tool loop really edited the file through the Magpie gateway; its
+  final confirmation then met the guest-quota sign-in banner (below).
 
+- Gemma guest-quota gate + bug monitor: the live final-confirmation
+  turn met the "Guest quota exceeded. Please sign in to continue."
+  banner (ans=3, busy=0) and previously burned the full 120 s bound
+  into `BROWSER_TURN_UNCERTAIN`. The banner is now detected
+  structurally in the composer neighbourhood: before dispatch it is
+  a precise resumable `BROWSER_LOGIN_REQUIRED` with nothing sent
+  (the pending internal repair resumes after manual sign-in), after
+  dispatch a fast site-refused `BROWSER_SITE_ERROR` that reconciles
+  from evidence and is never resent. Diagnostics entries also carry
+  a structured bug-monitor record (`maxrouter-bug-v1`: site, step,
+  model, timing, error class, page fingerprint, tool-loop
+  stage/outcome; counts/enums only, no prompt, credential, cookie or
+  personal content).
 - Security/config-trust hardening: relative environment directories
   are refused (`INVALID_BROWSER_ENV_PATH`, value never echoed) so a
   host working directory cannot supply config or profiles;

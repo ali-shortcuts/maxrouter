@@ -21,7 +21,8 @@ import { createHash, randomUUID } from "node:crypto"
 
 import { validateOptions } from "./options.mjs"
 import { planOpenSiteWindow, planIdleCleanup, liveBlockers, normalizeBudget, HARD_MAX_TABS_PER_SITE, HARD_MAX_TOTAL_TABS } from "./one-browser.mjs"
-import { appendDiagnosticsLog } from "./diagnostics.mjs"
+import { appendDiagnosticsLog, bugErrorClass } from "./diagnostics.mjs"
+import { createTurnEventRecorder, recordBugEvent, recordBugOperation, sanitizedBugRecord } from "./bug-monitor.mjs"
 export { validateOptions } from "./options.mjs"
 
 export const MAX_PROFILE_QUEUE = 32
@@ -499,6 +500,13 @@ export class BrowserRuntime {
     this.arenaSectionSwitcher = null
     this.arenaSectionAnnouncer = null
     this.checkpointStore = null
+    // Bug-monitor seam: null uses the bounded local JSONL recorder;
+    // tests/hosts may inject a sink. Recording is always fail-soft
+    // and never receives prompt/reply/credential/profile content.
+    this.bugMonitor = null
+    this.bugMonitorHost = null
+    this.bugMonitorFlows = new WeakSet()
+    this.bugRecordedErrors = new WeakSet()
     this.stallClock = null
     this.stallSleep = null
     this.stallPollMs = 500
@@ -537,6 +545,42 @@ export class BrowserRuntime {
     if (!this.pools.has(profile)) this.pools.set(profile, new ConversationPool({ maximum: this.options.maxConversations || 8, idleMs: this.options.conversationIdleMs || 1_200_000, sharedPage: this.reuseConnectedTab }))
     return this.pools.get(profile)
   }
+  async bugRecord(event) {
+    const enriched = { ...event, site: this.site.id,
+      host: event.host ?? this.bugMonitorHost ?? undefined }
+    try {
+      if (typeof this.bugMonitor === "function") await this.bugMonitor(enriched)
+      else await recordBugEvent(enriched)
+    } catch { /* bug monitor never replaces the real outcome */ }
+  }
+  async bugOperation(base, operation, options = {}) {
+    return recordBugOperation(async (event) => {
+      if (event.error instanceof Error) this.bugRecordedErrors.add(event.error)
+      await this.bugRecord(event)
+    }, base, operation, options)
+  }
+  bugModel(modelId, profile = null) {
+    let row = null
+    try {
+      const catalogue = profile ? this.catalogueContaining(profile, modelId) : null
+      row = catalogue ? this.resolveCatalogueModel(catalogue, modelId) : null
+    } catch { row = null }
+    const scope = row?.identity ?? row?.scope ?? {}
+    const modality = String(scope.modality ?? this.options.catalogueScope?.modality ?? "").toLowerCase()
+    const section = this.site.id !== "arena" ? null
+      : modality === "text" ? "text" : modality === "code" ? "code"
+      : modality === "web search" ? "search"
+      : ["auto", "image", "video"].includes(modality) ? modality : null
+    return { id: typeof modelId === "string" ? modelId : null,
+      label: typeof row?.name === "string" ? row.name : null,
+      auth: scope.auth ?? null,
+      mode: scope.mode ?? this.options.catalogueScope?.mode ?? null,
+      modality: scope.modality ?? this.options.catalogueScope?.modality ?? null,
+      provider: scope.provider ?? null, section }
+  }
+  bugPage(profile) {
+    try { return { state: this.stateCounts(profile) } } catch { return null }
+  }
   // Options for every discoverModels call site: the explicit Arena
   // catalogue scope (when configured) travels as the discovery
   // identity scope; other sites never receive one. Without a scope,
@@ -557,6 +601,18 @@ export class BrowserRuntime {
     try { requireChatMapping(this.selectors) } catch { return true }
     return this.site.id === "arena" && !this.options.catalogueScope
   }
+  // Bug monitor (OMNIX-style): Arena stages append one sanitized,
+  // structured event to the canonical diagnostics/maxrouter-bugs.jsonl
+  // so a Cloudflare
+  // 403, a Google path that never reached Google, an empty cookie
+  // paste or a section-switch refusal can be read exactly, without
+  // credentials, cookies, personal data or prompt/page content.
+  // Best-effort: a monitor failure never replaces the real outcome.
+  async recordBug(record) {
+    if (this.site.id !== "arena") return null
+    try { await this.bugRecord(sanitizedBugRecord("arena", record)); return null }
+    catch { return null }
+  }
 
   // ---- Catalogue cache + discovery honesty (WAVE3-1) ----
   catalogueNow() { return this.catalogueClock ? this.catalogueClock() : Date.now() }
@@ -575,6 +631,8 @@ export class BrowserRuntime {
       code, site: this.site.id, operation: "models",
       at: this.catalogueNow(), automaticRetry: false
     }
+    void this.recordBug({ step: "model-discovery", outcome: "failed", code,
+      dispatchCount: 0 })
     return this.lastDiscoveryError()
   }
   catalogueScopeOf(models) {
@@ -1342,7 +1400,7 @@ export class BrowserRuntime {
       return await reconcileAfterStall({
         store: this.store(), checkpoint,
         inspect: async () => {
-          const state = await inspectTurnState(page, this.selectors)
+          const state = await inspectTurnState(page, this.selectors, this.site)
           // A landed answer is only evidence for THIS conversation
           // if the prior answer history still matches exactly: an
           // externally edited/replaced earlier answer (drift during
@@ -1600,6 +1658,40 @@ export class BrowserRuntime {
     return opening
   }
   async authorize(mode = "browser", inlineCookies) {
+    const started = performance.now()
+    const stage = ["browser", "cookies", "google", "cookie-paste"].includes(mode)
+      ? `connect-${mode}` : "connect-invalid"
+    let flow
+    try { flow = await this.#authorizeInner(mode, inlineCookies) }
+    catch (error) {
+      await this.bugRecord({ operation: "connect", stage,
+        outcome: String(error?.message || "").startsWith("BROWSER_CAPTCHA") ? "blocked" : "failed",
+        durationMs: performance.now() - started, error,
+        retry: { dispatched: false } })
+      throw error
+    }
+    if (flow && typeof flow === "object" && !this.bugMonitorFlows.has(flow)) {
+      this.bugMonitorFlows.add(flow)
+      await this.bugRecord({ operation: "connect", stage, outcome: "started",
+        durationMs: performance.now() - started, retry: { dispatched: false } })
+      // Callback returns the same completion promise in every flow;
+      // observe it once without changing host-visible behaviour.
+      Promise.resolve().then(() => flow.callback()).then(async (result) => {
+        const failed = result?.type === "failed"
+        await this.bugRecord({ operation: "connect", stage: "connect-confirm",
+          outcome: failed ? "blocked" : "succeeded",
+          durationMs: performance.now() - started,
+          error: failed ? new Error(String(result.error || "BROWSER_NOT_READY").split(":", 1)[0]) : null,
+          retry: { dispatched: false } })
+      }, async (error) => {
+        await this.bugRecord({ operation: "connect", stage: "connect-confirm",
+          outcome: "failed", durationMs: performance.now() - started, error,
+          retry: { dispatched: false } })
+      }).catch(() => {})
+    }
+    return flow
+  }
+  async #authorizeInner(mode = "browser", inlineCookies) {
     if (!["browser", "cookies", "google", "cookie-paste"].includes(mode)) throw new Error("INVALID_BROWSER_AUTH_MODE")
     if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
     if (this.authorization) {
@@ -1626,6 +1718,10 @@ export class BrowserRuntime {
               // user could click; the missing chat map is separate.
               ? "no visibly rendered Continue with Google button has been observed on Infinall; use browser sign-in or paste own site cookies instead, and chat stays disabled until a reviewed map exists (BROWSER_MAPPING_REQUIRED)"
               : "Google sign-in is not available in the reviewed website UI"
+      await this.recordBug({ step: "google-path", authPath: "google",
+        outcome: "not-reached", code: "BROWSER_GOOGLE_NOT_AVAILABLE",
+        googleReached: false, windowState: "not-opened",
+        profileState: "not-created", dispatchCount: 0 })
       throw new Error(`BROWSER_GOOGLE_NOT_AVAILABLE: ${reason}. No fallback was started.`)
     }
     // Fail fast for the two auth paths when the chat map is missing.
@@ -1634,15 +1730,32 @@ export class BrowserRuntime {
     // until a valid paste is accepted; Google and cookie-file paths must
     // never create a profile and launch a browser for a connection that
     // cannot confirm (Gaps G2, G4). No profile is created on this throw.
-    if ((mode === "google" || mode === "cookies") && this.mappingRequired())
-      throw new Error("BROWSER_MAPPING_REQUIRED: this path cannot confirm a connection until a reviewed chat map is implemented; no browser was opened and no profile was created; see docs/BROWSER-MAPPING.md")
+    if ((mode === "google" || mode === "cookies") && this.mappingRequired()) {
+      await this.recordBug({ step: mode === "google" ? "google-path" : "cookie-import",
+        authPath: mode, outcome: "not-reached", code: "BROWSER_MAPPING_REQUIRED",
+        googleReached: mode === "google" ? false : null,
+        windowState: "not-opened", profileState: "not-created", dispatchCount: 0 })
+      throw new Error(mode === "google" && this.site.id === "arena"
+        ? "BROWSER_MAPPING_REQUIRED: the Google path cannot confirm a connection until a reviewed chat map is implemented; no browser was opened, no profile was created, and Continue with Google was not reached. For signed-in mapping, use Connect website (browser setup) and click Continue with Google yourself inside the isolated browser only if Arena offers it, or run the Arena menu inspector (npm run inspect:arena) on your own computer. No guest or cookie fallback was started. This stage was recorded in maxrouter-bugs.jsonl. See docs/ARENA-RUNBOOK.md."
+        : "BROWSER_MAPPING_REQUIRED: this path cannot confirm a connection until a reviewed chat map is implemented; no browser was opened and no profile was created; see docs/BROWSER-MAPPING.md")
+    }
     // Inline cookie paste (owner rule): when the host passes the pasted
     // export with the call, the whole export is validated BEFORE any
     // browser launch or profile creation. Invalid text throws here with
     // no pending setup, no helper server and no browser. A host that
     // passes nothing keeps the loopback helper-page flow below.
     const inline = mode === "cookie-paste" && typeof inlineCookies === "string"
-    if (inline) parseSiteCookies(inlineCookies, this.site)
+    if (inline) {
+      try { parseSiteCookies(inlineCookies, this.site) }
+      catch (error) {
+        await this.recordBug({ step: "cookie-paste", authPath: "cookie-paste",
+          outcome: "fail-closed",
+          code: String(error?.message || "COOKIE_IMPORT_INVALID").split(":", 1)[0],
+          detailRule: typeof error?.rule === "string" ? error.rule : null,
+          windowState: "not-opened", profileState: "not-created", dispatchCount: 0 })
+        throw error
+      }
+    }
     const opening = mode === "cookie-paste"
       ? inline ? this.#authorizeInlineCookiePaste(inlineCookies) : this.#authorizeCookiePaste()
       : this.#authorizeFresh(mode)
@@ -1679,7 +1792,16 @@ export class BrowserRuntime {
         if (attempted) throw new Error("COOKIE_IMPORT_RESTART_REQUIRED")
         // Validate the entire bounded own-site export before starting Chrome.
         // Invalid text may be corrected; launch/mutation is a single attempt.
-        parseSiteCookies(text, this.site)
+        // The bug monitor records only the code/rule, never the paste.
+        try { parseSiteCookies(text, this.site) }
+        catch (error) {
+          await this.recordBug({ step: "cookie-paste", authPath: "cookie-paste",
+            outcome: "fail-closed",
+            code: String(error?.message || "COOKIE_IMPORT_INVALID").split(":", 1)[0],
+            detailRule: typeof error?.rule === "string" ? error.rule : null,
+            windowState: "not-opened", profileState: "not-created", dispatchCount: 0 })
+          throw error
+        }
         if (finished || this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
         attempted = true
         try {
@@ -1690,6 +1812,11 @@ export class BrowserRuntime {
           await createSiteCookieImporter(context, page, this.site)(text)
           if (finished || this.disposed) { await cleanup(); throw new Error("BROWSER_RUNTIME_CLOSED") }
         } catch (error) {
+          await this.recordBug({ step: "cookie-paste", authPath: "cookie-paste",
+            outcome: "blocked",
+            code: error?.browserAccessCode || "COOKIE_IMPORT_RESTART_REQUIRED",
+            googleReached: false, windowState: "open-preserved",
+            profileState: "preserved", dispatchCount: 0 })
           if (error?.message === "COOKIE_IMPORT_RESTART_REQUIRED"
             || String(error?.message || "").startsWith("ONE_BROWSER_")) throw error
           throw new Error("COOKIE_IMPORT_RESTART_REQUIRED")
@@ -1698,14 +1825,39 @@ export class BrowserRuntime {
       validate: async () => {
         if (!context || finished || this.disposed) throw new Error("BROWSER_NOT_READY")
         for (const page of context.pages()) {
-          if (!isSitePage(this.site, page.url())) continue
+          let pageUrl = null
+          try { pageUrl = page.url() } catch { continue }
+          if (!isSitePage(this.site, pageUrl)) continue
           // Cookie-first (round 3): while the chat map is missing, a
           // validated paste has established the authenticated session.
           // Observe which generic controls the live page shows so the
           // map CAN be built; this never claims chat works and never
           // installs a selector. Chat still requires a reviewed map.
           if (mappingRequired) {
-            try { return { observed: await observeAuthenticatedSession(page) } } catch {}
+            const accessCode = recordedNavigationFailure(page)
+            const challenge = await hasVisibleChallenge(page).catch(() => true)
+            if (accessCode) {
+              await this.recordBug({ step: "cookie-paste", authPath: "cookie-paste",
+                outcome: "blocked", code: accessCode, googleReached: false,
+                windowState: "open-preserved", profileState: "preserved",
+                dispatchCount: 0, challenge })
+              return { observed: null, accessCode, challenge }
+            }
+            try {
+              const observed = await observeAuthenticatedSession(page)
+              if (challenge && !observed.composer && !observed.picker) {
+                await this.recordBug({ step: "cookie-paste", authPath: "cookie-paste",
+                  outcome: "blocked", code: "BROWSER_CAPTCHA_REQUIRED",
+                  googleReached: false, windowState: "open-preserved",
+                  profileState: "preserved", dispatchCount: 0, challenge, observed })
+                return { observed: null, accessCode: "BROWSER_CAPTCHA_REQUIRED", challenge }
+              }
+              await this.recordBug({ step: "cookie-paste", authPath: "cookie-paste",
+                outcome: "observed", code: "BROWSER_MAPPING_REQUIRED",
+                windowState: "open-preserved", profileState: "preserved",
+                dispatchCount: 0, challenge, observed })
+              return { observed, challenge }
+            } catch {}
             continue
           }
           try {
@@ -1734,6 +1886,11 @@ export class BrowserRuntime {
     }).catch(async (error) => {
       finished = true
       await cleanup()
+      const code = String(error?.message || "BROWSER_SIGN_IN_FAILED").split(":", 1)[0]
+      await this.recordBug({ step: "cookie-paste", authPath: "cookie-paste",
+        outcome: code === "BROWSER_SIGN_IN_CANCELLED" ? "cancelled"
+          : code === "BROWSER_SIGN_IN_TIMEOUT" ? "timeout" : "failed",
+        code, windowState: "closed", profileState: "removed", dispatchCount: 0 })
       throw error
     }).finally(() => {
       context?.off?.("close", browserClosed)
@@ -1778,6 +1935,12 @@ export class BrowserRuntime {
         if (this.disposed) { await cleanup(); throw new Error("BROWSER_RUNTIME_CLOSED") }
       } catch (error) {
         await cleanup()
+        await this.recordBug({ step: "cookie-paste", authPath: "cookie-paste",
+          outcome: "blocked",
+          code: error?.browserAccessCode
+            || String(error?.message || "COOKIE_IMPORT_RESTART_REQUIRED").split(":", 1)[0],
+          googleReached: false, windowState: "closed",
+          profileState: "removed", dispatchCount: 0 })
         if (String(error?.message || "").startsWith("ONE_BROWSER_")) throw error
         if (error?.message === "COOKIE_IMPORT_RESTART_REQUIRED") {
           const access = navigationFailureMessage(error.browserAccessCode)
@@ -1787,10 +1950,16 @@ export class BrowserRuntime {
       }
       // Same validate/observe logic as the helper path's validate().
       for (const candidate of context.pages()) {
-        if (!isSitePage(this.site, candidate.url())) continue
+        let candidateUrl = null
+        try { candidateUrl = candidate.url() } catch { continue }
+        if (!isSitePage(this.site, candidateUrl)) continue
         if (mappingRequired) {
           try {
             const observed = await observeAuthenticatedSession(candidate)
+            await this.recordBug({ step: "cookie-paste", authPath: "cookie-paste",
+              outcome: "observed", code: "BROWSER_MAPPING_REQUIRED",
+              windowState: "closed", profileState: "removed",
+              dispatchCount: 0, observed })
             // Cookie-first: the session is established but chat still
             // requires a reviewed map. Report the observation directly
             // and never finish as a connection. There is no helper page
@@ -1833,12 +2002,19 @@ export class BrowserRuntime {
     // It still blocks confirmation: browser access is not a working chat bridge.
     const mappingRequired = this.mappingRequired()
     const profile = newProfileId()
+    const connectStarted = Date.now()
     let context
     try { context = await this.context(profile, { create: true, signIn: true }) }
     catch (error) {
       // Only this new, never-connected profile may be removed on a launch
       // failure. A failed reopen of an existing account must keep its data.
       await removeProfile(this.site.id, profile).catch(() => {})
+      await this.recordBug({ step: "connect-open", authPath: mode,
+        outcome: "failed",
+        code: String(error?.message || "BROWSER_LAUNCH_FAILED").split(":", 1)[0],
+        googleReached: mode === "google" || mode === "browser" ? false : null,
+        windowState: "closed", profileState: "removed",
+        durationMs: Date.now() - connectStarted, dispatchCount: 0 })
       throw error
     }
     try {
@@ -1847,28 +2023,98 @@ export class BrowserRuntime {
       // Cookie mode imports before navigating the provider; no pre-import
       // anonymous session is silently combined with the supplied session.
       let navigationNote = ""
+      let navigationCode = null
       if (mode !== "cookies") {
+        const navigationStarted = Date.now()
         try { await navigateSite(page, this.site) }
         catch (error) {
           // 403/429/challenge/slow first load must not tear down the
-          // setup before the owner can act in the visible window.
+          // setup before the owner can act in the visible window: the
+          // window and its isolated profile stay preserved open, the
+          // owner may complete an ordinary website check manually,
+          // and nothing is bypassed, reloaded or retried for them.
           const code = navigationFailureCode(error) || "BROWSER_NAVIGATION_FAILED"
-          navigationNote = `The website answered ${code} on first load. Keep the browser window open, finish any website check or sign-in yourself there, then confirm. If the site keeps refusing (403/429), stop and retry only after normal access returns; MaxRouter will not bypass it. `
+          navigationCode = code
+          const status = code === "BROWSER_ACCESS_DENIED" ? "HTTP 403"
+            : code === "BROWSER_RATE_LIMITED" ? "HTTP 429"
+            : code === "BROWSER_LOGIN_REQUIRED" ? "HTTP 401" : code
+          navigationNote = `${this.site.label} answered ${status} (${code}) on first load, before sign-in: Continue with Google was not reached. The isolated browser window and its profile are preserved open for you. If the website shows an ordinary check, complete it yourself in that window; MaxRouter will not bypass, solve, reload or retry it, and no guest or cookie fallback was started. If access stays refused, stop and cancel this setup, and only reconnect explicitly after normal access returns.${this.site.id === "arena" ? " This stage was recorded in maxrouter-bugs.jsonl (no credentials, cookies or page content)." : ""} `
+          const challenge = await hasVisibleChallenge(page).catch(() => true)
+          const observed = await observeAuthenticatedSession(page).catch(() => null)
+          let viewport = null
+          try { viewport = page.viewportSize?.() ?? null } catch { viewport = null }
+          await this.recordBug({ step: mode === "google" ? "google-path" : "connect-navigation",
+            authPath: mode, outcome: "blocked", code, googleReached: false,
+            windowState: "open-preserved", profileState: "preserved",
+            durationMs: Date.now() - navigationStarted, dispatchCount: 0,
+            challenge, observed, viewport })
         }
       }
       if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
       const helper = await confirmationPage({
         label: this.site.label, mappingRequired, guestOnly: this.site.id === "duckai", manualGoogle: mode === "google",
+        // Browser setup observation: while the map is missing the
+        // owner may sign in manually (Continue with Google if offered)
+        // and Observe reports generic controls + the access stop,
+        // returning BROWSER_MAPPING_REQUIRED without connecting.
+        // Cookie-file import stays refused in this state.
+        ...(mappingRequired && mode !== "cookies" ? { mappingObservation: "browser" } : {}),
+        ...(navigationNote ? { accessNotice: navigationNote.trim() } : {}),
         ...(mode === "cookies" ? { importCookies: createSiteCookieImporter(context, page, this.site) } : {}),
         validate: async () => {
+          const validateStarted = Date.now()
           for (const candidate of context.pages()) {
-            if (!isSitePage(this.site, candidate.url())) continue
+            let candidateUrl = null
+            try { candidateUrl = candidate.url() } catch { continue }
+            if (!isSitePage(this.site, candidateUrl)) continue
+            if (mappingRequired) {
+              const accessCode = recordedNavigationFailure(candidate)
+              const challenge = await hasVisibleChallenge(candidate).catch(() => true)
+              if (accessCode) {
+                await this.recordBug({ step: "connect-confirm", authPath: mode,
+                  outcome: "blocked", code: accessCode, googleReached: false,
+                  windowState: "open-preserved", profileState: "preserved",
+                  durationMs: Date.now() - validateStarted, dispatchCount: 0,
+                  challenge })
+                return { observed: null, accessCode, challenge }
+              }
+              try {
+                const observed = await observeAuthenticatedSession(candidate)
+                // A challenge widget beside a usable composer/picker is
+                // recorded, not allowed to mask the observation; a
+                // challenge with no chat controls is the precise stop.
+                if (challenge && !observed.composer && !observed.picker) {
+                  await this.recordBug({ step: "connect-confirm", authPath: mode,
+                    outcome: "blocked", code: "BROWSER_CAPTCHA_REQUIRED",
+                    googleReached: null, windowState: "open-preserved",
+                    profileState: "preserved",
+                    durationMs: Date.now() - validateStarted, dispatchCount: 0,
+                    challenge, observed })
+                  return { observed: null, accessCode: "BROWSER_CAPTCHA_REQUIRED", challenge }
+                }
+                await this.recordBug({ step: "connect-confirm", authPath: mode,
+                  outcome: "observed", code: "BROWSER_MAPPING_REQUIRED",
+                  googleReached: null, windowState: "open-preserved",
+                  profileState: "preserved",
+                  durationMs: Date.now() - validateStarted, dispatchCount: 0,
+                  challenge, observed })
+                return { observed, challenge }
+              } catch { continue }
+            }
             try {
               const models = await discoverModels(candidate, this.site, this.selectors, this.discoveryOptions())
               this.cataloguePages.set(profile, candidate)
               this.cacheCatalogue(profile, models)
               return models.size
             } catch {}
+          }
+          if (mappingRequired) {
+            await this.recordBug({ step: "connect-confirm", authPath: mode,
+              outcome: "not-reached", code: "BROWSER_MAPPING_REQUIRED",
+              googleReached: navigationCode ? false : null,
+              windowState: "open-preserved", profileState: "preserved",
+              durationMs: Date.now() - validateStarted, dispatchCount: 0 })
+            return { observed: null }
           }
           throw new Error("BROWSER_NOT_READY")
         }
@@ -1881,16 +2127,29 @@ export class BrowserRuntime {
       // startup too, before the close listener could be attached.
       if (!context.pages().length) helper.cancel()
       this.helpers.add(helper)
-      const completed = helper.completion.then(() => ({
+      const completed = helper.completion.then(async () => {
+        await this.recordBug({ step: "connect-confirm", authPath: mode,
+          outcome: "succeeded", code: null,
+          googleReached: null, // confirmation proves chat/models, not Google identity
+          windowState: "open-preserved", profileState: "preserved",
+          durationMs: Date.now() - connectStarted, dispatchCount: 0 })
         // Record which path actually confirmed (Gap G9).
-        type: "success", access: profile, refresh: `browser:${this.site.id}`, expires: credentialExpires(), method: mode
-      })).catch(async (error) => {
+        return { type: "success", access: profile, refresh: `browser:${this.site.id}`, expires: credentialExpires(), method: mode }
+      }).catch(async (error) => {
         await context.close().catch(() => {})
         this.cataloguePages.delete(profile)
         this.invalidateCatalogues(profile)
         // A mapping-required setup sign-in is kept for later mapping;
         // deleting it forced the owner to sign in from zero each time.
         if (!mappingRequired) await removeProfile(this.site.id, profile).catch(() => {})
+        const code = String(error?.message || "BROWSER_SIGN_IN_FAILED").split(":", 1)[0]
+        await this.recordBug({ step: "connect-confirm", authPath: mode,
+          outcome: code === "BROWSER_SIGN_IN_CANCELLED" ? "cancelled"
+            : code === "BROWSER_SIGN_IN_TIMEOUT" ? "timeout" : "failed",
+          code, googleReached: navigationCode ? false : null,
+          windowState: "closed",
+          profileState: mappingRequired ? "preserved" : "removed",
+          durationMs: Date.now() - connectStarted, dispatchCount: 0 })
         throw error
       }).finally(() => {
         context.off?.("close", browserClosed)
@@ -1900,7 +2159,7 @@ export class BrowserRuntime {
       return {
         url: helper.url, method: "auto",
         instructions: navigationNote + (mode === "google" ? "Manual Google sign-in: open the website's Google option yourself, only if offered, and complete sign-in manually in the isolated website browser. The plugin never clicks Google, handles Google tokens or imports cookies for this method. If the website does not offer Google, cancel rather than using a different method silently. Confirmation checks usable chat/models, not Google identity. " : "") + (mappingRequired
-          ? "Chat integration is not configured for this site. This is setup/inspection only, not a Google sign-in error. Confirmation and cookie import are unavailable until a reviewed chat map is implemented. Do not extract cookies, select a file or repeat sign-in to repair this missing map. Cancel this setup; see docs/BROWSER-MAPPING.md."
+          ? "Chat integration is not configured for this site. This is setup/inspection only, not a Google sign-in error. Sign in manually in the isolated browser if you choose, including Continue with Google only if the website offers it; the plugin never clicks Google. Then choose Observe page on the local helper: it reports generic visible controls and returns BROWSER_MAPPING_REQUIRED without connecting chat or sending anything. Cookie-file import is unavailable until a reviewed chat map is implemented; do not extract cookies or repeat sign-in to repair this missing map. Cancelling closes the window and keeps this isolated profile on your computer for later mapping. See docs/ARENA-RUNBOOK.md."
           : mode === "cookies"
             ? "Select your own site's JSON cookie file on the local helper page. The fresh website browser may stay blank until import. It is imported only into that separate browser, never into host credentials or an API client. Check the website, then confirm to discover models. Never provide Google cookies or share this file in chat."
             : mode === "google"
@@ -1911,6 +2170,12 @@ export class BrowserRuntime {
     } catch (error) {
       await context.close().catch(() => {})
       await removeProfile(this.site.id, profile).catch(() => {})
+      await this.recordBug({ step: "connect-open", authPath: mode,
+        outcome: "failed",
+        code: navigationFailureCode(error)
+          || String(error?.message || "BROWSER_SIGN_IN_FAILED").split(":", 1)[0],
+        googleReached: false, windowState: "closed", profileState: "removed",
+        durationMs: Date.now() - connectStarted, dispatchCount: 0 })
       // Preserve only bounded application codes, never the raw page/browser
       // exception. Access denial/rate limiting is not a Google login failure.
       const access = navigationFailureCode(error)
@@ -2207,7 +2472,7 @@ export class BrowserRuntime {
     // that chain wedge is how rounds degrade to silent zero dispatch.
     let stableSince = null, stableKey = null
     for (;;) {
-      const state = await inspectTurnState(entry.page, this.selectors)
+      const state = await inspectTurnState(entry.page, this.selectors, this.site)
       if (!state) throw await uncertainError()
       const landed = state.answers >= entry.answers + 1 && state.lastAnswer && !state.challenge
       if (landed && !state.busy) {
@@ -2217,7 +2482,7 @@ export class BrowserRuntime {
         // also matches the assistant selector; the last answer is
         // still the landed turn's text.
         await new Promise((resolve) => setTimeout(resolve, 400))
-        const confirm = await inspectTurnState(entry.page, this.selectors)
+        const confirm = await inspectTurnState(entry.page, this.selectors, this.site)
         if (confirm && confirm.answers === state.answers && !confirm.busy
           && confirm.lastAnswer === state.lastAnswer) {
           return this.landedParallel(pool, entry, record, identity, state.lastAnswer, state.answers)
@@ -2271,9 +2536,18 @@ export class BrowserRuntime {
     // BROWSER_MAPPING_REQUIRED behind a launch/login/429 failure,
     // and a catalogue tab must not be opened for a site that cannot
     // confirm chat (G4F/AskAI/T3/Infinall partial or empty maps).
-    try { requireChatMapping(this.selectors) }
-    catch (error) { this.noteDiscoveryError(error); throw error }
-    return this.serial(profile, () => this.readModels(profile, signal), signal)
+    const started = performance.now()
+    try {
+      requireChatMapping(this.selectors)
+      return await this.serial(profile, () => this.readModels(profile, signal), signal)
+    } catch (error) {
+      this.noteDiscoveryError(error)
+      if (!(error instanceof Error) || !this.bugRecordedErrors.has(error))
+        await this.bugRecord({ operation: "discovery", stage: "catalogue",
+          outcome: "failed", durationMs: performance.now() - started, error,
+          page: this.bugPage(profile), retry: { dispatched: false } })
+      throw error
+    }
   }
   // Catalogue for a chat turn: reuse a fresh (TTL-bounded) live
   // discovery instead of opening the model picker twice per probe.
@@ -2288,9 +2562,22 @@ export class BrowserRuntime {
     // selection/probe paths reach here without chatTurn's gate, and
     // must refuse before reading the cache or touching a page.
     try { requireChatMapping(this.selectors) }
-    catch (error) { this.noteDiscoveryError(error); throw error }
+    catch (error) {
+      this.noteDiscoveryError(error)
+      await this.bugRecord({ operation: "discovery", stage: "catalogue",
+        outcome: "failed", durationMs: 0, error,
+        model: this.bugModel(modelId, profile), page: this.bugPage(profile),
+        retry: { dispatched: false } })
+      throw error
+    }
     const cached = this.catalogueContaining(profile, modelId)
-    if (cached) return cached
+    if (cached) {
+      await this.bugRecord({ operation: "discovery", stage: "catalogue-cache",
+        outcome: "succeeded", durationMs: 0,
+        model: this.bugModel(modelId, profile), counts: { models: cached.size },
+        retry: { dispatched: false } })
+      return cached
+    }
     // Concurrent turns must not race discovery; a cache miss
     // discovers through the serial lane exactly once when asked.
     try {
@@ -2385,15 +2672,19 @@ export class BrowserRuntime {
   // precisely (BROWSER_DISCOVERY_WOULD_DISTURB) instead of
   // destroying the thread. Unmanaged user tabs are never adopted.
   async readModels(profile, signal) {
-    signal?.throwIfAborted()
-    try {
-      requireChatMapping(this.selectors)
-      const models = await this.discoverCatalogue(profile, signal)
-      return this.cacheCatalogue(profile, models)
-    } catch (error) {
-      this.noteDiscoveryError(error)
-      throw error
-    }
+    return this.bugOperation({ operation: "discovery", stage: "catalogue",
+      page: this.bugPage(profile), retry: { dispatched: false } }, async () => {
+      signal?.throwIfAborted()
+      try {
+        requireChatMapping(this.selectors)
+        const models = await this.discoverCatalogue(profile, signal)
+        return this.cacheCatalogue(profile, models)
+      } catch (error) {
+        this.noteDiscoveryError(error)
+        throw error
+      }
+    }, { resultCounts: (models) => ({ models: models?.size ?? 0 }),
+      resultStage: () => "catalogue-complete" })
   }
   async discoverCatalogue(profile, signal) {
     const pool = this.pool(profile)
@@ -2563,6 +2854,68 @@ export class BrowserRuntime {
     })
     return error
   }
+  // Bug monitor context (OMNIX-style structured recorder): counts,
+  // enums and timing only — never prompt/answer/tool content,
+  // credentials, cookies or personal data. The diagnostics writer
+  // re-sanitizes every field before it reaches disk.
+  attachBugContext(error, { entry = null, identity = null, stage = null,
+    startedAt = null, answersBefore = null, toolResultTurn = false,
+    profile = null } = {}) {
+    if (!(error instanceof Error) || !Object.isExtensible(error)
+      || error.bugContext) return error
+    const code = error.name === "TimeoutError" || error.name === "AbortError"
+      ? "BROWSER_CANCELLED" : String(error.message || "").split(":", 1)[0]
+    const state = entry?.toolTurnState ?? null
+    const pendingKind = state?.pending?.kind ?? null
+    const loopStage = ["guard-repair", "marker-repair", "ack-repair",
+      "chunk-part", "chunk-final", "chunk-completion"].includes(pendingKind)
+      ? pendingKind
+      : toolResultTurn || entry?.awaitingToolCallId || entry?.awaitingToolCallName
+        ? "final-confirmation" : "host"
+    const outcome = code === "BROWSER_TURN_UNCERTAIN" ? "uncertain"
+      : error.guestQuotaGate && error.notDispatched ? "login-required"
+      : error.guestQuotaGate ? "site-refused"
+      : code === "BROWSER_LOGIN_REQUIRED" ? "login-required"
+      : code === "BROWSER_SITE_ERROR" ? "site-refused"
+      : code === "BROWSER_CANCELLED" ? "cancelled" : "failed"
+    const counts = error.snifferSnapshot?.counts ?? {}
+    let modelName = null
+    try {
+      modelName = identity?.model
+        ? this.resolveCatalogueModel(
+            this.catalogueContaining(profile, identity.model), identity.model)?.name
+          ?? null : null
+    } catch { modelName = null }
+    Object.defineProperties(error, {
+      bugContext: {
+        value: Object.freeze({
+          schema: "maxrouter-bug-v1", site: this.site.id,
+          step: stage || error.browserStage || error.innerStage || null,
+          model: modelName, modelId: identity?.model ?? entry?.model ?? null,
+          timing: {
+            elapsedMs: startedAt ? Math.max(0, Date.now() - startedAt) : null,
+            timeoutMs: this.options.timeoutMs || 120_000
+          },
+          errorClass: bugErrorClass(code, error),
+          fingerprint: error.snifferSnapshot?.fingerprint ?? null,
+          toolLoop: {
+            stage: loopStage, outcome,
+            sends: state?.sends ?? entry?.dispatches ?? null,
+            guardRepairs: state?.guardRepairs ?? null,
+            markerRepairs: state?.markerRepairs ?? null,
+            ackRepairs: state?.ackRepairs ?? null,
+            answersBefore,
+            answersObserved: Number.isInteger(counts.assistant)
+              ? counts.assistant : entry?.answers ?? null,
+            expectedAnswers: entry?.answersAtDispatch ?? answersBefore,
+            busy: Number.isInteger(counts.busy) ? counts.busy > 0 : null
+          }
+        }),
+        configurable: true
+      }
+    })
+    return error
+  }
   async recordDiagnostics(error, profile) {
     if (!(error instanceof Error) || error.diagnosticsRecorded) return
     if (profile) this.attachStateDiagnostics(error, profile)
@@ -2576,8 +2929,52 @@ export class BrowserRuntime {
           state: error.snifferState
         } : null
     if (!snapshot) return
+    // Every recorded failure carries the bug-monitor shape, even
+    // when the throw site had no entry/identity context to attach.
+    if (!error.bugContext) this.attachBugContext(error, {
+      stage: snapshot.stage || error.browserStage || error.innerStage || null
+    })
+    if (error.bugContext) snapshot.bug = {
+      ...error.bugContext,
+      fingerprint: error.bugContext.fingerprint ?? snapshot.fingerprint ?? null
+    }
     Object.defineProperties(error, { diagnosticsRecorded: { value: true, configurable: true } })
     await appendDiagnosticsLog(this.site.id, snapshot).catch(() => {})
+    // Canonical bug monitor: Gemma quota/tool-loop precision lands in
+    // the one maxrouter-bugs.jsonl (detail.toolLoop/guestQuotaGate),
+    // alongside the sniffer snapshot above. Allowlist-only fields.
+    if (error.bugContext) {
+      const bug = error.bugContext
+      const loop = bug.toolLoop || {}
+      await this.bugRecord({
+        operation: loop.stage && loop.stage !== "host" ? "tool-loop" : "chat",
+        stage: bug.step || snapshot.stage || "unknown",
+        outcome: loop.outcome === "uncertain" ? "uncertain"
+          : ["login-required", "site-refused"].includes(loop.outcome) ? "blocked"
+          : loop.outcome === "cancelled" ? "cancelled" : "failed",
+        durationMs: bug.timing?.elapsedMs ?? 0,
+        model: { id: typeof bug.modelId === "string" && bug.modelId.includes("/")
+          ? bug.modelId.split("/").at(-1) : bug.modelId, label: bug.model },
+        error,
+        page: { fingerprint: bug.fingerprint ?? snapshot.fingerprint ?? null,
+          counts: snapshot.counts, viewport: snapshot.viewport,
+          challenge: snapshot.challenge },
+        retry: { dispatched: typeof error.dispatchAttempted === "boolean"
+          ? error.dispatchAttempted : error.notDispatched ? false : null },
+        counts: { sends: loop.sends, guardRepairs: loop.guardRepairs,
+          markerRepairs: loop.markerRepairs, ackRepairs: loop.ackRepairs,
+          answersBefore: loop.answersBefore,
+          answersObserved: loop.answersObserved,
+          expectedAnswers: loop.expectedAnswers },
+        detail: { stepOutcome: loop.outcome, timeoutMs: bug.timing?.timeoutMs,
+          busy: loop.busy, guestQuotaGate: error.guestQuotaGate === true,
+          toolLoop: { stage: loop.stage, outcome: loop.outcome } }
+      })
+    }
+    await this.recordBug({ step: "chat-dispatch", outcome: "failed",
+      code: snapshot.code, challenge: snapshot.challenge,
+      counts: snapshot.counts, viewport: snapshot.viewport,
+      pageFingerprint: snapshot.fingerprint, dispatchCount: null })
   }
   // Own tab per conversation (F6): a warm completed probe tab, else
   // a new tab in the same isolated context. The connected anchor
@@ -2736,8 +3133,19 @@ export class BrowserRuntime {
     // keeps the body's existing precise errors.
     const lease = validProfileId(profile)
       ? this.acquireProfileWork(profile) : null
-    try { return await this.#chatTurnInner(profile, request, signal, scope) }
-    finally { lease?.release() }
+    try {
+      return await this.bugOperation({ operation: "chat", stage: "chat-turn",
+        model: this.bugModel(request?.model, profile),
+        page: this.bugPage(profile),
+        counts: { tools: Array.isArray(request?.tools) ? request.tools.length : 0,
+          messageCount: Array.isArray(request?.messages) ? request.messages.length : 0 },
+        retry: { dispatched: null } },
+      () => this.#chatTurnInner(profile, request, signal, scope),
+      { resultStage: (result) => result?.cached ? "chat-cached" : "chat-complete",
+        resultCounts: (result) => ({
+          dispatchCount: result?.dispatchCount ?? (result?.cached ? 0 : 1),
+          answerCount: result?.answerCountAfter ?? 0 }) })
+    } finally { lease?.release() }
   }
   async #chatTurnInner(profile, request, signal, scope = {}) {
     // The website remains a text UI. Host tool schemas are translated into
@@ -2796,9 +3204,23 @@ export class BrowserRuntime {
     // locked / challenge state before any claim, catalogue or tab
     // work. Fail-closed decisions dispatch nothing and carry the
     // decision (announced switch/fallback rides allowed results).
+    const arenaStarted = Date.now()
     let arenaRouting = this.arenaRoutingDecision(
       profile, request, identity, toolPolicy)
     if (arenaRouting && !arenaRouting.dispatchAllowed) {
+      await this.bugRecord({ operation: "arena-section", stage: "arena-routing",
+        outcome: arenaRouting.code === "BROWSER_CAPTCHA_REQUIRED" ? "blocked" : "failed",
+        durationMs: 0,
+        model: { ...this.bugModel(identity.model, profile),
+          section: arenaRouting.targetSection ?? null },
+        error: new Error(arenaRouting.code || "ARENA_SECTION_UNMAPPED"),
+        page: this.bugPage(profile), retry: { dispatched: false } })
+      await this.recordBug({ step: "chat-routing",
+        section: arenaRouting.targetSection ?? null,
+        modelLabel: arenaRouting.modelLabel ?? null,
+        outcome: "fail-closed", code: arenaRouting.code,
+        challenge: arenaRouting.code === "BROWSER_CAPTCHA_REQUIRED",
+        durationMs: Date.now() - arenaStarted, dispatchCount: 0 })
       const error = new Error(
         `${arenaRouting.code}: ${arenaRouting.reason}`
         + (arenaRouting.mappingRequired
@@ -2818,14 +3240,30 @@ export class BrowserRuntime {
       // announced before dispatch. Without a signed-in section
       // map/driver this fails closed here — no guessed selectors,
       // no announcement of a switch that never happened.
-      const applied = await applyArenaSectionSwitch({
-        decision: arenaRouting,
-        explicitChoice: arenaRouting.explicitChoice ?? null,
-        currentSection: arenaRouting.currentSection ?? null,
-        turnState: arenaRouting.turnState ?? "between-turns",
-        switcher: this.arenaSectionSwitcher,
-        announce: this.arenaSectionAnnouncer
-      })
+      let applied
+      try {
+        applied = await applyArenaSectionSwitch({
+          decision: arenaRouting,
+          explicitChoice: arenaRouting.explicitChoice ?? null,
+          currentSection: arenaRouting.currentSection ?? null,
+          turnState: arenaRouting.turnState ?? "between-turns",
+          switcher: this.arenaSectionSwitcher,
+          announce: this.arenaSectionAnnouncer
+        })
+      } catch (error) {
+        await this.recordBug({ step: "section-switch",
+          section: arenaRouting.targetSection ?? null,
+          modelLabel: arenaRouting.modelLabel ?? null,
+          outcome: "fail-closed",
+          code: error?.code || String(error?.message || "").split(":", 1)[0],
+          durationMs: Date.now() - arenaStarted, dispatchCount: 0 })
+        throw error
+      }
+      await this.recordBug({ step: "section-switch",
+        section: arenaRouting.targetSection ?? null,
+        modelLabel: arenaRouting.modelLabel ?? null,
+        outcome: "succeeded", code: null,
+        durationMs: Date.now() - arenaStarted, dispatchCount: 0 })
       arenaRouting = applied.decision
     }
     requireChatMapping(this.selectors)
@@ -3221,6 +3659,7 @@ export class BrowserRuntime {
     if (!found && handle.kind === "entry")
       found = { entry: handle.entry, toolResults: handle.toolResults ?? [] }
     const operation = async () => {
+      const operationStartedAt = Date.now()
       const signal = opSignal
       let effectiveMessages = presentedMessages
       let effectiveKeys = keys
@@ -3392,6 +3831,7 @@ export class BrowserRuntime {
       // (F10). sendChat observes bounded after abort; cleanup below
       // runs only after that observation settles.
       let browserStage = holder.stage = "open-conversation", completedTurn = false
+      let turnRecorder = null
       try {
         signal?.throwIfAborted()
         // Host-restart rehydration of an uncertain turn: the durable
@@ -3718,6 +4158,19 @@ export class BrowserRuntime {
         this.emitCheckpoint("preflight-ok", entry, {
           phase: "preflight", checkpointId: checkpoint?.checkpointId ?? null
         })
+        // Bug monitor (bug-monitor.mjs): one structured JSON event
+        // per turn step in diagnostics/maxrouter-bugs.jsonl — site,
+        // step, model identity hash, timing, error class, page-state
+        // fingerprint/counts, outcome; never prompt/answer content,
+        // credentials or personal data. Best-effort: a monitor write
+        // failure never breaks the turn.
+        turnRecorder = createTurnEventRecorder({
+          site: this.site.id,
+          modelId: model?.id ?? identity.model,
+          sink: (event) => this.bugRecord(event)
+        })
+        turnRecorder.record("model-selected", { outcome: "ok",
+          timeoutMs: this.options.timeoutMs || 120_000 })
         browserStage = holder.stage = "send-and-wait"
         const captchaWaitMs = this.options.captchaWaitMs || CAPTCHA_WAIT_MS
         const stallDeadline = this.stallNow() + captchaWaitMs
@@ -3837,6 +4290,7 @@ export class BrowserRuntime {
                       } finally { holder.stage = "send-and-wait" }
                     },
                 expectedModel: model,
+                onEvent: turnRecorder.record,
                 // Every lane stamps the shared profile gate at the
                 // actual submit instant, so probe stagger and
                 // serial pacing space all dispatches of the account.
@@ -3973,6 +4427,8 @@ export class BrowserRuntime {
         }
         const { text, toolCall } = result
         completedTurn = true
+        turnRecorder?.record("turn-outcome", { outcome: "complete",
+          dispatchCount: result.dispatchCount ?? 1 })
         if (durable) this.tracker(profile, identity).consecutiveStalls = 0
         if (parallel) pool.releaseWarm(page)
         signal?.throwIfAborted()
@@ -3986,6 +4442,11 @@ export class BrowserRuntime {
           ...(compactionResult ? { compaction: { record: compactionResult.record } } : {}),
           ...(arenaRouting ? { arenaRouting } : {}) }
       } catch (error) {
+        const outcomeCode = String(error?.message || "").split(":", 1)[0]
+        turnRecorder?.record("turn-outcome", {
+          outcome: /UNCERTAIN|RESPONSE_TIMEOUT/.test(outcomeCode) ? "uncertain" : "error",
+          errorClass: /^[A-Z][A-Z0-9_]{2,63}$/.test(outcomeCode) ? outcomeCode : null
+        })
         this.noteHardStop(error, profile, identity)
         if (error?.notDispatched && entry) entry.submitted = false
         await entry?.stallPersistPromise?.catch(() => {})
@@ -3999,6 +4460,11 @@ export class BrowserRuntime {
           await attachLayoutDiagnostics(error, page, this.selectors).catch(() => {})
           await attachSnifferDiagnostics(error, page, this.selectors, { stage: browserStage }).catch(() => {})
         }
+        this.attachBugContext(error, {
+          entry, identity, stage: browserStage, profile,
+          startedAt: operationStartedAt, answersBefore,
+          toolResultTurn: presentedMessages.at(-1)?.role === "tool"
+        })
         await this.recordDiagnostics(error, profile)
         if (entry && !completedTurn && !entry.submitted && page && !page.isClosed?.()) {
           await page.locator(this.selectors.composer).filter({ visible: true }).first()
@@ -4435,7 +4901,20 @@ export class BrowserRuntime {
   // resends only the named parts with fresh nonces (bounded
   // rounds), a completed deliveryId is deduped and never
   // redelivered. Nothing uncertain is ever resent.
-  async completeToolTurn({ page, pool, entry, keys, prompt, toolPolicy, sendOptions,
+  async completeToolTurn(args) {
+    const { entry, toolPolicy } = args ?? {}
+    return this.bugOperation({ operation: "tool-loop", stage: "tool-turn",
+      model: this.bugModel(entry?.model),
+      counts: { tools: Array.isArray(toolPolicy?.tools) ? toolPolicy.tools.length : 0 },
+      retry: { dispatched: entry?.submitted === true ? true : null } },
+    () => this.#completeToolTurnInner(args),
+    { resultStage: (result) => result?.toolCall ? "tool-call" : "tool-final",
+      resultCounts: (result) => ({ dispatchCount: result?.dispatchCount ?? 0,
+        repairCount: (entry?.toolTurnState?.markerRepairs ?? 0)
+          + (entry?.toolTurnState?.guardRepairs ?? 0)
+          + (entry?.toolTurnState?.ackRepairs ?? 0) }) })
+  }
+  async #completeToolTurnInner({ page, pool, entry, keys, prompt, toolPolicy, sendOptions,
     checkpointContext = null, toolResultDelivery: delivery = null,
     toolResultContent = null, instructions = "" }) {
     this.guardStateFor(entry)

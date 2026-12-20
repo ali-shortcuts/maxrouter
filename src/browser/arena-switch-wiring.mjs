@@ -205,16 +205,21 @@ export function planArenaSectionSwitch({
     return fail("ARENA_ROUTING_HINT_CONFLICT",
       "routing decision shape is malformed; refusing to guess")
   if (decision.modelLabel != null
+      && (decision.modelLabel.length > 128
+        || /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(decision.modelLabel)))
+    return fail("ARENA_ROUTING_HINT_CONFLICT",
+      "routed model label shape is malformed; refusing to guess")
+  if (decision.modelLabel != null
       && isPlaceholderModelLabel(decision.modelLabel))
     return fail("BROWSER_ARENA_IDENTITY_UNPROVEN",
       "routed model label is placeholder trigger text, not a picker label")
   if (currentSection !== null && currentSection !== undefined
       && plan.from === null)
     return fail("BROWSER_ARENA_WRONG_SECTION",
-      `current section ${JSON.stringify(currentSection)} is not a known Arena section; wrong-section dispatch refused`)
+      "current section is not a known Arena section; wrong-section dispatch refused")
   if (!to || NON_SWITCHABLE.has(to) || !SECTION_IDS.has(to))
     return fail("ARENA_SECTION_NOT_AGENT_CANDIDATE",
-      `${decision.targetSection} is not a switchable Arena dispatch section; only Chat+Text/Chat+Code are agent candidates`)
+      "target is not a switchable Arena dispatch section; only Chat+Text/Chat+Code are agent candidates")
   const modelLabel = decision.modelLabel?.trim() ?? null
   const routerLabel = decision.modelKind === "router"
     || isRouterLabel(modelLabel)
@@ -224,13 +229,17 @@ export function planArenaSectionSwitch({
       && explicitSection === "auto"))
     return fail("ARENA_ROUTER_REQUIRES_OWNER_CHOICE",
       "Auto is orchestrator-chosen; only an explicit owner choice may select it, never inference")
-  if (routerLabel && !(explicitChoice?.ownerExplicit === true
+  // A router kind with no label names nothing the owner could have
+  // chosen: explicit section choice alone never authorizes Auto/
+  // MaxRouter routing. The exact label must be owner-chosen.
+  if (routerLabel && !(modelLabel
+      && explicitChoice?.ownerExplicit === true
       && explicitLabel === modelLabel))
     return fail("ARENA_ROUTER_REQUIRES_OWNER_CHOICE",
-      `router label ${modelLabel} is orchestrator-chosen; only an explicit owner choice may select it, never inference`)
+      "router label is orchestrator-chosen; only an explicit owner choice of that exact label may select it, never inference")
   if (!CANDIDATES.has(to))
     return fail("ARENA_SECTION_NOT_AGENT_CANDIDATE",
-      `${to} is not an agent candidate section; switching there never enables dispatch`)
+      "target section is not an agent candidate; switching there never enables dispatch")
   // The announced fallback is exactly Code -> Text; a forged
   // substitution claim cannot launder any other contradiction.
   const announcedFallback = decision.substitution === "announced-fallback"
@@ -244,16 +253,16 @@ export function planArenaSectionSwitch({
       `explicit section choice ${explicitSection} contradicts routed target ${to}; nothing was substituted`)
   if (plan.from && plan.from !== to && decision.action === "stay")
     return fail("BROWSER_ARENA_WRONG_SECTION",
-      `routing claimed to stay in ${to} while the conversation is in ${plan.from}; wrong-section dispatch refused`)
+      "routing claimed to stay while the conversation is in another section; wrong-section dispatch refused")
   if (decision.action === "switch" && plan.from !== null
       && plan.from === to)
     return fail("ARENA_ROUTING_HINT_CONFLICT",
-      `routing claimed a switch into ${to} from ${plan.from}; refusing to guess`)
+      "routing claimed a switch into the current section; refusing to guess")
   const betweenTurns = ["between-turns", "idle"].includes(turnState)
   if (!betweenTurns)
     return fail(turnState === "dispatched-uncertain"
       ? "BROWSER_ARENA_SWITCH_UNCERTAIN_TURN" : "ARENA_SWITCH_MID_TURN",
-      `section switch/verification refused while turn state is ${turnState}; switches happen only between turns`)
+      "section switch/verification refused outside between-turns; switches happen only between turns")
   return freeze({ ...plan, required: true,
     reason: decision.action === "switch"
       ? "routed section switch must land and be announced before dispatch"
@@ -303,7 +312,7 @@ export async function applyArenaSectionSwitch({
   if (!switcher || typeof switcher.switchTo !== "function"
     || typeof switcher.dispatchEligible !== "function")
     throw wiringError("BROWSER_ARENA_SECTION_UNMAPPED",
-      `${plan.to} has no reviewed signed-in section map or driver; `
+      "target section has no reviewed signed-in section map or driver; "
       + "failing closed without guessed selectors", decision, refused())
   let result
   try {
@@ -312,24 +321,35 @@ export async function applyArenaSectionSwitch({
   } catch (error) {
     const code = ARENA_SWITCH_WIRING_CODES.includes(error?.code)
       ? error.code : "BROWSER_ARENA_SWITCH_UNCERTAIN"
+    // Switcher error text/snapshots are untrusted page-adjacent data:
+    // only the allowlisted code crosses this boundary, never an echo.
     throw wiringError(code,
-      String(error?.message || code).replace(/^[A-Z_]+:\s*/, ""),
-      decision, refused(), { snapshot: error?.snapshot ?? null })
+      "section switcher refused verification; nothing was clicked or dispatched",
+      decision, refused())
   }
   const identity = result?.identity ?? null
   // Re-check the verified identity shape at this boundary: a
   // placeholder label, a backend-model claim, or a router label
   // presented as a named model never dispatches, whoever produced
   // the switcher result.
+  const expectedModality = plan.to === "code" ? "Code" : "Text"
   if (identity && (typeof identity !== "object"
       || identity.backendModelClaim !== false
-      || typeof identity.scopeKey !== "string" || !identity.scopeKey
-      || (identity.label != null
-        && (typeof identity.label !== "string"
-          || isPlaceholderModelLabel(identity.label)
-          || (isRouterLabel(identity.label)
-            && (identity.kind !== "router"
-              || identity.orchestratorChosen !== true))))))
+      || identity.accountState !== "signed-in"
+      || identity.agentCandidate !== true
+      || identity.mode !== "Chat" || identity.modality !== expectedModality
+      || typeof identity.scopeKey !== "string"
+      || !/^arena-scope-[0-9a-f]{32}$/.test(identity.scopeKey)
+      || typeof identity.label !== "string" || !identity.label.trim()
+      || identity.label.length > 128
+      || isPlaceholderModelLabel(identity.label)
+      || !["named-label", "router"].includes(identity.kind)
+      || (isRouterLabel(identity.label)
+        && (identity.kind !== "router"
+          || identity.orchestratorChosen !== true))
+      || (!isRouterLabel(identity.label)
+        && (identity.kind !== "named-label"
+          || identity.orchestratorChosen !== false))))
     throw wiringError("BROWSER_ARENA_IDENTITY_UNPROVEN",
       "verified section identity is malformed or claims more than a visible label proves",
       decision, freeze({
@@ -344,12 +364,21 @@ export async function applyArenaSectionSwitch({
     identityScopeKey: identity?.scopeKey ?? null })
   if (!identity || identity.section !== plan.to)
     throw wiringError("BROWSER_ARENA_IDENTITY_DRIFT",
-      `verified identity section ${identity?.section ?? "unknown"} does not match routed target ${plan.to}`,
+      "verified identity section does not match the routed target",
+      decision, landed)
+  // A router identity landing without an explicit exact-label owner
+  // choice refuses even if the routed decision omitted the label.
+  if (isRouterLabel(identity.label)
+      && !(explicitChoice?.ownerExplicit === true
+        && typeof explicitChoice?.modelLabel === "string"
+        && explicitChoice.modelLabel.trim() === identity.label))
+    throw wiringError("ARENA_ROUTER_REQUIRES_OWNER_CHOICE",
+      "verified router label was not explicitly chosen by the owner; nothing was substituted",
       decision, landed)
   if (decision.modelLabel
       && identity.label !== decision.modelLabel.trim())
     throw wiringError("BROWSER_ARENA_IDENTITY_DRIFT",
-      `verified picker label does not match routed label ${decision.modelLabel}; nothing was substituted`,
+      "verified picker label does not match the routed label; nothing was substituted",
       decision, landed)
   const announcement = result.switched
     ? decision.substitution === "announced-fallback"
@@ -373,8 +402,8 @@ export async function applyArenaSectionSwitch({
   if (!switcher.dispatchEligible(plan.to))
     throw wiringError("BROWSER_ARENA_SECTION_UNMAPPED",
       switcher.fixture === true
-        ? `${plan.to} switch verified in fixture mode only; fixture evidence never enables dispatch`
-        : `${plan.to} is not dispatch-eligible after section verification`,
+        ? "switch verified in fixture mode only; fixture evidence never enables dispatch"
+        : "target section is not dispatch-eligible after section verification",
       decision, sectionSwitch, { announcement })
   return freeze({
     decision: freeze({ ...decision,

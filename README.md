@@ -286,12 +286,23 @@ keep the config owner-only yourself. See
 
 ```sh
 node bin/maxrouter.mjs doctor
+node bin/maxrouter.mjs bugs export
 node bin/maxrouter.mjs inspect duckai
 ```
 
-`doctor` reports each site's map state with precise codes, including a per-site `mappingReport` derived from the declared `SITE_SURFACES` inventory, so missing surfaces are named rather than implied. `inspect` opens a
+`doctor` reports each site's map state with precise codes, including a per-site `mappingReport` derived from the declared `SITE_SURFACES` inventory, so missing surfaces are named rather than implied. It also surfaces the bug monitor (`diagnostics/maxrouter-bugs.jsonl` + `maxrouter-bugs-summary.json`): bounded, allowlist-only connect/discovery/chat/tool-loop/Arena events with stage, timing, model identity, error code, structural fingerprint and retry/resend safety — never prompt/reply content or credentials. `bugs export` rewrites the summary JSON for support (see [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md)). `inspect` opens a
 temporary isolated profile for selector mapping and deletes it on exit; never
 use real conversations while mapping.
+
+Arena failures are recorded automatically in the local bug monitor
+`~/.local/share/maxrouter/browser/diagnostics/maxrouter-bugs.jsonl` (the one canonical
+JSONL monitor, schema 1, capped and deduped): structured
+site/step/section/model-label/timing/error-class/page-fingerprint/outcome
+events for connect, Google-path, cookie, inspector, routing and
+section-switch stages — for example a Cloudflare HTTP 403 before Continue
+with Google. No credentials, cookies, personal data or prompt/page content
+are recorded, and nothing is uploaded. Send that file complete with an
+Arena bug report; see [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md).
 
 ## Testing
 

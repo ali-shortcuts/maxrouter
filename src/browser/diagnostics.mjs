@@ -38,7 +38,7 @@ const TOKEN = /^[\p{L}\p{N}][\p{L}\p{N} _.-]{0,39}$/u
 const STAGE = /^[a-z][a-z0-9-]{0,63}$/
 const CODE = /^[A-Z][A-Z0-9_]{2,63}$/
 const COUNT_KEYS = ["composer", "send", "newChat", "modelTrigger",
-  "assistant", "turn", "busy", "done", "error"]
+  "assistant", "turn", "busy", "done", "error", "responseHeading", "messageActions"]
 // Runtime state counts (queue/lane/gate/pool sizes) are the evidence
 // that names an exhaustion wedge — a probe queued behind a challenge
 // gate or a full lane never reaches a page, so it has no structural
@@ -61,6 +61,86 @@ export function sanitizedStateCounts(state) {
     if (Number.isFinite(value) && value >= 0) counts[key] = Math.min(100_000, Math.round(value))
   }
   return Object.keys(counts).length ? counts : null
+}
+// Bug monitor record (OMNIX-style structured recorder): one precise,
+// machine-readable shape per failure — site, step, model, timing,
+// error class, page fingerprint, tool-loop stage/outcome — so a
+// final-confirmation uncertain is recorded exactly instead of as a
+// bare banner. Every field is enum/int/token sanitized here; prompt,
+// answer, tool argument/result, credential, cookie and personal
+// content have no field to ride in and are dropped.
+export const BUG_RECORD_SCHEMA = "maxrouter-bug-v1"
+const BUG_ERROR_CLASSES = new Set([
+  "turn-uncertain", "response-timeout", "quota-login", "login-required",
+  "site-error", "challenge", "rate-limited", "access-denied", "layout",
+  "guard", "tool", "conversation", "cancelled", "other"
+])
+const BUG_TOOL_STAGES = new Set([
+  "host", "tool-result", "final-confirmation", "guard-repair",
+  "marker-repair", "ack-repair", "chunk-part", "chunk-final",
+  "chunk-completion", "probe", "unknown"
+])
+const BUG_OUTCOMES = new Set([
+  "uncertain", "site-refused", "login-required", "repair-dispatched",
+  "completed", "failed", "cancelled", "unknown"
+])
+const MODEL_ID = /^[a-z0-9][a-z0-9/_.-]{0,127}$/i
+export function bugErrorClass(code, error = null) {
+  if (error?.guestQuotaGate === true) return "quota-login"
+  const value = String(code || "")
+  if (value === "BROWSER_TURN_UNCERTAIN") return "turn-uncertain"
+  if (value === "BROWSER_RESPONSE_TIMEOUT" || value === "BROWSER_UI_TIMEOUT")
+    return "response-timeout"
+  if (value === "BROWSER_LOGIN_REQUIRED" || value === "BROWSER_SESSION_EXPIRED")
+    return "login-required"
+  if (value === "BROWSER_SITE_ERROR" || value === "BROWSER_AMBIGUOUS_RESPONSE")
+    return "site-error"
+  if (value === "BROWSER_CAPTCHA_REQUIRED") return "challenge"
+  if (value === "BROWSER_RATE_LIMITED") return "rate-limited"
+  if (value === "BROWSER_ACCESS_DENIED") return "access-denied"
+  if (value.startsWith("BROWSER_LAYOUT") || value === "BROWSER_SEND_DISABLED"
+    || value === "BROWSER_CONTROL_OBSTRUCTED") return "layout"
+  if (value.startsWith("BROWSER_AGENT_")) return "guard"
+  if (value.startsWith("BROWSER_TOOL_")) return "tool"
+  if (value.startsWith("BROWSER_CONVERSATION_")
+    || value === "BROWSER_CHAT_NOT_EMPTY") return "conversation"
+  if (value === "BROWSER_CANCELLED") return "cancelled"
+  return "other"
+}
+export function sanitizedBugRecord(siteId, bug) {
+  if (!plain(bug)) return null
+  const timing = plain(bug.timing) ? bug.timing : {}
+  const loop = plain(bug.toolLoop) ? bug.toolLoop : {}
+  const int = (value, max = 100_000) => boundedInt(value, max)
+  return {
+    schema: BUG_RECORD_SCHEMA,
+    site: siteId,
+    step: typeof bug.step === "string" && STAGE.test(bug.step) ? bug.step : null,
+    // Catalogue model label / scoped model id only (public UI names,
+    // bounded token shape); anything longer or prose-shaped is null.
+    model: typeof bug.model === "string" && bug.model.length <= 80
+      ? token(bug.model) : null,
+    modelId: typeof bug.modelId === "string" && MODEL_ID.test(bug.modelId)
+      ? bug.modelId : null,
+    timing: {
+      elapsedMs: int(timing.elapsedMs, 86_400_000),
+      timeoutMs: int(timing.timeoutMs, 86_400_000)
+    },
+    errorClass: BUG_ERROR_CLASSES.has(bug.errorClass) ? bug.errorClass : "other",
+    fingerprint: validFingerprint(bug.fingerprint) ? bug.fingerprint : null,
+    toolLoop: {
+      stage: BUG_TOOL_STAGES.has(loop.stage) ? loop.stage : "unknown",
+      outcome: BUG_OUTCOMES.has(loop.outcome) ? loop.outcome : "unknown",
+      sends: int(loop.sends, 10_000),
+      guardRepairs: int(loop.guardRepairs, 10_000),
+      markerRepairs: int(loop.markerRepairs, 10_000),
+      ackRepairs: int(loop.ackRepairs, 10_000),
+      answersBefore: int(loop.answersBefore),
+      answersObserved: int(loop.answersObserved),
+      expectedAnswers: int(loop.expectedAnswers),
+      busy: typeof loop.busy === "boolean" ? loop.busy : null
+    }
+  }
 }
 function sanitizedEntry(siteId, snapshot, at) {
   const source = plain(snapshot) ? snapshot : {}
@@ -101,7 +181,10 @@ function sanitizedEntry(siteId, snapshot, at) {
     // caller is dropped, never persisted verbatim.
     fingerprint: validFingerprint(source.fingerprint) ? source.fingerprint : null,
     state: sanitizedStateCounts(source.state),
-    composer, buttons
+    composer, buttons,
+    // Bug monitor record, only when the caller supplied one: legacy
+    // lines without it stay in exact sanitized form and are retained.
+    ...(plain(source.bug) ? { bug: sanitizedBugRecord(siteId, source.bug) } : {})
   }
 }
 export function diagnosticsLogPath(siteId, { root = profileRoot() } = {}) {
@@ -123,11 +206,27 @@ async function privateDir(path) {
 }
 export async function appendDiagnosticsLog(siteId, snapshot, { root, maxEntries = DIAGNOSTICS_MAX_ENTRIES } = {}) {
   const path = diagnosticsLogPath(siteId, root ? { root } : {})
-  const dir = dirname(path)
   const limit = Number.isInteger(maxEntries)
     ? Math.min(DIAGNOSTICS_MAX_ENTRIES, Math.max(1, maxEntries))
     : DIAGNOSTICS_MAX_ENTRIES
   const entry = JSON.stringify(sanitizedEntry(siteId, snapshot, new Date().toISOString()))
+  return appendJsonlLog(path, siteId, entry, limit, (parsed, line) =>
+    plain(parsed) && typeof parsed.at === "string"
+    && !Number.isNaN(Date.parse(parsed.at))
+    && JSON.stringify(sanitizedEntry(siteId, parsed, parsed.at)) === line)
+}
+// Serialize appends per log path in-process: parallel probe turns
+// share one bug-monitor file, and unsynchronized read-modify-write
+// rotation would lose events to the last rename.
+const appendChains = new Map()
+function appendJsonlLog(path, siteId, entry, limit, retainLine) {
+  const prior = appendChains.get(path) || Promise.resolve()
+  const next = prior.then(() => appendJsonlLogNow(path, siteId, entry, limit, retainLine))
+  appendChains.set(path, next.catch(() => {}))
+  return next
+}
+async function appendJsonlLogNow(path, siteId, entry, limit, retainLine) {
+  const dir = dirname(path)
   await privateDir(dirname(dir))
   await privateDir(dir)
   let lines = []
@@ -148,9 +247,7 @@ export async function appendDiagnosticsLog(siteId, snapshot, { root, maxEntries 
           // Retain only lines already in exact sanitized form for
           // this site: anything planted, legacy or hand-edited is
           // dropped instead of being carried into a support file.
-          return plain(parsed) && typeof parsed.at === "string"
-            && !Number.isNaN(Date.parse(parsed.at))
-            && JSON.stringify(sanitizedEntry(siteId, parsed, parsed.at)) === line
+          return retainLine(parsed, line)
         })
     }
   }
@@ -169,3 +266,4 @@ export async function appendDiagnosticsLog(siteId, snapshot, { root, maxEntries 
   }
   return path
 }
+

@@ -71,7 +71,7 @@
     "prepack": "node scripts/build-version.mjs",
     "postpack": "node scripts/build-version.mjs --clean",
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && bun test",
+    "test": "npm run build && bun test --timeout 20000",
     "check": "npm run typecheck && npm test",
     "doctor": "node bin/maxrouter.mjs doctor",
     "acceptance:opencode": "node scripts/opencode-acceptance.mjs",

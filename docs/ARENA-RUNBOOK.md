@@ -146,12 +146,19 @@ establish access or generation support.
 5. Press Enter in the terminal to capture. The inspector emits only
    visible menu labels and simple option states (enabled/disabled/
    selected), redacting raw `data-model-id`/`data-value` attributes.
-6. After all three surfaces, enter `summary` for the latest-per-surface
+6. Declare the auth state in the terminal: `signed-in` only if you
+   actually signed in manually in this isolated browser (owner-declared;
+   the inspector never reads credentials or account identity), or
+   `guest` for an anonymous capture. `ownerMappingReady` in the summary
+   is true only for a complete Text/Code/Side-by-Side capture with
+   signed-in declared and no stop code; anonymous captures are
+   catalogue evidence only.
+7. After all three surfaces, enter `summary` for the latest-per-surface
    inventory and deduplicated label index. Review the JSON before sharing
    it (see "Evidence to send"). Do not merge captures from different
    sessions into one catalogue; a label that disappears is drift, not a
    current listing.
-7. Quit with `q`. The temporary profile is deleted on exit. This is a
+8. Quit with `q`. The temporary profile is deleted on exit. This is a
    catalogue/structure diagnostic only — not a chat map, not a persistent
    connection, and not generation acceptance.
 
@@ -167,12 +174,26 @@ establish access or generation support.
      Validation happens before any browser launch; a valid paste starts
      the isolated browser on the signed-in site. Never paste Google
      cookies or a password, and never paste a cookie anywhere else.
-2. Expect confirmation to report only which generic controls are visible
-   and to return `BROWSER_MAPPING_REQUIRED` (the helper fallback returns
-   409 with the observation). That is the correct fail-closed outcome: it
-   does not connect chat and sends nothing. Do not loop through repeated
-   sign-in/import attempts to "fix" it — no cookie can supply the missing
-   map. Keep the session open for inspection, or cancel.
+2. On **Connect website**, choose **Observe page and report (chat map
+   missing)** on the local helper after manual sign-in; on the cookie
+   path, confirm after the paste. Expect the helper to report only which
+   generic controls are visible (or the precise access stop, below) and
+   to return `BROWSER_MAPPING_REQUIRED` with HTTP 409. That is the
+   correct fail-closed outcome: it does not connect chat and sends
+   nothing. Do not loop through repeated sign-in/import attempts to
+   "fix" it — no cookie can supply the missing map. Keep the session
+   open for inspection, or cancel; cancelling closes the window and
+   keeps the isolated profile on your computer for later mapping.
+   The separate CLI `--google` path fails fast while the map is missing
+   (no browser/profile, Continue with Google not reached) and names
+   Connect website / this inspector as the signed-in mapping route;
+   that is not a Google sign-in failure and starts no fallback.
+   Every stage above is recorded in the local bug monitor
+   `~/.local/share/maxrouter/browser/diagnostics/maxrouter-bugs.jsonl`
+   (structured site/step/section/model-label/timing/error-class/
+   page-fingerprint/outcome only; no credentials, cookies, personal
+   data or prompt/page content). Send that file complete with the
+   capture packet.
 3. Manually set each in-scope surface in the visible UI (Mode, Modality,
    view) and record structural evidence only, per surface:
    - composer: exactly one visible editable composer, or the exact count
@@ -356,7 +377,7 @@ A blocked result is inconclusive — it neither passes nor fails the model.
 
 | Signal | Required action |
 |---|---|
-| **HTTP 403 / access denied / bot wall** | Stop the session. Do not retry, rotate IP/proxy, spoof fingerprint or user-agent, forward cookies, or fall back to an internal API. Report surface + status + time; any later attempt needs fresh owner authorization and normal manual access. |
+| **HTTP 403 / access denied / bot wall** | Stop the session. The isolated window/profile are preserved open (inspector: until you quit with `q`, then its temporary profile is removed) so an ordinary website check can be completed manually there; Continue with Google was not reached. Do not retry, reload, rotate IP/proxy, spoof fingerprint or user-agent, forward cookies, or fall back to an internal API. Report surface + status + time and send `maxrouter-bugs.jsonl` complete; any later attempt needs fresh owner authorization and normal manual access. |
 | **HTTP 429 / rate limited** | Hard stop for Arena in this session. Do not retry, do not revisit excluded routes, and do not switch model, account, or network to evade the limit. |
 | **CAPTCHA / interactive challenge** | Nothing is dispatched while a challenge is present; the plugin pauses (`BROWSER_CAPTCHA_REQUIRED`) and never solves or bypasses it. The owner may complete an ordinary visible challenge manually, once, in the already-open isolated browser. If it loops, escalates, demands payment, or access is still denied afterwards, stop. If a turn's dispatch is uncertain because of the challenge, never resend it. |
 | **Login loop / 401 / session expired** | Stop. Do not automate email/password sign-in, collect credentials, or repeatedly re-import cookies. Report the sign-in method category and where it stopped. |
@@ -388,10 +409,14 @@ Arena capture packet
 - What stopped the session, if anything:
 ```
 
-Also acceptable, after review: the sanitized diagnostics file
-`~/.local/share/maxrouter/browser/diagnostics/arena.jsonl` (structural
-counts and allowlisted control labels only; see
-[DIAGNOSTICS.md](DIAGNOSTICS.md)), and screenshots cropped tightly to the
+Also send, complete and after review: the bug monitor file
+`~/.local/share/maxrouter/browser/diagnostics/maxrouter-bugs.jsonl`
+(structured stage/outcome/error-class/timing/page-fingerprint events;
+no credentials, cookies, personal data or prompt/page content; see
+[DIAGNOSTICS.md](DIAGNOSTICS.md)). Also acceptable: the sanitized
+diagnostics file `~/.local/share/maxrouter/browser/diagnostics/arena.jsonl`
+(structural counts and allowlisted control labels only), and
+screenshots cropped tightly to the
 picker or controls with sidebar, account area, chat text, and URL bar
 excluded. Prefer inspector JSON over screenshots. For Phase C probes,
 send hashes, counts, flags, tier attempted, and exact-match yes/no — not

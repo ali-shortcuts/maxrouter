@@ -88,6 +88,99 @@ function snifferToken(value) {
   const trimmed = value.trim().replace(/\s+/g, " ")
   return SNIFFER_TOKEN.test(trimmed) ? trimmed : null
 }
+
+// Turn mode label (Duck.ai Fast/Reasoning toggle): the button's
+// aria-label is the constant "Reasoning mode"; its visible text is
+// the mode. Closed enum only — a slow Fast turn and a slow Reasoning
+// turn are different diagnoses and the monitor must say which ran.
+export function normalizeTurnModeLabel(value) {
+  const text = String(value ?? "").trim().toLowerCase()
+  if (!text) return null
+  if (/\bfast\b/.test(text)) return "fast"
+  if (/reason/.test(text)) return "reasoning"
+  if (/think/.test(text)) return "thinking"
+  return "other"
+}
+// Chat-POST network observer for one dispatched turn. DOM counts
+// alone cannot separate a site HTTP refusal of the chat request
+// (Duck.ai 418 token refusal, 429, 403, 5xx) from a 200 stream that
+// never yields a token or from no chat request being observed at
+// all — the three shapes behind the 2026-12-20 Duck busy-no-answer
+// stall (heading=1 ans=0 actions=0, Stop present, Fast mode, the
+// persisted chat afterwards holding only the user turn). Observation
+// only: statuses and counts for same-host chat-shaped POSTs; never
+// URL/query/headers/body, never a replay or a protocol client.
+const CHAT_POST_PATH = /(^|\/)(duckchat|chat|completions?|generate|conversation)(\/|$)/
+export function createChatNetworkObserver(page, site) {
+  const state = { requests: 0, posts: 0, refusals: 0, failed: 0, ok: 0,
+    lastStatus: null, lastRefusalStatus: null, lastRefusalAt: null }
+  let host = null
+  try { host = new URL(site?.url).hostname } catch { host = null }
+  const isChatPost = (method, rawUrl) => {
+    if (method !== "POST" || !host) return false
+    try {
+      const url = new URL(rawUrl)
+      return (url.hostname === host || url.hostname.endsWith(`.${host}`))
+        && CHAT_POST_PATH.test(url.pathname)
+    } catch { return false }
+  }
+  const onResponse = (response) => {
+    try {
+      if (!isChatPost(response.request().method(), response.url())) return
+      const status = response.status()
+      if (!Number.isInteger(status)) return
+      state.posts = Math.min(1000, state.posts + 1)
+      state.lastStatus = status
+      if (status >= 200 && status < 300) state.ok++
+      if (status === 403 || status === 418 || status === 429 || status >= 500) {
+        state.refusals++
+        state.lastRefusalStatus = status
+        state.lastRefusalAt = Date.now()
+      }
+    } catch { /* observation is best-effort */ }
+  }
+  const onFailed = (request) => {
+    try {
+      if (!isChatPost(request.method(), request.url())) return
+      state.failed = Math.min(1000, state.failed + 1)
+    } catch { /* observation is best-effort */ }
+  }
+  const onRequest = (request) => {
+    try {
+      if (isChatPost(request.method(), request.url()))
+        state.requests = Math.min(1000, state.requests + 1)
+    } catch { /* observation is best-effort */ }
+  }
+  try { page?.on?.("request", onRequest) } catch { /* mock/old page */ }
+  try { page?.on?.("response", onResponse) } catch { /* mock/old page */ }
+  try { page?.on?.("requestfailed", onFailed) } catch { /* mock/old page */ }
+  return Object.freeze({
+    state,
+    detach() {
+      try { page?.off?.("request", onRequest) } catch { /* best-effort */ }
+      try { page?.off?.("response", onResponse) } catch { /* best-effort */ }
+      try { page?.off?.("requestfailed", onFailed) } catch { /* best-effort */ }
+    }
+  })
+}
+// Closed-enum diagnosis from observer + structural counts. Partial
+// text (ans grew, text present, Stop stuck) is never a completion;
+// heading-only is the pre-token placeholder shape.
+export function diagnoseTurn({ net, ans = 0, expected = 0, heading = null, ansTextLen = 0 } = {}) {
+  const posts = net?.posts ?? 0, refusals = net?.refusals ?? 0
+  const failed = net?.failed ?? 0, ok = net?.ok ?? 0
+  if (ans > expected && ansTextLen > 0) return "answer-partial"
+  if (refusals > 0 && ok === 0) return "site-http-refusal"
+  if (failed > 0 && ok === 0 && posts === 0) return "chat-request-failed"
+  // A dispatched chat POST whose response never arrives (headers
+  // pending) is the same stall shape as a 200 stream with no token.
+  if ((ok > 0 || (net?.requests ?? 0) > posts) && ans <= expected)
+    return "stream-no-token"
+  if (heading > 0 && ans <= expected) return "heading-only"
+  if (posts === 0 && failed === 0) return "no-chat-request"
+  return "unknown"
+}
+
 export async function captureStructuralSnapshot(page, selectors, { stage = null, code = null } = {}) {
   const count = async (selector) => {
     if (!selector) return null
@@ -98,6 +191,24 @@ export async function captureStructuralSnapshot(page, selectors, { stage = null,
     ["newChat", selectors?.newChat], ["modelTrigger", selectors?.modelTrigger],
     ["assistant", selectors?.assistant], ["turn", selectors?.turn],
     ["busy", selectors?.busy], ["done", selectors?.done], ["error", selectors?.error]]) {
+    // Busy counts ACTIVE generation only (enabled, not inert/
+    // aria-hidden/opacity-parked), exactly hasActiveGeneration's
+    // semantics: a Playwright-visible opacity-0 Stop previously read
+    // busy=1 while the opacity-aware button list below showed no
+    // Stop at all, making the live stall evidence self-contradictory.
+    const value = label === "busy" && selector
+      ? await countActiveGeneration(page, selector).catch(() => null)
+      : await count(selector)
+    if (value !== null) counts[label] = value
+  }
+  // Reviewed Duck.ai structural markers (sites.mjs), diagnostic
+  // counts only — never completion evidence: heading + message
+  // actions present with ans=0 separates an extraction miss (answer
+  // rendered in a changed container) from a site refusal/stall
+  // (nothing rendered), the two shapes behind the 2026-12-19/20
+  // Duck busy/uncertain turns.
+  for (const [label, selector] of [["responseHeading", 'h3[data-response-heading="active"]'],
+    ["messageActions", 'div[data-message-actions="true"]']]) {
     const value = await count(selector)
     if (value !== null) counts[label] = value
   }
@@ -148,7 +259,9 @@ export async function captureStructuralSnapshot(page, selectors, { stage = null,
         .sort((a, b) => a.dist - b.dist)
         .slice(0, 16)
         .map(({ dist, ...rest }) => rest)
+      const modeButton = document.querySelector('[data-testid="duckai-reasoning-button"]')
       return {
+        modeLabel: modeButton ? (modeButton.innerText || "").trim().slice(0, 32) : null,
         composer: composer ? {
           tag: composer.tagName.toLowerCase(),
           name: (composer.getAttribute("name") || "").slice(0, 80) || null,
@@ -165,6 +278,7 @@ export async function captureStructuralSnapshot(page, selectors, { stage = null,
       ? { width: Math.round(viewport.width), height: Math.round(viewport.height) } : null,
     counts,
     challenge: await hasVisibleChallenge(page).catch(() => null),
+    mode: normalizeTurnModeLabel(structure?.modeLabel),
     composer: structure?.composer ? {
       tag: snifferToken(structure.composer.tag),
       name: snifferToken(structure.composer.name),
@@ -401,9 +515,9 @@ export async function observeAuthenticatedSession(page) {
     assistant: false, done: false, error: false
   }
 }
-export function describeSessionObservation(observed) {
+export function describeSessionObservation(observed, { authenticated = true } = {}) {
   const yesNo = (value) => value ? "yes" : "no"
-  return `Observed in the authenticated page: composer ${yesNo(observed.composer)}, send ${yesNo(observed.send)}, new chat ${yesNo(observed.newChat)}, model picker ${yesNo(observed.picker)}. Assistant, completion and error markers were not observed; they need a completed chat and a reviewed map.`
+  return `Observed ${authenticated ? "in the authenticated page" : "on the website page (sign-in state not proven)"}: composer ${yesNo(observed.composer)}, send ${yesNo(observed.send)}, new chat ${yesNo(observed.newChat)}, model picker ${yesNo(observed.picker)}. Assistant, completion and error markers were not observed; they need a completed chat and a reviewed map.`
 }
 // CAPTCHA / bot-challenge handling is detect-pause-human-resume, NEVER
 // solve or bypass (AGENTS.md). Detection is structural only: known
@@ -494,6 +608,90 @@ export function loginRequiredError(phase = null, detail = "finish signing in on 
   Object.defineProperties(error, {
     loginPhase: { value: phase, configurable: true },
     resumable: { value: true, configurable: true }
+  })
+  return error
+}
+// Gemma guest-quota gate (live 2026-12-20, gemma-agent.png): after
+// the read_file/write_file tool loop really edited the file, the
+// final-confirmation guard-repair turn met a pink banner above the
+// composer — "Guest quota exceeded. Please sign in to continue."
+// with a "Continue with Google" button. No new answer landed
+// (ans=3 busy=0, Copy/Edit actions on the prior answer), but the
+// map has no error selector, so completion waited the full 120 s
+// bound and surfaced BROWSER_TURN_UNCERTAIN. The banner is a
+// terminal site refusal / login gate, never a slow generation:
+// detect it structurally (exact banner text in a short visible
+// container that also holds the Continue-with-Google control, in
+// the composer neighbourhood) so a quoted phrase inside a chat
+// message, or the sign-in dialog's Google button alone, never
+// counts. Gemma-only; every other site keeps its reviewed map.
+export async function hasGemmaGuestQuotaGate(page, site, selectors) {
+  if (site?.id !== "gemma" || !page?.evaluate) return false
+  try {
+    const found = await Promise.race([
+      page.evaluate((arg) => {
+        const visible = (node) => {
+          const rect = node.getBoundingClientRect()
+          if (rect.width <= 0 || rect.height <= 0) return false
+          const style = getComputedStyle(node)
+          return style.display !== "none" && style.visibility !== "hidden"
+            && Number(style.opacity) !== 0
+        }
+        const norm = (text) => String(text ?? "").replace(/\s+/g, " ").trim()
+        const composer = arg.composerSelector
+          ? [...document.querySelectorAll(arg.composerSelector)].find(visible) || null
+          : null
+        const cRect = composer?.getBoundingClientRect()
+        for (const button of document.querySelectorAll(
+          'button, a, [role="button"]')) {
+          if (!visible(button)) continue
+          const label = norm(button.getAttribute("aria-label") || button.innerText)
+          if (label !== "Continue with Google") continue
+          // The banner container is short: exact quota text plus the
+          // button, nothing else. A conversation container quoting
+          // the phrase is long and never matches the length bound.
+          for (let node = button.parentElement, depth = 0;
+            node && depth < 6; node = node.parentElement, depth++) {
+            if (!visible(node)) continue
+            const text = norm(node.innerText)
+            if (text.length > 220) continue
+            if (!text.includes("Guest quota exceeded. Please sign in to continue."))
+              continue
+            const rect = node.getBoundingClientRect()
+            // Composer neighbourhood: the banner sits directly above
+            // the composer (live screenshot), horizontally overlapping
+            // it. Without a composer the short-container proof alone
+            // is not enough to name a gate.
+            if (!cRect) return false
+            const overlapX = Math.min(rect.right, cRect.right)
+              - Math.max(rect.left, cRect.left)
+            if (overlapX <= 0) continue
+            if (rect.bottom > cRect.bottom + 40 || cRect.top - rect.bottom > 480)
+              continue
+            return true
+          }
+        }
+        return false
+      }, { gemmaGuestQuotaGate: true, composerSelector: selectors?.composer || null }),
+      new Promise((resolve) => setTimeout(() => resolve(false), 2000).unref?.())
+    ])
+    return found === true
+  } catch { return false }
+}
+// Pre-submit: nothing dispatched, the exact pending turn (host or
+// internal guard/marker repair) resumes once after manual sign-in.
+// Post-submit: the site refused the dispatched turn; it is never
+// resent, and reconciliation proves site-refused from the gate.
+export function guestQuotaGateError(phase, { dispatched = false } = {}) {
+  const error = dispatched
+    ? new Error("BROWSER_SITE_ERROR: Gemma AI guest quota exceeded; the website refused the submitted turn and no answer landed. Sign in manually in the open plugin browser window, then send a new deliberate message; the refused turn was not resent")
+    : loginRequiredError(phase,
+      "Gemma AI guest quota exceeded; nothing was dispatched")
+  Object.defineProperties(error, {
+    guestQuotaGate: { value: true, configurable: true },
+    innerStage: { value: "guest-quota-gate", configurable: true },
+    resumable: { value: true, configurable: true },
+    ...(dispatched ? {} : { notDispatched: { value: true, configurable: true } })
   })
   return error
 }
@@ -599,6 +797,8 @@ export async function preflightCheck(page, site, selectors, { signal } = {}) {
   if (!isSitePage(site, page.url())) throw loginRequiredError("preflight", "session is not on the original site (expired or signed out)")
   requireChatMapping(selectors)
   if (await hasVisibleChallenge(page)) throw captchaError("preflight")
+  if (await hasGemmaGuestQuotaGate(page, site, selectors))
+    throw guestQuotaGateError("preflight")
   const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true, nearSelector: selectors.send })
   if (!await input.isEditable()) throw loginRequiredError("preflight", "composer is not editable (login wall or consent gate)")
   const busy = await hasActiveGeneration(page, selectors.busy)
@@ -615,16 +815,22 @@ export async function preflightCheck(page, site, selectors, { signal } = {}) {
 // Structural snapshot of a tab for uncertain-turn reconciliation:
 // counts/flags and the composer contents only, read locally, never
 // logged or returned to the host.
-export async function inspectTurnState(page, selectors) {
+export async function inspectTurnState(page, selectors, site = null) {
   try {
     if (!page || page.isClosed()) return null
     const composer = page.locator(selectors.composer).filter({ visible: true }).first()
     const composerValue = await composer.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
+    // Gemma quota gate is terminal site-refusal evidence: beside an
+    // unchanged answer count and idle busy it proves site-refused in
+    // reconciliation instead of leaving the turn uncertain.
+    const guestQuotaGate = await hasGemmaGuestQuotaGate(page, site, selectors)
     const common = {
       busy: await hasActiveGeneration(page, selectors.busy).catch(() => true),
       challenge: await hasVisibleChallenge(page),
-      errors: selectors.error
-        ? await page.locator(selectors.error).filter({ visible: true }).count().catch(() => 0) : 0,
+      errors: (selectors.error
+        ? await page.locator(selectors.error).filter({ visible: true }).count().catch(() => 0) : 0)
+        + (guestQuotaGate ? 1 : 0),
+      guestQuotaGate,
       composerValue
     }
     if (isTurnPair(selectors)) {
@@ -2262,12 +2468,20 @@ export function transcriptOf(messages) {
 // Some sites keep the Stop button rendered while idle and disable it instead
 // of hiding it. Visibility alone must neither reject the next turn as busy nor
 // count an idle disabled control as evidence that generation has happened.
-export async function hasActiveGeneration(page, selector) {
-  if (!selector) return false
+// The same holds for a Stop parked at opacity:0 (self or ancestor, the
+// Tailwind fade-out shape): Playwright counts it "visible" and it stays
+// enabled, but no human can see or click it — the structural sniffer
+// already excludes opacity-hidden buttons, which is how the live
+// 2026-12-20 Duck stall read busy=1 with no Stop label among the
+// composer-nearest buttons. Opacity is the only extra exclusion:
+// pointer-events:none or off-viewport alone can still be a live
+// generation (scrolled-away composer), so those keep counting busy.
+export async function countActiveGeneration(page, selector) {
+  if (!selector) return 0
   // Read the matched visible DOM in one snapshot. A live count() followed by
   // nth().isEnabled() can wait for the entire action timeout when Stop hides
   // between those calls, instead of simply observing the generation finish.
-  return withUiTimeoutStage("busy-state", () => page.locator(selector).filter({ visible: true }).evaluateAll((nodes) => nodes.some((node) => {
+  return withUiTimeoutStage("busy-state", () => page.locator(selector).filter({ visible: true }).evaluateAll((nodes) => nodes.filter((node) => {
     if (node.matches?.(":disabled")) return false
     // Honour explicit ARIA state and inherited disabled groups, including an
     // explicit false override. Walk shadow hosts as well as light-DOM parents.
@@ -2278,6 +2492,10 @@ export async function hasActiveGeneration(page, selector) {
       const inert = parent.getAttribute?.("inert")
       if (inert !== null && inert !== undefined) return false
       if (parent.getAttribute?.("aria-hidden") === "true") return false
+      if (typeof getComputedStyle === "function" && parent.nodeType === 1) {
+        const opacity = Number.parseFloat(getComputedStyle(parent).opacity)
+        if (Number.isFinite(opacity) && opacity === 0) return false
+      }
       if (!ariaDisabledOverridden) {
         const state = parent.getAttribute?.("aria-disabled")
         if (state === "true") return false
@@ -2285,7 +2503,10 @@ export async function hasActiveGeneration(page, selector) {
       }
     }
     return true
-  })))
+  }).length))
+}
+export async function hasActiveGeneration(page, selector) {
+  return await countActiveGeneration(page, selector) > 0
 }
 // Hash prior visible final answers, not just the last one. Same-count
 // history replacement must not turn a follow-up into an unrelated website chat.
@@ -2428,7 +2649,109 @@ export async function resolveSendControl(page, selectors, { settleMs = 5000, sig
     await delay(100, undefined, { signal })
   }
 }
-export async function sendChat(page, site, selectors, { prompt, signal, timeoutMs = 120_000, abortObserveMs = 15_000, expectedAnswers = 0, expectedAnswerHashes, expectedModel, onSubmit, onDispatch, dispatchAfterTimeoutAbort = false, captchaPause = false, captchaWaitMs = 300_000, onChallenge, beforeSubmit, expectedDrafts }) {
+// Bug-monitor event points for one website turn (bug-monitor.mjs):
+// onEvent(step, fields) is best-effort observation only — it never
+// carries prompt/answer text and a throwing sink never breaks the
+// turn. The wrapper records turn-error (with the sanitized page-state
+// fingerprint) for any failure the inner flow did not already record
+// as a terminal stall/completion, so an uncertain/busy turn is always
+// in the monitor with its exact step, timing and counts.
+export async function sendChat(page, site, selectors, options) {
+  const { onEvent } = options || {}
+  const chatNet = createChatNetworkObserver(page, site)
+  let terminalRecorded = false
+  const emit = (step, fields = {}) => {
+    if (step === "completion" || step === "stall-timeout") terminalRecorded = true
+    try { onEvent?.(step, fields) } catch { /* monitor is best-effort */ }
+  }
+  try {
+    return await sendChatInner(page, site, selectors,
+      { ...options, onEvent: emit, chatNet })
+  } catch (error) {
+    if (onEvent && !terminalRecorded) {
+      const code = String(error?.message || "").split(":", 1)[0]
+      const snapshot = await captureStructuralSnapshot(page, selectors,
+        { stage: "send-and-wait", code }).catch(() => null)
+      emit("turn-error", {
+        outcome: /UNCERTAIN|RESPONSE_TIMEOUT/.test(code) ? "uncertain" : "error",
+        errorClass: /^[A-Z][A-Z0-9_]{2,63}$/.test(code) ? code : null,
+        timeoutMs: Number.isFinite(options?.timeoutMs) ? options.timeoutMs : null,
+        counts: snapshot ? {
+          ans: snapshot.counts.assistant ?? null,
+          busy: snapshot.counts.busy ?? null,
+          err: snapshot.counts.error ?? null,
+          expected: options?.expectedAnswers ?? 0,
+          heading: snapshot.counts.responseHeading ?? null,
+          actions: snapshot.counts.messageActions ?? null,
+          chatRequests: chatNet.state.requests,
+          chatPosts: chatNet.state.posts,
+          chatRefusals: chatNet.state.refusals,
+          chatFailed: chatNet.state.failed
+        } : { expected: options?.expectedAnswers ?? 0,
+          chatRequests: chatNet.state.requests,
+          chatPosts: chatNet.state.posts,
+          chatRefusals: chatNet.state.refusals,
+          chatFailed: chatNet.state.failed },
+        diagnosis: diagnoseTurn({ net: chatNet.state,
+          ans: snapshot?.counts.assistant ?? 0,
+          expected: options?.expectedAnswers ?? 0,
+          heading: snapshot?.counts.responseHeading ?? null }),
+        httpStatus: chatNet.state.lastStatus,
+        mode: snapshot?.mode ?? null,
+        busy: snapshot ? (snapshot.counts.busy ?? 0) > 0 : null,
+        buttons: (snapshot?.buttons || []).map((button) => button.label).filter(Boolean),
+        fingerprint: snapshot?.fingerprint ?? null
+      })
+    }
+    throw error
+  } finally {
+    chatNet.detach()
+  }
+}
+async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs = 120_000, abortObserveMs = 15_000, expectedAnswers = 0, expectedAnswerHashes, expectedModel, onSubmit, onDispatch, dispatchAfterTimeoutAbort = false, captchaPause = false, captchaWaitMs = 300_000, onChallenge, beforeSubmit, expectedDrafts, onEvent, eventHeartbeatMs = 15_000, chatNet = null }) {
+  const emit = (step, fields = {}) => { try { onEvent?.(step, fields) } catch { /* best-effort */ } }
+  const heartbeatMs = Number.isFinite(eventHeartbeatMs)
+    ? Math.min(60_000, Math.max(250, eventHeartbeatMs)) : 15_000
+  // Diagnosis fields for the bug monitor (counts/enums/status only):
+  // chat-POST observer state, Fast/Reasoning mode, Duck heading/
+  // actions placeholder counts, partial answer text LENGTH.
+  const netState = chatNet?.state ?? { requests: 0, posts: 0, refusals: 0, failed: 0, ok: 0, lastStatus: null }
+  let lastMode = null, lastHeading = null, lastActions = null, lastAnsTextLen = 0
+  // Observation is best-effort: a mock/old page shape must never
+  // break the turn it is only diagnosing.
+  const readMode = async () => {
+    if (site?.id !== "duckai") return lastMode
+    try {
+      const label = await page.locator('[data-testid="duckai-reasoning-button"]')
+        .filter({ visible: true }).first().innerText({ timeout: 500 })
+      lastMode = normalizeTurnModeLabel(label) ?? lastMode
+    } catch { /* keep last known mode */ }
+    return lastMode
+  }
+  const readHeadingActions = async () => {
+    if (site?.id !== "duckai") return
+    try {
+      lastHeading = await page.locator('h3[data-response-heading="active"]')
+        .filter({ visible: true }).count()
+    } catch { /* keep last known count */ }
+    try {
+      lastActions = await page.locator('div[data-message-actions="true"]')
+        .filter({ visible: true }).count()
+    } catch { /* keep last known count */ }
+  }
+  const diagFields = (ans) => ({
+    diagnosis: diagnoseTurn({ net: netState, ans,
+      expected: expectedAnswers, heading: lastHeading,
+      ansTextLen: lastAnsTextLen }),
+    httpStatus: netState.lastStatus,
+    mode: lastMode,
+    counts: { chatRequests: netState.requests ?? 0, chatPosts: netState.posts, chatRefusals: netState.refusals,
+      chatFailed: netState.failed,
+      ...(lastHeading !== null ? { heading: lastHeading } : {}),
+      ...(lastActions !== null ? { actions: lastActions } : {}),
+      ansTextLen: Math.min(100_000, lastAnsTextLen) }
+  })
+  emit("turn-prepare", { timeoutMs, counts: { expected: expectedAnswers } })
   // Fresh-start probe dispatch-after-host-timeout (see final gate):
   // preparation ignores a host TIMEOUT abort so the filled probe still
   // dispatches once; a user cancel (AbortError) still stops pre-submit.
@@ -2454,6 +2777,12 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
     prepSignal?.throwIfAborted()
   }
   await assertReady(page, site, selectors, { signal: prepSignal })
+  // Quota gate already up (e.g. it appeared beside the previous
+  // answer): refuse before fill/dispatch so an internal repair turn
+  // is preserved exact for resume after manual sign-in, never sent
+  // into the gate and never marked uncertain.
+  if (await hasGemmaGuestQuotaGate(page, site, selectors))
+    throw guestQuotaGateError("pre-submit")
   if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
   if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
   if (await elementCount(page, selectors) !== expectedElements(selectors, expectedAnswers)) throw new Error("BROWSER_CHAT_NOT_EMPTY")
@@ -2546,7 +2875,9 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   // the composer is non-empty, and duplicated variants resolve to the
   // one usable control. No Send even after fill fails precisely here,
   // pre-submit; the runtime clears our exact-match draft on failure.
+  emit("composer-filled", { counts: { expected: expectedAnswers } })
   const send = await resolveSendControl(page, selectors, { settleMs: 5000, signal: prepSignal })
+  emit("send-resolved", { counts: { expected: expectedAnswers } })
   // React/debounced composers can enable Send after the input event returns.
   // Only observe that same control; never click a disabled button or retry Send.
   const enabledDeadline = Date.now() + 5000
@@ -2597,6 +2928,8 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
       break
     }
     assertSite(page, site)
+    if (await hasGemmaGuestQuotaGate(page, site, selectors))
+      throw guestQuotaGateError("dispatch-gate")
     if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
     if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
     if (await elementCount(page, selectors) !== expectedElements(selectors, expectedAnswers)) throw new Error("BROWSER_CHAT_NOT_EMPTY")
@@ -2644,6 +2977,8 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   if (!(dispatchAfterTimeoutAbort && signal?.aborted && signal.reason?.name === "TimeoutError"))
     signal?.throwIfAborted()
   // Exactly one submit. No retries or alternate provider fallback after a click.
+  emit("dispatch", { outcome: "dispatched", dispatchCount: 1, timeoutMs,
+    counts: { expected: expectedAnswers } })
   onSubmit?.()
   // Dispatch confirmation, exactly-once (R1): after the single Send
   // click, look for dispatch evidence within a bound — generation
@@ -2670,6 +3005,7 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
     if (await hasActiveGeneration(page, selectors.busy).catch(() => false)) return true
     if (await elementCount(page, selectors).catch(() => expectedElements(selectors, expectedAnswers)) !== expectedElements(selectors, expectedAnswers)) return true
     if (await hasVisibleChallenge(page)) return true
+    if (await hasGemmaGuestQuotaGate(page, site, selectors)) return true
     if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count().catch(() => 0)) return true
     const value = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
     return value !== null && !String(value).trim()
@@ -2689,6 +3025,7 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
       if (await hasActiveGeneration(page, selectors.busy)) return false
       if (await elementCount(page, selectors) !== expectedElements(selectors, expectedAnswers)) return false
       if (await hasVisibleChallenge(page)) return false
+      if (await hasGemmaGuestQuotaGate(page, site, selectors)) return false
       if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) return false
       const value = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value)
       if (typeof value !== "string" || normalize(value) !== normalize(prompt)) return false
@@ -2711,9 +3048,14 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
       await delay(100)
     }
   }
-  const dispatchUncertainError = (detail, cause) => new Error(
+  const dispatchUncertainError = (detail, cause) => {
+    emit("dispatch-uncertain", { outcome: "uncertain",
+      errorClass: "BROWSER_TURN_UNCERTAIN", dispatchCount: 1,
+      counts: { expected: expectedAnswers } })
+    return new Error(
     `BROWSER_TURN_UNCERTAIN: ${detail}; the turn may already have been dispatched, so it was not resent and must reconcile from evidence`,
     cause ? { cause } : undefined)
+  }
   // Bounded slow-evidence window: long enough for a queued submit to
   // surface, capped so a dead send fails uncertain instead of burning
   // the full response timeout, and never longer than the caller's
@@ -2732,7 +3074,10 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   if (!clickError) onDispatch?.()
   // A failed click gets only a short evidence check here; the proof
   // window below keeps watching for evidence before any Enter.
-  if (!await confirmDispatch(clickError ? 1500 : dispatchEvidenceMs)) {
+  const dispatchConfirmed = await confirmDispatch(clickError ? 1500 : dispatchEvidenceMs)
+  if (dispatchConfirmed) emit("dispatch-evidence", { outcome: "dispatched",
+    dispatchCount: 1, counts: { expected: expectedAnswers } })
+  if (!dispatchConfirmed) {
     // An obstructed click means a site overlay (consent/payment) is in
     // the way: never route around it with Enter. Surface it precise.
     if (String(clickError?.message || "").startsWith("BROWSER_CONTROL_OBSTRUCTED")) throw clickError
@@ -2803,7 +3148,7 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   const noteAbort = () => { abortAt ??= Date.now() }
   signal?.addEventListener("abort", noteAbort, { once: true })
   const deadline = Date.now() + timeoutMs
-  let sawBusy = false, completionCandidate = null, driftCandidate = null, overCountSince = null, alertSince = null, emptySince = null, challengeSeen = false, busyStable = null, busyStuck = false, landedSeenText = null, landedTextChanged = false
+  let sawBusy = false, completionCandidate = null, driftCandidate = null, overCountSince = null, alertSince = null, emptySince = null, challengeSeen = false, busyStable = null, busyStuck = false, landedSeenText = null, landedTextChanged = false, quotaSince = null
   // Stall shape for the bound-expiry diagnostic (Duck.ai probe
   // 2026-12-19: heading + div[data-message-actions] rendered, Stop
   // visible throughout, assistant selector n=0 for 90 s). Counts and
@@ -2813,7 +3158,14 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   // Page-level action rows/headings are never completion evidence;
   // only the count/terminal/stability proof below completes a turn.
   const observeStartedAt = Date.now()
-  let lastBusy = false, lastAnswerCount = null
+  let lastBusy = false, lastAnswerCount = null, lastErr = 0
+  let prevBusy = false, prevAnswerCount = expectedAnswers, lastHeartbeatAt = Date.now()
+  const noteAnswerCount = (count) => {
+    if (count > expectedAnswers && prevAnswerCount <= expectedAnswers)
+      emit("answer-landed", { outcome: "landed", busy: lastBusy, sawBusy,
+        counts: { ans: count, busy: lastBusy ? 1 : 0, err: lastErr, expected: expectedAnswers } })
+    prevAnswerCount = count
+  }
   // A post-submit challenge extends observation by the human window
   // (owner v0.1.6: solved manually, but the abort+15 s / turn bound
   // expired first, the landed answer was never recorded, and round 2
@@ -2838,6 +3190,8 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
       // site-wide while the challenge is active.
       if (!challengeActive) {
         challengeActive = true
+        emit("challenge-seen", { outcome: "challenge", busy: lastBusy, sawBusy,
+          counts: { ans: lastAnswerCount ?? expectedAnswers, busy: lastBusy ? 1 : 0, err: lastErr, expected: expectedAnswers } })
         challengeDeadline = Math.max(challengeDeadline ?? 0, Date.now() + captchaWaitMs)
         onChallenge?.(true)
       }
@@ -2848,6 +3202,8 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
     }
     if (challengeActive) {
       challengeActive = false
+      emit("challenge-cleared", { outcome: "ok", busy: lastBusy, sawBusy,
+        counts: { ans: lastAnswerCount ?? expectedAnswers, busy: lastBusy ? 1 : 0, err: lastErr, expected: expectedAnswers } })
       onChallenge?.(false)
       // Generation grace after the solve: the answer still has to land.
       challengeDeadline = Math.max(challengeDeadline ?? 0,
@@ -2855,6 +3211,25 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
     }
     let busy = await hasActiveGeneration(page, selectors.busy)
     sawBusy ||= busy
+    // Guest-quota refusal after dispatch: banner up, generation idle,
+    // and the answer count never grew past the proven history. That
+    // is terminal site-refused evidence (stable 1 s), not a slow
+    // generation — fail precise instead of burning the full bound
+    // into BROWSER_TURN_UNCERTAIN (live ans=3 busy=0, 120 s). A new
+    // answer beside the banner (quota for the NEXT turn) still
+    // completes normally below; busy generation is never cut off.
+    if (!busy && await hasGemmaGuestQuotaGate(page, site, selectors)) {
+      const count = await elementCount(page, selectors)
+        .catch(() => expectedElements(selectors, expectedAnswers) + 1)
+      if (count === expectedElements(selectors, expectedAnswers)) {
+        quotaSince ??= Date.now()
+        if (Date.now() - quotaSince >= 1000)
+          throw guestQuotaGateError("post-submit", { dispatched: true })
+        await delay(100)
+        continue
+      }
+      quotaSince = null
+    } else quotaSince = null
     if (busy) {
       if (!busyStuck) completionCandidate = null
       // Busy marker stuck after the answer landed (Stop never
@@ -2875,6 +3250,7 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
       const landedCount = landedAnswers ? await landedAnswers.count().catch(() => 0) : 0
       if (landedCount >= expectedAnswers + 1) {
         const landedText = ((await landedAnswers.nth(landedCount - 1).innerText({ timeout: 5_000 }).catch(() => "")) || "").trim()
+        lastAnsTextLen = landedText.length
         if (landedSeenText === null) landedSeenText = landedText
         else if (landedText !== landedSeenText) { landedTextChanged = true; landedSeenText = landedText }
         if (landedText && busyStable?.text === landedText) {
@@ -2890,9 +3266,52 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
     // switch) must not kill a recoverable turn; a persistent alert with
     // no generation running is terminal. Bounded either way, no retry.
     if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) {
+      lastErr = 1
       alertSince ??= Date.now()
       if (!busy && Date.now() - alertSince >= 1000) throw new Error("BROWSER_SITE_ERROR: inspect the website; no retry was sent")
-    } else alertSince = null
+    } else { alertSince = null; lastErr = 0 }
+    if (busy && !prevBusy)
+      emit("busy-seen", { outcome: "busy", busy: true, sawBusy: true,
+        counts: { ans: lastAnswerCount ?? expectedAnswers, busy: 1, err: lastErr, expected: expectedAnswers } })
+    if (!busy && prevBusy)
+      emit("busy-detached", { outcome: "ok", busy: false, sawBusy,
+        counts: { ans: lastAnswerCount ?? expectedAnswers, busy: 0, err: lastErr, expected: expectedAnswers } })
+    prevBusy = busy
+    // Repeated chat-POST refusal with no later success and no landed
+    // answer is terminal site refusal, not a slow generation: fail
+    // precise instead of burning the full bound into a bare timeout
+    // (Duck 418/429 shape). A SINGLE refusal never fails here — the
+    // site client may refresh its token and retry internally, and
+    // that recovery must complete normally. The turn was dispatched,
+    // so runtime uncertain/site-refused handling is unchanged and
+    // nothing is resent.
+    if (netState.refusals >= 3 && netState.ok === 0
+      && (lastAnswerCount ?? expectedAnswers) <= expectedAnswers
+      && (netState.refusals >= 5
+        || Date.now() - (netState.lastRefusalAt ?? 0) >= 2000)) {
+      await readHeadingActions()
+      await readMode()
+      const refusalError = new Error(
+        `BROWSER_SITE_ERROR: the website refused the submitted turn (chat request HTTP ${netState.lastRefusalStatus ?? netState.lastStatus}, ${netState.refusals} refusals, no answer landed); nothing was replayed`)
+      Object.defineProperties(refusalError, {
+        innerStage: { value: "generation-stall", configurable: true },
+        httpStatus: { value: netState.lastRefusalStatus ?? netState.lastStatus, configurable: true },
+        diagnosis: { value: "site-http-refusal", configurable: true }
+      })
+      throw refusalError
+    }
+    if (Date.now() - lastHeartbeatAt >= heartbeatMs) {
+      lastHeartbeatAt = Date.now()
+      await readHeadingActions()
+      await readMode()
+      const diag = diagFields(lastAnswerCount ?? expectedAnswers)
+      emit("wait-heartbeat", { outcome: busy ? "busy" : "ok", busy, sawBusy,
+        timeoutMs, diagnosis: diag.diagnosis, httpStatus: diag.httpStatus,
+        mode: diag.mode,
+        counts: { ans: lastAnswerCount ?? expectedAnswers,
+          busy: busy ? 1 : 0, err: lastErr, expected: expectedAnswers,
+          ...diag.counts } })
+    }
     if (isTurnPair(selectors)) {
       // Turn-pair completion proof, all required, in one snapshot per
       // sample: count grows by exactly 2, strict alternation holds,
@@ -2911,6 +3330,7 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
       const want = expectedElements(selectors, expectedAnswers)
       const turns = snapshot.length
       lastAnswerCount = Math.floor(turns / 2)
+      noteAnswerCount(lastAnswerCount)
       const terminal = !busy && (sawBusy || await pageDoneVisible())
       if (turns > want + 2) {
         completionCandidate = null
@@ -2951,6 +3371,14 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
           || (expectedAnswerHashes || []).some((hash, index) => turnPairAnswerHash(final, index) !== hash))
           throw ambiguousTurnPair("history mutated during final verification")
         assertSite(page, site)
+        lastAnsTextLen = answer.length
+        await readHeadingActions(); await readMode()
+        const diagDone = diagFields(expectedAnswers + 1)
+        emit("completion", { outcome: "complete", busy: false, sawBusy,
+          diagnosis: diagDone.diagnosis, httpStatus: diagDone.httpStatus,
+          mode: diagDone.mode,
+          counts: { ans: expectedAnswers + 1, busy: 0, err: 0,
+            expected: expectedAnswers, ...diagDone.counts } })
         return answer
       }
       if (turns < want && terminal) {
@@ -2974,6 +3402,7 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
     const answers = page.locator(selectors.assistant).filter({ visible: true })
     const answerCount = await answers.count()
     lastAnswerCount = answerCount
+    noteAnswerCount(answerCount)
     if (answerCount >= expectedAnswers + 1) {
       // Surplus assistant elements in one turn are ambiguous whether
       // their texts are identical or distinct: distinct surplus was
@@ -3037,6 +3466,14 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
           if (final.count !== answerCount) { completionCandidate = null; continue }
           if (final.text !== text) { completionCandidate = null; continue }
           assertSite(page, site)
+          lastAnsTextLen = final.text.length
+          await readHeadingActions(); await readMode()
+          const diagDone = diagFields(answerCount)
+          emit("completion", { outcome: "complete", busy: false, sawBusy,
+            diagnosis: diagDone.diagnosis, httpStatus: diagDone.httpStatus,
+            mode: diagDone.mode,
+            counts: { ans: answerCount, busy: 0, err: 0,
+              expected: expectedAnswers, ...diagDone.counts } })
           return final.text
         } else {
           completionCandidate = null
@@ -3121,6 +3558,33 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
       }),
       configurable: true
     }
+  })
+  const stallSnapshot = await captureStructuralSnapshot(page, selectors,
+    { stage: "send-and-wait", code: "BROWSER_RESPONSE_TIMEOUT" }).catch(() => null)
+  if (stallSnapshot) {
+    lastHeading = stallSnapshot.counts.responseHeading ?? lastHeading
+    lastActions = stallSnapshot.counts.messageActions ?? lastActions
+    lastMode = stallSnapshot.mode ?? lastMode
+  }
+  const stallDiag = diagFields(stallAnswers)
+  emit("stall-timeout", {
+    diagnosis: stallDiag.diagnosis, httpStatus: stallDiag.httpStatus,
+    mode: stallDiag.mode,
+    outcome: "uncertain", errorClass: "BROWSER_RESPONSE_TIMEOUT",
+    stallShape: stallAnswers > expectedAnswers
+      ? (lastBusy ? "answer-landed-busy" : "answer-landed-unstable")
+      : lastBusy ? "busy-no-answer"
+      : sawBusy ? "ended-no-answer" : "no-generation-no-answer",
+    timeoutMs, dispatchCount: 1, busy: lastBusy, sawBusy,
+    counts: { ans: stallAnswers, busy: lastBusy ? 1 : 0, err: lastErr, expected: expectedAnswers,
+      heading: stallSnapshot?.counts.responseHeading ?? null,
+      actions: stallSnapshot?.counts.messageActions ?? null,
+      chatRequests: netState.requests ?? 0,
+      chatPosts: netState.posts, chatRefusals: netState.refusals,
+      chatFailed: netState.failed,
+      ansTextLen: Math.min(100_000, lastAnsTextLen) },
+    buttons: (stallSnapshot?.buttons || []).map((button) => button.label).filter(Boolean),
+    fingerprint: stallSnapshot?.fingerprint ?? null
   })
   throw stallError
 }

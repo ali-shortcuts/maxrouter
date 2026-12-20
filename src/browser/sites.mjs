@@ -875,6 +875,7 @@ export const SITE_SURFACES = Object.freeze({
     driverEdges: checklist([
       "empty composer may show no send control; after typing the control is enabled but its label drifts between Send and Ask (Ask after typing, Send n=0, 2026-12-19) — resolve after fill via candidate tiers, never require Send when empty",
       "Stop generating is present but hidden/disabled when idle — busy requires visible+enabled, presence alone is not generating",
+      "Stop generating parked at opacity:0 (self or ancestor) is not generation — busy detection and the sniffer busy count both exclude opacity-hidden Stop (live shape 2026-12-20: busy=1 with no Stop among composer-nearest buttons, Submit/Dictate idle composer)",
       "div[data-message-actions] is already present during generation — the action row is not a completion marker",
       "picker contains a non-model 'Try for free' menuitem among menuitemradio rows — role-scoped options exclude it",
       "4/10 picker radios disabled (Plus/Pro) — disabled rows are never selectable models",
@@ -990,7 +991,8 @@ export const SITE_SURFACES = Object.freeze({
       "two new-chat controls (sidebar aria-label plus 'New Chat' text alt) — resolve the usable one, fail closed on ambiguity",
       "suggestion chips (Summary/Code/Design/Research/...) are never clicked as send/model controls",
       "reasoning also uses chat-markdown — final-answer selector must keep excluding reasoning elements",
-      "submit is flaky until hydration (first click once did not submit) — settle before typing, never resend blindly"
+      "submit is flaky until hydration (first click once did not submit) — settle before typing, never resend blindly",
+      "guest quota banner above the composer ('Guest quota exceeded. Please sign in to continue.' plus Continue with Google, live 2026-12-20 after a read/write tool loop) is a terminal login gate, not a slow generation — pre-submit login-required with nothing dispatched, post-submit site-refused, never uncertain-by-timeout and never resent"
     ])
   }),
   infinall: Object.freeze({

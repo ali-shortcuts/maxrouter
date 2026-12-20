@@ -231,7 +231,17 @@ test("Arena summary codes Text/Code/Side-by-Side completeness and merges latest 
     completeArenaSnap("side", "2026-12-19T11:02:00Z")
   ])
   expect(done.completeness).toMatchObject({ code: "ARENA_CAPTURE_COMPLETE", complete: true, completeSurfaceCount: 3 })
-  expect(done.guidance).toEqual([expect.objectContaining({ code: "ARENA_GUIDE_SUMMARY_READY", command: "summary" })])
+  // Anonymous/undeclared captures are catalogue evidence only: the
+  // owner must declare signed-in before summary is mapping-ready.
+  expect(done.ownerMappingReady).toBe(false)
+  expect(done.guidance).toEqual([expect.objectContaining({ code: "ARENA_GUIDE_DECLARE_AUTH_STATE", command: "signed-in" })])
+  const signedDone = arenaModelInventory([
+    completeArenaSnap("text", "2026-12-19T11:00:00Z"),
+    completeArenaSnap("code", "2026-12-19T11:01:00Z"),
+    completeArenaSnap("side", "2026-12-19T11:02:00Z")
+  ], { authState: "signed-in" })
+  expect(signedDone.ownerMappingReady).toBe(true)
+  expect(signedDone.guidance).toEqual([expect.objectContaining({ code: "ARENA_GUIDE_SUMMARY_READY", command: "summary" })])
 
   const empty = arenaModelInventory([])
   expect(empty.completeness.code).toBe("ARENA_CAPTURE_NOT_STARTED")

@@ -1,4 +1,45 @@
-# MaxRouter — diagnostics log (structural error sniffer)
+# MaxRouter — bug monitor and diagnostics log
+
+## Bug monitor (send this first)
+
+Like OMNIX's bug monitor, MaxRouter records connect, model-discovery,
+chat, tool-loop and Arena-section outcomes in one bounded local file:
+
+```text
+~/.local/share/maxrouter/browser/diagnostics/maxrouter-bugs.jsonl
+~/.local/share/maxrouter/browser/diagnostics/maxrouter-bugs-summary.json
+```
+
+(`MAXROUTER_BROWSER_DIR` moves both under `$MAXROUTER_BROWSER_DIR/diagnostics/`.)
+The JSONL keeps at most 300 events / 256 KiB, is written atomically
+under a lock with owner-only permissions, and the summary JSON is
+regenerated from the retained events. Each event has schema version,
+timestamp, MaxRouter version (`0.3`), host/runtime/platform, site,
+operation, exact stage, outcome, duration, canonical model identity
+(ID/label/auth/mode/modality/provider/Arena section when known),
+error class/code/name, structural page fingerprint/counts/state,
+retry/resend safety (`automaticRetry` is always false; an uncertain
+submitted turn is `unsafe`), and bounded counts.
+
+It never contains prompt or reply content, credentials, cookies,
+tokens, profile/conversation IDs, URLs (including query strings), or
+error messages. Serialization is allowlist-only and re-sanitized on
+every append/export; planted/corrupt lines are dropped and symlinked
+files/directories are refused. Set `MAXROUTER_BUG_MONITOR=off` to
+disable recording.
+
+```sh
+node bin/maxrouter.mjs doctor          # includes bug-monitor path + totals
+node bin/maxrouter.mjs bugs            # path + summary
+node bin/maxrouter.mjs bugs export     # rewrite summary JSON, print paths/totals
+node bin/maxrouter.mjs bugs export --json
+```
+
+For support, run `bugs export`, then send
+`maxrouter-bugs-summary.json` and `maxrouter-bugs.jsonl` complete.
+Nothing is uploaded automatically.
+
+## Structural error sniffer
 
 When a layout, send or dispatch failure occurs, the plugin captures a
 sanitized structural snapshot of the composer area — exactly what the
@@ -44,6 +85,12 @@ no log file means no such failure has been recorded yet.
 - Runtime state counts: active/waiting probe-lane slots, challenge
   gate pages, conversation entries, warm probe tabs, uncertain
   turns, open tabs, serial queue depth. Numbers only.
+- A structured bug-monitor record (`bug`, schema `maxrouter-bug-v1`):
+  site, step, catalogue model label and scoped model id, elapsed /
+  timeout timing, error class (for example `turn-uncertain` or
+  `quota-login`), page fingerprint, and tool-loop stage/outcome
+  (for example `guard-repair` / `uncertain`, with send/repair and
+  answer counts). Counts and enums only.
 
 A compact form also rides the host error banner, for example:
 
@@ -73,7 +120,8 @@ bypassed automatically.
 
 ## Privacy bounds
 
-Entries never contain page text, prompt text, composer contents,
+Entries never contain page text, prompt or answer text, tool
+arguments or results, composer contents,
 placeholder text, URLs, chat IDs, profile IDs, cookies or tokens.
 Control labels and test IDs pass a strict token allowlist (short UI
 control names such as `Send` or `Tools`); anything else is recorded
@@ -84,3 +132,54 @@ only when they are already in exact sanitized form. The log stays on
 this machine; nothing is uploaded. It is safe to attach the file to
 a bug report as-is, but you may delete it at any time — the plugin
 recreates it on the next failure.
+
+## Bug monitor detail: per-turn timeline, Gemma quota, Arena stages
+
+The one canonical `maxrouter-bugs.jsonl` (above) also carries the
+integrated detail, in each event's allowlisted `detail` object:
+
+- **Per-turn timeline** (Duck.ai first, every website turn): one event
+  per step (`model-selected`, `turn-prepare`, `composer-filled`,
+  `send-resolved`, `dispatch`, `dispatch-evidence`, `busy-seen`,
+  `busy-detached`, `answer-landed`, `wait-heartbeat` every 15 s while
+  waiting, `challenge-seen`/`challenge-cleared`, `completion`,
+  `stall-timeout`, `turn-error`, `turn-outcome`) with sequence, a
+  hashed turn key, stall shape, busy flags, timeout, dispatch count,
+  answer/busy/error/heading/message-action counts and
+  token-allowlisted composer-nearest button labels. A stalled turn
+  reads directly, e.g. `stall-timeout` with
+  `detail.stallShape=busy-no-answer`.
+- **Turn diagnosis** (heartbeat/completion/stall/turn-error): DOM
+  counts alone cannot separate a site HTTP refusal of the chat
+  request from a stream that never yields a token, so each event
+  also carries `detail.diagnosis` (closed enum: `site-http-refusal`,
+  `stream-no-token`, `chat-request-failed`, `no-chat-request`,
+  `heading-only`, `answer-partial`, `unknown`), `detail.httpStatus`
+  (last chat-POST status), `detail.mode` (`fast`/`reasoning`/
+  `thinking`/`other` from the Duck.ai mode toggle), and counts
+  `chatRequests`/`chatPosts`/`chatRefusals`/`chatFailed`/
+  `heading`/`actions`/`ansTextLen` (partial answer text length
+  only). Observation only: statuses and counts for same-host
+  chat-shaped POSTs — never URL, query, headers or body. Repeated
+  chat-POST refusals (403/418/429/5xx, at least three, no later
+  success, no landed answer) fail precise `BROWSER_SITE_ERROR`
+  early instead of burning the full wait bound; a single refusal
+  never fails the turn, because the site client may refresh its
+  token and retry internally. The dispatched turn is never resent
+  either way.
+- **Gemma guest quota / tool loop**: `detail.guestQuotaGate` and
+  `detail.toolLoop` (`final-confirmation`, guard/marker/ack repair,
+  chunk stages) plus send/repair/answer counts, so a quota login gate
+  or a final-confirmation uncertain is recorded exactly.
+- **Arena stages**: connect, Google-path, cookie-paste, inspector,
+  model-discovery, routing and section-switch events with section,
+  safe model label, auth path, whether Google was reached,
+  window/profile state, HTTP status, observed controls, breadcrumbs
+  and consecutive-repeat dedupe (`detail.repeatCount`).
+
+There is no per-site bug file: send `maxrouter-bugs.jsonl` and
+`maxrouter-bugs-summary.json` complete. `maxrouter doctor --json`
+reports the canonical summary plus Arena's last stage/code, never
+event contents. Privacy bounds above apply to every detail field;
+planted/corrupt lines are dropped on the next append and
+symlink/unsafe files are refused, never followed.

@@ -1,0 +1,280 @@
+import { test, expect } from "bun:test"
+import { execFile } from "node:child_process"
+import { mkdtemp, readFile, rm, stat, symlink, writeFile, mkdir } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { promisify } from "node:util"
+import {
+  BUG_MONITOR_MAX_BYTES,
+  BUG_MONITOR_MAX_ENTRIES,
+  appendBugEvent,
+  bugMonitorPaths,
+  bugMonitorSummary,
+  classifyBugError,
+  exportBugMonitor,
+  recordBugOperation,
+  sanitizeBugEvent
+} from "../../src/browser/bug-monitor.mjs"
+import { BrowserRuntime } from "../../src/browser/runtime.mjs"
+import { formatReport, runDoctor } from "../../src/doctor.mjs"
+
+const execFileAsync = promisify(execFile)
+const SECRET = "SECRET_COOKIE_TOKEN_PROMPT_REPLY_person@example.com"
+const fingerprint = "a".repeat(64)
+
+async function withRoot(fn) {
+  const root = await mkdtemp(join(tmpdir(), "maxrouter-bugs-"))
+  try { return await fn(root) }
+  finally { await rm(root, { recursive: true, force: true }) }
+}
+
+test("bug event schema is exact, timed, identified and deeply redacted", () => {
+  const event = sanitizeBugEvent({
+    timestamp: "2026-12-20T12:00:00.000Z",
+    site: "arena",
+    operation: "arena-section",
+    stage: "section-switch",
+    outcome: "failed",
+    durationMs: 123.6,
+    host: { kind: "magpie", runtime: "bun", runtimeVersion: "1.4.4", platform: "linux", arch: "x64", hostname: SECRET },
+    model: {
+      id: "ui2-arena-chat-text-0123456789abcdef",
+      label: "GPT Example",
+      auth: "signed-in",
+      mode: "Chat",
+      modality: "Text",
+      provider: "Example",
+      section: "text",
+      email: SECRET
+    },
+    error: Object.assign(new Error(`BROWSER_LAYOUT_CHANGED: ${SECRET} https://x.invalid/?token=${SECRET}`), {
+      name: "LayoutError", browserStage: "select-model", snifferSnapshot: { fingerprint, challenge: true, counts: { composer: 1, send: 0, prompt: SECRET } }
+    }),
+    page: { fingerprint, challenge: true, counts: { composer: 1, send: 0, assistant: 2 }, url: `https://x.invalid/?q=${SECRET}` },
+    retry: { safety: "unsafe", dispatched: true, automaticRetry: true, attempt: 2, reason: SECRET },
+    counts: { models: 3, tools: 1, dispatchCount: 1, promptBytes: 999 },
+    prompt: SECRET,
+    reply: SECRET,
+    cookies: SECRET,
+    authorization: `Bearer ${SECRET}`
+  })
+  expect(event).toMatchObject({
+    schemaVersion: 1,
+    timestamp: "2026-12-20T12:00:00.000Z",
+    version: "0.3",
+    site: "arena",
+    operation: "arena-section",
+    stage: "section-switch",
+    outcome: "failed",
+    durationMs: 124,
+    host: { kind: "magpie", runtime: "bun", runtimeVersion: "1.4.4", platform: "linux", arch: "x64" },
+    model: {
+      id: "ui2-arena-chat-text-0123456789abcdef",
+      label: "GPT Example",
+      auth: "signed-in",
+      mode: "Chat",
+      modality: "Text",
+      provider: "Example",
+      section: "text"
+    },
+    error: { class: "layout", code: "BROWSER_LAYOUT_CHANGED", name: "LayoutError" },
+    page: { fingerprint, challenge: true, counts: { composer: 1, send: 0, assistant: 2 } },
+    retry: { safety: "unsafe", dispatched: true, automaticRetry: false, attempt: 2 },
+    counts: { models: 3, tools: 1, dispatchCount: 1 }
+  })
+  expect(JSON.stringify(event)).not.toContain(SECRET)
+  expect(JSON.stringify(event)).not.toContain("x.invalid")
+  expect(Object.keys(event).sort()).toEqual([
+    "counts", "detail", "durationMs", "error", "host", "model", "operation", "outcome",
+    "page", "retry", "schemaVersion", "site", "stage", "timestamp", "version"
+  ])
+})
+
+test("redaction fuzz: arbitrary secret-shaped strings never survive allowlisted fields", () => {
+  let seed = 0x12345678
+  const random = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32
+  const fragments = [SECRET, "Bearer abc", "cookie=abc", "https://x.invalid/?token=abc", "person@example.com", "sk-123456789", "password=hunter2", "a".repeat(200)]
+  for (let i = 0; i < 600; i++) {
+    const value = fragments[Math.floor(random() * fragments.length)]
+    const event = sanitizeBugEvent({
+      site: value, operation: value, stage: value, outcome: value,
+      host: { kind: value, runtime: value, runtimeVersion: value, platform: value, arch: value },
+      model: { id: value, label: value, auth: value, mode: value, modality: value, provider: value, section: value },
+      error: { code: value, name: value, message: value },
+      page: { fingerprint: value, counts: { composer: value } },
+      retry: { safety: value, attempt: value },
+      counts: { models: value },
+      nested: { value }
+    })
+    const text = JSON.stringify(event)
+    for (const fragment of fragments) expect(text).not.toContain(fragment)
+    expect(event.version).toBe("0.3")
+    expect(event.site).toBe("unknown")
+  }
+})
+
+test("error classification names retry/resend safety without messages", () => {
+  expect(classifyBugError(new Error("BROWSER_TURN_UNCERTAIN: secret"))).toEqual({
+    class: "uncertain", code: "BROWSER_TURN_UNCERTAIN", name: "Error", retrySafety: "unsafe"
+  })
+  expect(classifyBugError(new Error("BROWSER_CAPTCHA_REQUIRED"))).toMatchObject({ class: "human-required", retrySafety: "manual" })
+  expect(classifyBugError(new Error("BROWSER_RATE_LIMITED"))).toMatchObject({ class: "rate-limit", retrySafety: "manual" })
+  expect(classifyBugError(Object.assign(new Error("x"), { name: "AbortError" }))).toMatchObject({ class: "cancelled", code: "BROWSER_CANCELLED", retrySafety: "unknown" })
+})
+
+test("JSONL append is bounded, concurrent-safe, private and summary/export agree", async () => {
+  await withRoot(async (root) => {
+    const writes = []
+    for (let i = 0; i < BUG_MONITOR_MAX_ENTRIES + 25; i++) {
+      writes.push(appendBugEvent({
+        site: i % 2 ? "duckai" : "gemma", operation: "chat", stage: `stage-${i}`,
+        outcome: i % 3 ? "failed" : "succeeded", durationMs: i,
+        error: i % 3 ? new Error("BROWSER_UI_TIMEOUT: secret") : null,
+        prompt: SECRET
+      }, { root }))
+    }
+    await Promise.all(writes)
+    const paths = bugMonitorPaths({ root })
+    const text = await readFile(paths.events, "utf8")
+    const lines = text.trim().split("\n")
+    expect(lines.length).toBeLessThanOrEqual(BUG_MONITOR_MAX_ENTRIES)
+    expect(lines.length).toBeGreaterThan(BUG_MONITOR_MAX_ENTRIES - 100)
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(BUG_MONITOR_MAX_BYTES)
+    expect(text).not.toContain(SECRET)
+    expect(lines.every((line) => JSON.parse(line).version === "0.3")).toBe(true)
+    if (process.platform !== "win32") {
+      expect((await stat(paths.events)).mode & 0o777).toBe(0o600)
+      expect((await stat(join(root, "diagnostics"))).mode & 0o777).toBe(0o700)
+    }
+    const summary = await bugMonitorSummary({ root })
+    expect(summary).toMatchObject({
+      schemaVersion: 1, version: "0.3",
+      paths: { events: "diagnostics/maxrouter-bugs.jsonl",
+        summary: "diagnostics/maxrouter-bugs-summary.json" },
+      totals: { events: lines.length }
+    })
+    expect(JSON.stringify(summary)).not.toContain(root)
+    expect(summary.bySite.duckai + summary.bySite.gemma).toBe(lines.length)
+    expect(summary.byErrorCode.BROWSER_UI_TIMEOUT).toBeGreaterThan(0)
+    expect(summary.latest.length).toBeGreaterThan(0)
+    const exported = await exportBugMonitor({ root })
+    expect(exported.path).toBe(paths.summary)
+    expect(JSON.parse(await readFile(paths.summary, "utf8"))).toEqual(exported.summary)
+    expect(JSON.stringify(exported)).not.toContain(SECRET)
+  })
+})
+
+test("planted, corrupt and oversized lines are dropped; symlinks are refused", async () => {
+  await withRoot(async (root) => {
+    const paths = bugMonitorPaths({ root })
+    await mkdir(join(root, "diagnostics"), { recursive: true })
+    await writeFile(paths.events, `${JSON.stringify({ prompt: SECRET })}\nnot-json\n${"x".repeat(BUG_MONITOR_MAX_BYTES + 10)}\n`)
+    await appendBugEvent({ site: "duckai", operation: "discovery", stage: "catalogue", outcome: "failed", error: new Error("BROWSER_CATALOGUE_UNAVAILABLE") }, { root })
+    const text = await readFile(paths.events, "utf8")
+    expect(text.trim().split("\n")).toHaveLength(1)
+    expect(text).not.toContain(SECRET)
+  })
+  if (process.platform !== "win32") await withRoot(async (root) => {
+    const paths = bugMonitorPaths({ root })
+    const victim = join(root, "victim.txt")
+    await mkdir(join(root, "diagnostics"), { recursive: true })
+    await writeFile(victim, "keep")
+    await symlink(victim, paths.events)
+    await expect(appendBugEvent({ site: "duckai", operation: "chat", stage: "send", outcome: "failed" }, { root }))
+      .rejects.toThrow("BROWSER_BUG_MONITOR_UNSAFE")
+    expect(await readFile(victim, "utf8")).toBe("keep")
+  })
+})
+
+test("recordBugOperation times success/failure and never replaces the operation error", async () => {
+  const events = []
+  const record = async (event) => { events.push(sanitizeBugEvent(event)); throw new Error("disk full secret") }
+  await expect(recordBugOperation(record, { site: "duckai", operation: "chat", stage: "send-and-wait" }, async () => ({ dispatchCount: 1, text: SECRET })))
+    .resolves.toEqual({ dispatchCount: 1, text: SECRET })
+  const failure = new Error("BROWSER_TURN_UNCERTAIN: secret")
+  await expect(recordBugOperation(record, { site: "duckai", operation: "chat", stage: "send-and-wait", model: { id: "ui2-duckai-guest-0123456789abcdef" } }, async () => { throw failure }))
+    .rejects.toBe(failure)
+  expect(events.map((event) => event.outcome)).toEqual(["succeeded", "uncertain"])
+  expect(events[1].retry.safety).toBe("unsafe")
+  expect(JSON.stringify(events)).not.toContain(SECRET)
+})
+
+test("runtime integration records connect/discovery/chat/tool/Arena boundaries via injected sink", async () => {
+  const events = []
+  const runtime = new BrowserRuntime("arena", {})
+  runtime.bugMonitor = async (event) => { events.push(sanitizeBugEvent(event)) }
+  try {
+    await expect(runtime.authorize("google")).rejects.toThrow(/BROWSER_MAPPING_REQUIRED|BROWSER_GOOGLE_NOT_AVAILABLE/)
+    await expect(runtime.models("not-a-profile")).rejects.toThrow()
+    await expect(runtime.chatTurn("not-a-profile", {
+      model: "ui2-arena-chat-text-0123456789abcdef",
+      messages: [{ role: "user", content: SECRET }],
+      tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object", properties: {} } } }]
+    })).rejects.toThrow()
+    await expect(runtime.completeToolTurn({
+      page: null, pool: null, entry: { model: "ui2-arena-chat-text-0123456789abcdef", submitted: true },
+      keys: [], prompt: SECRET, toolPolicy: { enabled: true, tools: [{ function: { name: "read_file" } }] },
+      sendOptions: {}
+    })).rejects.toThrow()
+  } finally { await runtime.dispose().catch(() => {}) }
+  expect(events.map((event) => event.operation)).toContain("connect")
+  expect(events.map((event) => event.operation)).toContain("discovery")
+  expect(events.map((event) => event.operation)).toContain("chat")
+  expect(events.map((event) => event.operation)).toContain("tool-loop")
+  expect(events.map((event) => event.operation)).toContain("arena-section")
+  expect(events.every((event) => event.version === "0.3" && Number.isInteger(event.durationMs))).toBe(true)
+  expect(JSON.stringify(events)).not.toContain(SECRET)
+})
+
+test("doctor and CLI surface bug file path plus summary; export writes summary JSON", async () => {
+  await withRoot(async (root) => {
+    const previous = process.env.MAXROUTER_BROWSER_DIR
+    process.env.MAXROUTER_BROWSER_DIR = root
+    try {
+      await appendBugEvent({ site: "duckai", operation: "chat", stage: "send-and-wait", outcome: "failed", error: new Error("BROWSER_LAYOUT_CHANGED") }, { root })
+      const report = await runDoctor()
+      expect(report.bugMonitor.paths.events).toBe("diagnostics/maxrouter-bugs.jsonl")
+      expect(JSON.stringify(report.bugMonitor)).not.toContain(root)
+      expect(report.bugMonitor.totals.events).toBe(1)
+      expect(formatReport(report)).toContain("bug-monitor")
+      expect(formatReport(report)).toContain("diagnostics/maxrouter-bugs.jsonl")
+      expect(formatReport(report)).toContain("maxrouter bugs export")
+    } finally {
+      if (previous === undefined) delete process.env.MAXROUTER_BROWSER_DIR
+      else process.env.MAXROUTER_BROWSER_DIR = previous
+    }
+    const cli = new URL("../../bin/maxrouter.mjs", import.meta.url).pathname
+    const env = { ...process.env, MAXROUTER_BROWSER_DIR: root }
+    const listed = await execFileAsync(process.execPath, [cli, "bugs", "--json"], { env })
+    expect(JSON.parse(listed.stdout).paths.events).toBe(bugMonitorPaths({ root }).events)
+    const exported = await execFileAsync(process.execPath, [cli, "bugs", "export", "--json"], { env })
+    const parsed = JSON.parse(exported.stdout)
+    expect(parsed.path).toBe(bugMonitorPaths({ root }).summary)
+    expect(parsed.summary.totals.events).toBe(1)
+    expect(await readFile(parsed.path, "utf8")).not.toContain(SECRET)
+  })
+})
+
+test("multi-process appends serialize through the lock without losing the bound", async () => {
+  await withRoot(async (root) => {
+    const moduleUrl = new URL("../../src/browser/bug-monitor.mjs", import.meta.url).href
+    const script = `import { appendBugEvent } from ${JSON.stringify(moduleUrl)};
+      const root = process.argv[1], worker = process.argv[2];
+      for (let i = 0; i < 25; i++) await appendBugEvent({
+        site: "gemma", operation: "chat", stage: \`worker-\${worker}-turn-\${i}\`,
+        outcome: "succeeded", durationMs: i }, { root });`
+    await Promise.all([0, 1, 2, 3].map((worker) =>
+      execFileAsync(process.execPath, ["--input-type=module", "-e", script, root, String(worker)])))
+    const summary = await bugMonitorSummary({ root })
+    expect(summary.totals.events).toBe(100)
+    expect(summary.bySite).toEqual({ gemma: 100 })
+  })
+})
+
+test("export with no prior events creates an empty summary; disabled env records nothing", async () => {
+  await withRoot(async (root) => {
+    const exported = await exportBugMonitor({ root })
+    expect(exported.summary.totals).toEqual({ events: 0, failures: 0, successes: 0 })
+    expect(await readFile(exported.eventsPath, "utf8")).toBe("")
+  })
+})

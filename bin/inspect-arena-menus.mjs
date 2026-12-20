@@ -10,6 +10,8 @@ import { BrowserRuntime } from "../src/browser/runtime.mjs"
 import { optionsForSite } from "../src/browser/config.mjs"
 import { siteById, isSitePage } from "../src/browser/sites.mjs"
 import { newProfileId, removeProfile } from "../src/browser/profiles.mjs"
+import { appendBugRecord, bugMonitorPath } from "../src/browser/bug-monitor.mjs"
+import { hasVisibleChallenge, observeAuthenticatedSession } from "../src/browser/ui.mjs"
 
 export const ARENA_VIEWS = Object.freeze({
   home: "/",
@@ -485,6 +487,17 @@ function surfaceCompleteness(view, result) {
 }
 
 function guidanceFromInventory(inventory) {
+  // A terminal stop ends guidance: never tell the owner to capture
+  // more menus after a 403/429/challenge in the same session.
+  if (inventory.stopCode) {
+    const status = inventory.stopCode.includes("403") ? "HTTP 403"
+      : inventory.stopCode.includes("429") ? "HTTP 429"
+      : inventory.stopCode.includes("401") ? "HTTP 401" : inventory.stopCode
+    return [{
+      code: "ARENA_GUIDE_STOPPED", view: null, menu: null, command: "summary",
+      instruction: `Stopped (${status}, ${inventory.stopCode}): Continue with Google and the Arena menus were not reached in this session. The isolated browser window is preserved open until you quit with q; its temporary profile is removed on quit. Do not retry, reload, switch route/account/network, or bypass the stop in this session. Run summary, review the JSON, and send it with maxrouter-bugs.jsonl (the local bug monitor recorded this stage with no credentials, cookies or page content). A later attempt needs fresh owner authorization and normal manual access on the owner machine.`
+    }]
+  }
   const steps = []
   if (inventory.capturedSurfaceCount === 0) {
     steps.push({
@@ -521,10 +534,16 @@ function guidanceFromInventory(inventory) {
       })
     }
   }
+  if (!steps.length && inventory.authState !== "signed-in") {
+    steps.push({
+      code: "ARENA_GUIDE_DECLARE_AUTH_STATE", view: null, menu: null, command: "signed-in",
+      instruction: "Text, Code and Side-by-Side menus are captured, but owner-mapping evidence must be signed-in. If you signed in manually in this isolated browser, type signed-in to declare it (owner-declared, never verified from credentials); if this was a guest/anonymous capture, type guest and treat it as catalogue evidence only. Then run summary."
+    })
+  }
   if (!steps.length) {
     steps.push({
       code: "ARENA_GUIDE_SUMMARY_READY", view: null, menu: null, command: "summary",
-      instruction: "Text, Code and Side-by-Side are complete. Run summary, review the JSON for anything personal before sharing it, then quit with q."
+      instruction: "Text, Code and Side-by-Side are complete with signed-in state declared. Run summary, review the JSON for anything personal before sharing it, send it with maxrouter-bugs.jsonl, then quit with q."
     })
   }
   return steps
@@ -556,8 +575,22 @@ export function arenaModelInventory(snapshots, options = {}) {
     const capturedAt = validCapturedAt(snapshot.capturedAt)
     let entry = latestByView.get(snapshot.view)
     if (!entry) {
-      entry = { capturedAt: null, kinds: { mode: null, modality: null, model: null } }
+      entry = { capturedAt: null, structure: null, structureAt: null,
+        kinds: { mode: null, modality: null, model: null } }
       latestByView.set(snapshot.view, entry)
+    }
+    if (snapshot.structure && typeof snapshot.structure === "object"
+      && !Array.isArray(snapshot.structure)
+      && (!entry.structure || replacesCapture(capturedAt, entry.structureAt)
+        || (!capturedAt && !entry.structureAt))) {
+      const bool = (value) => typeof value === "boolean" ? value : null
+      entry.structure = {
+        composer: bool(snapshot.structure.composer),
+        send: bool(snapshot.structure.send),
+        newChat: bool(snapshot.structure.newChat),
+        picker: bool(snapshot.structure.picker)
+      }
+      entry.structureAt = capturedAt
     }
     if (capturedAt && replacesCapture(capturedAt, entry.capturedAt)) entry.capturedAt = capturedAt
     for (const kind of ARENA_MENU_KINDS) {
@@ -658,6 +691,7 @@ export function arenaModelInventory(snapshots, options = {}) {
         lockedModelCount: modelRows.filter((row) => row.locked).length,
         upgradeModelCount: modelRows.filter((row) => row.upgrade).length
       },
+      structure: entry?.structure ?? null,
       status: !entry ? "not-captured"
         : modelPickers.length ? "model-picker-observed" : "no-model-picker-observed"
     }
@@ -753,6 +787,11 @@ export function arenaModelInventory(snapshots, options = {}) {
     source: "visible-ui-menu-labels",
     scope: "Latest capture per surface and menu kind, with truncated model scroll windows unioned per picker until their declared total is covered. Labels are not backend IDs, entitlement guarantees or proof of chat readiness.",
     stopCode: Object.values(ARENA_STOP_CODES).includes(options.stopCode) ? options.stopCode : null,
+    // Owner-declared only: the inspector never reads credentials or
+    // account identity to prove sign-in. Anonymous captures are
+    // catalogue evidence, never owner-mapping evidence.
+    authState: ["signed-in", "guest"].includes(options.authState) ? options.authState : "unknown",
+    ownerMappingReady: false,
     capturedSurfaceCount: latestByView.size,
     distinctModelLabelCount: latestUniqueModelLabels.length,
     completeness,
@@ -788,6 +827,8 @@ export function arenaModelInventory(snapshots, options = {}) {
     byView,
     latestUniqueModelLabels
   }
+  inventory.ownerMappingReady = completeness.complete
+    && inventory.authState === "signed-in" && !inventory.stopCode
   inventory.guidance = guidanceFromInventory(inventory)
   return inventory
 }
@@ -798,6 +839,8 @@ export function arenaInspectionCommand(answer) {
   if (value === "summary") return { action: "summary" }
   if (value === "clear") return { action: "clear" }
   if (value === "guide") return { action: "guide" }
+  if (value === "signed-in") return { action: "declare-auth", authState: "signed-in" }
+  if (value === "guest") return { action: "declare-auth", authState: "guest" }
   if (value === "stop") return { action: "stop", stopCode: ARENA_STOP_CODES.ownerRequested }
   if (value === "challenge" || value === "stop challenge") {
     return { action: "stop", stopCode: ARENA_STOP_CODES.challengeReported }
@@ -827,13 +870,30 @@ export function arenaViewNavigationDecision(visitedViews, view) {
 export async function captureArenaMenuSnapshot(page) {
   const site = siteById("arena")
   if (!isSitePage(site, page.url())) throw new Error("BROWSER_ARENA_ORIGIN_REQUIRED")
+  // A Cloudflare/CAPTCHA interstitial is a coded stop, never an empty
+  // menu capture the owner is told to retry. Structural probe only;
+  // the challenge is never clicked, solved or bypassed.
+  if (await hasVisibleChallenge(page).catch(() => true)) {
+    const error = new Error("BROWSER_CAPTCHA_REQUIRED: a CAPTCHA/bot check is showing; stop this session, do not bypass or retry it")
+    Object.defineProperties(error, {
+      code: { value: "BROWSER_CAPTCHA_REQUIRED" },
+      challengeWaiting: { value: true }
+    })
+    throw error
+  }
   const menus = await page.locator(ARENA_MENU_SELECTOR).evaluateAll(arenaMenuMetadata)
+  const structure = await observeAuthenticatedSession(page).catch(() => null)
   return {
     format: "multiverse-arena-menu-snapshot-v1",
     site: "arena",
     view: arenaViewForUrl(page.url()),
     capturedAt: new Date().toISOString(),
     menuCount: menus.length,
+    challenge: false,
+    structure: structure ? {
+      composer: structure.composer === true, send: structure.send === true,
+      newChat: structure.newChat === true, picker: structure.picker === true
+    } : null,
     menus
   }
 }
@@ -844,19 +904,45 @@ export async function runArenaMenuInspection() {
   const terminal = createInterface({ input: stdin, output: stdout })
   let runtime
   const captures = []
-  const printSummary = (stopCode = null) =>
-    console.log(JSON.stringify(arenaModelInventory(captures, { stopCode }), null, 2))
+  let authState = "unknown"
+  let stoppedCode = null
+  const printSummary = (stopCode = stoppedCode) =>
+    console.log(JSON.stringify(arenaModelInventory(captures, { stopCode, authState }), null, 2))
+  const recordBug = async (record) => {
+    try {
+      return await appendBugRecord("arena", {
+        authPath: "inspector", dispatchCount: 0, ...record
+      })
+    } catch { return null }
+  }
+  const sectionForView = (view) => view === "side" ? "side-by-side"
+    : ["text", "code"].includes(view) ? view : null
+  // Terminal stop: record the exact stage in maxrouter-bugs.jsonl, print
+  // stop-only guidance + summary, and preserve the isolated window
+  // open until the owner quits with q (temporary profile is removed
+  // on quit). No further navigation or capture is accepted.
+  const enterStop = async (stopCode, step, extra = {}) => {
+    stoppedCode = stopCode
+    await recordBug({ step, outcome: "stopped", code: stopCode,
+      googleReached: false, windowState: "open-preserved",
+      profileState: "preserved", ...extra })
+    for (const guidanceStep of arenaModelInventory(captures, { stopCode, authState }).guidance)
+      console.log(`${guidanceStep.code}: ${guidanceStep.instruction}`)
+    console.log(`Bug monitor: ${bugMonitorPath("arena")} (send maxrouter-bugs.jsonl complete with the summary; no credentials, cookies or page content are recorded). Type summary to reprint, q to close the preserved window.`)
+    printSummary(stopCode)
+  }
   try {
     runtime = new BrowserRuntime("arena", optionsForSite("arena"))
     const context = await runtime.context(profile, { create: true })
     const page = context.pages()[0] || await context.newPage()
     let initial
+    const initialStarted = Date.now()
     try {
       initial = await page.goto(site.url, { waitUntil: "domcontentloaded", timeout: 45_000 })
     } catch {
       console.log(`${ARENA_STOP_CODES.navigationFailed}: stop here; no retry was attempted.`)
-      printSummary(ARENA_STOP_CODES.navigationFailed)
-      return
+      await enterStop(ARENA_STOP_CODES.navigationFailed, "inspector-open",
+        { durationMs: Date.now() - initialStarted })
     }
     console.log("Temporary isolated Arena browser opened. You may sign in manually if you choose; never type passwords or cookie values into this terminal.")
     console.log("The inspector reads labels only from visible Mode/Modality/Model menus. It never clicks a control, selects a model, sends a message, uploads a file, or reads chat content, cookies, local storage, network payloads or raw model IDs.")
@@ -865,11 +951,15 @@ export async function runArenaMenuInspection() {
     const initialStop = arenaStopCodeForHttpStatus(initial?.status())
     if (initialStop) {
       console.log(`${initialStop}: access stop; no retry or alternate route was attempted.`)
-      printSummary(initialStop)
-      return
+      await enterStop(initialStop, "inspector-open",
+        { durationMs: Date.now() - initialStarted, httpStatus: initial?.status() ?? null })
+    } else if (!stoppedCode) {
+      await recordBug({ step: "inspector-open", outcome: "observed", code: null,
+        httpStatus: initial?.status() ?? null, windowState: "open-preserved",
+        profileState: "preserved", durationMs: Date.now() - initialStarted })
+      console.log("Guided capture: for Text, Code and Side-by-Side, open the Mode menu yourself and capture, then the Modality menu, then the Model menu (scroll it yourself if it is long; never select anything). Type guide any time for the next step. After manual sign-in type signed-in to declare it (or guest for an anonymous capture).")
     }
-    console.log("Guided capture: for Text, Code and Side-by-Side, open the Mode menu yourself and capture, then the Modality menu, then the Model menu (scroll it yourself if it is long; never select anything). Type guide any time for the next step.")
-    console.log("Commands: Enter/capture = inspect the menu you opened manually; view text|code|side = open that fixed Arena view once per session (Image/Video/Search and other views are out of runbook scope); guide = next guided step; summary = structured redacted summary JSON; clear = reset captures; 1-30 = delayed capture; challenge = stop and report a challenge; stop = stop; q = close.")
+    console.log("Commands: Enter/capture = inspect the menu you opened manually; view text|code|side = open that fixed Arena view once per session (Image/Video/Search and other views are out of runbook scope); signed-in|guest = declare auth state; guide = next guided step; summary = structured redacted summary JSON; clear = reset captures; 1-30 = delayed capture; challenge = stop and report a challenge; stop = stop; q = close.")
     console.log("Any HTTP 401/403/429, other access error or challenge is a terminal stop with an explicit stop code: no retry, alternate route or bypass. The Image/Video/Search routes returned HTTP 429 in earlier anonymous CI research.")
     let snapshot = 0
     const visitedViews = new Set()
@@ -877,22 +967,35 @@ export async function runArenaMenuInspection() {
       const answer = await terminal.question("Arena menu inspector> ")
       const command = arenaInspectionCommand(answer)
       if (!command) {
-        console.log("Use Enter, capture, view <known-view>, guide, summary, clear, challenge, stop, a delay from 1 to 30, or q.")
+        console.log("Use Enter, capture, view <known-view>, signed-in, guest, guide, summary, clear, challenge, stop, a delay from 1 to 30, or q.")
         continue
       }
       if (command.action === "close") break
+      if (stoppedCode && !["summary", "guide", "stop"].includes(command.action)) {
+        console.log(`${stoppedCode}: session is stopped; no navigation, capture or retry is accepted. Type summary to reprint or q to close the preserved window.`)
+        continue
+      }
       if (command.action === "stop") {
         console.log(`${command.stopCode}: inspection stopped; no retry or bypass was attempted.`)
-        printSummary(command.stopCode)
-        break
+        if (!stoppedCode) await enterStop(command.stopCode, "inspector-capture",
+          { challenge: command.stopCode === ARENA_STOP_CODES.challengeReported })
+        continue
+      }
+      if (command.action === "declare-auth") {
+        authState = command.authState
+        console.log(`Auth state declared: ${authState} (owner-declared; no credential or account identity was read).`)
+        continue
       }
       if (command.action === "guide") {
-        for (const step of arenaCaptureGuidance(captures)) {
+        for (const step of arenaModelInventory(captures, { stopCode: stoppedCode, authState }).guidance) {
           console.log(`${step.code}${step.command ? ` (${step.command})` : ""}: ${step.instruction}`)
         }
         continue
       }
       if (command.action === "summary") {
+        await recordBug({ step: "inspector-summary",
+          outcome: stoppedCode ? "stopped" : "observed", code: stoppedCode,
+          windowState: "open-preserved", profileState: "preserved" })
         printSummary()
         continue
       }
@@ -915,20 +1018,28 @@ export async function runArenaMenuInspection() {
           continue
         }
         let response
+        const viewStarted = Date.now()
         try {
           response = await page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 35_000 })
         } catch {
           console.log(`${ARENA_STOP_CODES.navigationFailed}: stop here; no retry was attempted.`)
-          printSummary(ARENA_STOP_CODES.navigationFailed)
-          break
+          await enterStop(ARENA_STOP_CODES.navigationFailed, "inspector-view",
+            { section: sectionForView(command.view), durationMs: Date.now() - viewStarted })
+          continue
         }
         console.log(`View ${command.view}; HTTP status: ${response?.status() ?? "unknown"}. Open the desired menu manually, then press Enter to capture.`)
         const stopCode = arenaStopCodeForHttpStatus(response?.status())
         if (stopCode) {
           console.log(`${stopCode}: access stop; no retry or alternate route was attempted.`)
-          printSummary(stopCode)
-          break
+          await enterStop(stopCode, "inspector-view",
+            { section: sectionForView(command.view),
+              httpStatus: response?.status() ?? null, durationMs: Date.now() - viewStarted })
+          continue
         }
+        await recordBug({ step: "inspector-view", section: sectionForView(command.view),
+          outcome: "observed", code: null, httpStatus: response?.status() ?? null,
+          windowState: "open-preserved", profileState: "preserved",
+          durationMs: Date.now() - viewStarted })
         continue
       }
       if (command.seconds) {
@@ -936,6 +1047,7 @@ export async function runArenaMenuInspection() {
         await delay(command.seconds * 1000)
       }
       let report
+      const captureStarted = Date.now()
       try {
         report = await captureArenaMenuSnapshot(page)
       } catch (error) {
@@ -943,15 +1055,29 @@ export async function runArenaMenuInspection() {
         if (code === "BROWSER_ARENA_ORIGIN_REQUIRED") {
           // Expected while the owner is still on a manual sign-in page: this
           // is guidance, not a terminal stop, and nothing was read.
-          console.log("ARENA_CAPTURE_MANUAL_SIGN_IN_REQUIRED: finish signing in manually in the browser, return to arena.ai, open a menu, then capture. Nothing was read from the sign-in page.")
+          await recordBug({ step: "inspector-capture", outcome: "not-reached",
+            code, googleReached: null, windowState: "open-preserved",
+            profileState: "preserved", durationMs: Date.now() - captureStarted })
+          console.log("ARENA_CAPTURE_MANUAL_SIGN_IN_REQUIRED: finish signing in manually in the browser (Continue with Google only if Arena offers it), return to arena.ai, open a menu, then capture. Nothing was read from the sign-in page.")
+          continue
+        }
+        if (code === "BROWSER_CAPTCHA_REQUIRED") {
+          console.log("BROWSER_CAPTCHA_REQUIRED: a CAPTCHA/bot check is showing; stop this session. It is never solved or bypassed automatically.")
+          await enterStop(ARENA_STOP_CODES.challengeReported, "inspector-capture",
+            { challenge: true, durationMs: Date.now() - captureStarted })
           continue
         }
         console.log(`${ARENA_STOP_CODES.captureFailed}: stop; no raw page data was exported and no retry was attempted.`)
-        printSummary(ARENA_STOP_CODES.captureFailed)
-        break
+        await enterStop(ARENA_STOP_CODES.captureFailed, "inspector-capture",
+          { durationMs: Date.now() - captureStarted })
+        continue
       }
       captures.push(report)
-      const inventory = arenaModelInventory(captures)
+      await recordBug({ step: "inspector-capture", section: sectionForView(report.view),
+        outcome: "observed", code: null, challenge: false,
+        observed: report.structure, windowState: "open-preserved",
+        profileState: "preserved", durationMs: Date.now() - captureStarted })
+      const inventory = arenaModelInventory(captures, { authState })
       console.log(JSON.stringify({
         snapshot: ++snapshot,
         view: report.view,

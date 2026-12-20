@@ -107,9 +107,9 @@ const GUIDANCE = {
   BROWSER_CONVERSATION_ID_REQUIRED: "Send the conversation ID from the earlier response so the right tab is reused.",
   BROWSER_CONVERSATION_CONFLICT: "The history or model does not match the open conversation; start a new conversation instead of mixing histories.",
   BROWSER_SESSION_TAB_CLOSED: "Reopen the connection explicitly (Connect website); no browser was restarted automatically.",
-  BROWSER_ACCESS_DENIED: "The site refused this browser/network (403). Finish any site check manually in the browser window, then explicitly reconnect (Connect website); refreshing models will not retry while this stop is retained.",
+  BROWSER_ACCESS_DENIED: "The site refused this browser/network (403), before sign-in: Continue with Google was not reached. The browser window and profile are preserved; finish any ordinary site check manually there, or stop and explicitly reconnect only after normal access returns. Nothing is bypassed or retried automatically, and refreshing models will not retry while this stop is retained. The stage was recorded in the local bug monitor (maxrouter-bugs.jsonl for Arena).",
   BROWSER_RATE_LIMITED: "The site rate-limited this session (429). Wait until normal access is restored, then explicitly reconnect (Connect website); limits are never bypassed and refreshing models will not retry while this stop is retained.",
-  BROWSER_MAPPING_REQUIRED: "This site's chat map is not reviewed yet; cookie sign-in can establish the session, but chat stays disabled until the map exists.",
+  BROWSER_MAPPING_REQUIRED: "This site's chat map is not reviewed yet; browser setup observation and cookie sign-in can establish the session for mapping, but chat stays disabled until the map exists. The stage was recorded in the local bug monitor (maxrouter-bugs.jsonl for Arena).",
   ARENA_SECTION_UNMAPPED: "That Arena section has no reviewed signed-in chat map; dispatch stays fail-closed and no section or model was substituted.",
   ARENA_ROUTER_REQUIRES_OWNER_CHOICE: "Auto, Agent and router labels are orchestrator-chosen; only an explicit owner choice may select them, never inference.",
   ARENA_SWITCH_MID_TURN: "Arena section switches happen only between turns and are announced; finish or stop the current turn first. Nothing was dispatched.",
@@ -520,12 +520,13 @@ export function modelRecords(models, siteId = null, now = Date.now(), toolOptIns
 // refused with no browser launch at all. Row-level detail only (row
 // index + rule), never a cookie name, domain value, or value — the same
 // detail the helper page reports.
-function cookiePastePromptError(value, site) {
+export function cookiePastePromptError(value, site) {
   try { parseSiteCookies(value, site); return null }
   catch (error) {
     const rowDetail = typeof error?.rowIndex === "number" && typeof error?.rule === "string"
       ? ` Cookie row ${error.rowIndex + 1}: ${error.rule}. No cookie name or value is shown.`
       : ""
+    if (error?.rule === "empty-paste") return "The cookie paste is empty. Paste your own selected-site cookie as name=value, or paste its JSON export. Nothing was opened or applied, and Google was not reached."
     if (error?.message === "COOKIE_IMPORT_NAME_REQUIRED") return "The pasted value has no cookie name. Copy the selected site's cookie name too and use name=value, or paste its JSON export. Cookie names are not guessed for this site."
     if (error?.message === "COOKIE_IMPORT_GOOGLE_NOT_ALLOWED") return `Google cookies are never accepted.${rowDetail}`
     if (error?.message === "COOKIE_IMPORT_WRONG_SITE") return `Cookies must belong to this site.${rowDetail}`

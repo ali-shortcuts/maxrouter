@@ -39,7 +39,7 @@
 // enters the observation, verdict or diagnostics.
 
 import { siteById, isSitePage, requireChatMapping } from "./sites.mjs"
-import { hasVisibleChallenge, hasActiveGeneration, composerDraftMatchesExpected, usableVisible } from "./ui.mjs"
+import { hasVisibleChallenge, hasActiveGeneration, composerDraftMatchesExpected, usableVisible, hasGemmaGuestQuotaGate } from "./ui.mjs"
 import { recordedNavigationFailure } from "./navigation.mjs"
 
 export const PREFLIGHT_CODES = Object.freeze([
@@ -361,8 +361,12 @@ export async function pageObservation(page, site, selectors, {
     // composer-not-ready check names it. A site-specific probe may
     // pass a sharper loginState (including "expired") when its
     // reviewed map can prove one.
+    // Gemma guest-quota banner is a login gate even though the
+    // composer stays editable: preflight must name it before the
+    // first dispatch instead of letting the turn burn the bound.
     loginState: loginState ?? (!onSite
       || (composer.count === 1 && composer.editable === false)
+      || await hasGemmaGuestQuotaGate(page, site, map)
       ? "login-required" : "unknown"),
     busy: map.busy
       ? await hasActiveGeneration(page, map.busy).catch(() => null)

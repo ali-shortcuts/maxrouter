@@ -25,6 +25,7 @@ export async function runConnection(siteId, mode, {
   try {
     if (!["browser", "google", "cookies"].includes(mode)) throw new Error("INVALID_BROWSER_AUTH_MODE")
     runtime = runtimeFactory(siteId)
+    if (runtime && typeof runtime === "object") runtime.bugMonitorHost = { kind: "cli" }
     const flow = await runtime.authorize(mode)
     // Name the path that was actually chosen (Gap G9). The host and
     // the CLI must use the same path names: Path 1, Path 2, Browser.
