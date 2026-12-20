@@ -65,6 +65,32 @@ const MARKER_FAMILIES = [
   { open: LEGACY_TOOL_CALL_OPEN, close: LEGACY_TOOL_CALL_CLOSE }
 ]
 const ALL_MARKERS = MARKER_FAMILIES.flatMap(({ open, close }) => [open, close])
+
+// Linear-time boundary trim (whitespace + BOM/zero-width a site UI may
+// inject around an envelope). The regex form
+// /^[\s\ufeff\u200b\u2060]+|[\s\ufeff\u200b\u2060]+$/g backtracks
+// polynomially on interior tab runs in uncontrolled answer text
+// (CodeQL high alert, PR #66); a two-pointer scan cannot.
+const BOUNDARY_TRIM_CHARS = new Set([
+  "\t", "\n", "\v", "\f", "\r", " ", "\u00a0", "\u1680",
+  "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005",
+  "\u2006", "\u2007", "\u2008", "\u2009", "\u200a", "\u2028",
+  "\u2029", "\u202f", "\u205f", "\u3000", "\ufeff", "\u200b", "\u2060"
+])
+export function trimEnvelopeBoundary(text) {
+  let start = 0
+  let end = text.length
+  while (start < end && BOUNDARY_TRIM_CHARS.has(text[start])) start++
+  while (end > start && BOUNDARY_TRIM_CHARS.has(text[end - 1])) end--
+  return start === 0 && end === text.length ? text : text.slice(start, end)
+}
+export function trimLineBoundary(text) {
+  let start = 0
+  let end = text.length
+  while (start < end && (text[start] === "\r" || text[start] === "\n")) start++
+  while (end > start && (text[end - 1] === "\r" || text[end - 1] === "\n")) end--
+  return start === 0 && end === text.length ? text : text.slice(start, end)
+}
 export const MAX_TOOL_COUNT = 64
 export const MAX_TOOL_SCHEMA_BYTES = 96_000
 export const MAX_TOOL_ARGUMENT_BYTES = 128_000
@@ -938,8 +964,8 @@ function driftAttemptKinds(value) {
  */
 export function detectDriftedMarkerEnvelope(text) {
   const raw = typeof text === "string" ? text : ""
-  const value = raw.replace(/^[\s\ufeff\u200b\u2060]+|[\s\ufeff\u200b\u2060]+$/g, "")
-  const untrimmed = raw.replace(/^[\r\n]+|[\r\n]+$/g, "")
+  const value = trimEnvelopeBoundary(raw)
+  const untrimmed = trimLineBoundary(raw)
   const quoted = wholeQuotedEnvelope(untrimmed) || wholeQuotedEnvelope(value)
   if (quoted && MARKER_FAMILIES.some(({ open, close }) =>
     quoted.inner.startsWith(open) && quoted.inner.includes(close)))
@@ -996,8 +1022,8 @@ function classifyEnvelope(value, policy, family) {
   // Zero-width characters a site UI injected between the markers and
   // the JSON body carry no meaning at the envelope boundary (inside
   // string arguments they are data and are never stripped).
-  const inner = value.slice(family.open.length, -family.close.length)
-    .replace(/^[\s\ufeff\u200b\u2060]+|[\s\ufeff\u200b\u2060]+$/g, "")
+  const inner = trimEnvelopeBoundary(
+    value.slice(family.open.length, -family.close.length))
   if (!inner) return repair("malformed-envelope", "BROWSER_TOOL_CALL_INVALID")
   if (utf8Size(inner) > MAX_TOOL_ARGUMENT_BYTES)
     return repair("too-large", "BROWSER_TOOL_CALL_TOO_LARGE")
@@ -1070,7 +1096,7 @@ export function classifySiteToolResponse(text, policy) {
   const raw = typeof text === "string" ? text : ""
   // Site UIs may inject BOM/zero-width characters around the answer; they
   // carry no meaning at the envelope boundary.
-  const value = raw.replace(/^[\s\ufeff\u200b\u2060]+|[\s\ufeff\u200b\u2060]+$/g, "")
+  const value = trimEnvelopeBoundary(raw)
   const hasOpen = MARKER_FAMILIES.some(({ open }) => value.includes(open))
   const hasClose = MARKER_FAMILIES.some(({ close }) => value.includes(close))
   const family = MARKER_FAMILIES.find(({ open, close }) =>
@@ -1079,7 +1105,7 @@ export function classifySiteToolResponse(text, policy) {
   // indented code) is a call in the wrong wrapper: repair
   // it, never execute it from inside the quote. Indentation is read
   // from the untrimmed answer, since trimming would erase it.
-  const untrimmed = raw.replace(/^[\r\n]+|[\r\n]+$/g, "")
+  const untrimmed = trimLineBoundary(raw)
   const quoted = wholeQuotedEnvelope(untrimmed) || wholeQuotedEnvelope(value)
   if (quoted && MARKER_FAMILIES.some(({ open, close }) =>
     quoted.inner.startsWith(open) && quoted.inner.includes(close))) {

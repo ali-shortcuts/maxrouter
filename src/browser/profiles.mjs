@@ -1,7 +1,7 @@
 import { mkdir, chmod, lstat, realpath, rm } from "node:fs/promises"
 import { existsSync } from "node:fs"
 import { homedir } from "node:os"
-import { join, resolve } from "node:path"
+import { join, resolve, dirname, basename } from "node:path"
 import { randomUUID } from "node:crypto"
 import { siteById } from "./sites.mjs"
 
@@ -36,7 +36,20 @@ async function privateDirectory(path, { create = true } = {}) {
   if (create) await mkdir(path, { recursive: true, mode: 0o700 })
   const unsafe = (detail) => new Error(`UNSAFE_BROWSER_PROFILE_DIRECTORY: ${detail}`)
   let stat = await lstat(path)
-  if (!stat.isDirectory() || stat.isSymbolicLink() || await realpath(path) !== resolve(path))
+  // Windows realpath expands 8.3 short names / drive casing, so a
+  // literal compare against resolve() false-positives on ordinary
+  // temp/profile paths. Canonicalise the parent the same way and
+  // compare case-insensitively; a junction/symlink component itself
+  // is still refused by isSymbolicLink above and by the parent-
+  // canonical mismatch (its realpath leaves the parent).
+  const canonical = await realpath(path)
+  const expected = process.platform === "win32"
+    ? join(await realpath(dirname(resolve(path))), basename(resolve(path)))
+    : resolve(path)
+  const samePath = process.platform === "win32"
+    ? canonical.toLowerCase() === expected.toLowerCase()
+    : canonical === expected
+  if (!stat.isDirectory() || stat.isSymbolicLink() || !samePath)
     throw unsafe("profile directory is a symlink or not a directory; move it aside and reconnect")
   if (process.platform === "win32") return
   if (typeof process.getuid === "function" && stat.uid !== process.getuid())

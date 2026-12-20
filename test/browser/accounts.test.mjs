@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test"
 import * as fs from "node:fs/promises"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { tmpdir } from "node:os"
 import {
   MAX_ACCOUNTS_PER_SITE, MAX_ACCOUNT_LABEL_LENGTH, MAX_ACCOUNT_REGISTRY_BYTES,
@@ -300,7 +300,7 @@ test("migration turns each existing single profile into account 1 in place", () 
     expect(registry.sites[site].accounts[0].origin).toBe("migrated")
     // Same directory the single-profile code already used: nothing copied/moved.
     expect(accountProfileDir("/profiles", site, registry.sites[site].accounts[0]))
-      .toBe(join("/profiles", site, profileId))
+      .toBe(join(resolve("/profiles"), site, profileId))
   }
   expect(listAccounts(registry, "g4f")).toEqual([])
 })

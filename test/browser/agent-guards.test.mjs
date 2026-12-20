@@ -600,3 +600,21 @@ test("polling at repeatThreshold 2 runs until two identical results prove a loop
     state = observeToolResult(observed.state, { content: out }).state
   }
 })
+
+test("observeAnswer trims envelope boundary in linear time (CodeQL ReDoS regression)", () => {
+  // Interior tab run: the old /^[\s...]+|[\s...]+$/g replace backtracks
+  // polynomially on this shape (CodeQL high alert, PR #66).
+  const hostile = "x" + "\t".repeat(60_000) + "y"
+  const started = Date.now()
+  const observed = observeAnswer(createAgentGuardState(), hostile, { policy: policy() })
+  expect(Date.now() - started).toBeLessThan(1000)
+  expect(observed.decision.action).toBeDefined()
+  // Boundary equivalence: BOM/zero-width/whitespace around an exact
+  // envelope still yields a tool-call candidate.
+  const wrapped = "\ufeff\u200b \t" + TOOL_CALL_OPEN
+    + JSON.stringify({ name: "read_file", arguments: { path: "a.txt" } })
+    + TOOL_CALL_CLOSE + "\u2060\r\n"
+  const candidate = observeAnswer(createAgentGuardState(), wrapped, { policy: policy() })
+  expect(candidate.decision.action).toBe("accept")
+  expect(candidate.decision.kind).toBe("tool-call-candidate")
+})

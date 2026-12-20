@@ -1,7 +1,8 @@
 import { test, expect } from "bun:test"
 import { mkdtemp, mkdir, writeFile, readFile, rm, access } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import { spawnSync } from "node:child_process"
 import { configDir, legacyConfigDir, configFile, readBrowserConfig } from "../src/browser/config.mjs"
 import { profileRoot } from "../src/browser/profiles.mjs"
@@ -59,7 +60,7 @@ test("package identity is MaxRouter with legacy binary aliases kept", async () =
 
 test("new and legacy CLI entry points both print MaxRouter help", () => {
   for (const bin of ["bin/maxrouter.mjs", "bin/opencode-multiverse-auth.mjs"]) {
-    const run = spawnSync(process.execPath, [new URL(bin, root).pathname, "help"], { encoding: "utf8" })
+    const run = spawnSync(process.execPath, [fileURLToPath(new URL(bin, root)), "help"], { encoding: "utf8" })
     expect(run.status).toBe(0)
     expect(run.stdout).toContain("MaxRouter — browser-only plugin (seven sites)")
   }
@@ -69,9 +70,9 @@ test("new and legacy CLI entry points both print MaxRouter help", () => {
 test("config dir: new default, legacy dual-read merge, env aliases pinned", async () => {
   expect(configDir({}, "/home/u")).toBe(join("/home/u", ".config", "maxrouter"))
   expect(legacyConfigDir({}, "/home/u")).toBe(join("/home/u", ".config", "opencode-multiverse-auth"))
-  expect(configDir({ MULTIVERSE_CONFIG_DIR: "/pinned" }, "/home/u")).toBe("/pinned")
+  expect(configDir({ MULTIVERSE_CONFIG_DIR: "/pinned" }, "/home/u")).toBe(resolve("/pinned"))
   expect(legacyConfigDir({ MULTIVERSE_CONFIG_DIR: "/pinned" }, "/home/u")).toBeNull()
-  expect(configDir({ MAXROUTER_CONFIG_DIR: "/new", MULTIVERSE_CONFIG_DIR: "/old" }, "/home/u")).toBe("/new")
+  expect(configDir({ MAXROUTER_CONFIG_DIR: "/new", MULTIVERSE_CONFIG_DIR: "/old" }, "/home/u")).toBe(resolve("/new"))
 
   await withHome(async (home) => {
     const legacy = join(home, ".config", "opencode-multiverse-auth")
@@ -122,8 +123,8 @@ test("profile root: legacy root preserved in place, new root wins once it exists
     expect(profileRoot({}, home)).toBe(legacy)
     await mkdir(current, { recursive: true })
     expect(profileRoot({}, home)).toBe(current)
-    expect(profileRoot({ MULTIVERSE_BROWSER_DIR: "/pinned" }, home)).toBe("/pinned")
-    expect(profileRoot({ MAXROUTER_BROWSER_DIR: "/new", MULTIVERSE_BROWSER_DIR: "/old" }, home)).toBe("/new")
+    expect(profileRoot({ MULTIVERSE_BROWSER_DIR: "/pinned" }, home)).toBe(resolve("/pinned"))
+    expect(profileRoot({ MAXROUTER_BROWSER_DIR: "/new", MULTIVERSE_BROWSER_DIR: "/old" }, home)).toBe(resolve("/new"))
   } finally { await rm(home, { recursive: true, force: true }) }
 })
 

@@ -2,9 +2,9 @@
 
 ## 2026-12-19 round — rename, mechanisms, probes (wave 1 + wave 2)
 
-Work on branch `muse/seven-site-agent-completion`; version bumped to **0.2.0** for delivery (owner-authorized 2026-12-19). No site was promoted: five maps remain incomplete (G4F, AskAI, T3, Infinall, Arena) and all seven `liveChatVerified` flags remain false.
+Work on branch `muse/seven-site-agent-completion`; version bumped to **0.2** for delivery (owner-authorized 2026-12-19). No site was promoted: five maps remain incomplete (G4F, AskAI, T3, Infinall, Arena) and all seven `liveChatVerified` flags remain false.
 
-**Final counts (2026-12-20, post-0.2.0 integration):** build and typecheck pass; `npm test`: **1347 passed, 3 skipped, 0 failed** (1350 tests, 92040 expects, 92 files); `npm pack --dry-run` produced `maxrouter-0.2.0.tgz` (91 files); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
+**Final counts (2026-12-20, post-0.2 integration):** build and typecheck pass; `npm test`: **1348 passed, 3 skipped, 0 failed** (1351 tests, 92044 expects, 92 files); `npm pack --dry-run` produced `maxrouter-0.2.0.tgz` (91 files); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
 (Known lane count: the suite grew from 466 to 531 passing tests with 3 skipped at the lane-2B checkpoint; exact final totals for the whole round are on the line above.)
 
 - **Rename:** package/display/binaries/routes/MCP tools/tool-call marker renamed to MaxRouter with legacy aliases and dual-read config/profile migration, covered by `test/rename-maxrouter.test.mjs`. An npm registry lookup for `maxrouter` returned HTTP 404 on 2026-12-19 (unclaimed at check time); the package is **not published** and the name is not reserved. The GitHub repository rename is pending, so `github:ali-shortcuts/maxrouter` does not resolve yet.

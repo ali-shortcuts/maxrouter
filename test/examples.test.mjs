@@ -5,7 +5,7 @@ import { validateOptions, internalProtocolText } from "../src/browser/runtime.mj
 import { siteById, selectorMap } from "../src/browser/sites.mjs"
 import { parseSiteCookies } from "../src/browser/cookies.mjs"
 const root = new URL("../", import.meta.url)
-const read = (path) => readFileSync(new URL(path, root), "utf8")
+const read = (path) => readFileSync(new URL(path, root), "utf8").replace(/\r\n/g, "\n")
 
 test("browser config example uses only supported sites/options/selectors", () => {
   const config = JSON.parse(read("examples/browser.json"))
@@ -299,14 +299,14 @@ test("DSH adapter validates its provider list before constructing browser resour
 })
 
 
-test("v0.2.0 release metadata is aligned and latest G4F evidence stays fail-closed", () => {
+test("v0.2 release metadata is aligned and latest G4F evidence stays fail-closed", () => {
   const pkg = JSON.parse(read("package.json"))
   const lock = JSON.parse(read("package-lock.json"))
   expect(pkg.version).toBe("0.2.0")
   expect(lock.version).toBe(pkg.version)
   expect(lock.packages[""].version).toBe(pkg.version)
-  expect(read("README.md")).toContain("Current version: 0.2.0")
-  expect(read("CHANGELOG.md")).toContain("## [0.2.0] - 2026-12-19")
+  expect(read("README.md")).toContain("Current version: 0.2**")
+  expect(read("CHANGELOG.md")).toContain("## [0.2] - 2026-12-20")
 
   const readiness = read("docs/READINESS.md")
   expect(readiness).toContain("50481173035")

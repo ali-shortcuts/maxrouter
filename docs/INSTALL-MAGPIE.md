@@ -47,7 +47,7 @@ The following POSIX-shell commands use a permanent dedicated directory. Run from
 
 ```sh
 TARBALL="$PWD/maxrouter-0.2.0.tgz"
-INSTALL_ROOT="$HOME/.local/share/maxrouter-0.2.0"
+INSTALL_ROOT="$HOME/.local/share/maxrouter-0.2"
 mkdir -p "$INSTALL_ROOT"
 npm install --prefix "$INSTALL_ROOT" --omit=dev --ignore-scripts --no-audit --no-fund "$TARBALL"
 magpie plugin add "$INSTALL_ROOT/node_modules/maxrouter"

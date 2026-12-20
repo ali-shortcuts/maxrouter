@@ -4,9 +4,9 @@ Date: 2026-12-19. **This is an experimental build, not a completed seven-site in
 
 ## 2026-12-19 round — implementation hardening and probe results
 
-This round hardened mechanisms and re-probed the sites. **No site was promoted:** all seven `liveChatVerified` flags remain false, five maps remain incomplete (G4F, AskAI, T3, Infinall, Arena), and nothing below is installed-host or live-chat acceptance. The version is bumped to **0.2.0** for this delivery (owner-authorized 2026-12-19).
+This round hardened mechanisms and re-probed the sites. **No site was promoted:** all seven `liveChatVerified` flags remain false, five maps remain incomplete (G4F, AskAI, T3, Infinall, Arena), and nothing below is installed-host or live-chat acceptance. The version is bumped to **0.2** for this delivery (owner-authorized 2026-12-19).
 
-**Final counts (2026-12-20, post-0.2.0 integration):** build and typecheck pass; `npm test`: **1347 passed, 3 skipped, 0 failed** (1350 tests, 92040 expects, 92 files); `npm pack --dry-run` produced `maxrouter-0.2.0.tgz` (91 files); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
+**Final counts (2026-12-20, post-0.2 integration):** build and typecheck pass; `npm test`: **1348 passed, 3 skipped, 0 failed** (1351 tests, 92044 expects, 92 files); `npm pack --dry-run` produced `maxrouter-0.2.0.tgz` (91 files); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
 (Known lane count: the suite grew from 466 to 531 passing tests with 3 skipped at the lane-2B checkpoint; exact final totals for the whole round are on the line above.)
 
 ### MaxRouter rename status

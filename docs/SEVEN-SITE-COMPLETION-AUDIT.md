@@ -42,7 +42,7 @@ No dependency, version, origin, cookie-domain, anonymous-mode, API adapter or we
 
 ## Final status and offline doctor (historical checkpoint, superseded below)
 
-*Superseded as a current-state record by the 2026-12-19 round sections at the end of this audit: the package is now MaxRouter **0.2.0** (not published to npm; GitHub repository rename to `ali-shortcuts/maxrouter` is part of this delivery), MCP exposes six primary `maxrouter_*` tools plus `multiverse_*` aliases (not the four tools in the validation record below), and `doctor` additionally emits the per-site `SITE_SURFACES` `mappingReport`. The per-site classifications in the table remain accurate; the version/tool-count/package statements in this section and the validation/delivery records below describe that earlier checkpoint only.*
+*Superseded as a current-state record by the 2026-12-19 round sections at the end of this audit: the package is now MaxRouter **0.2** (not published to npm; GitHub repository rename to `ali-shortcuts/maxrouter` is part of this delivery), MCP exposes six primary `maxrouter_*` tools plus `multiverse_*` aliases (not the four tools in the validation record below), and `doctor` additionally emits the per-site `SITE_SURFACES` `mappingReport`. The per-site classifications in the table remain accurate; the version/tool-count/package statements in this section and the validation/delivery records below describe that earlier checkpoint only.*
 
 Doctor is an **offline configuration check**, not a browser access, installed-Chrome or live-chat test. The local run returned exit **1**, `ok:false`, version **6.0.1**, transport **browser-ui-only**; site options were valid and no explicit executable path was configured (`executableFound:null`). Null does not prove a browser is installed.
 
@@ -180,9 +180,9 @@ This owner-directed follow-up adds host integration coverage without promoting a
 
 ## 2026-12-19 round — hardening and probe audit
 
-Branch `muse/seven-site-agent-completion`, version bumped to **0.2.0** for delivery (owner-authorized 2026-12-19). **No site is promoted to full live acceptance**; all seven `liveChatVerified` flags remain false and G4F, AskAI, T3, Infinall and Arena still fail closed.
+Branch `muse/seven-site-agent-completion`, version bumped to **0.2** for delivery (owner-authorized 2026-12-19). **No site is promoted to full live acceptance**; all seven `liveChatVerified` flags remain false and G4F, AskAI, T3, Infinall and Arena still fail closed.
 
-**Final counts (2026-12-20, post-0.2.0 integration):** build and typecheck pass; `npm test`: **1347 passed, 3 skipped, 0 failed** (1350 tests, 92040 expects, 92 files); `npm pack --dry-run` produced `maxrouter-0.2.0.tgz` (91 files); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
+**Final counts (2026-12-20, post-0.2 integration):** build and typecheck pass; `npm test`: **1348 passed, 3 skipped, 0 failed** (1351 tests, 92044 expects, 92 files); `npm pack --dry-run` produced `maxrouter-0.2.0.tgz` (91 files); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
 (Known lane count: the suite grew from 466 to 531 passing tests with 3 skipped at the lane-2B checkpoint; exact round totals are on the line above.)
 
 ### Mechanism changes (fixture evidence only)

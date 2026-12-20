@@ -40,7 +40,7 @@
 // Integration points are documented at the bottom of this file.
 
 import { createHash } from "node:crypto"
-import { TOOL_CALL_OPEN, TOOL_CALL_CLOSE, LEGACY_TOOL_CALL_OPEN, LEGACY_TOOL_CALL_CLOSE, detectDriftedMarkerEnvelope } from "./tool-calls.mjs"
+import { TOOL_CALL_OPEN, TOOL_CALL_CLOSE, LEGACY_TOOL_CALL_OPEN, LEGACY_TOOL_CALL_CLOSE, detectDriftedMarkerEnvelope, trimEnvelopeBoundary } from "./tool-calls.mjs"
 
 export const GUARD_CODES = Object.freeze([
   "BROWSER_AGENT_GUARD_INVALID_INPUT",
@@ -684,6 +684,10 @@ function normalizeForClaims(text) {
     .replace(/\u200c/g, " ")                          // ZWNJ -> space
     .replace(/\u0640/g, "")                           // tatweel
     .replace(/\u00a0/g, " ")
+    // Collapse horizontal whitespace runs: claim patterns only need
+    // token separation, and unbounded tab runs make the sentence /
+    // clause split regexes backtrack polynomially on hostile text.
+    .replace(/[^\S\n]+/g, " ")
     .toLowerCase()
 }
 
@@ -837,7 +841,7 @@ const DRIFT_SHAPES = [
 export function detectMarkerDrift(text) {
   if (typeof text !== "string") throw guardError("answer text must be a string")
   const bounded = text.length > MAX_SCAN_CHARS ? text.slice(0, MAX_SCAN_CHARS) : text
-  const value = bounded.replace(/^[\s\ufeff\u200b\u2060]+|[\s\ufeff\u200b\u2060]+$/g, "")
+  const value = trimEnvelopeBoundary(bounded)
   const exactEnvelope = (value.startsWith(TOOL_CALL_OPEN) && value.endsWith(TOOL_CALL_CLOSE))
     || (value.startsWith(LEGACY_TOOL_CALL_OPEN) && value.endsWith(LEGACY_TOOL_CALL_CLOSE))
   // Shared bridge detection covers near/typo/padded/hyphenated/
@@ -928,7 +932,7 @@ export function observeAnswer(state, text, context = {}) {
     return repairDecision(next, decision, policy, context)
   }
 
-  const trimmed = text.replace(/^[\s\ufeff\u200b\u2060]+|[\s\ufeff\u200b\u2060]+$/g, "")
+  const trimmed = trimEnvelopeBoundary(text)
   const exactFamily = [[TOOL_CALL_OPEN, TOOL_CALL_CLOSE],
     [LEGACY_TOOL_CALL_OPEN, LEGACY_TOOL_CALL_CLOSE]]
     .find(([open, close]) => trimmed.startsWith(open) && trimmed.endsWith(close))

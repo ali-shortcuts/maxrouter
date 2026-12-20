@@ -4,7 +4,11 @@ All notable changes to this project are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2] - 2026-12-20
+
+Display version is two numbers (0.2, 0.3, …, 1.0) by owner decision;
+`package.json` keeps the internal semver form `0.2.0` only because
+npm tooling requires three parts. Tag and release title are `v0.2`.
 
 - Arena section routing/switching decision layers: Text/Code/
   Side-by-Side/Search taxonomy with explicit-only Auto/MaxRouter
@@ -32,12 +36,11 @@ All notable changes to this project are documented here, following
   reserved for a catalogue that never settles or cannot be proven
   complete.
 - Validation (2026-12-20): build and typecheck pass; `npm test`
-  1347 passed, 3 skipped, 0 failed (1350 tests, 92040 expects,
+  1348 passed, 3 skipped, 0 failed (1351 tests, 92044 expects,
   92 files); `npm pack --dry-run` 91 files; doctor `ok: false`,
   2/7 ready. Five sites still fail closed and all
   `liveChatVerified` flags remain false.
 
-## [0.2.0] - 2026-12-19
 
 - Rename the project from Multiverse Auth to **MaxRouter**: package name
   `maxrouter`, install string `github:ali-shortcuts/maxrouter`, Magpie

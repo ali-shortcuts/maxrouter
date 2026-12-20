@@ -1,6 +1,6 @@
 # MaxRouter — seven-site browser bridge for Magpie / OpenCode
 
-**Current version: 0.2.0** · Browser-only · No API keys · No direct-HTTP fallback
+**Current version: 0.2** · Browser-only · No API keys · No direct-HTTP fallback
 
 MaxRouter connects Magpie / OpenCode to seven AI chat websites through a
 **visible local browser window**. Every model list, message and answer goes
@@ -303,7 +303,7 @@ including async New Chat transitions, stalls, mid-sequence tab closure, model
 drift and CAPTCHA pause/resume. Fixture evidence is never presented as live
 acceptance. Known lane count from the 2026-12-19 round: the suite grew from
 466 to 531 passing tests with 3 skipped at the lane-2B checkpoint.
-**Final counts (2026-12-20, post-0.2.0 integration):** build and typecheck pass; `npm test`: **1347 passed, 3 skipped, 0 failed** (1350 tests, 92040 expects, 92 files); `npm pack --dry-run` produced `maxrouter-0.2.0.tgz` (91 files); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
+**Final counts (2026-12-20, post-0.2 integration):** build and typecheck pass; `npm test`: **1348 passed, 3 skipped, 0 failed** (1351 tests, 92044 expects, 92 files); `npm pack --dry-run` produced `maxrouter-0.2.0.tgz` (91 files); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
 Acceptance scripts: `npm run acceptance:opencode`
 (`scripts/opencode-acceptance.mjs`, real installed OpenCode against a
 scripted site-model double in a throwaway package copy — host contract only,

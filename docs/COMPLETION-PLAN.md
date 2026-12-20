@@ -254,9 +254,9 @@ Independent live execution result: run **48462454104**, job **148865963401** pas
 
 ## 2026-12-19 round — hardening, probes, and what remains open
 
-Work on branch `muse/seven-site-agent-completion`, version bumped to **0.2.0** for delivery (owner-authorized 2026-12-19). No site is promoted: all seven `liveChatVerified` flags remain false and the five incomplete maps (G4F, AskAI, T3, Infinall, Arena) still fail closed.
+Work on branch `muse/seven-site-agent-completion`, version bumped to **0.2** for delivery (owner-authorized 2026-12-19). No site is promoted: all seven `liveChatVerified` flags remain false and the five incomplete maps (G4F, AskAI, T3, Infinall, Arena) still fail closed.
 
-**Final counts (2026-12-20, post-0.2.0 integration):** build and typecheck pass; `npm test`: **1347 passed, 3 skipped, 0 failed** (1350 tests, 92040 expects, 92 files); `npm pack --dry-run` produced `maxrouter-0.2.0.tgz` (91 files); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
+**Final counts (2026-12-20, post-0.2 integration):** build and typecheck pass; `npm test`: **1348 passed, 3 skipped, 0 failed** (1351 tests, 92044 expects, 92 files); `npm pack --dry-run` produced `maxrouter-0.2.0.tgz` (91 files); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
 (Known lane count: 466 → 531 passing tests, 3 skipped, at the lane-2B checkpoint.)
 
 - [x] Tool-calling robustness: classify malformed site tool requests, at most two bounded repair rounds, precise failure codes (e.g. `BROWSER_TOOL_CALL_INVALID`, `BROWSER_TOOL_CALL_MULTIPLE`, `BROWSER_TOOL_CALL_TOO_LARGE`, `BROWSER_TOOL_SCHEMA_INVALID`); 128 KB argument and 96 KB schema bounds; nonce-framed untrusted tool results; the loop also runs through the local MCP tools. Sequential calls only; not native website function calling.
