@@ -32,13 +32,34 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
-      - uses: oven-sh/setup-bun@v2
+      # Bun comes from the exact-pinned devDependency (package.json), so
+      # npm ci installs the locked, integrity-checked binary; no separate
+      # unpinned setup-bun download.
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
       - run: npm test
       - run: node examples/smoke.mjs
       - name: only the browser driver and local MCP protocol SDK are runtime dependencies
         run: node -e "const assert=require('node:assert/strict'); assert.deepEqual(Object.keys(require('./package.json').dependencies||{}).sort(), ['@modelcontextprotocol/sdk', 'playwright-core'])"
+
+  dependency-audit:
+    name: dependency audit (runtime, high+ fails)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      # Lockfile-exact install without executing dependency scripts; the
+      # audit reads the locked tree. Runtime dependencies are what ships,
+      # so this gate omits dev and fails on high+ (audit M5). The PR-only
+      # dependency-review workflow additionally audits the full tree at
+      # moderate+; this job covers pushes too.
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: audit runtime dependencies (high and above fail)
+        run: npm audit --omit=dev --audit-level=high
 
   dsh-adapter-types:
     name: DSH adapter types (0.3.0-rc.4)
@@ -96,9 +117,16 @@ jobs:
           npm install "$GITHUB_WORKSPACE/$TARBALL" --silent
           node "$GITHUB_WORKSPACE/scripts/package-smoke.mjs" "$CONSUMER"
 
+  # Opt-in live-review jobs below are guarded to this repository under BOTH
+  # its pre-rename name (ali-shortcuts/opencode-multiverse-auth) and its
+  # MaxRouter name (ali-shortcuts/maxrouter), so they keep working before and
+  # after the GitHub repository rename. The MULTIVERSE_*_REVIEW opt-in env
+  # names (and MULTIVERSE_NEW_LIVE_FLOW / MULTIVERSE_DUCK_DIAGNOSTIC) are kept
+  # deliberately for compatibility: the scripts/review-*.mjs gates read those
+  # exact names; do not rename them for branding without updating every gate.
   public-review:
     name: public browser review (NOT chat acceptance)
-    if: github.repository == 'ali-shortcuts/opencode-multiverse-auth' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[public-ui-review]') || contains(github.event.head_commit.message, '[guest-chat-review]'))
+    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && (contains(github.event.head_commit.message, '[public-ui-review]') || contains(github.event.head_commit.message, '[guest-chat-review]'))
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -124,7 +152,7 @@ jobs:
 
   arena-surface-review:
     name: Arena public modes and model pickers (read-only)
-    if: github.repository == 'ali-shortcuts/opencode-multiverse-auth' && github.event_name == 'push' && contains(github.event.head_commit.message, '[arena-surface-review]')
+    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && contains(github.event.head_commit.message, '[arena-surface-review]')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -150,7 +178,7 @@ jobs:
 
   guest-dom-review:
     name: opted-in guest DOM research (NOT full acceptance)
-    if: github.repository == 'ali-shortcuts/opencode-multiverse-auth' && github.event_name == 'push' && contains(github.event.head_commit.message, '[guest-dom-review]')
+    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && contains(github.event.head_commit.message, '[guest-dom-review]')
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
@@ -175,7 +203,7 @@ jobs:
 
   gemma-bridge-review:
     name: opted-in Gemma two-turn runtime research
-    if: github.repository == 'ali-shortcuts/opencode-multiverse-auth' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[gemma-bridge-review]') || contains(github.event.head_commit.message, '[gemma-prepare-review]'))
+    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && (contains(github.event.head_commit.message, '[gemma-bridge-review]') || contains(github.event.head_commit.message, '[gemma-prepare-review]'))
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
@@ -200,7 +228,7 @@ jobs:
 
   gemma-second-model-review:
     name: opted-in independent Gemma second-model guest acceptance
-    if: github.repository == 'ali-shortcuts/opencode-multiverse-auth' && github.event_name == 'push' && contains(github.event.head_commit.message, '[gemma-second-model-review]')
+    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && contains(github.event.head_commit.message, '[gemma-second-model-review]')
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
@@ -225,7 +253,7 @@ jobs:
 
   duckai-ui-review:
     name: opted-in Duck.ai catalogue and idle-new-chat research
-    if: github.repository == 'ali-shortcuts/opencode-multiverse-auth' && github.event_name == 'push' && contains(github.event.head_commit.message, '[duckai-ui-review]')
+    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && contains(github.event.head_commit.message, '[duckai-ui-review]')
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
@@ -250,7 +278,7 @@ jobs:
 
   live-flow-review:
     name: opted-in new guest flow, no replay of uncertain turns
-    if: github.repository == 'ali-shortcuts/opencode-multiverse-auth' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[new-live-flow]') || contains(github.event.head_commit.message, '[prepare-flow-review]') || contains(github.event.head_commit.message, '[gemma-runtime-flow]'))
+    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && (contains(github.event.head_commit.message, '[new-live-flow]') || contains(github.event.head_commit.message, '[prepare-flow-review]') || contains(github.event.head_commit.message, '[gemma-runtime-flow]'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -275,7 +303,7 @@ jobs:
 
   access-gates-review:
     name: opted-in remaining public access gates
-    if: github.repository == 'ali-shortcuts/opencode-multiverse-auth' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[access-gates-review]') || contains(github.event.head_commit.message, '[arena-send-review]'))
+    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && (contains(github.event.head_commit.message, '[access-gates-review]') || contains(github.event.head_commit.message, '[arena-send-review]'))
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
@@ -300,7 +328,7 @@ jobs:
 
   duckai-diagnostic:
     name: opted-in Duck.ai model choice and passive browser diagnosis
-    if: github.repository == 'ali-shortcuts/opencode-multiverse-auth' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[duckai-diagnostic]') || contains(github.event.head_commit.message, '[duckai-diagnostic-prepare]'))
+    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && (contains(github.event.head_commit.message, '[duckai-diagnostic]') || contains(github.event.head_commit.message, '[duckai-diagnostic-prepare]'))
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
