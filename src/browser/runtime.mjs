@@ -152,8 +152,17 @@ export class BrowserRuntime {
   constructor(siteId, options = {}) {
     validateOptions(options)
     this.site = siteById(siteId)
+    // catalogueScope is Arena-only reviewed context (shape validated
+    // in options.mjs). Accepting it for another site would silently
+    // scope that site's identities by a mode/modality it never had.
+    if (options.catalogueScope !== undefined && this.site.id !== "arena")
+      throw new Error('INVALID_BROWSER_OPTIONS: catalogueScope is only valid for Arena and must be exactly {mode:"Chat", modality:"Text"|"Code"}')
     this.selectors = selectorMap(this.site, options.selectors)
-    this.options = Object.freeze({ ...options })
+    this.options = Object.freeze({
+      ...options,
+      ...(options.catalogueScope
+        ? { catalogueScope: Object.freeze({ ...options.catalogueScope }) } : {})
+    })
     const shared = this.shared = sharedState(siteId)
     shared.refs++
     this.contexts = shared.contexts
@@ -212,6 +221,26 @@ export class BrowserRuntime {
   pool(profile) {
     if (!this.pools.has(profile)) this.pools.set(profile, new ConversationPool({ maximum: this.options.maxConversations || 8, idleMs: this.options.conversationIdleMs || 1_200_000, sharedPage: this.reuseConnectedTab }))
     return this.pools.get(profile)
+  }
+  // Options for every discoverModels call site: the explicit Arena
+  // catalogue scope (when configured) travels as the discovery
+  // identity scope; other sites never receive one. Without a scope,
+  // Arena discovery refuses in discoverUIModels rather than minting
+  // unscoped identities that collide across modes/modalities.
+  discoveryOptions(extra = {}) {
+    return this.site.id === "arena" && this.options.catalogueScope
+      ? { ...extra, scope: { ...this.options.catalogueScope } }
+      : { ...extra }
+  }
+  // Whether connection confirmation must fail as mapping-required:
+  // an incomplete chat map, or Arena with a complete map but no
+  // explicit catalogue scope (discovery could not mint scoped
+  // identities, so confirmation must say so precisely instead of a
+  // generic not-ready). Production Arena has neither a complete map
+  // nor a scope and stays fail-closed either way.
+  mappingRequired() {
+    try { requireChatMapping(this.selectors) } catch { return true }
+    return this.site.id === "arena" && !this.options.catalogueScope
   }
 
   // ---- Catalogue cache + discovery honesty (WAVE3-1) ----
@@ -1036,11 +1065,8 @@ export class BrowserRuntime {
     // until a valid paste is accepted; Google and cookie-file paths must
     // never create a profile and launch a browser for a connection that
     // cannot confirm (Gaps G2, G4). No profile is created on this throw.
-    if (mode === "google" || mode === "cookies") {
-      try { requireChatMapping(this.selectors) } catch {
-        throw new Error("BROWSER_MAPPING_REQUIRED: this path cannot confirm a connection until a reviewed chat map is implemented; no browser was opened and no profile was created; see docs/BROWSER-MAPPING.md")
-      }
-    }
+    if ((mode === "google" || mode === "cookies") && this.mappingRequired())
+      throw new Error("BROWSER_MAPPING_REQUIRED: this path cannot confirm a connection until a reviewed chat map is implemented; no browser was opened and no profile was created; see docs/BROWSER-MAPPING.md")
     // Inline cookie paste (owner rule): when the host passes the pasted
     // export with the call, the whole export is validated BEFORE any
     // browser launch or profile creation. Invalid text throws here with
@@ -1059,8 +1085,7 @@ export class BrowserRuntime {
     return opening
   }
   async #authorizeCookiePaste() {
-    let mappingRequired = false
-    try { requireChatMapping(this.selectors) } catch { mappingRequired = true }
+    const mappingRequired = this.mappingRequired()
     const profile = newProfileId()
     let context, helper, attempted = false, finished = false
     const browserClosed = () => helper?.cancel()
@@ -1108,7 +1133,7 @@ export class BrowserRuntime {
             continue
           }
           try {
-            const models = await discoverModels(page, this.site, this.selectors)
+            const models = await discoverModels(page, this.site, this.selectors, this.discoveryOptions())
             this.cataloguePages.set(profile, page)
             this.cacheCatalogue(profile, models)
             return models.size
@@ -1153,8 +1178,7 @@ export class BrowserRuntime {
     // passed it here. The export was validated in authorize() before any
     // launch; this method applies it once into a fresh profile and runs
     // the same validate/observe logic as the helper path's validate().
-    let mappingRequired = false
-    try { requireChatMapping(this.selectors) } catch { mappingRequired = true }
+    const mappingRequired = this.mappingRequired()
     const profile = newProfileId()
     let context
     const cleanup = async () => {
@@ -1201,7 +1225,7 @@ export class BrowserRuntime {
           continue
         }
         try {
-          const models = await discoverModels(candidate, this.site, this.selectors)
+          const models = await discoverModels(candidate, this.site, this.selectors, this.discoveryOptions())
           this.cataloguePages.set(profile, candidate)
           this.cacheCatalogue(profile, models)
           return { type: "success", access: profile, refresh: `browser:${this.site.id}`, expires: credentialExpires(), method: "cookie-paste" }
@@ -1230,8 +1254,7 @@ export class BrowserRuntime {
   async #authorizeFresh(mode) {
     // A missing chat map must not prevent the owner from opening the site.
     // It still blocks confirmation: browser access is not a working chat bridge.
-    let mappingRequired = false
-    try { requireChatMapping(this.selectors) } catch { mappingRequired = true }
+    const mappingRequired = this.mappingRequired()
     const profile = newProfileId()
     let context
     try { context = await this.context(profile, { create: true }) }
@@ -1255,7 +1278,7 @@ export class BrowserRuntime {
           for (const candidate of context.pages()) {
             if (!isSitePage(this.site, candidate.url())) continue
             try {
-              const models = await discoverModels(candidate, this.site, this.selectors)
+              const models = await discoverModels(candidate, this.site, this.selectors, this.discoveryOptions())
               this.cataloguePages.set(profile, candidate)
               this.cacheCatalogue(profile, models)
               return models.size
@@ -1768,6 +1791,18 @@ export class BrowserRuntime {
     const anchor = this.connectedPages.get(profile) ?? null
     let page = this.cataloguePages.get(profile) ?? null
     if (page?.isClosed()) { page = null; this.cataloguePages.delete(profile) }
+    // A recorded 403/429 is a retained hard stop, scoped to exactly
+    // those two codes: discovery must not re-probe the site (no new
+    // tab, no navigation, no DOM read) until the owner explicitly
+    // reconnects. Other recorded failures (401/5xx/timeout) keep the
+    // explicit-refresh re-navigation path below.
+    const hardStop = (candidate) => {
+      if (!candidate || candidate.isClosed()) return null
+      const code = recordedNavigationFailure(candidate)
+      return code === "BROWSER_ACCESS_DENIED" || code === "BROWSER_RATE_LIMITED" ? code : null
+    }
+    const retainedStop = hardStop(anchor) ?? hardStop(page)
+    if (retainedStop) throw new Error(retainedStop)
     const entryOn = (candidate) => [...pool.entries.values()].some((entry) =>
       entry.page === candidate
       && (entry.answers > 0 || entry.busy || entry.awaitingToolCallId || entry.reservation))
@@ -1798,6 +1833,10 @@ export class BrowserRuntime {
         try { return new URL(candidate.url()).origin === new URL(this.site.url).origin }
         catch { return false }
       })()
+      // An on-site candidate carrying a retained 403/429 stop ends
+      // discovery here; opening a dedicated catalogue tab would be
+      // exactly the re-probe the stop forbids.
+      if (candidate && onSite && hardStop(candidate)) throw new Error(hardStop(candidate))
       if (candidate && onSite && !entryOn(candidate)
         && !recordedNavigationFailure(candidate)
         && !await hasAnswers(candidate)) {
@@ -1832,14 +1871,18 @@ export class BrowserRuntime {
       try { return new URL(page.url()).origin === new URL(this.site.url).origin }
       catch { return false }
     }
-    // Explicit discovery may re-navigate the plugin-owned catalogue
-    // page once after a recorded 403/429, or home when it holds a
-    // conversation with no picker; never the anchor, never New Chat.
+    // A recorded 403/429 on the catalogue page is a retained stop,
+    // cleared only by an explicit reconnect: discovery throws it
+    // instead of re-navigating. Explicit discovery may still
+    // re-navigate the plugin-owned catalogue page once after a
+    // recorded 401/5xx/timeout, or home when it holds a conversation
+    // with no picker; never the anchor, never New Chat.
+    if (hardStop(page)) throw new Error(hardStop(page))
     if (!onSite() || recordedNavigationFailure(page))
       await navigateSite(page, this.site)
     signal?.throwIfAborted()
     try {
-      return await discoverModels(page, this.site, this.selectors, { signal })
+      return await discoverModels(page, this.site, this.selectors, this.discoveryOptions({ signal }))
     } catch (error) {
       if (!String(error?.message || "").startsWith("BROWSER_LAYOUT_CHANGED")) throw error
       if (page === anchor || entryOn(page))
@@ -1852,7 +1895,7 @@ export class BrowserRuntime {
       await waitForIdle(page, this.selectors.busy, { signal }).catch(() => {})
       signal?.throwIfAborted()
       await navigateSite(page, this.site)
-      return discoverModels(page, this.site, this.selectors, { signal })
+      return discoverModels(page, this.site, this.selectors, this.discoveryOptions({ signal }))
     }
   }
   async chat(profile, request, signal) { return (await this.chatTurn(profile, request, signal)).text }
@@ -2814,7 +2857,7 @@ export class BrowserRuntime {
             this.invalidateCatalogues(profile)
             browserStage = holder.stage = "conversation-catalogue"
             const models = this.cacheCatalogue(profile,
-              await discoverModels(page, this.site, this.selectors, { signal }))
+              await discoverModels(page, this.site, this.selectors, this.discoveryOptions({ signal })))
             model = this.resolveCatalogueModel(models, identity.model)
             if (!model) throw new Error("BROWSER_MODEL_UNAVAILABLE: refresh the model list")
             model = { ...model, labelUnique: [...models.values()].filter((m) => m.name === model.name).length === 1 }

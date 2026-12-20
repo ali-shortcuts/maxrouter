@@ -4,7 +4,7 @@
 // validateTurnMode after merging, where cross-field rules live.
 import { normalizeToolOptIns } from "./model-tests.mjs"
 
-const ALLOWED_OPTIONS = new Set(["selectors", "channel", "executablePath", "timeoutMs", "maxConversations", "conversationIdleMs", "captchaWaitMs", "toolOptIns"])
+const ALLOWED_OPTIONS = new Set(["selectors", "channel", "executablePath", "timeoutMs", "maxConversations", "conversationIdleMs", "captchaWaitMs", "toolOptIns", "catalogueScope"])
 export function validateOptions(options) {
   if (!options || typeof options !== "object" || Array.isArray(options)) throw new Error("INVALID_BROWSER_OPTIONS")
   if (options.selectors !== undefined && (!options.selectors || typeof options.selectors !== "object" || Array.isArray(options.selectors))) throw new Error("INVALID_SELECTORS")
@@ -13,6 +13,21 @@ export function validateOptions(options) {
   if (options.executablePath !== undefined && (typeof options.executablePath !== "string" || !options.executablePath)) throw new Error("INVALID_BROWSER_EXECUTABLE")
   for (const [key, min, max] of [["timeoutMs", 1000, 600_000], ["maxConversations", 1, 16], ["conversationIdleMs", 60_000, 86_400_000], ["captchaWaitMs", 1000, 900_000]]) {
     if (options[key] !== undefined && (!Number.isInteger(options[key]) || options[key] < min || options[key] > max)) throw new Error("INVALID_BROWSER_OPTIONS")
+  }
+  // Explicit Arena catalogue scope: model identity is scoped by mode
+  // and modality, and that scope is reviewed caller context, never
+  // guessed from page text. Only the exact Chat/Text and Chat/Code
+  // shapes are accepted; anything else (extra/missing keys, another
+  // mode or modality, a non-object) fails closed. Site applicability
+  // (Arena only) is enforced by the runtime constructor, which knows
+  // the site; this shared validator only fixes the shape.
+  if (options.catalogueScope !== undefined) {
+    const scope = options.catalogueScope
+    const keys = scope && typeof scope === "object" && !Array.isArray(scope)
+      ? Object.keys(scope).sort() : []
+    if (keys.length !== 2 || keys[0] !== "modality" || keys[1] !== "mode"
+      || scope.mode !== "Chat" || !["Text", "Code"].includes(scope.modality))
+      throw new Error('INVALID_BROWSER_OPTIONS: catalogueScope must be exactly {mode:"Chat", modality:"Text"|"Code"}')
   }
   // Owner tool opt-ins (model-tests.mjs): exact scoped identity, exact
   // acknowledgement, bounded expiry. Malformed config fails closed

@@ -233,7 +233,7 @@ test("model discovery never navigates away a user's non-site tab", async () => {
   } finally { await runtime.dispose() }
 })
 
-test("explicit model discovery re-navigates a catalogue page poisoned by an earlier 403", async () => {
+test("explicit model discovery retains a catalogue page 403 stop, but re-navigates after a 5xx", async () => {
   const { navigateSite } = await import("../../src/browser/navigation.mjs")
   const runtime = new BrowserRuntime("g4f", { selectors: { assistant: ".a" } })
   const profile = "11111111-1111-4111-8111-111111111111"
@@ -260,10 +260,19 @@ test("explicit model discovery re-navigates a catalogue page poisoned by an earl
   try {
     await expect(navigateSite(page, runtime.site)).rejects.toThrow("BROWSER_ACCESS_DENIED")
     runtime.cataloguePages.set(profile, page)
-    status = 200 // site recovered; explicit discovery must not fail forever
+    status = 200 // site recovered, but a 403 is a retained stop:
+    // discovery must not re-probe it; only explicit reconnect clears it.
+    await expect(runtime.models(profile)).rejects.toThrow("BROWSER_ACCESS_DENIED")
+    await expect(runtime.models(profile)).rejects.toThrow("BROWSER_ACCESS_DENIED")
+    expect(navigations).toBe(1)
+    // A recorded 5xx is not a hard stop: explicit discovery still
+    // re-navigates the catalogue page once and recovers.
+    status = 500
+    await expect(navigateSite(page, runtime.site)).rejects.toThrow("BROWSER_SITE_UNAVAILABLE")
+    status = 200
     const models = await runtime.models(profile)
     expect(models.size).toBe(1)
-    expect(navigations).toBe(2)
+    expect(navigations).toBe(3)
   } finally { await runtime.dispose() }
 })
 

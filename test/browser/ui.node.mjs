@@ -2370,7 +2370,8 @@ for (const siteId of ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", 
   test(`${siteId}: synthetic browser confirmation, model refresh and exact two-turn runtime flow`, async () => {
     const targetSite = siteById(siteId)
     const { context, submissions } = await fixture({}, targetSite)
-    const runtime = new BrowserRuntime(siteId, { selectors, timeoutMs: 3000 })
+    const runtime = new BrowserRuntime(siteId, { selectors, timeoutMs: 3000,
+      ...(siteId === "arena" ? { catalogueScope: { mode: "Chat", modality: "Text" } } : {}) })
     runtime.context = async () => context
     try {
       const flow = await runtime.authorize("browser")
@@ -2400,6 +2401,25 @@ for (const siteId of ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", 
     } finally { await runtime.dispose(); await context.close() }
   })
 }
+
+test("arena: synthetic selectors without explicit catalogue scope fail confirmation as BROWSER_MAPPING_REQUIRED, zero submissions", async () => {
+  // Complete selectors alone do not scope Arena identities: without an
+  // explicit {mode, modality} catalogueScope, confirmation must refuse
+  // precisely (409 BROWSER_MAPPING_REQUIRED) instead of discovering
+  // unscoped models or reporting a generic not-ready. Nothing is sent.
+  const { context, submissions } = await fixture({}, siteById("arena"))
+  const runtime = new BrowserRuntime("arena", { selectors, timeoutMs: 3000 })
+  runtime.context = async () => context
+  try {
+    const flow = await runtime.authorize("browser")
+    const origin = new URL(flow.url).origin
+    const response = await fetch(flow.url, { method: "POST", headers: { origin } })
+    assert.equal(response.status, 409)
+    assert.match(await response.text(), /BROWSER_MAPPING_REQUIRED/)
+    assert.equal(submissions.length, 0)
+    assert.equal(runtime.catalogues.size, 0)
+  } finally { await runtime.dispose(); await context.close() }
+})
 
 test("generation observation snapshots transient Stop without waiting on a vanished visible locator", async () => {
   const { hasActiveGeneration } = await import("../../src/browser/ui.mjs")
@@ -2640,7 +2660,7 @@ test("uncertain agent turn cannot be resent by changing host ID or UI model and 
   try {
     const models = [...(await runtime.models(profile)).keys()]
     const messages = [{ role: "user", content: "one uncertain fixture turn" }]
-    await assert.rejects(runtime.chatTurn(profile, { model: models[0], messages }, undefined, { key: "original-host-id", agent }), /BROWSER_TURN_UNCERTAIN/)
+    await assert.rejects(runtime.chatTurn(profile, { model: models[0], messages }, undefined, { key: "original-host-id", agent }), /BROWSER_RESPONSE_TIMEOUT: answer element landed but generation still busy/)
     assert.equal(submissions.length, 1)
     assert.equal(context.pages().length, 2) // anchor/catalogue plus quarantined uncertain conversation tab
     for (const model of models) {
@@ -3200,7 +3220,7 @@ for (const lateRender of ["text", "duplicate", "busy", "error", "done"]) {
       const first = await runtime.chatTurn(profile, { model, messages })
       const page = runtime.pool(profile).entries.get(first.conversationId).page
       const locate = page.locator.bind(page)
-      let priorReads = 0, injected = false
+      let injected = false
       page.locator = (selector, ...args) => {
         const raw = locate(selector, ...args)
         if (selector !== selectors.assistant) return raw
@@ -3211,9 +3231,10 @@ for (const lateRender of ["text", "duplicate", "busy", "error", "done"]) {
             if (index !== 0) return answer
             return { innerText: async (...args) => {
               const value = await answer.innerText(...args)
-              // Follow-up validation, pre-Send validation, then the final
-              // history validation. Inject only at that third observation.
-              if (++priorReads === 3) {
+              // Inject only once the second answer exists, so the late
+              // render lands during final history validation, never
+              // pre-dispatch.
+              if (!injected && await answers.count() > 1) {
                 injected = true
                 await page.evaluate((kind) => {
                   const current = document.querySelectorAll('.answer')[1]
@@ -4738,15 +4759,35 @@ test("proven not-dispatched click recovers once via Enter, exactly one dispatch"
   const { context, page, submissions } = await fixture({ customPicker: true, generationMs: 300, sendNoop: true })
   try {
     await freshChat(page, site, customSelectors)
+    // Disable Send at the resolved Send locator's first real click
+    // instant (not beforeSubmit, whose re-proof now waits for Send to
+    // re-enable): the click provably never delivers, then Send
+    // re-enables for the bounded not-dispatched proof and Enter.
+    const locate = page.locator.bind(page)
+    let sendDisabled = false
+    page.locator = (selector, ...args) => {
+      const raw = locate(selector, ...args)
+      if (typeof selector !== "string" || !selector.includes("data-multiverse-send")) return raw
+      return new Proxy(raw, {
+        get(target, property) {
+          if (property === "click") return async (options) => {
+            if (!sendDisabled && !options?.trial) {
+              sendDisabled = true
+              await page.evaluate(() => {
+                const send = document.getElementById("send")
+                send.disabled = true
+                setTimeout(() => { send.disabled = false }, 5500)
+              })
+            }
+            return target.click(options)
+          }
+          const value = Reflect.get(target, property, target)
+          return typeof value === "function" ? value.bind(target) : value
+        }
+      })
+    }
     const text = await sendChat(page, site, customSelectors, {
-      prompt: "hi", timeoutMs: 20_000,
-      beforeSubmit: async () => {
-        await page.evaluate(() => {
-          const send = document.getElementById("send")
-          send.disabled = true
-          setTimeout(() => { send.disabled = false }, 5500)
-        })
-      }
+      prompt: "hi", timeoutMs: 20_000
     })
     assert.equal(text, "OK")
     assert.equal(submissions.length, 1, "exactly one dispatch via Enter")
