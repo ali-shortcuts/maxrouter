@@ -2,6 +2,7 @@ import { test, expect } from "bun:test"
 import { mkdtemp, readFile, writeFile, readdir, utimes } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { pathToFileURL, fileURLToPath } from "node:url"
 import {
   CheckpointStore, buildCheckpoint, validateCheckpoint, verifyResume,
   checkpointIntegrity, historyHashOf
@@ -370,7 +371,7 @@ test("a held cross-process lock fails closed; a stale lock is reclaimed", async 
 test("two processes updating one checkpoint lose no writes", async () => {
   const { root, store } = await tempStore()
   const created = await store.create(baseInput())
-  const modulePath = new URL("../../src/browser/checkpoint.mjs", import.meta.url).pathname
+  const modulePath = pathToFileURL(fileURLToPath(new URL("../../src/browser/checkpoint.mjs", import.meta.url))).href
   const script = join(root, "writer.mjs")
   await writeFile(script, `
     import { CheckpointStore } from ${JSON.stringify(modulePath)}

@@ -70,9 +70,9 @@ test("new and legacy CLI entry points both print MaxRouter help", () => {
 test("config dir: new default, legacy dual-read merge, env aliases pinned", async () => {
   expect(configDir({}, "/home/u")).toBe(join("/home/u", ".config", "maxrouter"))
   expect(legacyConfigDir({}, "/home/u")).toBe(join("/home/u", ".config", "opencode-multiverse-auth"))
-  expect(configDir({ MULTIVERSE_CONFIG_DIR: "/pinned" }, "/home/u")).toBe(resolve("/pinned"))
+  expect(configDir({ MULTIVERSE_CONFIG_DIR: "/pinned" }, "/home/u")).toBe("/pinned")
   expect(legacyConfigDir({ MULTIVERSE_CONFIG_DIR: "/pinned" }, "/home/u")).toBeNull()
-  expect(configDir({ MAXROUTER_CONFIG_DIR: "/new", MULTIVERSE_CONFIG_DIR: "/old" }, "/home/u")).toBe(resolve("/new"))
+  expect(configDir({ MAXROUTER_CONFIG_DIR: "/new", MULTIVERSE_CONFIG_DIR: "/old" }, "/home/u")).toBe("/new")
 
   await withHome(async (home) => {
     const legacy = join(home, ".config", "opencode-multiverse-auth")

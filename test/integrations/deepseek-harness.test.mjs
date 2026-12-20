@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { browserChatRequest, createDiscoveryCoalescer, failureDescriptor, listedModelInfos, modelGateError, modelInfosFromCatalog, providerName, resultChunks, resultKind, resolvedModelFromCatalog, siteForProvider, unsupportedControls, unsupportedControlsMessage, validateProviderRoutes } from "../../integrations/deepseek-harness/bridge.ts"
 
-const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8")
+const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8").replace(/\r\n/g, "\n")
 
 const base = {
   provider: "multiverse-gemma",
