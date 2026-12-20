@@ -407,7 +407,7 @@ test("state evidence marks unobserved states unknown instead of claiming every s
   // Login-gated / challenge-blocked sites never observed a chat lifecycle.
   expect(SITE_SURFACES.askai.stateEvidence).toMatchObject({ login: "observed", generating: "unknown", done: "unknown" })
   expect(SITE_SURFACES.infinall.stateEvidence).toMatchObject({ login: "observed", generating: "unknown", done: "unknown" })
-  expect(SITE_SURFACES.arena.stateEvidence).toMatchObject({ challenge: "observed", generating: "unknown", done: "unknown" })
+  expect(SITE_SURFACES.arena.stateEvidence).toMatchObject({ challenge: "observed", generating: "observed", done: "observed", error: "unknown" })
   expect(SITE_SURFACES["t3-chat"].stateEvidence).toMatchObject({ challenge: "observed", error: "observed", done: "unknown" })
   expect(SITE_SURFACES.g4f.stateEvidence.error).toBe("observed")
   // Mapped guest sites: completion observed, challenge never observed.
@@ -470,11 +470,11 @@ test("arena MaxRouter is a scoped picker router label, not a mode or this plugin
   const arena = SITE_SURFACES.arena
   expect(arena.modes.map((mode) => mode.name)).not.toContain("MaxRouter")
   expect(arena.modes.map((mode) => mode.name)).not.toContain("Max")
-  const router = arena.picker.routerLabels.find((entry) => entry.label === "MaxRouter")
+  const router = arena.picker.routerLabels.find((entry) => entry.label === "Max Router")
   expect(router).toBeDefined()
-  expect(router.scope).toContain("Arena Model menu")
+  expect(router.scope).toContain("Arena Text Models")
   expect(router.scope).toContain("not a mode")
-  expect(router.selectable).toContain("unknown")
+  expect(router.selectable).toContain("selected observed signed-in")
 })
 
 test("incomplete sites carry exact enabling-evidence checklists; mapped sites need none", () => {
@@ -493,7 +493,7 @@ test("incomplete sites carry exact enabling-evidence checklists; mapped sites ne
   expect(checklist("infinall")).toContain("visibly rendered")
   expect(checklist("arena")).toContain("signed-in")
   expect(checklist("arena")).toContain("Side-by-Side")
-  expect(checklist("arena")).toContain("MaxRouter")
+  expect(checklist("arena")).toContain("Max Router")
   expect(SITE_SURFACES.duckai.enablingEvidence).toEqual([])
   expect(SITE_SURFACES.gemma.enablingEvidence).toEqual([])
 })

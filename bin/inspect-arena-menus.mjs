@@ -16,7 +16,7 @@ import { hasVisibleChallenge, observeAuthenticatedSession } from "../src/browser
 export const ARENA_VIEWS = Object.freeze({
   home: "/",
   direct: "/direct",
-  text: "/text/direct",
+  text: "/text",
   side: "/side-by-side",
   agent: "/agent",
   code: "/code",
@@ -309,11 +309,16 @@ export function arenaMenuMetadata(containers) {
   }
   return containersOut
 }
+// Signed-in Text was observed at /text (2026-12-20); the anonymous
+// capture used /text/direct. Both classify as the Text view for
+// inspector inventory only — aliasing proves no dispatch equivalence.
+export const ARENA_VIEW_ALIASES = Object.freeze({ "/text/direct": "text" })
 export function arenaViewForUrl(url) {
   let pathname
   try { pathname = new URL(url).pathname } catch { return "other" }
   const normalized = pathname.replace(/\/+$/, "") || "/"
-  return Object.entries(ARENA_VIEWS).find(([, path]) => path === normalized)?.[0] ?? "other"
+  return ARENA_VIEW_ALIASES[normalized]
+    ?? Object.entries(ARENA_VIEWS).find(([, path]) => path === normalized)?.[0] ?? "other"
 }
 
 const ARENA_OPTION_ROLES = new Set(["option", "menuitem", "menuitemradio", "radio", "button"])
@@ -745,7 +750,7 @@ export function arenaModelInventory(snapshots, options = {}) {
   const maxRouterRows = []
   for (const [view, result] of Object.entries(byView)) {
     for (const picker of result.modelPickers) for (const option of picker.options) {
-      if (/^maxrouter(?:\s*\(router\))?$/i.test(option.label.trim()))
+      if (/^max[\s_-]?router(?:\s*\(router\))?$/i.test(option.label.trim()))
         maxRouterRows.push({ view, ...option })
     }
   }

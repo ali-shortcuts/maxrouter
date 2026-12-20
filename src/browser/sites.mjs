@@ -639,7 +639,7 @@ export function classifyArenaPickerLabel(label) {
 export const ARENA_SIDE_BY_SIDE = Object.freeze({
   name: "Side-by-Side", kind: "comparison-surface",
   status: "unmapped-fail-closed", chatMapped: false, agentCandidate: false,
-  pickerEvidence: "one shared Model trigger with 22 labels in the anonymous capture (2026-12-19); two independent pickers/slots unproven",
+  pickerEvidence: "anonymous capture showed one shared Model trigger (2026-12-19); signed-in cloud session 2026-12-20 entered side-by-side via @ adding up to 2 models; per-slot picker/attribution selectors unproven",
   attribution: Object.freeze({
     slots: Object.freeze(["slot-a", "slot-b"]),
     mergeAnswers: false, answerIdentity: "per-slot",
@@ -764,7 +764,8 @@ export const ARENA_CANDIDATE_EVIDENCE = Object.freeze([
   "modelSelectionProof",
   "composerSendNewChatStructure",
   "completedReplyStructure",
-  "multiTurnCounting",
+  "multiTurnCounting", "followUpTurnCounting",
+  "termsGateObserved", "busyStopLifecycle",
   "errorBehaviourObserved"
 ])
 const ARENA_SKELETON_SELECTORS = Object.freeze([
@@ -847,6 +848,38 @@ export function evaluateArenaCandidateMapping(key, submission = {}) {
       : "collect the missing signed-in evidence on the owner machine; dispatch stays fail-closed"
   })
 }
+// Signed-in structural evidence from Muse's cloud browser on
+// 2026-12-20 (separate from the plugin profile and NOT the owner
+// machine). It proves the signed-in lifecycle shape exists — picker
+// search/filters, exact spaced "Max Router" selected, @ side-by-side
+// entry, /text, first-send Terms dialog, Generating.../Stop, exact
+// completed + follow-up replies, Like/Dislike/Copy and Ask followup —
+// but supplies no DOM selectors. It therefore changes no selector,
+// enables no dispatch, and never substitutes for owner-machine
+// inspector evidence. Model counts/labels are one dynamic snapshot.
+export const ARENA_SIGNED_IN_EVIDENCE = Object.freeze({
+  date: "2026-12-20", source: "signed-in-cloud-browser", ownerMachine: false,
+  chatMapped: false, dispatch: "fail-closed", liveChatVerified: false,
+  modes: Object.freeze(["Chat", "Agent"]),
+  modalities: Object.freeze(["Auto", "Text", "Code", "Web Search", "Image", "Video"]),
+  picker: Object.freeze({
+    search: true, filters: Object.freeze(["Text", "Code", "Image", "Search"]),
+    textModelsDynamic: true, textModelCountObserved: 20,
+    routerLabel: Object.freeze({ label: "Max Router", selectedObserved: true,
+      kind: "router", orchestratorChosen: true, backendModelClaim: false }),
+    namedLabelSelectedObserved: "gemini-3.8-flash-high"
+  }),
+  sideBySide: Object.freeze({ entry: "@", maxModels: 2, attributionMapped: false,
+    voteRequirement: "unknown" }),
+  lifecycle: Object.freeze({
+    textPath: "/text", termsDialogOnFirstSend: true,
+    busyText: "Generating...", stopControl: true,
+    completedReply: true, followUpReply: true,
+    answerActions: Object.freeze(["Like", "Dislike", "Copy"]),
+    followUpComposer: "Ask followup"
+  }),
+  selectorEvidence: "none: structural labels/states only; owner-machine inspector must capture roles/attributes/counts before any selector is pinned"
+})
 export const SITE_SURFACES = Object.freeze({
   duckai: Object.freeze({
     states: TURN_STATES,
@@ -1018,7 +1051,7 @@ export const SITE_SURFACES = Object.freeze({
   }),
   arena: Object.freeze({
     states: TURN_STATES,
-    stateEvidence: stateEvidence(["challenge"]),
+    stateEvidence: stateEvidence(["empty", "typing", "generating", "done", "challenge", "login"]),
     auth: authFacts("arena", "anonymous-menus-only-unmapped"),
     // Names verbatim from docs/ARENA-PUBLIC-CATALOGUE.md (anonymous
     // read-only review, 2026-12-19): Mode choices Chat/Agent,
@@ -1059,13 +1092,15 @@ export const SITE_SURFACES = Object.freeze({
     taxonomy: ARENA_SURFACE_TAXONOMY,
     candidateSkeletons: ARENA_CANDIDATE_SKELETONS,
     sideBySide: ARENA_SIDE_BY_SIDE,
+    signedInEvidence: ARENA_SIGNED_IN_EVIDENCE,
     controls: controls([], "menu"),
     picker: pickerFacts({
-      mechanism: "unmapped: anonymous Model menu observed 2026-12-19 (22 labels on Direct/Text Direct/Side-by-Side with one shared trigger on Side-by-Side, 19 on Code) but no reviewed production selector or signed-in selection proof",
+      search: "observed signed-in 2026-12-20 with Text/Code/Image/Search filters; selector unmapped",
+      mechanism: "unmapped selectors: signed-in cloud picker observed 2026-12-20 with search and Text/Code/Image/Search filters; Text Models dynamic (exact Max Router selected plus 19 specific labels in that snapshot), but no DOM selector/role/attribute evidence and no owner-machine capture",
       routerLabels: Object.freeze([Object.freeze({
-        label: "MaxRouter", kind: "router", orchestratorChosen: true,
-        scope: "Arena Model menu label (first of the 22-label Direct/Text Direct/Side-by-Side snapshot and the 19-label Code snapshot, 2026-12-19); a router label scoped to that picker, not a mode and not this plugin",
-        selectable: "unknown for a signed-in account; listed as a visible label only, never advertised as selectable until selection is proven signed-in"
+        label: "Max Router", kind: "router", orchestratorChosen: true,
+        scope: "Arena Text Models label, exact spaced spelling selected in signed-in cloud session 2026-12-20 (anonymous snapshots spelled it MaxRouter); a router label scoped to that picker, not a mode and not this plugin",
+        selectable: "selected observed signed-in in cloud browser 2026-12-20; still not advertised from the plugin until owner-machine picker selectors are captured and reviewed"
       }), Object.freeze({
         label: "*-max", pattern: "-max suffix", kind: "router", orchestratorChosen: true,
         scope: "any Arena Model menu label ending in a -max suffix is an orchestrator-chosen router-tier label scoped to that picker, not a named backend model, mode or modality",
@@ -1077,10 +1112,15 @@ export const SITE_SURFACES = Object.freeze({
       "per-candidate capture for Chat+Text and Chat+Code: mode/modality/model trigger presence and enabled state, picker option counts with disabled/checked semantics",
       "composer, send, newChat, assistant, done/completion and error structure from one completed non-sensitive reply per candidate surface, plus multi-turn counting",
       "Side-by-Side signed-in capture: one-vs-two pickers, per-slot assistant attribution and the vote requirement (required or not, and whether a next turn is blocked until a human votes) before any Side-by-Side claim; unknown vote requirement fails closed and the driver never votes automatically (anonymous capture showed one shared Model trigger)",
-      "MaxRouter/-max selection proof scoped to the Arena picker (trigger label change after selecting the label) before either is listed as a selectable router row; Agent/Auto stay orchestrator-chosen",
+      "Max Router/-max selection proof scoped to the Arena picker (trigger label change after selecting the label) before either is listed as a selectable router row; Agent/Auto stay orchestrator-chosen",
       "reviewed map change only after the above; anonymous menu labels alone never enable chat"
     ]),
-    driverEdges: checklist([])
+    driverEdges: checklist([
+      "first send may present a Terms dialog (signed-in cloud, 2026-12-20): a human terms choice, never auto-accepted by the driver; dispatch must pause/fail closed until the owner accepts in the visible browser",
+      "busy shape observed signed-in: Generating... text with a Stop control; completion showed Like/Dislike/Copy actions and an Ask followup composer — labels only, no selector pinned until inspector captures roles/counts",
+      "side-by-side entry observed via @ adding up to 2 models; per-slot attribution and vote requirement remain unmapped, so comparison answers still fail closed",
+      "Text modality path observed as /text signed-in; legacy anonymous /text/direct is retained only as an inspector alias, never assumed equivalent for dispatch"
+    ])
   })
 })
 // Per-site/mode completeness report for the doctor and diagnostics.

@@ -166,7 +166,7 @@ test("Arena inspector commands allow only fixed first-party views and read-only 
   for (const command of ["view https://evil.test", "view arbitrary", "send", "click model", "31", "-1"]) {
     expect(arenaInspectionCommand(command)).toBeNull()
   }
-  expect(ARENA_VIEWS).toMatchObject({ direct: "/direct", text: "/text/direct", side: "/side-by-side", agent: "/agent", code: "/code" })
+  expect(ARENA_VIEWS).toMatchObject({ direct: "/direct", text: "/text", side: "/side-by-side", agent: "/agent", code: "/code" })
 })
 
 test("Arena local inspector is manual-only and does not automate login, selection or submission", async () => {

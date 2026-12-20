@@ -14,8 +14,22 @@ in [../AGENTS.md](../AGENTS.md) governs every step below.
   closed (for example `BROWSER_MAPPING_REQUIRED`) until a reviewed map and
   the evidence below exist. Writing or following the capture phase of this
   runbook does not promote Arena.
-- Recorded evidence is limited to anonymous public-UI menu snapshots on
-  2026-12-19: Mode **Chat** and **Agent**; modalities **Text, Code, Auto,
+- Signed-in structural evidence was obtained 2026-12-20 in Muse's cloud
+  browser (separate from the plugin profile, not the owner machine):
+  Mode Chat/Agent; Modality Auto/Text/Code/Web Search/Image/Video;
+  picker search with Text/Code/Image/Search filters; Text Models dynamic
+  with exact spaced `Max Router` selected plus 19 specific labels in that
+  snapshot (never bake the list); side-by-side via `@` adding up to 2
+  models; Text at `/text`; a selected named label completed one reply
+  and a follow-up after a first-send Terms dialog, with
+  `Generating...`/Stop busy shape and Like/Dislike/Copy + Ask followup
+  completion shape. This is label/state evidence only — no DOM
+  selectors — so Arena remains unmapped/fail-closed until the
+  owner-machine inspector capture below supplies roles, attributes and
+  counts. Terms acceptance is always the owner's visible choice, never
+  automated.
+- Earlier recorded evidence also includes anonymous public-UI menu
+  snapshots on 2026-12-19: Mode **Chat** and **Agent**; modalities **Text, Code, Auto,
   Image, Web Search and Video**; 22 visible model labels on Text Direct and
   Side-by-Side and 19 on Code in the latest focused snapshot, with one
   shared Model trigger on Side-by-Side in that anonymous layout. An earlier
