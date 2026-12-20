@@ -6,9 +6,9 @@ import { BrowserRuntime } from "../../src/browser/runtime.mjs"
 // Minimal stateful page mock: enough locator surface for sendChat/selectModel
 // without a real browser. No website traffic.
 const SELECTORS = { composer: "#c", send: "#s", newChat: "#n", assistant: ".a", busy: "#busy", done: ".done", error: ".err" }
-function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill = false, clearOnSend = false, errorUntilMs = 0, busyUntilMs = 0, duplicateUntilMs = 0, sendEnableDelayMs = 0, challengeBeforeSend = false, challengeUntilMs = 0, challengeClearAfterMs = 0 } = {}) {
+function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill = false, clearOnSend = false, errorUntilMs = 0, busyUntilMs = 0, duplicateUntilMs = 0, sendEnableDelayMs = 0, challengeBeforeSend = false, challengeUntilMs = 0, challengeClearAfterMs = 0, initialComposer = "", sendClickError = null, enterSubmits = false } = {}) {
   const startedAt = Date.now()
-  const state = { composerValue: "", answers: [], sent: 0, submitted: 0, filledAt: 0, sentAt: 0 }
+  const state = { composerValue: initialComposer, answers: [], sent: 0, submitted: 0, filledAt: 0, sentAt: 0, enterPresses: 0 }
   const control = (extra = {}) => {
     const locator = {
       filter: () => locator,
@@ -16,6 +16,7 @@ function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill
       isEditable: async () => true,
       isEnabled: async () => true,
       click: async () => {},
+      focus: async () => {},
       getAttribute: async () => null,
       innerText: async () => "",
       evaluate: async (fn) => fn({ isContentEditable: false, value: state.composerValue, innerText: state.composerValue }),
@@ -41,7 +42,11 @@ function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill
     || challengeBeforeSend && !state.sentAt || challengeUntilMs && state.sentAt && Date.now() - state.sentAt < challengeUntilMs
   const page = {
     url: () => "https://gemmaai.online/chat",
-    keyboard: { press: async () => {} },
+    keyboard: { press: async (key) => {
+      if (key !== "Enter") return
+      state.enterPresses++
+      if (enterSubmits) { state.sent++; state.sentAt = Date.now(); state.composerValue = ""; state.answers.push(answer) }
+    } },
     // Interactive-challenge detection is evaluate-based (badge/invisible
     // frames excluded); the mock models a real interactive challenge.
     evaluate: async (_fn, arg) =>
@@ -63,7 +68,11 @@ function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill
       if (selector === SELECTORS.composer) return control({ fill: async (text) => { state.composerValue = fillTransform(text); state.filledAt = Date.now() } })
       if (selector === SELECTORS.send || selector.startsWith("[data-multiverse-send=")) return control({
         isEnabled: async () => !sendEnableDelayMs || (state.filledAt && Date.now() - state.filledAt >= sendEnableDelayMs),
-        click: async () => { state.sent++; state.sentAt = Date.now(); if (clearOnSend) state.composerValue = ""; state.answers.push(answer) }
+        click: async (options) => {
+          if (options?.trial) return
+          if (sendClickError) throw new Error(sendClickError)
+          state.sent++; state.sentAt = Date.now(); if (clearOnSend) state.composerValue = ""; state.answers.push(answer)
+        }
       })
       return control()
     }
@@ -88,6 +97,70 @@ test("sendChat sends the exact filled prompt and returns the answer", async () =
   expect(text).toBe("OK")
   expect(state.submitted).toBe(1)
   expect(state.sent).toBe(1)
+})
+
+test("sendChat never Enter-recovers an ambiguous click failure: uncertain, no second submit", async () => {
+  // R1: a click failure that does not prove non-delivery (anything
+  // but the send-click actionability timeout) may already have
+  // dispatched. Enter must not follow it, and the failure is
+  // uncertain — never notDispatched, which the runtime could resend.
+  const { page, state } = mockPage({ sendClickError: "boom", enterSubmits: true })
+  const error = await sendChat(page, site, SELECTORS, {
+    prompt: "hello", timeoutMs: 4000, onSubmit: () => { state.submitted++ }
+  }).then(() => null, (caught) => caught)
+  expect(error?.message).toContain("BROWSER_TURN_UNCERTAIN")
+  expect(error?.notDispatched).toBeUndefined()
+  expect(state.enterPresses).toBe(0)
+  expect(state.sent).toBe(0)
+})
+
+test("sendChat Enter-recovers only a proven not-dispatched click, exactly once", async () => {
+  // The send-click actionability timeout proves the click never
+  // delivered; bounded negative evidence (exact draft, no busy,
+  // count unchanged, no challenge/error, Send enabled, trial click
+  // clean) proves not-dispatched. Enter is the first delivered
+  // submit and dispatches exactly once.
+  const { page, state } = mockPage({ sendClickError: "BROWSER_UI_TIMEOUT: send-click", enterSubmits: true })
+  const text = await sendChat(page, site, SELECTORS, {
+    prompt: "hello", timeoutMs: 10_000, onSubmit: () => { state.submitted++ }
+  })
+  expect(text).toBe("OK")
+  expect(state.enterPresses).toBe(1)
+  expect(state.sent).toBe(1)
+})
+
+test("sendChat never fills over a foreign draft; exact expected draft may be replaced", async () => {
+  // Foreign user text in the shared tab: refuse before fill, leave
+  // it byte-identical, dispatch nothing.
+  const foreign = mockPage({ initialComposer: "my unsent draft" })
+  const error = await sendChat(foreign.page, site, SELECTORS, {
+    prompt: "next turn", expectedDrafts: ["previous prompt", "next turn"],
+    onSubmit: () => { foreign.state.submitted++ }
+  }).then(() => null, (caught) => caught)
+  expect(error?.message).toContain("BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY")
+  expect(error?.notDispatched).toBe(true)
+  expect(foreign.state.composerValue).toBe("my unsent draft")
+  expect(foreign.state.filledAt).toBe(0)
+  expect(foreign.state.submitted).toBe(0)
+  expect(foreign.state.sent).toBe(0)
+  // Our previous dispatched prompt left in the composer (site did
+  // not clear it): exact match, replaced by the next turn, one send.
+  const leftover = mockPage({ initialComposer: "previous prompt" })
+  const text = await sendChat(leftover.page, site, SELECTORS, {
+    prompt: "next turn", expectedDrafts: ["previous prompt", "next turn"],
+    onSubmit: () => { leftover.state.submitted++ }
+  })
+  expect(text).toBe("OK")
+  expect(leftover.state.composerValue).toBe("next turn")
+  expect(leftover.state.submitted).toBe(1)
+  expect(leftover.state.sent).toBe(1)
+  // Edited leftover is foreign again.
+  const edited = mockPage({ initialComposer: "previous prompt!" })
+  await expect(sendChat(edited.page, site, SELECTORS, {
+    prompt: "next turn", expectedDrafts: ["previous prompt", "next turn"]
+  })).rejects.toThrow("BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY")
+  expect(edited.state.composerValue).toBe("previous prompt!")
+  expect(edited.state.sent).toBe(0)
 })
 
 test("sendChat fails fast on a terminal oversized answer instead of timing out", async () => {
@@ -135,7 +208,10 @@ test("model-picker dismiss failure never masks the real selection error", async 
 })
 
 test("model discovery never navigates away a user's non-site tab", async () => {
-  const runtime = new BrowserRuntime("g4f")
+  // Complete fixture map (production G4F stays unmapped and now
+  // refuses discovery before touching any tab): this test proves the
+  // mapped discovery path still leaves a user's sign-in tab alone.
+  const runtime = new BrowserRuntime("g4f", { selectors: { assistant: ".a" } })
   const navigations = []
   const signInTab = {
     url: () => "https://accounts.google.com/signin",
@@ -157,12 +233,12 @@ test("model discovery never navigates away a user's non-site tab", async () => {
   } finally { await runtime.dispose() }
 })
 
-test("explicit model discovery re-navigates a catalogue page poisoned by an earlier 403", async () => {
+test("explicit model discovery retains a catalogue page 403 stop, but re-navigates after a 5xx", async () => {
   const { navigateSite } = await import("../../src/browser/navigation.mjs")
   const runtime = new BrowserRuntime("g4f", { selectors: { assistant: ".a" } })
   const profile = "11111111-1111-4111-8111-111111111111"
   let status = 403, navigations = 0
-  const generic = { filter: () => generic, count: async () => 1, isEditable: async () => true, isEnabled: async () => true, getAttribute: async () => null }
+  const generic = { filter: () => generic, count: async () => 1, isEditable: async () => true, isEnabled: async () => true, getAttribute: async () => null, evaluate: async (fn, arg) => fn({ isContentEditable: false, value: "", innerText: "" }, arg) }
   const select = {
     ...generic,
     locator: () => ({ evaluateAll: async (fn) => fn([{ disabled: false, hidden: false, value: "auto", label: "Auto", closest: () => null }]) })
@@ -170,6 +246,11 @@ test("explicit model discovery re-navigates a catalogue page poisoned by an earl
   const page = {
     url: () => "https://g4f.dev/chat/",
     isClosed: () => false,
+    // A real page answers the structural challenge probe; without
+    // evaluate the probe fails closed as challenge-present (M3).
+    evaluate: async (_fn, arg) =>
+      typeof arg === "string" && arg.includes("recaptcha") ? false
+        : { width: 1280, height: 800 },
     goto: async () => { navigations++; return { status: () => status } },
     locator: (selector) => selector.includes("recaptcha")
       ? { filter: () => ({ count: async () => 0 }) }
@@ -179,10 +260,19 @@ test("explicit model discovery re-navigates a catalogue page poisoned by an earl
   try {
     await expect(navigateSite(page, runtime.site)).rejects.toThrow("BROWSER_ACCESS_DENIED")
     runtime.cataloguePages.set(profile, page)
-    status = 200 // site recovered; explicit discovery must not fail forever
+    status = 200 // site recovered, but a 403 is a retained stop:
+    // discovery must not re-probe it; only explicit reconnect clears it.
+    await expect(runtime.models(profile)).rejects.toThrow("BROWSER_ACCESS_DENIED")
+    await expect(runtime.models(profile)).rejects.toThrow("BROWSER_ACCESS_DENIED")
+    expect(navigations).toBe(1)
+    // A recorded 5xx is not a hard stop: explicit discovery still
+    // re-navigates the catalogue page once and recovers.
+    status = 500
+    await expect(navigateSite(page, runtime.site)).rejects.toThrow("BROWSER_SITE_UNAVAILABLE")
+    status = 200
     const models = await runtime.models(profile)
     expect(models.size).toBe(1)
-    expect(navigations).toBe(2)
+    expect(navigations).toBe(3)
   } finally { await runtime.dispose() }
 })
 

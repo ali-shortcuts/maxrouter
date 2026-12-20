@@ -8,8 +8,8 @@ import { profileRoot } from "./profiles.mjs"
 // of screenshots and the next fix reads evidence, not guesses.
 //
 // Location: <profileRoot>/diagnostics/<site>.jsonl, i.e. by default
-// ~/.local/share/opencode-multiverse-auth/browser/diagnostics/
-// (MULTIVERSE_BROWSER_DIR overrides the root, as for profiles).
+// ~/.local/share/maxrouter/browser/diagnostics/ (legacy installs keep ~/.local/share/opencode-multiverse-auth/browser/)
+// (MAXROUTER_BROWSER_DIR overrides the root, as for profiles).
 //
 // Privacy bounds: entries carry only the sanitized structural
 // snapshot (control roles/labels/types/testids, sizes, position

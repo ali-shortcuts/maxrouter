@@ -38,7 +38,8 @@ test("e2e-contract: synthetic chat request returns OpenAI shape, stream and non-
       tool_choice: "auto"
     })
     expect(response.status).toBe(200)
-    expect(response.headers.get("x-multiverse-conversation-id")).toBe("conv-abc")
+    expect(response.headers.get("x-maxrouter-conversation-id")).toBe("conv-abc")
+    expect(response.headers.get("x-multiverse-conversation-id")).toBeNull()
     const payload = await response.json()
     expect(payload.choices[0].message.content).toBe("OK")
     expect(payload.model).toBe("current")

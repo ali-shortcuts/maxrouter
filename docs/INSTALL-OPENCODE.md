@@ -1,4 +1,4 @@
-# OpenCode 2.x integration — site models with host coding tools
+# MaxRouter — OpenCode 2.x integration — site models with host coding tools
 
 There are **two different integration modes**. Use Mode A when you want Duck.ai, Gemma or another registered website model to act as the OpenCode model and request OpenCode's local file/edit/shell tools. Use Mode B only when you want a separate primary model to ask a site for text advice through MCP.
 
@@ -31,12 +31,12 @@ Merge this entry into the project's `opencode.json` / `opencode.jsonc` (or your 
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    "C:/path/to/opencode-multiverse-auth"
+    "C:/path/to/maxrouter"
   ]
 }
 ```
 
-The matching template is [examples/opencode-provider.jsonc](../examples/opencode-provider.jsonc). OpenCode loads local plugins from directories configured in the `plugins` array; a directory path is required. This package root exports the V2 `{ id, setup }` shape. See the official [Plugins guide](https://opencode.ai/docs/plugins/), [Building plugins](https://opencode.ai/docs/build/plugins/) and [V1 migration guide](https://opencode.ai/docs/build/plugins/migrate-v1/) for the current loader contract. The provider's SDK-fetch interception is an experimental adapter detail and still requires verification against your installed OpenCode build.
+The matching template is [examples/opencode-provider.jsonc](../examples/opencode-provider.jsonc). OpenCode loads local plugins from directories configured in the `plugins` array; a directory path is required. Verified against a real OpenCode **2.6.4** install: the host loads this package's `./server` entrypoint (`opencode.mjs`), not the package root, and requires the default `{ id, setup }` export there alongside the seven V1 provider functions. Requests are intercepted through the session HTTP hook and answered by the local browser bridge; no request is sent to the placeholder `.invalid` base URL. Per-site browser options can be passed with the object form, for example `{ "package": "C:/path/to/maxrouter", "options": { "duckai": { "timeoutMs": 120000 } } }`; unknown options fail that provider closed. See the official [Plugins guide](https://opencode.ai/docs/plugins/), [Building plugins](https://opencode.ai/docs/build/plugins/) and [V1 migration guide](https://opencode.ai/docs/build/plugins/migrate-v1/) for the loader contract.
 
 Restart/reload OpenCode after changing the config. Confirm that the site providers appear in its provider/model picker and that the plugin loads without a setup error. If they do not appear, do not assume the provider is connected: inspect the OpenCode server/plugin log and run the repository's local checks first.
 
@@ -58,11 +58,44 @@ Verify in OpenCode's own tool trace that:
 3. the matching tool result was passed back to the model; and
 4. the model then produced a final answer based on that result.
 
+**Tools are offered only on proof or explicit owner opt-in.** A model lists as `· untested` by default and OpenCode does not offer it tools (`capabilities.tools` is false) until either the L4 tool-marker test passes for that exact model identity (`· tool marker proven (L4)`) or you accept the risk explicitly with a per-site `toolOptIns` entry in `browser.json` (or the plugin options) naming the exact listed `ui2-…` model ID:
+
+```json
+{ "sites": { "duckai": { "toolOptIns": [
+  { "modelId": "ui2-…", "acknowledged": "enable tools (untested)",
+    "issuedAt": 0, "expiresAt": 0 } ] } } }
+```
+
+Replace `issuedAt`/`expiresAt` with epoch milliseconds for a window of at most 30 days (7 days is the suggested default; `maxrouter_status` readiness for the exact model emits a ready-made `configExample` with live timestamps). The model then lists as `· tools untested (owner enabled)`: tools are offered, but the model remains untested for tool use and no tier is claimed. The opt-in expires on its own, is revoked by deleting the entry, stops matching if the catalogue identity drifts, and never overrides a recorded tool-marker failure. Refresh models after editing the config.
+
 A sentence claiming "I read the file" is not evidence. There must be an actual host tool invocation and result. For edits, use a small, reviewable change and inspect the diff before accepting it.
 
-**Bridge constraints:** one call at a time; no parallel calls; OpenAI-compatible `tools` function schema only; legacy `functions` fields and other tool types are rejected; each result must match the pending call ID; tool outputs and website text are untrusted. The plugin itself never opens local project files or executes shell commands. The site model can only request a tool that the host already supplied in that request. Buffered SSE is compatibility output, not token-by-token streaming from the website.
+**Bridge constraints:** one call at a time; no parallel calls; OpenAI-compatible `tools` function schema only; legacy `functions` fields and other tool types are rejected; each result must match the pending call ID; tool outputs and website text are untrusted. The plugin itself never opens local project files or executes shell commands. The site model can only request a tool that the host already supplied in that request. Buffered SSE is compatibility output, not token-by-token streaming from the website. **Sampling/output controls are accepted and ignored on this face:** `temperature`, `top_p`, `max_tokens`, `max_completion_tokens`, `response_format`, `seed` and `stop` have no effect — the website decides sampling and reply length, so a `max_tokens` setting in OpenCode does not cap the reply and `temperature` does not control determinism. They are ignored rather than rejected because standard host probes send them unconditionally; do not rely on them for cost, length or reproducibility control. (The DeepSeek Harness adapter instead rejects its sampling controls with `UNSUPPORTED_OPTION`; requesting `n` other than 1 is still rejected here.)
 
-**Verification status:** the bridge parsing, conversation correlation and OpenAI-compatible response shape are covered by synthetic tests. The package's OpenCode 2.x setup/provider adapter has synthetic contract tests, but an installed OpenCode session performing an actual file read/edit through Duck.ai or Gemma has not yet been accepted. Do not mark this integration "complete" until you pass the read-only test above on your own installed OpenCode version.
+**Verification status:** on 2026-12-19 the adapter was exercised in a real OpenCode 2.6.4 install (temporary home directory) with a scripted site-model double instead of a live website: plugin load, all seven providers connecting and listing models, a full tool loop (model requests `read`/`edit`/`write`, OpenCode executes them in a temporary workspace, the correlated result returns, the file actually changes), sequential multi-step calls, an error tool result, prose instead of a marker, malformed/parallel marker refusals with precise codes, a large (60 KB) write, Persian/Unicode content, two agents on one site with separate conversation scopes, and stall-error continuation in the same session across a host restart. That proves the **host contract**, not any live website: an installed OpenCode session performing an actual file read/edit through Duck.ai or Gemma has still not been accepted. Do not mark this integration "complete" until you pass the read-only test above on your own installed OpenCode version with a real site.
+
+### Automated host-contract acceptance (no live login)
+
+[`scripts/opencode-acceptance.mjs`](../scripts/opencode-acceptance.mjs) re-runs the host-contract half of the verification above against your installed OpenCode, so a host upgrade or a plugin change can be checked without touching a live website:
+
+```sh
+npm ci && npm run build
+node scripts/opencode-acceptance.mjs --opencode /path/to/opencode
+# or, with opencode on PATH:
+npm run acceptance:opencode
+```
+
+It starts one long-lived `opencode serve` on loopback with a temporary HOME and workspace, loads a throwaway copy of this package, and checks, each with a precise pass/fail code: OpenCode version is 2.x (`OPENCODE_VERSION_OK`); the `./server` entrypoint activates (`PLUGIN_LOAD_OK`); all seven providers are listed before connect (`PROVIDERS_LISTED_OK`); all seven connect (`PROVIDERS_CONNECTED_OK`); scoped `ui2-` models are listed with the honest `· untested` name suffix and no tool-call claim (`MODELS_LISTED_OK`, `MODEL_SUFFIXES_OK` — the L4-proven and marker-failed suffixes are checked through the package projection); a full tool loop where the model requests `read` then `edit`, OpenCode executes both in the temporary workspace, and the file actually changes (`TOOL_LOOP_OK`); and a malformed marker is refused with `BROWSER_TOOL_CALL_INVALID` and nothing executes (`MALFORMED_REFUSAL_OK`). Exit code 0 means every non-skipped check passed, 1 means a check failed, and 2 means OpenCode was not found (`OPENCODE_NOT_FOUND`). `--json` prints a machine-readable report; `--keep` keeps the temporary directory for debugging.
+
+The site runtime in that run is a scripted double that exists **only inside the temporary package copy**: the shipped tree is never modified and gains no fixture hook, environment switch or transport escape hatch, and no browser, live login or website turn happens. A pass therefore proves the installed-host contract only — never a live Duck.ai/Gemma model, and it changes no `liveChatVerified` flag. `--load-only` loads the unmodified shipped copy and checks version, activation and the seven listed providers without any connect attempt; the model and tool checks then report `SKIP` (`LOAD_ONLY_NO_CONNECT`), not `PASS`. The manual read-only test in step 4 above, on your own installed OpenCode with a real site, remains the live acceptance gate.
+
+### Stalls, challenges and checkpoints
+
+OpenCode retries provider failures by default (observed attempts 2–6 with backoff against an unreachable provider). For these seven providers the plugin vetoes every host retry, because a submitted website turn must never be resent. A stall therefore surfaces once, with its precise code (for example `BROWSER_CAPTCHA_REQUIRED`, `BROWSER_TURN_UNCERTAIN`, `BROWSER_TOOL_CALL_INVALID`) and guidance. Title generation is answered locally and compaction/generate requests fail closed, so auxiliary host requests never become website turns.
+
+When a challenge or consent step needs you, the plugin also raises a session form in OpenCode ("action needed in the browser window"). Solve the challenge yourself in the already-open plugin browser window — it is never solved or bypassed automatically — then send a new prompt **in the same session**; the session, its history and its conversation scope survive the stall and a host restart. Switching model or site after a stall is your explicit choice only: pick the new model yourself and include a short handoff summary of what was done and what remains; the plugin never fails over or substitutes a model silently.
+
+Before a long coding run, checkpoint the workspace so a stall or a bad edit is recoverable: commit or stash in Git (`git status`, then `git add -A && git commit -m checkpoint`), or at minimum save `git diff > checkpoint.patch`. After the run, review `git diff` before keeping changes. The plugin never creates commits for you.
 
 ### Site readiness boundary
 
@@ -80,7 +113,7 @@ Five website maps remain incomplete: G4F, AskAI, T3, Infinall and Arena. All sev
 
 ## Mode B: MCP companion (text advice only)
 
-This mode is separate from Mode A. OpenCode's primary model performs coding and owns its local file, search, edit and shell tools. Multiverse's local MCP server exposes only `multiverse_sites`, `multiverse_models`, `multiverse_chat` and `multiverse_close_conversation`; it does not expose site models as OpenCode providers and does not itself read/write project files or run shell commands.
+This mode is separate from Mode A. OpenCode's primary model performs coding and owns its local file, search, edit and shell tools. MaxRouter's local MCP server exposes only `maxrouter_sites`, `maxrouter_models`, `maxrouter_chat`, `maxrouter_close_conversation`, `maxrouter_model_test` and `maxrouter_status` (plus their `multiverse_*` compatibility aliases); it does not expose site models as OpenCode providers and does not itself read/write project files or run shell commands.
 
 ### 1. Build or install the package locally
 
@@ -102,14 +135,14 @@ Merge this `mcp.servers` entry into the OpenCode configuration. Replace both exa
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
     "servers": {
-      "multiverse-browser": {
+      "maxrouter-browser": {
         "type": "local",
         "command": [
           "node",
-          "/absolute/path/to/opencode-multiverse-auth/bin/multiverse-mcp.mjs"
+          "/absolute/path/to/maxrouter/bin/maxrouter-mcp.mjs"
         ],
         "environment": {
-          "MULTIVERSE_CONFIG_DIR": "/absolute/path/to/private/multiverse-config"
+          "MAXROUTER_CONFIG_DIR": "/absolute/path/to/private/maxrouter-config"
         }
       }
     }
@@ -117,30 +150,30 @@ Merge this `mcp.servers` entry into the OpenCode configuration. Replace both exa
 }
 ```
 
-The matching example is [examples/opencode-mcp.json](../examples/opencode-mcp.json). OpenCode starts the process locally. Use the same `MULTIVERSE_CONFIG_DIR` when authorizing a site so the MCP server reads the connection saved by the CLI. Keep this directory private; it stores local profile references and browser-profile state, not an upstream API key.
+The matching example is [examples/opencode-mcp.json](../examples/opencode-mcp.json). OpenCode starts the process locally. Use the same `MAXROUTER_CONFIG_DIR` when authorizing a site so the MCP server reads the connection saved by the CLI. Keep this directory private; it stores local profile references and browser-profile state, not an upstream API key.
 
 ### 3. Connect a site locally
 
 Set the same private directory, then authorize a site in a local graphical browser. For example:
 
 ```sh
-export MULTIVERSE_CONFIG_DIR="$HOME/.config/opencode-multiverse-auth"
-node /absolute/path/to/opencode-multiverse-auth/bin/opencode-multiverse-auth.mjs connect gemma
+export MAXROUTER_CONFIG_DIR="$HOME/.config/maxrouter"
+node /absolute/path/to/maxrouter/bin/maxrouter.mjs connect gemma
 ```
 
 The separate legacy CLI cookie-file mode is:
 
 ```sh
-node /absolute/path/to/opencode-multiverse-auth/bin/opencode-multiverse-auth.mjs connect gemma --cookies
+node /absolute/path/to/maxrouter/bin/maxrouter.mjs connect gemma --cookies
 ```
 
 The cookie file is selected in the local helper, validated, and imported into the isolated browser profile. Never paste cookies into OpenCode prompts, MCP config, source files, issues or this chat. Google-domain cookies are deliberately rejected; a Google cookie is not a site's own session cookie. The browser sends an imported cookie only as part of visiting its selected site.
 
 ### 4. Use the MCP tools
 
-In OpenCode, keep the primary provider tool-capable and enable only the local tools you intend (for example, file read/edit and a permission-controlled shell). Confirm that the MCP server appears with the four `multiverse_*` tools.
+In OpenCode, keep the primary provider tool-capable and enable only the local tools you intend (for example, file read/edit and a permission-controlled shell). Confirm that the MCP server appears with the six `maxrouter_*` tools (plus their `multiverse_*` aliases).
 
-A coding prompt should be handled by the primary model through OpenCode's own tools. It may call `multiverse_chat` when website text advice is useful. A response from `multiverse_chat` is untrusted website text; it cannot itself authorize a shell command, file edit, permission change or cookie import. Verify that OpenCode actually displays its local tool calls—do not treat a text answer claiming to have read files as evidence.
+A coding prompt should be handled by the primary model through OpenCode's own tools. It may call `maxrouter_chat` when website text advice is useful. A response from `maxrouter_chat` is untrusted website text; it cannot itself authorize a shell command, file edit, permission change or cookie import. Verify that OpenCode actually displays its local tool calls—do not treat a text answer claiming to have read files as evidence.
 
 ## Cookie format, local import and safety
 
@@ -209,7 +242,7 @@ Infinall has one separately reviewed exception: a three-part base64url-style val
 The CLI command must run in an interactive terminal on a local graphical desktop. Example:
 
 ```sh
-node bin/opencode-multiverse-auth.mjs connect gemma --cookies
+node bin/maxrouter.mjs connect gemma --cookies
 ```
 
 Do not put cookie values in shell commands, environment variables, project configuration, MCP configuration, source files, GitHub issues, logs or this chat. Never send them to an assistant. A cookie is a bearer session credential: anyone who obtains a valid one may be able to use that website session.

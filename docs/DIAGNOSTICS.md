@@ -1,4 +1,4 @@
-# Diagnostics log (structural error sniffer)
+# MaxRouter — diagnostics log (structural error sniffer)
 
 When a layout, send or dispatch failure occurs, the plugin captures a
 sanitized structural snapshot of the composer area — exactly what the
@@ -16,12 +16,12 @@ and sanitized state counts (below) instead of a bare timeout.
 ## Location
 
 ```text
-~/.local/share/opencode-multiverse-auth/browser/diagnostics/<site>.jsonl
+~/.local/share/maxrouter/browser/diagnostics/<site>.jsonl
 ```
 
 `<site>` is the provider id (`duckai`, `gemma`, ...). If
-`MULTIVERSE_BROWSER_DIR` is set, the log lives under
-`$MULTIVERSE_BROWSER_DIR/diagnostics/` instead. On Windows the default
+`MAXROUTER_BROWSER_DIR` is set, the log lives under
+`$MAXROUTER_BROWSER_DIR/diagnostics/` instead. On Windows the default
 root is under your user profile's `.local/share` directory, following
 the same rule as the browser profiles.
 

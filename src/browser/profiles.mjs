@@ -1,22 +1,66 @@
 import { mkdir, chmod, lstat, realpath, rm } from "node:fs/promises"
+import { existsSync } from "node:fs"
 import { homedir } from "node:os"
-import { join, resolve } from "node:path"
+import { join, resolve, dirname, basename } from "node:path"
 import { randomUUID } from "node:crypto"
 import { siteById } from "./sites.mjs"
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 export function newProfileId() { return randomUUID() }
 export function validProfileId(id) { return typeof id === "string" && UUID.test(id) }
-export function profileRoot() {
-  return resolve(process.env.MULTIVERSE_BROWSER_DIR || join(homedir(), ".local", "share", "opencode-multiverse-auth", "browser"))
+// MaxRouter rename: MAXROUTER_BROWSER_DIR supersedes
+// MULTIVERSE_BROWSER_DIR (either pins the root, new name wins) and the
+// default root moved to ~/.local/share/maxrouter/browser. An existing
+// legacy root keeps being used in place when the new root does not yet
+// exist, so signed-in profiles/cookies are preserved exactly where they
+// are and never moved under a possibly running browser; fresh installs
+// get the new root. Once the new root exists it is authoritative.
+export function profileRoot(env = process.env, home = env.HOME || env.USERPROFILE || homedir()) {
+  const pinned = env.MAXROUTER_BROWSER_DIR || env.MULTIVERSE_BROWSER_DIR
+  if (pinned) return resolve(pinned)
+  const current = join(home, ".local", "share", "maxrouter", "browser")
+  const legacy = join(home, ".local", "share", "opencode-multiverse-auth", "browser")
+  return resolve(!existsSync(current) && existsSync(legacy) ? legacy : current)
 }
-async function privateDirectory(path) {
-  const created = await mkdir(path, { recursive: true, mode: 0o700 })
-  const stat = await lstat(path)
-  if (!stat.isDirectory() || stat.isSymbolicLink() || await realpath(path) !== resolve(path)) throw new Error("UNSAFE_BROWSER_PROFILE_DIRECTORY")
-  // Only tighten directories this plugin created; never chmod a
-  // pre-existing (possibly shared) directory the user pointed us at.
-  if (created && process.platform !== "win32") await chmod(path, 0o700)
+// Verify one profile directory component, creating it first when
+// asked. A pre-existing directory is never trusted as found: on Unix
+// it must be owned by this user and is tightened to exactly 0700
+// (a loose MAXROUTER_BROWSER_DIR/MULTIVERSE_BROWSER_DIR or an older install's 0755 root
+// would otherwise expose live account sessions to other local
+// users); if it cannot be tightened, fail precisely instead of
+// launching a browser into it. Symlinks and non-directories are
+// refused. On Windows POSIX modes/ownership do not describe ACLs:
+// nothing is set or verified there, and the owner must apply
+// user-only ACLs (SECURITY.md; doctor warns about this limit).
+async function privateDirectory(path, { create = true } = {}) {
+  if (create) await mkdir(path, { recursive: true, mode: 0o700 })
+  const unsafe = (detail) => new Error(`UNSAFE_BROWSER_PROFILE_DIRECTORY: ${detail}`)
+  let stat = await lstat(path)
+  // Windows realpath expands 8.3 short names / drive casing, so a
+  // literal compare against resolve() false-positives on ordinary
+  // temp/profile paths. Canonicalise the parent the same way and
+  // compare case-insensitively; a junction/symlink component itself
+  // is still refused by isSymbolicLink above and by the parent-
+  // canonical mismatch (its realpath leaves the parent).
+  const canonical = await realpath(path)
+  const expected = process.platform === "win32"
+    ? join(await realpath(dirname(resolve(path))), basename(resolve(path)))
+    : resolve(path)
+  const samePath = process.platform === "win32"
+    ? canonical.toLowerCase() === expected.toLowerCase()
+    : canonical === expected
+  if (!stat.isDirectory() || stat.isSymbolicLink() || !samePath)
+    throw unsafe("profile directory is a symlink or not a directory; move it aside and reconnect")
+  if (process.platform === "win32") return
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid())
+    throw unsafe("profile directory is owned by another user; point MAXROUTER_BROWSER_DIR at a directory only you own")
+  if ((stat.mode & 0o7777) !== 0o700) {
+    try { await chmod(path, 0o700) }
+    catch { throw unsafe("profile directory permissions could not be tightened to 0700; fix them locally or choose another MAXROUTER_BROWSER_DIR") }
+    stat = await lstat(path)
+    if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o7777) !== 0o700)
+      throw unsafe("profile directory permissions are not 0700 after tightening; fix them locally or choose another MAXROUTER_BROWSER_DIR")
+  }
 }
 export async function profilePath(siteId, id, { root = profileRoot(), create = true } = {}) {
   siteById(siteId)
@@ -24,15 +68,11 @@ export async function profilePath(siteId, id, { root = profileRoot(), create = t
   const base = resolve(root)
   const site = join(base, siteId)
   const target = join(site, id)
-  if (create) {
-    await privateDirectory(base)
-    await privateDirectory(site)
-    await privateDirectory(target)
-  }
-  // No symlinks at any profile component, including a symlinked root ancestor.
-  if (await realpath(base) !== base || await realpath(site) !== site || await realpath(target) !== target) {
-    throw new Error("UNSAFE_BROWSER_PROFILE_DIRECTORY")
-  }
+  // Verification runs on the reuse path too: an existing profile is
+  // where the live session actually is.
+  await privateDirectory(base, { create })
+  await privateDirectory(site, { create })
+  await privateDirectory(target, { create })
   return target
 }
 export async function removeProfile(siteId, id) {

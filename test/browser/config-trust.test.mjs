@@ -1,0 +1,238 @@
+import { test, expect } from "bun:test"
+import { mkdtemp, mkdir, writeFile, chmod, symlink, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { runDoctor, securityWarnings } from "../../src/doctor.mjs"
+import { readBrowserConfig, optionsForSite } from "../../src/browser/config.mjs"
+import { readBoundedLocalText, localFileTrustIssues } from "../../src/browser/local-text.mjs"
+
+// WAVE5-13 (reaudit H1): executablePath/selectors in the legacy config
+// are code-adjacent and were honored with no owner/mode/symlink check,
+// while doctor only inspected the current config file. These fixtures
+// pin refusal at read time plus doctor warnings for BOTH files, with
+// no config path or value ever echoed.
+const posix = process.platform !== "win32"
+const ENV_KEYS = ["HOME", "USERPROFILE", "MAXROUTER_CONFIG_DIR", "MULTIVERSE_CONFIG_DIR",
+  "MAXROUTER_BROWSER_DIR", "MULTIVERSE_BROWSER_DIR"]
+
+async function withHome(fn) {
+  const home = await mkdtemp(join(tmpdir(), "maxrouter-config-trust-"))
+  const saved = {}
+  for (const key of ENV_KEYS) { saved[key] = process.env[key]; delete process.env[key] }
+  process.env.HOME = home
+  process.env.USERPROFILE = home
+  process.env.MULTIVERSE_BROWSER_DIR = join(home, "profiles")
+  try { return await fn(home) } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    await rm(home, { recursive: true, force: true })
+  }
+}
+const legacyDir = (home) => join(home, ".config", "opencode-multiverse-auth")
+const currentDir = (home) => join(home, ".config", "maxrouter")
+async function writeConfig(dir, sites, { dirMode = 0o700, fileMode = 0o600 } = {}) {
+  await mkdir(dir, { recursive: true })
+  const file = join(dir, "browser.json")
+  await writeFile(file, JSON.stringify({ sites }))
+  if (posix) { await chmod(dir, dirMode); await chmod(file, fileMode) }
+  return file
+}
+const checkOf = (report, id) => report.checks.find((check) => check.id === id)
+
+test.skipIf(!posix)("world-writable legacy config carrying executablePath+selectors is refused and doctor warns for legacy", async () => {
+  await withHome(async (home) => {
+    await writeConfig(legacyDir(home), {
+      gemma: { executablePath: process.execPath, selectors: { composer: "#private-selector-value" } }
+    }, { fileMode: 0o666 })
+    let message = ""
+    try { readBrowserConfig() } catch (error) { message = error.message }
+    expect(message).toContain("BROWSER_CONFIG_UNTRUSTED")
+    expect(message).not.toContain(home)
+    expect(message).not.toContain(process.execPath)
+    expect(() => optionsForSite("gemma")).toThrow("BROWSER_CONFIG_UNTRUSTED")
+
+    const report = await runDoctor()
+    expect(report.ok).toBe(false)
+    expect(checkOf(report, "config").detail).toContain("BROWSER_CONFIG_UNTRUSTED")
+    expect(checkOf(report, "config").detail).toContain("legacy")
+    for (const id of ["legacy-config-permissions", "legacy-config-executable-path",
+      "legacy-config-selectors", "gemma-executable-path", "gemma-selectors"]) {
+      expect(checkOf(report, id)?.warning, id).toBe(true)
+    }
+    expect(checkOf(report, "legacy-config-permissions").detail).toContain("refused")
+    const serialized = JSON.stringify(report)
+    expect(serialized).not.toContain(home)
+    expect(serialized).not.toContain(process.execPath)
+    expect(serialized).not.toContain("private-selector-value")
+  })
+})
+
+test("trusted legacy executablePath/selectors warn in doctor even when shadowed by current config", async () => {
+  await withHome(async (home) => {
+    const exe = join(home, "private-browser-binary")
+    await writeFile(exe, "#!/bin/sh\nexit 0\n")
+    if (posix) await chmod(exe, 0o700)
+    await writeConfig(legacyDir(home), {
+      gemma: { executablePath: exe, selectors: { composer: "#private-selector-value" } },
+      duckai: { executablePath: exe }
+    })
+    // Current config wins per site: gemma's legacy values are shadowed,
+    // duckai's legacy executablePath is still the honored one.
+    await writeConfig(currentDir(home), { gemma: { channel: "chrome" } })
+    expect(readBrowserConfig().sites.gemma.channel).toBe("chrome")
+    const report = await runDoctor()
+    for (const id of ["legacy-config-executable-path", "legacy-config-selectors",
+      "duckai-executable-path"]) {
+      expect(checkOf(report, id)?.warning, id).toBe(true)
+    }
+    expect(checkOf(report, "legacy-config-executable-path").detail).toContain("gemma")
+    expect(checkOf(report, "legacy-config-executable-path").detail).toContain("duckai")
+    expect(checkOf(report, "legacy-config-executable-path").detail).toContain("new config wins per site")
+    // Shadowed values are not the honored ones: no per-site warning.
+    expect(checkOf(report, "gemma-executable-path")).toBeUndefined()
+    expect(checkOf(report, "gemma-selectors")).toBeUndefined()
+    expect(checkOf(report, "legacy-config-permissions")).toBeUndefined()
+    expect(checkOf(report, "duckai-executable-permissions")).toBeUndefined()
+    const serialized = JSON.stringify(report)
+    expect(serialized).not.toContain(home)
+    expect(serialized).not.toContain(exe)
+    expect(serialized).not.toContain("private-selector-value")
+  })
+})
+
+test.skipIf(!posix)("symlinked config file, symlinked legacy dir and writable config dir are refused", async () => {
+  await withHome(async (home) => {
+    const outside = join(home, "outside.json")
+    await writeFile(outside, JSON.stringify({ sites: { gemma: { channel: "chrome" } } }))
+    await chmod(outside, 0o600)
+    await mkdir(currentDir(home), { recursive: true })
+    await chmod(currentDir(home), 0o700)
+    await symlink(outside, join(currentDir(home), "browser.json"))
+    expect(() => readBrowserConfig()).toThrow("BROWSER_CONFIG_UNTRUSTED")
+    const report = await runDoctor()
+    expect(checkOf(report, "config-permissions")?.warning).toBe(true)
+    expect(checkOf(report, "config-permissions").detail).toContain("symlink")
+    expect(JSON.stringify(report)).not.toContain(home)
+    await rm(join(currentDir(home), "browser.json"))
+
+    // Legacy directory itself is a symlink: never followed for config.
+    const realLegacy = join(home, "real-legacy")
+    await writeConfig(realLegacy, { gemma: { channel: "chrome" } })
+    await mkdir(join(home, ".config"), { recursive: true })
+    await symlink(realLegacy, legacyDir(home))
+    expect(() => readBrowserConfig()).toThrow("BROWSER_CONFIG_UNTRUSTED")
+    await rm(legacyDir(home))
+
+    // Group/world-writable directory can replace the file: refused.
+    await writeConfig(currentDir(home), { gemma: { channel: "chrome" } }, { dirMode: 0o777 })
+    expect(() => readBrowserConfig()).toThrow("BROWSER_CONFIG_UNTRUSTED")
+  })
+})
+
+test("trust issue classification: owner/mode on POSIX, symlink-only where modes do not apply", () => {
+  const file = { isFile: true, isDirectory: false, isSymbolicLink: false, uid: 1000, mode: 0o100600 }
+  const dir = { isFile: false, isDirectory: true, isSymbolicLink: false, uid: 1000, mode: 0o40700 }
+  expect(localFileTrustIssues({ platform: "linux", uid: 1000, file, dir })).toEqual([])
+  // Root-owned read-only system locations are trusted; other users are not.
+  expect(localFileTrustIssues({ platform: "linux", uid: 1000, file: { ...file, uid: 0 }, dir })).toEqual([])
+  expect(localFileTrustIssues({ platform: "linux", uid: 1000, file: { ...file, uid: 1001 }, dir }))
+    .toEqual(["file-owner"])
+  expect(localFileTrustIssues({ platform: "linux", uid: 1000, file, dir: { ...dir, uid: 1001 } }))
+    .toEqual(["dir-owner"])
+  // Group-writable warns only (default umasks create it); world-writable refuses.
+  expect(localFileTrustIssues({ platform: "linux", uid: 1000, file: { ...file, mode: 0o100660 }, dir }))
+    .toEqual(["file-group-writable"])
+  expect(localFileTrustIssues({ platform: "linux", uid: 1000, file: { ...file, mode: 0o100666 }, dir }))
+    .toEqual(["file-group-writable", "file-world-writable"])
+  expect(localFileTrustIssues({ platform: "linux", uid: 1000, file, dir: { ...dir, mode: 0o40777 } }))
+    .toEqual(["dir-group-writable", "dir-world-writable"])
+  expect(localFileTrustIssues({ platform: "linux", uid: 1000, file: { ...file, isSymbolicLink: true }, dir }))
+    .toEqual(["file-symlink"])
+  // Windows: POSIX uid/mode say nothing about ACLs (doctor warns about
+  // that separately); symlink refusal still applies.
+  expect(localFileTrustIssues({ platform: "win32", uid: null,
+    file: { ...file, uid: 1001, mode: 0o100666 }, dir: { ...dir, uid: 1001, mode: 0o40777 } })).toEqual([])
+  expect(localFileTrustIssues({ platform: "win32", uid: null,
+    file: { ...file, isSymbolicLink: true }, dir })).toEqual(["file-symlink"])
+  const warnings = securityWarnings({ platform: "win32",
+    configSources: [{ kind: "legacy", issues: ["file-symlink"], executableSiteIds: ["gemma"], selectorSiteIds: [] }] })
+  expect(warnings.map((warning) => warning.id)).toContain("legacy-config-permissions")
+  expect(warnings.map((warning) => warning.id)).toContain("windows-acl")
+})
+
+test.skipIf(!posix)("bounded reader enforces trust only when the caller requires it, with a fixed code", async () => {
+  const root = await mkdtemp(join(tmpdir(), "maxrouter-local-trust-"))
+  try {
+    await chmod(root, 0o700)
+    const file = join(root, "browser.json")
+    await writeFile(file, "{}")
+    await chmod(file, 0o666)
+    const errors = { unreadable: "LOCAL_UNREADABLE", tooLarge: "LOCAL_TOO_LARGE", untrusted: "LOCAL_UNTRUSTED" }
+    let message = ""
+    try { readBoundedLocalText(file, 1024, errors) } catch (error) { message = error.message }
+    expect(message).toBe("LOCAL_UNTRUSTED")
+    expect(message).not.toContain(root)
+    await chmod(file, 0o600)
+    expect(readBoundedLocalText(file, 1024, errors)).toBe("{}")
+    // Missing stays missing (null), never an untrusted refusal.
+    expect(readBoundedLocalText(join(root, "absent.json"), 1024, errors)).toBeNull()
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("relative executablePath is refused at use and named by doctor without echoing it", async () => {
+  await withHome(async (home) => {
+    await writeConfig(currentDir(home), { gemma: { executablePath: "private-relative-browser" } })
+    expect(() => optionsForSite("gemma")).toThrow("INVALID_BROWSER_EXECUTABLE")
+    expect(() => optionsForSite("duckai", { executablePath: "private-relative-browser" }))
+      .toThrow("INVALID_BROWSER_EXECUTABLE")
+    const report = await runDoctor()
+    const gemma = report.sites.find((site) => site.id === "gemma")
+    expect(gemma.optionsValid).toBe(false)
+    expect(checkOf(report, "gemma").detail).toContain("INVALID_BROWSER_EXECUTABLE")
+    expect(checkOf(report, "gemma-executable-path")?.warning).toBe(true)
+    expect(JSON.stringify(report)).not.toContain("private-relative-browser")
+    expect(JSON.stringify(report)).not.toContain(home)
+  })
+})
+
+test.skipIf(!posix)("world-writable executablePath target is refused and doctor warns", async () => {
+  await withHome(async (home) => {
+    const exe = join(home, "private-browser-binary")
+    await writeFile(exe, "#!/bin/sh\nexit 0\n")
+    await chmod(exe, 0o777)
+    await writeConfig(currentDir(home), { gemma: { executablePath: exe } })
+    let message = ""
+    try { optionsForSite("gemma") } catch (error) { message = error.message }
+    expect(message).toContain("INVALID_BROWSER_EXECUTABLE")
+    expect(message).not.toContain(exe)
+    const report = await runDoctor()
+    expect(checkOf(report, "gemma-executable-permissions")?.warning).toBe(true)
+    expect(checkOf(report, "gemma").ok).toBe(false)
+    expect(checkOf(report, "gemma").detail).toContain("INVALID_BROWSER_EXECUTABLE")
+    expect(JSON.stringify(report)).not.toContain(exe)
+    expect(JSON.stringify(report)).not.toContain(home)
+    // A trusted absolute executable (root- or user-owned, not writable
+    // by others) is still accepted.
+    await chmod(exe, 0o700)
+    expect(optionsForSite("gemma").executablePath).toBe(exe)
+    expect(optionsForSite("duckai", { executablePath: exe }).executablePath).toBe(exe)
+  })
+})
+
+test.skipIf(!posix)("group-writable config is honored with a doctor warning, not refused", async () => {
+  await withHome(async (home) => {
+    // Default umasks (0002/0007) create exactly this; refusing it
+    // would break hand-written configs in the user's own group.
+    await writeConfig(legacyDir(home), { gemma: { channel: "chrome" } },
+      { dirMode: 0o770, fileMode: 0o660 })
+    expect(readBrowserConfig().sites.gemma.channel).toBe("chrome")
+    const report = await runDoctor()
+    const warning = checkOf(report, "legacy-config-permissions")
+    expect(warning?.warning).toBe(true)
+    expect(warning.detail).toContain("group-writable")
+    expect(warning.detail).toContain("still honored")
+    expect(checkOf(report, "config").ok).toBe(true)
+  })
+})

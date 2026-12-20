@@ -117,3 +117,377 @@ test("one unknown site id does not break other providers; doctor names the code"
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+// WAVE2-11: doctor wiring must read mappingReport facts, never mask a
+// broken custom map with site defaults, keep one mapping shape, let
+// picker readiness block ok, and name every failure in check detail.
+async function doctorWithSites(sites) {
+  const previous = process.env.MULTIVERSE_CONFIG_DIR
+  const root = await mkdtemp(join(tmpdir(), "multiverse-doctor-wiring-"))
+  process.env.MULTIVERSE_CONFIG_DIR = root
+  try {
+    await writeFile(join(root, "browser.json"), JSON.stringify({ sites }))
+    return await runDoctor()
+  } finally {
+    if (previous === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
+    else process.env.MULTIVERSE_CONFIG_DIR = previous
+    await rm(root, { recursive: true, force: true })
+  }
+}
+const siteOf = (report, id) => report.sites.find((site) => site.id === id)
+const checkOf = (report, id) => report.checks.find((check) => check.id === id)
+
+test("doctor authModes/guestEligible come from mappingReport, not site.anonymous", async () => {
+  const report = await doctorWithSites({})
+  for (const site of report.sites) {
+    expect(site.authModes).toEqual(site.mapping.authModes)
+    expect(site.guestEligible).toBe(site.mapping.guestEligible)
+    expect(site.mappingReady).toBe(site.mapping.chatReady)
+  }
+  // AskAI's landing page is anonymous but no guest chat was observed.
+  expect(siteOf(report, "askai").guestEligible).toBe(false)
+  expect(siteOf(report, "infinall").guestEligible).toBe(false)
+  expect(siteOf(report, "arena").guestEligible).toBe(false)
+  expect(siteOf(report, "duckai").guestEligible).toBe(true)
+  expect(siteOf(report, "gemma").guestEligible).toBe(true)
+  expect(siteOf(report, "g4f").guestEligible).toBe(true)
+  expect(siteOf(report, "t3-chat").guestEligible).toBe(true)
+})
+
+test("broken custom selectors are named, never masked by site defaults", async () => {
+  const cases = [
+    ["gemma", { selectors: { turnMode: "bogus" } }, "INVALID_TURN_MODE"],
+    ["gemma", { selectors: { notASelector: "#x" } }, "INVALID_SELECTORS"],
+    ["askai", { selectors: { modelTrigger: "#picker" } }, "INVALID_MODEL_PICKER"],
+    ["gemma", { selectors: { modelIdAttribute: "href" } }, "INVALID_MODEL_ATTRIBUTE"]
+  ]
+  for (const [id, options, code] of cases) {
+    const report = await doctorWithSites({ [id]: options })
+    const site = siteOf(report, id)
+    expect(site.optionsValid).toBe(true)
+    expect(site.mappingReady).toBe(false)
+    // Gemma/Duck defaults are chat-ready; a broken override must not
+    // inherit that readiness in the nested mapping report.
+    expect(site.mapping.chatReady).toBe(false)
+    expect(site.mapping.pickerReady).toBe(false)
+    expect(site.mapping.error).toBe(code)
+    expect(site.mapping.missing).toEqual([code])
+    expect(site.guestEligible).toBe(site.mapping.guestEligible)
+    expect(site.authModes).toEqual(site.mapping.authModes)
+    expect(checkOf(report, id).ok).toBe(false)
+    expect(checkOf(report, id).detail).toContain(code)
+    expect(checkOf(report, id).detail).not.toContain("Mapping present")
+  }
+})
+
+test("invalid site options keep the full mapping shape instead of null", async () => {
+  for (const options of [null, { maxConversations: "private-invalid-value" }]) {
+    const report = await doctorWithSites({ gemma: options })
+    const gemma = siteOf(report, "gemma")
+    const duck = siteOf(report, "duckai")
+    expect(gemma.optionsValid).toBe(false)
+    expect(gemma.mapping).not.toBeNull()
+    expect(Object.keys(gemma.mapping).sort()).toEqual(Object.keys(duck.mapping).sort())
+    expect(gemma.mapping.chatReady).toBe(false)
+    expect(gemma.mapping.pickerReady).toBe(false)
+    expect(gemma.mapping.error).toBe("INVALID_BROWSER_OPTIONS")
+    expect(gemma.mapping.missing).toEqual(["INVALID_BROWSER_OPTIONS"])
+    expect(gemma.mappingReady).toBe(false)
+    expect(gemma.guestEligible).toBe(gemma.mapping.guestEligible)
+    expect(gemma.authModes).toEqual(gemma.mapping.authModes)
+    expect(checkOf(report, "gemma").ok).toBe(false)
+    expect(checkOf(report, "gemma").detail).toContain("INVALID_BROWSER_OPTIONS")
+    expect(checkOf(report, "gemma").detail).toContain("Invalid site options")
+    expect(JSON.stringify(report)).not.toContain("private-invalid-value")
+  }
+})
+
+test("pickerReady blocks ok: chat-ready without a picker is not configuration-ready", async () => {
+  const chat = { composer: "#composer", send: "#send", newChat: "#new", assistant: ".answer", busy: ".busy" }
+  const complete = { ...chat, modelSelect: "#model" }
+  const sites = {
+    g4f: { selectors: { assistant: ".answer" } },
+    askai: { selectors: chat },
+    "t3-chat": { selectors: { assistant: ".answer", modelSelect: "#model" } },
+    infinall: { selectors: complete },
+    arena: { selectors: complete }
+  }
+  const report = await doctorWithSites(sites)
+  const askai = siteOf(report, "askai")
+  expect(askai.mappingReady).toBe(true)
+  expect(askai.mapping.chatReady).toBe(true)
+  expect(askai.mapping.pickerReady).toBe(false)
+  expect(askai.mapping.error).toBeNull()
+  expect(checkOf(report, "askai").ok).toBe(false)
+  expect(checkOf(report, "askai").detail).toContain("BROWSER_CATALOGUE_UNAVAILABLE")
+  expect(checkOf(report, "askai").detail).toContain("picker")
+  // Every other site is ready, so picker readiness alone blocks ok.
+  expect(report.checks.filter((check) => !check.ok).map((check) => check.id)).toEqual(["askai"])
+  expect(report.ok).toBe(false)
+  const fixed = await doctorWithSites({ ...sites, askai: { selectors: complete } })
+  expect(siteOf(fixed, "askai").mapping.pickerReady).toBe(true)
+  expect(checkOf(fixed, "askai").ok).toBe(true)
+  expect(fixed.ok).toBe(true)
+})
+
+test("check detail names every failure instead of hiding mapping behind executable/picker", async () => {
+  const missingExe = "/nonexistent/maxrouter-doctor-browser"
+  const unmapped = await doctorWithSites({ askai: { executablePath: missingExe } })
+  const askaiDetail = checkOf(unmapped, "askai").detail
+  expect(checkOf(unmapped, "askai").ok).toBe(false)
+  expect(askaiDetail).toContain("BROWSER_MAPPING_REQUIRED")
+  expect(askaiDetail).toContain("composer")
+  expect(askaiDetail).toContain("BROWSER_CATALOGUE_UNAVAILABLE")
+  expect(askaiDetail).toContain("executable")
+  expect(siteOf(unmapped, "askai").mapping.error).toBe("BROWSER_MAPPING_REQUIRED")
+
+  const broken = await doctorWithSites({
+    gemma: { selectors: { turnMode: "bogus" }, executablePath: missingExe }
+  })
+  const gemmaDetail = checkOf(broken, "gemma").detail
+  expect(gemmaDetail).toContain("INVALID_TURN_MODE")
+  expect(gemmaDetail).toContain("executable")
+})
+
+// WAVE8B-5: per-model readiness UX. Doctor is offline (no model
+// identity, no claims read), harness status is exact-identity; both
+// share modelReadiness so tier/tool_call/next-action never drift.
+import { modelReadiness, formatReadiness } from "../src/doctor.mjs"
+import { BrowserHarness } from "../src/browser/harness.mjs"
+import { newProfileId } from "../src/browser/profiles.mjs"
+
+const flagsAt = (level, now = Date.now()) => ({
+  level, listed: level >= 0, selectable: level >= 1, answers: level >= 2,
+  continues: level >= 3, toolMarker: level >= 4, codingLoop: level >= 5,
+  toolCallClaim: level >= 4, codingAgentClaim: level >= 5,
+  repairAssisted: false, expiresAt: level < 0 ? null : now + 3_600_000
+})
+const readyMap = { chatReady: true, pickerReady: true, missing: [], error: null }
+
+test("readiness: untested exact identity advertises no tool_call and names the dispatch-free test", () => {
+  const r = modelReadiness({ site: "gemma", model: "ui-real", auth: "guest",
+    tested: flagsAt(-1), mapping: readyMap })
+  expect(r.tier).toMatchObject({ level: -1, id: "untested", display: "untested" })
+  expect(r.toolCall.advertised).toBe(false)
+  expect(r.toolCall.reason).toBe("untested")
+  expect(r.map.state).toBe("ready")
+  expect(r.nextAction.id).toBe("run-model-test-l1")
+  expect(r.nextAction.command).toContain("maxrouter_model_test")
+  expect(r.nextAction.command).toContain('"upTo":1')
+  expect(r.nextAction.command).toContain('"model":"ui-real"')
+  expect(formatReadiness(r)).toContain("tool_call: not advertised (untested)")
+  expect(formatReadiness(r)).toContain("next:")
+})
+
+test("readiness: L0-L3 is below-l4, next action is the explicit opt-in dispatch test to L4", () => {
+  for (const level of [0, 1, 2, 3]) {
+    const r = modelReadiness({ site: "duckai", model: "ui-x", auth: "signed-in",
+      tested: flagsAt(level), mapping: readyMap })
+    expect(r.tier.level).toBe(level)
+    expect(r.tier.display).toStartWith(`L${level} `)
+    expect(r.toolCall).toMatchObject({ advertised: false, reason: "below-l4" })
+    expect(r.nextAction.id).toBe("run-model-test-l4")
+    expect(r.nextAction.command).toContain('"upTo":4')
+    expect(r.nextAction.summary).toContain("opt-in")
+    expect(r.nextAction.summary).toContain("sends")
+  }
+})
+
+test("readiness: L4/L5 proven advertises tool_call; forged or expired flags read untested", () => {
+  const l4 = modelReadiness({ site: "gemma", model: "ui-real", auth: "guest",
+    tested: flagsAt(4), mapping: readyMap })
+  expect(l4.tier.display).toBe("L4 Tool marker")
+  expect(l4.toolCall).toMatchObject({ advertised: true, reason: "l4-proven" })
+  expect(l4.nextAction.id).toBe("optional-l5-host-probe")
+  const l5 = modelReadiness({ site: "gemma", model: "ui-real", auth: "guest",
+    tested: flagsAt(5), mapping: readyMap })
+  expect(l5.toolCall).toMatchObject({ advertised: true, reason: "l4-proven" })
+  expect(l5.nextAction.id).toBe("retest-before-expiry")
+  const forged = modelReadiness({ site: "gemma", model: "ui-real", auth: "guest",
+    tested: { ...flagsAt(-1), level: 4, toolCallClaim: true }, mapping: readyMap })
+  expect(forged.tier.level).toBe(-1)
+  expect(forged.toolCall.advertised).toBe(false)
+  const expired = modelReadiness({ site: "gemma", model: "ui-real", auth: "guest",
+    tested: { ...flagsAt(4), expiresAt: Date.now() - 1000 }, mapping: readyMap })
+  expect(expired.tier.level).toBe(-1)
+  expect(expired.toolCall.advertised).toBe(false)
+})
+
+test("readiness: opt-in enabled advertises without claiming a tier, map missing overrides everything", () => {
+  const optIn = modelReadiness({ site: "gemma", model: "ui-real", auth: "guest",
+    tested: flagsAt(1), mapping: readyMap, toolOptIn: true })
+  expect(optIn.toolCall).toMatchObject({ advertised: true, reason: "opt-in-enabled" })
+  expect(optIn.toolCall.detail).toContain("not a tested claim")
+  expect(optIn.tier.level).toBe(1)
+  expect(optIn.nextAction.id).toBe("run-model-test-l4")
+  const noMap = modelReadiness({ site: "g4f", model: "ui-real", auth: "guest",
+    tested: flagsAt(4), mapping: { chatReady: false, pickerReady: false,
+      missing: ["assistant"], error: "BROWSER_MAPPING_REQUIRED" }, toolOptIn: true })
+  expect(noMap.map.state).toBe("missing")
+  expect(noMap.toolCall).toMatchObject({ advertised: false, reason: "map-missing" })
+  expect(noMap.nextAction.id).toBe("complete-reviewed-map")
+  expect(noMap.nextAction.command).toContain("maxrouter inspect g4f")
+  expect(noMap.nextAction.steps.join(" ")).toContain("docs/BROWSER-MAPPING.md")
+})
+
+test("readiness: picker-missing and invalid maps get their own single next action", () => {
+  const picker = modelReadiness({ site: "askai", model: "ui-x", auth: "guest",
+    tested: flagsAt(-1), mapping: { chatReady: true, pickerReady: false, missing: [], error: null } })
+  expect(picker.map.state).toBe("picker-missing")
+  expect(picker.toolCall).toMatchObject({ advertised: false, reason: "picker-missing" })
+  expect(picker.nextAction.id).toBe("configure-reviewed-picker")
+  const invalid = modelReadiness({ site: "gemma", model: null, auth: null,
+    mapping: { chatReady: false, pickerReady: false, missing: ["INVALID_TURN_MODE"], error: "INVALID_TURN_MODE" } })
+  expect(invalid.map.state).toBe("invalid")
+  expect(invalid.toolCall.reason).toBe("map-invalid")
+  expect(invalid.nextAction.id).toBe("fix-browser-config")
+  expect(invalid.nextAction.command).toContain("doctor")
+})
+
+test("doctor JSON and human output carry per-site readiness without inventing models or claims", async () => {
+  const report = await doctorWithSites({})
+  for (const site of report.sites) {
+    expect(site.readiness.site).toBe(site.id)
+    expect(site.readiness.model).toBeNull()
+    expect(site.readiness.identityExact).toBe(false)
+    expect(site.readiness.tier.level).toBe(-1)
+    expect(site.readiness.toolCall.advertised).toBe(false)
+    expect(typeof site.readiness.nextAction.summary).toBe("string")
+    expect(site.readiness.nextAction.steps.length).toBeGreaterThan(0)
+  }
+  const gemma = siteOf(report, "gemma").readiness
+  expect(gemma.map.state).toBe("ready")
+  expect(gemma.toolCall.reason).toBe("identity-required")
+  expect(gemma.nextAction.id).toBe("discover-exact-model")
+  expect(gemma.nextAction.command).toContain("maxrouter_models")
+  const g4f = siteOf(report, "g4f").readiness
+  expect(g4f.map.state).toBe("missing")
+  expect(g4f.toolCall.reason).toBe("map-missing")
+  expect(g4f.nextAction.id).toBe("complete-reviewed-map")
+  const human = formatReport(report)
+  expect(human).toContain("readiness gemma (no exact model identity):")
+  expect(human).toContain("tool_call: not advertised (identity-required)")
+  expect(human).toContain("readiness g4f (no exact model identity):")
+  expect(human).toContain("tool_call: not advertised (map-missing)")
+  expect(human).toContain("next:")
+  // Config-broken doctor keeps the shape: no sites, no readiness invented.
+  const broken = await doctorWithSites({ gemma: null })
+  expect(siteOf(broken, "gemma").readiness.map.state).toBe("invalid")
+})
+
+test("harness status/listSites readiness is exact-identity and map-honest", async () => {
+  const previous = process.env.MULTIVERSE_CONFIG_DIR
+  const root = await mkdtemp(join(tmpdir(), "maxrouter-readiness-"))
+  process.env.MULTIVERSE_CONFIG_DIR = root
+  const emptyStore = { list: async () => [], load: async () => { throw new Error("BROWSER_CHECKPOINT_NOT_FOUND") } }
+  const harness = new BrowserHarness({
+    connections: { gemma: newProfileId(), g4f: newProfileId() },
+    checkpointStore: emptyStore,
+    runtimeFactory: () => ({ dispose: async () => {} })
+  })
+  try {
+    const listed = harness.listSites()
+    expect(listed.find((s) => s.id === "gemma").readiness.toolCall.reason).toBe("identity-required")
+    expect(listed.find((s) => s.id === "g4f").readiness.toolCall.reason).toBe("map-missing")
+    const exact = await harness.status({ site: "gemma", model: "ui-real", auth: "guest" })
+    expect(exact.readiness).toMatchObject({ site: "gemma", model: "ui-real", auth: "guest", identityExact: true })
+    expect(exact.readiness.tier.level).toBe(-1)
+    expect(exact.readiness.toolCall).toMatchObject({ advertised: false, reason: "untested" })
+    expect(exact.readiness.nextAction.command).toContain('"upTo":1')
+    const aggregate = await harness.status({ site: "gemma" })
+    expect(aggregate.readiness.identityExact).toBe(false)
+    expect(aggregate.readiness.toolCall.reason).toBe("identity-required")
+    const unmapped = await harness.status({ site: "g4f", model: "ui-x", auth: "guest", provider: "fixture" })
+    expect(unmapped.readiness.map.state).toBe("missing")
+    expect(unmapped.readiness.toolCall.reason).toBe("map-missing")
+    expect(unmapped.readiness.nextAction.id).toBe("complete-reviewed-map")
+  } finally {
+    await harness.dispose()
+    if (previous === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
+    else process.env.MULTIVERSE_CONFIG_DIR = previous
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test("harness status readiness flips to L4-proven only after the exact identity earns it", async () => {
+  const previous = process.env.MULTIVERSE_CONFIG_DIR
+  const root = await mkdtemp(join(tmpdir(), "maxrouter-readiness-l4-"))
+  process.env.MULTIVERSE_CONFIG_DIR = root
+  let answers = 0, remembered = null
+  const nonceIn = (text) => text.match(/MR-[A-Z2-7]{8}/)?.[0]
+  const turn = (answerText) => ({ answerText, dispatchCount: 1, cached: false,
+    answerCountBefore: answers, answerCountAfter: ++answers,
+    completionStable: true, challenge: false, errorCode: null,
+    conversationId: "conv-double-1", onlyNewTurnSent: true })
+  const probe = {
+    async listModels(key) { return { models: [{ model: key.model, selectable: true, locked: false }],
+      completenessProof: true, checkedModel: key.model, checkedUnchanged: true, dispatchCount: 0 } },
+    async selectModel(key) { return { selectedModel: key.model, identityProof: "checked-state",
+      reverifiedAfterFill: true, dispatchCount: 0, interstitial: null } },
+    async sendTurn(request) {
+      const nonce = nonceIn(request.prompt)
+      if (request.tier === 4) return turn(["[[MULTIVERSE_TOOL_CALL]]",
+        JSON.stringify({ name: "maxrouter_model_test_echo", arguments: { code: nonce } }),
+        "[[/MULTIVERSE_TOOL_CALL]]"].join("\n"))
+      if (request.tier === 3 && /again/.test(request.prompt)) return turn(remembered)
+      if (request.tier === 3) remembered = nonce
+      return turn([...nonce].reverse().join(""))
+    },
+    async sendToolResult(request) { return turn([...request.result.code].reverse().join("")) }
+  }
+  const harness = new BrowserHarness({ connections: { gemma: newProfileId() },
+    checkpointStore: { list: async () => [], load: async () => { throw new Error("BROWSER_CHECKPOINT_NOT_FOUND") } },
+    modelTestProbeFactory: async () => probe,
+    runtimeFactory: () => ({ dispose: async () => {} }) })
+  try {
+    const before = await harness.status({ site: "gemma", model: "ui-real", auth: "guest" })
+    expect(before.readiness.toolCall).toMatchObject({ advertised: false, reason: "untested" })
+    await harness.modelTest({ site: "gemma", model: "ui-real", auth: "guest", upTo: 4 })
+    const after = await harness.status({ site: "gemma", model: "ui-real", auth: "guest" })
+    expect(after.readiness.tier.display).toBe("L4 Tool marker")
+    expect(after.readiness.toolCall).toMatchObject({ advertised: true, reason: "l4-proven" })
+    expect(formatReadiness(after.readiness)).toContain("tool_call: advertised (l4-proven)")
+    // Wrong auth never inherits the claim.
+    const wrong = await harness.status({ site: "gemma", model: "ui-real", auth: "signed-in" })
+    expect(wrong.readiness.toolCall).toMatchObject({ advertised: false, reason: "untested" })
+  } finally {
+    await harness.dispose()
+    if (previous === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
+    else process.env.MULTIVERSE_CONFIG_DIR = previous
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test("readiness: configured toolOptIns flip exact ui2- identity; absent opt-in names config example", () => {
+  const now = Date.now()
+  const model = `ui2-${"a".repeat(32)}`
+  const optIns = [{ modelId: model, acknowledged: "enable tools (untested)",
+    issuedAt: now - 1_000, expiresAt: now + 3_600_000 }]
+  const enabled = modelReadiness({ site: "duckai", model, auth: "guest",
+    tested: flagsAt(-1, now), mapping: readyMap, toolOptIns: optIns, now })
+  expect(enabled.toolCall).toMatchObject({ advertised: true, reason: "opt-in-enabled" })
+  expect(enabled.tier.level).toBe(-1)
+  const absent = modelReadiness({ site: "duckai", model, auth: "guest",
+    tested: flagsAt(-1, now), mapping: readyMap, toolOptIns: [], now })
+  expect(absent.toolCall.advertised).toBe(false)
+  expect(absent.nextAction.configExample.sites.duckai.toolOptIns[0])
+    .toMatchObject({ modelId: model, acknowledged: "enable tools (untested)" })
+  expect(absent.nextAction.steps.join("\n")).toContain("toolOptIns config example")
+  expect(absent.nextAction.summary).toContain("owner-enable tools untested")
+  // Expired opt-in does not flip; the example is offered again.
+  const expired = modelReadiness({ site: "duckai", model, auth: "guest",
+    tested: flagsAt(-1, now), mapping: readyMap, now,
+    toolOptIns: [{ ...optIns[0], issuedAt: now - 7_200_000, expiresAt: now - 1 }] })
+  expect(expired.toolCall.advertised).toBe(false)
+  expect(expired.nextAction.configExample).toBeDefined()
+})
+
+test("readiness: a recorded marker failure outranks even a precomputed opt-in boolean", () => {
+  const now = Date.now()
+  const model = `ui2-${"b".repeat(32)}`
+  const r = modelReadiness({ site: "duckai", model, auth: "guest",
+    tested: { ...flagsAt(3, now), failed: true }, mapping: readyMap,
+    toolOptIn: true, now })
+  expect(r.toolCall.advertised).toBe(false)
+  expect(r.toolCall.reason).not.toBe("opt-in-enabled")
+})

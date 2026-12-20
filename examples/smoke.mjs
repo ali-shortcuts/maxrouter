@@ -1,6 +1,8 @@
 // Offline package registration check. Does not launch a browser or connect.
 import * as plugins from "../opencode.mjs"
-for (const [name, plugin] of Object.entries(plugins)) {
+// opencode.mjs also carries the OpenCode 2.x default {id, setup}; the
+// seven V1/Magpie provider functions are the named exports.
+for (const [name, plugin] of Object.entries(plugins).filter(([name]) => name !== "default")) {
   const hooks = await plugin({})
   try {
     const cfg = {}

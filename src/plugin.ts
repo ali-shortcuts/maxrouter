@@ -1,17 +1,29 @@
 // The OpenCode 2.x adapter is the canonical runtime implementation.
+// Real 2.6.4 loads the package "./server" entrypoint (opencode.mjs),
+// which re-exports this same default {id, setup} next to the seven V1
+// provider functions; this build entry mirrors it for TS consumers.
 // Keep this TypeScript build entry as a thin compatibility surface; do not
-// duplicate provider state. Explicit signatures keep emitted declarations
+// duplicate provider state. The runtime it re-exports carries the shared
+// host contract: scoped ui2- model ids (legacy migrated once with
+// verifiable scope), capability-honest name suffixes with tool_call
+// downgrade after >=2 marker failures, F11 sentinel headers for invalid
+// session/agent identity, stall form notification with checkpoint id,
+// and fail-closed auxiliary kinds (compaction is host-local, never a
+// website turn). Explicit signatures keep emitted declarations
 // independent of the untyped .mjs re-export, so strict TypeScript
 // consumers do not require allowJs/skipLibCheck.
 // @ts-ignore The JavaScript entry intentionally has no TypeScript declarations.
 import runtime from "../opencode2.mjs";
 
-export interface MultiversePlugin {
+export interface MaxRouterPlugin {
   id: string;
   setup: (ctx: unknown) => Promise<unknown>;
 }
 
 export const id: string = runtime.id;
-export const setup: MultiversePlugin["setup"] = runtime.setup;
-const plugin: MultiversePlugin = { id, setup };
+export const setup: MaxRouterPlugin["setup"] = runtime.setup;
+const plugin: MaxRouterPlugin = { id, setup };
 export default plugin;
+
+/** Pre-rename type name, kept as a compatibility alias. */
+export type MultiversePlugin = MaxRouterPlugin;

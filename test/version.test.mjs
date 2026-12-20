@@ -12,13 +12,16 @@ import { buildInfo, banner } from "../src/core/version.mjs"
 const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
 
 describe("version: one source of truth", () => {
-  test("the runtime version equals the package version", () => {
-    expect(buildInfo().version).toBe(pkg.version)
+  test("display version is two numbers; internal semver stays internal", () => {
+    // Owner rule: v0.2, v0.3, ..., v1.0 everywhere user-visible.
+    expect(buildInfo().internalVersion).toBe(pkg.version)
+    expect(buildInfo().version).toBe(pkg.version.replace(/\.0$/, ""))
+    expect(buildInfo().version).toMatch(/^\d+\.\d+$/)
     expect(buildInfo().version).not.toBe("unknown")
   })
 
   test("the banner carries the same version", () => {
-    expect(banner()).toContain(`opencode-multiverse-auth/${pkg.version}`)
+    expect(banner()).toContain(`maxrouter/${buildInfo().version}`)
     expect(banner()).toContain(buildInfo().runtime)
   })
 

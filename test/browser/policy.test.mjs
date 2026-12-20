@@ -121,7 +121,7 @@ describe("honest text-only compatibility", () => {
     expect(text).toContain("USER:\nhello")
     expect(text).toContain("plain text")
   })
-  for (const messages of [[], [{ role: "tool", content: "secret" }], [{ role: "user", content: [{ type: "image_url", image_url: "x" }] }], [{ role: "assistant", content: "done" }], [{ role: "user", content: "a".repeat(120001) }], [{ role: "user", content: "   " }], [{ role: "user", content: "" }]]) {
+  for (const messages of [[], [{ role: "tool", content: "secret" }], [{ role: "user", content: [{ type: "image_url", image_url: "x" }] }], [{ role: "assistant", content: "done" }], [{ role: "user", content: "a".repeat(256001) }], [{ role: "user", content: "   " }], [{ role: "user", content: "" }]]) {
     test("refuses unsupported or oversized transcript", () => { expect(() => transcriptOf(messages)).toThrow() })
   }
   test("never emits raw browser exception messages or invents usage", async () => {

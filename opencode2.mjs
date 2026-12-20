@@ -1,30 +1,99 @@
 // opencode2.mjs
 //
-// The OpenCode 2.x face of this package.
+// The OpenCode 2.x face of this package, verified against a real
+// OpenCode 2.6.4 install (temp HOME, fixture model double, no live site):
 //
-// OpenCode 2.x loads `exports["."]` and wants its default export to be
-// { id, setup(ctx) }. Our plugins are written for OpenCode 1.x / magpie's
-// plugin host (named function exports), which 2.x does not look for — so
-// before this file existed, `main` pointed at index.mjs and 2.x loaded the
-// package and registered nothing at all.
+// - The host loads exports["./server"] (opencode.mjs), NOT exports["."],
+//   and requires a default { id, setup } there; without it the whole
+//   plugin fails to load. opencode.mjs therefore re-exports this default
+//   alongside the seven V1/Magpie provider functions.
+// - Plain { id, setup } is accepted; Plugin.define from @opencode/plugin
+//   is not required and local-path plugins do not get dependencies
+//   installed, so this file must not import it.
+// - Providers must use the native package
+//   "@opencode/ai/providers/openai-compatible" with activation "enabled":
+//   activation "auto" models list but `run` reports them unavailable, and
+//   an "aisdk:" package is not dispatched through the session HTTP hooks.
+//   Models stay empty until a connected account's live UI discovery
+//   publishes them, so "enabled" never advertises an invented model.
+// - Requests are intercepted in session.hook("http.request"): setting
+//   event.response substitutes the local browser-bridge reply and no
+//   network request is made to the .invalid base URL. The legacy
+//   ctx.aisdk.hook("sdk") registration is kept only as a fallback for
+//   hosts that classify the provider as an AI SDK package; it does not
+//   fire for the native package in 2.6.4.
+// - The host retries provider failures (observed attempts 2-6 with
+//   backoff). A website turn must never be resent, so the "retry" hook
+//   vetoes every retry for these providers.
+// - Title generation is answered locally (title hook result) and other
+//   auxiliary kinds fail closed, compaction included: compaction is
+//   host-local bookkeeping, never a website turn. No auxiliary request
+//   may pollute the site conversation, and no compaction summary is
+//   invented or sent to the website on the user's behalf; a host that
+//   needs one must produce it locally or start a new session.
+// - Conversation correlation is ported from V1 chat.headers into
+//   session.hook("model.request"): session ID + hashed agent scope. A
+//   present-but-invalid session/agent identity is forwarded as an F11
+//   sentinel header the bridge refuses; it is never dropped into the
+//   shared unscoped namespace where agents would merge.
+// - Model identity is scoped (`ui2-…`, src/browser/model-identity.mjs):
+//   for the seven sites only scoped ids are advertised. A legacy `ui-…`
+//   id migrates exactly once, and only when the record carries a
+//   verifiable scope (site/mode/modality/provider + UI value) whose
+//   legacy hash matches; anything else fails closed and is not listed.
+// - Capability honesty is projected into the model name, the only
+//   user-visible channel beyond the tools boolean: "· untested" by
+//   default, "· tool marker proven (L4)" only on strict testedFlagsOf-
+//   valid, unexpired, TTL-capped L4+ evidence, "· tool marker failed"
+//   on a recorded marker failure, and "· tools untested (owner
+//   enabled)" when tools are offered solely on a live owner opt-in
+//   for that exact identity (risk acceptance, never a tier claim).
+//   The tools boolean follows the same validated bases (raw tool_call
+//   or legacy {tier,marker} evidence proves nothing), and a scoped
+//   ui2- id on a seven site is listed
+//   only with a scope that recomputes to it. Website limits are
+//   unknown: limit is always 0/0 and status/enabled are this face's
+//   own selectable-for-testing values, never forwarded row claims.
+// - Transforms are replayed by the host on every reload, so model
+//   refresh captures state in ONE provider transform and calls reload();
+//   it never registers another transform. Account-specific inventories
+//   carry sourceConnection so another account never sees them.
+// - Provider models() throws coded discovery errors (never a silent
+//   {}): refresh surfaces the precise code in the provider name and
+//   the host log with the sanitized lastDiscoveryError shape, keeps
+//   the previous inventory instead of silently emptying it, coalesces
+//   credential-event bursts into at most one trailing discovery, and
+//   never retries discovery automatically. A disconnect is the one
+//   emptying path, and it carries a BROWSER_LOGIN_REQUIRED diagnostic.
 //
-// What 1.x hooks carry over to 2.x:
-//
-//   auth.methods     → the integration's sign-in methods
-//   config()         → the provider, its package, base URL and models
-//   provider.models  → the signed-in account's own model list
-//   auth.loader      → each request's base URL, key, headers and fetch
-//
-// Magpie-specific usage/checkin/actions and its hook map are not ported to
-// the 2.x API. The site provider's sequential host-tool marker bridge is
-// separate: it is carried by the intercepted OpenAI-compatible request and
-// returned as the standard host tool-call response, without running tools
-// inside this plugin.
+// Magpie-specific usage/checkin/actions are not ported. The site
+// provider's sequential host-tool marker bridge is carried by the
+// intercepted OpenAI-compatible request and returned as the standard
+// host tool-call response; OpenCode executes every local tool itself.
 
 import { readFileSync } from "node:fs"
-import * as v1 from "./opencode.mjs"
+import {
+  InfinallAuthPlugin, ArenaAuthPlugin, G4FPlugin, AskAIPlugin,
+  DuckAIPlugin, GemmaPlugin, T3ChatPlugin, projectModelRecords
+} from "./index.mjs"
+
+// Explicit seven, not the index namespace: index also exports helpers
+// (defineBrowserProvider, buildInfo, banner) that are not providers.
+const v1 = { InfinallAuthPlugin, ArenaAuthPlugin, G4FPlugin, AskAIPlugin, DuckAIPlugin, GemmaPlugin, T3ChatPlugin }
+import { digest, validConversationKey, stripScopeHeaders, CONVERSATION_HEADER, AGENT_HEADER } from "./src/browser/conversations.mjs"
 
 const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
+
+// Closed allowlist (AGENTS.md): exactly these seven site providers.
+const SITE_IDS = ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena"]
+const NATIVE_PACKAGE = "@opencode/ai/providers/openai-compatible"
+// Bridge errors where a human step in the open browser window unblocks
+// the same session; these raise the non-blocking session form.
+const HUMAN_NEEDED_CODES = new Set([
+  "BROWSER_STALL_PAUSED_RESUMABLE", "BROWSER_SESSION_EXPIRED",
+  "BROWSER_CAPTCHA_REQUIRED", "BROWSER_SEND_DISABLED",
+  "BROWSER_LOGIN_REQUIRED", "BROWSER_CONTROL_OBSTRUCTED"
+])
 
 // A key the SDK is built with. The account's real one is swapped in per
 // request by wrapFetch, so a key read when the SDK was made can never go
@@ -45,49 +114,51 @@ const json = (v) => {
     return null
   }
 }
-const nonEmpty = (o) => (Object.keys(o).length ? o : undefined)
 
 // Convert the live website model catalogue to OpenCode's provider model
-// contract. tool_call is set only for this package's guarded host bridge;
-// OpenCode itself remains the executor of every local tool.
-export function modelsFrom(list, providerID) {
-  return Object.entries(record(list)).map(([key, m]) => {
-    const entry = record(m)
-    return {
-      id: String(entry.id ?? key),
-      modelID: String(entry.id ?? key),
-      providerID,
-      name: String(entry.name ?? key),
-      capabilities: {
-        tools: entry.tool_call === true,
-        input: ["text"],
-        output: ["text"]
-      },
-      variants: [],
-      time: { released: 0 },
-      cost: [],
-      status: "active",
-      enabled: true,
-      // Website limits are unknown and never invented: 0 is the 2.x
-      // "unknown" sentinel here, not a verified context/output limit.
-      limit: {
-        context: int(entry.limit?.context),
-        output: int(entry.limit?.output)
-      }
-    }
-  })
+// contract, through the shared strict capability/identity projection
+// in index.mjs (projectModelRecords): scoped ui2- ids only for the
+// seven and only with a recomputing scope, legacy migrated once with
+// verifiable scope, capability-honest name suffix, tools only on
+// validated L4+ tested flags or a live exact-identity owner opt-in
+// (labelled untested). OpenCode itself remains the executor of
+// every local tool.
+export function modelsFrom(list, providerID, now = Date.now()) {
+  return projectModelRecords(list, providerID, now).map((entry) => ({
+    id: entry.id,
+    modelID: entry.id,
+    providerID,
+    name: entry.name,
+    capabilities: {
+      tools: entry.tool_call === true,
+      input: ["text"],
+      output: ["text"]
+    },
+    variants: [],
+    time: { released: 0 },
+    cost: [],
+    // Untested models stay active/enabled: a model the host will not
+    // let the user select can never be tested. These are this face's
+    // own values; a row's status/enabled claim is never forwarded
+    // (the projection strips it), and no other status value is
+    // invented before the 2.x host schema is verified for it.
+    status: "active",
+    enabled: true,
+    // Website limits are unknown and never invented or forwarded from
+    // a row: 0 is accepted by the real host (verified 2.6.4) and means
+    // "unknown" here, not a verified context/output limit.
+    limit: { context: 0, output: 0 }
+  }))
 }
 
-// The plugins this package exports, read the way magpie's host and OpenCode
-// 1.x read them: a default {server} is the plugin, else every function
-// export and every {server} object. Non-function helper exports (SITES,
-// buildInfo, banner) are objects/values and are skipped here.
+// The V1/Magpie provider functions in a module: every function export
+// and every {server} object, ignoring a V2 default {id, setup} (the
+// dual-entrypoint shape the real 2.x host loads from ./server). A
+// default {server} with no named functions is the single V1 plugin.
 export function pluginsOf(mod) {
-  const d = mod?.default
-  if (d && typeof d === "object" && ("server" in d || "id" in d || "tui" in d))
-    return typeof d.server === "function" ? [d.server] : []
   const out = []
-  for (const value of Object.values(mod ?? {})) {
+  for (const [key, value] of Object.entries(mod ?? {})) {
+    if (key === "default") continue
     const fn =
       typeof value === "function"
         ? value
@@ -96,6 +167,7 @@ export function pluginsOf(mod) {
           : null
     if (fn && !out.includes(fn)) out.push(fn)
   }
+  if (!out.length && typeof mod?.default?.server === "function") out.push(mod.default.server)
   return out
 }
 
@@ -151,12 +223,27 @@ export function wrapFetch(next, base, options) {
 
 // ---- one plugin ---------------------------------------------------------
 
+// Plugin options from opencode.json(c) ({package, options} form) reach
+// ctx.options. Accept either a per-site map ({duckai: {...}, ...}) or
+// one flat browser-options object applied to every site. Anything else
+// is rejected by the provider's own option validation, failing closed.
+export function optionsFor(authID, options) {
+  const opts = record(options)
+  const keys = Object.keys(opts)
+  if (keys.length && keys.every((k) => SITE_IDS.includes(k))) return record(opts[authID])
+  return opts
+}
+
 async function setupPlugin(ctx, fn, live, options) {
-  const directory = ctx?.location?.directory ?? process.cwd()
+  const directory = ctx.location?.directory ?? process.cwd()
+  const project = ctx.location?.project ?? { directory, canonical: directory }
 
   const hooks =
     (await fn(
-      { client: undefined, directory, worktree: directory, project: {}, serverUrl: undefined, $: undefined },
+      // Real location/project from the host; client/serverUrl/$ are V1
+      // host objects this plugin never uses, so they stay undefined
+      // rather than fabricated stand-ins.
+      { client: undefined, directory, worktree: directory, project, serverUrl: undefined, $: undefined },
       options
     )) ?? {}
 
@@ -168,98 +255,112 @@ async function setupPlugin(ctx, fn, live, options) {
 
   const auth = hooks.auth
   const authID = auth?.provider ? String(auth.provider) : undefined
+  // Fail closed: a provider with no auth identity or no sign-in method
+  // registers nothing usable; that is a setup failure, not an empty
+  // plugin the user discovers later in the model picker.
+  if (!authID || !Array.isArray(auth.methods) || !auth.methods.length)
+    throw new Error("browser provider registered no auth provider/methods")
   const providers = record(cfg.provider)
-  const provider = record(providers[authID ?? ""])
-  // V2 names AI-SDK-backed provider packages with the "aisdk:" scheme.
-  // V1's "npm" field is a bare package name, so passing it through unchanged
-  // registers a source that the V2 loader cannot classify as an AI SDK package.
-  const legacyPackage = String(provider.npm ?? provider.package ?? "@ai-sdk/openai-compatible")
-  const npm = legacyPackage.startsWith("aisdk:") || legacyPackage.startsWith("@opencode/ai/")
-    ? legacyPackage
-    : `aisdk:${legacyPackage}`
+  const provider = record(providers[authID])
   const baseURL = provider.api ?? provider.options?.baseURL ?? hooks.provider?.baseURL
+  const providerName = String(provider.name ?? authID)
 
   // ---- sign-in methods --------------------------------------------------
+  // Declarative registration verified on 2.6.4: editor.update(id, cb)
+  // creates/names the integration; editor.method.update registers each
+  // method. The authorize callback shape below is what `auth login`
+  // drove successfully (auto mode, credential stored, models listed).
 
-  if (authID && Array.isArray(auth.methods) && auth.methods.length) {
-
-    await ctx.integration?.transform?.((editor) => {
-      let keyed = false
-      auth.methods.forEach((m, i) => {
-        if (!m) return
-        const label = String(m.label ?? authID)
-        // A paste-style method needs no authorize(): 2.x registers it as a
-        // plain key the user pastes in.
-        if (m.type === "api" && typeof m.authorize !== "function") {
-          if (keyed) return
-          keyed = true
-          editor.method?.update?.({
-            integrationID: authID,
-            method: { type: "key", label, ...(m.placeholder ? { placeholder: String(m.placeholder) } : {}) }
-          })
-          return
-        }
-        if (typeof m.authorize !== "function") return
-        editor.method?.update?.({
+  await ctx.integration.transform((editor) => {
+    editor.update(authID, (integration) => { integration.name = providerName })
+    let keyed = false
+    auth.methods.forEach((m, i) => {
+      if (!m) return
+      const label = String(m.label ?? authID)
+      // A paste-style method needs no authorize(): 2.x registers it as a
+      // plain key the user pastes in.
+      if (m.type === "api" && typeof m.authorize !== "function") {
+        if (keyed) return
+        keyed = true
+        editor.method.update({
           integrationID: authID,
-          // Forward host prompts (the masked cookie paste) so inline entry
-          // works wherever the 2.x host supports prompts; hosts that ignore
-          // the field keep the helper-page fallback inside authorize().
-          method: { id: `v1-${i}`, type: "oauth", label, ...(Array.isArray(m.prompts) && m.prompts.length ? { prompts: m.prompts } : {}) },
-          async authorize(answer) {
-              const inputs = Object.fromEntries(
-                Object.entries(record(answer)).map(([k, v]) => [k, String(v)])
-              )
-              const r = await m.authorize(inputs)
-              if (m.type === "api") {
-                return {
-                  url: "",
-                  instructions: "",
-                  mode: "auto",
-                  callback: Promise.resolve().then(() => credentialOf(`v1-${i}`, r))
-                }
-              }
-              if (r?.method === "code")
-                return {
-                  url: String(r.url ?? ""),
-                  instructions: String(r.instructions ?? ""),
-                  mode: "code",
-                  callback: async (code) => credentialOf(`v1-${i}`, await r.callback(code))
-                }
-              const callback = Promise.resolve()
-                .then(() => r.callback())
-                .then((res) => credentialOf(`v1-${i}`, res))
-              callback.catch(() => {})
+          method: { type: "key", label, ...(m.placeholder ? { placeholder: String(m.placeholder) } : {}) }
+        })
+        return
+      }
+      if (typeof m.authorize !== "function") return
+      editor.method.update({
+        integrationID: authID,
+        // Forward host prompts (the masked cookie paste) so inline entry
+        // works wherever the 2.x host supports prompts; hosts that ignore
+        // the field keep the helper-page fallback inside authorize().
+        method: { id: `v1-${i}`, type: "oauth", label, ...(Array.isArray(m.prompts) && m.prompts.length ? { prompts: m.prompts } : {}) },
+        async authorize(answer) {
+            const inputs = Object.fromEntries(
+              Object.entries(record(answer)).map(([k, v]) => [k, String(v)])
+            )
+            const r = await m.authorize(inputs)
+            if (m.type === "api") {
               return {
-                url: String(r?.url ?? ""),
-                instructions: String(r?.instructions ?? ""),
+                url: "",
+                instructions: "",
                 mode: "auto",
-                callback
+                callback: Promise.resolve().then(() => credentialOf(`v1-${i}`, r))
               }
             }
-        })
+            if (r?.method === "code")
+              return {
+                url: String(r.url ?? ""),
+                instructions: String(r.instructions ?? ""),
+                mode: "code",
+                callback: async (code) => credentialOf(`v1-${i}`, await r.callback(code))
+              }
+            const callback = Promise.resolve()
+              .then(() => r.callback())
+              .then((res) => credentialOf(`v1-${i}`, res))
+            callback.catch(() => {})
+            return {
+              url: String(r?.url ?? ""),
+              instructions: String(r?.instructions ?? ""),
+              mode: "auto",
+              callback
+            }
+          }
       })
     })
-  }
+  })
 
   // ---- the provider -----------------------------------------------------
+  // One transform captures mutable inventory state; refresh updates the
+  // capture and calls reload() (the host replays transforms). Registering
+  // a new transform per refresh would accumulate stale inventories.
 
-
-  let listed = []
-  if (authID) {
-    const info = {
-      id: authID,
-      integrationID: authID,
-      name: String(provider.name ?? authID),
-      activation: "auto",
-      package: npm,
-      ...(baseURL ? { settings: { baseURL: String(baseURL) } } : {})
-    }
-    listed = modelsFrom(provider.models ?? hooks.provider?.models ?? {}, authID)
-    await ctx.provider?.transform?.((editor) => {
-      editor.add?.({ info, models: listed })
-    })
+  const inventory = {
+    models: modelsFrom(provider.models ?? hooks.provider?.models ?? {}, authID),
+    sourceConnection: undefined,
+    // Sanitized {code, site, operation:"models", at, automaticRetry:false}
+    // for the last failed discovery, or null. Shown in the provider
+    // name (the user-visible channel) and the host log; cleared by the
+    // next successful discovery. Never a raw error message.
+    lastDiscoveryError: null
   }
+  const info = {
+    id: authID,
+    integrationID: authID,
+    name: providerName,
+    activation: "enabled",
+    package: NATIVE_PACKAGE,
+    ...(baseURL ? { settings: { baseURL: String(baseURL) } } : {})
+  }
+  await ctx.provider.transform((editor) => {
+    editor.add({
+      info: inventory.lastDiscoveryError
+        ? { ...info, name: `${providerName} · model discovery failed: ${inventory.lastDiscoveryError.code}` }
+        : info,
+      models: inventory.models,
+      ...(inventory.sourceConnection ? { sourceConnection: inventory.sourceConnection } : {})
+    })
+  })
 
   // ---- requests ---------------------------------------------------------
 
@@ -267,7 +368,16 @@ async function setupPlugin(ctx, fn, live, options) {
   // account changes.
   let loaded = null
   const getAuth = async () => {
-    const c = await ctx.integration?.connection?.active(authID).catch?.(() => undefined)
+    const active = await ctx.integration.connection.active(authID).catch?.(() => undefined)
+    if (!active) return undefined
+    // Real 2.6.4: active() returns only a credential reference
+    // ({type:"credential", id, label, method}); the credential value
+    // (with our metadata.v1 profile reference) comes from resolve().
+    // Reading metadata/access off active() silently yields no profile,
+    // so models never publish and every request looks signed out.
+    let c = active
+    if (active.type === "credential" && typeof ctx.integration.connection.resolve === "function")
+      c = await ctx.integration.connection.resolve(active).catch?.(() => undefined)
     if (!c) return undefined
     if (c.type === "key") return { type: "api", key: c.key }
     const meta = record(c.metadata).v1
@@ -296,7 +406,135 @@ async function setupPlugin(ctx, fn, live, options) {
     return loaded.p
   }
 
-  if (authID && typeof ctx.aisdk?.hook === "function") {
+  const localFetch = async (request) => {
+    const opts = await loaderOptions()
+    if (typeof opts.fetch !== "function")
+      return Response.json({ error: { code: "BROWSER_ONLY_POLICY", message: "The local browser bridge is unavailable; no network fallback was used." } }, { status: 400 })
+    return opts.fetch(request)
+  }
+
+  // Hooks are registered with a providerID filter; if a host event
+  // nevertheless names another provider, it is not ours to answer,
+  // veto, title or scope — seven unfiltered hooks would otherwise
+  // overwrite each other (and foreign providers' retries/titles).
+  const foreignEvent = (event) => {
+    const named = [event?.providerID, event?.model?.providerID]
+      .filter((value) => typeof value === "string" && value)
+    return named.some((value) => value !== authID)
+  }
+
+  // Primary dispatch path (native package): substitute the bridge reply.
+  // Only the agent loop ("primary") may become a website turn. Every
+  // auxiliary kind fails closed — compaction included: compaction is
+  // host-local bookkeeping, so it is never sent to the website, never
+  // pollutes the site conversation, and no summary is invented for it.
+  await ctx.session.hook("http.request", async (event) => {
+    if (!live.on || foreignEvent(event)) return
+    if (event.kind && event.kind !== "primary") {
+      event.response = Response.json(
+        { error: { code: "BROWSER_UNSUPPORTED_PARAMETER", message: event.kind === "compaction"
+          ? "Compaction is host-local and is not sent to the website; no browser message was sent. Summarize locally or start a new session; the website conversation is unchanged."
+          : `Auxiliary ${event.kind} requests are not sent to the website; no browser message was sent.` } },
+        { status: 400 }
+      )
+      return
+    }
+    event.response = await localFetch(event.request)
+    // Human-needed surface (verified 2.6.4): a session form is the
+    // host's non-blocking prompt. On a stall-class bridge error, ask
+    // the human to act in the open browser window, then send again in
+    // the same session. A validated checkpoint UUID from the bridge
+    // error is surfaced in the form so the paused task is identifiable;
+    // anything else in the body is never echoed. Best-effort only: form
+    // failure never masks the precise error code, and answering the
+    // form never resends a turn.
+    if (event.response?.status >= 400 && typeof ctx.session.form?.create === "function") {
+      try {
+        const text = await event.response.clone().text()
+        let code = null, checkpointId = null
+        try {
+          const parsed = JSON.parse(text)?.error
+          if (typeof parsed?.code === "string") code = parsed.code
+          if (typeof parsed?.checkpoint_id === "string" &&
+              /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(parsed.checkpoint_id))
+            checkpointId = parsed.checkpoint_id
+        } catch {}
+        code ??= /BROWSER_(STALL_PAUSED_RESUMABLE|SESSION_EXPIRED|CAPTCHA_REQUIRED|SEND_DISABLED|LOGIN_REQUIRED|CONTROL_OBSTRUCTED)/.exec(text)?.[0] ?? null
+        if (HUMAN_NEEDED_CODES.has(code)) {
+          const checkpoint = checkpointId ? ` Paused at checkpoint ${checkpointId}; it resumes exactly where it stopped.` : ""
+          await Promise.race([
+            ctx.session.form.create({
+              sessionID: event.sessionID,
+              title: `${providerName}: action needed in the browser window`,
+              fields: [{
+                key: "done", type: "boolean",
+                label: (code === "BROWSER_CAPTCHA_REQUIRED" || code === "BROWSER_STALL_PAUSED_RESUMABLE"
+                  ? "I solved the challenge in the open browser window; I will send again in this session"
+                  : "I finished the step in the open browser window; I will send again in this session") + checkpoint
+              }]
+            }),
+            new Promise((r) => setTimeout(r, 3_000))
+          ])
+        }
+      } catch {}
+    }
+  }, { providerID: authID })
+
+  // Conversation correlation, ported from V1 chat.headers. The host
+  // already sends x-opencode-session; the explicit x-maxrouter-*
+  // headers (legacy x-multiverse-* is read-accepted by the bridge,
+  // never emitted) add the hashed agent scope so two agents on one site never share a
+  // tab/history. Identity degradation fails closed (F11): a
+  // present-but-invalid session or agent identity is forwarded as a
+  // sentinel the bridge refuses (BROWSER_INVALID_CONVERSATION), never
+  // silently dropped into the shared unscoped namespace where agents
+  // would merge. Absent identity stays absent.
+  await ctx.session.hook("model.request", (event) => {
+    if (foreignEvent(event)) return
+    if (!event.headers || typeof event.headers !== "object") return
+    stripScopeHeaders(event.headers)
+    const agent = event.agent
+    const agentInvalid = agent !== undefined && agent !== null && agent !== ""
+      && (typeof agent !== "string" || !agent.trim() || agent.length > 256)
+    if (event.sessionID !== undefined && event.sessionID !== null
+        && !validConversationKey(event.sessionID)) {
+      event.headers[CONVERSATION_HEADER] = "invalid-conversation-identity!"
+      if (agentInvalid) event.headers[AGENT_HEADER] = "invalid-agent-identity"
+      return
+    }
+    if (!validConversationKey(event.sessionID)) {
+      if (agentInvalid) event.headers[AGENT_HEADER] = "invalid-agent-identity"
+      return
+    }
+    event.headers[CONVERSATION_HEADER] = event.sessionID
+    if (agentInvalid) event.headers[AGENT_HEADER] = "invalid-agent-identity"
+    else if (typeof agent === "string" && agent.trim())
+      event.headers[AGENT_HEADER] = digest(agent.trim())
+  }, { providerID: authID })
+
+  // Never resend a website turn: veto every host retry for this provider.
+  // The precise bridge error code surfaces to the user instead, and the
+  // same session can continue with a new prompt after a stall/challenge.
+  await ctx.session.hook("retry", (event) => {
+    if (foreignEvent(event)) return
+    event.decision = { retry: false }
+  }, { providerID: authID })
+
+  // Title generation is local bookkeeping, never a website turn.
+  // Derive it from the user's own first line so sessions stay distinct.
+  await ctx.session.hook("title", (event) => {
+    if (foreignEvent(event)) return
+    const texts = (Array.isArray(event.messages) ? event.messages : [])
+      .filter((m) => m?.role === "user")
+      .map((m) => typeof m.content === "string" ? m.content
+        : Array.isArray(m.content) ? m.content.map((part) => part?.text ?? "").join(" ") : "")
+    const line = texts.join(" ").split("\n").map((l) => l.trim()).find(Boolean)
+    event.result = line ? line.slice(0, 60) : providerName
+  }, { providerID: authID })
+
+  // Legacy fallback for hosts that dispatch this provider as an AI SDK
+  // package. Does not fire for the native package on 2.6.4.
+  if (typeof ctx.aisdk?.hook === "function") {
     await ctx.aisdk.hook(
       "sdk",
       async (evt) => {
@@ -311,53 +549,134 @@ async function setupPlugin(ctx, fn, live, options) {
     )
   }
 
-  // The account's own model list, read once the sign-in settles. 2.x has no
-  // provider.models hook, so this runs here and reloads on account change.
-  let refreshGeneration = 0
-  const refresh = async () => {
-    const generation = ++refreshGeneration
-    const current = () => live.on && generation === refreshGeneration
-    if (!authID || typeof hooks.provider?.models !== "function") return
-    const a = await getAuth()
-    if (!current() || (!a && generation === 1)) return
-    const got = a
-      ? await hooks.provider.models({ id: authID, models: provider.models ?? {} }, { auth: a })
-      : provider.models ?? {}
-    if (!got || typeof got !== "object" || !current()) return
-    const models = modelsFrom(got, authID)
-    await ctx.provider?.transform?.((editor) => {
-      if (!current()) return
-      editor.add?.({
-        info: {
-          id: authID,
-          integrationID: authID,
-          name: String(provider.name ?? authID),
-          activation: "auto",
-          package: npm,
-          ...(baseURL ? { settings: { baseURL: String(baseURL) } } : {})
-        },
-        models
-      })
-    })
-    if (!current()) return
-    await ctx.provider?.reload?.()
-    if (current()) await ctx.model?.reload?.()
+  // The account's own model list, read once the sign-in settles and on
+  // account change. Updates the captured inventory + reload only.
+  // models() throws coded discovery errors instead of returning a
+  // silent {}: a failure keeps the previous inventory, surfaces the
+  // precise code + lastDiscoveryError, and is never retried here.
+  const CODE_PATTERN = /^[A-Z][A-Z0-9_]{2,63}$/
+  const discoveryCodeOf = (error) => {
+    for (const candidate of [error?.code, String(error?.message || "").split(":", 1)[0].trim()])
+      if (typeof candidate === "string" && CODE_PATTERN.test(candidate)) return candidate
+    return "BROWSER_OPERATION_FAILED"
   }
-  void refresh().catch(() => {})
+  // The provider-recorded lastDiscoveryError (auth action
+  // "discovery-status") wins when it names this failure; anything
+  // malformed, stale or for another site falls back to the sanitized
+  // shape built from the coded error. Codes/timestamps only.
+  const recordedDiscoveryError = async (error) => {
+    const code = discoveryCodeOf(error)
+    const fallback = { code, site: authID, operation: "models", at: Date.now(), automaticRetry: false }
+    if (typeof auth?.action !== "function") return fallback
+    try {
+      const status = await Promise.race([
+        auth.action("discovery-status", getAuth),
+        new Promise((r) => setTimeout(() => r(null), 1_000))
+      ])
+      const raw = status?.lastDiscoveryError
+      if (raw && typeof raw === "object" && raw.code === code && raw.site === authID
+          && raw.operation === "models" && Number.isFinite(raw.at) && raw.at >= 0
+          && raw.automaticRetry === false)
+        return { code, site: authID, operation: "models", at: raw.at, automaticRetry: false }
+    } catch {}
+    return fallback
+  }
+  const reloadInventory = async () => {
+    try {
+      await ctx.provider.reload()
+      if (live.on) await ctx.model?.reload?.()
+    } catch (error) {
+      console.error(`${pkg.name}: provider reload failed for ${authID}: ${discoveryCodeOf(error)}`)
+    }
+  }
+  let refreshGeneration = 0
+  let refreshInFlight = null
+  let refreshPending = false
+  const refreshOnce = async () => {
+    const generation = ++refreshGeneration
+    // A queued trailing refresh supersedes this run's outcome: its
+    // account/state is newer, so a stale result or diagnostic is
+    // never applied over it.
+    const current = () => live.on && generation === refreshGeneration && !refreshPending
+    if (typeof hooks.provider?.models !== "function") return
+    const connection = await ctx.integration.connection.active(authID).catch?.(() => undefined)
+    const a = await getAuth()
+    if (!live.on || refreshPending) return
+    if (!a) {
+      // Never connected at startup is a normal state for the seven
+      // providers, not a discovery failure. Losing a connected
+      // account empties its inventory (another account must never
+      // see it) — with a precise diagnostic, never silently.
+      if (generation === 1) return
+      if (!inventory.models.length && !inventory.sourceConnection && !inventory.lastDiscoveryError) return
+      inventory.models = []
+      inventory.sourceConnection = undefined
+      inventory.lastDiscoveryError = await recordedDiscoveryError(new Error("BROWSER_LOGIN_REQUIRED"))
+      if (!current()) return
+      console.error(`${pkg.name}: model discovery failed for ${authID}: BROWSER_LOGIN_REQUIRED; lastDiscoveryError=${JSON.stringify(inventory.lastDiscoveryError)}; model inventory emptied because no account is connected; no automatic retry was sent`)
+      await reloadInventory()
+      return
+    }
+    let projected
+    try {
+      const got = await hooks.provider.models({ id: authID, models: provider.models ?? {} }, { auth: a })
+      if (!got || typeof got !== "object" || Array.isArray(got))
+        throw new Error("BROWSER_CATALOGUE_UNAVAILABLE")
+      projected = modelsFrom(got, authID)
+      // An empty result (or every row dropped in projection) is a
+      // discovery failure, not "the site offers no models": upstream
+      // discovery throws BROWSER_CATALOGUE_EMPTY for a settled-empty
+      // picker, so a {} here is a contract break to surface.
+      if (!projected.length)
+        throw new Error(Object.keys(got).length ? "BROWSER_CATALOGUE_UNAVAILABLE" : "BROWSER_CATALOGUE_EMPTY")
+    } catch (error) {
+      if (!current()) return
+      inventory.lastDiscoveryError = await recordedDiscoveryError(error)
+      if (!current()) return
+      console.error(`${pkg.name}: model discovery failed for ${authID}: ${inventory.lastDiscoveryError.code}; lastDiscoveryError=${JSON.stringify(inventory.lastDiscoveryError)}; previous model inventory kept (${inventory.models.length} model(s)); no automatic retry was sent`)
+      await reloadInventory()
+      return
+    }
+    if (!current()) return
+    inventory.models = projected
+    inventory.sourceConnection = connection
+    inventory.lastDiscoveryError = null
+    await reloadInventory()
+  }
+  // Coalesce: a credential-event burst shares the in-flight discovery
+  // and queues at most one trailing run — never a parallel storm of
+  // browser discoveries, and never an automatic retry of a failure.
+  const refresh = () => {
+    if (refreshInFlight) {
+      refreshPending = true
+      return refreshInFlight
+    }
+    refreshInFlight = (async () => {
+      do {
+        refreshPending = false
+        await refreshOnce()
+      } while (refreshPending && live.on)
+    })().catch((error) => {
+      console.error(`${pkg.name}: model refresh failed for ${authID}: ${discoveryCodeOf(error)}; no automatic retry was sent`)
+    }).finally(() => { refreshInFlight = null })
+    return refreshInFlight
+  }
+  // Await the first refresh (bounded) so a fresh host process lists the
+  // connected account's models instead of racing process exit; discovery
+  // continues in the background past the bound and reloads when done.
+  await Promise.race([refresh(), new Promise((r) => setTimeout(r, 60_000))])
 
-  if (authID && ctx.event?.subscribe) {
+  if (ctx.event?.subscribe) {
     void (async () => {
       try {
         for await (const event of ctx.event.subscribe({
           types: ["credential.switched", "credential.updated"]
         })) {
           if (!live.on) return
-          if (event?.type === "credential.switched" && event?.data?.integrationID === authID) {
+          if ((event?.type === "credential.switched" || event?.type === "credential.updated") &&
+              event?.data?.integrationID === authID) {
             loaded = null
-            void refresh().catch(() => {})
-          } else if (event?.type === "credential.updated" && event?.data?.integrationID === authID) {
-            loaded = null
-            void refresh().catch(() => {})
+            void refresh()
           }
         }
       } catch {}
@@ -367,6 +686,57 @@ async function setupPlugin(ctx, fn, live, options) {
   return hooks
 }
 
+// Required host domains. Missing any of these previously produced a
+// silently empty plugin (optional chaining everywhere); setup now fails
+// loudly so the host log names the actual contract break.
+const REQUIRED = [
+  ["integration.transform", (ctx) => ctx.integration?.transform],
+  ["integration.connection.active", (ctx) => ctx.integration?.connection?.active],
+  ["provider.transform", (ctx) => ctx.provider?.transform],
+  ["provider.reload", (ctx) => ctx.provider?.reload],
+  ["session.hook", (ctx) => ctx.session?.hook]
+]
+
+export async function setup(ctx, mod = v1) {
+  const missing = REQUIRED.filter(([, get]) => typeof get(ctx ?? {}) !== "function").map(([name]) => name)
+  if (missing.length)
+    throw new Error(`${pkg.name}: missing required host domain(s): ${missing.join(", ")}; plugin not registered`)
+  const live = { on: true }
+  const hooks = []
+  const failures = []
+  for (const fn of pluginsOf(mod)) {
+    let created
+    try {
+      // Per-site option maps are narrowed by the provider's site id
+      // (attached in index.mjs) before its runtime is created, so an
+      // unknown option fails that provider closed instead of leaking
+      // into every site.
+      hooks.push(await setupPlugin(ctx, async (input, options) => {
+        created = await fn(input, options)
+        return created
+      }, live, optionsFor(fn.siteId, ctx.options ?? {})))
+    } catch (e) {
+      // A host registration failure must not leak the runtime/helper that was
+      // already created. Cleanup failure must not stop the other providers.
+      failures.push(e)
+      await Promise.resolve().then(() => created?.dispose?.()).catch(() => {})
+      console.error(`${pkg.name}: browser provider setup failed for ${fn.siteId ?? "unknown site"}; check local configuration`)
+    }
+  }
+  if (!hooks.length) {
+    live.on = false
+    throw new Error(`${pkg.name}: no browser provider registered (${failures.length} setup failure(s)); see host log`)
+  }
+  return async () => {
+    live.on = false
+    await Promise.allSettled(hooks.map((hook) => hook?.dispose?.()))
+  }
+}
+
+// Dual-entrypoint shape: V2 reads id/setup; a V1 host that calls
+// server() gets no hooks from the default (the seven named provider
+// functions in opencode.mjs are the V1 surface), never a fake provider.
+export default { id: pkg.name, setup: (ctx) => setup(ctx), server: async () => ({}) }
 // A 1.x sign-in result as a 2.x credential: OAuth for both kinds, the 1.x
 // auth kept whole in its metadata. No refresh is registered, so 2.x hands
 // the credential over as it is and the plugin's own loader renews it.
@@ -403,28 +773,3 @@ export function credentialOf(methodID, r) {
     metadata: { v1: saved }
   }
 }
-
-export async function setup(ctx, mod = v1) {
-  const live = { on: true }
-  const hooks = []
-  for (const fn of pluginsOf(mod)) {
-    let created
-    try {
-      hooks.push(await setupPlugin(ctx, async (...args) => {
-        created = await fn(...args)
-        return created
-      }, live, {}))
-    } catch (e) {
-      // A host registration failure must not leak the runtime/helper that was
-      // already created. Cleanup failure must not stop the other providers.
-      await Promise.resolve().then(() => created?.dispose?.()).catch(() => {})
-      console.error(`${pkg.name}: browser provider setup failed; check local configuration`)
-    }
-  }
-  return async () => {
-    live.on = false
-    await Promise.allSettled(hooks.map((hook) => hook?.dispose?.()))
-  }
-}
-
-export default { id: pkg.name, setup: (ctx) => setup(ctx) }

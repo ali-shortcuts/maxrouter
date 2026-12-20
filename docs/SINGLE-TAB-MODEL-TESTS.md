@@ -1,4 +1,4 @@
-# Gemma / Duck.ai model-test tabs
+# MaxRouter — Gemma / Duck.ai model-test tabs
 
 > Superseded in part 2026-12-15 (owner request): keyless fresh-start
 > model-test probes now run on bounded parallel tabs (max 4) in the

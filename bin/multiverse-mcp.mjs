@@ -5,7 +5,7 @@ import { createMcpServer } from "../src/browser/mcp.mjs"
 import { BrowserHarness } from "../src/browser/harness.mjs"
 
 if (process.argv.length > 2) {
-  console.error("USAGE_ERROR: multiverse-mcp takes no arguments; it serves MCP over stdio.")
+  console.error("USAGE_ERROR: maxrouter-mcp takes no arguments; it serves MCP over stdio.")
   process.exit(1)
 }
 let harness, server, closing

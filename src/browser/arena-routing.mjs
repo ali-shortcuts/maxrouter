@@ -1,0 +1,377 @@
+// Arena modality routing: taxonomy + pure routing decisions (lane A).
+//
+// Evidence basis: docs/ARENA-RUNBOOK.md and the Arena taxonomy in
+// sites.mjs (anonymous public-UI snapshots, 2026-12-19). Arena has NO
+// reviewed chat map: every section below is unmapped and dispatch
+// fail-closed. This module only decides WHERE a request would go and
+// whether dispatch may proceed given caller-supplied availability
+// evidence; it never clicks, sends, logs in, or claims a backend model.
+//
+// Rules enforced here:
+// - coding/debug -> Code (Text is a suitable announced fallback/stay);
+// - research/current-info -> Web Search; comparison -> Side-by-Side
+//   (never with a named model); general -> Text;
+// - Auto, Agent mode and the MaxRouter picker label are
+//   orchestrator-chosen routers: only on explicit owner choice, never
+//   inferred, and never presented as a named backend model;
+// - candidate gate: only Chat+Text / Chat+Code may ever dispatch.
+//   Caller-claimed mappedSections evidence can never flip Search,
+//   Side-by-Side, Auto, Agent or the MaxRouter-label section into a
+//   dispatchable agent route, owner choice included;
+// - a named/router picker label dispatches only with observed
+//   per-section catalogue evidence (availability.sectionLabels:
+//   { text: [...], code: [...] }) proving the label exists in the
+//   target section; invented or wrong-section labels fail closed,
+//   and a label present in both sections demands an explicit scope;
+// - section switches happen only between turns and are announced,
+//   including the announced Code->Text fallback;
+// - conversation/checkpoint identity is scoped per section (hash-only)
+//   and a checkpoint is reusable only under the same current section
+//   and conversation identity it was taken in;
+// - unmapped, locked, 403, 429 and challenge states fail closed with
+//   no silent model/section substitution and no evasion reroute.
+import { createHash } from "node:crypto"
+import { classifyArenaPickerLabel } from "./sites.mjs"
+
+const section = (entry) => Object.freeze({
+  chatMapped: false, dispatch: "fail-closed",
+  evidenceState: "unmapped-fail-closed (anonymous menu evidence only, 2026-12-19; no signed-in reviewed map)",
+  requiresExplicitOwnerChoice: false, backendModelClaim: false,
+  namedModelAllowed: true, ...entry
+})
+
+export const ARENA_ROUTING_SECTIONS = Object.freeze([
+  section({ id: "text", label: "Text", kind: "modality",
+    purpose: "General single-answer chat with a selectable picker label.",
+    modelChoice: "selectable-label", codingSuitability: "suitable",
+    evidence: "Chat+Text anonymous picker showed 22 labels (2026-12-19); signed-in lifecycle unmapped." }),
+  section({ id: "code", label: "Code", kind: "modality",
+    purpose: "Coding/debug work with a selectable picker label; primary coding section.",
+    modelChoice: "selectable-label", codingSuitability: "primary",
+    evidence: "Chat+Code anonymous picker showed 19 labels (2026-12-19); signed-in lifecycle unmapped. Code modality is not a coding loop or native tool calling." }),
+  section({ id: "side-by-side", label: "Side-by-Side", kind: "comparison-surface",
+    purpose: "Compare two answers; per-slot attribution unproven, answers never merged or voted by the driver.",
+    modelChoice: "comparison-unattributed", codingSuitability: "unsuitable",
+    namedModelAllowed: false,
+    evidence: "One shared Model trigger with 22 labels in anonymous capture; two slots/attribution/vote requirement unproven." }),
+  section({ id: "search", label: "Web Search", kind: "modality",
+    purpose: "Research and current-information questions.",
+    modelChoice: "unknown-unmapped", codingSuitability: "unsuitable",
+    namedModelAllowed: false,
+    evidence: "Modality visible in anonymous menus; Search route previously returned HTTP 429 and was excluded, not revisited." }),
+  section({ id: "auto", label: "Auto", kind: "modality",
+    purpose: "Site-chosen routing; the orchestrator picks, no model can be promised.",
+    modelChoice: "orchestrator-chosen", codingSuitability: "unknown-orchestrator",
+    requiresExplicitOwnerChoice: true, namedModelAllowed: false,
+    evidence: "Visible modality; site-chosen, not a selectable individual model." }),
+  section({ id: "agent", label: "Agent", kind: "mode",
+    purpose: "Hidden orchestrator mode; no enabled individual model picker observed.",
+    modelChoice: "orchestrator-chosen", codingSuitability: "unknown-orchestrator",
+    requiresExplicitOwnerChoice: true, namedModelAllowed: false,
+    evidence: "Agent view showed no enabled individual Model picker and no Modality picker (anonymous, 2026-12-19)." }),
+  section({ id: "maxrouter-label", label: "MaxRouter", kind: "router-label",
+    purpose: "Picker router label inside a selectable section (Text/Code); backend unknown and unclaimed. Not this project, not a mode.",
+    modelChoice: "orchestrator-chosen", codingSuitability: "unknown-orchestrator",
+    requiresExplicitOwnerChoice: true, namedModelAllowed: false,
+    evidence: "Router label classification per sites.mjs; presence/selectability must be proven per surface signed-in." }),
+  section({ id: "image", label: "Image", kind: "modality",
+    purpose: "Image generation; outside this text bridge.",
+    modelChoice: "unknown-unmapped", codingSuitability: "unsuitable", namedModelAllowed: false,
+    evidence: "Visible modality only; route previously HTTP 429, excluded." }),
+  section({ id: "video", label: "Video", kind: "modality",
+    purpose: "Video generation; outside this text bridge.",
+    modelChoice: "unknown-unmapped", codingSuitability: "unsuitable", namedModelAllowed: false,
+    evidence: "Visible only in Code-view modality menu (anonymous); route previously HTTP 429, excluded." })
+])
+const BY_ID = new Map(ARENA_ROUTING_SECTIONS.map((entry) => [entry.id, entry]))
+const ALIASES = new Map([["web-search", "search"], ["websearch", "search"],
+  ["sidebyside", "side-by-side"], ["compare", "side-by-side"], ["maxrouter", "maxrouter-label"]])
+const normalizeSectionId = (value) => {
+  if (typeof value !== "string") return null
+  const key = value.trim().toLowerCase().replace(/[\s_]+/g, "-")
+  return BY_ID.has(key) ? key : ALIASES.get(key) ?? null
+}
+export function arenaRoutingSection(id) {
+  const found = BY_ID.get(normalizeSectionId(id))
+  if (!found) throw new Error("INVALID_ARENA_SECTION: expected one of "
+    + `${[...BY_ID.keys()].join(", ")}; Battle/Max are not Arena sections`)
+  return found
+}
+
+export function arenaConversationScope(sectionId, conversationId) {
+  const entry = arenaRoutingSection(sectionId)
+  const hash = typeof conversationId === "string" && conversationId
+    ? createHash("sha256").update(conversationId).digest("hex").slice(0, 32) : null
+  return Object.freeze({ section: entry.id,
+    scopeKey: hash ? `arena/${entry.id}/${hash}` : null })
+}
+
+const INTENTS = new Set(["coding", "debug", "research", "current-events",
+  "comparison", "general", "image", "video"])
+const INTENT_SECTION = { coding: "code", debug: "code", research: "search",
+  "current-events": "search", comparison: "side-by-side", general: "text",
+  image: "image", video: "video" }
+
+export function parseArenaRoutingHints(metadata) {
+  const raw = metadata && typeof metadata === "object"
+    ? metadata.maxrouter ?? metadata.arena : null
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return Object.freeze({})
+  const hints = {}
+  const sectionValue = raw.arenaSection ?? raw.arena_section ?? raw.section
+  if (sectionValue !== undefined) {
+    const id = normalizeSectionId(sectionValue)
+    if (!id) throw new Error(`INVALID_ARENA_ROUTING_HINT: unknown section ${JSON.stringify(sectionValue)}`)
+    hints.section = id
+  }
+  const intentValue = raw.arenaIntent ?? raw.arena_intent ?? raw.intent
+  if (intentValue !== undefined) {
+    if (!INTENTS.has(intentValue))
+      throw new Error(`INVALID_ARENA_ROUTING_HINT: unknown intent ${JSON.stringify(intentValue)}`)
+    hints.intent = intentValue
+  }
+  for (const [camel, snake] of [["needsCurrentInfo", "needs_current_info"],
+      ["compareModels", "compare_models"], ["coding", "coding"]]) {
+    const value = raw[camel] ?? raw[snake]
+    if (value !== undefined) {
+      if (typeof value !== "boolean")
+        throw new Error(`INVALID_ARENA_ROUTING_HINT: ${camel} must be boolean`)
+      hints[camel] = value
+    }
+  }
+  return Object.freeze(hints)
+}
+
+// Deterministic text heuristic, used ONLY when no intent/hints/metadata
+// were supplied. It classifies the request, never the website.
+export function classifyArenaRequest(text) {
+  const value = typeof text === "string" ? text.toLowerCase() : ""
+  // Strongest signal wins: fenced code is coding even when it
+  // mentions today()/current/news, and coding keywords beat
+  // current-events words (Search is not a coding section). Explicit
+  // intent/hints always override this heuristic.
+  if (value.includes("```"))
+    return Object.freeze({ intent: "coding", section: "code", source: "text-heuristic" })
+  if (/\b(compare|side by side|versus|vs\.?)\b/.test(value))
+    return Object.freeze({ intent: "comparison", section: "side-by-side", source: "text-heuristic" })
+  if (/\b(code|debug|stack trace|bug|function|compile|test|refactor|script)\b/.test(value))
+    return Object.freeze({ intent: "coding", section: "code", source: "text-heuristic" })
+  if (/\b(latest|today|current|news|recent|price of|weather)\b/.test(value))
+    return Object.freeze({ intent: "current-events", section: "search", source: "text-heuristic" })
+  return Object.freeze({ intent: "general", section: "text", source: "text-heuristic" })
+}
+
+const isRouterLabel = (label) =>
+  typeof label === "string" && label.trim()
+    ? classifyArenaPickerLabel(label).kind === "router" : false
+
+export function routeArenaRequest(input = {}) {
+  const availability = input.availability ?? {}
+  const mapped = new Set((availability.mappedSections ?? [])
+    .map(normalizeSectionId).filter(Boolean))
+  const lockedSections = new Set((availability.lockedSections ?? [])
+    .map(normalizeSectionId).filter(Boolean))
+  const currentSection = normalizeSectionId(input.current?.section)
+  const owner = input.ownerChoice?.explicit === true ? input.ownerChoice : null
+  const modelLabel = owner?.modelLabel ?? input.explicitModelLabel ?? null
+  const routerLabel = isRouterLabel(modelLabel)
+  // Observed per-section picker catalogues, the only membership
+  // evidence a label may dispatch on. Absent/malformed evidence is
+  // no evidence (null), never an assumed-complete catalogue.
+  const sectionLabels = availability.sectionLabels
+    && typeof availability.sectionLabels === "object"
+    && !Array.isArray(availability.sectionLabels)
+    ? availability.sectionLabels : {}
+  const labelsFor = (sectionId) => Array.isArray(sectionLabels[sectionId])
+    ? sectionLabels[sectionId]
+      .filter((label) => typeof label === "string").map((label) => label.trim())
+    : null
+  const labelObservedIn = (sectionId) => {
+    const labels = labelsFor(sectionId)
+    return labels === null ? null
+      : typeof modelLabel === "string" && labels.includes(modelLabel.trim())
+  }
+  let hints
+  try { hints = { ...parseArenaRoutingHints(input.metadata), ...(input.hints ?? {}) } }
+  catch (error) {
+    return decision({ action: "fail-closed", code: "INVALID_ARENA_ROUTING_HINT",
+      targetSection: currentSection, modelLabel, reason: error.message, input, currentSection })
+  }
+  const intent = input.intent ?? hints.intent ?? null
+  if (intent !== null && !INTENTS.has(intent))
+    return decision({ action: "fail-closed", code: "INVALID_ARENA_ROUTING_HINT",
+      targetSection: currentSection, modelLabel, input, currentSection,
+      reason: `unknown intent ${JSON.stringify(intent)}` })
+  if (input.intent && hints.intent && input.intent !== hints.intent)
+    return decision({ action: "fail-closed", code: "ARENA_ROUTING_HINT_CONFLICT",
+      targetSection: currentSection, modelLabel, input, currentSection,
+      reason: `intent ${input.intent} conflicts with metadata intent ${hints.intent}; refusing to guess` })
+
+  // Resolve target section.
+  let target = null, substitution = "none", reason = "", ambiguousLabel = false
+  const requestedSection = normalizeSectionId(owner?.section ?? input.explicitSection ?? hints.section)
+  if (owner?.section || input.explicitSection || hints.section) {
+    if (!requestedSection)
+      return decision({ action: "fail-closed", code: "INVALID_ARENA_SECTION",
+        targetSection: currentSection, modelLabel, input, currentSection,
+        reason: "requested section is not an Arena section" })
+    target = requestedSection
+    reason = owner?.section ? "explicit owner section choice" : "explicit section hint"
+  } else if (intent) {
+    target = INTENT_SECTION[intent]
+    reason = `intent ${intent}`
+    // Coding may stay in Text (suitable) instead of forcing a switch.
+    if (target === "code" && currentSection === "text") {
+      target = "text"; reason = `intent ${intent}; staying in suitable Text section`
+    }
+  } else if (hints.compareModels) { target = "side-by-side"; reason = "compareModels hint" }
+  else if (hints.needsCurrentInfo) { target = "search"; reason = "needsCurrentInfo hint" }
+  else if (routerLabel || modelLabel) {
+    target = ["text", "code"].includes(currentSection) ? currentSection : "text"
+    reason = "picker label lives in a selectable section"
+    // The same visible label in both sections names two scoped
+    // identities; without an explicit/current section scope the
+    // router must demand one, never pick Text silently.
+    ambiguousLabel = !["text", "code"].includes(currentSection)
+      && labelObservedIn("text") === true && labelObservedIn("code") === true
+  } else if (hints.coding || (Array.isArray(input.tools) && input.tools.length)) {
+    target = ["text", "code"].includes(currentSection) ? currentSection : "code"
+    reason = hints.coding ? "coding hint" : "tool-bearing agent request"
+  } else if (typeof input.text === "string" && input.text) {
+    const classified = classifyArenaRequest(input.text)
+    target = classified.section; reason = `text heuristic: ${classified.intent}`
+    if (target === "code" && currentSection === "text") target = "text"
+  } else { target = currentSection ?? "text"; reason = "general request" }
+
+  const entry = BY_ID.get(target)
+  const fail = (code, why) => decision({ action: "fail-closed", code,
+    targetSection: target, modelLabel, routerLabel, substitution, input, currentSection, reason: why })
+
+  if (target === "image" || target === "video")
+    return fail("ARENA_SECTION_OUT_OF_SCOPE", `${entry.label} generation is outside this text bridge`)
+  // Label membership: a label may dispatch only where observed
+  // catalogue evidence proves it exists. No catalogue, no dispatch;
+  // a label observed only in the other section is never substituted.
+  const membershipFailure = (sectionId) => {
+    if (!modelLabel) return null
+    const observed = labelObservedIn(sectionId)
+    const refuse = (code, why) => decision({ action: "fail-closed", code,
+      targetSection: sectionId, modelLabel, routerLabel, substitution,
+      input, currentSection, reason: why })
+    if (observed === null)
+      return refuse("ARENA_LABEL_CATALOGUE_REQUIRED",
+        `no observed ${sectionId} picker catalogue supplied; label ${modelLabel} membership is unproven, dispatch fail-closed`)
+    if (!observed)
+      return refuse("ARENA_LABEL_NOT_IN_SECTION",
+        `label ${modelLabel} is not in the observed ${sectionId} picker catalogue; invented or wrong-section labels never dispatch`)
+    return null
+  }
+  // Orchestrator-chosen routes need explicit owner choice.
+  const wantsRouter = entry.requiresExplicitOwnerChoice || routerLabel
+  const ownerChoseRouter = owner && (normalizeSectionId(owner.section) === target
+    || (routerLabel && owner.modelLabel === modelLabel))
+  if (wantsRouter && !ownerChoseRouter)
+    return fail("ARENA_ROUTER_REQUIRES_OWNER_CHOICE",
+      `${routerLabel && !entry.requiresExplicitOwnerChoice ? `router label ${modelLabel}` : entry.label} is orchestrator-chosen; only an explicit owner choice may select it, never inference`)
+  if (target === "side-by-side" && modelLabel)
+    return fail("ARENA_COMPARISON_NO_NAMED_MODEL",
+      "Side-by-Side never carries a named model (attribution unproven); refusing to name one")
+  if (!entry.namedModelAllowed && modelLabel && !routerLabel)
+    return fail("ARENA_ORCHESTRATOR_NO_NAMED_MODEL",
+      `${entry.label} is orchestrator-chosen/unknown; a named model cannot be promised there`)
+  if (Array.isArray(input.tools) && input.tools.length
+      && !["text", "code"].includes(target))
+    return fail("ARENA_TOOLS_REQUIRE_SELECTABLE_SECTION",
+      "tool-bearing agent requests need a selectable Text/Code section")
+  if (modelLabel && (input.lockedModelLabels ?? []).includes(modelLabel))
+    return fail("ARENA_MODEL_LOCKED",
+      `model label ${modelLabel} is locked; never silently substituted`)
+  if (ambiguousLabel)
+    return fail("ARENA_LABEL_SECTION_AMBIGUOUS",
+      `label ${modelLabel} exists in both Text and Code catalogues and names two scoped identities; an explicit section scope is required`)
+
+  // Availability gates: hard stops, no evasion reroute.
+  if (availability.challenge === true)
+    return fail("BROWSER_CAPTCHA_REQUIRED", "challenge present; nothing dispatched, never bypassed")
+  if (availability.httpStatus === 401 || availability.loginRequired === true)
+    return fail("ARENA_LOGIN_REQUIRED", "login/session gate; stop, no automated sign-in or cookie re-import loop")
+  if (availability.rateLimited === true || availability.httpStatus === 429)
+    return fail("ARENA_RATE_LIMITED", "HTTP 429: hard stop, no retry or section/account switch to evade")
+  if (availability.httpStatus === 403)
+    return fail("ARENA_ACCESS_DENIED", "HTTP 403: stop; no bypass, proxy, or fallback transport")
+  if (lockedSections.has(target))
+    return fail("ARENA_SECTION_LOCKED", `${entry.label} is locked/gated; not selectable, no substitution`)
+  if (!mapped.has(target)) {
+    // Announced coding fallback Code -> Text when Text alone is mapped.
+    // It is still a section switch: between turns only, and a label
+    // must be observed in Text, not merely requested for Code.
+    if (target === "code" && mapped.has("text") && !lockedSections.has("text")) {
+      const turnState = input.current?.turnState ?? "idle"
+      if (currentSection !== null && currentSection !== "text"
+          && !["idle", "between-turns"].includes(turnState))
+        return fail("ARENA_SWITCH_MID_TURN",
+          `announced fallback switch ${currentSection} -> text refused while turn state is ${turnState}; switches happen only between turns`)
+      const membership = membershipFailure("text")
+      if (membership) return membership
+      substitution = "announced-fallback"
+      return decision({ action: currentSection === "text" ? "stay" : "switch",
+        code: null, targetSection: "text", modelLabel, routerLabel, substitution,
+        input, currentSection, dispatchAllowed: true,
+        announcement: "Arena section switch: code is unmapped, using mapped text for this coding request (announced fallback, no silent substitution).",
+        reason: "coding fallback code->text, announced" })
+    }
+    return fail("ARENA_SECTION_UNMAPPED",
+      `${entry.label} has no reviewed signed-in chat map; dispatch fail-closed (${reason})`)
+  }
+
+  // Candidate gate: claimed-mapped evidence never makes a
+  // non-candidate section dispatchable. Only Chat+Text / Chat+Code
+  // have candidate skeletons; Search, Side-by-Side, Auto, Agent and
+  // the MaxRouter-label section fail closed here even when the
+  // caller claims them mapped and the owner chose them explicitly.
+  if (!["text", "code"].includes(target))
+    return fail("ARENA_SECTION_NOT_AGENT_CANDIDATE",
+      `${entry.label} is not an agent candidate section (only Chat+Text/Chat+Code are); claimed mapped evidence cannot enable dispatch there`)
+  const membership = membershipFailure(target)
+  if (membership) return membership
+
+  const switching = currentSection !== null && currentSection !== target
+  const turnState = input.current?.turnState ?? "idle"
+  if (switching && !["idle", "between-turns"].includes(turnState))
+    return fail("ARENA_SWITCH_MID_TURN",
+      `section switch ${currentSection} -> ${target} refused while turn state is ${turnState}; switches happen only between turns`)
+  return decision({ action: switching ? "switch" : "stay", code: null,
+    targetSection: target, modelLabel, routerLabel, substitution, input,
+    currentSection, dispatchAllowed: true, reason,
+    announcement: switching
+      ? `Arena section switch: ${currentSection} -> ${target} between turns (${reason}). New section-scoped conversation/checkpoint identity; prior checkpoint is not reused across sections.`
+      : null })
+}
+
+function decision({ action, code, targetSection, modelLabel = null, routerLabel = false,
+    substitution = "none", input, currentSection, dispatchAllowed = false,
+    announcement = null, reason }) {
+  const switching = currentSection !== null && targetSection !== null
+    && currentSection !== targetSection
+  const scope = targetSection
+    ? arenaConversationScope(targetSection, input?.current?.conversationId) : null
+  return Object.freeze({
+    action, code, targetSection,
+    section: targetSection ? BY_ID.get(targetSection) : null,
+    modelLabel, modelKind: modelLabel ? (routerLabel ? "router" : "named-label") : null,
+    backendModelClaim: false, substitution, dispatchAllowed,
+    announcement, reason,
+    identity: Object.freeze({
+      section: targetSection, scopeKey: scope?.scopeKey ?? null,
+      newScopeRequired: switching,
+      // Reusable only under the exact identity it was taken in:
+      // same current section, same conversation, dispatch actually
+      // allowed. A checkpointSection claim alone proves nothing.
+      checkpointReusable: dispatchAllowed && !switching
+        && targetSection !== null
+        && currentSection === targetSection
+        && normalizeSectionId(input?.current?.checkpointSection) === targetSection
+        && typeof input?.current?.conversationId === "string"
+        && input.current.conversationId.length > 0
+    })
+  })
+}

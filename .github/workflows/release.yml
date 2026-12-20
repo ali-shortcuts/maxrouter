@@ -23,7 +23,8 @@ jobs:
         with:
           node-version: 24
 
-      - uses: oven-sh/setup-bun@v2
+      # Bun comes from the exact-pinned devDependency (package.json) via
+      # npm ci below; no separate unpinned setup-bun download.
 
       # The tag must match the package version, or the release would ship
       # a version nobody can find in the changelog.
@@ -97,7 +98,7 @@ jobs:
                 exit 1
               fi
               export NODE_AUTH_TOKEN="$NPM_PUBLISH_TOKEN"
-              export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/multiverse-release.npmrc"
+              export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/maxrouter-release.npmrc"
               umask 077
               printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
               trap 'rm -f "$NPM_CONFIG_USERCONFIG"' EXIT
@@ -114,7 +115,7 @@ jobs:
               ;;
           esac
           unset NPM_PUBLISH_TOKEN
-          tarball="./opencode-multiverse-auth-${GITHUB_REF_NAME#v}.tgz"
+          tarball="./maxrouter-${GITHUB_REF_NAME#v}.tgz"
           test -f "$tarball"
           version="${GITHUB_REF_NAME#v}"
           tag=latest
@@ -126,7 +127,7 @@ jobs:
           # The public registry can take a moment to expose a just-published version.
           for delay in 0 2 4 8 16; do
             sleep "$delay"
-            observed=$(npm view "opencode-multiverse-auth@$version" version --registry https://registry.npmjs.org --fetch-retries=0 --fetch-timeout=10000 --prefer-online || true)
+            observed=$(npm view "maxrouter@$version" version --registry https://registry.npmjs.org --fetch-retries=0 --fetch-timeout=10000 --prefer-online || true)
             if [[ "$observed" == "$version" ]]; then
               echo "Published and verified $GITHUB_REF_NAME on npm ($tag)." >> "$GITHUB_STEP_SUMMARY"
               exit 0

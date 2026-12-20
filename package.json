@@ -1,7 +1,7 @@
 {
-  "name": "opencode-multiverse-auth",
-  "version": "0.1.16",
-  "description": "Browser-only Magpie/OpenCode plugin for Duck.ai, G4F Chat, AskAI.free, T3 Chat, Gemma AI, Infinall and Arena. Local browser profiles; no upstream API adapters.",
+  "name": "maxrouter",
+  "version": "0.2.0",
+  "description": "MaxRouter — browser-only Magpie/OpenCode plugin for Duck.ai, G4F Chat, AskAI.free, T3 Chat, Gemma AI, Infinall and Arena. Local browser profiles; no upstream API adapters. (Formerly opencode-multiverse-auth.)",
   "type": "module",
   "main": "./opencode.mjs",
   "types": "./dist/plugin.d.ts",
@@ -39,9 +39,12 @@
     "AGENTS.md",
     "bin/multiverse-mcp.mjs",
     "integrations",
-    "bin/inspect-arena-menus.mjs"
+    "bin/inspect-arena-menus.mjs",
+    "bin/maxrouter.mjs",
+    "bin/maxrouter-mcp.mjs"
   ],
   "keywords": [
+    "maxrouter",
     "opencode",
     "opencode-plugin",
     "magpie",
@@ -67,9 +70,10 @@
     "prepack": "node scripts/build-version.mjs",
     "postpack": "node scripts/build-version.mjs --clean",
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && npx --yes bun@1.4.5 test",
+    "test": "npm run build && bun test",
     "check": "npm run typecheck && npm test",
-    "doctor": "node bin/opencode-multiverse-auth.mjs doctor",
+    "doctor": "node bin/maxrouter.mjs doctor",
+    "acceptance:opencode": "node scripts/opencode-acceptance.mjs",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run build",
     "test:browser": "node --test test/browser/*.node.mjs",
@@ -77,20 +81,24 @@
     "inspect:arena": "node bin/inspect-arena-menus.mjs"
   },
   "magpie": {
-    "name": "Multiverse · Browser only",
+    "name": "MaxRouter · Browser only",
     "icon": "https://app.infinall.ai/favicon.ico",
     "summary": {
-      "en": "Seven browser-only website connections. Browser/guest or masked own-site cookie entry (local-helper fallback), lazy isolated profiles, live UI model discovery and bounded conversation-ID tab reuse. Selector setup required for five sites."
+      "en": "MaxRouter: seven browser-only website connections. Browser/guest or masked own-site cookie entry (local-helper fallback), lazy isolated profiles, live UI model discovery and bounded conversation-ID tab reuse. Selector setup required for five sites."
     },
     "maxConcurrency": 1
   },
   "bin": {
+    "maxrouter": "./bin/maxrouter.mjs",
+    "maxrouter-doctor": "./bin/maxrouter.mjs",
+    "maxrouter-mcp": "./bin/maxrouter-mcp.mjs",
     "opencode-multiverse-auth": "./bin/opencode-multiverse-auth.mjs",
     "opencode-multiverse-auth-doctor": "./bin/opencode-multiverse-auth.mjs",
     "opencode-multiverse-mcp": "./bin/multiverse-mcp.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.19.4",
+    "bun": "1.4.5",
     "typescript": "^5.9.3"
   },
   "dependencies": {

@@ -12,17 +12,19 @@ async function connect(harness) {
   await client.connect(b)
   return { client, server }
 }
-test("MCP initializes through the standard SDK and advertises only four explicit browser tools", async () => {
+test("MCP initializes through the standard SDK and advertises six maxrouter tools plus multiverse aliases", async () => {
   const harness = new BrowserHarness({ connections: {} })
   const { client, server } = await connect(harness)
   try {
     const { tools } = await client.listTools()
-    expect(tools.map((tool) => tool.name)).toEqual(["multiverse_sites", "multiverse_models", "multiverse_chat", "multiverse_close_conversation"])
-    const sites = await client.callTool({ name: "multiverse_sites", arguments: {} })
+    expect(tools.map((tool) => tool.name)).toEqual(["maxrouter_sites", "maxrouter_models", "maxrouter_chat", "maxrouter_close_conversation", "maxrouter_model_test", "maxrouter_status", "multiverse_sites", "multiverse_models", "multiverse_chat", "multiverse_close_conversation", "multiverse_model_test", "multiverse_status"])
+    const sites = await client.callTool({ name: "maxrouter_sites", arguments: {} })
+    const aliasSites = await client.callTool({ name: "multiverse_sites", arguments: {} })
+    expect(JSON.parse(aliasSites.content[0].text).sites).toHaveLength(7)
     const parsed = JSON.parse(sites.content[0].text)
     expect(parsed.sites).toHaveLength(7)
     expect(parsed.sites.every((site) => !site.connectionConfigured && !site.liveChatVerified)).toBe(true)
-    expect(tools.find((tool) => tool.name === "multiverse_chat").annotations.idempotentHint).toBe(false)
+    expect(tools.find((tool) => tool.name === "maxrouter_chat").annotations.idempotentHint).toBe(false)
     const missing = await client.callTool({ name: "multiverse_models", arguments: { site: "gemma" } })
     expect(missing.isError).toBe(true)
     expect(JSON.parse(missing.content[0].text)).toEqual({ error: "BROWSER_LOGIN_REQUIRED", automaticRetry: false })
@@ -85,4 +87,114 @@ test("production MCP entry is stdio-only with bounded input and cleanup on stdin
   expect(source).toContain("maxBufferSize: 1_048_576")
   expect(source).toContain('process.stdin.once("end"')
   expect(source).not.toMatch(/StreamableHTTP|SSEServerTransport|createServer|\.listen\(|\bfetch\(/)
+})
+
+test("MCP chat carries the sequential tool loop: tools in, one toolCall out, tool result back", async () => {
+  const seen = []
+  const harness = {
+    chat: async (args) => {
+      seen.push(args)
+      return seen.length === 1
+        ? { text: "marker", conversationId: "conv-fixture", cached: false,
+            toolCall: { id: "call_fixture", type: "function", function: { name: "read_file", arguments: "{\"path\":\"README.md\"}" } } }
+        : { text: "final answer", conversationId: "conv-fixture", cached: false }
+    },
+    dispose: async () => {}
+  }
+  const { client, server } = await connect(harness)
+  try {
+    const { tools } = await client.listTools()
+    const chat = tools.find((tool) => tool.name === "maxrouter_chat")
+    expect(chat.description).toContain("text-marker bridge")
+    expect(chat.inputSchema.properties.tools).toBeDefined()
+    const base = { site: "gemma", model: "ui-choice", conversationId: "host-session", agent: "planner" }
+    const hostTools = [{ type: "function", function: { name: "read_file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } }]
+    const first = await client.callTool({ name: "multiverse_chat", arguments: {
+      ...base, tools: hostTools, toolChoice: "auto",
+      messages: [{ role: "user", content: "Read the README." }] } })
+    const firstParsed = JSON.parse(first.content[0].text)
+    expect(firstParsed.toolCall).toEqual({ id: "call_fixture", type: "function", function: { name: "read_file", arguments: "{\"path\":\"README.md\"}" } })
+    expect(seen[0].tools).toEqual(hostTools)
+    const second = await client.callTool({ name: "multiverse_chat", arguments: {
+      ...base, tools: hostTools,
+      messages: [
+        { role: "user", content: "Read the README." },
+        { role: "assistant", content: null, tool_calls: [firstParsed.toolCall] },
+        { role: "tool", tool_call_id: "call_fixture", name: "read_file", content: "# Project" }
+      ] } })
+    expect(JSON.parse(second.content[0].text).text).toBe("final answer")
+    expect(seen[1].messages[2]).toEqual({ role: "tool", tool_call_id: "call_fixture", name: "read_file", content: "# Project" })
+  } finally { await client.close(); await server.close() }
+})
+
+test("MCP model_test and status tools delegate with honest schemas and aliases", async () => {
+  const seen = []
+  const harness = {
+    modelTest: async (args, signal) => { seen.push(["modelTest", args, signal instanceof AbortSignal])
+      return { status: "blocked", code: "MODEL_TEST_PROBE_UNAVAILABLE", dispatched: false,
+        tested: { level: -1, toolCallClaim: false, codingAgentClaim: false },
+        capabilities: { nativeTools: false, toolBridge: { type: "text-marker-sequential", native: false } } } },
+    status: async (args, signal) => { seen.push(["status", args, signal instanceof AbortSignal])
+      return { site: args.site, checkpoint: null, stall: null, lastDiscoveryError: null } },
+    dispose: async () => {}
+  }
+  const { client, server } = await connect(harness)
+  try {
+    const { tools } = await client.listTools()
+    const modelTest = tools.find((tool) => tool.name === "maxrouter_model_test")
+    expect(modelTest.description).toContain("text-marker-sequential")
+    expect(modelTest.description).toContain("not native")
+    expect(modelTest.description).toContain("tested")
+    expect(modelTest.inputSchema.required).toEqual(["site", "model", "auth"])
+    expect(modelTest.inputSchema.properties.upTo).toMatchObject({ type: "integer", minimum: 0, maximum: 5 })
+    expect(modelTest.inputSchema.properties.auth.enum).toEqual(["guest", "signed-in"])
+    expect(modelTest.annotations.idempotentHint).toBe(false)
+    const status = tools.find((tool) => tool.name === "maxrouter_status")
+    expect(status.description).toContain("checkpoint")
+    expect(status.description).toContain("lastDiscoveryError")
+    expect(status.annotations.readOnlyHint).toBe(true)
+    const models = tools.find((tool) => tool.name === "maxrouter_models")
+    expect(models.inputSchema.properties.auth.enum).toEqual(["guest", "signed-in"])
+    const tested = await client.callTool({ name: "maxrouter_model_test",
+      arguments: { site: "gemma", model: "ui-choice", auth: "guest", upTo: 4 } })
+    expect(JSON.parse(tested.content[0].text)).toMatchObject({
+      status: "blocked", code: "MODEL_TEST_PROBE_UNAVAILABLE", dispatched: false })
+    const aliasStatus = await client.callTool({ name: "multiverse_status",
+      arguments: { site: "gemma", conversationId: "host-session", agent: "planner" } })
+    expect(JSON.parse(aliasStatus.content[0].text)).toMatchObject({ site: "gemma", checkpoint: null, stall: null })
+    expect(seen).toEqual([
+      ["modelTest", { site: "gemma", model: "ui-choice", auth: "guest", upTo: 4 }, true],
+      ["status", { site: "gemma", conversationId: "host-session", agent: "planner" }, true]
+    ])
+  } finally { await client.close(); await server.close() }
+})
+
+test("MCP errors preserve model-test codes and surface sanitized discovery and stall state", async () => {
+  const checkpointId = "123e4567-e89b-42d3-a456-426614174000"
+  const harness = {
+    modelTest: async () => {
+      const error = new Error("MODEL_TEST_KEY_INVALID: arena requires explicit mode and modality https://private.test/?token=secret")
+      error.checkpointId = checkpointId
+      error.resumable = true
+      error.challengeWaiting = true
+      throw error
+    },
+    lastDiscoveryError: (site) => ({ code: "BROWSER_RATE_LIMITED", site, operation: "models",
+      at: 456, automaticRetry: true, detail: "secret-detail" }),
+    dispose: async () => {}
+  }
+  const { client, server } = await connect(harness)
+  try {
+    const result = await client.callTool({ name: "multiverse_model_test",
+      arguments: { site: "arena", model: "ui-choice", auth: "guest" } })
+    expect(result.isError).toBe(true)
+    const parsed = JSON.parse(result.content[0].text)
+    expect(parsed).toEqual({
+      error: "MODEL_TEST_KEY_INVALID", automaticRetry: false,
+      lastDiscoveryError: { code: "BROWSER_RATE_LIMITED", site: "arena", operation: "models", at: 456, automaticRetry: false },
+      checkpointId, resumable: true, challengeWaiting: true
+    })
+    expect(result.content[0].text).not.toContain("secret")
+    expect(result.content[0].text).not.toContain("private.test")
+  } finally { await client.close(); await server.close() }
 })

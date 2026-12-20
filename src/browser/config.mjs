@@ -1,15 +1,41 @@
 import { homedir } from "node:os"
-import { join } from "node:path"
-import { readBoundedLocalText } from "./local-text.mjs"
+import { isAbsolute, join } from "node:path"
+import { lstatSync, statSync } from "node:fs"
+import { readBoundedLocalText, inspectLocalFileTrust, localFileTrustIssues } from "./local-text.mjs"
 import { validateOptions } from "./options.mjs"
-import { siteById, mergeSelectorMaps } from "./sites.mjs"
+import { SITES, siteById, mergeSelectorMaps } from "./sites.mjs"
 
-export function configFile() {
-  return join(process.env.MULTIVERSE_CONFIG_DIR || join(homedir(), ".config", "opencode-multiverse-auth"), "browser.json")
+// MaxRouter rename migration (2026-12-19): the default config directory
+// moved from ~/.config/opencode-multiverse-auth to ~/.config/maxrouter
+// and MAXROUTER_CONFIG_DIR supersedes MULTIVERSE_CONFIG_DIR. Reads merge
+// the legacy directory under the new one (new wins per site) so existing
+// settings survive untouched; every write goes to the new directory
+// only. An explicitly set env dir (either name) is pinned: it is the
+// sole directory read or written, exactly as before the rename. When
+// both env names are set, MAXROUTER_CONFIG_DIR wins.
+const defaultHome = (env) => env.HOME || env.USERPROFILE || homedir()
+export function configDir(env = process.env, home = defaultHome(env)) {
+  return env.MAXROUTER_CONFIG_DIR || env.MULTIVERSE_CONFIG_DIR || join(home, ".config", "maxrouter")
 }
-export function readBrowserConfig({ validateSiteIds = true } = {}) {
-  const text = readBoundedLocalText(configFile(), 128_000, { unreadable: "BROWSER_CONFIG_UNREADABLE", tooLarge: "BROWSER_CONFIG_TOO_LARGE" })
-  if (text === null) return { sites: {} }
+export function legacyConfigDir(env = process.env, home = defaultHome(env)) {
+  return env.MAXROUTER_CONFIG_DIR || env.MULTIVERSE_CONFIG_DIR
+    ? null
+    : join(home, ".config", "opencode-multiverse-auth")
+}
+/** Write target for browser.json (new directory, or the pinned env dir). */
+export function configFile(env = process.env, home = defaultHome(env)) {
+  return join(configDir(env, home), "browser.json")
+}
+export function legacyConfigFile(env = process.env, home = defaultHome(env)) {
+  const dir = legacyConfigDir(env, home)
+  return dir ? join(dir, "browser.json") : null
+}
+/** Read candidates, lowest precedence first: legacy, then new. */
+export function configFilesForRead(env = process.env, home = defaultHome(env)) {
+  const legacy = legacyConfigFile(env, home)
+  return legacy ? [legacy, configFile(env, home)] : [configFile(env, home)]
+}
+function parseBrowserConfig(text, validateSiteIds) {
   let config
   try { config = JSON.parse(text) } catch { throw new Error("BROWSER_CONFIG_INVALID_JSON") }
   if (!config || typeof config !== "object" || Array.isArray(config) || Object.keys(config).some((key) => key !== "sites")) throw new Error("BROWSER_CONFIG_INVALID: only 'sites' is supported")
@@ -19,6 +45,111 @@ export function readBrowserConfig({ validateSiteIds = true } = {}) {
   if (validateSiteIds) for (const id of Object.keys(config.sites)) siteById(id)
   return config
 }
+export function readBrowserConfig({ validateSiteIds = true } = {}) {
+  const merged = { sites: {} }
+  for (const file of configFilesForRead()) {
+    // Both the current and the legacy browser.json are code-adjacent
+    // (executablePath/selectors): each is refused with
+    // BROWSER_CONFIG_UNTRUSTED when it or its directory is a symlink,
+    // owned by another user, or world-writable (POSIX; group-
+    // writable alone warns in doctor; on
+    // Windows only symlink refusal applies and ACLs are unverified).
+    // An untrusted legacy file therefore fails the read even when a
+    // valid current file exists; nothing from it is honored and no
+    // path or value is echoed. See local-text.mjs for the exact rules.
+    const text = readBoundedLocalText(file, 128_000, {
+      unreadable: "BROWSER_CONFIG_UNREADABLE", tooLarge: "BROWSER_CONFIG_TOO_LARGE",
+      untrusted: "BROWSER_CONFIG_UNTRUSTED"
+    })
+    if (text === null) continue
+    // A broken file in either directory fails precisely; a valid new
+    // file never silently hides a broken legacy one (or vice versa).
+    Object.assign(merged.sites, parseBrowserConfig(text, validateSiteIds).sites)
+  }
+  return merged
+}
+/**
+ * Doctor's per-file trust/presence scan of BOTH config files. Unlike
+ * readBrowserConfig this never honors values: it reports only the
+ * source kind ("legacy"/"current"), trust issue codes, and which
+ * allowlisted sites carry executablePath/selectors, so doctor can
+ * warn about the legacy file even when it is shadowed per-site by
+ * the current file or refused as untrusted. Symlinked files are not
+ * read at all. Paths and values are never returned.
+ */
+export function configTrustReport() {
+  const candidates = []
+  const legacy = legacyConfigFile()
+  if (legacy) candidates.push({ kind: "legacy", file: legacy })
+  candidates.push({ kind: "current", file: configFile() })
+  const sources = candidates.map(({ kind, file }) => {
+    const inspection = inspectLocalFileTrust(file)
+    const source = { kind, exists: inspection.exists, issues: inspection.issues,
+      executableSiteIds: [], selectorSiteIds: [] }
+    if (!inspection.exists || !inspection.file?.isFile
+      || inspection.issues.some((issue) => issue.endsWith("-symlink"))) return source
+    let sites = null
+    try {
+      const text = readBoundedLocalText(file, 128_000, {
+        unreadable: "BROWSER_CONFIG_UNREADABLE", tooLarge: "BROWSER_CONFIG_TOO_LARGE",
+        noFollow: true
+      })
+      const parsed = text === null ? null : JSON.parse(text)
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        && parsed.sites && typeof parsed.sites === "object" && !Array.isArray(parsed.sites))
+        sites = parsed.sites
+    } catch { sites = null }
+    if (!sites) return source
+    for (const site of SITES) {
+      const options = Object.hasOwn(sites, site.id) ? sites[site.id] : null
+      if (!options || typeof options !== "object" || Array.isArray(options)) continue
+      if (typeof options.executablePath === "string" && options.executablePath)
+        source.executableSiteIds.push(site.id)
+      if (options.selectors && typeof options.selectors === "object"
+        && !Array.isArray(options.selectors) && Object.keys(options.selectors).length)
+        source.selectorSiteIds.push(site.id)
+    }
+    return source
+  })
+  return { sources }
+}
+/**
+ * Trust issues for an executablePath value, as fixed codes only:
+ * "relative" (must be absolute, so the binary run never depends on
+ * the process working directory), "owner" (target or symlink owned
+ * by a user other than the current user/root), "writable" (target
+ * world-writable; refused) or "group-writable" (doctor warning
+ * only). A missing absolute target has no trust
+ * issue; not-found is reported separately by doctor/runtime. The
+ * path itself is never echoed.
+ */
+export function executablePathIssues(value) {
+  if (typeof value !== "string" || !value) return ["relative"]
+  if (!isAbsolute(value)) return ["relative"]
+  let link, target
+  try { link = lstatSync(value); target = statSync(value) } catch { return [] }
+  if (!target.isFile()) return []
+  const issues = new Set()
+  // The symlink's own mode is meaningless; its owner can retarget it.
+  for (const issue of localFileTrustIssues({
+    file: { uid: link.uid, mode: 0o600, isSymbolicLink: false } }))
+    if (issue === "file-owner") issues.add("owner")
+  for (const issue of localFileTrustIssues({
+    file: { uid: target.uid, mode: target.mode, isSymbolicLink: false } })) {
+    if (issue === "file-owner") issues.add("owner")
+    if (issue === "file-world-writable") issues.add("writable")
+    if (issue === "file-group-writable") issues.add("group-writable")
+  }
+  return [...issues]
+}
+function validateExecutablePath(value) {
+  if (value === undefined) return
+  const issues = executablePathIssues(value)
+  if (issues.includes("relative"))
+    throw new Error("INVALID_BROWSER_EXECUTABLE: executablePath must be an absolute path; relative paths are refused")
+  if (issues.some((issue) => issue !== "group-writable"))
+    throw new Error("INVALID_BROWSER_EXECUTABLE: executablePath target is owned by another user or world-writable; refused")
+}
 export function optionsForSite(siteId, overrides = {}) {
   siteById(siteId)
   const sites = readBrowserConfig({ validateSiteIds: false }).sites
@@ -26,5 +157,12 @@ export function optionsForSite(siteId, overrides = {}) {
   if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("BROWSER_CONFIG_INVALID_SITE")
   validateOptions(saved)
   validateOptions(overrides)
-  return { ...saved, ...overrides, selectors: mergeSelectorMaps(saved.selectors, overrides.selectors) }
+  // toolOptIns merges by replacement, never union: an explicit
+  // override list (including []) is the owner's whole decision for
+  // the site, so a saved opt-in cannot survive being overridden away.
+  const merged = { ...saved, ...overrides, selectors: mergeSelectorMaps(saved.selectors, overrides.selectors) }
+  // Only the honored (merged) executablePath is trust-checked here;
+  // a shadowed legacy value is warned about by doctor, not executed.
+  validateExecutablePath(merged.executablePath)
+  return merged
 }

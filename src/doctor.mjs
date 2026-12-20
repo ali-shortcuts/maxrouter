@@ -1,48 +1,618 @@
-import { access, stat } from "node:fs/promises"
+import { access, lstat, stat } from "node:fs/promises"
 import { constants } from "node:fs"
-import { SITES, selectorMap, requireChatMapping, manualGoogleStatus } from "./browser/sites.mjs"
-import { readBrowserConfig } from "./browser/config.mjs"
+import { SITES, selectorMap, mappingReport } from "./browser/sites.mjs"
+import { readBrowserConfig, configTrustReport, executablePathIssues } from "./browser/config.mjs"
+import { profileRoot } from "./browser/profiles.mjs"
 import { validateOptions } from "./browser/runtime.mjs"
 import { buildInfo } from "./core/version.mjs"
+import { MODEL_TEST_TIERS, activeToolOptIn, toolOptInGuidance } from "./browser/model-tests.mjs"
+import { testedFlagsOf } from "./browser/provider.mjs"
 
-// Offline diagnostics: never reads a profile, sends credentials, or calls an API.
+// Security warnings are checks with ok:true and warning:true: they
+// never fail the report by themselves, but they are always shown.
+// Pure and exported so the Windows branch is fixture-testable.
+// `configSources` is configTrustReport()'s scan of BOTH the current
+// and the legacy browser.json (kind + issue codes + site IDs only);
+// doctor warns about legacy executablePath/selectors and about trust
+// problems in either file, even when the legacy values are shadowed
+// per-site or the file is refused. Paths/values are never shown.
+const ISSUE_PHRASES = {
+  "file-symlink": "the file is a symlink",
+  "dir-symlink": "its directory is a symlink",
+  "file-owner": "the file is owned by another user",
+  "dir-owner": "its directory is owned by another user",
+  "file-group-writable": "the file is group-writable",
+  "dir-group-writable": "its directory is group-writable",
+  "file-world-writable": "the file is world-writable",
+  "dir-world-writable": "its directory is world-writable",
+  "file-unreadable": "the file cannot be inspected",
+  "dir-unreadable": "its directory cannot be inspected"
+}
+export function securityWarnings({
+  platform = process.platform, configMode = null, configDirMode = null,
+  profileDirMode = null, executableSiteIds = [], selectorSiteIds = [],
+  executablePermissionSiteIds = [], configSources = []
+} = {}) {
+  const warnings = []
+  for (const siteId of executableSiteIds) warnings.push({
+    id: `${siteId}-executable-path`, ok: true, warning: true,
+    detail: "executablePath is set: it is trusted local code-adjacent configuration and that binary will be run as you. "
+      + "Only set it yourself, in a browser.json only you can write; never accept it from a web page, repository or model answer. "
+      + "It must be an absolute path; the value is not shown."
+  })
+  for (const siteId of selectorSiteIds) warnings.push({
+    id: `${siteId}-selectors`, ok: true, warning: true,
+    detail: "custom selectors are set: selectors steer clicks and answer extraction, so they are code-adjacent. "
+      + "Only keep selectors you reviewed yourself, in a browser.json only you can write; never accept them from a web page, "
+      + "repository or model answer. The values are not shown."
+  })
+  for (const siteId of executablePermissionSiteIds) warnings.push({
+    id: `${siteId}-executable-permissions`, ok: true, warning: true,
+    detail: "the executablePath target is owned by another user or is group/world-writable. Foreign-owned or "
+      + "world-writable targets are refused (INVALID_BROWSER_EXECUTABLE) instead of run; group-writable targets should "
+      + "be tightened. Point executablePath at a binary only you or the system can write. The path is not shown."
+  })
+  for (const source of configSources) {
+    const label = source.kind === "legacy" ? "legacy browser.json" : "browser.json"
+    if (source.issues?.length) warnings.push({
+      id: source.kind === "legacy" ? "legacy-config-permissions" : "config-permissions",
+      ok: true, warning: true,
+      detail: `${label} trust warning: ${source.issues.map((issue) => ISSUE_PHRASES[issue] || "it failed trust verification").join("; ")}. `
+        + (source.issues.some((issue) => !issue.endsWith("-group-writable"))
+          ? "Config reading refused it (BROWSER_CONFIG_UNTRUSTED) and nothing from it was honored, because anyone who can write it "
+            + "can set executablePath or selectors. "
+          : "It is still honored, but anyone in the group who can write it can set executablePath or selectors. ")
+        + "Replace any symlink with a regular file you own, restrict the file to owner-only "
+        + "(chmod 600) and its directory likewise (chmod 700). No path or value is shown."
+    })
+    if (source.kind !== "legacy") continue
+    if (source.executableSiteIds?.length) warnings.push({
+      id: "legacy-config-executable-path", ok: true, warning: true,
+      detail: `executablePath is present in the legacy browser.json for site(s) ${source.executableSiteIds.join(", ")}: `
+        + "legacy config is still read under the current config (new config wins per site), and executablePath is code-adjacent. "
+        + "Migrate it into the current browser.json yourself or remove it from the legacy file. The value is not shown."
+    })
+    if (source.selectorSiteIds?.length) warnings.push({
+      id: "legacy-config-selectors", ok: true, warning: true,
+      detail: `custom selectors are present in the legacy browser.json for site(s) ${source.selectorSiteIds.join(", ")}: `
+        + "legacy config is still read under the current config (new config wins per site), and selectors steer clicks and "
+        + "answer extraction. Migrate only reviewed selectors into the current browser.json yourself or remove them from the "
+        + "legacy file. The values are not shown."
+    })
+  }
+  if (platform === "win32") {
+    warnings.push({
+      id: "windows-acl", ok: true, warning: true,
+      detail: "Windows ACLs for the profile, checkpoint and config directories are not set or verified by this plugin; "
+        + "protect them with user-only ACLs yourself (SECURITY.md). Symlinked config files/directories are still refused."
+    })
+    return warnings
+  }
+  if (!configSources.length
+    && [configMode, configDirMode].some((mode) => typeof mode === "number" && (mode & 0o022) !== 0)) warnings.push({
+    id: "config-permissions", ok: true, warning: true,
+    detail: "browser.json or its directory is group/world-writable: anyone who can write it can set executablePath or selectors, "
+      + "which is code-adjacent. World-writable config is refused (BROWSER_CONFIG_UNTRUSTED); group-writable config is "
+      + "honored with this warning. Restrict to owner-only (chmod 600 for the file, chmod 700 for its directory)."
+  })
+  if (typeof profileDirMode === "number" && (profileDirMode & 0o077) !== 0) warnings.push({
+    id: "profile-directory-permissions", ok: true, warning: true,
+    detail: "The browser profile directory is accessible to other local users. It will be tightened to 0700 "
+      + "on next profile/checkpoint use, or that use will fail precisely; tighten it now (chmod 700)."
+  })
+  return warnings
+}
+
+// ---- Per-model readiness (WAVE8B-5) -------------------------------------
+// One honest explanation shared by doctor (offline, per site, no model
+// identity and no claims read) and harness status/listSites (exact
+// identity when supplied). It never invents a model, a tier or a
+// tool_call claim: advertised tool_call follows only a validated,
+// unexpired L4+ claim for the exact identity, or an explicit host
+// owner tool opt-in: callers pass the site's configured toolOptIns
+// list (or a precomputed toolOptIn boolean) and only a live
+// activeToolOptIn for this exact scoped identity counts -- labelled
+// as not a tested claim. A missing/invalid site map
+// overrides both: nothing is advertised for an unmapped site.
+// Exactly one nextAction is returned: the first thing that unblocks
+// enabling or testing tool use for this identity.
+const READINESS_TOKEN_RE = /^[^\s\u0000-\u001f\u007f]{1,256}$/
+function readinessToken(value, max = 256) {
+  return typeof value === "string" && value.length <= max
+    && READINESS_TOKEN_RE.test(value) && !value.includes("://") ? value : null
+}
+function modelTestCommand({ site, accountId, model, auth, mode, modality, provider }, upTo) {
+  const args = { site, ...(accountId ? { account: accountId } : {}), model, auth,
+    ...(mode ? { mode } : {}), ...(modality ? { modality } : {}),
+    ...(provider ? { provider } : {}), upTo }
+  return `maxrouter_model_test ${JSON.stringify(args)}`
+}
+// Stable machine account selector (never an email, cookie or profile
+// UUID). Omitted/null selects the default account (Account 1), which
+// keeps every pre-multi-account MCP command byte-compatible.
+const ACCOUNT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+function validAccountId(value) {
+  return typeof value === "string" && ACCOUNT_ID_RE.test(value)
+    && !value.includes("..") ? value : null
+}
+export function modelReadiness({
+  site, accountId = null, model = null, auth = null, mode = null, modality = null,
+  provider = null, tested = null, mapping = null, toolOptIn = false,
+  toolOptIns = [], now = Date.now()
+} = {}) {
+  const siteId = readinessToken(site, 64) ?? "unknown"
+  const identity = {
+    site: siteId, accountId: validAccountId(accountId), model: readinessToken(model),
+    auth: auth === "guest" || auth === "signed-in" ? auth : null,
+    mode: readinessToken(mode, 64), modality: readinessToken(modality, 64),
+    provider: readinessToken(provider, 128)
+  }
+  const identityExact = identity.model !== null && identity.auth !== null
+  // Forged/expired/inconsistent flags read untested (provider validator).
+  const flags = testedFlagsOf({ tested }, now)
+  const level = identityExact ? flags.level : -1
+  const tier = level >= 0 ? MODEL_TEST_TIERS[level] : null
+  const missing = Array.isArray(mapping?.missing)
+    ? mapping.missing.filter((entry) => typeof entry === "string" && /^[A-Za-z][A-Za-z ]{0,63}$/.test(entry)).slice(0, 16) : []
+  const mapError = typeof mapping?.error === "string"
+    && /^[A-Z][A-Z0-9_]+$/.test(mapping.error) ? mapping.error : null
+  const chatReady = mapping?.chatReady === true
+  const pickerReady = mapping?.pickerReady === true
+  const mapState = !mapping ? "unknown"
+    : mapError && mapError !== "BROWSER_MAPPING_REQUIRED" ? "invalid"
+    : !chatReady ? "missing" : !pickerReady ? "picker-missing" : "ready"
+  const map = { state: mapState, chatReady, pickerReady, missing, error: mapError }
+  // Owner opt-in (untested): only a live entry for this exact scoped
+  // identity counts, and a recorded marker failure outranks it.
+  const activeOptIn = identityExact && flags.failed !== true
+    ? activeToolOptIn(toolOptIns, identity.model, now) : null
+  // A recorded marker failure outranks the opt-in on every basis,
+  // including a caller-precomputed boolean.
+  const optInEnabled = flags.failed !== true
+    && (toolOptIn === true || activeOptIn !== null)
+  // Config-example guidance only where the identity is a real scoped
+  // ui2- id on a known site; anything else gets no invented example.
+  let optInGuidance = null
+  if (identityExact && mapState === "ready" && level < 4) {
+    try {
+      optInGuidance = toolOptInGuidance({ site: siteId, modelId: identity.model,
+        level, failed: flags.failed === true, optIns: toolOptIns, now })
+    } catch { optInGuidance = null }
+  }
+  const optInStep = optInGuidance?.configExample
+    ? `Or accept the risk explicitly (tools untested, owner enabled; not a tier claim): add this toolOptIns config example to browser.json or the plugin options, then reconnect/refresh models: ${JSON.stringify(optInGuidance.configExample)} -- revoke by deleting the entry; it expires on its own`
+    : null
+
+  let toolCall, nextAction
+  if (mapState === "invalid") {
+    toolCall = { advertised: false, reason: "map-invalid",
+      detail: `site options/selectors are invalid (${mapError}); defaults are not substituted and nothing is advertised` }
+    nextAction = { id: "fix-browser-config",
+      summary: `Fix the invalid ${siteId} options/selectors in browser.json locally (no value is shown here), then re-run doctor`,
+      command: "maxrouter doctor --json",
+      steps: [`Correct the ${mapError} problem in browser.json for ${siteId}`,
+        "Run: maxrouter doctor --json",
+        "Only continue when this site's map state is ready"] }
+  } else if (mapState === "missing" || mapState === "unknown") {
+    toolCall = { advertised: false, reason: "map-missing",
+      detail: mapState === "unknown"
+        ? "site map state is unknown here, so no model or tool_call is advertised"
+        : `no reviewed chat map for ${siteId} (missing: ${missing.join(", ") || "chat selectors"}); chat and model discovery fail closed` }
+    nextAction = { id: "complete-reviewed-map",
+      summary: `Complete a reviewed selector map for ${siteId}; no model test can run before that`,
+      command: `maxrouter inspect ${siteId}`,
+      steps: [`Run: maxrouter inspect ${siteId} (signed-in/guest page observed manually; never bypass a challenge)`,
+        "Review the observed composer/send/assistant/picker controls and add only evidenced selectors to browser.json (docs/BROWSER-MAPPING.md)",
+        "Run: maxrouter doctor --json and confirm this site's map state is ready"] }
+  } else if (mapState === "picker-missing") {
+    toolCall = { advertised: false, reason: "picker-missing",
+      detail: "chat map is present but no reviewed model picker is configured, so no selectable model can be discovered or advertised" }
+    nextAction = { id: "configure-reviewed-picker",
+      summary: `Configure a reviewed model picker for ${siteId} (modelSelect, or the complete modelTrigger/modelOptions/modelIdAttribute triple)`,
+      command: `maxrouter inspect ${siteId}`,
+      steps: [`Run: maxrouter inspect ${siteId} and review the model picker controls`,
+        "Add the evidenced picker selectors to browser.json (docs/BROWSER-MAPPING.md)",
+        "Run: maxrouter doctor --json and confirm pickerReady is true"] }
+  } else if (!identityExact) {
+    toolCall = { advertised: false, reason: "identity-required",
+      detail: "map is ready but no exact model identity (model + guest/signed-in) was supplied and no claim is read here, so no tier or tool_call claim is made; a host may still hold an L4 claim this view cannot see" }
+    nextAction = { id: "discover-exact-model",
+      summary: `Discover the exact selectable model ID for ${siteId}, then check its readiness with that identity`,
+      command: `maxrouter_models ${JSON.stringify({ site: siteId,
+        ...(identity.accountId ? { account: identity.accountId } : {}) })}`,
+      steps: [`Call maxrouter_models ${JSON.stringify({ site: siteId,
+          ...(identity.accountId ? { account: identity.accountId } : {}) })} on the connected profile and pick an exact listed model ID (never invent one)`,
+        `Call maxrouter_status with ${identity.accountId ? `account "${identity.accountId}", ` : ""}that model and auth ("guest" or "signed-in") to see its proven tier`,
+        "Follow the next action that status returns for that exact identity"] }
+  } else if (level >= 4) {
+    toolCall = { advertised: true, reason: "l4-proven",
+      detail: `L${level} proven for this exact identity (unexpired); tool_call is advertised for the sequential text-marker bridge, not native website tool calling` }
+    nextAction = level >= 5
+      ? { id: "retest-before-expiry",
+          summary: "Nothing to enable: L5 Coding loop is proven; re-test before the claim expires to keep tool_call advertised",
+          command: modelTestCommand(identity, 4),
+          steps: [`Claim expires at ${new Date(flags.expiresAt).toISOString()}`,
+            `Before then, re-run: ${modelTestCommand(identity, 4)} (explicit opt-in; sends nonce turns)`] }
+      : { id: "optional-l5-host-probe",
+          summary: "Nothing to enable: tool_call is already advertised at L4; L5 Coding loop additionally needs a host disposable-workspace coding-loop probe, which the built-in probe does not supply",
+          command: modelTestCommand(identity, 5),
+          steps: ["Supply a host modelTestProbeFactory with runCodingLoop (disposable workspace)",
+            `Then run: ${modelTestCommand(identity, 5)} (explicit opt-in; sends turns and runs host tools in the disposable workspace)`] }
+  } else if (optInEnabled) {
+    toolCall = { advertised: true, reason: "opt-in-enabled",
+      detail: `tool_call is advertised only because explicit owner opt-in is enabled${activeOptIn ? ` until ${new Date(activeOptIn.expiresAt).toISOString()}` : ""}; this model is ${level < 0 ? "untested" : `proven only to L${level}`} and opt-in is not a tested claim` }
+    nextAction = { id: "run-model-test-l4",
+      summary: "Prove the tool marker (explicit opt-in: sends fresh-nonce turns through the website UI, using site quota/history)",
+      command: modelTestCommand(identity, 4),
+      steps: [`Run: ${modelTestCommand(identity, 4)}`,
+        "Tiers run in order L0..L4 with no skipping; blocked (challenge/login/rate limit) is inconclusive, never a pass"] }
+  } else if (level < 0) {
+    toolCall = { advertised: false, reason: "untested",
+      detail: "no proven tier for this exact identity; discovery alone claims nothing and tool_call stays unadvertised until L4" }
+    nextAction = { id: "run-model-test-l1",
+      summary: "Run the dispatch-free model test first (L0 Listed + L1 Selectable; sends nothing)"
+        + (optInStep ? "; or owner-enable tools untested via the toolOptIns config example in the steps" : ""),
+      command: modelTestCommand(identity, 1),
+      ...(optInGuidance?.configExample ? { configExample: optInGuidance.configExample } : {}),
+      steps: [`Run: ${modelTestCommand(identity, 1)}`,
+        "If L0/L1 pass, status will name the explicit opt-in L4 test as the next action",
+        ...(optInStep ? [optInStep] : [])] }
+  } else {
+    toolCall = { advertised: false, reason: "below-l4",
+      detail: `proven only to L${level} ${tier.label}; the L4 tool marker is unproven, so tool_call is not advertised` }
+    nextAction = { id: "run-model-test-l4",
+      summary: "Prove the tool marker (explicit opt-in: sends fresh-nonce turns through the website UI, using site quota/history)"
+        + (optInStep ? "; or owner-enable tools untested via the toolOptIns config example in the steps" : ""),
+      command: modelTestCommand(identity, 4),
+      ...(optInGuidance?.configExample ? { configExample: optInGuidance.configExample } : {}),
+      steps: [`Run: ${modelTestCommand(identity, 4)}`,
+        "Tiers run in order with no skipping; blocked (challenge/login/rate limit) is inconclusive, never a pass",
+        ...(optInStep ? [optInStep] : [])] }
+  }
+  return {
+    site: siteId, model: identity.model, auth: identity.auth,
+    ...(identity.mode ? { mode: identity.mode } : {}),
+    ...(identity.modality ? { modality: identity.modality } : {}),
+    ...(identity.provider ? { provider: identity.provider } : {}),
+    identityExact,
+    tier: { level, id: tier?.id ?? "untested", label: tier?.label ?? "Untested",
+      display: tier ? `L${level} ${tier.label}` : "untested",
+      expiresAt: level >= 0 ? flags.expiresAt : null },
+    toolCall, map, nextAction
+  }
+}
+/** One human line-block for a readiness object (doctor/status UX). */
+export function formatReadiness(readiness) {
+  const who = readiness.model
+    ? `${readiness.site} ${readiness.model} (${readiness.auth ?? "auth unknown"})`
+    : `${readiness.site} (no exact model identity)`
+  return [
+    `readiness ${who}: ${readiness.account ? `account ${readiness.account.label}; ` : ""}`
+      + `tier ${readiness.tier.display}; map ${readiness.map.state}; `
+      + `tool_call: ${readiness.toolCall.advertised ? "advertised" : "not advertised"} (${readiness.toolCall.reason}) — ${readiness.toolCall.detail}`,
+    `  next: ${readiness.nextAction.summary}`,
+    ...(readiness.nextAction.command ? [`  command: ${readiness.nextAction.command}`] : [])
+  ].join("\n")
+}
+
+// ---- Multi-account projection -------------------------------------------
+// One account = one isolated browser profile on one site. The label is
+// user-chosen display text only; the accountId is the stable machine
+// selector. Neither an email address nor a cookie value (nor the
+// profile UUID) is ever part of this projection: an email/cookie/URL-
+// shaped label is refused and falls back to "Account N" instead of
+// being echoed into doctor/status/host output. Account 1 is the
+// migrated pre-multi-account connection: it keeps the legacy provider
+// route and the omitted MCP `account` selector (see hostAccountNaming
+// and docs/ACCOUNTS.md). Tested claims are per account: callers must
+// pass only this account's flags; nothing is inherited across accounts.
+const ACCOUNT_STATES = ["connected", "not-connected", "needs-sign-in", "disabled", "unknown"]
+function accountIndex(value) {
+  return Number.isInteger(value) && value >= 1 && value <= 99 ? value : 1
+}
+export function sanitizeAccountLabel(label, index = 1) {
+  const fallback = `Account ${accountIndex(index)}`
+  if (typeof label !== "string" || /[\u0000-\u001f\u007f]/.test(label)) return fallback
+  const cleaned = label.trim().replace(/\s+/g, " ")
+  if (!cleaned || cleaned.length > 40
+    || /[@=;<>\\/"'`\u0000-\u001f\u007f]/.test(cleaned)
+    || cleaned.includes("://")) return fallback
+  return cleaned
+}
+function accountProjection(account = {}) {
+  // Accept the registry shape (id/slot/isActive) and the projection
+  // shape (accountId/index/active) interchangeably.
+  const index = accountIndex(account?.index ?? account?.slot)
+  const enabled = account?.enabled !== false
+  const state = !enabled ? "disabled"
+    : ACCOUNT_STATES.includes(account?.state) ? account.state : "unknown"
+  const active = typeof account?.isActive === "boolean" ? account.isActive
+    : typeof account?.active === "boolean" ? account.active : index === 1
+  return {
+    accountId: validAccountId(account?.accountId ?? account?.id),
+    label: sanitizeAccountLabel(account?.label, index),
+    index, slot: index, enabled, state, active,
+    // The omitted MCP `account` selector means the active account
+    // (the migrated Account 1 until another account is made active).
+    isDefault: active
+  }
+}
+/**
+ * Per-account readiness: modelReadiness for this account only, with the
+ * account label named and exactly one next step. A disabled,
+ * not-connected or needs-sign-in account advertises no tool_call and
+ * its next step is the account action, whatever tier/map state says.
+ * `state: "unknown"` (offline doctor) delegates without inventing a
+ * connection state.
+ */
+export function accountReadiness({ site, account = {}, ...rest } = {}) {
+  const projected = accountProjection(account)
+  const base = modelReadiness({ site,
+    accountId: projected.isDefault ? null : projected.accountId, ...rest })
+  const named = { ...base, account: projected }
+  const siteId = base.site
+  const label = projected.label
+  if (projected.state === "disabled") return { ...named,
+    toolCall: { advertised: false, reason: "account-disabled",
+      detail: `account ${label} is disabled on ${siteId}; its models are hidden from hosts and nothing is dispatched or discovered for it` },
+    nextAction: { id: "enable-account",
+      summary: `${label}: enable this account to use its ${siteId} models again`,
+      command: null,
+      steps: [`In your host, open MaxRouter · ${siteId} · ${label} and choose Enable ${label}`,
+        "Enabling keeps the existing sign-in; no new login or cookie entry is needed",
+        "Then refresh models and follow the readiness next step for the exact model"] } }
+  if (projected.state === "not-connected") return { ...named,
+    toolCall: { advertised: false, reason: "account-not-connected",
+      detail: `account ${label} has no connected ${siteId} profile yet, so no model or tool_call is advertised for it` },
+    nextAction: { id: "connect-account",
+      summary: `${label}: connect this account on ${siteId} before choosing a model`,
+      command: null,
+      steps: [`In your host, open MaxRouter · ${siteId} · ${label} and choose Connect website (guest where the site permits it, otherwise sign in yourself in the isolated browser window)`,
+        "Or choose Paste own-site cookies and use the masked prompt for this site only; never paste a cookie into chat, config or an issue",
+        "After connecting, refresh models and pick an exact listed model ID"] } }
+  if (projected.state === "needs-sign-in") return { ...named,
+    toolCall: { advertised: false, reason: "account-needs-sign-in",
+      detail: `account ${label} is no longer signed in on ${siteId}; no model or tool_call is advertised until you sign in again` },
+    nextAction: { id: "sign-in-account",
+      summary: `${label}: sign in again on ${siteId} in this account's isolated browser window`,
+      command: null,
+      steps: [`In your host, open MaxRouter · ${siteId} · ${label} and choose Connect website`,
+        "Complete the website's own sign-in yourself (including its Google button where offered); the plugin never asks for your password",
+        "Or choose Paste own-site cookies and use the masked prompt for this site only",
+        "After signing in, refresh models; other accounts are not affected"] } }
+  return { ...named,
+    nextAction: { ...base.nextAction,
+      summary: `${label}: ${base.nextAction.summary}` } }
+}
+/**
+ * Project every account of one site, in index order. Each account may
+ * carry its own model/auth/tested identity; the site map is shared.
+ * Duplicate or missing accountIds/indexes fail closed
+ * (BROWSER_ACCOUNT_INVALID) instead of merging two accounts.
+ */
+export function accountsReadiness({ site, accounts = [], ...shared } = {}) {
+  if (!Array.isArray(accounts)) throw new Error("BROWSER_ACCOUNT_INVALID")
+  const seenIds = new Set(), seenIndexes = new Set()
+  const entries = accounts.map((account) => {
+    const { model, auth, mode, modality, provider, tested, toolOptIn, ...identity } = account ?? {}
+    const projected = accountProjection(identity)
+    if (!projected.accountId || seenIds.has(projected.accountId)
+      || seenIndexes.has(projected.index))
+      throw new Error("BROWSER_ACCOUNT_INVALID")
+    seenIds.add(projected.accountId); seenIndexes.add(projected.index)
+    return { projected, account, identity: { model, auth, mode, modality, provider, tested, toolOptIn } }
+  })
+  return entries.sort((a, b) => a.projected.index - b.projected.index)
+    .map(({ account, identity }) => accountReadiness({ site, account, ...shared, ...identity }))
+}
+/**
+ * Host/MCP naming design (docs/ACCOUNTS.md): Account 1 keeps the
+ * pre-multi-account route `maxrouter-<site>` (legacy alias
+ * `multiverse-<site>`) and is selected in MCP by omitting `account`.
+ * Later accounts get `maxrouter-<site>--<accountId>` routes and are
+ * selected with `account: "<accountId>"` on the same MCP tools; there
+ * are no per-account tool names. Renaming changes only the display
+ * name, never the route or selector.
+ */
+export function hostAccountNaming({ site, siteLabel, account = {} } = {}) {
+  const projected = accountProjection(account)
+  const siteId = readinessToken(site, 64)
+  if (!siteId || (!projected.active && !projected.accountId)
+    || (projected.index !== 1 && !projected.accountId))
+    throw new Error("BROWSER_ACCOUNT_INVALID")
+  const name = sanitizeAccountLabel(siteLabel, 1) === "Account 1" && siteLabel !== "Account 1"
+    ? siteId : String(siteLabel).trim().replace(/\s+/g, " ").slice(0, 40)
+  // The legacy route stays with slot 1 (the migrated connection);
+  // the omitted MCP selector follows the active account instead.
+  return projected.index === 1
+    ? { providerRoute: `maxrouter-${siteId}`, legacyRoute: `multiverse-${siteId}`,
+        displayName: `MaxRouter · ${name} · ${projected.label}`,
+        mcpAccount: projected.active ? null : projected.accountId,
+        isDefault: projected.active }
+    : { providerRoute: `maxrouter-${siteId}--${projected.accountId}`, legacyRoute: null,
+        displayName: `MaxRouter · ${name} · ${projected.label}`,
+        mcpAccount: projected.active ? null : projected.accountId,
+        isDefault: projected.active }
+}
+/** Add/remove/rename/enable/disable UX copy, label-sanitized. */
+export function accountManagementCopy({ siteLabel = "this site", label, index = 1 } = {}) {
+  const name = sanitizeAccountLabel(label, index)
+  const site = String(siteLabel).trim().replace(/\s+/g, " ").slice(0, 40) || "this site"
+  return {
+    add: { title: `Add account on ${site}`,
+      detail: "The new account gets its own isolated browser profile on this site; "
+        + "existing accounts keep their sign-ins, models and conversations. "
+        + "Name it with a short label you recognise (for example Work or Personal); "
+        + "do not use an email address as the label. Connect it with Connect website "
+        + "(guest where permitted, otherwise sign in yourself) or Paste own-site cookies "
+        + "through the masked prompt." },
+    remove: { title: `Remove ${name}?`, confirm: `Remove ${name}`,
+      detail: `Removing ${name} disconnects it from ${site}. You choose explicitly whether its local `
+        + "isolated browser profile (including its saved sign-in on this machine) is deleted or kept; "
+        + "nothing is deleted without that choice. It does not delete your website account "
+        + "or your website history, and it does not affect your other accounts. "
+        + "The active account cannot be removed: make another account active first. "
+        + "Conversations using this account will stop working." },
+    rename: { title: `Rename ${name}`,
+      detail: "Renaming changes only the label shown in your host, doctor and status. "
+        + "The sign-in, models, conversations and account selector stay exactly as they are." },
+    disable: { title: `Disable ${name}?`, confirm: `Disable ${name}`,
+      detail: `Disabling ${name} hides its ${site} models from hosts and stops discovery and `
+        + "chat for this account. It keeps its sign-in and profile on this machine, "
+        + "so enabling it again needs no new login. Other accounts keep working." },
+    enable: { title: `Enable ${name}`,
+      detail: `Enabling ${name} shows its ${site} models again with its existing sign-in. `
+        + "Refresh models afterwards; if the website session has expired, status will "
+        + "name signing in again as the next step." }
+  }
+}
+
+// Offline diagnostics: never reads profile contents, sends
+// credentials, or calls an API. It stats the profile directory and
+// scans both config files (current and legacy) only for trust issues
+// and executablePath/selectors presence; values are never echoed.
+async function modeOf(path, kind) {
+  try {
+    const stat = await lstat(path)
+    if (kind === "directory" ? !stat.isDirectory() : !stat.isFile()) return null
+    return stat.mode & 0o7777
+  } catch { return null }
+}
+// Only the allowlisted code prefix of an error is ever surfaced;
+// raw option/selector values from browser.json are never echoed.
+function errorCode(error, fallback) {
+  const code = String(error?.message || "").split(":")[0]
+  return /^[A-Z][A-Z0-9_]+$/.test(code) ? code : fallback
+}
+// One mapping shape for every site, even when options or custom
+// selectors are unusable: the site inventory/auth facts still come
+// from mappingReport, but selector-derived readiness is forced
+// not-ready with the named error. Site defaults are never
+// substituted, so a broken override on a mapped site (Duck/Gemma)
+// cannot inherit the default map's chatReady/pickerReady.
+function unusableMapping(site, code) {
+  return { ...mappingReport(site, site.selectors),
+    chatReady: false, pickerReady: false, missing: [code], error: code }
+}
 export async function runDoctor() {
   const checks = []
+  const trust = configTrustReport()
+  const profileDirMode = await modeOf(profileRoot(), "directory")
   let config
   try { config = readBrowserConfig(); checks.push({ id: "config", ok: true }) }
   catch (error) {
     // Same report shape as the success path, exactly when config is broken.
     // Surface the precise allowlisted code, never raw config content.
-    const code = /^[A-Z][A-Z0-9_]+$/.test(String(error?.message || "").split(":")[0]) ? String(error.message).split(":")[0] : "BROWSER_CONFIG_INVALID"
+    // Executable/selectors presence in either file still warns, even
+    // though nothing from a refused/broken config was honored.
+    const code = errorCode(error, "BROWSER_CONFIG_INVALID")
+    const untrustedKinds = trust.sources
+      .filter((source) => source.issues.some((issue) => !issue.endsWith("-group-writable")))
+      .map((source) => source.kind)
+    const detail = code === "BROWSER_CONFIG_UNTRUSTED"
+      ? `${code}: ${untrustedKinds.length ? untrustedKinds.join(" and ") : "current or legacy"} browser.json `
+        + "is a symlink, owned by another user, or world-writable (or its directory is), so it was refused and "
+        + "not honored. Fix ownership/permissions locally; see the config-permissions warnings. No path or value is shown."
+      : `${code}: invalid browser.json; see docs/BROWSER-MAPPING.md`
+    const union = (key) => [...new Set(trust.sources.flatMap((source) => source[key]))]
     return { ok: false, version: buildInfo().version, transport: "browser-ui-only", sites: [],
-      checks: [{ id: "config", ok: false, detail: `${code}: invalid browser.json; see docs/BROWSER-MAPPING.md` }] }
+      checks: [{ id: "config", ok: false, detail },
+        ...securityWarnings({ profileDirMode, configSources: trust.sources,
+          executableSiteIds: union("executableSiteIds"),
+          selectorSiteIds: union("selectorSiteIds") })] }
   }
   const nodeOk = Number(process.versions.node.split(".")[0]) >= 20
   checks.push({ id: "node", ok: nodeOk, ...(nodeOk ? {} : { detail: `Node ${process.versions.node} found; Node >= 20 is required` }) })
   const sites = []
+  const executableSiteIds = []
+  const selectorSiteIds = []
+  const executablePermissionSiteIds = []
   for (const site of SITES) {
-    let mappingReady = false, optionsValid = false
+    let optionsValid = false, optionsError = null, mapping
     const options = Object.hasOwn(config.sites, site.id) ? config.sites[site.id] : {}
-    try { validateOptions(options); optionsValid = true } catch {}
-    if (optionsValid) try { requireChatMapping(selectorMap(site, options.selectors)); mappingReady = true } catch {}
+    // Presence warnings fire even when the options are otherwise
+    // invalid (e.g. a relative executablePath): the value is present
+    // in code-adjacent config either way, and is never echoed.
+    const hasExecutable = Boolean(options && typeof options === "object"
+      && typeof options.executablePath === "string" && options.executablePath)
+    const hasSelectors = Boolean(options && typeof options === "object"
+      && options.selectors && typeof options.selectors === "object"
+      && !Array.isArray(options.selectors) && Object.keys(options.selectors).length)
+    if (hasExecutable) executableSiteIds.push(site.id)
+    if (hasSelectors) selectorSiteIds.push(site.id)
+    const executableIssues = hasExecutable ? executablePathIssues(options.executablePath) : []
+    try {
+      validateOptions(options)
+      // A relative executablePath depends on the working directory
+      // and is refused at use (optionsForSite); name it here too.
+      if (executableIssues.includes("relative")) throw new Error("INVALID_BROWSER_EXECUTABLE")
+      optionsValid = true
+    } catch (error) { optionsError = errorCode(error, "INVALID_BROWSER_OPTIONS") }
+    if (executableIssues.some((issue) => issue !== "relative"))
+      executablePermissionSiteIds.push(site.id)
+    if (!optionsValid) mapping = unusableMapping(site, optionsError)
+    else try {
+      const report = mappingReport(site, selectorMap(site, options.selectors))
+      // mapping.error is always present (null when chat-ready) so
+      // every site's mapping has identical keys. A lone named code
+      // in missing (mappingReport's invalid-map fallback) keeps
+      // its own name instead of being relabelled mapping-required.
+      const error = report.chatReady ? null
+        : report.missing.length === 1 && /^[A-Z][A-Z0-9_]+$/.test(report.missing[0])
+          ? report.missing[0] : "BROWSER_MAPPING_REQUIRED"
+      mapping = { ...report, error }
+    } catch (error) { mapping = unusableMapping(site, errorCode(error, "INVALID_SELECTORS")) }
+    // mappingReady is exactly mapping.chatReady: one source of truth.
+    const mappingReady = mapping.chatReady
     let executableFound = null
-    if (optionsValid && options.executablePath) {
-      try {
+    if (hasExecutable) {
+      // A relative path is refused, never probed against the cwd.
+      if (executableIssues.includes("relative")) executableFound = false
+      else try {
         // A directory passes X_OK but is not a browser executable.
         executableFound = (await stat(options.executablePath)).isFile()
         if (executableFound) await access(options.executablePath, constants.X_OK)
       } catch { executableFound = false }
     }
-    sites.push({ id: site.id, url: site.url, authModes: ["browser-or-guest", "paste-own-site-cookies"], manualGoogleStatus: manualGoogleStatus(site.id), guestEligible: site.anonymous, maxConversations: optionsValid ? options.maxConversations ?? 8 : 8, conversationIdleMs: optionsValid ? options.conversationIdleMs ?? 1200000 : 1200000, optionsValid, mappingReady, executableFound, channel: optionsValid ? options.channel ?? null : null, liveChatVerified: false })
-    checks.push({ id: site.id, ok: optionsValid && mappingReady && executableFound !== false,
-      detail: !optionsValid ? "Invalid site options; check browser.json locally. No raw option value is shown."
-        : executableFound === false ? "Configured browser executable was not found or is not an executable file."
-        : mappingReady ? "Mapping present, not live-verified. Browser/site access must be checked locally."
-        : "BROWSER_MAPPING_REQUIRED: follow docs/BROWSER-MAPPING.md" })
+    // authModes/guestEligible/manualGoogleStatus are read from the
+    // mapping report, never from site.anonymous: an anonymous
+    // landing page (AskAI) is not an observed guest chat.
+    // Doctor is offline and reads no connections, so it names only the
+    // migrated default account (Account 1) with state "unknown"; the
+    // host/status projection lists every account with its real state.
+    sites.push({ id: site.id, url: site.url, readiness: accountReadiness({ site: site.id, account: { label: "Account 1", index: 1, enabled: true, state: "unknown" }, mapping, toolOptIns: optionsValid ? options.toolOptIns ?? [] : [] }), authModes: [...mapping.authModes], manualGoogleStatus: mapping.manualGoogleStatus, guestEligible: mapping.guestEligible, maxConversations: optionsValid ? options.maxConversations ?? 8 : 8, conversationIdleMs: optionsValid ? options.conversationIdleMs ?? 1200000 : 1200000, optionsValid, mappingReady, mapping, executableFound, channel: optionsValid ? options.channel ?? null : null, liveChatVerified: false })
+    // Every failure is named in detail; no priority order may hide
+    // a mapping failure behind an executable/picker failure.
+    // pickerReady blocks ok separately from mappingReady: without
+    // a reviewed picker, model discovery fails closed with
+    // BROWSER_CATALOGUE_UNAVAILABLE, so a chat-ready map alone is
+    // not configuration-ready. Picker state is only named when it
+    // was actually determined (valid options and selectors); a
+    // broken selector map already names its own error.
+    const failures = []
+    if (!optionsValid) failures.push(`${optionsError}: Invalid site options; check browser.json locally. No raw option value is shown.`)
+    else if (mapping.error === "BROWSER_MAPPING_REQUIRED")
+      failures.push(`BROWSER_MAPPING_REQUIRED: configure ${mapping.missing.join(", ")}; follow docs/BROWSER-MAPPING.md`)
+    else if (mapping.error)
+      failures.push(`${mapping.error}: custom selectors are invalid; fix browser.json locally. Site defaults are not substituted.`)
+    if (optionsValid && !mapping.pickerReady
+      && (!mapping.error || mapping.error === "BROWSER_MAPPING_REQUIRED"))
+      failures.push("BROWSER_CATALOGUE_UNAVAILABLE: model picker is not ready (pickerReady is false); configure a reviewed model picker (modelSelect or the complete modelTrigger/modelOptions/modelIdAttribute triple).")
+    if (executableIssues.some((issue) => issue === "owner" || issue === "writable"))
+      failures.push("INVALID_BROWSER_EXECUTABLE: executablePath target is owned by another user or world-writable; it will be refused instead of run. The path is not shown.")
+    if (executableFound === false && !executableIssues.includes("relative"))
+      failures.push("Configured browser executable was not found or is not an executable file.")
+    checks.push({ id: site.id, ok: failures.length === 0,
+      detail: failures.length ? failures.join(" | ")
+        : "Mapping and model picker present, not live-verified. Browser/site access must be checked locally." })
   }
+  checks.push(...securityWarnings({ profileDirMode, executableSiteIds, selectorSiteIds,
+    executablePermissionSiteIds, configSources: trust.sources }))
   return { ok: checks.every((check) => check.ok), version: buildInfo().version, transport: "browser-ui-only", sites, checks }
 }
 export function formatReport(report) {
-  return [`Browser-only doctor: ${report.ok ? "configuration ready (not a live test)" : "setup required"}`,
-    ...report.checks.map((check) => `${check.ok ? "OK" : "FAIL"} ${check.id}${check.detail ? `: ${check.detail}` : ""}`)].join("\n")
+  return [`MaxRouter doctor: ${report.ok ? "configuration ready (not a live test)" : "setup required"}`,
+    ...report.checks.map((check) => `${check.warning ? "WARN" : check.ok ? "OK" : "FAIL"} ${check.id}${check.detail ? `: ${check.detail}` : ""}`),
+    ...(report.sites ?? []).filter((site) => site.readiness)
+      .map((site) => formatReadiness(site.readiness))].join("\n")
 }
