@@ -45,7 +45,7 @@ import { randomUUID } from "node:crypto"
 import { SITES, siteById } from "./sites.mjs"
 import { newProfileId, profilePath, profileRoot, removeProfile, validProfileId } from "./profiles.mjs"
 import { configDir } from "./config.mjs"
-import { readBoundedLocalText } from "./local-text.mjs"
+import { readBoundedLocalText, localFileTrustIssues, trustIssueRefuses } from "./local-text.mjs"
 
 export const ACCOUNT_REGISTRY_VERSION = 1
 export const MAX_ACCOUNTS_PER_SITE = 5
@@ -578,9 +578,14 @@ async function acquireRegistryLock(file) {
     if (error?.code !== "EEXIST")
       fail("ACCOUNT_REGISTRY_UNAVAILABLE", "check local directory permissions and disk space")
     try {
-      const [stat, text] = await Promise.all([
-        fs.stat(`${file}.lock`), fs.readFile(`${file}.lock`, "utf8")])
-      const owner = JSON.parse(text)
+      // A planted lock must not be followed or read unbounded: only
+      // a small regular non-symlink lock file can prove staleness.
+      const stat = await fs.lstat(`${file}.lock`)
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096)
+        fail("ACCOUNT_REGISTRY_BUSY", "another MaxRouter process is updating accounts; retry")
+      const owner = JSON.parse(await fs.readFile(`${file}.lock`, "utf8"))
+      if (!Number.isInteger(owner?.pid) || owner.pid <= 1 || owner.pid > 2_147_483_647)
+        fail("ACCOUNT_REGISTRY_BUSY", "another MaxRouter process is updating accounts; retry")
       let alive = true
       try { process.kill(owner.pid, 0) }
       catch (killError) { alive = killError?.code === "EPERM" }
@@ -648,8 +653,9 @@ export class AccountRegistryStore {
     try { await fs.mkdir(dir, { recursive: true, mode: 0o700 }) }
     catch { fail("ACCOUNT_REGISTRY_UNAVAILABLE", "check local directory permissions and disk space") }
     const dirStat = await fs.lstat(dir).catch(() => null)
-    if (!dirStat?.isDirectory() || dirStat.isSymbolicLink())
-      fail("ACCOUNT_REGISTRY_UNTRUSTED", "account registry directory is not trusted")
+    if (!dirStat?.isDirectory() || dirStat.isSymbolicLink()
+      || localFileTrustIssues({ dir: dirStat }).some(trustIssueRefuses))
+      fail("ACCOUNT_REGISTRY_UNTRUSTED", "account registry directory is a symlink, owned by another user, or world-writable; nothing was written")
     const lock = await acquireRegistryLock(this.file)
     const temporary = `${this.file}.${randomUUID()}.tmp`
     let result, persisted = false, cleanupPending = false, committed = false

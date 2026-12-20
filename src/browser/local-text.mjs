@@ -1,6 +1,20 @@
 // Bound local configuration reads before buffering/decoding. Not a transport.
 import { openSync, closeSync, fstatSync, lstatSync, readSync, constants } from "node:fs"
-import { dirname } from "node:path"
+import { dirname, isAbsolute } from "node:path"
+
+// Environment-named local directories (config/profile roots, and the
+// home they are derived from) must be absolute: a relative value
+// resolves against the host process working directory, so a project
+// checkout the host was launched in could supply the browser.json
+// (executablePath/selectors) or the profile root merely by being the
+// cwd. Same rationale as the absolute-executablePath rule. The
+// variable names are named; the value is never echoed.
+export function absoluteEnvPath(value, names) {
+  if (typeof value !== "string" || !value || !isAbsolute(value)
+    || /[\u0000-\u001f\u007f]/.test(value))
+    throw new Error(`INVALID_BROWSER_ENV_PATH: ${names} must be an absolute path; relative paths are refused and the value is not shown`)
+  return value
+}
 
 // Config-trust verification (reaudit H1). browser.json can name an
 // executablePath and selectors, so it is code-adjacent. Precise
@@ -70,9 +84,10 @@ export function inspectLocalFileTrust(file, options = {}) {
 }
 
 export function readBoundedLocalText(file, maxBytes, { unreadable, tooLarge, untrusted, noFollow }) {
-  // Callers that pass `untrusted` get fail-closed trust verification;
-  // other local files (connection references) keep the plain bounded
-  // read. `noFollow` alone refuses symlinks without mode/owner checks
+  // Callers that pass `untrusted` get fail-closed trust verification
+  // (browser.json, connections.json, accounts.json); other local
+  // files keep the plain bounded read. `noFollow` alone refuses
+  // symlinks without mode/owner checks
   // (doctor's presence scan of a file it will not honor).
   let before = null
   if (untrusted || noFollow) {

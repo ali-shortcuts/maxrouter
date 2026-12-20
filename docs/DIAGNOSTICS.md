@@ -77,6 +77,10 @@ Entries never contain page text, prompt text, composer contents,
 placeholder text, URLs, chat IDs, profile IDs, cookies or tokens.
 Control labels and test IDs pass a strict token allowlist (short UI
 control names such as `Send` or `Tools`); anything else is recorded
-as `null`. The log stays on this machine; nothing is uploaded. It is
-safe to attach the file to a bug report as-is, but you may delete it
-at any time — the plugin recreates it on the next failure.
+as `null`. Every field is re-sanitized when the entry is written, the
+log and its directories must not be symlinks (a planted link is
+refused, never followed or overwritten), and older lines are kept
+only when they are already in exact sanitized form. The log stays on
+this machine; nothing is uploaded. It is safe to attach the file to
+a bug report as-is, but you may delete it at any time — the plugin
+recreates it on the next failure.

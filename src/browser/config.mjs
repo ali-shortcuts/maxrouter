@@ -1,7 +1,7 @@
 import { homedir } from "node:os"
 import { isAbsolute, join } from "node:path"
 import { lstatSync, statSync } from "node:fs"
-import { readBoundedLocalText, inspectLocalFileTrust, localFileTrustIssues } from "./local-text.mjs"
+import { readBoundedLocalText, inspectLocalFileTrust, localFileTrustIssues, absoluteEnvPath } from "./local-text.mjs"
 import { validateOptions } from "./options.mjs"
 import { SITES, siteById, mergeSelectorMaps } from "./sites.mjs"
 
@@ -14,13 +14,20 @@ import { SITES, siteById, mergeSelectorMaps } from "./sites.mjs"
 // sole directory read or written, exactly as before the rename. When
 // both env names are set, MAXROUTER_CONFIG_DIR wins.
 const defaultHome = (env) => env.HOME || env.USERPROFILE || homedir()
+const pinnedConfigDir = (env) => {
+  const value = env.MAXROUTER_CONFIG_DIR || env.MULTIVERSE_CONFIG_DIR
+  return value
+    ? absoluteEnvPath(value, "MAXROUTER_CONFIG_DIR/MULTIVERSE_CONFIG_DIR")
+    : null
+}
 export function configDir(env = process.env, home = defaultHome(env)) {
-  return env.MAXROUTER_CONFIG_DIR || env.MULTIVERSE_CONFIG_DIR || join(home, ".config", "maxrouter")
+  return pinnedConfigDir(env)
+    || join(absoluteEnvPath(home, "HOME/USERPROFILE"), ".config", "maxrouter")
 }
 export function legacyConfigDir(env = process.env, home = defaultHome(env)) {
-  return env.MAXROUTER_CONFIG_DIR || env.MULTIVERSE_CONFIG_DIR
+  return pinnedConfigDir(env)
     ? null
-    : join(home, ".config", "opencode-multiverse-auth")
+    : join(absoluteEnvPath(home, "HOME/USERPROFILE"), ".config", "opencode-multiverse-auth")
 }
 /** Write target for browser.json (new directory, or the pinned env dir). */
 export function configFile(env = process.env, home = defaultHome(env)) {
@@ -40,6 +47,14 @@ function parseBrowserConfig(text, validateSiteIds) {
   try { config = JSON.parse(text) } catch { throw new Error("BROWSER_CONFIG_INVALID_JSON") }
   if (!config || typeof config !== "object" || Array.isArray(config) || Object.keys(config).some((key) => key !== "sites")) throw new Error("BROWSER_CONFIG_INVALID: only 'sites' is supported")
   if (!config.sites || typeof config.sites !== "object" || Array.isArray(config.sites)) throw new Error("BROWSER_CONFIG_INVALID_SITES")
+  // Prototype keys are refused on every read path, including the
+  // per-site load that tolerates unknown IDs: merging a "__proto__"
+  // site entry with Object.assign would replace the merged object's
+  // prototype and smuggle per-site options (executablePath) past
+  // own-property lookups by any consumer of the exported config.
+  if (Object.keys(config.sites).some((key) =>
+    key === "__proto__" || key === "constructor" || key === "prototype"))
+    throw new Error("BROWSER_CONFIG_INVALID_SITES")
   // Doctor validates every ID; per-site loading must not let one unknown
   // ID (e.g. a removed site) break every other provider.
   if (validateSiteIds) for (const id of Object.keys(config.sites)) siteById(id)

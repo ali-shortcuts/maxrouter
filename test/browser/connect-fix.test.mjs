@@ -1,0 +1,68 @@
+import { test, expect } from "bun:test"
+import { mkdtemp, realpath, rm, readdir, mkdir } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { BrowserRuntime } from "../../src/browser/runtime.mjs"
+import { siteById } from "../../src/browser/sites.mjs"
+
+async function withRoot(check) {
+  const previous = process.env.MULTIVERSE_BROWSER_DIR
+  const root = await realpath(await mkdtemp(join(tmpdir(), "maxrouter-connect-fix-")))
+  process.env.MULTIVERSE_BROWSER_DIR = root
+  try { await check(root) } finally {
+    if (previous === undefined) delete process.env.MULTIVERSE_BROWSER_DIR
+    else process.env.MULTIVERSE_BROWSER_DIR = previous
+    await rm(root, { recursive: true, force: true })
+  }
+}
+function fakeContext(siteId, status = 200) {
+  const target = siteById(siteId)
+  const page = { url: () => target.url, goto: async () => ({ status: () => status }),
+    locator: () => ({ filter: () => ({ count: async () => 0 }) }) }
+  return { pages: () => [page], close: async () => {}, once: () => {}, off: () => {},
+    setDefaultTimeout: () => {}, on: () => {} }
+}
+
+test("403 navigation keeps setup flow and window open instead of tearing down", async () => {
+  await withRoot(async () => {
+    const runtime = new BrowserRuntime("arena")
+    runtime.context = async () => fakeContext("arena", 403)
+    const flow = await runtime.authorize("browser")
+    expect(flow.url).toContain("127.0.0.1")
+    expect(flow.instructions).toContain("BROWSER_ACCESS_DENIED")
+    for (const helper of runtime.helpers) helper.cancel()
+    await expect(flow.callback()).rejects.toThrow("BROWSER_SIGN_IN_CANCELLED")
+    await runtime.dispose()
+  })
+})
+
+test("unconfigured launch falls back chrome to msedge when Chrome missing", async () => {
+  await withRoot(async () => {
+    const runtime = new BrowserRuntime("duckai")
+    const channels = []
+    runtime.contextLauncher = async (path, options) => {
+      channels.push(options.channel)
+      if (options.channel === "chrome") throw new Error("Executable doesn't exist at C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe")
+      return fakeContext("duckai")
+    }
+    const flow = await runtime.authorize("browser")
+    expect(channels).toEqual(["chrome", "msedge"])
+    expect(flow.url).toContain("127.0.0.1")
+    for (const helper of runtime.helpers) helper.cancel()
+    await flow.callback().catch(() => {})
+    await runtime.dispose()
+  })
+})
+
+test("mapping-required setup profile is preserved on cancel for later mapping", async () => {
+  await withRoot(async (root) => {
+    const runtime = new BrowserRuntime("arena")
+    runtime.context = async (profile) => { await mkdir(join(root, "arena", profile), { recursive: true }); return fakeContext("arena") }
+    const flow = await runtime.authorize("browser")
+    for (const helper of runtime.helpers) helper.cancel()
+    await flow.callback().catch(() => {})
+    const entries = await readdir(join(root, "arena")).catch(() => [])
+    expect(entries.length).toBe(1)
+    await runtime.dispose()
+  })
+})

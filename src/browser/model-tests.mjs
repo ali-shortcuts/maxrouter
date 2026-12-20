@@ -480,7 +480,11 @@ export const TOOL_OPT_IN_SUFFIX = " · tools untested (owner enabled)"
 export const DEFAULT_TOOL_OPT_IN_TTL_MS = 7 * 24 * HOUR_MS
 export const MAX_TOOL_OPT_IN_TTL_MS = MAX_TTL_MS
 const MAX_TOOL_OPT_INS = 64
-const SCOPED_MODEL_ID_RE = /^ui2-[0-9a-f]{32}$/
+// Exact scoped identity: ui2- on the legacy site entry, ui3- on an
+// account-bound entry. An opt-in names one of them exactly; a ui2-
+// opt-in never carries across accounts and a ui3- opt-in never
+// enables the unscoped entry or another account's ui3-.
+const SCOPED_MODEL_ID_RE = /^ui[23]-[0-9a-f]{32}$/
 const TOOL_OPT_IN_KEYS = ["modelId", "acknowledged", "issuedAt", "expiresAt", "revoked"]
 
 function normalizeToolOptIn(entry) {
@@ -493,7 +497,7 @@ function normalizeToolOptIn(entry) {
   for (const key of Object.keys(entry))
     if (!TOOL_OPT_IN_KEYS.includes(key)) invalid("unknown opt-in field")
   if (typeof entry.modelId !== "string" || !SCOPED_MODEL_ID_RE.test(entry.modelId))
-    invalid("opt-in modelId must be an exact scoped ui2- identity")
+    invalid("opt-in modelId must be an exact scoped ui2-/ui3- identity")
   if (entry.revoked !== undefined && typeof entry.revoked !== "boolean")
     invalid("opt-in revoked must be boolean")
   if (entry.revoked === true) {

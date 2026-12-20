@@ -216,6 +216,26 @@ is not live acceptance: `liveChatVerified` stays `false`. A layout change
 after this point fails closed and requires reviewed selector updates —
 never autonomous selector guessing.
 
+Section-switcher wiring (`src/browser/arena-switch-wiring.mjs`, lane B3)
+already connects the routing decision to the switcher state machine on
+the runtime/provider path: every dispatch-allowed Arena turn — a routed
+switch, an explicit section choice (`arenaSection` / `arenaOwnerChoice`
+host metadata), an explicit Auto/MaxRouter router choice, or a plain
+stay in the remembered section — must be verified or landed between
+turns and announced before dispatch, with wrong-section observations
+refusing dispatch. A remembered section is a claim, not evidence: a
+page that drifted to another section refuses instead of dispatching
+under the wrong section-scoped identity. Placeholder trigger text
+(for example a bare `Model` button), duplicate picker labels in any
+visual spelling, and HTTP 401/403/other error observations are coded
+fail-closed stops, never a model identity or a dispatch. Production installs no section driver or signed-in section
+evidence, so those turns fail closed
+(`BROWSER_ARENA_SECTION_UNMAPPED`) with no guessed selectors and no
+announcement; Auto/MaxRouter remain explicit-owner-choice only and
+switching to Auto/Search/Side-by-Side never enables agent dispatch.
+Fixture/simulated-evidence tests prove the wiring offline only and
+change no readiness flag.
+
 ### Phase C — plugin live probes (explicit opt-in, per exact identity)
 
 Only after Phase B, and only with explicit owner opt-in for that exact

@@ -4,6 +4,7 @@ import { homedir } from "node:os"
 import { join, resolve, dirname, basename } from "node:path"
 import { randomUUID } from "node:crypto"
 import { siteById } from "./sites.mjs"
+import { absoluteEnvPath } from "./local-text.mjs"
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 export function newProfileId() { return randomUUID() }
@@ -17,9 +18,11 @@ export function validProfileId(id) { return typeof id === "string" && UUID.test(
 // get the new root. Once the new root exists it is authoritative.
 export function profileRoot(env = process.env, home = env.HOME || env.USERPROFILE || homedir()) {
   const pinned = env.MAXROUTER_BROWSER_DIR || env.MULTIVERSE_BROWSER_DIR
-  if (pinned) return resolve(pinned)
-  const current = join(home, ".local", "share", "maxrouter", "browser")
-  const legacy = join(home, ".local", "share", "opencode-multiverse-auth", "browser")
+  if (pinned) return resolve(absoluteEnvPath(pinned,
+    "MAXROUTER_BROWSER_DIR/MULTIVERSE_BROWSER_DIR"))
+  const base = absoluteEnvPath(home, "HOME/USERPROFILE")
+  const current = join(base, ".local", "share", "maxrouter", "browser")
+  const legacy = join(base, ".local", "share", "opencode-multiverse-auth", "browser")
   return resolve(!existsSync(current) && existsSync(legacy) ? legacy : current)
 }
 // Verify one profile directory component, creating it first when

@@ -7,9 +7,13 @@ import { optionsForSite } from "./config.mjs"
 import { conversationScope, stripScopeHeaders, CONVERSATION_HEADER, AGENT_HEADER, validConversationKey, digest } from "./conversations.mjs"
 import { createModelIdentity, legacyModelId, classifyModelId, matchesLegacyModelId } from "./model-identity.mjs"
 import { MAX_CLAIM_TTL_MS, CLAIM_CLOCK_SKEW_MS, activeToolOptIn } from "./model-tests.mjs"
+import { createAccountModelIdentity, parseAccountModelId } from "./account-routing.mjs"
+import { normalizeAccountLabel } from "./accounts.mjs"
+import { validProfileId } from "./profiles.mjs"
 
 const DUMMY_BASE = "https://multiverse-browser.invalid/v1"
 const CODES = new Set([
+  "BROWSER_CANCELLED",
   "BROWSER_SIGN_IN_CANCELLED", "BROWSER_SIGN_IN_TIMEOUT", "BROWSER_LAUNCH_FAILED", "BROWSER_SIGN_IN_FAILED", "BROWSER_CONNECTIONS_BUSY",
   "BROWSER_GOOGLE_NOT_AVAILABLE", "BROWSER_CONNECTIONS_CLEANUP_PENDING",
   "BROWSER_ACCESS_DENIED", "BROWSER_RATE_LIMITED", "BROWSER_SITE_UNAVAILABLE", "BROWSER_NAVIGATION_TIMEOUT", "BROWSER_NAVIGATION_FAILED",
@@ -46,6 +50,9 @@ const CODES = new Set([
   // tool-result delivery and agent guards surface precisely, never as
   // a generic failure or a silent empty model list.
   "BROWSER_DISCOVERY_WOULD_DISTURB", "BROWSER_CATALOGUE_EMPTY", "BROWSER_CATALOGUE_INCOMPLETE",
+  // One-browser window gate: precise switch/budget refusals.
+  "ONE_BROWSER_SWITCH_BLOCKED", "ONE_BROWSER_WINDOW_BUDGET",
+  "ONE_BROWSER_WINDOW_CLOSE_FAILED", "ONE_BROWSER_TAB_BUDGET",
   "BROWSER_BOUNDS_EXCEEDED", "BROWSER_COMPACTION_SUMMARY_REQUIRED",
   "BROWSER_COMPACTION_SUMMARY_TOO_LARGE", "BROWSER_COMPACTION_INSUFFICIENT",
   "BROWSER_COMPACTION_NOTHING_TO_SUMMARIZE", "BROWSER_COMPACTION_HISTORY_PROOF_FAILED",
@@ -62,6 +69,7 @@ const CODES = new Set([
   // WAVE5-18: untrusted local config and unprovable tool-schema
   // keywords are precise refusals, never a generic failure.
   "BROWSER_CONFIG_UNTRUSTED", "BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED",
+  "INVALID_BROWSER_ENV_PATH", "BROWSER_CONNECTIONS_UNTRUSTED",
   "BROWSER_TOOL_OPT_IN_INVALID",
   // Arena routing boundary codes: precise fail-closed section state,
   // never a generic failure or a silent section/model substitution.
@@ -73,7 +81,21 @@ const CODES = new Set([
   "ARENA_ROUTING_HINT_CONFLICT", "INVALID_ARENA_ROUTING_HINT",
   "INVALID_ARENA_SECTION", "ARENA_LABEL_CATALOGUE_REQUIRED",
   "ARENA_LABEL_NOT_IN_SECTION", "ARENA_LABEL_SECTION_AMBIGUOUS",
-  "ARENA_SECTION_NOT_AGENT_CANDIDATE"
+  "ARENA_SECTION_NOT_AGENT_CANDIDATE",
+  // Multi-account codes (lane B1): precise account selection states,
+  // never a generic failure and never a silent account switch.
+  "BROWSER_ACCOUNT_INVALID", "BROWSER_ACCOUNT_NOT_FOUND",
+  "BROWSER_ACCOUNT_DISABLED", "BROWSER_ACCOUNT_NOT_CONNECTED",
+  "BROWSER_ACCOUNT_IDENTITY_REQUIRED", "BROWSER_ACCOUNT_MODEL_MISMATCH",
+  "BROWSER_ACCOUNT_CONNECT_UNSUPPORTED",
+  // Arena section-switcher wiring codes (lane B3).
+  "BROWSER_ARENA_SECTION_UNMAPPED", "BROWSER_ARENA_WRONG_SECTION",
+  "BROWSER_ARENA_SECTION_DRIFT", "BROWSER_ARENA_SECTION_AMBIGUOUS",
+  "BROWSER_ARENA_SECTION_LOCKED", "BROWSER_ARENA_IDENTITY_DRIFT",
+  "BROWSER_ARENA_IDENTITY_UNPROVEN", "BROWSER_ARENA_SWITCH_UNCERTAIN",
+  "BROWSER_ARENA_SWITCH_NOT_BETWEEN_TURNS",
+  "BROWSER_ARENA_SWITCH_UNCERTAIN_TURN", "BROWSER_ARENA_SWITCH_CONFLICT",
+  "BROWSER_ACCESS_DENIED", "BROWSER_SITE_ERROR"
 ])
 // Precise next-step guidance per allowlisted code. Fixed local strings
 // only; never page text, selectors, URLs or raw browser messages.
@@ -91,7 +113,12 @@ const GUIDANCE = {
   ARENA_SECTION_UNMAPPED: "That Arena section has no reviewed signed-in chat map; dispatch stays fail-closed and no section or model was substituted.",
   ARENA_ROUTER_REQUIRES_OWNER_CHOICE: "Auto, Agent and router labels are orchestrator-chosen; only an explicit owner choice may select them, never inference.",
   ARENA_SWITCH_MID_TURN: "Arena section switches happen only between turns and are announced; finish or stop the current turn first. Nothing was dispatched.",
+  BROWSER_ARENA_SECTION_UNMAPPED: "That Arena section has no reviewed signed-in section map or driver; the switch was not attempted with guessed selectors and nothing was dispatched.",
+  BROWSER_ARENA_WRONG_SECTION: "Arena is showing a different section than this conversation expects; nothing was clicked or dispatched. Check the section in the browser window.",
+  BROWSER_ARENA_SECTION_DRIFT: "The Arena section changed unexpectedly; dispatch is blocked and no corrective click was attempted. Check the browser window.",
   INVALID_TURN_MODE: "The custom selector map mixes assistant and turn-pair extraction fields; fix browser.json locally (docs/BROWSER-MAPPING.md). Site defaults are not substituted and nothing was dispatched.",
+  BROWSER_LAUNCH_FAILED: "The browser could not start. Install Google Chrome, or if you use Microsoft Edge set \"channel\": \"msedge\" for this site in browser.json. Close any other MaxRouter browser window for this site (another window may be using the same profile), then try Connect once more. Run maxrouter doctor to see which browser was found on this computer.",
+  BROWSER_PROFILE_UNAVAILABLE: "The isolated browser profile could not be opened. Close any other MaxRouter browser window for this site, then try Connect once more. If it still fails, check that your user account can read and write the MaxRouter profile folder and that no other program is locking it; do not delete or share the profile to fix this.",
   BROWSER_LOGIN_REQUIRED: "Sign in manually in the isolated browser window (or paste your own site cookie), then reconnect.",
   BROWSER_MODEL_UNAVAILABLE: "That model is not selectable in the website UI right now; refresh models and pick a listed one.",
   BROWSER_CATALOGUE_UNAVAILABLE: "No selectable models were readable; check the browser window is on the chat page, then refresh models.",
@@ -143,6 +170,10 @@ const GUIDANCE = {
   BROWSER_CHECKPOINT_CAPACITY: "Too many durable checkpoints are stored for this site; finish or explicitly delete one before starting another long task.",
   BROWSER_CHECKPOINT_INVALID: "The checkpoint state was invalid and nothing was dispatched; start a new conversation explicitly.",
   BROWSER_CHECKPOINT_UNSAFE_DIRECTORY: "The checkpoint directory is unsafe (symlink or not a directory); fix local directory permissions. Nothing was dispatched.",
+  ONE_BROWSER_SWITCH_BLOCKED: "The open account window for this site has live work, so the account switch was refused; nothing was closed, resent or substituted. Finish or handle that work, then switch explicitly.",
+  ONE_BROWSER_WINDOW_BUDGET: "The maximum number of site windows is already open and every one is busy; nothing was closed and no work was moved. Finish work in an open site window, then retry.",
+  ONE_BROWSER_WINDOW_CLOSE_FAILED: "A site window could not be closed, so nothing else was opened and no work was moved. Close that window manually, then retry.",
+  ONE_BROWSER_TAB_BUDGET: "This site window (or the open site windows together) already holds the maximum number of tabs, so no new tab was opened and nothing was closed or adopted. Finish or close a tab, then retry.",
   BROWSER_DISCOVERY_WOULD_DISTURB: "Model list was not refreshed because the connected tab holds your conversation and no separate catalogue tab could be opened; finish or close it, then refresh. Nothing was sent, cleared or detached.",
   BROWSER_BOUNDS_EXCEEDED: "The presented history exceeds the bridge bounds and nothing was dispatched. Compact it with an explicit host summary (compaction_summary + compaction_explicit) or start a new conversation; exact continuations are bound-checked on the new tail only.",
   BROWSER_COMPACTION_SUMMARY_REQUIRED: "Compaction needs a host-provided summary; none is invented. Supply compaction_summary with compaction_explicit, or start a new conversation.",
@@ -154,8 +185,16 @@ const GUIDANCE = {
   BROWSER_TOOL_PROSE_ACTION_CLAIM: "The website model claimed an action in prose without a tool call; nothing was executed on that claim.",
   BROWSER_TOOL_MARKER_DRIFT: "The website model's tool marker drifted from the required format; no tool was executed.",
   BROWSER_CONFIG_UNTRUSTED: "The local browser config was refused as untrusted (symlink, another owner, or world-writable) and nothing from it was honored; no path or value is shown. Fix the config file/directory ownership and permissions (remove any symlink), then reconnect or refresh models.",
+  INVALID_BROWSER_ENV_PATH: "A MaxRouter environment directory (config, browser profile or home) is not an absolute path, so nothing was read or honored; relative paths would resolve against the host working directory. Set it to an absolute path locally; the value is not shown.",
+  BROWSER_CONNECTIONS_UNTRUSTED: "The saved connection references were refused as untrusted (symlink, another owner, or world-writable) and no profile was selected from them; no path or value is shown. Fix the connections file/directory ownership and permissions (remove any symlink), then reconnect.",
   BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED: "A host tool schema uses a keyword the bridge cannot prove (see guardEscalations: coded keyword/path only), so the tool call was refused and no local tool was executed. Simplify the tool schema to provable keywords (drop or inline constructs such as $ref/format) and send again; arguments are never reported valid unproven.",
-  BROWSER_AGENT_GUARD_INVALID_INPUT: "The agent guard refused malformed guard state or input and failed closed; no local tool was executed and nothing was guessed. Check the host tool definitions and tool-call history, or start a new conversation explicitly."
+  BROWSER_AGENT_GUARD_INVALID_INPUT: "The agent guard refused malformed guard state or input and failed closed; no local tool was executed and nothing was guessed. Check the host tool definitions and tool-call history, or start a new conversation explicitly.",
+  BROWSER_ACCOUNT_NOT_FOUND: "No such account on this site; pick a stable account ID from the accounts list in status. No account was substituted.",
+  BROWSER_ACCOUNT_DISABLED: "This account is disabled; enable it to use its models again (its sign-in is kept), or select another account explicitly. Nothing was dispatched.",
+  BROWSER_ACCOUNT_NOT_CONNECTED: "This account is not connected yet; connect it explicitly (Connect website, or Paste own-site cookies through the masked prompt), then refresh models. Other accounts are not affected.",
+  BROWSER_ACCOUNT_IDENTITY_REQUIRED: "Select the account-scoped ui3 model ID listed for this account; unscoped ui2 ids are migration data only and cannot select a model across accounts.",
+  BROWSER_ACCOUNT_MODEL_MISMATCH: "This model identity belongs to a different account; it was not rerouted and the same-named model on this account was not substituted. Refresh models on the selected account and pick its listed ID.",
+  BROWSER_ACCOUNT_CONNECT_UNSUPPORTED: "Connecting a named account through this host entry is not wired yet; no browser profile was created. Use the existing site connection (Account 1) until account connection lands."
 }
 export function safeFailure(error) {
   // A challenge waiting for the human is the precise state even when
@@ -284,7 +323,13 @@ const ARENA_ROUTING_CODES = new Set([
   "ARENA_ROUTING_HINT_CONFLICT", "INVALID_ARENA_ROUTING_HINT",
   "INVALID_ARENA_SECTION", "BROWSER_CAPTCHA_REQUIRED",
   "ARENA_LABEL_CATALOGUE_REQUIRED", "ARENA_LABEL_NOT_IN_SECTION",
-  "ARENA_LABEL_SECTION_AMBIGUOUS", "ARENA_SECTION_NOT_AGENT_CANDIDATE"
+  "ARENA_LABEL_SECTION_AMBIGUOUS", "ARENA_SECTION_NOT_AGENT_CANDIDATE",
+  "BROWSER_ARENA_SECTION_UNMAPPED", "BROWSER_ARENA_WRONG_SECTION",
+  "BROWSER_ARENA_SECTION_DRIFT", "BROWSER_ARENA_SECTION_AMBIGUOUS",
+  "BROWSER_ARENA_SECTION_LOCKED", "BROWSER_ARENA_IDENTITY_DRIFT",
+  "BROWSER_ARENA_IDENTITY_UNPROVEN", "BROWSER_ARENA_SWITCH_UNCERTAIN",
+  "BROWSER_ARENA_SWITCH_NOT_BETWEEN_TURNS",
+  "BROWSER_ARENA_SWITCH_UNCERTAIN_TURN", "BROWSER_ARENA_SWITCH_CONFLICT"
 ])
 export function sanitizedArenaRouting(source) {
   const raw = source?.arenaRouting
@@ -303,11 +348,31 @@ export function sanitizedArenaRouting(source) {
     ? raw.announcement : null
   if (raw.announcement !== null && raw.announcement !== undefined
     && !announcement) return null
+  // Section-switch outcome: only the coded state, bounded section
+  // ids and booleans cross; identity scope keys and labels never do.
+  // A malformed sectionSwitch drops the whole routing record.
+  let sectionSwitch
+  if (raw.sectionSwitch !== undefined && raw.sectionSwitch !== null) {
+    const sw = raw.sectionSwitch
+    const states = ["not-required", "switched", "already-there", "refused"]
+    const sectionOrNull = (value) => value === null || value === undefined
+      || ARENA_ROUTING_SECTIONS.has(value)
+    if (!sw || typeof sw !== "object" || Array.isArray(sw)
+      || !states.includes(sw.state)
+      || !sectionOrNull(sw.from) || !sectionOrNull(sw.to)
+      || typeof sw.announced !== "boolean"
+      || typeof sw.fixture !== "boolean"
+      || (sw.state === "switched" && !announcement)
+      || (sw.fixture && raw.dispatchAllowed)) return null
+    sectionSwitch = { state: sw.state, from: sw.from ?? null,
+      to: sw.to ?? null, announced: sw.announced, fixture: sw.fixture }
+  }
   return { arenaRouting: {
     action: raw.action, code: raw.code ?? null,
     targetSection: raw.targetSection ?? null,
     dispatchAllowed: raw.dispatchAllowed, substitution: raw.substitution,
-    announcement
+    announcement,
+    ...(sectionSwitch ? { sectionSwitch } : {})
   } }
 }
 // Tested flags are forwarded only in the exact model-tests shape;
@@ -360,13 +425,20 @@ export function testedFlagsOf(model, now = Date.now()) {
 // (or whose legacyId does not match its value) is dropped, never
 // advertised under a guessed identity. The catalogue name is never
 // mutated here; capability suffixes are projection-time only.
-export function modelRecords(models, siteId = null, now = Date.now(), toolOptIns = []) {
+//
+// With an accountId binding (lane B1) the advertised id is the
+// account-scoped ui3 identity and the ui2 base rides as baseModelId
+// (migration/diagnostic only); a row without a verifiable scope is
+// dropped rather than advertised unscoped on an account surface.
+export function modelRecords(models, siteId = null, now = Date.now(), toolOptIns = [], accountId = null) {
   const records = {}
+  const recordFingerprints = new Map()
+  const poisonedIds = new Set()
   for (const model of models.values()) {
     if (!model || typeof model.id !== "string" || typeof model.name !== "string") continue
     const rawScope = model.identity ?? model.scope ?? null
     const value = rawScope?.value ?? model.value
-    let identity = null, id = model.id
+    let identity = null, id = model.id, baseModelId = null, scopedKind = null
     if (rawScope || value !== undefined) {
       try {
         const scoped = createModelIdentity({
@@ -374,6 +446,7 @@ export function modelRecords(models, siteId = null, now = Date.now(), toolOptIns
           modality: rawScope?.modality, provider: rawScope?.provider,
           value, name: model.fullName ?? model.name, kind: model.kind
         })
+        scopedKind = scoped.kind
         identity = {
           site: scoped.site, mode: scoped.mode, modality: scoped.modality,
           provider: scoped.provider, value: scoped.value
@@ -382,8 +455,20 @@ export function modelRecords(models, siteId = null, now = Date.now(), toolOptIns
         if (classifyModelId(model.id) === "legacy-v1"
           && !matchesLegacyModelId(model.id, scoped.value)) continue
         id = scoped.id
+        if (accountId) {
+          const accountIdentity = createAccountModelIdentity({
+            accountSlot: accountId, site: scoped.site, mode: scoped.mode,
+            modality: scoped.modality, provider: scoped.provider,
+            value: scoped.value, name: model.fullName ?? model.name,
+            kind: model.kind
+          })
+          baseModelId = accountIdentity.baseModelId
+          id = accountIdentity.id
+          identity = { ...identity, accountId }
+        }
       } catch { continue }
     }
+    if (accountId && !baseModelId) continue
     const legacyId = identity ? legacyModelId(identity.value)
       : typeof model.legacyId === "string" ? model.legacyId : null
     if (legacyId && identity && !matchesLegacyModelId(legacyId, identity.value)) continue
@@ -401,18 +486,32 @@ export function modelRecords(models, siteId = null, now = Date.now(), toolOptIns
     // chat tools parameter can still attempt the bridge explicitly.
     const optIn = tested.toolCallClaim === true || tested.failed === true
       ? null : activeToolOptIn(toolOptIns, id, now)
-    records[id] = {
+    const kind = model.kind ?? scopedKind
+    const record = {
       id, name: model.name,
       tool_call: tested.toolCallClaim === true || optIn !== null,
       ...(optIn ? { toolOptIn: { ...optIn } } : {}),
+      ...(baseModelId ? { baseModelId } : {}),
       attachment: false,
       // Unknown website limits are not represented as verified provider limits.
       modalities: { input: ["text"], output: ["text"] },
       ...(identity ? { identity } : {}),
       ...(legacyId ? { legacyId } : {}),
-      ...(model.kind ? { kind: model.kind, orchestratorChosen: model.orchestratorChosen === true } : {}),
+      ...(kind ? { kind, orchestratorChosen: kind === "router" || model.orchestratorChosen === true } : {}),
       tested, modelTestFlags: tested
     }
+    // One identity, two conflicting rows (label drift merged into one
+    // listing): last-wins would advertise whichever row came second.
+    // Exact duplicates dedupe; conflicting duplicates drop the id.
+    if (poisonedIds.has(id)) continue
+    const fingerprint = JSON.stringify(record)
+    if (recordFingerprints.has(id) && recordFingerprints.get(id) !== fingerprint) {
+      delete records[id]
+      poisonedIds.add(id)
+      continue
+    }
+    recordFingerprints.set(id, fingerprint)
+    records[id] = record
   }
   return records
 }
@@ -461,8 +560,44 @@ export function responseFor(text, model, stream, conversationId, toolCall = null
     headers: { ...headers, "content-type": "text/event-stream" }
   })
 }
-export function defineBrowserProvider(siteId) {
+// One host provider entry. Without an account binding this is the
+// legacy per-site entry (provider id = site id, ui2 model ids).
+// With a binding {accountId, label, slot, active, profileId} it is
+// that account's entry (docs/ACCOUNTS.md): slot 1 keeps the
+// maxrouter-<site> route, later accounts are
+// maxrouter-<site>--<accountId>, the display name names the label,
+// only a credential for THIS account's isolated profile serves the
+// entry, and models/chat select by ui3 identity. Connecting a bound
+// account through authorize is not wired yet (the runtime authorize
+// flow still creates a fresh profile), so authorize refuses
+// precisely instead of creating an unregistered profile.
+export function defineBrowserProvider(siteId, accountBinding = null) {
   const site = siteById(siteId)
+  let binding = null
+  if (accountBinding !== null) {
+    const { accountId, label, slot, active, profileId } = accountBinding ?? {}
+    if (!validProfileId(accountId)
+      || !Number.isInteger(slot) || slot < 1 || slot > 5
+      || !validProfileId(profileId))
+      throw new Error("BROWSER_ACCOUNT_INVALID: account binding needs a stable account ID, slot 1-5 and its isolated profile reference")
+    let safeLabel
+    try { safeLabel = normalizeAccountLabel(label) }
+    catch { safeLabel = `Account ${slot}` }
+    binding = Object.freeze({
+      accountId, label: safeLabel, slot, active: active === true, profileId,
+      route: slot === 1 ? `maxrouter-${siteId}` : `maxrouter-${siteId}--${accountId}`,
+      displayName: `MaxRouter · ${site.label} · ${safeLabel}`
+    })
+  }
+  const providerId = binding?.route ?? siteId
+  const boundProfileOf = (auth) => {
+    const profile = profileOf(auth, siteId)
+    // Another account's credential never serves this entry.
+    return binding && profile !== binding.profileId ? null : profile
+  }
+  const authorizeBound = async () => {
+    throw new Error("BROWSER_ACCOUNT_CONNECT_UNSUPPORTED: connecting a named account through this host entry is not wired yet; no browser profile was created")
+  }
   return async function plugin(_input, options = {}) {
     const resolvedOptions = optionsForSite(siteId, options)
     const runtime = new BrowserRuntime(siteId, resolvedOptions)
@@ -478,13 +613,16 @@ export function defineBrowserProvider(siteId) {
       dispose: () => runtime.dispose(),
       async "chat.headers"(input, output) {
         const provider = input?.model?.providerID ?? input?.provider?.id
-        if (provider !== siteId || !output?.headers) return
+        if (!output?.headers) return
         // Fail closed: stale or spoofed scope headers (either the
         // x-maxrouter-* or legacy x-multiverse-* spelling, any casing)
-        // never survive this provider's hook, and an invalid agent
-        // identity never degrades into the shared unscoped namespace.
-        // Only the x-maxrouter-* spelling is emitted below.
+        // never survive this provider's hook — including on a foreign
+        // provider's request, where our conversation/agent scope must
+        // not leak — and an invalid agent identity never degrades
+        // into the shared unscoped namespace. Only the
+        // x-maxrouter-* spelling is emitted below.
         stripScopeHeaders(output.headers)
+        if (provider !== providerId) return
         const agent = input.agent
         const agentInvalid = agent !== undefined && agent !== null && agent !== ""
           && (typeof agent !== "string" || !agent.trim() || agent.length > 256)
@@ -508,15 +646,15 @@ export function defineBrowserProvider(siteId) {
       },
       async config(config) {
         config.provider ||= {}
-        config.provider[siteId] = {
-          name: site.label, npm: "@ai-sdk/openai-compatible", api: DUMMY_BASE,
+        config.provider[providerId] = {
+          name: binding?.displayName ?? site.label, npm: "@ai-sdk/openai-compatible", api: DUMMY_BASE,
           options: { baseURL: DUMMY_BASE, apiKey: "local-browser-only", maxRetries: 0 }, models: {}
         }
       },
       auth: {
         actions: refreshActions,
         async action(name, getAuth, payload = {}) {
-          const profile = profileOf(await getAuth?.(), siteId)
+          const profile = boundProfileOf(await getAuth?.())
           if (name === "discovery-status")
             return { ok: true, lastDiscoveryError: runtime.lastDiscoveryError(),
               message: runtime.lastDiscoveryError()
@@ -534,20 +672,20 @@ export function defineBrowserProvider(siteId) {
               return { ok: await runtime.closeConversation(profile, payload.conversationId, payload.agent || ""), message: runtime.reuseConnectedTab ? "Local conversation closed; the connected website tab stays open. Website history is not deleted" : "Only the local tab is closed; website history is not deleted" }
             }
             if (name !== "refresh-models") return { ok: false, message: "Unknown browser action" }
-            return { ok: true, models: modelRecords(await runtime.models(profile), siteId, Date.now(), resolvedOptions.toolOptIns ?? []),
+            return { ok: true, models: modelRecords(await runtime.models(profile), siteId, Date.now(), resolvedOptions.toolOptIns ?? [], binding?.accountId ?? null),
               lastDiscoveryError: null, message: "Live browser model list refreshed" }
           } catch (error) {
             return { ok: false, message: safeFailure(error),
               lastDiscoveryError: runtime.lastDiscoveryError() }
           }
         },
-        provider: siteId,
+        provider: providerId,
         // 'oauth' is the HOST's asynchronous browser-flow type, not a claim
         // that the website gives this plugin a Google OAuth client.
         methods: [{
           type: "oauth",
           label: `${mappingRequired ? "Open website setup (chat map missing)" : "Connect website"} · ${(site.id === "duckai" || site.id === "gemma") ? "Guest (no registration)" : "isolated browser"}`,
-          authorize: () => runtime.authorize("browser")
+          authorize: () => binding ? authorizeBound() : runtime.authorize("browser")
         }, {
           type: "oauth", label: `Paste own site cookies · empty local field${mappingRequired ? " · session first, chat map pending" : ""}`,
           // Inline paste (owner rule): a prompting host asks this
@@ -572,7 +710,7 @@ export function defineBrowserProvider(siteId) {
             placeholder: site.id === "infinall" ? "refresh_token=... (or its value alone)" : "session=...",
             validate: (value) => cookiePastePromptError(value, site)
           }],
-          authorize: (inputs) => runtime.authorize("cookie-paste", typeof inputs === "string" ? inputs : inputs?.cookies)
+          authorize: (inputs) => binding ? authorizeBound() : runtime.authorize("cookie-paste", typeof inputs === "string" ? inputs : inputs?.cookies)
         }],
         async loader(getAuth) {
           return {
@@ -587,7 +725,7 @@ export function defineBrowserProvider(siteId) {
               }
               try {
                 const liveAuth = await getAuth()
-                const profile = profileOf(liveAuth, siteId)
+                const profile = boundProfileOf(liveAuth)
                 if (!profile) throw new Error("BROWSER_LOGIN_REQUIRED")
                 const signal = init.signal ?? request?.signal
                 const raw = await readBridgeBody(request, init.body, signal)
@@ -596,7 +734,37 @@ export function defineBrowserProvider(siteId) {
                 if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("INVALID_MESSAGES")
                 const headers = new Headers(init.headers ?? request?.headers)
                 const scope = conversationScope(headers, body)
-                const result = await runtime.chatTurn(profile, body, signal, scope)
+                // Account-bound entry: verify the ui3 selection
+                // against this account's catalogue and translate to
+                // the runtime's ui2 base; the response still names
+                // the presented ui3 identity.
+                let dispatchBody = body
+                if (binding) {
+                  if (!parseAccountModelId(body.model))
+                    throw new Error("BROWSER_ACCOUNT_IDENTITY_REQUIRED: select the account-scoped ui3 model ID listed for this account")
+                  const findBase = (rows) => {
+                    for (const row of rows?.values() ?? []) {
+                      const scopeRow = row?.identity ?? row?.scope ?? null
+                      const value = scopeRow?.value ?? row?.value
+                      if (value === undefined) continue
+                      try {
+                        const identity = createAccountModelIdentity({
+                          accountSlot: binding.accountId,
+                          site: scopeRow?.site ?? siteId, mode: scopeRow?.mode,
+                          modality: scopeRow?.modality, provider: scopeRow?.provider,
+                          value, name: row.fullName ?? row.name, kind: row.kind
+                        })
+                        if (identity.id === body.model) return identity.baseModelId
+                      } catch {}
+                    }
+                    return null
+                  }
+                  const base = findBase(runtime.cachedCatalogue?.(profile))
+                    ?? findBase(await runtime.models(profile, signal))
+                  if (!base) throw new Error("BROWSER_MODEL_UNAVAILABLE")
+                  dispatchBody = { ...body, model: base }
+                }
+                const result = await runtime.chatTurn(profile, dispatchBody, signal, scope)
                 return responseFor(result.text, body.model, body.stream === true, result.conversationId, result.toolCall, result)
               } catch (error) {
                 const code = safeFailure(error)
@@ -648,7 +816,7 @@ export function defineBrowserProvider(siteId) {
                   // Paused/conflict/switch/checkpoint states are 409:
                   // the request conflicts with durable task state and
                   // resumes after the owner action, not a server fault.
-                  status: code === "BROWSER_LOGIN_REQUIRED" || code === "BROWSER_SESSION_EXPIRED" ? 502 : code === "BROWSER_CANCELLED" ? 499 : code === "INVALID_MESSAGES" || code === "BROWSER_TEXT_ONLY" || code.startsWith("BROWSER_TOOL_") || code === "BROWSER_UNSUPPORTED_PARAMETER" || code === "BROWSER_INVALID_CONVERSATION" || code === "BROWSER_BOUNDS_EXCEEDED" || code.startsWith("BROWSER_COMPACTION_") || code.startsWith("BROWSER_AGENT_") ? 400 : code.startsWith("BROWSER_CONVERSATION_") || code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_CONTROL_OBSTRUCTED" || code.startsWith("BROWSER_STALL_") || code.startsWith("BROWSER_SWITCH_") || code === "BROWSER_HANDOFF_INVALID" || code.startsWith("BROWSER_CHECKPOINT_") || code === "BROWSER_PREFLIGHT_MODEL_MISMATCH" || code === "BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY" || code === "BROWSER_DISCOVERY_WOULD_DISTURB" ? 409 : 502
+                  status: code === "BROWSER_LOGIN_REQUIRED" || code === "BROWSER_SESSION_EXPIRED" ? 502 : code === "BROWSER_CANCELLED" ? 499 : code === "INVALID_MESSAGES" || code === "BROWSER_TEXT_ONLY" || code.startsWith("BROWSER_TOOL_") || code === "BROWSER_UNSUPPORTED_PARAMETER" || code === "BROWSER_INVALID_CONVERSATION" || code === "BROWSER_BOUNDS_EXCEEDED" || code.startsWith("BROWSER_COMPACTION_") || code.startsWith("BROWSER_AGENT_") || code === "BROWSER_ACCOUNT_IDENTITY_REQUIRED" || code === "BROWSER_ACCOUNT_INVALID" ? 400 : code.startsWith("BROWSER_CONVERSATION_") || code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_CONTROL_OBSTRUCTED" || code.startsWith("BROWSER_STALL_") || code.startsWith("BROWSER_SWITCH_") || code === "BROWSER_HANDOFF_INVALID" || code.startsWith("BROWSER_CHECKPOINT_") || code === "BROWSER_PREFLIGHT_MODEL_MISMATCH" || code === "BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY" || code === "BROWSER_DISCOVERY_WOULD_DISTURB" || code.startsWith("BROWSER_ACCOUNT_") ? 409 : 502
                 })
               }
             }
@@ -656,9 +824,9 @@ export function defineBrowserProvider(siteId) {
         }
       },
       provider: {
-        id: siteId,
+        id: providerId,
         async models(_provider, { auth } = {}) {
-          const profile = profileOf(auth, siteId)
+          const profile = boundProfileOf(auth)
           if (!profile) {
             runtime.noteDiscoveryError?.("BROWSER_LOGIN_REQUIRED")
             throw new Error("BROWSER_LOGIN_REQUIRED")
@@ -668,7 +836,7 @@ export function defineBrowserProvider(siteId) {
           // discovery failure is a coded throw recorded as
           // lastDiscoveryError, never a silent empty list that hosts
           // render as "site offers no models".
-          return modelRecords(await runtime.models(profile), siteId, Date.now(), resolvedOptions.toolOptIns ?? [])
+          return modelRecords(await runtime.models(profile), siteId, Date.now(), resolvedOptions.toolOptIns ?? [], binding?.accountId ?? null)
         }
       },
     }

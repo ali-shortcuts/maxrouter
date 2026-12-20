@@ -400,7 +400,7 @@ test("DSH result chunks validate the tool call against the active schemas before
   expect(chunks[1].argumentsDelta).toBe(big)
 })
 
-test("DSH model gate and catalogue projection fail closed and dedupe duplicate labels", () => {
+test("DSH model gate and catalogue projection fail closed on conflicting duplicate identities", () => {
   expect(modelGateError({ mappingReady: true, connectionConfigured: true })).toBeNull()
   expect(modelGateError({ mappingReady: false, connectionConfigured: true })).toBe("BROWSER_MAPPING_REQUIRED")
   expect(modelGateError({ mappingReady: true, connectionConfigured: false })).toBe("BROWSER_LOGIN_REQUIRED")
@@ -412,8 +412,9 @@ test("DSH model gate and catalogue projection fail closed and dedupe duplicate l
     { id: "", name: "broken" },
     { id: "ui2-cccccccccccccccccccccccccccccccc", name: "" },
   ])
+  // One id with two different labels is an ambiguous catalogue:
+  // the id fails closed whole instead of first-wins.
   expect(infos).toEqual([
-    { provider: "multiverse-gemma", id: "ui2-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", name: "Gemma A (untested)", inputModalities: ["text"] },
     { provider: "multiverse-gemma", id: "ui2-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", name: "Gemma A (untested)", inputModalities: ["text"] },
   ])
 })

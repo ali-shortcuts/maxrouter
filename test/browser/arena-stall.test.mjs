@@ -232,7 +232,9 @@ test("challenge during generation pauses and resumes the same turn once", async 
   })
   expect(result.cleared).toBe(true)
   expect(result.checkpoint.pendingToolCall).toEqual(checkpoint.pendingToolCall)
-  expect(result.checkpoint.stall).toBeNull()
+  // Clearance does not prove the dispatched turn landed: the
+  // dispatched stall record stays as the reconciliation gate.
+  expect(result.checkpoint.stall?.dispatchState).toBe("dispatched")
 })
 
 test("challenge after uncertain dispatch: clearance reconciles from evidence, never resends", async () => {

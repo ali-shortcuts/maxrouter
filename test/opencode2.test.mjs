@@ -503,11 +503,16 @@ function fakeCtx(overrides = {}) {
   return { ctx, calls }
 }
 
-test("server entrypoint carries the V2 default alongside the seven V1 functions", async () => {
-  // Real 2.6.4 loads ./server and fails the whole plugin without a default.
-  expect(plugins.default?.id).toBe("maxrouter")
-  expect(typeof plugins.default?.setup).toBe("function")
-  expect(Object.keys(plugins).filter((k) => k !== "default").sort()).toEqual(names)
+test("V1 entry has seven functions and no default; V2 default is separate", async () => {
+  // Real 2.6.4 loads ./server (opencode2.mjs) and fails without a default.
+  expect(v2Plugin.id).toBe("maxrouter")
+  expect(typeof v2Plugin.setup).toBe("function")
+  expect(v2Plugin.server).toBeUndefined()
+  // Magpie/V1 loaders treat default {id,...} as the ONLY plugin and
+  // ignore named exports; that hid all seven providers live
+  // ("no plugin signs in to arena"). The V1 entry must have no default.
+  expect(plugins.default).toBeUndefined()
+  expect(Object.keys(plugins).sort()).toEqual(names)
   expect(pluginsOf(plugins)).toHaveLength(7)
 })
 

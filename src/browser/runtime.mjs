@@ -12,13 +12,15 @@ import { createModelIdentity, classifyModelId, legacyModelId, matchesLegacyModel
 import { accountBudget, assessExactContinuation, planCompaction, compactionError, MAX_SUMMARY_BYTES } from "./compaction.mjs"
 import { chunkToolResult, parseToolResultChunkAck, toolResultChunkAckLine } from "./tool-result-chunking.mjs"
 import { createAgentGuardState, snapshotGuardState, observeAnswer, observeToolCall, observeToolResult } from "./agent-guards.mjs"
-import { CheckpointStore, verifyResume, historyHashOf, internalPhaseFrom, INTERNAL_RESUME_KINDS } from "./checkpoint.mjs"
+import { CheckpointStore, verifyResume, requiresReconciliation, historyHashOf, internalPhaseFrom, INTERNAL_RESUME_KINDS } from "./checkpoint.mjs"
 import { runPreflight, pageObservation, pacingDecision, preflightError } from "./preflight.mjs"
 import { pauseForChallenge, pauseForRelogin, reconcileAfterStall, applyOwnerChoice, stallError } from "./stall.mjs"
 import { routeArenaRequest } from "./arena-routing.mjs"
+import { arenaExplicitSectionChoice, applyArenaSectionSwitch } from "./arena-switch-wiring.mjs"
 import { createHash, randomUUID } from "node:crypto"
 
 import { validateOptions } from "./options.mjs"
+import { planOpenSiteWindow, planIdleCleanup, liveBlockers, normalizeBudget, HARD_MAX_TABS_PER_SITE, HARD_MAX_TOTAL_TABS } from "./one-browser.mjs"
 import { appendDiagnosticsLog } from "./diagnostics.mjs"
 export { validateOptions } from "./options.mjs"
 
@@ -55,6 +57,10 @@ export const PROBE_STAGGER_MS = 2000
 // window, solving, and generation landing; expiry fails precise
 // BROWSER_CAPTCHA_REQUIRED. Never solved or bypassed automatically.
 export const CAPTCHA_WAIT_MS = 300_000
+// Errors already recorded as a 403/429 pacing stall (inner and
+// outer turn catches both see the same error; a frozen error cannot
+// carry the pacingRecorded tag, so identity dedupes it here).
+const hardStopRecorded = new WeakSet()
 // Gemma can expose its controls before the page's chat handlers are
 // hydrated. Its reviewed guest flow needs an approximately 10 s settle
 // after a fresh navigation; Playwright's action timeout is only a bound,
@@ -142,10 +148,294 @@ function sharedState(siteId) {
     sharedBySite.set(siteId, {
       contexts: new Map(), starting: new Map(), queues: new Map(), queueDepths: new Map(),
       cataloguePages: new Map(), catalogues: new Map(), pools: new Map(),
-      connectedPages: new Map(), closedContexts: new Set(), probeLanes: new Map(), challengeGates: new Map(), reconcileChains: new Map(), stallTrackers: new Map(), draftResumePages: new WeakMap(), lastDiscoveryError: null, refs: 0, reaper: null
+      connectedPages: new Map(), closedContexts: new Set(), probeLanes: new Map(), challengeGates: new Map(), reconcileChains: new Map(), stallTrackers: new Map(), draftResumePages: new WeakMap(), pendingSignInProfiles: new Set(), gateClosing: new Map(), closingPromises: new Map(), workLeases: new Map(), lastDiscoveryError: null, refs: 0, reaper: null
     })
   }
   return sharedBySite.get(siteId)
+}
+
+// ---- One-browser window gate (lane B2 wiring of one-browser.mjs) ----
+// Planner-gated context acquisition: at most one open profile per
+// site (only the active account window; other account profiles stay
+// closed on disk, cookies are never copied), at most
+// DEFAULT_MAX_OPEN_SITE_WINDOWS site windows open at once with
+// least-recently-used idle eviction or a precise refusal, account
+// switch blocked by live work, and idle cleanup closing the idle
+// site context. Decisions come from the pure planner; this layer
+// only snapshots real runtime state and executes close/open. A
+// gate-initiated close (switch/eviction/idle) never bricks the
+// profile: it reopens on next use, unlike a user-closed connected
+// tab. No shared profile, no WindowManager, no title rewriting.
+const ONE_BROWSER_BUDGET = normalizeBudget()
+// Bounds for the gate itself: queued planner operations and held
+// profile work leases fail closed instead of accumulating without
+// limit behind a hung close or a spamming host.
+export const MAX_WINDOW_GATE_QUEUE = 32
+export const MAX_PROFILE_WORK_LEASES = 64
+const GATE_CLOSE_WAIT_MS = 15_000
+const windowGate = { chain: Promise.resolve(), depth: 0, reservations: new Map(), lastUsed: new Map(), sequence: 0 }
+const windowKey = (siteId, profile) => `${siteId}\0${profile}`
+function touchWindow(siteId, profile) {
+  windowGate.lastUsed.set(windowKey(siteId, profile),
+    { at: Date.now(), sequence: ++windowGate.sequence })
+}
+function forgetWindow(siteId, profile) {
+  windowGate.lastUsed.delete(windowKey(siteId, profile))
+}
+function gateSerial(operation) {
+  if (windowGate.depth >= MAX_WINDOW_GATE_QUEUE)
+    return Promise.reject(new Error("BROWSER_SESSION_CAPACITY: too many site-window operations are already queued; finish or close one, then retry"))
+  windowGate.depth++
+  const run = windowGate.chain.then(operation)
+  windowGate.chain = run.catch(() => {})
+  run.then(() => { windowGate.depth-- }, () => { windowGate.depth-- })
+  return run
+}
+// Wait (boundedly) for a planner-initiated close of this profile to
+// settle. New work must never be handed the dying context: it waits
+// for the close, then reacquires through the planner, which blocks
+// precisely if a switch target is live or reopens the profile after
+// an idle/eviction close.
+async function waitForGateClose(shared, profile) {
+  const closing = shared.closingPromises.get(profile)
+  if (!closing) return
+  let timer
+  try {
+    await Promise.race([closing.promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(
+        "ONE_BROWSER_WINDOW_CLOSE_FAILED: the site window is still closing; nothing was opened in its place — close it manually, then retry")),
+        GATE_CLOSE_WAIT_MS)
+      timer.unref?.()
+    })])
+  } finally { clearTimeout(timer) }
+}
+// Live-work activity for one open profile, in planner flag shape.
+// Sign-in pending counts as busy (the helper flow owns the window);
+// the acquiring sign-in profile itself is exempt so its own
+// acquisition is not blocked by its own pending state.
+function profileActivity(siteId, shared, profile, exceptSignInProfile = null) {
+  const pool = shared.pools.get(profile)
+  const entries = pool ? [...pool.entries.values()] : []
+  const lane = shared.probeLanes.get(profile)
+  const paused = [...shared.stallTrackers.values()]
+    .filter((tracker) => tracker.profile === profile && tracker.paused)
+  const signInPending = [...shared.pendingSignInProfiles]
+    .some((pending) => pending !== exceptSignInProfile)
+  // A challenge gate whose pages are all closed is stale evidence
+  // from a crashed/closed window, not a live human challenge: it
+  // must not block switching, eviction or idle cleanup forever.
+  const challengeLive = [...(shared.challengeGates.get(profile)?.pages ?? [])]
+    .some((page) => { try { return !page.isClosed() } catch { return false } })
+  return {
+    busy: (shared.queueDepths.get(profile) || 0) > 0
+      // Maintenance queued directly on the profile queue (the
+      // reaper's pool sweep) has no queue depth; it still owns the
+      // window until it settles.
+      || shared.queues.has(profile)
+      || (shared.workLeases.get(profile) || 0) > 0
+      || (lane?.active || 0) > 0
+      || entries.some((entry) => entry.busy || entry.reservation)
+      || shared.starting.has(profile)
+      || shared.gateClosing.has(profile)
+      || windowGate.reservations.get(siteId) === profile
+      || signInPending
+      || paused.some((tracker) => tracker.paused !== "challenge"),
+    awaitingTool: entries.some((entry) => !!entry.awaitingToolCallId),
+    uncertain: (pool?.uncertain.size || 0) > 0,
+    challenge: challengeLive
+      || paused.some((tracker) => tracker.paused === "challenge"),
+    queued: (lane?.waiters.length || 0) > 0
+      || (pool?.tabWaiters.length || 0) > 0
+      || entries.some((entry) => (entry.claimWaiters?.length || 0) > 0)
+      || (shared.queueDepths.get(profile) || 0) > 1
+  }
+}
+function mergeActivity(activities) {
+  const merged = {}
+  for (const activity of activities)
+    for (const [flag, value] of Object.entries(activity))
+      merged[flag] = merged[flag] || value
+  return merged
+}
+// One entry per site with an open/starting/reserved profile. More
+// than one profile for a site (legacy or injected state) is marked
+// busy so it is never evicted or switched under live work.
+function siteWindowSnapshot(exceptSignIn = null) {
+  const windows = []
+  for (const [siteId, shared] of sharedBySite) {
+    const profiles = [...new Set([
+      ...shared.contexts.keys(), ...shared.starting.keys(),
+      ...(windowGate.reservations.has(siteId)
+        ? [windowGate.reservations.get(siteId)] : [])
+    ])]
+    if (!profiles.length) continue
+    const activity = mergeActivity(profiles.map((profile) =>
+      profileActivity(siteId, shared, profile,
+        exceptSignIn?.site === siteId ? exceptSignIn.profile : null)))
+    if (profiles.length > 1) activity.busy = true
+    const stamps = profiles
+      .map((profile) => windowGate.lastUsed.get(windowKey(siteId, profile)))
+      .filter(Boolean)
+    windows.push({
+      site: siteId, profiles, activity,
+      lastUsedAt: stamps.length
+        ? Math.min(...stamps.map((stamp) => stamp.sequence)) : 0,
+      lastUsedMs: stamps.length
+        ? Math.max(...stamps.map((stamp) => stamp.at)) : null
+    })
+  }
+  return windows
+}
+function invalidateSharedCatalogues(shared, profile) {
+  for (const key of [...shared.catalogues.keys()])
+    if (key.startsWith(`${profile}\0`)) shared.catalogues.delete(key)
+}
+// Close one profile context as a planner action (switch, eviction or
+// idle cleanup). The profile and sign-in stay on disk; only the
+// window closes. A close that fails or hangs refuses precisely and
+// the caller opens nothing in its place. The closing marker is
+// bound to the exact context object and a settle promise is kept so
+// concurrent acquisition/work waits for this close instead of being
+// handed the dying context, and a late close event from a replaced
+// context cannot strip or brick its successor.
+async function closeGateContext(siteId, profile) {
+  const shared = sharedBySite.get(siteId)
+  const context = shared?.contexts.get(profile)
+  const cleanup = () => {
+    if (shared?.gateClosing.get(profile) === context)
+      shared.gateClosing.delete(profile)
+    if (context && shared?.contexts.get(profile) === context)
+      shared.contexts.delete(profile)
+    shared?.cataloguePages.delete(profile)
+    shared?.connectedPages.delete(profile)
+    if (shared) invalidateSharedCatalogues(shared, profile)
+    shared?.closedContexts.delete(profile)
+    const gate = shared?.challengeGates.get(profile)
+    if (gate) {
+      for (const page of [...gate.pages]) {
+        let closed = true
+        try { closed = page.isClosed() } catch {}
+        if (closed) gate.pages.delete(page)
+      }
+      if (!gate.pages.size) gate.since = null
+    }
+    forgetWindow(siteId, profile)
+    const closing = shared?.closingPromises.get(profile)
+    if (closing && closing.context === context) {
+      shared.closingPromises.delete(profile)
+      closing.resolve()
+    }
+  }
+  if (!context) { cleanup(); return }
+  shared.gateClosing.set(profile, context)
+  if (!shared.closingPromises.has(profile)) {
+    let resolve
+    const promise = new Promise((settle) => { resolve = settle })
+    shared.closingPromises.set(profile, { context, promise, resolve })
+  }
+  let settled = false
+  const closing = Promise.resolve().then(() => context.close())
+  closing.then(() => { settled = true }, () => { settled = true })
+  try {
+    await Promise.race([closing, new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("close-timeout")), 10_000)
+      timer.unref?.()
+    })])
+  } catch {
+    // A hung close keeps its gate marker and settle promise so the
+    // eventual close is still recognised as planner-initiated and
+    // waiters are released only when it actually settles.
+    if (settled) cleanup()
+    else closing.then(cleanup, cleanup)
+    throw new Error(`ONE_BROWSER_WINDOW_CLOSE_FAILED: the ${siteId} site window could not be closed; nothing else was opened and no work was moved — close it manually, then retry`)
+  }
+  cleanup()
+}
+// Hard tab ceilings (one-browser budget): a new managed tab is
+// refused precisely at the per-site or total hard cap instead of
+// growing without bound. Unmanaged user tabs count toward the caps
+// and are never closed or adopted to make room. The default
+// (lower) tab budget is not enforced here yet: the parallel probe
+// lane legitimately opens more tabs than that default, so wiring
+// it needs the planner tab decisions reconciled with probing.
+function assertTabBudget(context) {
+  let own
+  try { own = context.pages().filter((page) => !page.isClosed()).length }
+  catch { throw new Error("BROWSER_SESSION_TAB_CLOSED: the site window is no longer available; no new tab was opened") }
+  if (own >= HARD_MAX_TABS_PER_SITE)
+    throw new Error(`ONE_BROWSER_TAB_BUDGET: this site window already holds ${own} tabs, the hard cap of ${HARD_MAX_TABS_PER_SITE}; finish or close a tab first — unmanaged tabs count and are never closed or adopted`)
+  let total = 0
+  for (const shared of sharedBySite.values())
+    for (const open of shared.contexts.values()) {
+      try { total += open.pages().filter((page) => !page.isClosed()).length }
+      catch {}
+    }
+  if (total >= HARD_MAX_TOTAL_TABS)
+    throw new Error(`ONE_BROWSER_TAB_BUDGET: ${total} tabs are open across site windows, the hard cap of ${HARD_MAX_TOTAL_TABS}; finish or close a tab first`)
+}
+// Idle cleanup: planIdleCleanup decides from real tab/activity
+// state; only a whole-window idle verdict closes the context here
+// (tab-level expiry stays with the conversation pool sweep). Live,
+// uncertain, challenge, queued, sign-in-pending and unmanaged-tab
+// windows are never idle-closed.
+function reapIdleSiteWindowFor(siteId, shared, now, conversationIdleMs) {
+  return gateSerial(async () => {
+    if (shared.refs === 0) return false
+    let closed = false
+    for (const profile of [...shared.contexts.keys()]) {
+      const context = shared.contexts.get(profile)
+      const pool = shared.pools.get(profile)
+      const gateAt = windowGate.lastUsed.get(windowKey(siteId, profile))?.at || 0
+      const tabs = []
+      const known = new Set()
+      let windowLastUsedAt = gateAt
+      for (const entry of pool?.entries.values() ?? []) {
+        tabs.push({ kind: "conversation", lastUsedAt: entry.lastUsed,
+          activity: { busy: !!(entry.busy || entry.reservation),
+            awaitingTool: !!entry.awaitingToolCallId,
+            uncertain: pool.isUncertainEntry(entry),
+            queued: (entry.claimWaiters?.length || 0) > 0 } })
+        if (entry.page) known.add(entry.page)
+        if (Number.isFinite(entry.lastUsed))
+          windowLastUsedAt = Math.max(windowLastUsedAt, entry.lastUsed)
+      }
+      for (const [page, releasedAt] of pool?.warmPages ?? []) {
+        tabs.push({ kind: "warm", lastUsedAt: releasedAt, activity: {} })
+        known.add(page)
+        windowLastUsedAt = Math.max(windowLastUsedAt, releasedAt)
+      }
+      const catalogue = shared.cataloguePages.get(profile)
+      if (catalogue && !catalogue.isClosed()) {
+        tabs.push({ kind: "catalogue", lastUsedAt: gateAt, activity: {} })
+        known.add(catalogue)
+      }
+      const connected = shared.connectedPages.get(profile)
+      if (connected && !connected.isClosed() && connected !== catalogue) {
+        tabs.push({ kind: "site", lastUsedAt: gateAt, activity: {} })
+        known.add(connected)
+      }
+      for (const page of context.pages?.() ?? []) {
+        if (page.isClosed() || known.has(page)) continue
+        let blank = false
+        try { blank = page.url() === "about:blank" } catch {}
+        tabs.push({ kind: blank ? "site" : "unmanaged",
+          lastUsedAt: gateAt, activity: {} })
+      }
+      const plan = planIdleCleanup({ tabs, now, windowLastUsedAt,
+        windowActivity: profileActivity(siteId, shared, profile),
+        budget: { conversationIdleMs } })
+      if (!plan.closeWindow) continue
+      try { await closeGateContext(siteId, profile); closed = true }
+      catch { /* a failed idle close keeps the window; retry next reap */ }
+    }
+    return closed
+  }).catch((error) => {
+    // A full gate queue means acquisitions are already waiting;
+    // idle cleanup simply retries on the next reap.
+    if (String(error?.message || "").startsWith("BROWSER_SESSION_CAPACITY"))
+      return false
+    throw error
+  })
 }
 
 export class BrowserRuntime {
@@ -184,6 +474,7 @@ export class BrowserRuntime {
     this.closedContexts = shared.closedContexts
     this.probeLanes = shared.probeLanes
     this.challengeGates = shared.challengeGates
+    this.workLeases = shared.workLeases
     this.reconcileChains = shared.reconcileChains
     this.draftResumePages = shared.draftResumePages ??= new WeakMap()
     this.inflight = new Set()
@@ -197,23 +488,47 @@ export class BrowserRuntime {
     // depends on a host installing hooks. checkpointStore/stallClock/
     // stallSleep are fixture seams (options stay closed by policy).
     this.stallHooks = null
+    // Arena section switcher seam (lane B3): production stays null —
+    // Arena has no signed-in reviewed section map or driver, so any
+    // routed switch or explicit section/router choice fails closed
+    // in applyArenaSectionSwitch before dispatch. Only a reviewed
+    // map change may install a switcher built from signed-in
+    // owner-machine evidence; host options cannot inject one.
+    // arenaSectionAnnouncer, when set, receives the landed-switch
+    // announcement exactly once.
+    this.arenaSectionSwitcher = null
+    this.arenaSectionAnnouncer = null
     this.checkpointStore = null
     this.stallClock = null
     this.stallSleep = null
     this.stallPollMs = 500
     this.stallTrackers = shared.stallTrackers
     this.catalogueClock = null
+    // Fixture seam (options stay closed by policy): tests inject a
+    // fake persistent-context launcher; production always uses
+    // Playwright's launchPersistentContext on the isolated profile.
+    this.contextLauncher = null
+    this.pendingSignInProfile = null
     this.lastCheckpointError = null
     this.disposed = false
     if (!shared.reaper) {
       shared.reaper = setInterval(() => {
+        const sweeps = []
         for (const [profile, pool] of shared.pools) {
           const previous = shared.queues.get(profile) || Promise.resolve()
           const current = previous.catch(() => {}).then(() => pool.sweep())
           shared.queues.set(profile, current)
+          sweeps.push(current)
           current.then(() => { if (shared.queues.get(profile) === current) shared.queues.delete(profile) },
             () => { if (shared.queues.get(profile) === current) shared.queues.delete(profile) })
         }
+        // Idle-window cleanup runs after the sweeps settle: a queued
+        // sweep owns its window (profileActivity counts it busy), so
+        // reaping concurrently would either close under the sweep or
+        // never close at all while a pool exists.
+        void Promise.allSettled(sweeps).then(() =>
+          reapIdleSiteWindowFor(siteId, shared, Date.now(),
+            options.conversationIdleMs)).catch(() => {})
       }, Math.min(options.conversationIdleMs || 1_200_000, 60_000))
       shared.reaper.unref?.()
     }
@@ -370,12 +685,18 @@ export class BrowserRuntime {
   }
   catalogueContaining(profile, modelId) {
     this.pruneExpiredCatalogues()
+    // A legacy ui- id encodes only the UI value, so the same value in
+    // two scoped catalogues (Arena Text vs Code, two providers) is
+    // ambiguous across scopes exactly as within one catalogue:
+    // first-cached scope must never silently win dispatch.
+    const matches = []
     for (const entry of this.catalogues.values()) {
       if (entry.profile !== profile) continue
-      try { if (this.resolveCatalogueModel(entry.models, modelId)) return entry.models }
-      catch { return entry.models }
+      try { if (this.resolveCatalogueModel(entry.models, modelId)) matches.push(entry.models) }
+      catch { matches.push(entry.models) }
     }
-    return null
+    if (matches.length > 1) throw new Error("BROWSER_CATALOGUE_AMBIGUOUS")
+    return matches[0] ?? null
   }
   // ---- Stall/checkpoint wiring (lane A) ----
   stallNow() { return this.stallClock ? this.stallClock() : Date.now() }
@@ -420,6 +741,29 @@ export class BrowserRuntime {
     }
     return error
   }
+  // A recorded 403/429 is a hard stop wherever it surfaces
+  // (navigation, discovery, preflight, send readiness): record it
+  // once per error as a pacing stall so the next explicit dispatch
+  // waits out the quiet period instead of hammering, and tag it
+  // resumable with no automatic retry. Nothing here retries,
+  // rotates sessions or switches accounts to evade the stop.
+  noteHardStop(error, profile, identity) {
+    const code = String(error?.message || "").split(":", 1)[0]
+    if (!["BROWSER_ACCESS_DENIED", "BROWSER_RATE_LIMITED"].includes(code)
+      || error.pacingRecorded || hardStopRecorded.has(error)) return error
+    hardStopRecorded.add(error)
+    const tracker = this.tracker(profile, identity)
+    tracker.lastStallAt = this.stallNow()
+    tracker.consecutiveStalls++
+    if (error instanceof Error && Object.isExtensible(error))
+      Object.defineProperties(error, {
+        pacingRecorded: { value: true, configurable: true },
+        automaticRetry: { value: false, configurable: true },
+        ...(error.resumable === undefined
+          ? { resumable: { value: true, configurable: true } } : {})
+      })
+    return error
+  }
   // Find the durable checkpoint for this exact identity, including
   // after a host restart (new runtime, empty pool): scan the bounded
   // per-site store and match identity hashes only. Corrupt files are
@@ -440,15 +784,35 @@ export class BrowserRuntime {
     const conversationKeyHash = digest(`conversation\0${identity.agent || ""}\0${identity.key || ""}`)
     const agentHash = digest(`agent\0${identity.agent || ""}`)
     const profileHash = digest(`profile\0${this.site.id}\0${profile}`)
-    let best = null
+    const candidates = []
     for (const listed of await store.list(this.site.id)) {
       if (listed.corrupt || listed.expired || !listed.checkpointId) continue
       const candidate = await store.load(this.site.id, listed.checkpointId).catch(() => null)
       if (!candidate) continue
       if (candidate.conversationKeyHash === conversationKeyHash
-        && candidate.agentHash === agentHash && candidate.profileHash === profileHash
-        && (!best || candidate.updatedAt > best.updatedAt)) best = candidate
+        && candidate.agentHash === agentHash && candidate.profileHash === profileHash)
+        candidates.push(candidate)
     }
+    // Restart selection is lineage-aware, not latest-wins: a switch
+    // parent is retired (switched) AFTER its live child is created,
+    // and a superseded checkpoint is the parent of its successor,
+    // so either can carry the newest updatedAt. Resurrecting one
+    // bricks or replays the task. Live non-parent checkpoints win;
+    // terminal state is returned only when nothing live exists, so
+    // ensureCheckpoint can still name it precisely.
+    const parentIds = new Set(candidates
+      .map((candidate) => candidate.parentCheckpointId).filter(Boolean))
+    const rank = (candidate) => [
+      ["completed", "switched"].includes(candidate.phase) ? 1 : 0,
+      parentIds.has(candidate.checkpointId) ? 1 : 0,
+      -candidate.updatedAt, -candidate.createdAt
+    ]
+    candidates.sort((a, b) => {
+      const [ra, rb] = [rank(a), rank(b)]
+      for (let i = 0; i < ra.length; i++) if (ra[i] !== rb[i]) return ra[i] - rb[i]
+      return a.checkpointId < b.checkpointId ? -1 : 1
+    })
+    const best = candidates[0] ?? null
     tracker.lookupDone = true
     if (best) tracker.checkpointId = best.checkpointId
     return best
@@ -483,23 +847,43 @@ export class BrowserRuntime {
   // paused stall tracker. Production Arena has no reviewed map, so
   // every section is unmapped and dispatch fails closed here, before
   // any tab, catalogue or submit work. A section switch is decided
-  // only between turns and carries its announcement in the decision;
-  // the UI section switch itself stays with the reviewed map lane.
+  // only between turns; chatTurn then executes/verifies it through
+  // the section switcher wiring (arena-switch-wiring.mjs), which
+  // fails closed while no signed-in section map/driver exists and
+  // announces a switch only after it actually lands.
   arenaRoutingDecision(profile, request, identity, toolPolicy) {
     if (this.site.id !== "arena") return null
     let mappingError = null
     try { requireChatMapping(this.selectors) }
     catch (error) { mappingError = error }
+    // Exact taxonomy scopes only: an invented mode/modality/provider
+    // combination is not section evidence and never merges into a
+    // real section's catalogue (a slot-scoped or Agent-scoped list
+    // must not evidence Chat+Text labels).
     const sectionForScope = (scope) => {
-      const mode = String(scope?.mode ?? "").trim().toLowerCase()
-      const modality = String(scope?.modality ?? "").trim().toLowerCase()
-        .replace(/[\s_]+/g, "-")
-      if (mode === "agent") return "agent"
-      if (["side-by-side", "compare"].includes(mode)
-        || ["side-by-side", "compare"].includes(modality)) return "side-by-side"
-      if (["text", "code", "auto", "image", "video"].includes(modality))
-        return modality
-      if (["search", "web-search"].includes(modality)) return "search"
+      if (!scope || typeof scope !== "object") return null
+      if (scope.site !== undefined && scope.site !== null
+          && String(scope.site).trim().toLowerCase() !== "arena")
+        return null
+      const mode = String(scope.mode ?? "").trim().toLowerCase()
+        .replace(/[-_]+/g, " ").replace(/\s+/g, " ")
+      const modality = String(scope.modality ?? "").trim().toLowerCase()
+        .replace(/[-_]+/g, " ").replace(/\s+/g, " ")
+      const provider = scope.provider === undefined
+        || scope.provider === null || scope.provider === ""
+        ? null : scope.provider
+      if (mode === "chat" && provider === null) {
+        if (modality === "text") return "text"
+        if (modality === "code") return "code"
+        if (modality === "web search") return "search"
+        if (["auto", "image", "video"].includes(modality)) return modality
+        return null
+      }
+      if (mode === "side by side" && modality === "text"
+          && [null, "slot-a", "slot-b"].includes(provider))
+        return "side-by-side"
+      if (mode === "agent" && modality === "" && provider === null)
+        return "agent"
       return null
     }
     this.pruneExpiredCatalogues()
@@ -512,13 +896,24 @@ export class BrowserRuntime {
       if (cached.profile !== profile) continue
       const section = sectionForScope(cached.scope)
       if (!section) continue
-      cachedSections.add(section)
+      // Only a complete catalogue is membership/mapped evidence; a
+      // partial list proves neither the section nor its labels.
+      if (cached.models?.catalogue?.complete !== true) continue
       const rows = [...cached.models.values()]
-      sectionLabels[section] = [...new Set([
+      // Every row must carry the catalogue's own scope: a row
+      // scoped to another section taints the whole catalogue as
+      // evidence for this section.
+      if (rows.some((row) =>
+          sectionForScope(row.identity ?? row.scope) !== section))
+        continue
+      cachedSections.add(section)
+      // Duplicates are preserved, never deduplicated into clean
+      // evidence: routing refuses duplicate catalogue labels.
+      sectionLabels[section] = [
         ...(sectionLabels[section] ?? []),
         ...rows.map((row) => row.name)
           .filter((name) => typeof name === "string" && name)
-      ])]
+      ]
       if (rows.length && rows.every((row) =>
         row.locked === true || row.disabled === true || row.upgrade === true))
         lockedSections.add(section)
@@ -544,38 +939,28 @@ export class BrowserRuntime {
     const currentSection = typeof entry?.arenaSection === "string"
       ? entry.arenaSection : null
     // Explicit owner choice rides host metadata only, in one bounded
-    // shape; anything malformed fails closed as an invalid hint
-    // instead of being silently dropped or guessed.
-    const rawHints = request.metadata && typeof request.metadata === "object"
-      ? request.metadata.maxrouter ?? request.metadata.arena : null
-    const ownerRaw = rawHints && typeof rawHints === "object"
-      ? rawHints.arenaOwnerChoice ?? rawHints.arena_owner_choice : undefined
+    // shape; anything malformed or self-contradicting across dual
+    // namespaces/spellings fails closed as an invalid hint instead
+    // of being silently dropped, guessed or resolved by precedence.
+    const explicitChoice = arenaExplicitSectionChoice(request.metadata)
     let ownerChoice = null
-    if (ownerRaw !== undefined) {
-      const valid = ownerRaw && typeof ownerRaw === "object"
-        && !Array.isArray(ownerRaw) && ownerRaw.explicit === true
-        && (ownerRaw.section === undefined
-          || (typeof ownerRaw.section === "string"
-            && ownerRaw.section.length <= 64))
-        && (ownerRaw.modelLabel === undefined
-          || (typeof ownerRaw.modelLabel === "string"
-            && ownerRaw.modelLabel.length <= 128))
-        && (ownerRaw.section !== undefined || ownerRaw.modelLabel !== undefined)
-      if (!valid) {
-        return Object.freeze({
-          action: "fail-closed", code: "INVALID_ARENA_ROUTING_HINT",
-          targetSection: currentSection, section: null, modelLabel,
-          modelKind: null, backendModelClaim: false, substitution: "none",
-          dispatchAllowed: false, announcement: null,
-          reason: "arenaOwnerChoice must be {section and/or modelLabel, explicit:true}",
-          identity: Object.freeze({ section: currentSection, scopeKey: null,
-            newScopeRequired: false, checkpointReusable: false })
-        })
-      }
+    if (explicitChoice?.invalid && explicitChoice.source === "owner-choice") {
+      return Object.freeze({
+        action: "fail-closed", code: "INVALID_ARENA_ROUTING_HINT",
+        targetSection: currentSection, section: null, modelLabel,
+        modelKind: null, backendModelClaim: false, substitution: "none",
+        dispatchAllowed: false, announcement: null,
+        reason: "arenaOwnerChoice must be {section and/or modelLabel, explicit:true} with agreeing spellings",
+        identity: Object.freeze({ section: currentSection, scopeKey: null,
+          newScopeRequired: false, checkpointReusable: false })
+      })
+    }
+    if (explicitChoice?.ownerExplicit === true) {
       ownerChoice = { explicit: true,
-        ...(ownerRaw.section !== undefined ? { section: ownerRaw.section } : {}),
-        ...(ownerRaw.modelLabel !== undefined
-          ? { modelLabel: ownerRaw.modelLabel } : {}) }
+        ...(explicitChoice.section
+          ? { section: explicitChoice.section } : {}),
+        ...(explicitChoice.modelLabel
+          ? { modelLabel: explicitChoice.modelLabel } : {}) }
     }
     const tailText = [...request.messages].reverse()
       .find((message) => message.role === "user")?.content
@@ -624,10 +1009,15 @@ export class BrowserRuntime {
         code: "ARENA_ROUTING_HINT_CONFLICT", dispatchAllowed: false,
         announcement: null, reason: conflict })
     }
+    const enriched = Object.freeze({ ...decision,
+      currentSection,
+      turnState: entry?.busy
+        ? (entry.submitted ? "generating" : "composing") : "between-turns",
+      explicitChoice })
     return mappingError && decision.code === "ARENA_SECTION_UNMAPPED"
-      ? Object.freeze({ ...decision,
+      ? Object.freeze({ ...enriched,
           mappingRequired: String(mappingError.message || "") })
-      : decision
+      : enriched
   }
   // Ensure a verified checkpoint exists before dispatch. An existing
   // checkpoint must verify exactly against the presented history
@@ -825,7 +1215,11 @@ export class BrowserRuntime {
             ? { idHash: digest(pendingToolCall.id), name: pendingToolCall.name, argumentsHash: pendingToolCall.argumentsText ? digest(pendingToolCall.argumentsText) : null }
             : null
         draft.phase = phase
-        draft.stall = null
+        // Landing in a paused phase must not erase the dispatch
+        // proof the pause carries; every other boundary records a
+        // landed outcome and clears it.
+        if (!["paused-challenge", "paused-login"].includes(phase))
+          draft.stall = null
         // undefined preserves the durable stamp (repair-exhausted
         // evidence); an explicit stamp/null replaces/clears it.
         if (internalPhase !== undefined)
@@ -919,8 +1313,15 @@ export class BrowserRuntime {
   // delays an explicit dispatch; it never retries anything itself.
   async pacingWait(profile, identity, signal) {
     const tracker = this.tracker(profile, identity)
+    // Submit instants are per profile, not per lane: a probe that
+    // just dispatched on another tab of this account counts toward
+    // the serial gap exactly like this conversation's own dispatch.
+    const gateDispatchAt = this.challengeGates.get(profile)?.lastDispatchAt
+    const lastDispatchAt = Math.max(
+      tracker.lastDispatchAt ?? 0,
+      Number.isFinite(gateDispatchAt) ? gateDispatchAt : 0) || null
     const decision = pacingDecision({
-      now: this.stallNow(), lastDispatchAt: tracker.lastDispatchAt,
+      now: this.stallNow(), lastDispatchAt,
       lastStallAt: tracker.lastStallAt, consecutiveStalls: tracker.consecutiveStalls
     })
     if (decision.waitMs > 0) {
@@ -994,39 +1395,207 @@ export class BrowserRuntime {
     }
     return decided.instructions
   }
-  async context(profile, { create = false } = {}) {
-    if (this.contexts.has(profile)) return this.contexts.get(profile)
-    if (this.disposed && !this.starting.has(profile)) throw new Error("BROWSER_RUNTIME_CLOSED")
-    if (!create && this.reuseConnectedTab && this.closedContexts.has(profile)) throw new Error("BROWSER_SESSION_TAB_CLOSED: reopen the connection explicitly; no browser was restarted")
+  // Consume the pending schema-delivery claim on submit. Only a
+  // final dispatch carries the tool instructions (chunked delivery
+  // appends them to the final part), so a non-final chunk part or
+  // ack-repair dispatch must not claim the schemas were delivered:
+  // an interrupted delivery would otherwise leave the next turn
+  // with a reminder for schemas the model never received.
+  consumePendingToolSchema(entry) {
+    if (!entry?.pendingToolSchemaHash) return
+    const pending = entry.toolTurnState?.pending
+    if (pending && pending.final === false) return
+    entry.toolSchemasSentFor = entry.pendingToolSchemaHash
+    entry.turnsSinceFullSchema = entry.pendingToolSchemaFull
+      ? 0 : (entry.turnsSinceFullSchema ?? 0) + 1
+    entry.pendingToolSchemaHash = null
+    entry.pendingToolSchemaFull = false
+  }
+  // Hold a bounded in-process work lease on one profile for the
+  // whole host operation (including pre-queue catalogue/account
+  // resolution, where no queue depth or lane activity exists yet).
+  // While held, account switch, window eviction and idle cleanup
+  // all see the profile as busy and refuse/skip precisely; the
+  // lease never moves work to another account. Release is
+  // idempotent. Hosts (harness/MCP) acquire through connection();
+  // chatTurn acquires its own.
+  acquireProfileWork(profile) {
+    if (!validProfileId(profile)) throw new Error("BROWSER_LOGIN_REQUIRED")
+    const count = this.shared.workLeases.get(profile) || 0
+    if (count >= MAX_PROFILE_WORK_LEASES)
+      throw new Error("BROWSER_SESSION_CAPACITY: too much concurrent work is already held on this account")
+    this.shared.workLeases.set(profile, count + 1)
+    touchWindow(this.site.id, profile)
+    let released = false
+    return Object.freeze({
+      release: () => {
+        if (released) return
+        released = true
+        touchWindow(this.site.id, profile)
+        const remaining = (this.shared.workLeases.get(profile) || 1) - 1
+        if (remaining > 0) this.shared.workLeases.set(profile, remaining)
+        else this.shared.workLeases.delete(profile)
+      }
+    })
+  }
+  async context(profile, { create = false, signIn = false } = {}) {
+    if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
+    // Validate before any planner action: an invalid or (without
+    // create) nonexistent profile must never close the open account
+    // window or evict another site on its way to failing.
+    if (!validProfileId(profile))
+      throw new Error("BROWSER_PROFILE_UNAVAILABLE: check local directory permissions; do not share profiles")
+    if (this.shared.gateClosing.has(profile)) {
+      await waitForGateClose(this.shared, profile)
+      return this.context(profile, { create, signIn })
+    }
+    const existing = this.contexts.get(profile) ?? null
+    const otherOpen = [...this.contexts.keys(), ...this.starting.keys()]
+      .some((candidate) => candidate !== profile)
+      || (windowGate.reservations.has(this.site.id)
+        && windowGate.reservations.get(this.site.id) !== profile)
+    if (existing && !otherOpen) {
+      touchWindow(this.site.id, profile)
+      return existing
+    }
+    if (!existing && !create && this.reuseConnectedTab
+      && this.closedContexts.has(profile))
+      throw new Error("BROWSER_SESSION_TAB_CLOSED: reopen the connection explicitly; no browser was restarted")
     if (this.starting.has(profile)) return this.starting.get(profile)
+    if (!existing && !create) {
+      try { await profilePath(this.site.id, profile, { create: false }) }
+      catch { throw new Error("BROWSER_PROFILE_UNAVAILABLE: check local directory permissions; do not share profiles") }
+      // Re-check after the await: a concurrent acquisition may have
+      // opened or started this exact profile meanwhile.
+      if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
+      if (this.shared.gateClosing.has(profile)) {
+        await waitForGateClose(this.shared, profile)
+        return this.context(profile, { create, signIn })
+      }
+      if (this.starting.has(profile)) return this.starting.get(profile)
+      const opened = this.contexts.get(profile)
+      if (opened && ![...this.contexts.keys()]
+        .some((candidate) => candidate !== profile)) {
+        touchWindow(this.site.id, profile)
+        return opened
+      }
+    }
+    if (signIn) {
+      this.shared.pendingSignInProfiles.add(profile)
+      this.pendingSignInProfile = profile
+    }
+    let succeeded = false
     const opening = (async () => {
+      // Planner gate, serialised across sites: switch inside this
+      // site slot first (blocked precisely by live work, including
+      // a legacy second open profile for this site), then the
+      // concurrent-window budget (LRU idle eviction or refusal).
+      // The reservation + starting entry make a launching window
+      // count as live for every concurrent acquisition.
+      let reuse = null
+      await gateSerial(async () => {
+        const exceptSignIn = signIn ? { site: this.site.id, profile } : null
+        let snapshot = siteWindowSnapshot(exceptSignIn)
+        const sameSite = snapshot.find((window) => window.site === this.site.id)
+        const others = sameSite
+          ? sameSite.profiles.filter((candidate) => candidate !== profile) : []
+        if (others.length) {
+          const blockers = liveBlockers(mergeActivity(others.map((other) =>
+            profileActivity(this.site.id, this.shared, other,
+              signIn ? profile : null))))
+          if (blockers.length)
+            throw new Error(`ONE_BROWSER_SWITCH_BLOCKED: ${this.site.label} has live work (${blockers.join(", ")}); the open account window was not closed, nothing was launched or resent and no other account was substituted — finish or handle it, then switch explicitly`)
+          for (const other of others) await closeGateContext(this.site.id, other)
+          snapshot = siteWindowSnapshot(exceptSignIn)
+        }
+        const otherWindows = snapshot.filter((window) => window.site !== this.site.id)
+        const plan = planOpenSiteWindow({ site: this.site.id,
+          openWindows: otherWindows.map((window) => ({ site: window.site,
+            lastUsedAt: window.lastUsedAt, activity: window.activity })),
+          budget: ONE_BROWSER_BUDGET })
+        if (plan.action === "refuse")
+          throw new Error(`${plan.code}: ${plan.detail}`)
+        if (plan.evict) {
+          const evicted = otherWindows.find((window) => window.site === plan.evict)
+          for (const evictedProfile of evicted.profiles)
+            await closeGateContext(plan.evict, evictedProfile)
+        }
+        windowGate.reservations.set(this.site.id, profile)
+        touchWindow(this.site.id, profile)
+        reuse = this.contexts.get(profile) ?? null
+      })
+      if (reuse) {
+        // Already-open profile whose legacy sibling window(s) the
+        // gate just closed: reuse the live context, never relaunch.
+        touchWindow(this.site.id, profile)
+        succeeded = true
+        return reuse
+      }
       let path
       try { path = await profilePath(this.site.id, profile, { create }) }
       catch { throw new Error("BROWSER_PROFILE_UNAVAILABLE: check local directory permissions; do not share profiles") }
       let context
       try {
-        context = await chromium.launchPersistentContext(path, {
+        const launchOptions = {
           headless: false, chromiumSandbox: true,
           ...(this.options.executablePath ? { executablePath: this.options.executablePath } : { channel: this.options.channel || "chrome" }),
           viewport: null, acceptDownloads: false
-        })
+        }
+        const launch = (options) => this.contextLauncher
+          ? this.contextLauncher(path, options)
+          : chromium.launchPersistentContext(path, options)
+        try { context = await launch(launchOptions) }
+        catch (error) {
+          // Docs promise Chrome or Edge: an unconfigured install on
+          // Edge-only Windows must not fail every site. Fall back only
+          // when Chrome itself is missing, never on profile-lock or
+          // other launch errors, and never override explicit config.
+          const missing = /executable doesn'?t exist|no such file|not found|ENOENT/i.test(String(error?.message || ""))
+          if (!this.options.executablePath && !this.options.channel && missing)
+            context = await launch({ ...launchOptions, channel: "msedge" })
+          else throw error
+        }
       } catch {
-        throw new Error("BROWSER_LAUNCH_FAILED: install local Chrome/Edge, check the graphical desktop, or close another process using this profile. Remote/headless Google login is not supported.")
+        throw new Error("BROWSER_LAUNCH_FAILED: Chrome/Edge could not start. Install Google Chrome or Microsoft Edge, close any other MaxRouter browser window for this site, then try Connect once more. Remote/headless Google login is not supported.")
       }
-      if (this.shared.refs === 0) { await context.close(); throw new Error("BROWSER_RUNTIME_CLOSED") }
+      if (this.shared.refs === 0) { await context.close().catch(() => {}); throw new Error("BROWSER_RUNTIME_CLOSED") }
       context.setDefaultTimeout(10_000)
       context.on("close", () => {
-        if (this.reuseConnectedTab) this.closedContexts.add(profile)
-        if (this.contexts.get(profile) === context) this.contexts.delete(profile)
+        // Planner-initiated closes (switch/eviction/idle) reopen on
+        // next use; only a user-closed connected tab stays closed.
+        // Identity-guarded: a late close event from a replaced
+        // context must not strip or brick its successor.
+        const planner = this.shared.gateClosing.get(profile) === context
+        if (planner) this.shared.gateClosing.delete(profile)
+        if (this.contexts.get(profile) !== context) return
+        if (!planner && this.reuseConnectedTab) this.closedContexts.add(profile)
+        this.contexts.delete(profile)
         this.cataloguePages.delete(profile)
+        this.connectedPages.delete(profile)
         this.invalidateCatalogues(profile)
+        const gate = this.challengeGates.get(profile)
+        if (gate) { gate.pages.clear(); gate.since = null }
+        forgetWindow(this.site.id, profile)
       })
       this.contexts.set(profile, context)
       // An explicit reconnect launched a fresh context for this profile:
       // the stale closed marker must not brick it for the runtime's life.
       this.closedContexts.delete(profile)
+      touchWindow(this.site.id, profile)
+      succeeded = true
       return context
-    })().finally(() => this.starting.delete(profile))
+    })().finally(() => {
+      this.starting.delete(profile)
+      if (windowGate.reservations.get(this.site.id) === profile)
+        windowGate.reservations.delete(this.site.id)
+      // A failed sign-in acquisition must not leave a pending
+      // marker that blocks every later switch for this site.
+      if (signIn && !succeeded) {
+        this.shared.pendingSignInProfiles.delete(profile)
+        if (this.pendingSignInProfile === profile)
+          this.pendingSignInProfile = null
+      }
+    })
     this.starting.set(profile, opening)
     return opening
   }
@@ -1078,7 +1647,13 @@ export class BrowserRuntime {
       ? inline ? this.#authorizeInlineCookiePaste(inlineCookies) : this.#authorizeCookiePaste()
       : this.#authorizeFresh(mode)
     const pending = this.authorization = { mode, opening }
-    const release = () => { if (this.authorization === pending) this.authorization = null }
+    const release = () => {
+      if (this.authorization === pending) this.authorization = null
+      if (this.pendingSignInProfile) {
+        this.shared.pendingSignInProfiles.delete(this.pendingSignInProfile)
+        this.pendingSignInProfile = null
+      }
+    }
     // Retain the same flow until its callback settles, including startup and
     // failure cleanup. Repeated host clicks must not create more Chrome setups.
     opening.then((flow) => flow.callback().then(release, release), release).catch(release)
@@ -1108,14 +1683,15 @@ export class BrowserRuntime {
         if (finished || this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
         attempted = true
         try {
-          context = await this.context(profile, { create: true })
+          context = await this.context(profile, { create: true, signIn: true })
           if (finished || this.disposed) { await cleanup(); throw new Error("BROWSER_RUNTIME_CLOSED") }
           context.once?.("close", browserClosed)
           const page = context.pages()[0] || await context.newPage()
           await createSiteCookieImporter(context, page, this.site)(text)
           if (finished || this.disposed) { await cleanup(); throw new Error("BROWSER_RUNTIME_CLOSED") }
         } catch (error) {
-          if (error?.message === "COOKIE_IMPORT_RESTART_REQUIRED") throw error
+          if (error?.message === "COOKIE_IMPORT_RESTART_REQUIRED"
+            || String(error?.message || "").startsWith("ONE_BROWSER_")) throw error
           throw new Error("COOKIE_IMPORT_RESTART_REQUIRED")
         }
       },
@@ -1195,13 +1771,14 @@ export class BrowserRuntime {
     const completed = (async () => {
       if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
       try {
-        context = await this.context(profile, { create: true })
+        context = await this.context(profile, { create: true, signIn: true })
         if (this.disposed) { await cleanup(); throw new Error("BROWSER_RUNTIME_CLOSED") }
         const page = context.pages()[0] || await context.newPage()
         await createSiteCookieImporter(context, page, this.site)(text)
         if (this.disposed) { await cleanup(); throw new Error("BROWSER_RUNTIME_CLOSED") }
       } catch (error) {
         await cleanup()
+        if (String(error?.message || "").startsWith("ONE_BROWSER_")) throw error
         if (error?.message === "COOKIE_IMPORT_RESTART_REQUIRED") {
           const access = navigationFailureMessage(error.browserAccessCode)
           throw new Error(`${access ? `${access} ` : ""}Cookie import could not finish safely. Cancel and start a new connection with a fresh profile; no second import can be applied to this profile.`)
@@ -1257,7 +1834,7 @@ export class BrowserRuntime {
     const mappingRequired = this.mappingRequired()
     const profile = newProfileId()
     let context
-    try { context = await this.context(profile, { create: true }) }
+    try { context = await this.context(profile, { create: true, signIn: true }) }
     catch (error) {
       // Only this new, never-connected profile may be removed on a launch
       // failure. A failed reopen of an existing account must keep its data.
@@ -1269,7 +1846,16 @@ export class BrowserRuntime {
       const page = context.pages()[0] || await context.newPage()
       // Cookie mode imports before navigating the provider; no pre-import
       // anonymous session is silently combined with the supplied session.
-      if (mode !== "cookies") await navigateSite(page, this.site)
+      let navigationNote = ""
+      if (mode !== "cookies") {
+        try { await navigateSite(page, this.site) }
+        catch (error) {
+          // 403/429/challenge/slow first load must not tear down the
+          // setup before the owner can act in the visible window.
+          const code = navigationFailureCode(error) || "BROWSER_NAVIGATION_FAILED"
+          navigationNote = `The website answered ${code} on first load. Keep the browser window open, finish any website check or sign-in yourself there, then confirm. If the site keeps refusing (403/429), stop and retry only after normal access returns; MaxRouter will not bypass it. `
+        }
+      }
       if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
       const helper = await confirmationPage({
         label: this.site.label, mappingRequired, guestOnly: this.site.id === "duckai", manualGoogle: mode === "google",
@@ -1302,7 +1888,9 @@ export class BrowserRuntime {
         await context.close().catch(() => {})
         this.cataloguePages.delete(profile)
         this.invalidateCatalogues(profile)
-        await removeProfile(this.site.id, profile).catch(() => {})
+        // A mapping-required setup sign-in is kept for later mapping;
+        // deleting it forced the owner to sign in from zero each time.
+        if (!mappingRequired) await removeProfile(this.site.id, profile).catch(() => {})
         throw error
       }).finally(() => {
         context.off?.("close", browserClosed)
@@ -1311,7 +1899,7 @@ export class BrowserRuntime {
       completed.catch(() => {})
       return {
         url: helper.url, method: "auto",
-        instructions: (mode === "google" ? "Manual Google sign-in: open the website's Google option yourself, only if offered, and complete sign-in manually in the isolated website browser. The plugin never clicks Google, handles Google tokens or imports cookies for this method. If the website does not offer Google, cancel rather than using a different method silently. Confirmation checks usable chat/models, not Google identity. " : "") + (mappingRequired
+        instructions: navigationNote + (mode === "google" ? "Manual Google sign-in: open the website's Google option yourself, only if offered, and complete sign-in manually in the isolated website browser. The plugin never clicks Google, handles Google tokens or imports cookies for this method. If the website does not offer Google, cancel rather than using a different method silently. Confirmation checks usable chat/models, not Google identity. " : "") + (mappingRequired
           ? "Chat integration is not configured for this site. This is setup/inspection only, not a Google sign-in error. Confirmation and cookie import are unavailable until a reviewed chat map is implemented. Do not extract cookies, select a file or repeat sign-in to repair this missing map. Cancel this setup; see docs/BROWSER-MAPPING.md."
           : mode === "cookies"
             ? "Select your own site's JSON cookie file on the local helper page. The fresh website browser may stay blank until import. It is imported only into that separate browser, never into host credentials or an API client. Check the website, then confirm to discover models. Never provide Google cookies or share this file in chat."
@@ -1334,6 +1922,17 @@ export class BrowserRuntime {
     if (!validProfileId(profile)) throw new Error("BROWSER_LOGIN_REQUIRED")
     if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
     signal?.throwIfAborted()
+    // Work starting while this profile's window is planner-closing
+    // (idle/eviction/switch) waits for the close, then its operation
+    // reacquires through the planner — it never runs against the
+    // dying context. No await on the normal path, so queue-depth
+    // marking stays synchronous for concurrent switch checks.
+    if (this.shared.gateClosing.has(profile)) {
+      await waitForGateClose(this.shared, profile)
+      if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
+      signal?.throwIfAborted()
+    }
+    touchWindow(this.site.id, profile)
     const depth = this.queueDepths.get(profile) || 0
     if (depth >= MAX_PROFILE_QUEUE || this.pendingOperations >= MAX_RUNTIME_QUEUE) throw new Error("BROWSER_SESSION_CAPACITY")
     this.queueDepths.set(profile, depth + 1)
@@ -1348,6 +1947,9 @@ export class BrowserRuntime {
     this.inflight.add(current)
     current.then(() => this.inflight.delete(current), () => this.inflight.delete(current))
     const clear = () => {
+      // Completion is window use: a long turn must not look idle
+      // from its start instant and be closed immediately after.
+      touchWindow(this.site.id, profile)
       this.pendingOperations--
       const remaining = this.queueDepths.get(profile) - 1
       if (remaining) this.queueDepths.set(profile, remaining)
@@ -1386,6 +1988,12 @@ export class BrowserRuntime {
     if (!validProfileId(profile)) throw new Error("BROWSER_LOGIN_REQUIRED")
     if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
     opSignal?.throwIfAborted()
+    if (this.shared.gateClosing.has(profile)) {
+      await waitForGateClose(this.shared, profile)
+      if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
+      opSignal?.throwIfAborted()
+    }
+    touchWindow(this.site.id, profile)
     let lane = this.probeLanes.get(profile)
     if (!lane) { lane = { active: 0, waiters: [] }; this.probeLanes.set(profile, lane) }
     if (lane.active + lane.waiters.length >= MAX_PROFILE_QUEUE) throw new Error("BROWSER_SESSION_CAPACITY")
@@ -1421,6 +2029,7 @@ export class BrowserRuntime {
       return operation()
     })()
     const release = () => {
+      touchWindow(this.site.id, profile)
       const waiter = lane.waiters.shift()
       if (waiter) waiter.resolve()
       else lane.active--
@@ -1848,13 +2457,16 @@ export class BrowserRuntime {
       const context = this.contexts.get(profile)
         ?? (this.reuseConnectedTab ? null : await this.context(profile))
       const openTab = async () => {
-        if (context) return context.newPage()
+        if (context) { assertTabBudget(context); return context.newPage() }
         const anchorPage = await this.connectedPage(profile, signal)
+        assertTabBudget(anchorPage.context())
         return anchorPage.context().newPage()
       }
       try {
         page = await openTab()
       } catch (error) {
+        if (String(error?.message || "").startsWith("ONE_BROWSER_TAB_BUDGET"))
+          throw error
         if (anchorHoldsConversation)
           throw new Error("BROWSER_DISCOVERY_WOULD_DISTURB: the connected tab holds a conversation and no separate catalogue tab could be opened; nothing was sent, cleared or detached")
         throw error
@@ -1903,6 +2515,25 @@ export class BrowserRuntime {
   // Sniffer evidence sink: append the sanitized structural snapshot
   // to the bounded local diagnostics log (docs/DIAGNOSTICS.md).
   // Best-effort only; a log failure never replaces the real error.
+  // Idle cleanup for this site window (also run by the shared
+  // reaper): closes the context only on a planner closeWindow
+  // verdict. Returns whether a window was closed.
+  async reapIdleSiteWindow(now = Date.now()) {
+    return reapIdleSiteWindowFor(this.site.id, this.shared, now,
+      this.options.conversationIdleMs)
+  }
+  // Sanitised one-browser window snapshot: site, open-profile count,
+  // live blockers and last use only — never a profile ID or path.
+  oneBrowserWindows() {
+    return siteWindowSnapshot()
+      .sort((a, b) => a.site.localeCompare(b.site))
+      .map((window) => ({
+        site: window.site,
+        openProfiles: window.profiles.length,
+        blockers: liveBlockers(window.activity),
+        lastUsedAt: window.lastUsedMs
+      }))
+  }
   // Sanitized runtime state counts: the sniffer evidence for a wedge
   // that never reaches a page (lane queue behind a challenge gate,
   // pool/uncertain growth). Counts only, never identifiers.
@@ -1955,12 +2586,15 @@ export class BrowserRuntime {
     const warm = pool.acquireWarm()
     if (warm) return warm
     const context = this.contexts.get(profile)
-    if (context) return context.newPage()
+    if (context) { assertTabBudget(context); return context.newPage() }
     if (this.reuseConnectedTab) {
       const anchor = await this.connectedPage(profile, signal)
+      assertTabBudget(anchor.context())
       return anchor.context().newPage()
     }
-    return (await this.context(profile)).newPage()
+    const opened = await this.context(profile)
+    assertTabBudget(opened)
+    return opened.newPage()
   }
   // Pool-routed manual claim (R5): repair-continuation, resumeEntry
   // and uncertain-reconcile handles go through the pool's own claim
@@ -2096,6 +2730,16 @@ export class BrowserRuntime {
     return null
   }
   async chatTurn(profile, request, signal, scope = {}) {
+    // The work lease is taken synchronously, before any await, so
+    // pre-queue validation/catalogue resolution is already live
+    // work for switch/eviction/idle decisions. An invalid profile
+    // keeps the body's existing precise errors.
+    const lease = validProfileId(profile)
+      ? this.acquireProfileWork(profile) : null
+    try { return await this.#chatTurnInner(profile, request, signal, scope) }
+    finally { lease?.release() }
+  }
+  async #chatTurnInner(profile, request, signal, scope = {}) {
     // The website remains a text UI. Host tool schemas are translated into
     // a strict one-call text envelope; OpenCode/DSH still execute the real
     // tool locally and enforce their own permissions. No tool runs in this
@@ -2152,7 +2796,7 @@ export class BrowserRuntime {
     // locked / challenge state before any claim, catalogue or tab
     // work. Fail-closed decisions dispatch nothing and carry the
     // decision (announced switch/fallback rides allowed results).
-    const arenaRouting = this.arenaRoutingDecision(
+    let arenaRouting = this.arenaRoutingDecision(
       profile, request, identity, toolPolicy)
     if (arenaRouting && !arenaRouting.dispatchAllowed) {
       const error = new Error(
@@ -2166,6 +2810,23 @@ export class BrowserRuntime {
           ? { challengeWaiting: { value: true, configurable: true } } : {})
       })
       throw error
+    }
+    if (arenaRouting) {
+      // Section switcher wiring: a routed switch, an explicit
+      // section choice, or an explicit router label must be
+      // verified/landed in the visible UI between turns and
+      // announced before dispatch. Without a signed-in section
+      // map/driver this fails closed here — no guessed selectors,
+      // no announcement of a switch that never happened.
+      const applied = await applyArenaSectionSwitch({
+        decision: arenaRouting,
+        explicitChoice: arenaRouting.explicitChoice ?? null,
+        currentSection: arenaRouting.currentSection ?? null,
+        turnState: arenaRouting.turnState ?? "between-turns",
+        switcher: this.arenaSectionSwitcher,
+        announce: this.arenaSectionAnnouncer
+      })
+      arenaRouting = applied.decision
     }
     requireChatMapping(this.selectors)
     // Scoped ui2- ids are canonical. A legacy ui- id migrates
@@ -3028,14 +3689,8 @@ export class BrowserRuntime {
           })
         }
         if (!verdict.ok) {
-          // A 429 at preflight is a stall for pacing even though
-          // nothing was dispatched: record it so the next explicit
-          // dispatch waits out the backoff instead of hammering.
-          if (verdict.code === "BROWSER_RATE_LIMITED") {
-            const tracker = this.tracker(profile, identity)
-            tracker.lastStallAt = this.stallNow()
-            tracker.consecutiveStalls++
-          }
+          // A 403/429 verdict is recorded as a pacing stall by the
+          // turn catch (noteHardStop), like every other surface.
           const error = preflightError(verdict)
           if (durable) this.emitCheckpoint("preflight-blocked", entry, {
             checkpointId: checkpoint.checkpointId, phase: "preflight", resumable: true
@@ -3121,8 +3776,32 @@ export class BrowserRuntime {
                         await this.pacingWait(profile, identity, signal)
                         if (durable) {
                           let current = await this.lookupCheckpoint(profile, identity)
-                          if (current && current.phase !== "dispatch-pending") {
-                            if (["preflight", "failed-resumable", "paused-login"].includes(current.phase))
+                          // The submit stamp is the restart proof.
+                          // A checkpoint that vanished (capacity
+                          // eviction of a clean ready boundary,
+                          // explicit deletion) or sits in a phase
+                          // whose previous outcome is unrecorded
+                          // must fail closed here, never dispatch
+                          // uncheckpointed or over uncertainty.
+                          const refuseSubmit = (detail) => {
+                            const error = new Error(`BROWSER_TURN_UNCERTAIN: ${detail}; nothing was dispatched`)
+                            Object.defineProperties(error, {
+                              notDispatched: { value: true, configurable: true },
+                              resumable: { value: true, configurable: true },
+                              ...(current?.checkpointId
+                                ? { checkpointId: { value: current.checkpointId, configurable: true } } : {})
+                            })
+                            throw error
+                          }
+                          if (!current)
+                            refuseSubmit("the durable checkpoint vanished before submit")
+                          if (current.phase !== "dispatch-pending"
+                            && requiresReconciliation(current)
+                            && !(current.phase === "paused-challenge"
+                              && current.stall?.dispatchState === "not-dispatched"))
+                            refuseSubmit("the previous turn's dispatch outcome is unrecorded and must reconcile from tab evidence first")
+                          if (current.phase !== "dispatch-pending") {
+                            if (["preflight", "failed-resumable", "paused-login", "paused-challenge"].includes(current.phase))
                               current = await this.checkpointTransition(
                                 profile, identity, current, "ready", { stall: null, lastErrorCode: null })
                             if (["ready", "awaiting-tool-result"].includes(current.phase)) {
@@ -3149,24 +3828,23 @@ export class BrowserRuntime {
                                 { internalPhase: stamp })
                             }
                           }
-                          holder.checkpointId = current?.checkpointId ?? holder.checkpointId
+                          if (current.phase !== "dispatch-pending")
+                            refuseSubmit(`checkpoint phase ${current.phase} cannot stamp a submit`)
+                          holder.checkpointId = current.checkpointId
                         }
                         entry.answersAtDispatch = entry.answers
                         this.tracker(profile, identity).lastDispatchAt = this.stallNow()
                       } finally { holder.stage = "send-and-wait" }
                     },
                 expectedModel: model,
-                onDispatch: () => { if (parallel) this.noteProbeDispatch(profile) },
+                // Every lane stamps the shared profile gate at the
+                // actual submit instant, so probe stagger and
+                // serial pacing space all dispatches of the account.
+                onDispatch: () => this.noteProbeDispatch(profile),
                 onSubmit: () => {
                   entry.submitted = true
                   entry.dispatches = (entry.dispatches ?? 0) + 1
-                  if (entry.pendingToolSchemaHash) {
-                    entry.toolSchemasSentFor = entry.pendingToolSchemaHash
-                    entry.turnsSinceFullSchema = entry.pendingToolSchemaFull
-                      ? 0 : (entry.turnsSinceFullSchema ?? 0) + 1
-                    entry.pendingToolSchemaHash = null
-                    entry.pendingToolSchemaFull = false
-                  }
+                  this.consumePendingToolSchema(entry)
                 }
               }
             })
@@ -3308,6 +3986,7 @@ export class BrowserRuntime {
           ...(compactionResult ? { compaction: { record: compactionResult.record } } : {}),
           ...(arenaRouting ? { arenaRouting } : {}) }
       } catch (error) {
+        this.noteHardStop(error, profile, identity)
         if (error?.notDispatched && entry) entry.submitted = false
         await entry?.stallPersistPromise?.catch(() => {})
         if (error instanceof Error && Object.isExtensible(error)) {
@@ -3397,6 +4076,7 @@ export class BrowserRuntime {
     try {
       return await this.parallelProbe(profile, trackedOperation, signal, opSignal)
     } catch (error) {
+      this.noteHardStop(error, profile, identity)
       if (!operationStarted) await settleHandle(error)
       if (error instanceof Error && Object.isExtensible(error)) {
         const tracker = durable ? this.tracker(profile, identity) : null
@@ -3877,11 +4557,33 @@ export class BrowserRuntime {
           checkpoint = await this.ensureCheckpoint(
             checkpointContext.profile, checkpointContext.identity,
             entry, keys, checkpointContext.messages ?? [])
-        if (checkpoint?.phase === "dispatched-uncertain")
+        if (!checkpoint)
+          throw new Error("BROWSER_TURN_UNCERTAIN: the durable checkpoint vanished before an internal dispatch; nothing was sent uncheckpointed")
+        if (checkpoint.phase === "dispatched-uncertain")
           throw new Error("BROWSER_TURN_UNCERTAIN")
+        // A reconciliation-bound checkpoint may only normalize when
+        // the landed answer is already recorded in the entry beyond
+        // the checkpoint's answer count (chunk ack after a challenge
+        // pause); otherwise the previous outcome is still unrecorded
+        // and this internal dispatch could be a resend.
+        if (requiresReconciliation(checkpoint)
+          && checkpoint.history.answerCount >= entry.answers
+          && !(checkpoint.phase === "paused-challenge"
+            && checkpoint.stall?.dispatchState === "not-dispatched"))
+          throw new Error("BROWSER_TURN_UNCERTAIN")
+        // The previous internal answer is recorded in entry/history
+        // by the time the next internal item dispatches (chunk ack,
+        // repair), so a paused/preflight/failed phase left by a
+        // challenge during that generation normalizes to ready with
+        // its stall cleared in the same boundary write. Keeping the
+        // paused phase (and clearing its stall) would leave a
+        // checkpoint that neither gates reconciliation nor stamps
+        // dispatch-pending for this send.
+        const boundaryPhase = ["ready", "awaiting-tool-result", "dispatch-pending"]
+          .includes(checkpoint.phase) ? checkpoint.phase : "ready"
         await this.recordCheckpointBoundary(
           checkpointContext.profile, checkpointContext.identity, entry, keys,
-          { phase: checkpoint?.phase ?? "ready",
+          { phase: boundaryPhase,
             event: "internal-turn-dispatch", preservePendingToolCall: true,
             internalPhase: stampFor(item, prompt) })
       } catch (error) {
@@ -3940,7 +4642,8 @@ export class BrowserRuntime {
         if (!queue.length) throw terminal("BROWSER_TOOL_RESULT_ACK_INVALID")
         item = queue.shift()
         state.pending = item
-        const nextPrompt = item.prompt + (item.final ? state.instructions : "")
+        const nextPrompt = item.prompt
+          + (item.final && !item.instructionsIncluded ? state.instructions : "")
         state.pendingPrompt = nextPrompt
         // The composer may still hold the previous internal/host
         // prompt exactly; that (and this item's own prompt) is the
@@ -3971,10 +4674,12 @@ export class BrowserRuntime {
           chunk.acked.add(item.part)
           continue
         }
-        if (parsed?.kind === "missing") {
+        const namedMissing = parsed?.kind === "missing"
+          ? parsed.parts.filter((part) => part <= item.part) : []
+        if (parsed?.kind === "missing" && namedMissing.length) {
           if (++chunk.resendRounds > MAX_CHUNK_RESEND_ROUNDS)
             throw terminal("BROWSER_TOOL_RESULT_MISSING_PARTS")
-          const named = parsed.parts.filter((part) => part < partCount)
+          const named = namedMissing
           for (const part of named) chunk.acked.delete(part)
           let prompts
           try { prompts = renderParts() } catch { throw terminal("BROWSER_TOOL_RESULT_ACK_INVALID") } // fresh nonces, same boundaries
@@ -4045,6 +4750,7 @@ export class BrowserRuntime {
         state.markerRepairs++
         const markerItem = {
           part: null, final: true, kind: "marker-repair",
+          instructionsIncluded: true,
           // Guidance only here; toolInstructionsFor appends the
           // tools/format/schema block exactly once.
           prompt: toolCallRepairPrompt(classified, toolPolicy, repairsUsed(),
@@ -4052,7 +4758,7 @@ export class BrowserRuntime {
             + "\n" + this.toolInstructionsFor(entry, toolPolicy, { repair: classified })
         }
         await recordRepairBoundary("tool-call-repair",
-          stampFor(markerItem, markerItem.prompt + state.instructions))
+          stampFor(markerItem, markerItem.prompt))
         queue.unshift(markerItem)
         continue
       }
@@ -4069,6 +4775,7 @@ export class BrowserRuntime {
             guardDecision)
         const guardItem = {
           part: null, final: true, kind: "guard-repair",
+          instructionsIncluded: true,
           // Guard guidance only (omitRepairFormatBlock in
           // observeGuardAnswer); instructions append format once.
           // The guard decision is the repair classification: an
@@ -4079,7 +4786,7 @@ export class BrowserRuntime {
               { repair: guardDecision })
         }
         await recordRepairBoundary("agent-guard-repair",
-          stampFor(guardItem, guardItem.prompt + state.instructions))
+          stampFor(guardItem, guardItem.prompt))
         queue.unshift(guardItem)
         continue
       }
@@ -4396,9 +5103,17 @@ export class BrowserRuntime {
       ...(this.authorization ? [this.authorization.opening.then((flow) => flow.callback())] : [])
     ])
     await Promise.race([settling, new Promise((resolve) => setTimeout(resolve, 15_000).unref?.())])
-    await Promise.allSettled([...this.starting.values()])
-    await Promise.allSettled([...this.pools.values()].map((pool) => pool.dispose()))
-    await Promise.allSettled([...this.contexts.values()].map((context) => context.close()))
+    // Teardown is bounded too: a hung launch or context close must
+    // not hang host shutdown forever. State is cleared regardless;
+    // a still-closing browser keeps its profile lock, so a later
+    // launch of that profile fails precisely instead of sharing it.
+    const teardown = (async () => {
+      await Promise.allSettled([...this.starting.values()])
+      await Promise.allSettled([...this.pools.values()].map((pool) => pool.dispose()))
+      await Promise.allSettled([...this.contexts.values()].map((context) => context.close()))
+    })()
+    await Promise.race([teardown,
+      new Promise((resolve) => setTimeout(resolve, 15_000).unref?.())])
     this.contexts.clear()
     this.catalogues.clear()
     this.cataloguePages.clear()
@@ -4409,6 +5124,16 @@ export class BrowserRuntime {
     this.probeLanes.clear()
     this.reconcileChains.clear()
     this.stallTrackers.clear()
+    this.shared.pendingSignInProfiles.clear()
+    this.shared.gateClosing.clear()
+    for (const closing of this.shared.closingPromises.values())
+      closing.resolve()
+    this.shared.closingPromises.clear()
+    this.shared.workLeases.clear()
+    if (windowGate.reservations.get(this.site.id))
+      windowGate.reservations.delete(this.site.id)
+    for (const key of [...windowGate.lastUsed.keys()])
+      if (key.startsWith(`${this.site.id}\0`)) windowGate.lastUsed.delete(key)
     this.shared.lastDiscoveryError = null
   }
 }

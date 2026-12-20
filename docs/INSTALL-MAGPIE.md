@@ -1,6 +1,6 @@
 # Install MaxRouter (experimental build) in Magpie
 
-This is an experimental browser-only build, not seven accepted live integrations. The v0.1.15 GitHub release carries the exact tarball and SBOM; npm publication depends on the repository's release configuration. Verify the exact registry version before installing by package name. Current evidence is in [READINESS.md](READINESS.md) and the [seven-site audit](SEVEN-SITE-COMPLETION-AUDIT.md).
+This is an experimental browser-only build, not seven accepted live integrations. The v0.1 (patch 15) GitHub release carries the exact tarball and SBOM; npm publication depends on the repository's release configuration. Verify the exact registry version before installing by package name. Current evidence is in [READINESS.md](READINESS.md) and the [seven-site audit](SEVEN-SITE-COMPLETION-AUDIT.md).
 
 ## Requirements and backup
 
@@ -19,9 +19,10 @@ npm run build
 npm run typecheck
 npm test
 npm pack
+mv maxrouter-*.tgz maxrouter-0.3.tgz
 ```
 
-This package packs as `maxrouter-<version>.tgz` (for example `maxrouter-0.2.0.tgz` at the current version). Run tests before packing; `npm pack` alone is not a complete regression check. The archive contains compiled output and must be kept outside tracked source control.
+`npm pack` writes the archive under npm's internal three-part filename; rename it to the two-number display name `maxrouter-0.3.tgz` before installing or sharing it (the release workflow performs this rename before attaching the tarball to a GitHub release). Run tests before packing; `npm pack` alone is not a complete regression check. The archive contains compiled output and must be kept outside tracked source control.
 
 ## Remove the old host registration, not unrelated data
 
@@ -46,8 +47,8 @@ Choose only the command matching that installation; do not remove all plugins, u
 The following POSIX-shell commands use a permanent dedicated directory. Run from the source checkout after packing, or replace `TARBALL` with the absolute downloaded archive path:
 
 ```sh
-TARBALL="$PWD/maxrouter-0.2.0.tgz"
-INSTALL_ROOT="$HOME/.local/share/maxrouter-0.2"
+TARBALL="$PWD/maxrouter-0.3.tgz"
+INSTALL_ROOT="$HOME/.local/share/maxrouter-0.3"
 mkdir -p "$INSTALL_ROOT"
 npm install --prefix "$INSTALL_ROOT" --omit=dev --ignore-scripts --no-audit --no-fund "$TARBALL"
 magpie plugin add "$INSTALL_ROOT/node_modules/maxrouter"
@@ -55,7 +56,7 @@ magpie plugin add "$INSTALL_ROOT/node_modules/maxrouter"
 
 The release workflow installs the packed tarball in a separate empty consumer and checks public imports, seven two-method providers, stdio MCP handshake and strict TypeScript declarations. That does not certify Magpie loading or a live website session. Do not put the archive inside `INSTALL_ROOT/node_modules`; keep the installation directory in place. If upgrading an existing local path, unregister its stale entry first instead of loading two copies of the same provider.
 
-Dependency installation requires internet. `--ignore-scripts` is appropriate for this already compiled archive; the plugin uses `playwright-core` and does not download a browser at installation. A bare `magpie plugin add maxrouter` uses the registry package and is equivalent only if npm has the exact same version; this tarball pins the GitHub release. The pre-rename v0.1.15 release was published as `opencode-multiverse-auth`; do not mix the two registrations.
+Dependency installation requires internet. `--ignore-scripts` is appropriate for this already compiled archive; the plugin uses `playwright-core` and does not download a browser at installation. A bare `magpie plugin add maxrouter` uses the registry package and is equivalent only if npm has the exact same version; this tarball pins the GitHub release. The pre-rename v0.1 (patch 15) release was published as `opencode-multiverse-auth`; do not mix the two registrations.
 
 ## Restart
 

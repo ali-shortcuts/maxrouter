@@ -6,7 +6,7 @@ import { navigationFailureMessage } from "./navigation.mjs"
 
 // Browser sign-in receives an empty confirmation only. The explicitly chosen
 // cookie-import flows accept bounded own-site text or a legacy file on loopback.
-export async function confirmationPage({ label, timeoutMs = 300_000, validate, importCookies, mappingRequired = false, guestOnly = false, manualGoogle = false, pasteCookies = false, cookieFirst = false }) {
+export async function confirmationPage({ label, timeoutMs = 1_800_000, validate, importCookies, mappingRequired = false, guestOnly = false, manualGoogle = false, pasteCookies = false, cookieFirst = false }) {
   if (manualGoogle && importCookies || pasteCookies && typeof importCookies !== "function") throw new Error("INVALID_BROWSER_AUTH_MODE")
   const nonce = randomBytes(32).toString("hex")
   const route = `/${nonce}`

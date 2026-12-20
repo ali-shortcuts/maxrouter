@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { isSitePage, requireChatMapping, turnModeOf } from "./sites.mjs"
 import { assertNavigationAllowed, navigateSite } from "./navigation.mjs"
 import { assessCatalogueCompleteness, classifyCatalogueRow, createModelIdentity, modelScopeKey } from "./model-identity.mjs"
+import { structuralFingerprint, validFingerprint } from "./hardening.mjs"
 
 export function assertSite(page, site) {
   if (!isSitePage(site, page.url())) throw loginRequiredError()
@@ -158,7 +159,7 @@ export async function captureStructuralSnapshot(page, selectors, { stage = null,
       }
     }, selectors?.composer || null)
   } catch { structure = null }
-  return {
+  const snapshot = {
     stage, code,
     viewport: viewport && Number.isFinite(viewport.width)
       ? { width: Math.round(viewport.width), height: Math.round(viewport.height) } : null,
@@ -181,6 +182,10 @@ export async function captureStructuralSnapshot(page, selectors, { stage = null,
       pos: snifferToken(button.pos)
     }))
   }
+  // Layout identity for drift comparison (hardening.mjs): hash of
+  // the sanitized shape above only. Diagnostic, never a selector.
+  snapshot.fingerprint = structuralFingerprint(snapshot)
+  return snapshot
 }
 // Compact banner form: answer/busy/error counts plus the
 // send-candidate labels actually found near the composer, e.g.
@@ -203,6 +208,7 @@ export function compactSnifferDetail(snapshot) {
     if (labels.length >= 6) break
   }
   if (labels.length) parts.push(`btns=${labels.join("|")}`)
+  if (validFingerprint(snapshot?.fingerprint)) parts.push(`fp=${snapshot.fingerprint.slice(0, 8)}`)
   if (!parts.length) return null
   const detail = parts.join(" ")
   return detail.length <= 160 ? detail : detail.slice(0, 160)
@@ -354,7 +360,24 @@ export async function clickUIControl(control, { timeoutMs = 10000, trial = false
   try { await control.click({ timeout: timeoutMs, ...(trial ? { trial: true } : {}) }) }
   catch (error) {
     if (error?.name === "TimeoutError" && /intercepts pointer events/.test(String(error.message))) throw new Error("BROWSER_CONTROL_OBSTRUCTED: resolve the website overlay manually; no forced click or bypass")
-    if (error?.name === "TimeoutError") throw uiTimeoutError(stage)
+    if (error?.name === "TimeoutError") {
+      const timedOut = uiTimeoutError(stage)
+      // A click timeout is NOT by itself proof the click never
+      // delivered: Playwright's bound also covers waiting for
+      // scheduled navigations after the click action completes, and
+      // a timeout mid-performing is ambiguous. Only an actionability
+      // wait that never reached performing the click (or a trial
+      // click, which never dispatches by definition) proves
+      // non-delivery. The classification rides as a tag; the raw
+      // call log (selectors, page text) never leaves this function.
+      const log = String(error.message || "")
+      const performed = /performing click action|click action done|waiting for scheduled navigations/.test(log)
+      const actionabilityWait = /attempting click action|waiting for element to be|element is not (?:visible|stable|enabled)|scrolling into view/.test(log)
+      if (trial || (actionabilityWait && !performed))
+        Object.defineProperty(timedOut, "clickNotDelivered",
+          { value: true, configurable: true })
+      throw timedOut
+    }
     throw error
   }
 }
@@ -1288,7 +1311,13 @@ export async function collectPickerRows(page, selectors, {
       const windowKeys = new Set()
       for (const row of rows) {
         const key = rawRowKey(row)
-        if (windowKeys.has(key)) duplicateInWindow++
+        // Only duplicate selectable rows are ambiguous identities:
+        // exact duplicate locked/disabled rows collapse in the union
+        // and are excluded from the catalogue either way (native
+        // exact duplicates already dedupe), so they must not block
+        // listing the selectable rows.
+        if (windowKeys.has(key) && classifyCatalogueRow(row) === "selectable")
+          duplicateInWindow++
         windowKeys.add(key)
         if (row.posinset) observedPosinsets.add(row.posinset)
         if (row.checked && typeof row.value === "string") unionChecked.add(row.value)
@@ -1462,17 +1491,31 @@ function pickerOwnedState(page, selectors) {
 }
 // Visible options spanning two distinct menu/listbox containers means
 // two menus are open at once; the union is not a model catalogue.
+// Options split between one container and no container are the same
+// mixture (a foreign menuitem beside the picker), and a failed
+// container read proves nothing: both fail closed instead of listing
+// unproven options.
 async function assertSinglePickerContainer(options) {
   if (typeof options.evaluateAll !== "function") return
-  const containers = await options.evaluateAll((nodes) => {
-    const seen = new Set()
-    for (const node of nodes) {
-      const container = node.closest?.('[role="menu"],[role="listbox"],[role="dialog"]')
-      if (container) seen.add(container)
-    }
-    return seen.size
-  }).catch(() => 0)
-  if (containers > 1)
+  let proof
+  try {
+    proof = await options.evaluateAll((nodes) => {
+      const seen = new Set()
+      let outside = 0
+      for (const node of nodes) {
+        const container = node.closest?.('[role="menu"],[role="listbox"],[role="dialog"]')
+        if (container) seen.add(container)
+        else outside++
+      }
+      return { containers: seen.size, outside }
+    })
+  } catch {
+    throw layoutError("model-picker", "visible options could not be proven to belong to a single model picker menu")
+  }
+  const containers = typeof proof === "number" ? proof : proof?.containers
+  const outside = typeof proof === "number" ? 0 : proof?.outside
+  if (!Number.isInteger(containers) || !Number.isInteger(outside) ||
+    containers > 1 || (containers === 1 && outside > 0))
     throw layoutError("model-picker", "visible options span multiple menus and cannot be proven to be the model picker")
 }
 async function openModelPicker(page, selectors, signal) {
@@ -1573,6 +1616,13 @@ function buildCatalogue(site, selectors, scope, rawRows, {
      !(typeof scope.modality === "string" && scope.modality.trim())))
     throw catalogueError("BROWSER_CATALOGUE_UNAVAILABLE",
       "Arena model identity requires an explicit mode and modality scope")
+  // One checked identity at most, whichever picker shape supplied it:
+  // two checked values (native multiple/two-selected included) mean
+  // the current model cannot be proven.
+  const uniqueCheckedValues = [...new Set(checkedValues)]
+  if (uniqueCheckedValues.length > 1)
+    throw catalogueError("BROWSER_CATALOGUE_AMBIGUOUS",
+      "checked model identity is not unique in the visible picker")
   const textIdentity = selectors.modelIdAttribute === "text"
   const selectable = rawRows.filter((row) =>
     classifyCatalogueRow(row) === "selectable")
@@ -1630,7 +1680,9 @@ function buildCatalogue(site, selectors, scope, rawRows, {
       identity = createModelIdentity({
         site: site?.id, mode: scope.mode, modality: scope.modality,
         provider: scope.provider, value: row.value,
-        name: fullName.length <= 512 ? fullName : undefined
+        // Full label (bounded above): router classification must see
+        // a long "... Router" label, not a name dropped past 512.
+        name: fullName
       })
     } catch {
       throw catalogueError("BROWSER_CATALOGUE_UNAVAILABLE",
@@ -1642,7 +1694,7 @@ function buildCatalogue(site, selectors, scope, rawRows, {
     models.set(identity.id, {
       id: identity.id, name, fullName, value: row.value,
       kind: identity.kind, orchestratorChosen: identity.orchestratorChosen,
-      selected: checkedValues.includes(row.value),
+      selected: uniqueCheckedValues.includes(row.value),
       scope: Object.freeze({
         site: identity.site, mode: identity.mode,
         modality: identity.modality, provider: identity.provider
@@ -1655,7 +1707,7 @@ function buildCatalogue(site, selectors, scope, rawRows, {
   Object.defineProperty(models, "catalogue", {
     value: Object.freeze({
       complete: true, status: assessment.status, counts: assessment.counts,
-      filterPresent, checkedValue: checkedValues.length === 1 ? checkedValues[0] : null,
+      filterPresent, checkedValue: uniqueCheckedValues.length === 1 ? uniqueCheckedValues[0] : null,
       scope: Object.freeze({
         site: site?.id ?? null, mode: scope.mode ?? null,
         modality: scope.modality ?? null, provider: scope.provider ?? null
@@ -1711,6 +1763,11 @@ export async function discoverUIModels(page, site, selectors, {
   if (selectors.modelSelect) {
     const select = page.locator(selectors.modelSelect)
     if (await select.count() !== 1) throw new Error("BROWSER_LAYOUT_CHANGED: model select is missing or ambiguous")
+    // A multiple-select is not a single-model picker: there is no one
+    // checked identity to prove, so it can never mint a catalogue.
+    if (await select.getAttribute("multiple") !== null)
+      throw catalogueError("BROWSER_CATALOGUE_UNAVAILABLE",
+        "model select allows multiple selections; no single model identity can be proven")
     // Catalogue population can finish after DOMContentLoaded. Observe the same
     // DOM for a bounded interval; never reload, query an API, or invent a model.
     // Measured 2026-12-10 on a gated G4F guest load (two fresh profiles):
@@ -1720,16 +1777,26 @@ export async function discoverUIModels(page, site, selectors, {
     // never-settled population is BROWSER_CATALOGUE_INCOMPLETE.
     const deadline = Date.now() + 30_000
     const readState = async () => {
-      const enabled = await select.isEnabled()
+      // aria-disabled/aria-hidden drift: the disabled property alone
+      // does not prove selectability when the site marks the control
+      // (or an option/optgroup) disabled or hidden through ARIA.
+      const enabled = await select.isEnabled() &&
+        await select.getAttribute("aria-disabled") !== "true" &&
+        await select.getAttribute("aria-hidden") !== "true"
       const busy = await select.getAttribute("aria-busy") === "true"
       const rawRows = await select.locator("option").evaluateAll((options) =>
         options.map((option) => ({
           value: typeof option.value === "string" ? option.value : "",
           name: String(option.label || option.textContent || "").replace(/\s+/g, " ").trim(),
           // Empty-value placeholder and disabled/hidden/optgroup rows
-          // are retained as raw evidence, never listed as models.
+          // (property or ARIA form) are retained as raw evidence,
+          // never listed as models.
           disabled: Boolean(option.disabled || option.hidden ||
-            option.closest?.("optgroup[disabled]") || !option.value),
+            option.getAttribute?.("aria-disabled") === "true" ||
+            option.getAttribute?.("aria-hidden") === "true" ||
+            option.closest?.("optgroup[disabled]") ||
+            option.closest?.('optgroup[aria-disabled="true"]') ||
+            option.closest?.('optgroup[aria-hidden="true"]') || !option.value),
           badges: [], checked: option.selected === true
         })))
       return { enabled, busy, rawRows }
@@ -1765,8 +1832,8 @@ export async function discoverUIModels(page, site, selectors, {
         "model select stayed disabled; no selectable models were readable")
     if (state.busy)
       throw incompleteCatalogue("native model picker stayed busy; population never settled")
-    const checkedValues = state.rawRows.filter((row) => row.checked && row.value)
-      .map((row) => row.value)
+    const checkedValues = [...new Set(state.rawRows
+      .filter((row) => row.checked && row.value).map((row) => row.value))]
     return buildCatalogue(site, selectors, identityScope, state.rawRows, {
       secondReadRows: confirm?.rawRows || state.rawRows,
       allowExactDuplicates: true, checkedValues
@@ -1986,10 +2053,17 @@ async function nativeModelSelected(page, selectors, model) {
   if (!await select.isEnabled()) return false
   return select.evaluate((node, expected) => {
     const selected = [...node.selectedOptions]
-    if (node.getAttribute("aria-busy") === "true" || selected.length !== 1) return false
+    if (node.getAttribute("aria-busy") === "true" ||
+      node.getAttribute("aria-disabled") === "true" ||
+      node.getAttribute("aria-hidden") === "true" ||
+      node.hasAttribute?.("multiple") || selected.length !== 1) return false
     const option = selected[0]
     const label = (option.label || option.textContent || "").replace(/\s+/g, " ").trim()
     return option.value === expected.value && !option.disabled && !option.hidden && !option.closest("optgroup[disabled]")
+      && option.getAttribute?.("aria-disabled") !== "true"
+      && option.getAttribute?.("aria-hidden") !== "true"
+      && !option.closest?.('optgroup[aria-disabled="true"]')
+      && !option.closest?.('optgroup[aria-hidden="true"]')
       && (label === (expected.fullName || expected.name) || label === expected.name)
   }, model)
 }
@@ -2584,7 +2658,8 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
   // window, and still nothing after it fails BROWSER_TURN_UNCERTAIN
   // (never notDispatched) for runtime reconciliation, never a resend.
   // Enter is allowed only when the click provably never delivered —
-  // Playwright's actionability timeout for the send click itself —
+  // the click layer's tagged actionability-wait proof, never a bare
+  // timeout (which may follow a performed click) —
   // AND bounded negative evidence proves not-dispatched: exact draft
   // intact, no busy, answer count unchanged, no challenge, no site
   // error and Send enabled, across reads spanning a window, with a
@@ -2661,7 +2736,11 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
     // An obstructed click means a site overlay (consent/payment) is in
     // the way: never route around it with Enter. Surface it precise.
     if (String(clickError?.message || "").startsWith("BROWSER_CONTROL_OBSTRUCTED")) throw clickError
-    const clickNotDelivered = String(clickError?.message || "").startsWith("BROWSER_UI_TIMEOUT: send-click")
+    // Only the click layer's own non-delivery proof counts: a bare
+    // send-click timeout may have performed the click and timed out
+    // waiting for its navigation, so message shape alone must never
+    // authorize an Enter second submit.
+    const clickNotDelivered = clickError?.clickNotDelivered === true
     if (clickNotDelivered) {
       const proof = await proveNotDispatched(3000)
       if (proof === "unknown")
@@ -2676,7 +2755,19 @@ export async function sendChat(page, site, selectors, { prompt, signal, timeoutM
           if (!await dispatchEvidence())
             throw dispatchUncertainError("dispatch state changed before Enter recovery", clickError)
         } else {
-          await input.focus().catch(() => {})
+          // Enter goes to whatever holds focus: prove the composer
+          // itself (or a descendant of the editable) holds it before
+          // pressing, so a failed focus, a modal or a user click
+          // elsewhere can never turn recovery into activating a
+          // foreign control.
+          const focused = await input.focus().then(() =>
+            input.evaluate((node) => typeof document !== "undefined"
+              && (document.activeElement === node
+                || node.contains?.(document.activeElement) === true))
+              .catch(() => false),
+            () => false)
+          if (focused !== true)
+            throw dispatchUncertainError("composer focus could not be proven before Enter recovery", clickError)
           await page.keyboard.press("Enter").catch(() => {})
           onDispatch?.()
           if (!await confirmDispatch(dispatchEvidenceMs))

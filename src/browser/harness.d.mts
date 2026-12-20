@@ -6,10 +6,29 @@ export type HarnessMessage =
   | { role: "assistant"; content: string | null; tool_calls?: HarnessToolCall[] }
   | { role: "tool"; content: string; tool_call_id: string; name?: string; is_error?: boolean }
 export interface HarnessIdentity { site: SiteId; agent: string; conversationId: string }
+/**
+ * Multi-account selector (docs/ACCOUNTS.md): the stable account ID
+ * from the accounts list; omit to select the site's active account.
+ * Only meaningful when the harness was constructed with an
+ * accountRegistry; model IDs are then account-scoped ui3- ids.
+ */
+export type HarnessAccountSelector = string;
+export interface HarnessAccount {
+  accountId: string; label: string; slot: number; active: boolean;
+}
+export interface HarnessAccountEntry extends HarnessAccount {
+  enabled: boolean;
+  state: "connected" | "not-connected" | "needs-sign-in" | "disabled" | "unknown";
+  providerRoute: string; legacyRoute: string | null;
+  displayName: string; mcpAccount: string | null;
+  readiness: HarnessReadiness & { account: Record<string, unknown> };
+  lastDiscoveryError: HarnessDiscoveryError | null;
+}
 export type HarnessToolChoice = "auto" | "none" | "required"
   | { type: "function"; function: { name: string } }
   | { type: "function"; name: string };
 export interface HarnessChat extends HarnessIdentity {
+  account?: HarnessAccountSelector;
   model: string; messages: HarnessMessage[]; tools?: HarnessTool[];
   toolChoice?: HarnessToolChoice;
   /** Accepted for host compatibility; calls are always sequential, one per turn. */
@@ -65,6 +84,7 @@ export interface HarnessDiscoveryError {
 }
 export interface HarnessResult {
   text: string; conversationId: string; cached: boolean;
+  account?: HarnessAccount;
   toolCall?: HarnessToolCall;
   arenaRouting?: HarnessArenaRouting;
   toolBridge: HarnessToolBridge; capabilities: HarnessCapabilities;
@@ -81,6 +101,7 @@ export interface HarnessModelIdentity {
   mode?: string; modality?: string; provider?: string | null;
 }
 export interface HarnessModelTestInput extends HarnessModelIdentity {
+  account?: HarnessAccountSelector;
   /** Highest tier to prove (default 1, dispatch-free). */
   upTo?: number;
   /** Run one tier instead; cannot skip ahead of the proven claim. */
@@ -93,6 +114,7 @@ export interface HarnessModelTestTierResult {
 }
 export interface HarnessModelTestResult {
   site: SiteId;
+  account?: HarnessAccount;
   key: { site: SiteId; mode: string; modality: string;
     provider: string | null; model: string; auth: "guest" | "signed-in" };
   keyId: string;
@@ -155,7 +177,9 @@ export interface HarnessReadiness {
       issuedAt: number; expiresAt: number }> }> } };
 }
 export interface HarnessStatus {
-  site: SiteId; connectionConfigured: true; attributed: boolean;
+  site: SiteId; connectionConfigured: boolean; attributed: boolean;
+  account?: HarnessAccount;
+  accounts?: HarnessAccountEntry[];
   mappingReady: boolean; configError?: string; liveChatVerified: false;
   readiness: HarnessReadiness;
   capabilities: HarnessCapabilities; tested: HarnessTested;
@@ -170,12 +194,15 @@ export interface HarnessStatus {
     byPhase: Record<string, number> };
 }
 export interface HarnessStatusInput {
-  site: SiteId; conversationId?: string; agent?: string;
+  site: SiteId; account?: HarnessAccountSelector;
+  conversationId?: string; agent?: string;
   model?: string; auth?: "guest" | "signed-in";
   mode?: string; modality?: string; provider?: string | null;
 }
 export interface HarnessSite {
   id: SiteId; name: string; connectionConfigured: boolean;
+  /** Present in account-registry mode: every account of this site. */
+  accounts?: HarnessAccountEntry[];
   mappingReady: boolean; configError?: string; liveChatVerified: false;
   /** Per-site readiness; no exact model identity, so no tier claim. */
   readiness: HarnessReadiness;
@@ -203,15 +230,35 @@ export class BrowserHarness {
       load: (site: SiteId, checkpointId: string,
         options?: { allowExpired?: boolean }) => Promise<unknown>;
     };
+    /**
+     * Parsed multi-account registry (src/browser/accounts.mjs).
+     * When supplied, calls resolve `account` explicitly (omitted =
+     * active), route to that account's isolated profile, and
+     * advertise/select only ui3 model ids. Without it the legacy
+     * single-connection behaviour is unchanged.
+     */
+    accountRegistry?: unknown;
+    accountLeases?: {
+      acquire: (site: SiteId, accountId: string) => { release: () => void };
+      isInUse: (site: SiteId, accountId: string) => boolean;
+    };
+    /** Connection-state seam; default: legacy connection or profile dir exists. */
+    accountConnected?: (site: SiteId, account: HarnessAccount & {
+      id: string; enabled: boolean; isActive: boolean;
+    }) => boolean;
   });
   listSites(): HarnessSite[];
-  lastDiscoveryError(site: SiteId): HarnessDiscoveryError | null;
-  models(input: { site: SiteId; auth?: "guest" | "signed-in";
+  lastDiscoveryError(site: SiteId, account?: HarnessAccountSelector | null): HarnessDiscoveryError | null;
+  models(input: { site: SiteId; account?: HarnessAccountSelector;
+    auth?: "guest" | "signed-in";
     mode?: string; modality?: string; provider?: string | null },
     signal?: AbortSignal): Promise<{
       site: SiteId;
+      account?: HarnessAccount;
       models: Array<{ id: string; name: string; tested: HarnessTested;
         modelTestFlags: HarnessTested; legacyId?: string;
+        /** ui2 base of a ui3 id; migration/diagnostic only. */
+        baseModelId?: string;
         /** Live config owner tool opt-in for this exact identity
          *  (risk acceptance, labelled untested; never row-supplied,
          *  never over L4 proof or a recorded marker failure). */
@@ -226,6 +273,7 @@ export class BrowserHarness {
     signal?: AbortSignal): Promise<HarnessModelTestResult>;
   exportModelTestClaims(): unknown[];
   status(input: HarnessStatusInput, signal?: AbortSignal): Promise<HarnessStatus>;
-  closeConversation(input: HarnessIdentity, signal?: AbortSignal): Promise<{ closed: boolean; message: string }>;
+  closeConversation(input: HarnessIdentity & { account?: HarnessAccountSelector },
+    signal?: AbortSignal): Promise<{ closed: boolean; message: string; account?: HarnessAccount }>;
   dispose(): Promise<void>;
 }

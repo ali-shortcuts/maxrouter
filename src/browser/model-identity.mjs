@@ -35,7 +35,13 @@ export const KNOWN_SITE_IDS = Object.freeze([
 const KNOWN_SITES = new Set(KNOWN_SITE_IDS)
 const MAX_VALUE_LENGTH = 256
 const MAX_CATALOGUE_ROWS = 2000
-const CONTROL = /[\u0000-\u001f\u007f]/
+// Bidi embedding/override/isolate controls are display-spoofing
+// controls, not label text: a label carrying one can render as a
+// different model name, so it is invalid identity evidence. Plain
+// bidi marks (U+200E/U+200F/U+061C) stay allowed for mixed-direction
+// labels.
+const CONTROL = /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/
+const BIDI_OVERRIDE = /[\u202a-\u202e\u2066-\u2069]/
 
 const invalidIdentity = (detail) => new Error(`INVALID_MODEL_IDENTITY: ${detail}`)
 const digestOf = (canonical) =>
@@ -84,6 +90,37 @@ export function classifyModelLabel(input) {
     : { kind: "named", orchestratorChosen: false, backendModelKnown: false })
 }
 
+// Canonical comparison key for visible labels: two rows a human
+// cannot tell apart (case, spacing, NBSP, NFC/NFD, zero-width or
+// bidi-control decoration) are the same label for duplicate and
+// attribution purposes, even though their raw strings differ. The
+// raw label is never rewritten; this key only decides ambiguity.
+export function canonicalModelLabelKey(label) {
+  if (typeof label !== "string") return null
+  return label.normalize("NFKC")
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, "")
+    .replace(/\s+/g, " ").trim().toLowerCase()
+}
+
+// Placeholder trigger/menu text ("Model", "Select a model", the
+// Code view's bare `Model` dialog button in the public capture) is
+// the absence of a selection, never a model label. Minting an
+// identity or a catalogue membership from it would dispatch under a
+// name no picker row carries.
+const PLACEHOLDER_LABELS = new Set([
+  "model", "models", "select model", "select a model",
+  "choose model", "choose a model", "pick model", "pick a model",
+  "no model", "no model selected", "model not selected",
+  "unknown", "unknown model", "model unknown",
+  "loading", "loading model", "loading models", "none", "n/a"
+])
+export function isPlaceholderModelLabel(label) {
+  const key = canonicalModelLabelKey(label)
+  if (key === null || key === "") return true
+  if (!/[\p{L}\p{N}]/u.test(key)) return true
+  return PLACEHOLDER_LABELS.has(key.replace(/[.…:;!]+$/u, "").trim())
+}
+
 // Returns copies of catalogue rows annotated with kind /
 // orchestratorChosen / backendModelKnown so listing code can show a
 // router honestly instead of as a named backend model.
@@ -129,12 +166,20 @@ function normalizeValue(value) {
   if (CONTROL.test(value)) throw invalidIdentity("UI value contains control characters")
   return value
 }
+// Discovery admits full labels up to 1024 chars (ui.mjs
+// MAX_FULL_NAME_LENGTH). The identity record stores at most 512, but
+// a 513-1024 label must still classify (a long "... Router" label is
+// a router) and must never make listing code drop the row silently:
+// normalizeScope keeps the full label for classification and
+// createModelIdentity stores name:null past the stored bound.
+const MAX_LABEL_LENGTH = 1024
+const MAX_STORED_NAME_LENGTH = 512
 function normalizeName(value) {
   if (value === undefined || value === null) return null
   if (typeof value !== "string") throw invalidIdentity("name must be a string")
   const normalized = value.replace(/\s+/g, " ").trim()
   if (!normalized) return null
-  if (normalized.length > 512 || CONTROL.test(value))
+  if (normalized.length > MAX_LABEL_LENGTH || CONTROL.test(value))
     throw invalidIdentity("name is too long or contains control characters")
   return normalized
 }
@@ -194,7 +239,8 @@ export function createModelIdentity(input) {
     version: MODEL_IDENTITY_VERSION,
     id: `ui2-${digestOf(canonical)}`,
     site: scope.site, mode: scope.mode, modality: scope.modality,
-    provider: scope.provider, value: scope.value, name: scope.name,
+    provider: scope.provider, value: scope.value,
+    name: scope.name && scope.name.length <= MAX_STORED_NAME_LENGTH ? scope.name : null,
     kind: scope.kind, orchestratorChosen: scope.kind === "router"
   })
 }
@@ -327,7 +373,8 @@ export function classifyCatalogueRow(row, { lockedMarkers = [] } = {}) {
   if (truthyFlag(row.locked) || truthyFlag(row.dataLocked) ||
       truthyFlag(row.paywalled) || truthyFlag(row.requiresSubscription) ||
       markers.some((text) => isLockedMarkerText(text, lockedMarkers))) return "locked"
-  if (!rowValueValid(row) || rowName(row) === null) return "invalid"
+  const name = rowName(row)
+  if (!rowValueValid(row) || name === null || BIDI_OVERRIDE.test(name)) return "invalid"
   return "selectable"
 }
 
@@ -431,8 +478,19 @@ export function assessCatalogueCompleteness(input) {
     if (!namesByValue.has(row.value)) namesByValue.set(row.value, new Set())
     namesByValue.get(row.value).add(rowName(row))
   }
-  counts.conflictingDuplicates = [...namesByValue.values()]
-    .filter((names) => names.size > 1).length
+  const conflictingValues = new Set([...namesByValue.entries()]
+    .filter(([, names]) => names.size > 1).map(([value]) => value))
+  // A selectable value shadowed by a disabled/locked/upgrade row with
+  // the same value is equally ambiguous: exact selection matches both
+  // rows and refuses, so listing the selectable twin advertises a
+  // model that cannot be selected (or, natively, whichever twin the
+  // select happens to pick first).
+  const shadowedValues = new Set(classified
+    .filter(({ kind }) => ["disabled", "locked", "upgrade"].includes(kind))
+    .map(({ row }) => row?.value)
+    .filter((value) => typeof value === "string" && namesByValue.has(value)))
+  for (const value of shadowedValues) conflictingValues.add(value)
+  counts.conflictingDuplicates = conflictingValues.size
   if (counts.conflictingDuplicates)
     addReason("duplicate-value-conflict", counts.conflictingDuplicates)
   if (input.requireUniqueNames === true) {
@@ -441,7 +499,8 @@ export function assessCatalogueCompleteness(input) {
     // NFC/NFD spellings and zero-width/format characters must not
     // evade the check by being byte-distinct but visually identical.
     const foldName = (name) => name.normalize("NFC")
-      .replace(/[\u200b-\u200d\ufeff]/g, "").toLowerCase()
+      .replace(/[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g, "")
+      .toLowerCase()
     const valuesByName = new Map()
     for (const { row } of selectable) {
       const name = foldName(rowName(row))

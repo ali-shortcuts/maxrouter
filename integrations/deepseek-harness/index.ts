@@ -96,8 +96,19 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
     try {
       // Coalesced with any concurrent list/resolve for this site; one
       // caller's abort does not cancel another caller's discovery
-      // (discovery sends no chat and is runtime-bounded).
-      models = await this.catalogue(site)
+      // (discovery sends no chat and is runtime-bounded), but the
+      // aborting caller stops waiting promptly instead of riding
+      // the full discovery to completion.
+      models = signal
+        ? await Promise.race([
+            this.catalogue(site),
+            new Promise<never>((_resolve, reject) => {
+              if (signal.aborted) reject(sanitizedAbortReason())
+              else signal.addEventListener("abort",
+                () => reject(sanitizedAbortReason()), { once: true })
+            })
+          ])
+        : await this.catalogue(site)
     } catch (error) {
       if (signal?.aborted) throw sanitizedAbortReason()
       throw failureOf(error, this.lastDiscoveryError(site))
@@ -158,6 +169,10 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
       throw failureOf(error)
     }
 
+    // Aborted while the website turn completed: emit nothing. The
+    // landed answer stays recorded host-side by the runtime cache;
+    // a cancelled step must not receive chunks as if it finished.
+    if (options.signal?.aborted) throw sanitizedAbortReason()
     let chunks: StreamChunk[]
     try { chunks = resultChunks(result, options.tools) }
     catch (error) {

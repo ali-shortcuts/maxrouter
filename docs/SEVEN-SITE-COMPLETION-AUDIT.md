@@ -2,7 +2,7 @@
 
 **Latest owner revision:** host option two is own-site cookie entry through a masked host prompt where supported, with a nonce-protected local-helper fallback when no prompt value is supplied. Earlier manual-Google and empty-field descriptions below are historical/superseded. The explicit legacy CLI Google/file paths remain separate. See [SESSIONS](SESSIONS.md) for the current host methods. No live acceptance flag changed.
 
-This audit records the owner-directed completion pass on the existing 6.0.1 build. **No site is promoted to full live acceptance.** Implementation fixes and local tests are distinguished from earlier live browser evidence. See [READINESS](READINESS.md), [the live evidence ledger](PUBLIC-UI-REVIEW.md), [the execution checklist](COMPLETION-PLAN.md) and [installation](INSTALL-MAGPIE.md).
+This audit records the owner-directed completion pass on the existing 6.0 (patch 1) build. **No site is promoted to full live acceptance.** Implementation fixes and local tests are distinguished from earlier live browser evidence. See [READINESS](READINESS.md), [the live evidence ledger](PUBLIC-UI-REVIEW.md), [the execution checklist](COMPLETION-PLAN.md) and [installation](INSTALL-MAGPIE.md).
 
 ## Scope and evidence limits
 
@@ -44,7 +44,7 @@ No dependency, version, origin, cookie-domain, anonymous-mode, API adapter or we
 
 *Superseded as a current-state record by the 2026-12-19 round sections at the end of this audit: the package is now MaxRouter **0.2** (not published to npm; GitHub repository rename to `ali-shortcuts/maxrouter` is part of this delivery), MCP exposes six primary `maxrouter_*` tools plus `multiverse_*` aliases (not the four tools in the validation record below), and `doctor` additionally emits the per-site `SITE_SURFACES` `mappingReport`. The per-site classifications in the table remain accurate; the version/tool-count/package statements in this section and the validation/delivery records below describe that earlier checkpoint only.*
 
-Doctor is an **offline configuration check**, not a browser access, installed-Chrome or live-chat test. The local run returned exit **1**, `ok:false`, version **6.0.1**, transport **browser-ui-only**; site options were valid and no explicit executable path was configured (`executableFound:null`). Null does not prove a browser is installed.
+Doctor is an **offline configuration check**, not a browser access, installed-Chrome or live-chat test. The local run returned exit **1**, `ok:false`, version **6.0 (patch 1)**, transport **browser-ui-only**; site options were valid and no explicit executable path was configured (`executableFound:null`). Null does not prove a browser is installed.
 
 | Site | Doctor mappingReady | liveChatVerified | Final classification | Reason |
 |---|---|---|---|---|
@@ -144,7 +144,7 @@ No row is `ready`. A site's external gate is not a plugin installation failure. 
 | `npm run test:browser` | **99 passed, 0 failed, 0 skipped.** Real Chromium against intercepted local fixtures; no provider traffic. |
 | Focused pre-fix reproduction | Six regressions failed as expected before fixes; all now pass. No failing test remains. Names are listed in TESTING.md. |
 | `doctor --json` | Expected exit 1/setup-required, seven sites, five incomplete maps, all liveChatVerified false. |
-| `npm pack` | Pass; 6.0.1 compiled archive produced. Package inventory excludes cookie/session/test-result/log artifacts. |
+| `npm pack` | Pass; 6.0 (patch 1) compiled archive produced. Package inventory excludes cookie/session/test-result/log artifacts. |
 | Fresh consumer install | Pass with `--omit=dev --ignore-scripts --no-audit --no-fund` in a new mktemp directory, without reusing/deleting an existing consumer. |
 | `scripts/package-smoke.mjs` against installed archive | Six public imports, seven providers/two methods, actual installed stdio MCP handshake/four tools/offline sites, and strict TypeScript declarations all pass. |
 | `npm audit --omit=dev` | Zero vulnerabilities. |
@@ -154,7 +154,7 @@ The sandbox browser command was `LD_LIBRARY_PATH=/tmp/al2023/lib MULTIVERSE_TEST
 
 ## Delivery boundary
 
-At that checkpoint the package remained 6.0.1 and unpublished (now MaxRouter 0.1.16, still unpublished and unmerged/unpushed; see the superseded note above). A packed consumer can verify import paths, seven two-method providers, stdio MCP and declarations, but is not an installed Magpie acceptance test. Use INSTALL-MAGPIE.md for build-specific installation and targeted replacement instructions. No invented `magpie restart` command or broad process/profile deletion is required.
+At that checkpoint the package remained 6.0 (patch 1) and unpublished (now MaxRouter 0.1 (patch 16), still unpublished and unmerged/unpushed; see the superseded note above). A packed consumer can verify import paths, seven two-method providers, stdio MCP and declarations, but is not an installed Magpie acceptance test. Use INSTALL-MAGPIE.md for build-specific installation and targeted replacement instructions. No invented `magpie restart` command or broad process/profile deletion is required.
 
 
 - **Read-only public multi-view result (2026-12-19, run 50464359923):** Arena home and the public Home/Code model menus opened without selecting. Eight surface paths were inspected. Direct, Text Direct, Side-by-Side, Agent and Code each returned HTTP 200; Agent's visible Model control was disabled. Image Direct, Video and Search each returned HTTP 429 and were not retried. The home menu displayed 22 selectable model labels and Code displayed 19 (UI labels only; no backend identity or entitlement was inferred). No prompt was entered, model selected or message sent; `liveChatVerified=false` remains. The first snapshot showed that Direct/Side-by-Side Model triggers are labelled by `aria-label="Model"`; the next read-only review now targets that observed attribute and inspects Mode/Modality menus too. See [PUBLIC-UI-REVIEW.md](PUBLIC-UI-REVIEW.md).
@@ -182,7 +182,7 @@ This owner-directed follow-up adds host integration coverage without promoting a
 
 Branch `muse/seven-site-agent-completion`, version bumped to **0.2** for delivery (owner-authorized 2026-12-19). **No site is promoted to full live acceptance**; all seven `liveChatVerified` flags remain false and G4F, AskAI, T3, Infinall and Arena still fail closed.
 
-**Final counts (2026-12-20, post-0.2 integration):** build and typecheck pass; `npm test`: **1348 passed, 3 skipped, 0 failed** (1351 tests, 92044 expects, 92 files); `npm pack --dry-run` produced `maxrouter-0.2.0.tgz` (91 files); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
+**Final counts (2026-12-20, post-0.2 integration):** build and typecheck pass; `npm test`: **1348 passed, 3 skipped, 0 failed** (1351 tests, 92044 expects, 92 files); `npm pack --dry-run` listed 91 files for the v0.2 tarball (attached to the release as `maxrouter-0.2.tgz`); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
 (Known lane count: the suite grew from 466 to 531 passing tests with 3 skipped at the lane-2B checkpoint; exact round totals are on the line above.)
 
 ### Mechanism changes (fixture evidence only)

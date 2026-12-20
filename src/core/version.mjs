@@ -52,7 +52,7 @@ export function buildInfo() {
   const info = {
     // Owner rule (2026-12-20): every user-visible version is two
     // numbers (0.2, 0.3, ..., 1.0) — tags, titles, docs, UI,
-    // changelog. package.json keeps three-part semver (0.2.0) only
+    // changelog. package.json keeps the three-part semver form only
     // because npm tooling requires it; it is never displayed.
     version: version.replace(/\.0$/, ""),
     internalVersion: version,

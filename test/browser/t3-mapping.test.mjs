@@ -87,7 +87,7 @@ describe("t3-chat two-path auth stays setup-only while the map is missing", () =
       expect(runtime.catalogues.size).toBe(0)
     } finally { await runtime.dispose() }
   })
-  test("browser path: a 429 document stops authorization with BROWSER_RATE_LIMITED, no retry", async () => {
+  test("browser path: a 429 document keeps setup open naming BROWSER_RATE_LIMITED, no retry", async () => {
     // The browser/guest path keeps its setup-only launch for inspection,
     // so a live navigation failure still surfaces its real code instead
     // of being masked by the map check (which only the google/cookies
@@ -97,8 +97,11 @@ describe("t3-chat two-path auth stays setup-only while the map is missing", () =
     const page = { goto: async () => { calls++; return { status: () => 429 } }, url: () => "https://t3.chat/" }
     runtime.context = async () => ({ pages: () => [page], close: async () => {}, once: () => {}, off: () => {} })
     try {
-      await expect(runtime.authorize("browser")).rejects.toThrow("BROWSER_RATE_LIMITED")
+      const flow = await runtime.authorize("browser")
+      expect(flow.instructions).toContain("BROWSER_RATE_LIMITED")
       expect(calls).toBe(1)
+      for (const helper of runtime.helpers) helper.cancel()
+      await flow.callback().catch(() => {})
     } finally { await runtime.dispose() }
   })
   test("cookie-paste path: valid paste opens the authenticated session, confirm reports the observation and never connects", async () => {

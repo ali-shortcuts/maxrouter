@@ -8,7 +8,13 @@ const ALLOWED_OPTIONS = new Set(["selectors", "channel", "executablePath", "time
 export function validateOptions(options) {
   if (!options || typeof options !== "object" || Array.isArray(options)) throw new Error("INVALID_BROWSER_OPTIONS")
   if (options.selectors !== undefined && (!options.selectors || typeof options.selectors !== "object" || Array.isArray(options.selectors))) throw new Error("INVALID_SELECTORS")
-  for (const key of Object.keys(options)) if (!ALLOWED_OPTIONS.has(key)) throw new Error(`BROWSER_ONLY_POLICY: unsupported option ${key}`)
+  // Name the unsupported key only when it is a plain identifier: an
+  // arbitrary config key is untrusted text and echoing it verbatim
+  // would carry secrets or log-injection newlines into host logs.
+  for (const key of Object.keys(options)) if (!ALLOWED_OPTIONS.has(key))
+    throw new Error(/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key)
+      ? `BROWSER_ONLY_POLICY: unsupported option ${key}`
+      : "BROWSER_ONLY_POLICY: unsupported option (name not shown)")
   if (options.channel !== undefined && !["chrome", "msedge", "chromium"].includes(options.channel)) throw new Error("INVALID_BROWSER_CHANNEL")
   if (options.executablePath !== undefined && (typeof options.executablePath !== "string" || !options.executablePath)) throw new Error("INVALID_BROWSER_EXECUTABLE")
   for (const [key, min, max] of [["timeoutMs", 1000, 600_000], ["maxConversations", 1, 16], ["conversationIdleMs", 60_000, 86_400_000], ["captchaWaitMs", 1000, 900_000]]) {
@@ -35,6 +41,6 @@ export function validateOptions(options) {
   // well-formed entry passes and simply stops offering tools.
   if (options.toolOptIns !== undefined) {
     try { normalizeToolOptIns(options.toolOptIns) }
-    catch { throw new Error("BROWSER_TOOL_OPT_IN_INVALID: toolOptIns entries must name an exact ui2- model identity, acknowledge 'enable tools (untested)', and carry a bounded issuedAt/expiresAt window") }
+    catch { throw new Error("BROWSER_TOOL_OPT_IN_INVALID: toolOptIns entries must name an exact ui2-/ui3- model identity, acknowledge 'enable tools (untested)', and carry a bounded issuedAt/expiresAt window") }
   }
 }

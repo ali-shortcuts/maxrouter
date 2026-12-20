@@ -6,7 +6,7 @@
 // fail the suite if the package and the runtime ever disagree again.
 
 import { describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { readFileSync, readdirSync } from "node:fs"
 import { buildInfo, banner } from "../src/core/version.mjs"
 
 const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
@@ -39,5 +39,46 @@ describe("version: one source of truth", () => {
 
   test("the package version is a valid semver", () => {
     expect(pkg.version).toMatch(/^\d+\.\d+\.\d+$/)
+  })
+
+  test("internal three-part form never appears in user-visible docs or UI", () => {
+    // Owner rule: the package.json three-part form is internal only.
+    // Allowlist: package.json / package-lock.json themselves, test
+    // files, and comment-only lines in source. Everything a user can
+    // read -- docs, changelog, workflow, UI/host strings -- must use
+    // the two-number display form (tarball included).
+    const internal = pkg.version
+    expect(internal).toMatch(/^\d+\.\d+\.\d+$/)
+    const walk = (dir, exts) => readdirSync(new URL(`../${dir}`, import.meta.url),
+      { withFileTypes: true }).flatMap((entry) => {
+      const rel = `${dir}/${entry.name}`
+      if (entry.isDirectory()) return walk(rel, exts)
+      return exts.some((ext) => entry.name.endsWith(ext)) ? [rel] : []
+    })
+    const docs = ["README.md", "CHANGELOG.md", "AGENTS.md", "SECURITY.md",
+      "CONTRIBUTING.md", ...walk("docs", [".md"]),
+      ...walk("integrations", [".md"]), ...walk(".github/workflows", [".yml"])]
+    // A prerelease of another product (DSH 0.3.0-rc.4) is not our
+    // internal version; only the bare three-part form is forbidden.
+    const bare = new RegExp(`(?<![0-9.])${internal.replaceAll(".", "\\.")}(?![0-9A-Za-z.+-])`)
+    for (const file of docs) {
+      const text = readFileSync(new URL(`../${file}`, import.meta.url), "utf8")
+      expect(text, file).not.toMatch(bare)
+      expect(text, file).not.toContain(`maxrouter-${internal}.tgz`)
+    }
+    const sources = [...walk("src", [".mjs", ".ts"]), ...walk("bin", [".mjs"]),
+      ...walk("integrations", [".mjs", ".ts"]),
+      "index.mjs", "opencode.mjs", "opencode2.mjs"]
+    for (const file of sources) {
+      const lines = readFileSync(new URL(`../${file}`, import.meta.url), "utf8")
+        .split("\n")
+        .filter((line) => !/^\s*(\/\/|\/\*|\*)/.test(line))
+      expect(lines.join("\n"), file).not.toMatch(bare)
+    }
+    // The release workflow renames npm's internal pack filename to
+    // the two-number display name before attaching it.
+    const workflow = readFileSync(
+      new URL("../.github/workflows/release.yml", import.meta.url), "utf8")
+    expect(workflow).toContain('display="maxrouter-${GITHUB_REF_NAME#v}.tgz"')
   })
 })

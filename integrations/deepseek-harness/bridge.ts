@@ -50,15 +50,17 @@ export type MaxRouterSite = typeof PROVIDER_SITES[MaxRouterProvider]
 export type MultiverseSite = MaxRouterSite
 
 export function providerName(provider: string): string {
-  const name = PROVIDER_NAMES[provider as MaxRouterProvider]
-  if (!name) throw new Error("BROWSER_PROVIDER_UNSUPPORTED")
-  return name
+  // Own-key lookup only: "__proto__"/"constructor"/"toString" are
+  // not routes, however truthy the inherited members are.
+  if (!Object.hasOwn(PROVIDER_NAMES, provider))
+    throw new Error("BROWSER_PROVIDER_UNSUPPORTED")
+  return PROVIDER_NAMES[provider as MaxRouterProvider]
 }
 
 export function siteForProvider(provider: string): MaxRouterSite {
-  const site = PROVIDER_SITES[provider as MaxRouterProvider]
-  if (!site) throw new Error("BROWSER_PROVIDER_UNSUPPORTED")
-  return site
+  if (!Object.hasOwn(PROVIDER_SITES, provider))
+    throw new Error("BROWSER_PROVIDER_UNSUPPORTED")
+  return PROVIDER_SITES[provider as MaxRouterProvider]
 }
 
 /**
@@ -251,6 +253,13 @@ export function unsupportedControls(options: GenerateOptions): string[] {
   if (options.maxTokens !== undefined) unsupported.push("maxTokens")
   if (options.stop !== undefined) unsupported.push("stop")
   if (options.reasoningEffort !== undefined) unsupported.push("reasoningEffort")
+  // Sampling aliases a newer/other host build may attach at runtime
+  // (not in the pinned GenerateOptions): equally unhonourable here,
+  // so they reject instead of being silently dropped.
+  const extra = options as unknown as Record<string, unknown>
+  for (const key of ["topP", "seed", "presencePenalty",
+    "frequencyPenalty", "maxOutputTokens"])
+    if (extra[key] !== undefined) unsupported.push(key)
   return unsupported
 }
 
@@ -305,7 +314,7 @@ export interface ModelTestFlags {
 
 /**
  * One live catalogue row as the harness may supply it. `id` must be the
- * scoped ui2- identity (legacy ui- rows from a pre-migration runtime
+ * scoped ui2-/ui3- identity (legacy ui- rows from a pre-migration runtime
  * still resolve exactly); any other id shape is dropped, never listed
  * or resolved. `legacyId` is the pre-v2 ui- id of the same row, the
  * only sound bridge for migrating a stored legacy selection, because the
@@ -329,7 +338,12 @@ export interface CatalogEntry {
   }
 }
 
-const SCOPED_MODEL_ID = /^ui2-[0-9a-f]{32}$/
+// ui2- on the legacy entry, ui3- when the harness has an account
+// registry (the omitted account selector is the active account, so
+// DSH lists/selects that account's exact ui3 identities; switching
+// the active account changes the ids and a stored selection then
+// fails unavailable precisely, never reroutes).
+const SCOPED_MODEL_ID = /^ui[23]-[0-9a-f]{32}$/
 const LEGACY_MODEL_ID = /^ui-[0-9a-f]{32}$/
 
 /**
@@ -447,13 +461,26 @@ const CAPABILITY_SUFFIXES = [
 ]
 
 function displayName(entry: CatalogEntry, now: number): string {
-  let base = entry.name
-  for (;;) {
-    const suffix = CAPABILITY_SUFFIXES.find((candidate) => base.endsWith(candidate))
-    if (!suffix) break
-    base = base.slice(0, -suffix.length)
+  // Website-controlled name: strip our suffix text, then collapse
+  // control characters/bidi overrides that could forge a second
+  // line or reorder the honest suffix, strip again (a bidi mark can
+  // hide the suffix from the first pass), and bound the length. A
+  // name that was only suffix text is unnamed, never the claim.
+  const clean = (value: string): string => value
+    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ")
+    .replace(/\s+/g, " ").trim().slice(0, 200).trim()
+  const strip = (value: string): string => {
+    let base = value
+    for (;;) {
+      // Also the bare suffix as the whole name (no leading space).
+      const suffix = CAPABILITY_SUFFIXES.find((candidate) =>
+        base.endsWith(candidate) || base === candidate.trim())
+      if (!suffix) return base
+      base = base === suffix.trim() ? "" : base.slice(0, -suffix.length)
+    }
   }
-  return `${base.trim() || entry.name.trim()} ${capabilitySuffix(entry, now)}`
+  const base = clean(strip(clean(strip(entry.name)))) || "Unnamed model"
+  return `${base} ${capabilitySuffix(entry, now)}`
 }
 
 /**
@@ -471,8 +498,13 @@ export function resolvedModelFromCatalog(
   now: number = Date.now(),
 ): LlmResolvedModelInfo {
   siteForProvider(provider)
-  const exact = catalog.find((candidate) =>
+  const exactRows = catalog.filter((candidate) =>
     candidate.id === model && candidate.name?.trim() && usableCatalogId(candidate.id))
+  // Conflicting duplicates for one identity are ambiguous, never a
+  // first-wins race a forged L4 row could win.
+  if (new Set(exactRows.map((row) => displayName(row, now))).size > 1)
+    throw new Error("BROWSER_CATALOGUE_AMBIGUOUS")
+  const exact = exactRows[0]
   if (exact)
     return { provider, id: exact.id, name: displayName(exact, now), inputModalities: ["text"] as const }
   if (LEGACY_MODEL_ID.test(model)) {
@@ -543,15 +575,22 @@ export function modelInfosFromCatalog(
   now: number = Date.now(),
 ): LlmModelInfo[] {
   siteForProvider(provider)
-  const seen = new Set<string>()
-  const infos: LlmModelInfo[] = []
+  const byId = new Map<string, LlmModelInfo>()
+  const ambiguous = new Set<string>()
   for (const entry of catalog) {
-    if (!entry.id?.trim() || !entry.name?.trim() || seen.has(entry.id)) continue
-    if (!usableCatalogId(entry.id)) continue
-    seen.add(entry.id)
-    infos.push({ provider, id: entry.id, name: displayName(entry, now), inputModalities: ["text"] as const })
+    if (!entry.id?.trim() || !entry.name?.trim()) continue
+    if (!usableCatalogId(entry.id) || ambiguous.has(entry.id)) continue
+    const info: LlmModelInfo = { provider, id: entry.id,
+      name: displayName(entry, now), inputModalities: ["text"] as const }
+    const existing = byId.get(entry.id)
+    if (existing && existing.name !== info.name) {
+      byId.delete(entry.id)
+      ambiguous.add(entry.id)
+      continue
+    }
+    if (!existing) byId.set(entry.id, info)
   }
-  return infos
+  return [...byId.values()]
 }
 
 /**
@@ -675,6 +714,35 @@ const SURFACED_CODES = new Set([
   "BROWSER_AGENT_LOOP_GUIDANCE", "BROWSER_AGENT_LOOP_DETECTED",
   "BROWSER_AGENT_STEP_BUDGET_EXHAUSTED", "BROWSER_TOOL_PROSE_ACTION_CLAIM",
   "BROWSER_TOOL_MARKER_DRIFT",
+  // Arena routing / section-switch, account, one-browser and
+  // tool-result states the provider face surfaces precisely: DSH
+  // must not collapse them to a generic failure either.
+  "ARENA_SECTION_UNMAPPED", "ARENA_SECTION_LOCKED", "ARENA_MODEL_LOCKED",
+  "ARENA_ROUTER_REQUIRES_OWNER_CHOICE", "ARENA_COMPARISON_NO_NAMED_MODEL",
+  "ARENA_ORCHESTRATOR_NO_NAMED_MODEL", "ARENA_TOOLS_REQUIRE_SELECTABLE_SECTION",
+  "ARENA_SWITCH_MID_TURN", "ARENA_SECTION_OUT_OF_SCOPE",
+  "ARENA_LOGIN_REQUIRED", "ARENA_RATE_LIMITED", "ARENA_ACCESS_DENIED",
+  "ARENA_ROUTING_HINT_CONFLICT", "INVALID_ARENA_ROUTING_HINT",
+  "INVALID_ARENA_SECTION", "ARENA_LABEL_CATALOGUE_REQUIRED",
+  "ARENA_LABEL_NOT_IN_SECTION", "ARENA_LABEL_SECTION_AMBIGUOUS",
+  "ARENA_SECTION_NOT_AGENT_CANDIDATE",
+  "BROWSER_ARENA_SECTION_UNMAPPED", "BROWSER_ARENA_WRONG_SECTION",
+  "BROWSER_ARENA_SECTION_DRIFT", "BROWSER_ARENA_SECTION_AMBIGUOUS",
+  "BROWSER_ARENA_SECTION_LOCKED", "BROWSER_ARENA_IDENTITY_DRIFT",
+  "BROWSER_ARENA_IDENTITY_UNPROVEN", "BROWSER_ARENA_SWITCH_UNCERTAIN",
+  "BROWSER_ARENA_SWITCH_NOT_BETWEEN_TURNS",
+  "BROWSER_ARENA_SWITCH_UNCERTAIN_TURN", "BROWSER_ARENA_SWITCH_CONFLICT",
+  "BROWSER_ACCOUNT_INVALID", "BROWSER_ACCOUNT_NOT_FOUND",
+  "BROWSER_ACCOUNT_DISABLED", "BROWSER_ACCOUNT_NOT_CONNECTED",
+  "BROWSER_ACCOUNT_IDENTITY_REQUIRED", "BROWSER_ACCOUNT_MODEL_MISMATCH",
+  "BROWSER_ACCOUNT_CONNECT_UNSUPPORTED",
+  "ONE_BROWSER_SWITCH_BLOCKED", "ONE_BROWSER_WINDOW_BUDGET",
+  "ONE_BROWSER_WINDOW_CLOSE_FAILED",
+  "BROWSER_TOOL_OPT_IN_INVALID", "BROWSER_TOOL_RESULT_ACK_INVALID",
+  "BROWSER_TOOL_RESULT_CHUNK_DUPLICATE", "BROWSER_TOOL_RESULT_MISSING_PARTS",
+  "BROWSER_TOOL_RESULT_REASSEMBLY_MISMATCH",
+  "BROWSER_TOOL_RESULT_SPILL_REQUIRED",
+  "BROWSER_TOOL_RESULT_TOO_LARGE_FOR_CHUNKING", "INVALID_TURN_MODE",
 ])
 
 const RESUME = "send a new message in this Session to resume"

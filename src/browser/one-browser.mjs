@@ -421,7 +421,7 @@ export function planAccountSwitch({ current = null, target, activity = {},
   const to = normalizeWindowAccount(target)
   if (!["chat", "discover-models", "connect", "sign-in"].includes(purpose))
     throw fail("ONE_BROWSER_SWITCH_INVALID", "unknown switch purpose")
-  if (!to.enabled && purpose !== "connect")
+  if (!to.enabled && purpose !== "connect" && purpose !== "sign-in")
     return Object.freeze({ action: "refuse", code: "ONE_BROWSER_ACCOUNT_DISABLED",
       detail: `${to.label} is disabled on ${to.siteLabel}; enable it before switching to it`,
       from: null, to })

@@ -4,8 +4,10 @@
 // provider functions; this build entry mirrors it for TS consumers.
 // Keep this TypeScript build entry as a thin compatibility surface; do not
 // duplicate provider state. The runtime it re-exports carries the shared
-// host contract: scoped ui2- model ids (legacy migrated once with
-// verifiable scope), capability-honest name suffixes with tool_call
+// host contract: scoped ui2- model ids on the legacy site entries
+// (legacy migrated once with verifiable scope; account-bound entries
+// from accountSitePlugins advertise ui3- ids on their account
+// route), capability-honest name suffixes with tool_call
 // downgrade after >=2 marker failures, F11 sentinel headers for invalid
 // session/agent identity, stall form notification with checkpoint id,
 // and fail-closed auxiliary kinds (compaction is host-local, never a

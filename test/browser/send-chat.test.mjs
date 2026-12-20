@@ -6,7 +6,7 @@ import { BrowserRuntime } from "../../src/browser/runtime.mjs"
 // Minimal stateful page mock: enough locator surface for sendChat/selectModel
 // without a real browser. No website traffic.
 const SELECTORS = { composer: "#c", send: "#s", newChat: "#n", assistant: ".a", busy: "#busy", done: ".done", error: ".err" }
-function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill = false, clearOnSend = false, errorUntilMs = 0, busyUntilMs = 0, duplicateUntilMs = 0, sendEnableDelayMs = 0, challengeBeforeSend = false, challengeUntilMs = 0, challengeClearAfterMs = 0, initialComposer = "", sendClickError = null, enterSubmits = false } = {}) {
+function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill = false, clearOnSend = false, errorUntilMs = 0, busyUntilMs = 0, duplicateUntilMs = 0, sendEnableDelayMs = 0, challengeBeforeSend = false, challengeUntilMs = 0, challengeClearAfterMs = 0, initialComposer = "", sendClickError = null, enterSubmits = false, focusFails = false } = {}) {
   const startedAt = Date.now()
   const state = { composerValue: initialComposer, answers: [], sent: 0, submitted: 0, filledAt: 0, sentAt: 0, enterPresses: 0 }
   const control = (extra = {}) => {
@@ -16,10 +16,12 @@ function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill
       isEditable: async () => true,
       isEnabled: async () => true,
       click: async () => {},
-      focus: async () => {},
+      focus: async () => { if (focusFails) throw new Error("focus refused") },
       getAttribute: async () => null,
       innerText: async () => "",
-      evaluate: async (fn) => fn({ isContentEditable: false, value: state.composerValue, innerText: state.composerValue }),
+      evaluate: async (fn) => fn.toString().includes("activeElement")
+        ? !focusFails
+        : fn({ isContentEditable: false, value: state.composerValue, innerText: state.composerValue }),
       evaluateAll: async (fn) => fn([]),
       ...extra
     }
@@ -70,7 +72,8 @@ function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill
         isEnabled: async () => !sendEnableDelayMs || (state.filledAt && Date.now() - state.filledAt >= sendEnableDelayMs),
         click: async (options) => {
           if (options?.trial) return
-          if (sendClickError) throw new Error(sendClickError)
+          if (sendClickError) throw sendClickError instanceof Error
+            ? sendClickError : new Error(sendClickError)
           state.sent++; state.sentAt = Date.now(); if (clearOnSend) state.composerValue = ""; state.answers.push(answer)
         }
       })
@@ -120,13 +123,50 @@ test("sendChat Enter-recovers only a proven not-dispatched click, exactly once",
   // count unchanged, no challenge/error, Send enabled, trial click
   // clean) proves not-dispatched. Enter is the first delivered
   // submit and dispatches exactly once.
-  const { page, state } = mockPage({ sendClickError: "BROWSER_UI_TIMEOUT: send-click", enterSubmits: true })
+  const timeout = new Error("locator.click: Timeout 5000ms exceeded.\nCall log:\n  - attempting click action\n  - waiting for element to be visible, enabled and stable")
+  timeout.name = "TimeoutError"
+  const { page, state } = mockPage({ sendClickError: timeout, enterSubmits: true })
   const text = await sendChat(page, site, SELECTORS, {
     prompt: "hello", timeoutMs: 10_000, onSubmit: () => { state.submitted++ }
   })
   expect(text).toBe("OK")
   expect(state.enterPresses).toBe(1)
   expect(state.sent).toBe(1)
+})
+
+test("sendChat never Enter-recovers a click timeout after the click performed", async () => {
+  // Playwright's click timeout also covers waiting for scheduled
+  // navigations AFTER the click action completes. That timeout does
+  // not prove non-delivery: the exact draft may still be showing
+  // while the submitted turn is queued, and Enter would submit a
+  // second identical turn.
+  const timeout = new Error("locator.click: Timeout 5000ms exceeded.\nCall log:\n  - attempting click action\n  - performing click action\n  - click action done\n  - waiting for scheduled navigations to finish")
+  timeout.name = "TimeoutError"
+  const { page, state } = mockPage({ sendClickError: timeout, enterSubmits: true })
+  const error = await sendChat(page, site, SELECTORS, {
+    prompt: "hello", timeoutMs: 4000, onSubmit: () => { state.submitted++ }
+  }).then(() => null, (caught) => caught)
+  expect(error?.message).toContain("BROWSER_TURN_UNCERTAIN")
+  expect(error?.notDispatched).toBeUndefined()
+  expect(state.enterPresses).toBe(0)
+  expect(state.sent).toBe(0)
+})
+
+test("sendChat never Enter-recovers when composer focus cannot be proven", async () => {
+  // Enter goes to whatever holds focus. If focusing the composer
+  // fails (modal, remount, user clicked elsewhere), pressing Enter
+  // could activate a foreign control instead of submitting.
+  const timeout = new Error("locator.click: Timeout 5000ms exceeded.\nCall log:\n  - attempting click action\n  - waiting for element to be visible, enabled and stable")
+  timeout.name = "TimeoutError"
+  const { page, state } = mockPage({
+    sendClickError: timeout, enterSubmits: true, focusFails: true
+  })
+  const error = await sendChat(page, site, SELECTORS, {
+    prompt: "hello", timeoutMs: 4000, onSubmit: () => { state.submitted++ }
+  }).then(() => null, (caught) => caught)
+  expect(error?.message).toContain("BROWSER_TURN_UNCERTAIN")
+  expect(state.enterPresses).toBe(0)
+  expect(state.sent).toBe(0)
 })
 
 test("sendChat never fills over a foreign draft; exact expected draft may be replaced", async () => {

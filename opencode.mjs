@@ -1,17 +1,12 @@
-// OpenCode 1.x / Magpie: seven provider functions. OpenCode 2.x loads
-// this "./server" entrypoint (verified on 2.6.4, not exports["."]) and
-// requires the default {id, setup}; V1 hosts read the named functions
-// and ignore the default. Both faces share one implementation, one
-// scoped model identity (ui2-…, legacy migrated once with verifiable
-// scope) and one capability-honesty projection (index.mjs
-// projectModelRecords): untested models say so in their name, the
-// tool marker is claimed only on L4 evidence, and tool_call downgrades
-// after >=2 consecutive marker failures. Invalid session/agent
-// identity fails closed via F11 sentinel headers on both faces, stall
-// errors surface a human-needed form with the checkpoint id, and
-// auxiliary kinds (compaction included) never become website turns.
+// OpenCode 1.x / Magpie V1 face: exactly seven named provider
+// functions and NO default export. Magpie's loader treats a default
+// {id, server} (or {id, setup}) object as the single plugin and
+// ignores named exports, which hid all seven providers live
+// ("no plugin signs in to arena", Magpie 0.1.6914). OpenCode 2.x
+// loads exports["./server"] (opencode2.mjs) for its default
+// {id, setup}; Magpie tries ./server first, finds no V1 plugin
+// there, then loads this main/root entry and calls all seven.
 export {
   InfinallAuthPlugin, ArenaAuthPlugin, G4FPlugin, AskAIPlugin,
   DuckAIPlugin, GemmaPlugin, T3ChatPlugin
 } from "./index.mjs"
-export { default } from "./opencode2.mjs"

@@ -254,13 +254,34 @@ export function preflightError(verdict) {
 
 // Run preflight through an injected read-only probe. A probe that
 // throws (wedged page, detached frame) is unknown health and fails
-// closed; only a host abort propagates as an abort.
-export async function runPreflight({ probe, expectation, signal } = {}) {
+// closed; only a host abort propagates as an abort. The probe wait
+// itself is bounded and abort-interruptible: a page evaluate that
+// never settles must not stall the turn (and every queued turn
+// behind it) forever — expiry is the same unknown-health verdict,
+// dispatched nothing, resumable by an explicit retry.
+export const PREFLIGHT_PROBE_TIMEOUT_MS = 30_000
+export async function runPreflight({ probe, expectation, signal, timeoutMs = PREFLIGHT_PROBE_TIMEOUT_MS } = {}) {
   if (typeof probe !== "function") throw new Error("BROWSER_PREFLIGHT_INVALID: a read-only probe function is required")
   signal?.throwIfAborted()
+  const boundMs = Number.isFinite(timeoutMs)
+    ? Math.min(120_000, Math.max(1, timeoutMs)) : PREFLIGHT_PROBE_TIMEOUT_MS
   let observation
-  try { observation = await probe() }
-  catch (error) {
+  try {
+    observation = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("preflight probe bound expired")), boundMs)
+      timer.unref?.()
+      const onAbort = () => {
+        clearTimeout(timer)
+        reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+      }
+      signal?.addEventListener?.("abort", onAbort, { once: true })
+      // Abandoned probe promises keep handlers: a late settle after
+      // the bound/abort is never an unhandled rejection.
+      Promise.resolve().then(probe).then(
+        (value) => { clearTimeout(timer); signal?.removeEventListener?.("abort", onAbort); resolve(value) },
+        (error) => { clearTimeout(timer); signal?.removeEventListener?.("abort", onAbort); reject(error) })
+    })
+  } catch (error) {
     if (signal?.aborted) throw signal.reason ?? error
     return assessPreflight({}, expectation)
   }

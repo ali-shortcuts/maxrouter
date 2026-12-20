@@ -4,7 +4,7 @@
 
 Work on branch `muse/seven-site-agent-completion`; version bumped to **0.2** for delivery (owner-authorized 2026-12-19). No site was promoted: five maps remain incomplete (G4F, AskAI, T3, Infinall, Arena) and all seven `liveChatVerified` flags remain false.
 
-**Final counts (2026-12-20, post-0.2 integration):** build and typecheck pass; `npm test`: **1348 passed, 3 skipped, 0 failed** (1351 tests, 92044 expects, 92 files); `npm pack --dry-run` produced `maxrouter-0.2.0.tgz` (91 files); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
+**Final counts (2026-12-20, post-0.2 integration):** build and typecheck pass; `npm test`: **1348 passed, 3 skipped, 0 failed** (1351 tests, 92044 expects, 92 files); `npm pack --dry-run` listed 91 files for the v0.2 tarball (attached to the release as `maxrouter-0.2.tgz`); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
 (Known lane count: the suite grew from 466 to 531 passing tests with 3 skipped at the lane-2B checkpoint; exact final totals for the whole round are on the line above.)
 
 - **Rename:** package/display/binaries/routes/MCP tools/tool-call marker renamed to MaxRouter with legacy aliases and dual-read config/profile migration, covered by `test/rename-maxrouter.test.mjs`. An npm registry lookup for `maxrouter` returned HTTP 404 on 2026-12-19 (unclaimed at check time); the package is **not published** and the name is not reserved. The GitHub repository rename is pending, so `github:ali-shortcuts/maxrouter` does not resolve yet.
@@ -68,7 +68,7 @@ Chromium fixtures); neither layer is live-site acceptance.
 
 ## Scope
 
-This test evidence was recorded in the repository checkout on the session's working branch. The major-version number is **6.0.1, unreleased test build**. The owner subsequently authorized finalizing/merging an installable test baseline, with live Magpie acceptance to follow. Merge is therefore no longer conditional on live acceptance for this test baseline. Source pushes, merge and an installable tarball do not establish live-site readiness or constitute npm publication; the incomplete site mappings below remain blockers to claiming seven working integrations.
+This test evidence was recorded in the repository checkout on the session's working branch. The major-version number is **6.0 (patch 1), unreleased test build**. The owner subsequently authorized finalizing/merging an installable test baseline, with live Magpie acceptance to follow. Merge is therefore no longer conditional on live acceptance for this test baseline. Source pushes, merge and an installable tarball do not establish live-site readiness or constitute npm publication; the incomplete site mappings below remain blockers to claiming seven working integrations.
 
 The unit suite intentionally changed with the architecture: tests for the deleted official/API-key adapters, direct web-protocol replay, email/password auth and manual cookie capture were retired with those implementations. They were not run unchanged and declared passing. Independent core utility tests were retained; new browser-specific regression coverage was added. See CHANGELOG.md and the repository diff for the migration.
 
@@ -81,7 +81,7 @@ The dated tables and intermediate checkpoints below are chronological snapshots,
 | `npm run typecheck` | passed | TypeScript surfaces build/typecheck |
 | `npm test` | **340 passed, 0 failed**, 29 test files | Unit, policy, host registration, confirmation security, profile path/config checks, retained core tests and unconditional CI security-audit regression |
 | `npm run test:browser` with installed test Chromium | **24 passed, 0 failed** | Real browser against synthetic UI fixtures; see below |
-| (removed in 6.1.0) `npm run benchmark` | legacy registry benchmark deleted with the direct-HTTP stack | Not website speed |
+| (removed in 6.1) `npm run benchmark` | legacy registry benchmark deleted with the direct-HTTP stack | Not website speed |
 | `node examples/smoke.mjs` | passed | Exactly seven providers, two `oauth` methods each, zero invented startup models; no browser launch |
 | `npm pack`, separate temporary installation, `scripts/package-smoke.mjs <consumer-dir>` | passed | All five declared import entry points, declarations, seven providers and offline doctor load from the installed tarball, not just the checkout |
 | `npm audit --audit-level=moderate` | 0 vulnerabilities reported, including dev dependencies | Registry audit result at execution time, not a complete security guarantee |
@@ -171,7 +171,7 @@ The sandbox has restricted outbound connectivity. These failures do **not** esta
 
 Use the per-site evidence, selector contract and **Done checklist** in [BROWSER-MAPPING.md](BROWSER-MAPPING.md) before marking a site live-verified. Tests passing is not permission to change that status automatically.
 
-## 6.0.1 setup regression
+## 6.0 (patch 1) setup regression
 
 The owner's Magpie screenshot showed `BROWSER_MAPPING_REQUIRED` before a browser opened. This was caused by `authorize()` requiring the chat map before launching the browser, not by a failed website login. Browser setup now opens without that map, but the helper clearly refuses successful confirmation when mapping is missing. Twelve unit cases (six sites, two methods each) verify browser-context access, navigation ordering, explicit warning, HTTP 409 confirmation, no catalogue, cancellation and cleanup. A further real-Chromium synthetic test covers opening the fixture with no mapping and no submission; its result must be recorded separately after execution. This change does not supply the missing live DOM maps.
 
@@ -179,7 +179,7 @@ The owner's Magpie screenshot showed `BROWSER_MAPPING_REQUIRED` before a browser
 
 The owner's first local Duck.ai inspection reached a visible textarea and buttons, but emitted randomized classes/dynamic IDs without enough action semantics. This is user-operated DOM evidence, not a verified selector map or successful chat. No default site selectors were inferred from that report.
 
-The follow-up inspector uses fixed, exact-match action hints, constrained ARIA states and structural paths, without exporting raw labels/IDs/classes/field values/chat content. It supports repeated snapshots and a standalone file usable in the owner's existing 6.0.1 source checkout. Local typecheck and **343 unit tests across 30 files** passed. New unit coverage checks redaction, non-fuzzy labels, 500-row cap and states. A new real-browser fixture test checks unique paths and no submission; its CI result is tracked on the follow-up PR, separately from live acceptance. These diagnostics still cannot prove assistant or generation-completion selectors.
+The follow-up inspector uses fixed, exact-match action hints, constrained ARIA states and structural paths, without exporting raw labels/IDs/classes/field values/chat content. It supports repeated snapshots and a standalone file usable in the owner's existing 6.0 (patch 1) source checkout. Local typecheck and **343 unit tests across 30 files** passed. New unit coverage checks redaction, non-fuzzy labels, 500-row cap and states. A new real-browser fixture test checks unique paths and no submission; its CI result is tracked on the follow-up PR, separately from live acceptance. These diagnostics still cannot prove assistant or generation-completion selectors.
 
 ## Focus-sensitive inspection follow-up
 
@@ -491,4 +491,4 @@ The host-to-runtime Chromium test verifies one import before fixed-site navigati
 
 A mutation regression reproduced a public API defect: `refreshLane()` returned the same model objects held in the last-good cache, while `getModels()` and `snapshot()` also exposed those cached objects. Editing an ID or nested metadata through any returned value could silently corrupt later catalogue reads and stale fallback. The registry now copies model records and their metadata both when caching and when returning results. A follow-up regression also covers prototype-named lane IDs: inherited names such as `toString` are not treated as sources, while an own `__proto__` lane survives `snapshot()` as an ordinary enumerable data key without changing the result's prototype. Error timestamps use the injected clock for deterministic tests.
 
-Latest local validation (6.1.0 deficiency pass, 2026-12-13): `npm test` passed **324 tests / 34 files / 2141 assertions (18 legacy test files deleted with the direct-HTTP stack)** and `npm run typecheck` passed. The intercepted Chromium suite was rerun here and passed **147 tests / 0 failures** against local fixtures. `npm audit` could not reach its endpoint from this environment, so no fresh audit result is claimed. No provider website, account session, Google login, cookie import or live chat was exercised; live acceptance and incomplete site maps remain unchanged.
+Latest local validation (6.1 deficiency pass, 2026-12-13): `npm test` passed **324 tests / 34 files / 2141 assertions (18 legacy test files deleted with the direct-HTTP stack)** and `npm run typecheck` passed. The intercepted Chromium suite was rerun here and passed **147 tests / 0 failures** against local fixtures. `npm audit` could not reach its endpoint from this environment, so no fresh audit result is claimed. No provider website, account session, Google login, cookie import or live chat was exercised; live acceptance and incomplete site maps remain unchanged.

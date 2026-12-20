@@ -70,7 +70,7 @@
 //   across a stall/resume or a throwing announcer.
 import { createHash, randomUUID } from "node:crypto"
 import { classifyArenaPickerLabel } from "./sites.mjs"
-import { createModelIdentity, modelScopeKey } from "./model-identity.mjs"
+import { canonicalModelLabelKey, createModelIdentity, isPlaceholderModelLabel, modelScopeKey } from "./model-identity.mjs"
 
 const digest = (text) => createHash("sha256").update(text).digest("hex")
 const freeze = (value) => Object.freeze(value)
@@ -124,7 +124,8 @@ export const ARENA_SWITCH_CODES = freeze([
   "BROWSER_ARENA_IDENTITY_UNPROVEN", "BROWSER_ARENA_IDENTITY_DRIFT",
   "BROWSER_ARENA_OBSERVATION_INVALID", "BROWSER_ARENA_DRIVER_INVALID",
   "BROWSER_ARENA_SNAPSHOT_INVALID", "BROWSER_CAPTCHA_REQUIRED",
-  "BROWSER_RATE_LIMITED", "BROWSER_LOGIN_REQUIRED"
+  "BROWSER_RATE_LIMITED", "BROWSER_LOGIN_REQUIRED",
+  "BROWSER_ACCESS_DENIED", "BROWSER_SITE_ERROR"
 ])
 
 export function switchError(code, detail, extra = {}) {
@@ -172,8 +173,9 @@ function labelField(value, label, { nullable = true } = {}) {
     if (nullable) return null
     throw invalidObs(`${label} is required`)
   }
-  if (typeof value !== "string" || !value.trim() || value.trim().length > 256)
-    throw invalidObs(`${label} must be a bounded non-empty label`)
+  if (typeof value !== "string" || !value.trim() || value.trim().length > 256
+      || /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(value))
+    throw invalidObs(`${label} must be a bounded non-empty label without control or bidi-spoof characters`)
   return value.trim()
 }
 
@@ -249,10 +251,15 @@ export function validateArenaPicker(raw) {
   const totalCount = raw.totalCount === undefined ? null : raw.totalCount
   if (totalCount !== null && (!Number.isInteger(totalCount) || totalCount < 0))
     throw invalidObs("picker.totalCount must be a non-negative integer or null")
+  const virtualized = boolField(raw, "virtualized", "picker")
   return freeze({
     open: boolField(raw, "open", "picker"),
-    virtualized: boolField(raw, "virtualized", "picker"),
-    complete: boolField(raw, "complete", "picker"),
+    virtualized,
+    // A non-virtualized menu read is the whole menu unless the
+    // driver explicitly reports it incomplete; a virtualized
+    // window is complete only when the driver proves it.
+    complete: raw.complete === undefined ? !virtualized
+      : boolField(raw, "complete", "picker"),
     totalCount,
     rows: freeze(raw.rows.map((row, index) => {
       if (!isObject(row)) throw invalidObs(`picker.rows[${index}] must be an object`)
@@ -284,9 +291,16 @@ export function classifyArenaStop(observation) {
   if (obs.rateLimited || obs.httpStatus === 429)
     return freeze({ kind: "rate-limited", code: "BROWSER_RATE_LIMITED",
       action: "stop" })
-  if (obs.loginRequired || obs.accountState === "guest")
+  if (obs.loginRequired || obs.accountState === "guest"
+      || obs.httpStatus === 401)
     return freeze({ kind: "login-required", code: "BROWSER_LOGIN_REQUIRED",
       action: "manual-relogin" })
+  if (obs.httpStatus === 403)
+    return freeze({ kind: "access-denied", code: "BROWSER_ACCESS_DENIED",
+      action: "stop" })
+  if (obs.httpStatus !== null && obs.httpStatus >= 400)
+    return freeze({ kind: "site-error", code: "BROWSER_SITE_ERROR",
+      action: "stop" })
   if (obs.locked)
     return freeze({ kind: "locked", code: "BROWSER_ARENA_SECTION_LOCKED",
       action: "stop" })
@@ -306,14 +320,35 @@ export function evaluateArenaSection(expectedValue, rawObservation) {
   if (stop) reasons.push(`stop:${stop.kind}`)
   const active = obs.candidates.filter((c) => c.active)
   if (active.length > 1) reasons.push("multiple active section controls")
+  if (active.length === 0)
+    reasons.push("no active section control proves the observed section")
   if (active.length === 1 && obs.section && active[0].section !== obs.section)
     reasons.push("active control disagrees with observed section")
+  if (active.length === 1 && active[0].locked)
+    reasons.push("active section control is locked")
   if (!obs.section) reasons.push("active section unproven")
   else if (obs.section !== expected.id)
     reasons.push(`wrong section: observed ${obs.section}, expected ${expected.id}`)
-  const controls = obs.candidates.filter((c) => c.section === expected.id)
-  if (controls.length > 1)
-    reasons.push(`duplicate controls for section ${expected.id}`)
+  // Duplicate controls anywhere in the section menu are layout
+  // drift, and a control whose visible label names a different
+  // section contradicts its claimed section: both are ambiguity,
+  // never a coin flip.
+  const perSection = new Map()
+  for (const candidate of obs.candidates) {
+    perSection.set(candidate.section,
+      (perSection.get(candidate.section) ?? 0) + 1)
+    const labelled = trySection(candidate.label)
+      ?? ARENA_SECTIONS.find((section) =>
+        canonicalModelLabelKey(section.name)
+          === canonicalModelLabelKey(candidate.label)) ?? null
+    if (labelled && labelled.id !== candidate.section)
+      reasons.push(`duplicate or mislabelled control: label `
+        + `${JSON.stringify(candidate.label)} names ${labelled.id}, `
+        + `not ${candidate.section}`)
+  }
+  for (const [sectionId, count] of perSection)
+    if (count > 1)
+      reasons.push(`duplicate controls for section ${sectionId}`)
   return freeze({
     ok: reasons.length === 0,
     expected: expected.id,
@@ -329,6 +364,18 @@ export function evaluateArenaSection(expectedValue, rawObservation) {
 // model identity already scopes by mode/modality; account state is
 // folded into scopeKey so a guest observation can never alias a
 // signed-in one. Labels stay in memory only; snapshots carry hashes.
+function cleanIdentityLabel(value, { nullable = false } = {}) {
+  let clean
+  try { clean = labelField(value, "identity.label", { nullable }) }
+  catch {
+    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      "selected model label is malformed; attribution unproven")
+  }
+  if (clean !== null && isPlaceholderModelLabel(clean))
+    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      "selected model attribution is a placeholder, not a picker label")
+  return clean
+}
 export function arenaSectionIdentity(sectionValue, {
   label = null, slots = null, accountState = "unknown"
 } = {}) {
@@ -346,7 +393,7 @@ export function arenaSectionIdentity(sectionValue, {
     // Orchestrator-chosen: a visible label, if any, is never a named
     // backend model and never becomes a model identity.
     return freeze({ ...base, kind: "orchestrator", orchestratorChosen: true,
-      label: label ? labelField(label, "identity.label") : null,
+      label: label ? cleanIdentityLabel(label) : null,
       modelIdentityId: null, slots: null,
       scopeKey: `arena-scope-${digest(JSON.stringify(
         ["arena", section.id, accountState, "orchestrator"])).slice(0, 32)}` })
@@ -360,11 +407,7 @@ export function arenaSectionIdentity(sectionValue, {
     const slotIdentities = freeze([...slots]
       .sort((a, b) => a.slot.localeCompare(b.slot))
       .map((slot) => {
-        const slotLabel = labelField(slot.label, "identity.slot.label",
-          { nullable: false })
-        if (slotLabel.toLowerCase() === "unknown")
-          throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
-            `${slot.slot} model attribution is unknown`)
+        const slotLabel = cleanIdentityLabel(slot.label)
         const classified = classifyArenaPickerLabel(slotLabel)
         const identity = createModelIdentity({ site: "arena",
           mode: section.mode, modality: section.modality,
@@ -379,10 +422,7 @@ export function arenaSectionIdentity(sectionValue, {
         ["arena", section.id, accountState,
           slotIdentities.map((s) => s.modelIdentityId)])).slice(0, 32)}` })
   }
-  const cleanLabel = labelField(label, "identity.label", { nullable: false })
-  if (cleanLabel.toLowerCase() === "unknown")
-    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
-      "selected model attribution is unknown")
+  const cleanLabel = cleanIdentityLabel(label)
   const classified = classifyArenaPickerLabel(cleanLabel)
   const identity = createModelIdentity({ site: "arena", mode: section.mode,
     modality: section.modality, provider: "", value: cleanLabel,
@@ -408,18 +448,31 @@ export function resolveArenaPickerIdentity(sectionValue, rawPicker, {
     throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
       `${section.name} identity does not come from a single picker`)
   const picker = validateArenaPicker(rawPicker)
-  if (picker.virtualized && !picker.complete)
+  if (!picker.open)
     throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
-      "virtualized picker not collected to completeness; selected identity unproven")
-  if (picker.totalCount !== null && picker.rows.length < picker.totalCount)
+      "picker is not open; stale rows prove no selected identity")
+  if (!picker.complete)
     throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
-      "picker rows are fewer than the proven total; identity unproven")
-  const byLabel = new Map()
+      "picker not collected to completeness; selected identity unproven")
+  if (picker.totalCount !== null && picker.rows.length !== picker.totalCount)
+    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      "picker rows do not match the proven total; identity unproven")
+  if (picker.rows.some((row) => isPlaceholderModelLabel(row.label)))
+    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      "picker carries placeholder rows; catalogue evidence is malformed")
+  const byLabel = new Map(), byKey = new Map()
   for (const row of picker.rows) {
-    if (byLabel.has(row.label))
+    const key = canonicalModelLabelKey(row.label)
+    if (byLabel.has(key))
       throw switchError("BROWSER_ARENA_SECTION_AMBIGUOUS",
         `duplicate picker label ${JSON.stringify(row.label)}; identity ambiguous`)
-    byLabel.set(row.label, row)
+    byLabel.set(key, row)
+    if (row.rowKey !== null) {
+      if (byKey.has(row.rowKey))
+        throw switchError("BROWSER_ARENA_SECTION_AMBIGUOUS",
+          "duplicate picker row key; identity ambiguous")
+      byKey.set(row.rowKey, row)
+    }
   }
   const selected = picker.rows.filter((row) => row.selected)
   if (selected.length !== 1)
@@ -444,35 +497,63 @@ export async function collectArenaPicker(driver, initialPicker, {
   maxWindows = 16
 } = {}) {
   let picker = validateArenaPicker(initialPicker)
+  if (!picker.open)
+    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      "picker is not open; stale rows prove no selected identity")
   if (!picker.virtualized || picker.complete) return picker
   if (!driver || typeof driver.scrollPicker !== "function")
     throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
       "virtualized picker but the driver cannot scroll it; identity unproven")
-  const bound = Math.min(Math.max(1, maxWindows), 64)
+  const bound = Number.isFinite(maxWindows)
+    ? Math.min(Math.max(1, Math.floor(maxWindows)), 64) : 1
   const byKey = new Map(), byLabel = new Map(), seenWindows = new Set()
+  let provenTotal = picker.totalCount
   const absorb = (window) => {
+    if (!window.open)
+      throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+        "picker closed during collection; identity unproven")
+    if (!window.virtualized)
+      throw switchError("BROWSER_ARENA_IDENTITY_DRIFT",
+        "picker stopped reporting virtualization during collection")
+    if (window.totalCount !== null) {
+      if (provenTotal !== null && window.totalCount !== provenTotal)
+        throw switchError("BROWSER_ARENA_IDENTITY_DRIFT",
+          "picker total changed during collection; catalogue scope drifted")
+      provenTotal = window.totalCount
+    }
     const signature = digest(JSON.stringify(window.rows.map(
       (r) => [r.rowKey, r.label, r.selected, r.disabled, r.locked])))
     if (seenWindows.has(signature)) return false
     seenWindows.add(signature)
+    const windowKeys = new Set(), windowLabels = new Set()
     for (const row of window.rows) {
-      const key = row.rowKey ?? `label:${row.label}`
+      if (isPlaceholderModelLabel(row.label))
+        throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+          "picker carries placeholder rows; catalogue evidence is malformed")
+      const key = row.rowKey ?? `label:${canonicalModelLabelKey(row.label)}`
+      const labelKey = canonicalModelLabelKey(row.label)
+      if (windowKeys.has(key) || windowLabels.has(labelKey))
+        throw switchError("BROWSER_ARENA_SECTION_AMBIGUOUS",
+          `duplicate picker label ${JSON.stringify(row.label)} within one window`)
+      windowKeys.add(key); windowLabels.add(labelKey)
       const prior = byKey.get(key)
       if (prior && JSON.stringify(prior) !== JSON.stringify(row))
         throw switchError("BROWSER_ARENA_IDENTITY_DRIFT",
           "a picker row changed identity or state between windows")
-      const labelOwner = byLabel.get(row.label)
+      const labelOwner = byLabel.get(labelKey)
       if (labelOwner && labelOwner !== key)
         throw switchError("BROWSER_ARENA_SECTION_AMBIGUOUS",
           `duplicate picker label ${JSON.stringify(row.label)} across windows`)
-      byKey.set(key, row); byLabel.set(row.label, key)
+      byKey.set(key, row); byLabel.set(labelKey, key)
     }
+    if (provenTotal !== null && byKey.size > provenTotal)
+      throw switchError("BROWSER_ARENA_IDENTITY_DRIFT",
+        "picker rows exceed the proven total; catalogue scope drifted")
     return true
   }
   absorb(picker)
   for (let window = 0; window < bound; window++) {
-    const total = picker.totalCount
-    if (total !== null && byKey.size >= total) break
+    if (provenTotal !== null && byKey.size >= provenTotal) break
     const next = await driver.scrollPicker()
     if (next === null || next === undefined) break
     picker = validateArenaPicker(next)
@@ -482,12 +563,12 @@ export async function collectArenaPicker(driver, initialPicker, {
   }
   const rows = [...byKey.values()]
   const complete = picker.complete
-    || (picker.totalCount !== null && rows.length >= picker.totalCount)
-  if (!complete)
+    || (provenTotal !== null && rows.length === provenTotal)
+  if (!complete || (provenTotal !== null && rows.length !== provenTotal))
     throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
       "virtualized picker could not be collected to completeness within the window bound")
-  return freeze({ open: picker.open, virtualized: true, complete: true,
-    totalCount: picker.totalCount ?? rows.length, rows: freeze(rows) })
+  return freeze({ open: true, virtualized: true, complete: true,
+    totalCount: provenTotal ?? rows.length, rows: freeze(rows) })
 }
 
 // ---- switcher ---------------------------------------------------------
@@ -499,7 +580,8 @@ const SNAPSHOT_KEYS = new Set([
 ])
 const DISPATCH_STATES = new Set(["not-dispatched", "dispatched", "uncertain"])
 const STOP_KINDS = new Set(["challenge", "rate-limited", "locked",
-  "login-required", "identity-unproven", "announce-failed", "unknown"])
+  "login-required", "identity-unproven", "announce-failed", "unknown",
+  "access-denied", "site-error"])
 const CHECKPOINT_PHASE_BY_STOP = {
   challenge: "paused-challenge", "login-required": "paused-login"
 }
@@ -507,6 +589,7 @@ const CHECKPOINT_PHASE_BY_STOP = {
 export class ArenaSectionSwitcher {
   #driver; #mapped; #fixture; #onEvent; #clock; #idgen; #maxVerifyReads
   #phase = "idle"; #current = null; #pending = null; #lastIdentity = null
+  #inFlight = false; #verified = false
 
   // sections: { [sectionId]: { mapped, evidenceSource } }. A section
   // is switchable only when mapped with signed-in owner-machine
@@ -521,14 +604,42 @@ export class ArenaSectionSwitcher {
         "driver must implement observe() and activateSection(sectionId); no selector fallback exists")
     if (onEvent !== null && typeof onEvent !== "function")
       throw switchError("BROWSER_ARENA_DRIVER_INVALID", "onEvent must be a function")
+    if (typeof clock !== "function" || typeof idgen !== "function"
+        || !Number.isFinite(maxVerifyReads))
+      throw switchError("BROWSER_ARENA_DRIVER_INVALID",
+        "clock and idgen must be functions and maxVerifyReads finite")
+    if (!isObject(sections))
+      throw switchError("BROWSER_ARENA_DRIVER_INVALID",
+        "sections evidence must be an object keyed by section")
     this.#driver = driver
     this.#fixture = fixture === true
     this.#onEvent = onEvent
     this.#clock = clock
     this.#idgen = idgen
-    this.#maxVerifyReads = Math.min(Math.max(1, maxVerifyReads), 10)
+    this.#maxVerifyReads = Math.min(Math.max(1, Math.floor(maxVerifyReads)), 10)
+    const knownKeys = new Set(ARENA_SECTIONS.flatMap(
+      (section) => [section.id, section.name]))
+    for (const key of Object.keys(sections))
+      if (!knownKeys.has(key))
+        throw switchError("BROWSER_ARENA_DRIVER_INVALID",
+          `unknown Arena section evidence key ${JSON.stringify(key)}`)
     this.#mapped = new Map(ARENA_SECTIONS.map((section) => {
-      const config = sections?.[section.id] ?? sections?.[section.name] ?? null
+      const byId = sections[section.id], byName = sections[section.name]
+      // Dual spellings must agree exactly; neither silently wins.
+      if (byId !== undefined && byName !== undefined
+          && JSON.stringify(byId) !== JSON.stringify(byName))
+        throw switchError("BROWSER_ARENA_DRIVER_INVALID",
+          `conflicting section evidence for ${section.id}`)
+      const config = byId ?? byName ?? null
+      if (config !== null && (!isObject(config)
+          || Object.keys(config).some((key) =>
+            !["mapped", "evidenceSource"].includes(key))
+          || (config.mapped !== undefined
+            && typeof config.mapped !== "boolean")
+          || (config.evidenceSource !== undefined
+            && typeof config.evidenceSource !== "string")))
+        throw switchError("BROWSER_ARENA_DRIVER_INVALID",
+          `section evidence for ${section.id} is malformed`)
       const evidenceOk = config?.evidenceSource === "signed-in-owner-machine"
         || (this.#fixture && config?.evidenceSource === "synthetic-fixture")
       return [section.id, config?.mapped === true && evidenceOk]
@@ -545,7 +656,7 @@ export class ArenaSectionSwitcher {
     const section = arenaSection(sectionValue)
     return !this.#fixture && section.agentCandidate
       && this.#mapped.get(section.id) && this.#current === section.id
-      && this.#phase === "completed"
+      && this.#phase === "completed" && this.#verified
   }
 
   snapshot() {
@@ -599,8 +710,16 @@ export class ArenaSectionSwitcher {
     if (!ARENA_SWITCH_PHASES.includes(body.phase)) throw bad("unknown phase")
     if (body.fixture !== (deps.fixture === true))
       throw bad("fixture snapshots never restore into production, or vice versa")
-    if (body.from !== null && !trySection(body.from)) throw bad("unknown from section")
-    if (body.to !== null && !trySection(body.to)) throw bad("unknown to section")
+    if (body.from !== null && !SECTION_BY_ID.has(body.from))
+      throw bad("from must be a canonical section id or null")
+    if (body.to !== null && !SECTION_BY_ID.has(body.to))
+      throw bad("to must be a canonical section id or null")
+    if (body.switchId !== null && (typeof body.switchId !== "string"
+        || !body.switchId || body.switchId.length > 128))
+      throw bad("switchId must be a bounded string or null")
+    if (!Number.isFinite(body.updatedAt) || body.updatedAt < 0)
+      throw bad("updatedAt must be a finite timestamp")
+    if (typeof body.fixture !== "boolean") throw bad("fixture must be boolean")
     if (body.turnSequence !== null
       && (!Number.isInteger(body.turnSequence) || body.turnSequence < 0))
       throw bad("turnSequence must be a non-negative integer or null")
@@ -614,12 +733,52 @@ export class ArenaSectionSwitcher {
       throw bad("identityScopeHash must be a SHA-256 hash or null")
     for (const flag of ["activationAttempted", "announced"])
       if (typeof body[flag] !== "boolean") throw bad(`${flag} must be boolean`)
-    if (body.phase !== "idle" && body.phase !== "completed"
-      && (!body.switchId || !body.from || !body.to || body.from === body.to))
+    const derivedCheckpoint = body.dispatchState === "uncertain"
+      ? "dispatched-uncertain"
+      : body.phase === "stalled"
+        ? CHECKPOINT_PHASE_BY_STOP[body.stopKind] ?? "failed-resumable"
+        : ["failed", "drifted"].includes(body.phase)
+          ? "failed-resumable" : "ready"
+    if (body.checkpointPhase !== derivedCheckpoint)
+      throw bad("checkpointPhase disagrees with the snapshot phase")
+    if (body.announced && !body.activationAttempted)
+      throw bad("a switch cannot be announced before activation")
+    if (body.activationAttempted && body.from !== null
+        && body.from === body.to)
+      throw bad("an already-there verification never activates a control")
+    if (body.phase === "idle" && (body.switchId !== null
+        || body.turnSequence !== null || body.activationAttempted
+        || body.announced || body.stopKind !== null
+        || body.dispatchState !== "not-dispatched" || body.from !== body.to))
+      throw bad("an idle snapshot carries no switch identity")
+    if (body.phase === "completed" && (!body.switchId || !body.from
+        || !body.to || body.stopKind !== null
+        || body.dispatchState !== "not-dispatched"
+        || (body.from === body.to
+          ? body.activationAttempted || body.announced
+          : !body.activationAttempted || !body.announced)))
+      throw bad("a completed snapshot must be an announced switch or an unannounced already-there verification")
+    if (["requested", "source-verified", "activating",
+        "target-verifying", "announcing"].includes(body.phase)
+        && (!body.switchId || !body.from || !body.to
+          || body.from === body.to))
       throw bad("a mid-switch snapshot needs switchId and distinct from/to")
+    if (["requested", "source-verified"].includes(body.phase)
+        && (body.activationAttempted || body.announced))
+      throw bad("a pre-activation snapshot cannot claim activation or announcement")
+    if (["activating", "target-verifying", "announcing"].includes(body.phase)
+        && !body.activationAttempted)
+      throw bad("a post-activation snapshot must record the attempt")
+    if (["activating", "target-verifying"].includes(body.phase)
+        && body.announced)
+      throw bad("announcement happens only in the announcing phase")
     const switcher = new ArenaSectionSwitcher(deps)
     switcher.#phase = body.phase
     switcher.#current = body.phase === "completed" ? body.to : body.from
+    // A restored snapshot proves nothing about the live page: the
+    // section may have drifted while the process was down, so
+    // dispatch eligibility stays off until resume/guard re-verifies.
+    switcher.#verified = false
     if (body.phase !== "idle") {
       switcher.#pending = {
         switchId: body.switchId, from: body.from, to: body.to,
@@ -649,7 +808,9 @@ export class ArenaSectionSwitcher {
     const stopKind = code === "BROWSER_CAPTCHA_REQUIRED" ? "challenge"
       : code === "BROWSER_RATE_LIMITED" ? "rate-limited"
       : code === "BROWSER_LOGIN_REQUIRED" ? "login-required"
-      : code === "BROWSER_ARENA_SECTION_LOCKED" ? "locked" : "unknown"
+      : code === "BROWSER_ARENA_SECTION_LOCKED" ? "locked"
+      : code === "BROWSER_ACCESS_DENIED" ? "access-denied"
+      : code === "BROWSER_SITE_ERROR" ? "site-error" : "unknown"
     return switchError(code,
       "the section driver stopped; nothing was resent or retried",
       { stopKind, snapshot: this.snapshot() })
@@ -658,6 +819,7 @@ export class ArenaSectionSwitcher {
     fixture: this.#fixture })) }
   #stall(stopKind, code, detail) {
     this.#phase = "stalled"
+    this.#verified = false
     if (this.#pending) this.#pending.stopKind = stopKind
     const snapshot = this.snapshot()
     this.#emit({ type: "arena-section-switch-stalled",
@@ -691,9 +853,27 @@ export class ArenaSectionSwitcher {
       `section switch stopped: ${stop.kind}; owner action ${stop.action}, no automatic retry`)
   }
 
+  // One operation at a time: a concurrent switch/resume/assert/
+  // guard would observe and mutate the same pending state mid-flight
+  // and corrupt the checkpoint (a second same-target call used to
+  // stall the switch the first call then completed).
+  async #exclusive(operation) {
+    if (this.#inFlight)
+      throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
+        "another Arena section operation is already in flight; nothing was clicked or dispatched",
+        { snapshot: this.snapshot() })
+    this.#inFlight = true
+    try { return await operation() }
+    finally { this.#inFlight = false }
+  }
+
   // Read-only current-section proof for callers (wrong-section and
   // drift detection without switching). Never activates anything.
   async assertSection(expectedValue) {
+    return this.#exclusive(() => this.#assertSection(expectedValue))
+  }
+  async #assertSection(expectedValue) {
+    this.#verified = false
     const expected = arenaSection(expectedValue)
     this.#requireMapped(expected)
     const obs = await this.#observe()
@@ -703,6 +883,7 @@ export class ArenaSectionSwitcher {
         `section assertion stopped: ${verdict.stop.kind}`)
       if (verdict.wrongSection && this.#current === expected.id) {
         this.#phase = "drifted"
+        this.#verified = false
         throw switchError("BROWSER_ARENA_SECTION_DRIFT",
           `section drifted from ${expected.id} to ${verdict.observed}; dispatch blocked, no corrective click attempted`,
           { snapshot: this.snapshot() })
@@ -719,6 +900,10 @@ export class ArenaSectionSwitcher {
   // identity must all hold for THIS section. Returns the scoped
   // identity; throws coded otherwise. This never sends anything.
   async guardDispatch(expectedValue) {
+    return this.#exclusive(() => this.#guardDispatch(expectedValue))
+  }
+  async #guardDispatch(expectedValue) {
+    this.#verified = false
     const expected = arenaSection(expectedValue)
     this.#requireMapped(expected)
     if (this.#fixture || !expected.agentCandidate)
@@ -736,6 +921,7 @@ export class ArenaSectionSwitcher {
     const identity = await this.#identityFromObservation(expected, obs)
     this.#current = expected.id
     this.#lastIdentity = identity
+    this.#verified = true
     return freeze({ section: expected.id, identity, dispatchEligible: true })
   }
 
@@ -770,7 +956,11 @@ export class ArenaSectionSwitcher {
     }
   }
 
-  async switchTo(targetValue, { expectedFrom = null, turnSequence = null } = {}) {
+  async switchTo(targetValue, options = {}) {
+    return this.#exclusive(() => this.#switchTo(targetValue, options))
+  }
+  async #switchTo(targetValue, { expectedFrom = null, turnSequence = null } = {}) {
+    this.#verified = false
     const target = arenaSection(targetValue)
     this.#requireMapped(target)
     if (turnSequence !== null
@@ -779,7 +969,7 @@ export class ArenaSectionSwitcher {
         "turnSequence must be a non-negative integer or null")
     if (this.#pending && ["requested", "source-verified", "activating",
       "target-verifying", "announcing", "stalled"].includes(this.#phase)) {
-      if (this.#pending.to === target.id) return this.resume({ turnSequence })
+      if (this.#pending.to === target.id) return this.#resume({ turnSequence })
       throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
         `a switch to ${this.#pending.to} is already ${this.#phase}; finish or abandon it explicitly first`,
         { snapshot: this.snapshot() })
@@ -793,6 +983,7 @@ export class ArenaSectionSwitcher {
     const source = arenaSection(obs.section)
     if (expectedFrom !== null && arenaSection(expectedFrom).id !== source.id) {
       this.#phase = "drifted"
+      this.#verified = false
       throw switchError("BROWSER_ARENA_SECTION_DRIFT",
         `expected to switch from ${arenaSection(expectedFrom).id} but observed ${source.id}; nothing was clicked`,
         { snapshot: this.snapshot() })
@@ -816,6 +1007,7 @@ export class ArenaSectionSwitcher {
       const identity = await this.#identityFromObservation(target, obs)
       this.#current = target.id
       this.#lastIdentity = identity
+      this.#verified = true
       this.#phase = "completed"
       this.#pending = { switchId: this.#idgen(), from: target.id,
         to: target.id, turnSequence, dispatchState: "not-dispatched",
@@ -836,12 +1028,45 @@ export class ArenaSectionSwitcher {
     return this.#drive(obs)
   }
 
-  async resume({ turnSequence = null, explicitRetryActivation = false } = {}) {
-    if (this.#phase === "completed")
+  async resume(options = {}) {
+    return this.#exclusive(() => this.#resume(options))
+  }
+  async #resume({ turnSequence = null, explicitRetryActivation = false } = {}) {
+    if (this.#phase === "completed") {
+      // Completed is a claim about a past observation, not the live
+      // page: re-verify section and identity before reporting the
+      // switch as current (a restored snapshot, or a page that
+      // drifted after completion, must not dispatch on stale proof).
+      // Verification only: never a click, never a re-announce.
+      this.#verified = false
+      const target = arenaSection(this.#pending?.to ?? this.#current)
+      this.#requireMapped(target)
+      const obs = await this.#observe()
+      this.#stopIfPresent(obs)
+      const verdict = evaluateArenaSection(target.id, obs)
+      if (!verdict.ok) {
+        if (verdict.wrongSection) {
+          this.#phase = "drifted"
+          this.#verified = false
+          throw switchError("BROWSER_ARENA_SECTION_DRIFT",
+            `section drifted from ${target.id} to ${verdict.observed}; dispatch blocked, no corrective click attempted`,
+            { snapshot: this.snapshot() })
+        }
+        throw switchError(verdict.ambiguous
+          ? "BROWSER_ARENA_SECTION_AMBIGUOUS" : "BROWSER_ARENA_WRONG_SECTION",
+          verdict.reasons.join("; "), { snapshot: this.snapshot() })
+      }
+      this.#requireBetweenTurns(obs)
+      const identity = await this.#identityFromObservation(target, obs)
+      this.#current = target.id
+      this.#lastIdentity = identity
+      this.#verified = true
       return freeze({ switched: this.#pending?.from !== this.#pending?.to,
         alreadyThere: this.#pending?.from === this.#pending?.to,
-        section: this.#current, identity: this.#lastIdentity,
+        section: this.#current, identity,
         snapshot: this.snapshot() })
+    }
+    this.#verified = false
     if (!this.#pending || this.#phase === "idle")
       throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
         "no mid-switch state to resume", { snapshot: this.snapshot() })
@@ -877,9 +1102,14 @@ export class ArenaSectionSwitcher {
   // Explicit abandonment of a stalled/failed switch. Clears pending
   // state only; it clicks nothing and resends nothing.
   abandon() {
+    if (this.#inFlight)
+      throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
+        "a section operation is in flight; abandonment cannot race it",
+        { snapshot: this.snapshot() })
     if (this.#phase === "completed") return this.snapshot()
     this.#pending = null
     this.#phase = "idle"
+    this.#verified = false
     return this.snapshot()
   }
 
@@ -887,12 +1117,42 @@ export class ArenaSectionSwitcher {
     const pending = this.#pending
     const target = arenaSection(pending.to)
     let obs = firstObservation
+    if (pending.from === pending.to) {
+      // Verification-only pending (an already-there check that
+      // stalled): prove the section and identity, but never click
+      // the active control and never announce a switch that did
+      // not happen.
+      const verdict = evaluateArenaSection(target.id, obs)
+      if (!verdict.ok) {
+        if (verdict.wrongSection) {
+          this.#phase = "drifted"
+          this.#verified = false
+          this.#verified = false
+          throw switchError("BROWSER_ARENA_SECTION_DRIFT",
+            `section drifted from ${target.id} to ${verdict.observed}; dispatch blocked, no corrective click attempted`,
+            { snapshot: this.snapshot() })
+        }
+        throw switchError(verdict.ambiguous
+          ? "BROWSER_ARENA_SECTION_AMBIGUOUS" : "BROWSER_ARENA_WRONG_SECTION",
+          verdict.reasons.join("; "), { snapshot: this.snapshot() })
+      }
+      this.#requireBetweenTurns(obs)
+      const identity = await this.#identityFromObservation(target, obs)
+      this.#current = target.id
+      this.#lastIdentity = identity
+      this.#verified = true
+      this.#phase = "completed"
+      pending.stopKind = null
+      return freeze({ switched: false, alreadyThere: true,
+        section: target.id, identity, snapshot: this.snapshot() })
+    }
     if (!pending.activationAttempted) {
       // Source proof immediately before the one activation click.
       const verdict = evaluateArenaSection(pending.from, obs)
       if (!verdict.ok) {
         if (verdict.wrongSection) {
           this.#phase = "drifted"
+          this.#verified = false
           throw switchError("BROWSER_ARENA_SECTION_DRIFT",
             `section drifted to ${verdict.observed} before activation; nothing was clicked`,
             { snapshot: this.snapshot() })
@@ -932,12 +1192,14 @@ export class ArenaSectionSwitcher {
       if (obs.section === target.id) break
       if (obs.section && obs.section !== pending.from) {
         this.#phase = "drifted"
+        this.#verified = false
         throw switchError("BROWSER_ARENA_SECTION_DRIFT",
           `switch landed in ${obs.section}, not ${target.id}; no corrective click attempted`,
           { snapshot: this.snapshot() })
       }
       if (read === this.#maxVerifyReads - 1) {
         this.#phase = "failed"
+        this.#verified = false
         throw switchError("BROWSER_ARENA_WRONG_SECTION",
           `activation did not take: still in ${pending.from} after ${this.#maxVerifyReads} reads; not re-clicked automatically`,
           { snapshot: this.snapshot() })
@@ -978,6 +1240,7 @@ export class ArenaSectionSwitcher {
       }
     }
     this.#phase = "completed"
+    this.#verified = true
     pending.stopKind = null
     return freeze({ switched: true, alreadyThere: false,
       section: target.id, identity, snapshot: this.snapshot() })

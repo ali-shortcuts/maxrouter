@@ -11,12 +11,41 @@ fails precisely.
 > Status: the doctor/status readiness projection, host/MCP naming and
 > the management copy in this guide are implemented
 > (`src/doctor.mjs`: `accountReadiness`, `accountsReadiness`,
-> `hostAccountNaming`, `accountManagementCopy`). Wiring the account
-> registry into every host surface is integration work; until a host
+> `hostAccountNaming`, `accountManagementCopy`). The registry is now
+> wired into the MCP/harness surface (`src/browser/host-accounts.mjs`,
+> `src/browser/harness.mjs`, `src/browser/mcp.mjs`): the MCP entry
+> migrates the legacy connections map into the registry in place at
+> startup, every site-scoped tool takes the optional `account`
+> selector (omitted = the active account, resolved explicitly before
+> routing), `maxrouter_sites`/`maxrouter_status` return the
+> `accounts` list, model IDs on this surface are account-scoped
+> `ui3-…` (an unscoped `ui2-…` ID is refused as a selection), and
+> each turn/discovery runs on the selected account's isolated
+"> profile under a lease, and that lease is wired into the
+> one-browser runtime gate (a bounded profile work lease held from
+> account resolution until the call ends), so an account switch,
+> window eviction or idle close cannot close the window under
+> live work — including pre-queue catalogue/account resolution.
+> Account-bound host provider entries also
+> exist (`accountSitePlugins` in `index.mjs`: one entry per enabled
+> account, bound to that account's profile and `ui3-…` identities).
+> Still integration work, exactly: connecting a named account
+> through a host authorize flow (a bound entry's authorize refuses
+> with `BROWSER_ACCOUNT_CONNECT_UNSUPPORTED` instead of creating an
+> unregistered profile), the add/rename/disable/enable/remove
+> management actions in hosts, registering the per-account entries
+> in the production OpenCode/Magpie faces (they still register the
+> seven legacy site entries), per-account DeepSeek Harness routes,
+> live registry reload in a running host (restart picks up registry
+> changes), `needs-sign-in` state detection (a connected profile
+> whose website session expired surfaces at discovery/dispatch),
+> per-account filtering of unattributed checkpoint aggregates. Until a host
 > shows the account actions below, that host still uses Account 1
 > only. Nothing here changes any site's map or `liveChatVerified`
 > flag: five sites still fail closed without a reviewed map, on every
-> account.
+> account. Owner tool opt-ins may name a `ui3-…` identity exactly
+> (a legacy `ui2-…` opt-in never carries across accounts, and a
+> `ui3-…` opt-in enables only that account's entry).
 
 ## Labels, not identities
 
@@ -46,7 +75,10 @@ connection becomes **Account 1** in place:
 - Same host provider route (`maxrouter-<site>`, legacy alias
   `multiverse-<site>`) and the same MCP behaviour (omit the `account`
   argument), so existing host configuration and conversations keep
-  working unchanged.
+  working unchanged. Model IDs on the MCP surface become
+  account-scoped `ui3-…` IDs: refresh models once and select the
+  listed `ui3-…` ID; the old `ui2-…` ID is migration/diagnostic data
+  only and is refused as a selection.
 - You may rename Account 1 to a label you recognise; its route and
   default status do not change.
 

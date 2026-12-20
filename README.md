@@ -1,6 +1,6 @@
 # MaxRouter — seven-site browser bridge for Magpie / OpenCode
 
-**Current version: 0.2** · Browser-only · No API keys · No direct-HTTP fallback
+**Current version: 0.3** · Browser-only · No API keys · No direct-HTTP fallback
 
 MaxRouter connects Magpie / OpenCode to seven AI chat websites through a
 **visible local browser window**. Every model list, message and answer goes
@@ -52,7 +52,7 @@ magpie plugin add /absolute/path/to/package
 ```
 
 Then restart Magpie. Updates arrive through Magpie's **Update** button: every
-merged upgrade bumps the version (0.1.0 → 0.1.1 → 0.1.2 → …) and is published
+merged upgrade bumps the two-number version (0.2 → 0.3 → …) and is published
 as a GitHub release. If you still have an old 6.x install, remove it once and
 reinstall from the string above; after that, Update works normally.
 Remove those connections from the old install before reconnecting sites, so
@@ -207,9 +207,13 @@ disable and the host/MCP naming design. The account registry and
 doctor/status projection are implemented and tested; wiring account
 selection into every host surface is still integration work, so a host
 that does not yet show the account actions still uses Account 1 only.
-Likewise the one-browser/one-window-per-site decision layer in
-[docs/ONE-BROWSER.md](docs/ONE-BROWSER.md) is implemented and tested
-but not yet wired into the runtime's context/tab management.
+Likewise the one-browser/one-window-per-site model in
+[docs/ONE-BROWSER.md](docs/ONE-BROWSER.md) is implemented and tested,
+and runtime context acquisition is planner-gated (one open profile
+per site, bounded open site windows with idle eviction, switch
+blocked by live work, idle window cleanup); the account-card tab,
+in-window tab caps and doctor/status wiring are still integration
+work.
 
 ## Model tests
 
@@ -303,7 +307,7 @@ including async New Chat transitions, stalls, mid-sequence tab closure, model
 drift and CAPTCHA pause/resume. Fixture evidence is never presented as live
 acceptance. Known lane count from the 2026-12-19 round: the suite grew from
 466 to 531 passing tests with 3 skipped at the lane-2B checkpoint.
-**Final counts (2026-12-20, post-0.2 integration):** build and typecheck pass; `npm test`: **1348 passed, 3 skipped, 0 failed** (1351 tests, 92044 expects, 92 files); `npm pack --dry-run` produced `maxrouter-0.2.0.tgz` (91 files); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
+**Final counts (2026-12-20, post-0.2 integration):** build and typecheck pass; `npm test`: **1348 passed, 3 skipped, 0 failed** (1351 tests, 92044 expects, 92 files); `npm pack --dry-run` listed 91 files for the v0.2 tarball (attached to the release as `maxrouter-0.2.tgz`); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
 Acceptance scripts: `npm run acceptance:opencode`
 (`scripts/opencode-acceptance.mjs`, real installed OpenCode against a
 scripted site-model double in a throwaway package copy — host contract only,

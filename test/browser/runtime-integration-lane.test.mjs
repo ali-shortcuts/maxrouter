@@ -16,6 +16,8 @@ import { BrowserHarness } from "../../src/browser/harness.mjs"
 import { newProfileId } from "../../src/browser/profiles.mjs"
 import { responseFor, sanitizedArenaRouting, safeFailure }
   from "../../src/browser/provider.mjs"
+import { ARENA_SECTIONS, ArenaSectionSwitcher,
+  createArenaSwitcherFixtureDom } from "../../src/browser/arena-switcher.mjs"
 
 const AGENT = digest("runtime-lane-agent")
 const MODEL = "ui-model-x"
@@ -347,15 +349,19 @@ test("mapped Arena fixture: locked model and challenge state fail closed", async
       ...arenaRow(), id: "ui-model-y", name: "Model Y", value: "model-y",
       scope: { site: "arena", mode: "chat", modality: "code", provider: null }
     }))
-    for (const metadata of [
-      { maxrouter: { arenaSection: "code" } },
-      { maxrouter: { arenaOwnerChoice:
-        { modelLabel: "MaxRouter", explicit: true } } }
+    for (const [metadata, code] of [
+      [{ maxrouter: { arenaSection: "code" } },
+        "ARENA_LABEL_NOT_IN_SECTION"],
+      // Owner label contradicting the selected catalogue label is a
+      // conflict, never a silent substitution either way.
+      [{ maxrouter: { arenaOwnerChoice:
+        { modelLabel: "MaxRouter", explicit: true } } },
+        "ARENA_ROUTING_HINT_CONFLICT"]
     ]) {
       const error = await mismatch.turn(
         [{ role: "user", content: "hello" }], { metadata })
         .catch((caught) => caught)
-      expect(error.arenaRouting.code).toBe("ARENA_LABEL_NOT_IN_SECTION")
+      expect(error.arenaRouting.code).toBe(code)
       expect(error.arenaRouting.dispatchAllowed).toBe(false)
     }
     expect(mismatch.sends).toHaveLength(0)
@@ -366,6 +372,26 @@ test("mapped Arena fixture: announced switch only between turns", async () => {
   const f = await fixture("arena", { selectors: ARENA_SELECTORS })
   try {
     f.scriptSend(async (n) => `arena answer ${n}`)
+    // Lane 4: even a plain stay needs visible-UI section
+    // verification; a complete chat map alone is not section
+    // evidence, so without a switcher the first turn fails closed.
+    const unverified = await f.turn(
+      [{ role: "user", content: "summarize this" }],
+      { metadata: { maxrouter: { arenaIntent: "general" } } })
+      .catch((caught) => caught)
+    expect(unverified.arenaRouting.code)
+      .toBe("BROWSER_ARENA_SECTION_UNMAPPED")
+    expect(f.sends).toHaveLength(0)
+    // Simulated signed-in section evidence (fixture DOM only)
+    // verifies the stay, then is removed for the switch attempt.
+    const stayFixture = createArenaSwitcherFixtureDom(
+      { labels: { text: "Model X", code: "Model X" } })
+    f.runtime.arenaSectionSwitcher = new ArenaSectionSwitcher({
+      driver: stayFixture.driver,
+      sections: Object.fromEntries(ARENA_SECTIONS.map((section) => [
+        section.id,
+        { mapped: true, evidenceSource: "signed-in-owner-machine" }]))
+    })
     const first = await f.turn(
       [{ role: "user", content: "summarize this" }],
       { metadata: { maxrouter: { arenaIntent: "general" } } })
@@ -373,11 +399,42 @@ test("mapped Arena fixture: announced switch only between turns", async () => {
     expect(first.arenaRouting).toMatchObject({
       action: "stay", targetSection: "text", dispatchAllowed: true
     })
+    expect(stayFixture.counters.activations).toEqual([])
+    f.runtime.arenaSectionSwitcher = null
+    // Lane B3 wiring: a routed switch with no signed-in section
+    // map/driver fails closed before dispatch, unannounced.
+    const unmappedSwitch = await f.turn([
+      { role: "user", content: "summarize this" },
+      { role: "assistant", content: "arena answer 1" },
+      { role: "user", content: "now in code" }
+    ], { metadata: { maxrouter: { arenaSection: "code" } } })
+      .catch((caught) => caught)
+    expect(unmappedSwitch.arenaRouting.code)
+      .toBe("BROWSER_ARENA_SECTION_UNMAPPED")
+    expect(unmappedSwitch.arenaRouting.announcement).toBeNull()
+    expect(unmappedSwitch.arenaRouting.sectionSwitch.state).toBe("refused")
+    expect(f.sends).toHaveLength(1)
+    // Simulated signed-in section evidence (fixture DOM only): the
+    // switch lands between turns and is announced exactly once.
+    const sectionFixture = createArenaSwitcherFixtureDom(
+      { labels: { text: "Model X", code: "Model X" } })
+    const announcements = []
+    f.runtime.arenaSectionSwitcher = new ArenaSectionSwitcher({
+      driver: sectionFixture.driver,
+      sections: Object.fromEntries(ARENA_SECTIONS.map((section) => [
+        section.id,
+        { mapped: true, evidenceSource: "signed-in-owner-machine" }]))
+    })
+    f.runtime.arenaSectionAnnouncer = (text) => announcements.push(text)
     const second = await f.turn([
       { role: "user", content: "summarize this" },
       { role: "assistant", content: "arena answer 1" },
       { role: "user", content: "now in code" }
     ], { metadata: { maxrouter: { arenaSection: "code" } } })
+    expect(sectionFixture.counters.activations).toEqual(["code"])
+    expect(announcements).toEqual([second.arenaRouting.announcement])
+    expect(second.arenaRouting.sectionSwitch).toMatchObject(
+      { state: "switched", from: "text", to: "code", fixture: false })
     expect(second.text).toBe("arena answer 2")
     expect(second.arenaRouting.action).toBe("switch")
     expect(second.arenaRouting.targetSection).toBe("code")

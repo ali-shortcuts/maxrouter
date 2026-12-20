@@ -230,8 +230,8 @@ async function main() {
   }
   if (!opt.loadOnly) {
     await writeFile(join(pkg, "acceptance-double.mjs"), doubleSource(work, logPath))
-    const entry = await readFile(join(pkg, "opencode.mjs"), "utf8")
-    await writeFile(join(pkg, "opencode.mjs"),
+    const entry = await readFile(join(pkg, "opencode2.mjs"), "utf8")
+    await writeFile(join(pkg, "opencode2.mjs"),
       `import "./acceptance-double.mjs" // ${DOUBLE_MARKER}\n${entry}`)
   }
   pass("package-copy", "PACKAGE_COPY_OK",

@@ -1,4 +1,4 @@
-import { classifyModelLabel } from "./model-identity.mjs"
+import { canonicalModelLabelKey, classifyModelLabel, isPlaceholderModelLabel } from "./model-identity.mjs"
 
 // This is a closed allowlist, not a configurable endpoint registry.
 // Conversation URLs are deliberately not defaults: never reopen somebody's old chat.
@@ -611,8 +611,9 @@ export function classifyArenaSurface(modeName, modalityName) {
 // Classification delegates to model-identity's classifyModelLabel:
 // one visible label has exactly one kind across modules.
 export function classifyArenaPickerLabel(label) {
-  if (typeof label !== "string" || !label.trim() || label.trim().length > 256)
-    throw new Error("INVALID_ARENA_PICKER_LABEL: a non-empty visible picker label is required")
+  if (typeof label !== "string" || !label.trim() || label.trim().length > 256
+      || isPlaceholderModelLabel(label))
+    throw new Error("INVALID_ARENA_PICKER_LABEL: a non-empty visible picker label is required; placeholder trigger text (for example a bare Model button) is not a model label")
   const trimmed = label.trim()
   const router = classifyModelLabel({ site: "arena", name: trimmed }).kind === "router"
   return Object.freeze({
@@ -677,11 +678,15 @@ export function evaluateArenaSideBySideTurn(observation = {}) {
     reasons.push("exactly two attributed slots are required")
   const seen = new Set()
   for (const slot of Array.isArray(slots) ? slots : []) {
-    if (!slot || typeof slot !== "object" || !ARENA_SIDE_BY_SIDE.attribution.slots.includes(slot.slot)
+    if (!slot || typeof slot !== "object" || Array.isArray(slot)
+      || !ARENA_SIDE_BY_SIDE.attribution.slots.includes(slot.slot)
       || seen.has(slot.slot)) { reasons.push("slots must be exactly slot-a and slot-b, once each"); continue }
     seen.add(slot.slot)
+    if (Object.keys(slot).some((key) =>
+        !["slot", "modelLabel", "answer", "complete"].includes(key)))
+      reasons.push(`${slot.slot}: unknown attribution fields are never accepted`)
     if (typeof slot.modelLabel !== "string" || !slot.modelLabel.trim()
-      || slot.modelLabel.trim().toLowerCase() === "unknown")
+      || isPlaceholderModelLabel(slot.modelLabel))
       reasons.push(`${slot.slot}: model attribution unknown`)
     else if (slot.modelLabel.trim().length > 256)
       // An over-long label is malformed attribution evidence: fail
@@ -700,8 +705,9 @@ export function evaluateArenaSideBySideTurn(observation = {}) {
     const [a, b] = slots
     if (typeof a.modelLabel === "string" && typeof b.modelLabel === "string"
         && typeof a.answer === "string" && typeof b.answer === "string"
-        && a.modelLabel.trim().toLowerCase() === b.modelLabel.trim().toLowerCase()
-        && a.answer.trim() === b.answer.trim() && a.answer.trim())
+        && canonicalModelLabelKey(a.modelLabel) === canonicalModelLabelKey(b.modelLabel)
+        && a.answer.replace(/\s+/g, " ").trim()
+          === b.answer.replace(/\s+/g, " ").trim() && a.answer.trim())
       reasons.push("slots are indistinguishable: identical model label and answer in both slots")
   }
   if (!["unknown", "not-required", "required"].includes(observation.voteRequirement))

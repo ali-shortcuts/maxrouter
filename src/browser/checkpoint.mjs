@@ -495,14 +495,26 @@ function isEvictable(checkpoint) {
 // from tab evidence before any new dispatch, and its checkpoint is
 // evidence housekeeping must never erase: dispatch-pending is
 // stamped before submit (the submit may or may not have happened
-// after a restart), and a paused confirmed dispatch has no recorded
-// outcome yet.
-function requiresReconciliation(checkpoint) {
+// after a restart), and a confirmed dispatch carried in a stall
+// record has no recorded outcome yet, whatever phase a crash or a
+// legal-path intermediate write left it in.
+export function requiresReconciliation(checkpoint) {
   return checkpoint.phase === "dispatched-uncertain"
     || checkpoint.phase === "dispatch-pending"
     || checkpoint.stall?.dispatchState === "uncertain"
+    // A dispatched stall record in ANY live phase is an outcome
+    // that was never recorded: legal-path routing retains the stall
+    // across intermediate phases (paused -> ready -> awaiting), so
+    // a crash between those writes must still reconcile instead of
+    // resending from a dispatchable-looking phase. The exceptions
+    // are recorded terminal evidence: failed-resumable site refusal
+    // and the terminal phases.
     || (checkpoint.stall?.dispatchState === "dispatched"
-      && ["paused-challenge", "paused-login"].includes(checkpoint.phase))
+      && !["failed-resumable", "completed", "switched"].includes(checkpoint.phase))
+    // A paused phase with no stall record has lost its dispatch
+    // proof entirely; unknown outcome reconciles, never dispatches.
+    || (["paused-challenge", "paused-login"].includes(checkpoint.phase)
+      && !checkpoint.stall)
 }
 function sequenceConflict(detail) {
   const error = checkpointError("BROWSER_CHECKPOINT_CONFLICT", detail)

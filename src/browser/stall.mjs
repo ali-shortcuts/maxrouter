@@ -39,7 +39,8 @@
 
 import { siteById } from "./sites.mjs"
 import { digest } from "./conversations.mjs"
-import { checkpointError, verifyResume, CHECKPOINT_TRANSITIONS } from "./checkpoint.mjs"
+import { checkpointError, verifyResume, requiresReconciliation, CHECKPOINT_TRANSITIONS } from "./checkpoint.mjs"
+import { classifyFailure } from "./hardening.mjs"
 
 export const STALL_CODES = Object.freeze([
   "BROWSER_STALL_PAUSED_RESUMABLE",
@@ -168,6 +169,11 @@ export function classifyStall(error, { dispatchState = "uncertain" } = {}) {
   const atPhase = dispatchState === "not-dispatched" ? "before-send"
     : dispatchState === "dispatched" ? "during-generation"
     : "after-dispatch-uncertain"
+  // Deterministic/transient/human/uncertain taxonomy
+  // (hardening.mjs). Classification only: it never enables an
+  // automatic retry, resend or failover.
+  const { failureClass, retryGuidance } =
+    classifyFailure(error, { dispatchState })
   return {
     kind, atPhase, dispatchState,
     code: code || "BROWSER_OPERATION_FAILED",
@@ -184,7 +190,8 @@ export function classifyStall(error, { dispatchState = "uncertain" } = {}) {
     action: challenge ? "solve-in-browser"
       : kind === "login-expired" || kind === "login-required" ? "manual-relogin"
       : "stop",
-    automaticRetry: false
+    automaticRetry: false,
+    failureClass, retryGuidance
   }
 }
 
@@ -354,8 +361,19 @@ export async function pauseForChallenge({
     })
   const resumePhase = dispatchState === "uncertain" ? "dispatched-uncertain"
     : currentAfterWait.pendingToolCall ? "awaiting-tool-result" : "ready"
+  // Clearance proves the challenge is gone, not that a confirmed
+  // dispatched turn landed. Retain the dispatched stall record so
+  // the resume phase stays reconciliation-gated (verifyResume /
+  // switch / new dispatch) until tab evidence records the outcome;
+  // only a provably undispatched turn clears cleanly.
   const resumed = await transitionViaLegalPath(store, currentAfterWait, resumePhase, {
-    stall: null, lastErrorCode: null
+    stall: dispatchState === "dispatched" ? {
+      kind: "challenge", atPhase: "during-generation",
+      dispatchState: "dispatched",
+      since: currentAfterWait.stall?.since ?? startedAt, deadline: null
+    } : null,
+    lastErrorCode: dispatchState === "dispatched"
+      ? "BROWSER_CAPTCHA_REQUIRED" : null
   })
   return { cleared: true, waitedMs: Math.max(0, now() - startedAt), surfaced, checkpoint: resumed, resumePhase }
 }
@@ -637,8 +655,7 @@ export async function applyOwnerChoice({
   // there would replay a turn that may already have landed here.
   // Reconcile it from tab evidence first; only a proven outcome
   // (landed, not-dispatched, site-refused) may then switch.
-  if (current.phase === "dispatch-pending"
-    || current.phase === "dispatched-uncertain"
+  if (requiresReconciliation(current)
     || checkpointDispatchState(checkpoint) === "uncertain"
     || checkpointDispatchState(current) === "uncertain") {
     const error = new Error("BROWSER_TURN_UNCERTAIN: the previous turn may already have been sent; it will not be replayed or carried to another site. Reconcile it from tab evidence before switching; no child checkpoint was created")

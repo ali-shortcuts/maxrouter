@@ -37,7 +37,7 @@ export interface BrowserSiteOptions {
   captchaWaitMs?: number;
   /**
    * Owner tool opt-ins: offer host tools to an exact scoped model
-   * identity (ui2-…) that has no L4 tool-marker proof. Risk
+   * identity (ui2-…, or ui3-… on an account-bound entry) that has no L4 tool-marker proof. Risk
    * acceptance only — the model is labelled "tools untested (owner
    * enabled)", no tier is claimed, and expiry/revoke turn it off.
    * `acknowledged` must be exactly "enable tools (untested)".

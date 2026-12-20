@@ -38,8 +38,10 @@ The owner replaced the manual-Google second host method after screenshot feedbac
 Every user-visible MaxRouter version is **two numbers**: `v0.2`,
 `v0.3`, …, `v1.0` — release tags, release titles, docs, UI/doctor/MCP
 output and changelog headings alike. Never display a three-part
-version. `package.json` keeps the three-part semver form (`0.2.0`)
-only because npm tooling requires it; that internal form (and the
-`maxrouter-0.2.0.tgz` pack filename derived from it) must never be
-presented as the product version. Future releases bump the second
+version. `package.json` keeps the three-part semver form only
+because npm tooling requires it; that internal form (and the pack
+filename npm derives from it) must never be presented as the
+product version — the release workflow renames the packed tarball
+to the two-number display name (e.g. `maxrouter-0.2.tgz`) before
+attaching it to a release. Future releases bump the second
 number (0.3, 0.4, …) until 1.0.

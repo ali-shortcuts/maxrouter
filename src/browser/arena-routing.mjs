@@ -32,6 +32,8 @@
 //   no silent model/section substitution and no evasion reroute.
 import { createHash } from "node:crypto"
 import { classifyArenaPickerLabel } from "./sites.mjs"
+import { canonicalModelLabelKey, isPlaceholderModelLabel }
+  from "./model-identity.mjs"
 
 const section = (entry) => Object.freeze({
   chatMapped: false, dispatch: "fail-closed",
@@ -112,32 +114,66 @@ const INTENT_SECTION = { coding: "code", debug: "code", research: "search",
   "current-events": "search", comparison: "side-by-side", general: "text",
   image: "image", video: "video" }
 
-export function parseArenaRoutingHints(metadata) {
-  const raw = metadata && typeof metadata === "object"
-    ? metadata.maxrouter ?? metadata.arena : null
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return Object.freeze({})
+const isPlainObject = (value) => !!value && typeof value === "object"
+  && !Array.isArray(value)
+const invalidHint = (detail) =>
+  new Error(`INVALID_ARENA_ROUTING_HINT: ${detail}`)
+
+function parseHintsNamespace(raw) {
+  if (!isPlainObject(raw))
+    throw invalidHint("metadata namespace must be an object")
   const hints = {}
-  const sectionValue = raw.arenaSection ?? raw.arena_section ?? raw.section
-  if (sectionValue !== undefined) {
-    const id = normalizeSectionId(sectionValue)
-    if (!id) throw new Error(`INVALID_ARENA_ROUTING_HINT: unknown section ${JSON.stringify(sectionValue)}`)
+  const sectionValues = ["arenaSection", "arena_section", "section"]
+    .filter((key) => raw[key] !== undefined).map((key) => raw[key])
+  for (const value of sectionValues) {
+    const id = normalizeSectionId(value)
+    if (!id) throw invalidHint("unknown section (value not shown)")
+    if (hints.section !== undefined && hints.section !== id)
+      throw invalidHint("conflicting section spellings; refusing to guess")
     hints.section = id
   }
-  const intentValue = raw.arenaIntent ?? raw.arena_intent ?? raw.intent
-  if (intentValue !== undefined) {
-    if (!INTENTS.has(intentValue))
-      throw new Error(`INVALID_ARENA_ROUTING_HINT: unknown intent ${JSON.stringify(intentValue)}`)
-    hints.intent = intentValue
+  const intentValues = ["arenaIntent", "arena_intent", "intent"]
+    .filter((key) => raw[key] !== undefined).map((key) => raw[key])
+  for (const value of intentValues) {
+    if (!INTENTS.has(value))
+      throw invalidHint("unknown intent (value not shown)")
+    if (hints.intent !== undefined && hints.intent !== value)
+      throw invalidHint("conflicting intent spellings; refusing to guess")
+    hints.intent = value
   }
   for (const [camel, snake] of [["needsCurrentInfo", "needs_current_info"],
       ["compareModels", "compare_models"], ["coding", "coding"]]) {
-    const value = raw[camel] ?? raw[snake]
-    if (value !== undefined) {
+    const values = [camel, snake]
+      .filter((key) => raw[key] !== undefined).map((key) => raw[key])
+    for (const value of values) {
       if (typeof value !== "boolean")
-        throw new Error(`INVALID_ARENA_ROUTING_HINT: ${camel} must be boolean`)
+        throw invalidHint(`${camel} must be boolean`)
+      if (hints[camel] !== undefined && hints[camel] !== value)
+        throw invalidHint(`conflicting ${camel} spellings; refusing to guess`)
       hints[camel] = value
     }
   }
+  return hints
+}
+
+// Dual namespaces (maxrouter/arena) must agree field for field;
+// neither spelling silently wins over a contradicting counterpart.
+export function parseArenaRoutingHints(metadata) {
+  if (metadata === null || metadata === undefined)
+    return Object.freeze({})
+  if (!isPlainObject(metadata))
+    throw invalidHint("metadata must be an object")
+  const parsed = ["maxrouter", "arena"]
+    .filter((key) => metadata[key] !== undefined)
+    .map((key) => parseHintsNamespace(metadata[key]))
+  const hints = {}
+  for (const entry of parsed)
+    for (const [key, value] of Object.entries(entry)) {
+      if (hints[key] !== undefined && hints[key] !== value)
+        throw invalidHint(
+          `conflicting ${key} across metadata namespaces; refusing to guess`)
+      hints[key] = value
+    }
   return Object.freeze(hints)
 }
 
@@ -162,17 +198,72 @@ export function classifyArenaRequest(text) {
 
 const isRouterLabel = (label) =>
   typeof label === "string" && label.trim()
+    && !isPlaceholderModelLabel(label)
     ? classifyArenaPickerLabel(label).kind === "router" : false
 
 export function routeArenaRequest(input = {}) {
+  const malformed = (reason) => decision({
+    action: "fail-closed", code: "INVALID_ARENA_ROUTING_HINT",
+    targetSection: null, modelLabel: null,
+    input: isPlainObject(input) ? input : {}, currentSection: null, reason })
+  if (!isPlainObject(input))
+    return malformed("routing input must be an object")
   const availability = input.availability ?? {}
+  if (!isPlainObject(availability)
+      || (availability.mappedSections !== undefined
+        && !Array.isArray(availability.mappedSections))
+      || (availability.lockedSections !== undefined
+        && !Array.isArray(availability.lockedSections))
+      || (availability.sectionLabels !== undefined
+        && !isPlainObject(availability.sectionLabels))
+      || (availability.httpStatus !== undefined
+        && availability.httpStatus !== null
+        && (!Number.isInteger(availability.httpStatus)
+          || availability.httpStatus < 100
+          || availability.httpStatus > 599))
+      || ["challenge", "rateLimited", "loginRequired"].some((key) =>
+        availability[key] !== undefined
+        && typeof availability[key] !== "boolean")
+      || (input.lockedModelLabels !== undefined
+        && !Array.isArray(input.lockedModelLabels))
+      || (input.tools !== undefined && !Array.isArray(input.tools))
+      || (input.current !== undefined && input.current !== null
+        && !isPlainObject(input.current))
+      || (input.hints !== undefined && !isPlainObject(input.hints))
+      || (input.ownerChoice !== undefined && input.ownerChoice !== null
+        && !isPlainObject(input.ownerChoice))
+      || (input.explicitSection !== undefined
+        && typeof input.explicitSection !== "string")
+      || (input.explicitModelLabel !== undefined
+        && (typeof input.explicitModelLabel !== "string"
+          || !input.explicitModelLabel.trim()))
+      || (input.text !== undefined && typeof input.text !== "string"))
+    return malformed("routing input shape is malformed; refusing to guess")
+  const ownerRaw = input.ownerChoice ?? null
+  if (ownerRaw && ownerRaw.explicit === true
+      && ((ownerRaw.section !== undefined
+          && typeof ownerRaw.section !== "string")
+        || (ownerRaw.modelLabel !== undefined
+          && (typeof ownerRaw.modelLabel !== "string"
+            || !ownerRaw.modelLabel.trim()))
+        || (ownerRaw.section === undefined
+          && ownerRaw.modelLabel === undefined)))
+    return malformed("owner choice shape is malformed; refusing to guess")
   const mapped = new Set((availability.mappedSections ?? [])
     .map(normalizeSectionId).filter(Boolean))
   const lockedSections = new Set((availability.lockedSections ?? [])
     .map(normalizeSectionId).filter(Boolean))
   const currentSection = normalizeSectionId(input.current?.section)
-  const owner = input.ownerChoice?.explicit === true ? input.ownerChoice : null
-  const modelLabel = owner?.modelLabel ?? input.explicitModelLabel ?? null
+  const owner = ownerRaw?.explicit === true ? ownerRaw : null
+  const labelSources = [owner?.modelLabel, input.explicitModelLabel]
+    .filter((label) => label !== undefined)
+    .map((label) => label.trim())
+  if (new Set(labelSources).size > 1)
+    return decision({ action: "fail-closed",
+      code: "ARENA_ROUTING_HINT_CONFLICT", targetSection: currentSection,
+      modelLabel: labelSources[0], input, currentSection,
+      reason: "owner model label conflicts with the explicit model label; refusing to guess" })
+  const modelLabel = labelSources[0] ?? null
   const routerLabel = isRouterLabel(modelLabel)
   // Observed per-section picker catalogues, the only membership
   // evidence a label may dispatch on. Absent/malformed evidence is
@@ -181,17 +272,55 @@ export function routeArenaRequest(input = {}) {
     && typeof availability.sectionLabels === "object"
     && !Array.isArray(availability.sectionLabels)
     ? availability.sectionLabels : {}
-  const labelsFor = (sectionId) => Array.isArray(sectionLabels[sectionId])
-    ? sectionLabels[sectionId]
-      .filter((label) => typeof label === "string").map((label) => label.trim())
-    : null
+  // A catalogue carrying non-string, empty or placeholder rows is
+  // malformed evidence, not a catalogue with rows to skip.
+  const labelsFor = (sectionId) => {
+    const labels = sectionLabels[sectionId]
+    if (!Array.isArray(labels)) return null
+    if (labels.some((label) => typeof label !== "string"
+        || !label.trim() || isPlaceholderModelLabel(label)))
+      return null
+    return labels.map((label) => label.trim())
+  }
+  const duplicateLabelsIn = (sectionId) => {
+    const labels = labelsFor(sectionId)
+    if (labels === null) return false
+    const seen = new Set()
+    for (const label of labels) {
+      const key = canonicalModelLabelKey(label)
+      if (seen.has(key)) return true
+      seen.add(key)
+    }
+    return false
+  }
   const labelObservedIn = (sectionId) => {
     const labels = labelsFor(sectionId)
     return labels === null ? null
       : typeof modelLabel === "string" && labels.includes(modelLabel.trim())
   }
   let hints
-  try { hints = { ...parseArenaRoutingHints(input.metadata), ...(input.hints ?? {}) } }
+  try {
+    const direct = input.hints ?? {}
+    for (const [key, value] of Object.entries(direct)) {
+      if (key === "section" && !normalizeSectionId(value))
+        throw invalidHint("unknown section (value not shown)")
+      if (key === "intent" && !INTENTS.has(value))
+        throw invalidHint("unknown intent (value not shown)")
+      if (["needsCurrentInfo", "compareModels", "coding"].includes(key)
+          && typeof value !== "boolean")
+        throw invalidHint(`${key} must be boolean`)
+      if (!["section", "intent", "needsCurrentInfo", "compareModels",
+          "coding"].includes(key))
+        throw invalidHint(`unknown hint ${key}`)
+    }
+    const metadataHints = parseArenaRoutingHints(input.metadata)
+    if (direct.section !== undefined && metadataHints.section !== undefined
+        && normalizeSectionId(direct.section) !== metadataHints.section)
+      throw invalidHint("conflicting section hints; refusing to guess")
+    hints = { ...metadataHints, ...direct,
+      ...(direct.section !== undefined
+        ? { section: normalizeSectionId(direct.section) } : {}) }
+  }
   catch (error) {
     return decision({ action: "fail-closed", code: "INVALID_ARENA_ROUTING_HINT",
       targetSection: currentSection, modelLabel, reason: error.message, input, currentSection })
@@ -200,7 +329,7 @@ export function routeArenaRequest(input = {}) {
   if (intent !== null && !INTENTS.has(intent))
     return decision({ action: "fail-closed", code: "INVALID_ARENA_ROUTING_HINT",
       targetSection: currentSection, modelLabel, input, currentSection,
-      reason: `unknown intent ${JSON.stringify(intent)}` })
+      reason: "unknown intent (value not shown)" })
   if (input.intent && hints.intent && input.intent !== hints.intent)
     return decision({ action: "fail-closed", code: "ARENA_ROUTING_HINT_CONFLICT",
       targetSection: currentSection, modelLabel, input, currentSection,
@@ -208,7 +337,15 @@ export function routeArenaRequest(input = {}) {
 
   // Resolve target section.
   let target = null, substitution = "none", reason = "", ambiguousLabel = false
-  const requestedSection = normalizeSectionId(owner?.section ?? input.explicitSection ?? hints.section)
+  const sectionSources = [owner?.section, input.explicitSection, hints.section]
+    .filter((section) => section !== undefined)
+  const requestedSection = normalizeSectionId(sectionSources[0])
+  if (sectionSources.length > 1
+      && new Set(sectionSources.map(normalizeSectionId)).size > 1)
+    return decision({ action: "fail-closed",
+      code: "ARENA_ROUTING_HINT_CONFLICT", targetSection: currentSection,
+      modelLabel, input, currentSection,
+      reason: "conflicting explicit section sources; refusing to guess" })
   if (owner?.section || input.explicitSection || hints.section) {
     if (!requestedSection)
       return decision({ action: "fail-closed", code: "INVALID_ARENA_SECTION",
@@ -257,6 +394,9 @@ export function routeArenaRequest(input = {}) {
     const refuse = (code, why) => decision({ action: "fail-closed", code,
       targetSection: sectionId, modelLabel, routerLabel, substitution,
       input, currentSection, reason: why })
+    if (duplicateLabelsIn(sectionId))
+      return refuse("ARENA_LABEL_SECTION_AMBIGUOUS",
+        `the observed ${sectionId} picker catalogue carries duplicate labels; a label naming two rows names neither`)
     if (observed === null)
       return refuse("ARENA_LABEL_CATALOGUE_REQUIRED",
         `no observed ${sectionId} picker catalogue supplied; label ${modelLabel} membership is unproven, dispatch fail-closed`)
@@ -265,10 +405,13 @@ export function routeArenaRequest(input = {}) {
         `label ${modelLabel} is not in the observed ${sectionId} picker catalogue; invented or wrong-section labels never dispatch`)
     return null
   }
+  if (modelLabel && isPlaceholderModelLabel(modelLabel))
+    return fail("ARENA_LABEL_NOT_IN_SECTION",
+      `label ${modelLabel} is placeholder trigger text, not a picker label; attribution unproven`)
   // Orchestrator-chosen routes need explicit owner choice.
   const wantsRouter = entry.requiresExplicitOwnerChoice || routerLabel
   const ownerChoseRouter = owner && (normalizeSectionId(owner.section) === target
-    || (routerLabel && owner.modelLabel === modelLabel))
+    || (routerLabel && owner.modelLabel?.trim() === modelLabel))
   if (wantsRouter && !ownerChoseRouter)
     return fail("ARENA_ROUTER_REQUIRES_OWNER_CHOICE",
       `${routerLabel && !entry.requiresExplicitOwnerChoice ? `router label ${modelLabel}` : entry.label} is orchestrator-chosen; only an explicit owner choice may select it, never inference`)
@@ -282,7 +425,9 @@ export function routeArenaRequest(input = {}) {
       && !["text", "code"].includes(target))
     return fail("ARENA_TOOLS_REQUIRE_SELECTABLE_SECTION",
       "tool-bearing agent requests need a selectable Text/Code section")
-  if (modelLabel && (input.lockedModelLabels ?? []).includes(modelLabel))
+  if (modelLabel && (input.lockedModelLabels ?? []).some((label) =>
+      typeof label === "string"
+      && canonicalModelLabelKey(label) === canonicalModelLabelKey(modelLabel)))
     return fail("ARENA_MODEL_LOCKED",
       `model label ${modelLabel} is locked; never silently substituted`)
   if (ambiguousLabel)
@@ -298,6 +443,10 @@ export function routeArenaRequest(input = {}) {
     return fail("ARENA_RATE_LIMITED", "HTTP 429: hard stop, no retry or section/account switch to evade")
   if (availability.httpStatus === 403)
     return fail("ARENA_ACCESS_DENIED", "HTTP 403: stop; no bypass, proxy, or fallback transport")
+  if (typeof availability.httpStatus === "number"
+      && availability.httpStatus >= 400)
+    return fail("ARENA_ACCESS_DENIED",
+      `HTTP ${availability.httpStatus}: stop; no bypass, proxy, or fallback transport`)
   if (lockedSections.has(target))
     return fail("ARENA_SECTION_LOCKED", `${entry.label} is locked/gated; not selectable, no substitution`)
   if (!mapped.has(target)) {

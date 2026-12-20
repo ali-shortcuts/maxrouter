@@ -36,7 +36,8 @@
 //   present-but-invalid session/agent identity is forwarded as an F11
 //   sentinel header the bridge refuses; it is never dropped into the
 //   shared unscoped namespace where agents would merge.
-// - Model identity is scoped (`ui2-…`, src/browser/model-identity.mjs):
+// - Model identity is scoped (`ui2-…`, src/browser/model-identity.mjs;
+//   `ui3-…` on account-bound routes, src/browser/host-accounts.mjs):
 //   for the seven sites only scoped ids are advertised. A legacy `ui-…`
 //   id migrates exactly once, and only when the record carries a
 //   verifiable scope (site/mode/modality/provider + UI value) whose
@@ -123,8 +124,8 @@ const json = (v) => {
 // validated L4+ tested flags or a live exact-identity owner opt-in
 // (labelled untested). OpenCode itself remains the executor of
 // every local tool.
-export function modelsFrom(list, providerID, now = Date.now()) {
-  return projectModelRecords(list, providerID, now).map((entry) => ({
+export function modelsFrom(list, providerID, now = Date.now(), expectedAccountId = null) {
+  return projectModelRecords(list, providerID, now, expectedAccountId).map((entry) => ({
     id: entry.id,
     modelID: entry.id,
     providerID,
@@ -188,7 +189,13 @@ const urlOf = (input) =>
 // added, through the loader's fetch.
 export function wrapFetch(next, base, options) {
   return async (input, init = {}) => {
+    // A pre-aborted caller never dispatches, even while the loader
+    // options are still being read.
+    const callerSignal = init.signal
+      ?? (input instanceof Request ? input.signal : undefined)
+    callerSignal?.throwIfAborted()
     const o = await options()
+    callerSignal?.throwIfAborted()
     let url = urlOf(input)
     const from = trimTrailingSlashes(String(base ?? ""))
     const to = o.baseURL ? trimTrailingSlashes(String(o.baseURL)) : ""
@@ -234,7 +241,7 @@ export function optionsFor(authID, options) {
   return opts
 }
 
-async function setupPlugin(ctx, fn, live, options) {
+async function setupPlugin(ctx, fn, live, options, accountId = null) {
   const directory = ctx.location?.directory ?? process.cwd()
   const project = ctx.location?.project ?? { directory, canonical: directory }
 
@@ -336,7 +343,7 @@ async function setupPlugin(ctx, fn, live, options) {
   // a new transform per refresh would accumulate stale inventories.
 
   const inventory = {
-    models: modelsFrom(provider.models ?? hooks.provider?.models ?? {}, authID),
+    models: modelsFrom(provider.models ?? hooks.provider?.models ?? {}, authID, Date.now(), accountId),
     sourceConnection: undefined,
     // Sanitized {code, site, operation:"models", at, automaticRetry:false}
     // for the last failed discovery, or null. Shown in the provider
@@ -429,7 +436,16 @@ async function setupPlugin(ctx, fn, live, options) {
   // host-local bookkeeping, so it is never sent to the website, never
   // pollutes the site conversation, and no summary is invented for it.
   await ctx.session.hook("http.request", async (event) => {
-    if (!live.on || foreignEvent(event)) return
+    if (foreignEvent(event)) return
+    if (!live.on) {
+      // Disposed: substitute a coded failure. Returning without a
+      // response would let the host dispatch a real network request
+      // to the .invalid dummy base with our scope headers attached.
+      event.response = Response.json(
+        { error: { code: "BROWSER_RUNTIME_CLOSED", message: "The MaxRouter plugin is disposed; no browser message was sent and no network fallback was used." } },
+        { status: 502 })
+      return
+    }
     if (event.kind && event.kind !== "primary") {
       event.response = Response.json(
         { error: { code: "BROWSER_UNSUPPORTED_PARAMETER", message: event.kind === "compaction"
@@ -490,9 +506,11 @@ async function setupPlugin(ctx, fn, live, options) {
   // silently dropped into the shared unscoped namespace where agents
   // would merge. Absent identity stays absent.
   await ctx.session.hook("model.request", (event) => {
-    if (foreignEvent(event)) return
     if (!event.headers || typeof event.headers !== "object") return
+    // Our scope-header namespace never rides to a foreign provider,
+    // stale or spoofed; strip first, then decide ownership.
     stripScopeHeaders(event.headers)
+    if (foreignEvent(event)) return
     const agent = event.agent
     const agentInvalid = agent !== undefined && agent !== null && agent !== ""
       && (typeof agent !== "string" || !agent.trim() || agent.length > 256)
@@ -582,6 +600,7 @@ async function setupPlugin(ctx, fn, live, options) {
     return fallback
   }
   const reloadInventory = async () => {
+    if (!live.on) return
     try {
       await ctx.provider.reload()
       if (live.on) await ctx.model?.reload?.()
@@ -622,7 +641,7 @@ async function setupPlugin(ctx, fn, live, options) {
       const got = await hooks.provider.models({ id: authID, models: provider.models ?? {} }, { auth: a })
       if (!got || typeof got !== "object" || Array.isArray(got))
         throw new Error("BROWSER_CATALOGUE_UNAVAILABLE")
-      projected = modelsFrom(got, authID)
+      projected = modelsFrom(got, authID, Date.now(), accountId)
       // An empty result (or every row dropped in projection) is a
       // discovery failure, not "the site offers no models": upstream
       // discovery throws BROWSER_CATALOGUE_EMPTY for a settled-empty
@@ -714,7 +733,7 @@ export async function setup(ctx, mod = v1) {
       hooks.push(await setupPlugin(ctx, async (input, options) => {
         created = await fn(input, options)
         return created
-      }, live, optionsFor(fn.siteId, ctx.options ?? {})))
+      }, live, optionsFor(fn.siteId, ctx.options ?? {}), fn.accountId ?? null))
     } catch (e) {
       // A host registration failure must not leak the runtime/helper that was
       // already created. Cleanup failure must not stop the other providers.
@@ -733,10 +752,14 @@ export async function setup(ctx, mod = v1) {
   }
 }
 
-// Dual-entrypoint shape: V2 reads id/setup; a V1 host that calls
-// server() gets no hooks from the default (the seven named provider
-// functions in opencode.mjs are the V1 surface), never a fake provider.
-export default { id: pkg.name, setup: (ctx) => setup(ctx), server: async () => ({}) }
+// Dual-entrypoint shape: V2 reads id/setup. The default must NOT carry
+// a `server` function: Magpie/OpenCode V1 loaders treat
+// `export default { id, server }` as the single V1 plugin and ignore
+// every named export, so a stub server() returning {} hid all seven
+// providers ("no plugin signs in to arena", live-reproduced in Magpie
+// 0.1.6914). Without `server`, V1 loaders call every named provider
+// function in opencode.mjs, which is the V1 surface.
+export default { id: pkg.name, setup: (ctx) => setup(ctx) }
 // A 1.x sign-in result as a 2.x credential: OAuth for both kinds, the 1.x
 // auth kept whole in its metadata. No refresh is registered, so 2.x hands
 // the credential over as it is and the plugin's own loader renews it.
@@ -749,8 +772,13 @@ function credentialExpires(value) {
   return n > Date.now() ? n : Date.now() + 10 * 365 * 24 * 3600 * 1000
 }
 export function credentialOf(methodID, r) {
-  if (!r || r.type !== "success")
-    throw new Error(r?.error || r?.message || "the sign-in failed")
+  if (!r || r.type !== "success") {
+    // Only a coded failure name may surface; a raw sign-in message
+    // can carry URLs or tokens and is never echoed to the host.
+    const raw = String(r?.error || r?.message || "")
+    const code = /^[A-Z][A-Z0-9_]{2,63}/.exec(raw)?.[0]
+    throw new Error(code ? `the sign-in failed (${code})` : "the sign-in failed")
+  }
   const { type: _t, provider: _p, ...rest } = r
   const saved = json("key" in r ? { type: "api", ...rest } : { type: "oauth", ...rest })
   if (saved && typeof saved === "object") saved.expires = credentialExpires(saved.expires)

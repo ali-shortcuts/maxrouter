@@ -70,7 +70,10 @@ test("MCP cancellation notification aborts the in-flight browser operation", asy
   }, dispose: async () => {} })
   try {
     const controller = new AbortController()
-    const result = client.callTool({ name: "multiverse_chat", arguments: { site: "gemma" } }, undefined, { signal: controller.signal })
+    const result = client.callTool({ name: "multiverse_chat", arguments: {
+      site: "gemma", model: "ui-choice", conversationId: "host-session",
+      agent: "planner", messages: [{ role: "user", content: "fixture" }] } },
+    undefined, { signal: controller.signal })
     await entered
     controller.abort()
     await expect(result).rejects.toThrow()

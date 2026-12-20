@@ -19,13 +19,15 @@ await access(resolve(pkgPath, "..", pkg.types))
 await access(resolve(pkgPath, "..", "bin/inspect-controls.mjs"))
 await access(resolve(pkgPath, "..", "integrations/deepseek-harness/index.ts"))
 await access(resolve(pkgPath, "..", "integrations/deepseek-harness/bridge.ts"))
-const plugins = await import(pathToFileURL(require.resolve("maxrouter/server")).href)
-// Seven V1 provider functions plus the OpenCode 2.x default {id, setup}
-// (the real 2.x host loads this ./server entrypoint).
-assert.equal(Object.keys(plugins).length, 8)
-assert.equal(plugins.default.id, "maxrouter")
-assert.equal(typeof plugins.default.setup, "function")
-for (const plugin of Object.entries(plugins).filter(([name]) => name !== "default").map(([, plugin]) => plugin)) {
+const server = await import(pathToFileURL(require.resolve("maxrouter/server")).href)
+assert.equal(server.default.id, "maxrouter")
+assert.equal(typeof server.default.setup, "function")
+const plugins = await import(pathToFileURL(require.resolve("maxrouter")).href)
+// Exactly seven V1 provider functions, no default (a default hides
+// them from Magpie/V1 loaders).
+assert.equal(Object.keys(plugins).length, 7)
+assert.equal(plugins.default, undefined)
+for (const plugin of Object.entries(plugins).map(([, plugin]) => plugin)) {
   const hook = await plugin({})
   try {
     assert.equal(hook.auth.methods.length, 2)

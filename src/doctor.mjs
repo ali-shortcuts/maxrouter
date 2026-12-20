@@ -1,5 +1,6 @@
 import { access, lstat, stat } from "node:fs/promises"
 import { constants } from "node:fs"
+import { posix, win32 } from "node:path"
 import { SITES, selectorMap, mappingReport } from "./browser/sites.mjs"
 import { readBrowserConfig, configTrustReport, executablePathIssues } from "./browser/config.mjs"
 import { profileRoot } from "./browser/profiles.mjs"
@@ -312,10 +313,10 @@ function accountIndex(value) {
 }
 export function sanitizeAccountLabel(label, index = 1) {
   const fallback = `Account ${accountIndex(index)}`
-  if (typeof label !== "string" || /[\u0000-\u001f\u007f]/.test(label)) return fallback
+  if (typeof label !== "string" || /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(label)) return fallback
   const cleaned = label.trim().replace(/\s+/g, " ")
   if (!cleaned || cleaned.length > 40
-    || /[@=;<>\\/"'`\u0000-\u001f\u007f]/.test(cleaned)
+    || /[@=;<>\\/"'`\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(cleaned)
     || cleaned.includes("://")) return fallback
   return cleaned
 }
@@ -494,10 +495,123 @@ function unusableMapping(site, code) {
   return { ...mappingReport(site, site.selectors),
     chatReady: false, pickerReady: false, missing: [code], error: code }
 }
-export async function runDoctor() {
+// ---- Browser presence (unconfigured installs) ---------------------------
+// A site with neither channel nor executablePath launches Google
+// Chrome by default (runtime channel fallback), so an Edge-only or
+// browser-less machine used to pass doctor and fail only at Connect
+// with BROWSER_LAUNCH_FAILED. Doctor probes Chrome/Edge presence for
+// exactly those unconfigured sites and warns naming the browser found
+// (or not found) with the plain next step. Presence only: candidate
+// paths are never shown, and nothing is launched.
+function browserCandidates(platform, env) {
+  const pathApi = platform === "win32" ? win32 : posix
+  const pathDirs = String(env.PATH || "")
+    .split(platform === "win32" ? ";" : ":")
+    .filter((dir) => dir && pathApi.isAbsolute(dir)).slice(0, 64)
+  const onPath = (names) => pathDirs.flatMap((dir) =>
+    names.map((name) => pathApi.join(dir, name)))
+  let chrome = [], msedge = []
+  if (platform === "win32") {
+    const roots = [env.ProgramFiles, env.ProgramW6432,
+      env["ProgramFiles(x86)"], env.LOCALAPPDATA]
+      .filter((root) => typeof root === "string" && win32.isAbsolute(root))
+    if (!roots.length) roots.push("C:\\Program Files", "C:\\Program Files (x86)")
+    chrome = roots.map((root) => win32.join(root, "Google", "Chrome", "Application", "chrome.exe"))
+    msedge = roots.map((root) => win32.join(root, "Microsoft", "Edge", "Application", "msedge.exe"))
+    chrome.push(...onPath(["chrome.exe"]))
+    msedge.push(...onPath(["msedge.exe"]))
+  } else if (platform === "darwin") {
+    const roots = ["/Applications",
+      ...(typeof env.HOME === "string" && posix.isAbsolute(env.HOME)
+        ? [posix.join(env.HOME, "Applications")] : [])]
+    chrome = roots.map((root) => posix.join(root, "Google Chrome.app", "Contents", "MacOS", "Google Chrome"))
+    msedge = roots.map((root) => posix.join(root, "Microsoft Edge.app", "Contents", "MacOS", "Microsoft Edge"))
+    chrome.push(...onPath(["google-chrome", "google-chrome-stable"]))
+    msedge.push(...onPath(["microsoft-edge", "microsoft-edge-stable"]))
+  } else {
+    chrome = ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable",
+      "/opt/google/chrome/chrome",
+      ...onPath(["google-chrome", "google-chrome-stable"])]
+    msedge = ["/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable",
+      "/opt/microsoft/msedge/msedge",
+      ...onPath(["microsoft-edge", "microsoft-edge-stable"])]
+  }
+  return { chrome: [...new Set(chrome)], msedge: [...new Set(msedge)] }
+}
+async function executableFile(path, platform) {
+  try {
+    if (!(await stat(path)).isFile()) return false
+    if (platform !== "win32") await access(path, constants.X_OK)
+    return true
+  } catch { return false }
+}
+/** Presence booleans only; fixture-injectable like securityWarnings. */
+export async function probeBrowserPresence({
+  platform = process.platform, env = process.env, fileExists = null
+} = {}) {
+  const candidates = browserCandidates(platform, env ?? {})
+  const check = typeof fileExists === "function"
+    ? fileExists : (path) => executableFile(path, platform)
+  const found = async (paths) => (await Promise.all(paths.map(async (path) => {
+    try { return (await check(path)) === true } catch { return false }
+  }))).some(Boolean)
+  const [chrome, msedge] = await Promise.all([
+    found(candidates.chrome), found(candidates.msedge)])
+  return { chrome, msedge }
+}
+/**
+ * One browser check for the unconfigured sites, or null when every
+ * site configures a browser (channel/executablePath). Missing Chrome
+ * is a warning (ok:true), never a silent pass: Edge-only machines get
+ * the explicit msedge step, browser-less machines get the install
+ * step. A null presence means the probe itself failed.
+ */
+export function browserPresenceCheck({
+  chrome = null, msedge = null, unconfiguredSiteIds = []
+} = {}) {
+  const siteIds = [...new Set((Array.isArray(unconfiguredSiteIds)
+    ? unconfiguredSiteIds : [])
+    .filter((id) => typeof id === "string" && /^[a-z0-9-]{1,64}$/.test(id)))]
+  if (!siteIds.length) return null
+  const sites = siteIds.join(", ")
+  if (chrome === true) return { id: "browser", ok: true,
+    detail: `No browser is configured for site(s) ${sites}, so Google Chrome will be used by default, `
+      + "and Google Chrome was found on this computer. To use Microsoft Edge instead, "
+      + 'set "channel": "msedge" for the site in browser.json.' }
+  if (chrome === false && msedge === true) return {
+    id: "browser", ok: true, warning: true,
+    detail: `No browser is configured for site(s) ${sites} and Google Chrome was not found on this computer, `
+      + "but Microsoft Edge was found. Either install Google Chrome, or "
+      + 'set "channel": "msedge" for the site in browser.json so Microsoft Edge is used explicitly, '
+      + "then run doctor again." }
+  if (chrome === false && msedge === false) return {
+    id: "browser", ok: true, warning: true,
+    detail: `No browser is configured for site(s) ${sites}, and neither Google Chrome nor Microsoft Edge `
+      + "was found on this computer. Connect will fail with BROWSER_LAUNCH_FAILED until you "
+      + "install Google Chrome or Microsoft Edge (or, if one is installed somewhere unusual, "
+      + 'set "channel": "msedge" or an absolute executablePath for the site in browser.json), '
+      + "then run doctor again." }
+  return { id: "browser", ok: true, warning: true,
+    detail: `No browser is configured for site(s) ${sites}, and Google Chrome / Microsoft Edge presence `
+      + "could not be checked on this computer. Install Google Chrome, or "
+      + 'set "channel": "msedge" for the site in browser.json if you use Microsoft Edge, '
+      + "then run doctor again." }
+}
+export async function runDoctor({ browserProbe = null } = {}) {
   const checks = []
-  const trust = configTrustReport()
-  const profileDirMode = await modeOf(profileRoot(), "directory")
+  // A relative/control-char env directory is refused before any file
+  // is named: report it as the config check (code only, value never
+  // echoed) instead of crashing doctor or probing the cwd.
+  let trust, profileDirMode = null
+  try {
+    trust = configTrustReport()
+    profileDirMode = await modeOf(profileRoot(), "directory")
+  } catch (error) {
+    const code = errorCode(error, "INVALID_BROWSER_ENV_PATH")
+    return { ok: false, version: buildInfo().version, transport: "browser-ui-only",
+      sites: [], checks: [{ id: "config", ok: false,
+        detail: `${code}: a MaxRouter environment directory (config, browser profile or home) is not an absolute path, so nothing was read or honored. Set it to an absolute path locally; the value is not shown.` }] }
+  }
   let config
   try { config = readBrowserConfig(); checks.push({ id: "config", ok: true }) }
   catch (error) {
@@ -527,6 +641,7 @@ export async function runDoctor() {
   const executableSiteIds = []
   const selectorSiteIds = []
   const executablePermissionSiteIds = []
+  const unconfiguredSiteIds = []
   for (const site of SITES) {
     let optionsValid = false, optionsError = null, mapping
     const options = Object.hasOwn(config.sites, site.id) ? config.sites[site.id] : {}
@@ -550,6 +665,10 @@ export async function runDoctor() {
     } catch (error) { optionsError = errorCode(error, "INVALID_BROWSER_OPTIONS") }
     if (executableIssues.some((issue) => issue !== "relative"))
       executablePermissionSiteIds.push(site.id)
+    // Unconfigured = valid options with no browser choice at all;
+    // an invalid channel/executablePath already fails by name above.
+    if (optionsValid && !hasExecutable && !options.channel)
+      unconfiguredSiteIds.push(site.id)
     if (!optionsValid) mapping = unusableMapping(site, optionsError)
     else try {
       const report = mappingReport(site, selectorMap(site, options.selectors))
@@ -605,6 +724,21 @@ export async function runDoctor() {
     checks.push({ id: site.id, ok: failures.length === 0,
       detail: failures.length ? failures.join(" | ")
         : "Mapping and model picker present, not live-verified. Browser/site access must be checked locally." })
+  }
+  if (unconfiguredSiteIds.length) {
+    // A failed probe warns as unknown; it never crashes doctor or
+    // silently claims a browser is present.
+    let presence = { chrome: null, msedge: null }
+    try {
+      const probed = typeof browserProbe === "function"
+        ? await browserProbe() : await probeBrowserPresence()
+      presence = {
+        chrome: probed?.chrome === true ? true : probed?.chrome === false ? false : null,
+        msedge: probed?.msedge === true ? true : probed?.msedge === false ? false : null
+      }
+    } catch { /* keep unknown presence */ }
+    const browserCheck = browserPresenceCheck({ ...presence, unconfiguredSiteIds })
+    if (browserCheck) checks.push(browserCheck)
   }
   checks.push(...securityWarnings({ profileDirMode, executableSiteIds, selectorSiteIds,
     executablePermissionSiteIds, configSources: trust.sources }))

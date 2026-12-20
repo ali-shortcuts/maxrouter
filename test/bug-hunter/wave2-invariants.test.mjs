@@ -55,7 +55,7 @@ import {
 import {
   planToolResultDelivery, chunkToolResult, verifyChunkManifest,
   verifyChunkReassembly, parseToolResultChunkAck, toolResultChunkAckLine,
-  buildSpillToolResultPrompt, utf8ByteLength
+  buildSpillToolResultPrompt, utf8ByteLength, renderInlineToolResultPrompt
 } from "../../src/browser/tool-result-chunking.mjs"
 import {
   createAgentGuardState, snapshotGuardState, restoreGuardState,
@@ -1483,11 +1483,15 @@ test("wave2 chunking: reassembly is byte-exact and prompts fit the bound (fuzz)"
       throwsCoded(() => verifyChunkReassembly(manifest, parts.slice(1).map((p) => p.payload)),
         /^BROWSER_TOOL_RESULT_REASSEMBLY_MISMATCH/)
     }
-    // Delivery plan agrees with the chunker.
+    // Delivery plan agrees with the chunker. Inline is charged the
+    // rendered prompt (framing included) against the prompt bound,
+    // so a result near the cap chunks instead of overflowing it.
     const plan = planToolResultDelivery(content, {
       ...CHUNK_IDENTITY, maxPromptBytes, maxParts: 64
     })
-    if (manifest.totalBytes <= maxPromptBytes) expect(plan.kind).toBe("inline")
+    const inlineBytes = utf8ByteLength(renderInlineToolResultPrompt({
+      content, ...CHUNK_IDENTITY }))
+    if (inlineBytes <= maxPromptBytes) expect(plan.kind).toBe("inline")
     else {
       expect(plan.kind).toBe("chunked")
       expect(plan.partCount).toBe(manifest.partCount)
