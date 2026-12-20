@@ -9,7 +9,8 @@ import { readFileSync } from "node:fs"
 
 /**
  * @typedef {Object} BuildInfo
- * @property {string} version
+ * @property {string} version two-number display version (owner rule)
+ * @property {string} internalVersion package.json semver, internal only
  * @property {string} runtime
  * @property {string} runtimeVersion
  * @property {string} node
@@ -49,7 +50,12 @@ export function buildInfo() {
   const bun = /** @type {{ Bun?: { version?: string } }} */ (globalThis).Bun
   const isBun = typeof bun !== "undefined"
   const info = {
-    version,
+    // Owner rule (2026-12-20): every user-visible version is two
+    // numbers (0.2, 0.3, ..., 1.0) — tags, titles, docs, UI,
+    // changelog. package.json keeps three-part semver (0.2.0) only
+    // because npm tooling requires it; it is never displayed.
+    version: version.replace(/\.0$/, ""),
+    internalVersion: version,
     runtime: isBun ? "bun" : "node",
     runtimeVersion: isBun ? String(bun?.version || "?") : String(process.versions?.node || "?"),
     node: String(process.versions?.node || "?")
@@ -58,7 +64,7 @@ export function buildInfo() {
   return info
 }
 
-/** banner() -> "maxrouter/2.1.0 bun 1.4.5" — safe to log. */
+/** banner() -> "maxrouter/0.2 bun 1.4.5" — safe to log. */
 export function banner() {
   const b = buildInfo()
   return `maxrouter/${b.version} ${b.runtime} ${b.runtimeVersion}`
