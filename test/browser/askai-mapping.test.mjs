@@ -103,7 +103,7 @@ async function cancel(runtime, flow) {
 }
 
 describe("askai two-path auth stays fail-closed without a map", () => {
-  test("cookie-paste is step 1 for a missing map: valid paste opens the authenticated session, confirm reports the observation and never connects", async () => {
+  test("cookie-paste is step 1 for a missing map: valid paste applies cookies (sign-in not proven), confirm reports the observation and never connects", async () => {
     await withRuntime(async (runtime, seen) => {
       const flow = await runtime.authorize("cookie-paste")
       expect((await runtime.authorize("cookie-paste")).url).toBe(flow.url)
@@ -127,17 +127,17 @@ describe("askai two-path auth stays fail-closed without a map", () => {
       expect((await send(value)).status).toBe(409)
       expect(seen.added).toHaveLength(1)
       expect(await (await fetch(flow.url)).text()).not.toContain("fixture-only")
-      // Confirming observes the authenticated page but never connects:
+      // Confirming observes the page (sign-in not proven) and settles
       // 409 with the observation, no credential, no chat, no catalogue.
       const observed = await fetch(flow.url, { method: "POST", headers: { origin: new URL(flow.url).origin } })
       expect(observed.status).toBe(409)
       const text = await observed.text()
       expect(text).toContain("BROWSER_MAPPING_REQUIRED")
-      expect(text).toContain("Observed in the authenticated page: composer yes, send yes, new chat yes, model picker yes")
+      expect(text).toContain("Observed on the website page (sign-in state not proven): composer yes, send yes, new chat yes, model picker yes")
       expect(text).toContain("need a completed chat")
       expect(text).toContain("No chat was sent")
       expect(runtime.catalogues.size).toBe(0)
-      await cancel(runtime, flow)
+      await expect(flow.callback()).rejects.toThrow("BROWSER_MAPPING_REQUIRED")
       expect(seen.closed).toBe(1)
     })
   })

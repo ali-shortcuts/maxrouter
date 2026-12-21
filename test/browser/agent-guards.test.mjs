@@ -618,3 +618,23 @@ test("observeAnswer trims envelope boundary in linear time (CodeQL ReDoS regress
   expect(candidate.decision.action).toBe("accept")
   expect(candidate.decision.kind).toBe("tool-call-candidate")
 })
+
+test("done claim needs successful same-class tool evidence", () => {
+  const claim = "I edited the file and ran the tests; all tests pass."
+  // Errored read substantiates nothing.
+  let state = runCall(createAgentGuardState(), "read_file",
+    { path: "a.txt" }, "permission denied", true)
+  let verdict = observeAnswer(state, claim, { policy: policy() })
+  expect(verdict.decision.action).not.toBe("accept")
+  // Successful read alone cannot document edit/run claims.
+  state = runCall(createAgentGuardState(), "read_file",
+    { path: "a.txt" }, "contents")
+  verdict = observeAnswer(state, claim, { policy: policy() })
+  expect(verdict.decision.action).not.toBe("accept")
+  // Successful edit substantiates the final summary.
+  state = runCall(state, "edit_file",
+    { path: "a.txt", content: "x" }, "ok")
+  verdict = observeAnswer(state, claim, { policy: policy() })
+  expect(verdict.decision.action).toBe("accept")
+  expect(verdict.decision.acceptedAsDone).toBe(true)
+})

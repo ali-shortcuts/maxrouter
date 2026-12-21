@@ -230,7 +230,7 @@ test("duckai cookie entry accepts own-site JSON now that the live map is complet
 })
 
 for (const id of ["arena", "infinall"]) {
-  test(`${id} cookie entry is step 1 for a missing map: valid paste opens the session, confirm reports the observation and never connects`, async () => {
+  test(`${id} cookie entry: valid paste opens the session, confirm never connects without a validated map/driver`, async () => {
     await fixture(async (runtime, seen) => {
       const flow = await runtime.authorize("cookie-paste")
       expect((await runtime.authorize("cookie-paste")).url).toBe(flow.url)
@@ -239,7 +239,13 @@ for (const id of ["arena", "infinall"]) {
       expect(html).toContain('<textarea id="site-cookies"')
       expect(html).not.toContain(' disabled></textarea>')
       expect(html).not.toContain('type="file"')
-      expect(html).toContain("Cookie entry is step 1")
+      if (id === "arena") {
+        // Candidate structural driver: cookie entry is a connect
+        // path, but confirmation validates every locator uniquely
+        // on the signed-in page and liveChatVerified stays false.
+        expect(html).toContain("Candidate driver")
+        expect(html).toContain("liveChatVerified is false")
+      } else expect(html).toContain("Cookie entry is step 1")
       expect(seen.opened).toBe(0)
       const send = (cookies) => fetch(`${flow.url}/cookies`, { method: "POST", headers: { origin: new URL(flow.url).origin }, body: new URLSearchParams({ cookies }) })
       expect((await send("private-not-parsed")).status).toBe(409)
@@ -253,14 +259,27 @@ for (const id of ["arena", "infinall"]) {
       expect(seen.navigations).toEqual([siteById(id).url])
       expect((await send(value)).status).toBe(409)
       expect(seen.added).toHaveLength(1)
+      const catalogueKeysBefore = [...runtime.catalogues.keys()]
       const observed = await fetch(flow.url, { method: "POST", headers: { origin: new URL(flow.url).origin } })
       expect(observed.status).toBe(409)
       const text = await observed.text()
-      expect(text).toContain("BROWSER_MAPPING_REQUIRED")
-      expect(text).toContain("Observed in the authenticated page: composer yes, send yes, new chat no, model picker no")
-      expect(text).toContain("No chat was sent")
-      expect(runtime.catalogues.size).toBe(0)
-      await cancel(runtime, flow)
+      if (id === "arena") {
+        // Mock page cannot validate candidate locators: fail closed,
+        // no catalogue claimed, nothing dispatched.
+        expect(text).toContain("Not ready")
+        expect(text).toContain("No chat message was sent")
+      } else {
+        expect(text).toContain("BROWSER_MAPPING_REQUIRED")
+        expect(text).toContain("Observed on the website page (sign-in state not proven): composer yes, send yes, new chat no, model picker no")
+        expect(text).toContain("No chat was sent")
+      }
+      expect([...runtime.catalogues.keys()]).toEqual(catalogueKeysBefore)
+      if (id === "arena") await cancel(runtime, flow)
+      else {
+        // Confirm settled the attempt promptly with the precise code.
+        for (const helper of runtime.helpers) helper.cancel()
+        await expect(flow.callback()).rejects.toThrow("BROWSER_MAPPING_REQUIRED")
+      }
       expect(seen.closed).toBe(1)
     }, id)
   })
@@ -403,7 +422,7 @@ test("inline cookie paste for a missing map returns the observation directly and
     const result = await flow.callback()
     expect(result.type).toBe("failed")
     expect(result.error).toContain("BROWSER_MAPPING_REQUIRED")
-    expect(result.error).toContain("Observed in the authenticated page: composer yes, send yes, new chat no, model picker no")
+    expect(result.error).toContain("Observed on the website page (sign-in state not proven): composer yes, send yes, new chat no, model picker no")
     expect(result.error).toContain("No chat was sent")
     expect(result.error).not.toContain("fixture-only")
     expect(seen.opened).toBe(1)

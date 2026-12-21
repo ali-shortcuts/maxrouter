@@ -21,16 +21,25 @@ import { classifyArenaPickerLabel, evaluateArenaSideBySideTurn }
   from "../../src/browser/sites.mjs"
 import { BrowserRuntime } from "../../src/browser/runtime.mjs"
 import { randomUUID } from "node:crypto"
+const FP = `arena-account-${"a".repeat(64)}`
 
 const SIGNED_IN = Object.fromEntries(ARENA_SECTIONS.map((s) => [
   s.id, { mapped: true, evidenceSource: "signed-in-owner-machine" }]))
 const obs = (extra = {}) => ({
+  mode: "Chat",
+  modeCandidates: [
+    { mode: "Chat", label: "Chat", active: true },
+    { mode: "Agent", label: "Agent" }
+  ],
+  modality: "Text",
+  composer: { sideBySideActive: false, mentionEntry: null,
+    mentionModels: [] },
   section: "text",
   candidates: [
     { section: "text", label: "Text", active: true },
     { section: "code", label: "Code" }
   ],
-  turnState: "between-turns", accountState: "signed-in",
+  turnState: "between-turns", accountState: "signed-in", accountFingerprint: FP,
   selectedLabel: "model-a", ...extra
 })
 const rejectsWith = async (promise, code) => {
@@ -99,26 +108,26 @@ test("placeholder trigger labels never mint a model identity", () => {
   for (const label of ["Model", "Select model", "Choose a model",
       "No model selected", "unknown model", "Loading models", "—", "..."]) {
     expect(() => arenaSectionIdentity("text",
-      { label, accountState: "signed-in" }), label)
+      { label, accountState: "signed-in", accountFingerprint: FP }), label)
       .toThrow("BROWSER_ARENA_IDENTITY_UNPROVEN")
     expect(() => classifyArenaPickerLabel(label), label)
       .toThrow("INVALID_ARENA_PICKER_LABEL")
   }
-  expect(() => arenaSectionIdentity("side-by-side", {
-    accountState: "signed-in",
-    slots: [{ slot: "slot-a", label: "Model" },
-      { slot: "slot-b", label: "model-b" }]
+  expect(() => arenaSectionIdentity("text", {
+    accountState: "signed-in", accountFingerprint: FP,
+    composer: { sideBySideActive: true, mentionEntry: "@",
+      mentionModels: ["Model", "model-b"] }
   })).toThrow("BROWSER_ARENA_IDENTITY_UNPROVEN")
 })
 
 test("control and bidi-spoof characters in labels fail closed, coded", () => {
   for (const label of ["model\n-a", "model-a\u202e", "model\u0007-a"]) {
     expect(() => arenaSectionIdentity("text",
-      { label, accountState: "signed-in" }))
+      { label, accountState: "signed-in", accountFingerprint: FP }))
       .toThrow("BROWSER_ARENA_IDENTITY_UNPROVEN")
   }
   expect(() => arenaSectionIdentity("auto",
-    { label: "x\u0007y", accountState: "signed-in" }))
+    { label: "x\u0007y", accountState: "signed-in", accountFingerprint: FP }))
     .toThrow("BROWSER_ARENA_IDENTITY_UNPROVEN")
 })
 
@@ -135,7 +144,7 @@ test("switch landing on a placeholder label stalls, never announces", async () =
 // ---- duplicate labels / picker completeness -----------------------------
 
 const picker = (rows, extra = {}) => ({
-  open: true, virtualized: false, complete: true,
+  open: true, virtualized: false, complete: true, filter: "Text",
   totalCount: rows.length, rows, ...extra })
 
 test("visually duplicate picker labels are ambiguous in every spelling", () => {
@@ -149,7 +158,7 @@ test("visually duplicate picker labels are ambiguous in every spelling", () => {
   for (const [a, b] of pairs) {
     expect(() => resolveArenaPickerIdentity("text", picker([
       { label: a, selected: true }, { label: b }]),
-      { accountState: "signed-in" }), `${a} vs ${b}`)
+      { accountState: "signed-in", accountFingerprint: FP }), `${a} vs ${b}`)
       .toThrow("BROWSER_ARENA_SECTION_AMBIGUOUS")
   }
 })
@@ -157,19 +166,19 @@ test("visually duplicate picker labels are ambiguous in every spelling", () => {
 test("closed, incomplete, over-total or key-duplicated pickers prove nothing", () => {
   const rows = [{ label: "model-a", selected: true }]
   expect(() => resolveArenaPickerIdentity("text",
-    picker(rows, { open: false }), { accountState: "signed-in" }))
+    picker(rows, { open: false }), { accountState: "signed-in", accountFingerprint: FP }))
     .toThrow("BROWSER_ARENA_IDENTITY_UNPROVEN")
   expect(() => resolveArenaPickerIdentity("text",
     picker(rows, { complete: false, totalCount: null }),
-    { accountState: "signed-in" }))
+    { accountState: "signed-in", accountFingerprint: FP }))
     .toThrow("BROWSER_ARENA_IDENTITY_UNPROVEN")
   expect(() => resolveArenaPickerIdentity("text",
     picker([...rows, { label: "model-b" }], { totalCount: 1 }),
-    { accountState: "signed-in" }))
+    { accountState: "signed-in", accountFingerprint: FP }))
     .toThrow("BROWSER_ARENA_IDENTITY_UNPROVEN")
   expect(() => resolveArenaPickerIdentity("text", picker([
     { label: "model-a", selected: true, rowKey: "k1" },
-    { label: "model-b", rowKey: "k1" }]), { accountState: "signed-in" }))
+    { label: "model-b", rowKey: "k1" }]), { accountState: "signed-in", accountFingerprint: FP }))
     .toThrow("BROWSER_ARENA_SECTION_AMBIGUOUS")
 })
 
@@ -256,7 +265,7 @@ test("restored completed switch is not dispatch-eligible until re-verified", asy
     driver: fixture.driver, sections: SIGNED_IN,
     clock: () => 1_700_000_000_000 })
   expect(restored.dispatchEligible("code")).toBe(false)
-  await rejectsWith(restored.resume(), "BROWSER_ARENA_SECTION_DRIFT")
+  await rejectsWith(restored.resume({ explicitOwnerReauthorization: true }), "BROWSER_ARENA_SECTION_DRIFT")
   expect(fixture.counters.activations).toEqual(["code"])
   // Back in Code, resume re-verifies without a click or re-announce.
   fixture.setSection("code")
@@ -265,7 +274,7 @@ test("restored completed switch is not dispatch-eligible until re-verified", asy
     driver: fixture.driver, sections: SIGNED_IN,
     onEvent: (event) => events.push(event),
     clock: () => 1_700_000_000_000 })
-  const resumed = await restored2.resume()
+  const resumed = await restored2.resume({ explicitOwnerReauthorization: true })
   expect(resumed.section).toBe("code")
   expect(resumed.identity.label).toBe("fixture-model-a")
   expect(restored2.dispatchEligible("code")).toBe(true)
@@ -375,7 +384,7 @@ test("plan: forged stay, unknown action and empty owner choice fail closed", () 
     .toBe("BROWSER_ARENA_IDENTITY_UNPROVEN")
 })
 
-test("apply: plain stay without a switcher fails closed, no announcement", async () => {
+test("apply: plain stay without a switcher is exact mapping-required, no announcement", async () => {
   const decision = routeArenaRequest({ intent: "general",
     availability: { mappedSections: ["text"],
       sectionLabels: { text: ["Model X"] } },
@@ -385,7 +394,7 @@ test("apply: plain stay without a switcher fails closed, no announcement", async
   await rejectsWith(applyArenaSectionSwitch({
     decision, currentSection: "text", switcher: null,
     announce: (text) => { announced = text } }),
-  "BROWSER_ARENA_SECTION_UNMAPPED")
+  "BROWSER_MAPPING_REQUIRED")
   expect(announced).toBeNull()
   // With a verified switcher the stay is proven already-there.
   const { fixture, switcher } = signedInSwitcher({
@@ -585,7 +594,7 @@ test("active locked control and placeholder picker rows fail closed", () => {
   expect(verdict.ok).toBe(false)
   expect(() => resolveArenaPickerIdentity("text", picker([
     { label: "model-a", selected: true }, { label: "Select model" }]),
-    { accountState: "signed-in" }))
+    { accountState: "signed-in", accountFingerprint: FP }))
     .toThrow("BROWSER_ARENA_IDENTITY_UNPROVEN")
 })
 
@@ -638,7 +647,7 @@ test("already-there stall snapshot round-trips and resumes click-free", async ()
   const restored = ArenaSectionSwitcher.restore(snapshot, {
     driver: fixture.driver, sections: SIGNED_IN,
     clock: () => 1_700_000_000_000 })
-  const resumed = await restored.resume()
+  const resumed = await restored.resume({ explicitOwnerReauthorization: true })
   expect(resumed.alreadyThere).toBe(true)
   expect(fixture.counters.activations).toEqual([])
   expect(restored.dispatchEligible("code")).toBe(true)

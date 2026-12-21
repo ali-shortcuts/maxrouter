@@ -49,7 +49,7 @@ test("signed-in states, picker search and lifecycle evidence keys are structured
     await import("../../src/browser/sites.mjs")
   expect(SITE_SURFACES.arena.stateEvidence).toMatchObject({
     generating: "observed", done: "observed", login: "observed", challenge: "observed" })
-  expect(SITE_SURFACES.arena.picker.search).toContain("observed signed-in")
+  expect(SITE_SURFACES.arena.picker.search).toContain("signed-in evidence")
   for (const key of ["termsGateObserved", "busyStopLifecycle", "followUpTurnCounting"])
     expect(ARENA_CANDIDATE_EVIDENCE).toContain(key)
   const cloud = evaluateArenaCandidateMapping("Chat+Text", {

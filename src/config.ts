@@ -1,5 +1,5 @@
 /** Browser-only public configuration. No endpoint, credential or solver options. */
-export type SiteId = "duckai" | "g4f" | "askai" | "t3-chat" | "gemma" | "infinall" | "arena";
+export type SiteId = "duckai" | "g4f" | "askai" | "t3-chat" | "gemma" | "infinall" | "arena" | "deepseek";
 export interface BrowserSelectors {
   composer?: string;
   send?: string;
@@ -10,6 +10,8 @@ export interface BrowserSelectors {
   done?: string;
   error?: string;
   modelSelect?: string;
+  /** Reviewed provider select scoping the model catalogue (G4F); its options are providers, never models. */
+  providerSelect?: string;
   modelTrigger?: string;
   modelOptions?: string;
   modelIdAttribute?: string;
@@ -30,7 +32,23 @@ export interface BrowserSiteOptions {
    * refused (INVALID_BROWSER_EXECUTABLE) where POSIX checks apply.
    */
   executablePath?: string;
+  /**
+   * Per-send observation budget; also the default total active
+   * host-turn budget (queue + prep + repair/chunk + generation)
+   * when turnTimeoutMs is not set.
+   */
   timeoutMs?: number;
+  /**
+   * Total active host-turn budget in ms, covering queueing,
+   * preparation and every internal repair/chunk send together.
+   * Human CAPTCHA pause time is credited separately, up to
+   * captchaWaitMs in total per turn. Expiry before dispatch is a
+   * precise BROWSER_HOST_TURN_TIMEOUT; expiry during generation
+   * observation is the precise BROWSER_RESPONSE_TIMEOUT stall
+   * diagnostic with the expired budget noted. A dispatched turn
+   * is never resent.
+   */
+  turnTimeoutMs?: number;
   maxConversations?: number;
   conversationIdleMs?: number;
   /** How long a probe pauses for a human to solve a site CAPTCHA. */
@@ -42,6 +60,14 @@ export interface BrowserSiteOptions {
    * enabled)", no tier is claimed, and expiry/revoke turn it off.
    * `acknowledged` must be exactly "enable tools (untested)".
    */
+  /**
+   * Arena-only reviewed catalogue scope: model identity is scoped
+   * by mode/modality, never guessed from page text. Only the exact
+   * Chat/Text and Chat/Code shapes are accepted; any other site or
+   * shape fails closed. Scope alone never enables Arena chat — a
+   * reviewed selector map is still required.
+   */
+  catalogueScope?: { mode: "Chat"; modality: "Text" | "Code" };
   toolOptIns?: Array<{
     modelId: string;
     acknowledged: "enable tools (untested)";

@@ -5,10 +5,11 @@ import { SITES, selectorMap, mappingReport } from "./browser/sites.mjs"
 import { readBrowserConfig, configTrustReport, executablePathIssues } from "./browser/config.mjs"
 import { profileRoot } from "./browser/profiles.mjs"
 import { validateOptions } from "./browser/runtime.mjs"
+import { effectiveBrowser } from "./browser/options.mjs"
 import { buildInfo } from "./core/version.mjs"
 import { MODEL_TEST_TIERS, activeToolOptIn, toolOptInGuidance } from "./browser/model-tests.mjs"
 import { testedFlagsOf } from "./browser/provider.mjs"
-import { bugMonitorSummary, readBugMonitorSummary } from "./browser/bug-monitor.mjs"
+import { bugMonitorSummary, siteBugMonitorSummary } from "./browser/bug-monitor.mjs"
 
 // Security warnings are checks with ok:true and warning:true: they
 // never fail the report by themselves, but they are always shown.
@@ -160,10 +161,17 @@ export function modelReadiness({
     && /^[A-Z][A-Z0-9_]+$/.test(mapping.error) ? mapping.error : null
   const chatReady = mapping?.chatReady === true
   const pickerReady = mapping?.pickerReady === true
+  // Candidate structural driver (Arena, no custom map): not a
+  // reviewed map and never chatReady, but discovery/chat may be
+  // attempted and fail closed on structural validation. Only when
+  // no map error is recorded; a custom incomplete map stays missing.
+  const candidate = Boolean(mapping?.candidateDriver) && !mapError && !chatReady
   const mapState = !mapping ? "unknown"
     : mapError && mapError !== "BROWSER_MAPPING_REQUIRED" ? "invalid"
+    : candidate ? "candidate"
     : !chatReady ? "missing" : !pickerReady ? "picker-missing" : "ready"
-  const map = { state: mapState, chatReady, pickerReady, missing, error: mapError }
+  const map = { state: mapState, chatReady, pickerReady, missing, error: mapError,
+    ...(candidate ? { candidateDriver: "candidate-structural" } : {}) }
   // Owner opt-in (untested): only a live entry for this exact scoped
   // identity counts, and a recorded marker failure outranks it.
   const activeOptIn = identityExact && flags.failed !== true
@@ -217,7 +225,10 @@ export function modelReadiness({
         "Run: maxrouter doctor --json and confirm pickerReady is true"] }
   } else if (!identityExact) {
     toolCall = { advertised: false, reason: "identity-required",
-      detail: "map is ready but no exact model identity (model + guest/signed-in) was supplied and no claim is read here, so no tier or tool_call claim is made; a host may still hold an L4 claim this view cannot see" }
+      detail: (mapState === "candidate"
+        ? "candidate structural driver only (not a reviewed map, liveChatVerified=false, live plugin proof pending owner sign-in) and no exact model identity (model + guest/signed-in) was supplied"
+        : "map is ready but no exact model identity (model + guest/signed-in) was supplied")
+        + " and no claim is read here, so no tier or tool_call claim is made; a host may still hold an L4 claim this view cannot see" }
     nextAction = { id: "discover-exact-model",
       summary: `Discover the exact selectable model ID for ${siteId}, then check its readiness with that identity`,
       command: `maxrouter_models ${JSON.stringify({ site: siteId,
@@ -427,7 +438,9 @@ export function hostAccountNaming({ site, siteLabel, account = {} } = {}) {
   // The legacy route stays with slot 1 (the migrated connection);
   // the omitted MCP selector follows the active account instead.
   return projected.index === 1
-    ? { providerRoute: `maxrouter-${siteId}`, legacyRoute: `multiverse-${siteId}`,
+    ? { providerRoute: `maxrouter-${siteId}`,
+        // DeepSeek Chat postdates the rename: no legacy alias.
+        legacyRoute: siteId === "deepseek" ? null : `multiverse-${siteId}`,
         displayName: `MaxRouter · ${name} · ${projected.label}`,
         mcpAccount: projected.active ? null : projected.accountId,
         isDefault: projected.active }
@@ -605,6 +618,9 @@ async function bugMonitorReport() {
       error: errorCode(error, "BROWSER_BUG_MONITOR_UNSAFE"),
       totals: { events: 0, failures: 0, successes: 0 },
       bySite: {}, byOperation: {}, byOutcome: {}, byStage: {}, byErrorCode: {},
+      byErrorClass: {}, bySection: {}, byToolLoopStage: {}, byDiagnosis: {},
+      byRetrySafety: {}, byGuardReason: {}, byRoute: {}, byPhase: {}, byGate: {},
+      integrity: { droppedLines: 0, oversized: false }, latestBySite: {},
       latest: [], latestFailures: [] }
   }
 }
@@ -648,6 +664,7 @@ export async function runDoctor({ browserProbe = null } = {}) {
           executableSiteIds: union("executableSiteIds"),
           selectorSiteIds: union("selectorSiteIds") })] }
   }
+  const bugSummary = await bugMonitorReport()
   const nodeOk = Number(process.versions.node.split(".")[0]) >= 20
   checks.push({ id: "node", ok: nodeOk, ...(nodeOk ? {} : { detail: `Node ${process.versions.node} found; Node >= 20 is required` }) })
   const sites = []
@@ -689,7 +706,8 @@ export async function runDoctor({ browserProbe = null } = {}) {
       // every site's mapping has identical keys. A lone named code
       // in missing (mappingReport's invalid-map fallback) keeps
       // its own name instead of being relabelled mapping-required.
-      const error = report.chatReady ? null
+      const candidateArena = site.id === "arena" && !hasSelectors
+      const error = report.chatReady || candidateArena ? null
         : report.missing.length === 1 && /^[A-Z][A-Z0-9_]+$/.test(report.missing[0])
           ? report.missing[0] : "BROWSER_MAPPING_REQUIRED"
       mapping = { ...report, error }
@@ -712,11 +730,25 @@ export async function runDoctor({ browserProbe = null } = {}) {
     // Doctor is offline and reads no connections, so it names only the
     // migrated default account (Account 1) with state "unknown"; the
     // host/status projection lists every account with its real state.
-    // Bug monitor summary (Arena): basename/count/last stage only —
-    // never the path, event contents, or any credential. Offline.
-    const bugMonitor = site.id === "arena"
-      ? await readBugMonitorSummary("arena").catch(() => null) : null
-    sites.push({ id: site.id, url: site.url, bugMonitor, readiness: accountReadiness({ site: site.id, account: { label: "Account 1", index: 1, enabled: true, state: "unknown" }, mapping, toolOptIns: optionsValid ? options.toolOptIns ?? [] : [] }), authModes: [...mapping.authModes], manualGoogleStatus: mapping.manualGoogleStatus, guestEligible: mapping.guestEligible, maxConversations: optionsValid ? options.maxConversations ?? 8 : 8, conversationIdleMs: optionsValid ? options.conversationIdleMs ?? 1200000 : 1200000, optionsValid, mappingReady, mapping, executableFound, channel: optionsValid ? options.channel ?? null : null, liveChatVerified: false })
+    // Bug monitor summary for EVERY site: basename/count/exact last
+    // stage+code+diagnosis+retry only — never the path, event
+    // contents, or any credential. Offline, from the one summary.
+    const bugMonitor = siteBugMonitorSummary(bugSummary, site.id)
+    // Effective browser class/channel per site (closed enums only;
+    // the executable path is never shown). Bundled Chromium and a
+    // channel silently overridden by executablePath warn: pages can
+    // load while Duck.ai refuses chat POSTs with HTTP 418.
+    const browser = optionsValid ? effectiveBrowser(options) : null
+    if (browser?.bundledChromium) checks.push({
+      id: `${site.id}-browser-class`, ok: true, warning: true,
+      detail: `${site.id} uses bundled Chromium (effective channel: ${browser.effectiveChannel ?? "custom executable"}), not Google Chrome/Microsoft Edge: sites such as Duck.ai may load and list models yet refuse chat requests (HTTP 418). Install Google Chrome or set "channel": "chrome" (or "msedge" for Edge) for ${site.id} in browser.json, then reconnect. The executable path is not shown.` })
+    if (browser?.channelOverridden) checks.push({
+      id: `${site.id}-browser-override`, ok: true, warning: true,
+      detail: `${site.id}: executablePath overrides the configured channel "${browser.configuredChannel}", so that channel is not used; the effective browser class is ${browser.browserClass}. Remove executablePath to use the channel, or remove the channel to keep the custom executable. The path is not shown.` })
+    if (site.id === "deepseek" && mappingReady) checks.push({
+      id: "deepseek-login-gated", ok: true, warning: true,
+      detail: "deepseek: structural driver ready (DeepThink/Search toggle modes; no model selector), but login-gated with no guest chat and plugin live proof pending owner manual sign-in in the isolated profile. Terms bar robot/automatic capture-copying and account sharing, free chat has an unpublished daily quota (never unlimited), data is stored/processed in China: explicit opt-in at owner account risk. Signed-out listing fails closed with zero modes." })
+    sites.push({ id: site.id, url: site.url, bugMonitor, browser, readiness: accountReadiness({ site: site.id, account: { label: "Account 1", index: 1, enabled: true, state: "unknown" }, mapping, toolOptIns: optionsValid ? options.toolOptIns ?? [] : [] }), authModes: [...mapping.authModes], manualGoogleStatus: mapping.manualGoogleStatus, manualGoogleEvidence: mapping.manualGoogleEvidence, guestEligible: mapping.guestEligible, maxConversations: optionsValid ? options.maxConversations ?? 8 : 8, conversationIdleMs: optionsValid ? options.conversationIdleMs ?? 1200000 : 1200000, optionsValid, mappingReady, mapping, executableFound, channel: optionsValid ? options.channel ?? null : null, liveChatVerified: false })
     // Every failure is named in detail; no priority order may hide
     // a mapping failure behind an executable/picker failure.
     // pickerReady blocks ok separately from mappingReady: without
@@ -733,7 +765,9 @@ export async function runDoctor({ browserProbe = null } = {}) {
       failures.push(`${mapping.error}: custom selectors are invalid; fix browser.json locally. Site defaults are not substituted.`)
     if (optionsValid && !mapping.pickerReady
       && (!mapping.error || mapping.error === "BROWSER_MAPPING_REQUIRED"))
-      failures.push("BROWSER_CATALOGUE_UNAVAILABLE: model picker is not ready (pickerReady is false); configure a reviewed model picker (modelSelect or the complete modelTrigger/modelOptions/modelIdAttribute triple).")
+      failures.push(site.id === "arena" && !hasSelectors
+        ? "ARENA_CANDIDATE_STRUCTURAL: no CSS selector map is pinned (chatReady/pickerReady stay false, liveChatVerified=false); the candidate driver lists/dispatches only when every role/accessible-name locator validates uniquely on the current signed-in page, otherwise it fails closed with zero dispatch. Do not configure guessed selectors; live plugin proof is pending owner sign-in in the isolated browser."
+        : "BROWSER_CATALOGUE_UNAVAILABLE: model picker is not ready (pickerReady is false); configure a reviewed model picker (modelSelect or the complete modelTrigger/modelOptions/modelIdAttribute triple).")
     if (executableIssues.some((issue) => issue === "owner" || issue === "writable"))
       failures.push("INVALID_BROWSER_EXECUTABLE: executablePath target is owned by another user or world-writable; it will be refused instead of run. The path is not shown.")
     if (executableFound === false && !executableIssues.includes("relative"))
@@ -760,16 +794,28 @@ export async function runDoctor({ browserProbe = null } = {}) {
   checks.push(...securityWarnings({ profileDirMode, executableSiteIds, selectorSiteIds,
     executablePermissionSiteIds, configSources: trust.sources }))
   return { ok: checks.every((check) => check.ok), version: buildInfo().version, transport: "browser-ui-only", sites, checks,
-    bugMonitor: await bugMonitorReport() }
+    bugMonitor: bugSummary }
 }
 export function formatReport(report) {
   const bug = report.bugMonitor
   const bugLine = bug ? [bug.paths
-    ? `${bug.totals?.failures ? "WARN" : "OK"} bug-monitor: ${bug.paths.events} events=${bug.totals?.events ?? 0} failures=${bug.totals?.failures ?? 0} summary=${bug.paths.summary} export: maxrouter bugs export`
+    ? `${bug.totals?.failures || bug.integrity?.droppedLines || bug.integrity?.oversized ? "WARN" : "OK"} bug-monitor: ${bug.paths.events} events=${bug.totals?.events ?? 0} failures=${bug.totals?.failures ?? 0}${bug.integrity?.droppedLines ? ` droppedLines=${bug.integrity.droppedLines}` : ""}${bug.integrity?.oversized ? " oversized=true" : ""} summary=${bug.paths.summary} export: maxrouter bugs export`
     : `WARN bug-monitor: ${bug.error || "BROWSER_BUG_MONITOR_UNSAFE"} (file was not read)`] : []
+  const bugSiteLines = (report.sites ?? [])
+    .filter((site) => site.bugMonitor?.lastCode)
+    .map((site) => { const b = site.bugMonitor
+      return `WARN bug-monitor ${site.id}: last=${b.lastStep} code=${b.lastCode}`
+        + `${b.lastDiagnosis ? ` diagnosis=${b.lastDiagnosis}` : ""}`
+        + `${b.lastHttpStatus ? ` http=${b.lastHttpStatus}` : ""}`
+        + `${b.lastRoute ? ` route=${b.lastRoute}` : ""}`
+        + `${b.lastTermsGate ? " termsGate=true" : ""}`
+        + `${b.lastGate ? ` gate=${b.lastGate}` : ""}`
+        + `${b.lastGateSignal ? ` signal=${b.lastGateSignal}` : ""}`
+        + ` retry=${b.lastRetrySafety ?? "unknown"}` })
   return [`MaxRouter doctor: ${report.ok ? "configuration ready (not a live test)" : "setup required"}`,
     ...report.checks.map((check) => `${check.warning ? "WARN" : check.ok ? "OK" : "FAIL"} ${check.id}${check.detail ? `: ${check.detail}` : ""}`),
     ...bugLine,
+    ...bugSiteLines,
     ...(report.sites ?? []).filter((site) => site.readiness)
       .map((site) => formatReadiness(site.readiness))].join("\n")
 }

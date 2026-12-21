@@ -244,7 +244,7 @@ test("Arena connect 403: window/profile preserved, Google not reached, stage rec
     expect(seen.closed).toBe(0)
     expect(flow.instructions).toContain("HTTP 403")
     expect(flow.instructions).toContain("Continue with Google was not reached")
-    expect(flow.instructions).toContain("window and its profile are preserved")
+    expect(flow.instructions).toContain("isolated profile is preserved and reused")
     expect(flow.instructions).toContain("will not bypass")
     expect(flow.instructions).toContain("maxrouter-bugs.jsonl")
     expect(flow.instructions).toContain("Continue with Google")
@@ -262,36 +262,37 @@ test("Arena connect 403: window/profile preserved, Google not reached, stage rec
     const confirm = await fetch(flow.url, { method: "POST", headers: { origin: new URL(flow.url).origin } })
     expect(confirm.status).toBe(409)
     const body = await confirm.text()
-    expect(body).toContain("BROWSER_ACCESS_DENIED")
-    expect(body).toContain("BROWSER_MAPPING_REQUIRED")
-    expect(body).toContain("No chat was sent")
+    // Candidate driver: confirm revalidates structurally and fails
+    // closed on the access stop; no chat sent, window preserved.
+    expect(body).toContain("No chat message was sent")
     expect(body).not.toContain("composer yes")
     doc = await readDoc(root)
     expect(doc.events.findLast((e) => e.step === "connect-confirm" && e.code)).toMatchObject({
       step: "connect-confirm", code: "BROWSER_ACCESS_DENIED", outcome: "blocked"
     })
-    for (const helper of runtime.helpers) helper.cancel()
-    await expect(flow.callback()).rejects.toThrow("BROWSER_SIGN_IN_CANCELLED")
+    // Candidate confirm settles promptly with the recorded access
+    // stop (not a 30-minute connecting hang, no structural dispatch
+    // against the denied page); the profile stays preserved.
+    await expect(flow.callback()).rejects.toThrow("BROWSER_ACCESS_DENIED")
     doc = await readDoc(root)
-    expect(doc.events.findLast((e) => e.step === "connect-confirm" && e.outcome === "cancelled")).toMatchObject({
-      step: "connect-confirm", outcome: "cancelled", profileState: "preserved"
+    expect(doc.events.findLast((e) => e.step === "connect-confirm" && e.code === "BROWSER_ACCESS_DENIED")).toMatchObject({
+      step: "connect-confirm", outcome: "blocked", profileState: "preserved"
     })
     expect(JSON.stringify(doc)).not.toContain(SECRET)
   })
 })
 
-test("Arena Google path while unmapped: precise guidance, no window, stage recorded", async () => {
+test("Arena Google path candidate: window opens for manual Continue with Google, validation fail-closed", async () => {
   await arenaFixture(async (runtime, seen, root) => {
-    await expect(runtime.authorize("google")).rejects.toThrow("BROWSER_MAPPING_REQUIRED")
-    await expect(runtime.authorize("google")).rejects.toThrow("Connect website")
-    await expect(runtime.authorize("google")).rejects.toThrow("Continue with Google")
-    expect(seen.opened).toBe(0)
-    const doc = await readDoc(root)
-    expect(doc.events.findLast((e) => e.step === "google-path")).toMatchObject({
-      step: "google-path", authPath: "google", outcome: "not-reached",
-      code: "BROWSER_MAPPING_REQUIRED", errorClass: "mapping-required",
-      googleReached: false, windowState: "not-opened", profileState: "not-created"
-    })
+    // Candidate driver: connect attempt opens the isolated window so
+    // the owner can sign in manually; confirmation validates every
+    // locator uniquely before connecting. No dispatch either way.
+    const flow = await runtime.authorize("google")
+    expect(seen.opened).toBeGreaterThan(0)
+    expect(flow.instructions).toContain("Continue with Google")
+    for (const helper of runtime.helpers) helper.cancel()
+    await expect(flow.callback()).rejects.toThrow("BROWSER_SIGN_IN_CANCELLED")
+    void root
   })
 })
 
@@ -387,8 +388,10 @@ test("inspector: stop summary guides stop only; signed-in declaration gates owne
   expect(anon.ownerMappingReady).toBe(false)
   expect(anon.byView.text.structure).toEqual({ composer: true, send: true, newChat: true, picker: true })
   const signed = arenaModelInventory(captures, { authState: "signed-in" })
-  expect(signed.ownerMappingReady).toBe(true)
-  expect(signed.guidance[0].code).toBe("ARENA_GUIDE_SUMMARY_READY")
+  // Signed-in menus without trigger/attribute/phase/scope evidence
+  // are not owner-mapping ready.
+  expect(signed.ownerMappingReady).toBe(false)
+  expect(signed.guidance[0].code).toBe("ARENA_GUIDE_CAPTURE_SCOPE_EVIDENCE")
   expect(arenaModelInventory(captures, { authState: "signed-in", stopCode: "ARENA_STOP_HTTP_429" }).ownerMappingReady).toBe(false)
 })
 
@@ -468,8 +471,13 @@ test("doctor surfaces maxrouter-bugs.jsonl summary without path or contents", as
       lastStep: "connect-navigation", lastCode: "BROWSER_ACCESS_DENIED",
       lastHttpStatus: 403
     })
+    // Every site gets its own bug-monitor summary; Arena's event is
+    // not attributed to any other site, and every site carries its
+    // exact latest bug-monitor diagnosis.
+    expect(report.sites).toHaveLength(8)
     expect(report.sites.filter((site) => site.id !== "arena")
-      .every((site) => site.bugMonitor === null)).toBe(true)
+      .every((site) => site.bugMonitor?.exists === false
+        && site.bugMonitor?.eventCount === 0)).toBe(true)
     expect(JSON.stringify(report)).not.toContain(root)
   })
 })

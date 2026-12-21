@@ -26,6 +26,19 @@ let cached = null
  *
  * @returns {BuildInfo}
  */
+/**
+ * displayVersion(internal) -> two-number user-visible version.
+ * Owner rule: the display form is ALWAYS the first two numeric
+ * components, whatever the internal patch component is, so a
+ * future 0.3.1 package still displays "0.3", never three numbers.
+ * Non-numeric input stays "unknown" rather than guessing.
+ */
+export function displayVersion(internal) {
+  const match = /^(\d+)\.(\d+)(?:\.\d+)?(?:[-+].*)?$/
+    .exec(String(internal ?? "").trim())
+  return match ? `${match[1]}.${match[2]}` : "unknown"
+}
+
 export function buildInfo() {
   if (cached) return cached
 
@@ -54,7 +67,7 @@ export function buildInfo() {
     // numbers (0.2, 0.3, ..., 1.0) — tags, titles, docs, UI,
     // changelog. package.json keeps the three-part semver form only
     // because npm tooling requires it; it is never displayed.
-    version: version.replace(/\.0$/, ""),
+    version: displayVersion(version),
     internalVersion: version,
     runtime: isBun ? "bun" : "node",
     runtimeVersion: isBun ? String(bun?.version || "?") : String(process.versions?.node || "?"),

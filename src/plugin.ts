@@ -1,6 +1,6 @@
 // The OpenCode 2.x adapter is the canonical runtime implementation.
 // Real 2.6.4 loads the package "./server" entrypoint (opencode.mjs),
-// which re-exports this same default {id, setup} next to the seven V1
+// which re-exports this same default {id, setup} next to the eight V1
 // provider functions; this build entry mirrors it for TS consumers.
 // Keep this TypeScript build entry as a thin compatibility surface; do not
 // duplicate provider state. The runtime it re-exports carries the shared

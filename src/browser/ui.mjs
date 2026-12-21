@@ -4,9 +4,28 @@ import { isSitePage, requireChatMapping, turnModeOf } from "./sites.mjs"
 import { assertNavigationAllowed, navigateSite } from "./navigation.mjs"
 import { assessCatalogueCompleteness, classifyCatalogueRow, createModelIdentity, modelScopeKey } from "./model-identity.mjs"
 import { structuralFingerprint, validFingerprint } from "./hardening.mjs"
+import { createHostTurnDeadline, completionStableMs, busyStuckStableMs }
+  from "./turn-deadline.mjs"
 
 export function assertSite(page, site) {
   if (!isSitePage(site, page.url())) throw loginRequiredError()
+}
+// Bounded page read: a wedged main thread (or a destroyed context
+// whose evaluate never settles) must never hold a settle window, a
+// poll iteration or a cancel bound hostage. The race only stops
+// WAITING; it cannot cancel the page-side work, so callers treat a
+// timeout as unknown (never as proof) and bound their retry cadence
+// by their own deadline. Late rejections are swallowed here so an
+// abandoned read can never surface as an unhandled rejection.
+export async function withBoundedRead(operation, timeoutMs, fallback) {
+  const bound = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : 0
+  let timer = null
+  try {
+    return await Promise.race([
+      Promise.resolve().then(operation),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(fallback), bound); timer.unref?.() })
+    ])
+  } catch { return fallback } finally { if (timer) clearTimeout(timer) }
 }
 // Exact-draft identity for the composer guard. Some sites (and the
 // local fixtures) leave the just-dispatched prompt sitting in the
@@ -45,7 +64,8 @@ export async function attachLayoutDiagnostics(error, page, selectors) {
   if (!String(error.message || "").startsWith("BROWSER_LAYOUT_CHANGED")) return error
   const count = async (selector) => {
     if (!selector) return null
-    try { return await page.locator(selector).filter({ visible: true }).count() } catch { return null }
+    return withBoundedRead(
+      () => page.locator(selector).filter({ visible: true }).count(), 1000, null)
   }
   const parts = []
   for (const [label, selector] of [["composer", selectors?.composer], ["send", selectors?.send],
@@ -56,7 +76,8 @@ export async function attachLayoutDiagnostics(error, page, selectors) {
   let viewport = null
   try { viewport = page.viewportSize?.() } catch { viewport = null }
   if (!viewport) {
-    try { viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight })) } catch { viewport = null }
+    viewport = await withBoundedRead(
+      () => page.evaluate(() => ({ width: innerWidth, height: innerHeight })), 1000, null)
   }
   if (viewport && Number.isFinite(viewport.width) && Number.isFinite(viewport.height))
     parts.push(`viewport=${Math.round(viewport.width)}x${Math.round(viewport.height)}`)
@@ -113,7 +134,8 @@ export function normalizeTurnModeLabel(value) {
 const CHAT_POST_PATH = /(^|\/)(duckchat|chat|completions?|generate|conversation)(\/|$)/
 export function createChatNetworkObserver(page, site) {
   const state = { requests: 0, posts: 0, refusals: 0, failed: 0, ok: 0,
-    lastStatus: null, lastRefusalStatus: null, lastRefusalAt: null }
+    refusalsSinceOk: 0, lastOkAt: null,
+    lastStatus: null, lastRefusalStatus: null, lastRefusalAt: null, lastRequestAt: null }
   let host = null
   try { host = new URL(site?.url).hostname } catch { host = null }
   const isChatPost = (method, rawUrl) => {
@@ -131,9 +153,11 @@ export function createChatNetworkObserver(page, site) {
       if (!Number.isInteger(status)) return
       state.posts = Math.min(1000, state.posts + 1)
       state.lastStatus = status
-      if (status >= 200 && status < 300) state.ok++
+      if (status >= 200 && status < 300) {
+        state.ok++; state.refusalsSinceOk = 0; state.lastOkAt = Date.now()
+      }
       if (status === 403 || status === 418 || status === 429 || status >= 500) {
-        state.refusals++
+        state.refusals++; state.refusalsSinceOk++
         state.lastRefusalStatus = status
         state.lastRefusalAt = Date.now()
       }
@@ -147,8 +171,10 @@ export function createChatNetworkObserver(page, site) {
   }
   const onRequest = (request) => {
     try {
-      if (isChatPost(request.method(), request.url()))
+      if (isChatPost(request.method(), request.url())) {
         state.requests = Math.min(1000, state.requests + 1)
+        state.lastRequestAt = Date.now()
+      }
     } catch { /* observation is best-effort */ }
   }
   try { page?.on?.("request", onRequest) } catch { /* mock/old page */ }
@@ -156,12 +182,55 @@ export function createChatNetworkObserver(page, site) {
   try { page?.on?.("requestfailed", onFailed) } catch { /* mock/old page */ }
   return Object.freeze({
     state,
+    // Baseline at the submit instant: chat-shaped POSTs before
+    // dispatch (aux/title/feedback) must neither fabricate refusals
+    // nor permanently silence a real terminal refusal with an ok.
+    markDispatch() {
+      state.requests = 0; state.posts = 0; state.refusals = 0
+      state.failed = 0; state.ok = 0; state.refusalsSinceOk = 0
+      state.lastOkAt = null; state.lastStatus = null
+      state.lastRefusalStatus = null; state.lastRefusalAt = null
+      state.lastRequestAt = null
+    },
     detach() {
       try { page?.off?.("request", onRequest) } catch { /* best-effort */ }
       try { page?.off?.("response", onResponse) } catch { /* best-effort */ }
       try { page?.off?.("requestfailed", onFailed) } catch { /* best-effort */ }
     }
   })
+}
+// Terminal chat-POST refusal. Repeated refusals since the last
+// success, nothing in flight, and a silence window since the last
+// refusal/request so the site client's own token-refresh retry can
+// still recover. A parked/stuck Stop (busy) does NOT veto this:
+// with repeated refusals, no success since, and no request in
+// flight, no generation can still produce an answer — the visible
+// Stop is parked, and waiting only burns the bound into an
+// imprecise timeout (reverify 2026-12-21: Duck 418 + parked Stop).
+// A partial answer element beside the refusals is likewise not a
+// final: it never completes, the refusal is the terminal truth
+// (reconciliation may still prove a landed answer on retry).
+// A SINGLE refusal ends the turn only when generation is idle and
+// a longer silence proves no token-refresh retry is coming; while
+// busy, a single refusal may still recover and must wait. There is
+// no refusal count that skips the silence window.
+export function chatRefusalTerminal(net, { busy = false, now = Date.now() } = {}) {
+  if (!net || !(net.refusals >= 1)) return false
+  // A retry still in flight (request seen, no response/failure yet)
+  // may yet land an answer; never declare refusal over it.
+  if ((net.requests ?? 0) - (net.posts ?? 0) - (net.failed ?? 0) > 0) return false
+  const silenceMs = now - Math.max(net.lastRefusalAt ?? 0, net.lastRequestAt ?? 0)
+  const refusalsSinceOk = net.refusalsSinceOk ?? (net.ok === 0 ? net.refusals : 0)
+  if (refusalsSinceOk >= 3) return silenceMs >= 2000
+  return net.ok === 0 && !busy && silenceMs >= 6000
+}
+// Completion veto beside refusal evidence: partial text with a
+// refused chat POST and no success since is never a proven final,
+// however stable it looks or however Stop behaves.
+export function chatRefusalVetoesCompletion(net) {
+  if (!net || !(net.refusals >= 1)) return false
+  const refusalsSinceOk = net.refusalsSinceOk ?? (net.ok === 0 ? net.refusals : 0)
+  return net.ok === 0 || refusalsSinceOk >= 3
 }
 // Closed-enum diagnosis from observer + structural counts. Partial
 // text (ans grew, text present, Stop stuck) is never a completion;
@@ -184,7 +253,8 @@ export function diagnoseTurn({ net, ans = 0, expected = 0, heading = null, ansTe
 export async function captureStructuralSnapshot(page, selectors, { stage = null, code = null } = {}) {
   const count = async (selector) => {
     if (!selector) return null
-    try { return await page.locator(selector).filter({ visible: true }).count() } catch { return null }
+    return withBoundedRead(
+      () => page.locator(selector).filter({ visible: true }).count(), 1000, null)
   }
   const counts = {}
   for (const [label, selector] of [["composer", selectors?.composer], ["send", selectors?.send],
@@ -215,11 +285,12 @@ export async function captureStructuralSnapshot(page, selectors, { stage = null,
   let viewport = null
   try { viewport = page.viewportSize?.() } catch { viewport = null }
   if (!viewport) {
-    try { viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight })) } catch { viewport = null }
+    viewport = await withBoundedRead(
+      () => page.evaluate(() => ({ width: innerWidth, height: innerHeight })), 1000, null)
   }
   let structure = null
   try {
-    structure = await page.evaluate((composerSelector) => {
+    structure = await withBoundedRead(() => page.evaluate((composerSelector) => {
       const visible = (node) => {
         const rect = node.getBoundingClientRect()
         if (rect.width <= 0 || rect.height <= 0) return false
@@ -270,14 +341,14 @@ export async function captureStructuralSnapshot(page, selectors, { stage = null,
         } : null,
         buttons
       }
-    }, selectors?.composer || null)
+    }, selectors?.composer || null), 1500, null)
   } catch { structure = null }
   const snapshot = {
     stage, code,
     viewport: viewport && Number.isFinite(viewport.width)
       ? { width: Math.round(viewport.width), height: Math.round(viewport.height) } : null,
     counts,
-    challenge: await hasVisibleChallenge(page).catch(() => null),
+    challenge: await hasVisibleChallengeState(page, { timeoutMs: 1000 }),
     mode: normalizeTurnModeLabel(structure?.modeLabel),
     composer: structure?.composer ? {
       tag: snifferToken(structure.composer.tag),
@@ -368,12 +439,16 @@ export async function uniqueVisible(page, selector, { settleMs = 2000, stage = "
 // area (>=2x the runner-up) wins; equally usable duplicates stay
 // ambiguous and fail closed after the settle window (a transient
 // remount duplicate still settles, as with uniqueVisible).
-export async function usableVisible(page, selector, { settleMs = 2000, stage = "control", signal, editable = false, nearSelector = null } = {}) {
+export async function usableVisible(page, selector, { settleMs = 2000, stage = "control", signal, editable = false, nearSelector = null, requireNear = false } = {}) {
   const deadline = Date.now() + settleMs
   for (;;) {
     signal?.throwIfAborted()
     const target = page.locator(selector).filter({ visible: true })
-    const count = await target.count()
+    // count() itself is a page read: bound it by the settle window so
+    // a wedged evaluate/count cannot outlive the caller's bound or a
+    // cancel (signal is re-checked at the loop top and in delay).
+    const count = await withBoundedRead(() => target.count(),
+      Math.max(0, deadline - Date.now()), null)
     if (count >= 1) {
       const usable = []
       for (let i = 0; i < count; i++) {
@@ -382,8 +457,8 @@ export async function usableVisible(page, selector, { settleMs = 2000, stage = "
         // real Playwright locators always have it, so only test doubles
         // take this branch and keep their previous contract.
         const box = typeof candidate.evaluate !== "function"
-          ? { viewportArea: 1, near: false, disabled: false, readOnly: false }
-          : await candidate.evaluate((node, anchorSelector) => {
+          ? { viewportArea: 1, near: false, anchorSeen: false, sharedDepth: 99, distance: 999, labelKind: 0, disabled: false, readOnly: false }
+          : await withBoundedRead(() => candidate.evaluate((node, anchorSelector) => {
           const rect = node.getBoundingClientRect?.() ||
             { left: 0, right: 1, top: 0, bottom: 1, width: 1, height: 1 }
           const viewWidth = typeof innerWidth === "number" ? innerWidth : rect.right
@@ -394,16 +469,43 @@ export async function usableVisible(page, selector, { settleMs = 2000, stage = "
           // a bare "textarea", its picker trigger a bare
           // button[aria-haspopup="menu"]): a decoy search textarea or
           // profile menu elsewhere on the page must not shadow the real
-          // composer-row control. Near = close geometry to a visible
-          // anchor control (the send button), same bound the send
-          // candidate resolution uses.
-          let near = false
+          // composer-row control. Near = close EDGE geometry to a
+          // visible anchor (the send button): centre distance breaks
+          // for a tall expanded composer whose centre sits far above
+          // its own Send, while edge gaps stay ~0. sharedDepth is the
+          // ancestor steps to a container that also holds the anchor:
+          // the real composer shares its row/container with Send, a
+          // larger feedback/search decoy beside it does not — area
+          // dominance alone would fill the decoy.
+          let near = false, anchorSeen = false, sharedDepth = 99, distance = 999
           if (anchorSelector && typeof document !== "undefined") {
-            const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2
+            const ancestors = []
+            for (let n = node, d = 0; n && d <= 6; n = n.parentElement, d++) ancestors.push(n)
             for (const anchor of document.querySelectorAll(anchorSelector)) {
               const a = anchor.getBoundingClientRect()
               if (a.width <= 0 || a.height <= 0) continue
-              if (Math.abs(cx - (a.left + a.width / 2)) < 700 && Math.abs(cy - (a.top + a.height / 2)) <= 160) { near = true; break }
+              // An off-viewport responsive clone (mobile+desktop
+              // variants both rendered, one parked at left:-9999px)
+              // is not anchor proof: it must not make the real
+              // composer "far from Send" while the real Send is
+              // hidden until typing (owner narrow-home shape).
+              if (typeof innerWidth === "number" && typeof innerHeight === "number"
+                && (a.right <= 0 || a.bottom <= 0
+                  || a.left >= innerWidth || a.top >= innerHeight)) continue
+              if (typeof getComputedStyle === "function") {
+                const style = getComputedStyle(anchor)
+                if (style.display === "none" || style.visibility === "hidden"
+                  || Number(style.opacity) === 0) continue
+              }
+              anchorSeen = true
+              const gapX = Math.max(0, Math.max(rect.left, a.left) - Math.min(rect.right, a.right))
+              const gapY = Math.max(0, Math.max(rect.top, a.top) - Math.min(rect.bottom, a.bottom))
+              if (gapX < 700 && gapY <= 160) near = true
+              distance = Math.min(distance, Math.hypot(gapX, gapY))
+              for (let n = anchor, d = 0; n && d <= 6; n = n.parentElement, d++) {
+                const depth = ancestors.indexOf(n)
+                if (depth >= 0) { sharedDepth = Math.min(sharedDepth, depth); break }
+              }
             }
           }
           // Usability is more than Playwright visibility: a disabled,
@@ -425,32 +527,72 @@ export async function usableVisible(page, selector, { settleMs = 2000, stage = "
               if (state === "false") ariaDisabledOverridden = true
             }
           }
+          // Label kind is disambiguation evidence only among near
+          // candidates: a composer-labelled control (Ask/Message/
+          // Chat/Reply) outranks a search/feedback decoy, never a
+          // selector by itself. 1 = composer-like, -1 = decoy-like.
+          const label = [node.getAttribute?.("aria-label"),
+            node.getAttribute?.("placeholder"), node.getAttribute?.("title")]
+            .filter(Boolean).join(" ").toLowerCase()
+          const labelKind = /\b(search|feedback|filter|find)\b/.test(label) ? -1
+            : /\b(ask|message|chat|prompt|reply|type)\b/.test(label) ? 1 : 0
           return {
-            viewportArea: width * height, near, disabled,
+            viewportArea: width * height, near, anchorSeen, sharedDepth,
+            distance, labelKind, disabled,
             readOnly: node.readOnly === true || node.getAttribute?.("aria-readonly") === "true"
           }
-        }, nearSelector).catch(() => null)
+        }, nearSelector), Math.max(0, deadline - Date.now()), null)
         // A lone candidate needs the same enabled/editable proof; only
         // the viewport-intersection test is duplicate-disambiguation
         // (a lone control below the fold is still click-scrollable).
+        // With requireNear (composer resolution), a lone candidate far
+        // from a VISIBLE Send is a decoy, not the composer: fail
+        // closed instead of filling it. When Send itself is not
+        // rendered yet (narrow layouts reveal it after typing) there
+        // is no anchor proof either way and the lone candidate stands.
         if (box && !box.disabled && !(editable && box.readOnly) &&
+          !(requireNear && box.anchorSeen && !box.near) &&
           (count === 1 || box.viewportArea > 0))
-          usable.push({ candidate, area: box.viewportArea, near: box.near })
+          usable.push({ candidate, area: box.viewportArea, near: box.near,
+            sharedDepth: box.sharedDepth ?? 99, distance: box.distance ?? 999,
+            labelKind: box.labelKind ?? 0 })
       }
       if (count === 1 && usable.length === 1) return target
       // Prefer the composer-neighbourhood pool when it is non-empty;
       // otherwise fall back to every usable candidate (a header picker
       // far from the composer still resolves when it is unique).
+      // Inside the pool, candidates sharing a container with the
+      // anchor outrank mere neighbours regardless of area.
       const nearPool = usable.filter((entry) => entry.near)
       const pool = nearPool.length ? nearPool : usable
       if (pool.length === 1) return pool[0].candidate
-      if (pool.length > 1) {
+      if (pool.length > 1 && nearPool.length) {
+        // Rank near candidates by container sharing, edge distance
+        // and label kind — never by area alone, which a larger
+        // feedback/search decoy beside the composer would win. A
+        // clear margin wins; a near-tie stays ambiguous (settle,
+        // then fail closed) unless area dominance separates
+        // otherwise-identical responsive duplicates.
+        // Distance is a weak tiebreak only (max 15): two identical
+        // composer-labelled duplicates beside Send are ambiguous and
+        // must fail closed, never resolve to whichever copy happens
+        // to sit closer to the button. Container sharing (40/step)
+        // and label kind (60/step) are the real disambiguators.
+        const score = (entry) => Math.min(entry.sharedDepth, 6) * 40
+          + Math.min(entry.distance, 240) / 16 - entry.labelKind * 60
+        const ranked = [...pool].sort((a, b) => score(a) - score(b))
+        if (score(ranked[1]) - score(ranked[0]) >= 40) return ranked[0].candidate
+        const tied = ranked.filter((entry) => score(entry) - score(ranked[0]) < 40)
+        tied.sort((a, b) => b.area - a.area)
+        if (tied.length > 1 && tied[0].area >= tied[1].area * 2
+          && tied[0].labelKind === tied[1].labelKind) return tied[0].candidate
+      } else if (pool.length > 1) {
         pool.sort((a, b) => b.area - a.area)
         if (pool[0].area >= pool[1].area * 2) return pool[0].candidate
       }
     }
     if (Date.now() >= deadline) throw layoutError(stage)
-    await delay(100, undefined, { signal })
+    await delay(Math.min(100, Math.max(1, deadline - Date.now())), undefined, { signal })
   }
 }
 // Playwright surfaces every auto-wait expiry as TimeoutError, and the host
@@ -503,21 +645,160 @@ export async function clickUIControl(control, { timeoutMs = 10000, trial = false
 // selector. Assistant/done/error cannot be observed without a completed
 // chat, so they are always reported unobserved here; chat still requires
 // a reviewed map.
-export async function observeAuthenticatedSession(page) {
-  const visibleCount = async (selector) => {
-    try { return await page.locator(selector).filter({ visible: true }).count() } catch { return 0 }
+// Gate naming for Observe (reverify 2026-12-21): a blocking dialog
+// (G4F first-visit), a Terms dialog (Arena/Infinall) or a trial /
+// signup offer (AskAI) is a human stop that must be NAMED, never
+// read as a usable composer. Classification is structural plus
+// bounded keyword checks over dialog/hero text read in-page; only
+// the closed gate enum leaves this function — no page text, label
+// or value is returned or recorded. A hero signup form (email /
+// password field beside the textarea) is not a chat composer, and
+// its submit button is not a chat Send.
+export const OBSERVE_GATES = Object.freeze(["terms", "trial", "consent", "dialog"])
+// DeepSeek Chat login wall (public inspection 2026-12-21): the root
+// redirects to /sign_in with phone/email + password fields and
+// Log in / Log in with Google / Login with Apple controls, and no
+// guest composer. Detection is structural and closed: same-site
+// /sign_in path, a visible password field, the reviewed Log in
+// control plus at least one reviewed provider control, and no
+// visible chat textarea. Field values are never read. Anything
+// else (signed-in surface, drift, unknown read) is not a login
+// wall claim; mapping still fails closed without a reviewed map.
+export function classifyDeepSeekLoginWall(facts = {}) {
+  return facts.pathname === "/sign_in"
+    && facts.passwordField === true
+    && facts.logInControl === true
+    && (facts.googleControl === true || facts.appleControl === true)
+    && facts.chatTextarea === false
+}
+export async function detectDeepSeekLoginWall(page) {
+  if (!page?.evaluate) return false
+  const facts = await withBoundedRead(() => page.evaluate(() => {
+    const visible = (node) => {
+      const rect = node.getBoundingClientRect()
+      const style = getComputedStyle(node)
+      return rect.width > 0 && rect.height > 0 && style.display !== "none"
+        && style.visibility !== "hidden" && Number(style.opacity) !== 0
+    }
+    const labels = [...document.querySelectorAll("button, a, [role='button']")]
+      .filter(visible)
+      .map((node) => String(node.getAttribute("aria-label") || node.textContent || "")
+        .replace(/\s+/g, " ").trim())
+    return {
+      pathname: location.pathname,
+      passwordField: [...document.querySelectorAll('input[type="password"]')].some(visible),
+      logInControl: labels.includes("Log in"),
+      googleControl: labels.includes("Log in with Google"),
+      appleControl: labels.includes("Login with Apple"),
+      chatTextarea: [...document.querySelectorAll("textarea")].some(visible)
+    }
+  }), 5000, null)
+  return facts ? classifyDeepSeekLoginWall(facts) : false
+}
+export async function observeAuthenticatedSession(page, site = null) {
+  // A DeepSeek login wall is never an authenticated session: its
+  // textboxes/buttons must not count as composer/send/picker.
+  if (site?.id === "deepseek" && await detectDeepSeekLoginWall(page))
+    return { composer: false, send: false, newChat: false, picker: false,
+      assistant: false, done: false, error: false, loginWall: true, gate: null }
+  const fallback = async () => {
+    const visibleCount = async (selector) => {
+      try { return await page.locator(selector).filter({ visible: true }).count() } catch { return 0 }
+    }
+    return {
+      composer: await visibleCount("textarea") > 0,
+      send: await visibleCount('button[type="submit"]') > 0,
+      newChat: await visibleCount('button:has-text("New Chat"), a:has-text("New Chat")') > 0,
+      picker: await visibleCount("select, button[aria-haspopup='menu'], button[aria-haspopup='listbox'], [role='combobox']") > 0,
+      assistant: false, done: false, error: false, gate: null
+    }
   }
+  if (typeof page?.evaluate !== "function") return fallback()
+  let read = null
+  try {
+    read = await withBoundedRead(() => page.evaluate(() => {
+      const visible = (node) => {
+        const rect = node.getBoundingClientRect()
+        if (rect.width <= 0 || rect.height <= 0) return false
+        const style = getComputedStyle(node)
+        return style.display !== "none" && style.visibility !== "hidden"
+          && Number(style.opacity) !== 0
+      }
+      const dialogs = [...document.querySelectorAll(
+        '[role="dialog"], [role="alertdialog"], dialog[open]')].filter(visible)
+      const dialogText = dialogs.map((node) => (node.innerText || "")
+        .slice(0, 2000)).join(" ").toLowerCase()
+      const bodyText = (document.body?.innerText || "").slice(0, 8000).toLowerCase()
+      const terms = /\bterms\b|terms of (service|use)|accept.*terms/.test(dialogText)
+      const consent = /consent|cookies? (policy|settings)|privacy/.test(dialogText)
+      // Trial/signup offer: named only with a signup-shaped form or
+      // dialog present, so a chat answer mentioning "trial" (no
+      // such form) never gates the observation.
+      const authForm = [...document.querySelectorAll("form")].some((form) =>
+        visible(form) && form.querySelector(
+          'input[type="email"], input[type="password"]'))
+      const trial = (authForm || dialogs.length > 0)
+        && /\btrial\b|sign up|create (an )?account|get started free/.test(
+          `${dialogText} ${bodyText}`)
+      const heroForm = authForm
+      const textareas = [...document.querySelectorAll("textarea")].filter(visible)
+      const composer = textareas.some((node) => {
+        const form = node.closest("form")
+        return !(form && form.querySelector(
+          'input[type="email"], input[type="password"]'))
+      })
+      const submits = [...document.querySelectorAll('button[type="submit"]')]
+        .filter(visible)
+      const send = submits.some((node) => {
+        const form = node.closest("form")
+        return !(form && form.querySelector(
+          'input[type="email"], input[type="password"]'))
+      })
+      const anyVisible = (selector) =>
+        [...document.querySelectorAll(selector)].some(visible)
+      return {
+        dialog: dialogs.length > 0, terms, trial, consent, heroForm,
+        composer, send,
+        newChat: anyVisible('button, a') && [...document.querySelectorAll("button, a")]
+          .some((node) => visible(node)
+            && (node.innerText || "").trim() === "New Chat"),
+        picker: anyVisible(
+          "select, button[aria-haspopup='menu'], button[aria-haspopup='listbox'], [role='combobox']")
+      }
+    }), 5000, null)
+  } catch { read = null }
+  if (!read || typeof read !== "object") return fallback()
+  const gate = read.terms ? "terms" : read.trial ? "trial"
+    : read.consent ? "consent" : read.dialog ? "dialog" : null
   return {
-    composer: await visibleCount("textarea") > 0,
-    send: await visibleCount('button[type="submit"]') > 0,
-    newChat: await visibleCount('button:has-text("New Chat"), a:has-text("New Chat")') > 0,
-    picker: await visibleCount("select, button[aria-haspopup='menu'], button[aria-haspopup='listbox'], [role='combobox']") > 0,
-    assistant: false, done: false, error: false
+    composer: read.composer === true, send: read.send === true,
+    newChat: read.newChat === true, picker: read.picker === true,
+    assistant: false, done: false, error: false, gate
   }
 }
-export function describeSessionObservation(observed, { authenticated = true } = {}) {
+export function describeSessionObservation(observed, { authenticated = false } = {}) {
   const yesNo = (value) => value ? "yes" : "no"
-  return `Observed ${authenticated ? "in the authenticated page" : "on the website page (sign-in state not proven)"}: composer ${yesNo(observed.composer)}, send ${yesNo(observed.send)}, new chat ${yesNo(observed.newChat)}, model picker ${yesNo(observed.picker)}. Assistant, completion and error markers were not observed; they need a completed chat and a reviewed map.`
+  if (observed.loginWall)
+    return "Observed the DeepSeek Chat sign-in page (login wall): no guest composer or model UI. Sign in manually in the open plugin browser window (Log in with Google or Login with Apple only if visibly offered there), then Observe again; nothing was dispatched and no model is listed until a reviewed signed-in map exists."
+  // Observation never proves sign-in: a cookie paste or an open
+  // page is not an authenticated session until a reviewed map can
+  // read one. `authenticated` is accepted for call-site compat but
+  // no longer upgrades the claim.
+  void authenticated
+  const gate = OBSERVE_GATES.includes(observed?.gate) ? observed.gate : null
+  const gateText = gate === "terms"
+    ? " A Terms dialog is showing: that choice is yours alone in the browser window; do not accept it to repair the missing map, and nothing was clicked or accepted for you."
+    : gate === "trial"
+      ? " A trial/signup offer is showing: do not create an account, activate a trial, or accept terms/payment to repair the missing map; that decision needs your explicit approval first, and nothing was clicked or accepted for you."
+      : gate === "consent"
+        ? " A consent dialog is showing: handle it yourself in the browser window if you choose; nothing was clicked or accepted for you."
+        : gate === "dialog"
+          ? " A blocking dialog is showing over the page: handle it yourself in the browser window if you choose; nothing was clicked or dismissed for you, and controls behind it are not a usable chat."
+          : ""
+  const loginWallText = observed?.loginWall
+    ? " This is the site's sign-in page (login wall), not an authenticated session; sign in manually in the isolated browser window, and nothing was dispatched."
+    : ""
+  return `Observed on the website page (sign-in state not proven): composer ${yesNo(observed.composer)}, send ${yesNo(observed.send)}, new chat ${yesNo(observed.newChat)}, model picker ${yesNo(observed.picker)}.${gateText}${loginWallText} Assistant, completion and error markers were not observed; they need a completed chat and a reviewed map.`
 }
 // CAPTCHA / bot-challenge handling is detect-pause-human-resume, NEVER
 // solve or bypass (AGENTS.md). Detection is structural only: known
@@ -543,17 +824,16 @@ const CHALLENGE_SELECTOR = [
 // and fixed overlays with no substantial viewport intersection. An
 // in-flow checkbox widget counts even below the fold (the human can
 // scroll to it); a fixed modal must actually intersect the viewport.
-export async function hasVisibleChallenge(page) {
-  try {
-    // Bounded read: a wedged page evaluate must never hold the
-    // dispatch gate (and every later round) forever. On timeout the
-    // conservative answer is challenge-present, so dispatch pauses
-    // named instead of silently never arriving. An evaluate failure
-    // (navigation race, destroyed context, detached frame) is the
-    // same unknown and fails closed identically: unknown is never
-    // "no challenge", so no caller dispatches on a masked check.
-    return await Promise.race([
-      page.evaluate((selector) => {
+// Tri-state challenge read: true (interactive challenge visible),
+// false (proven absent), null (unknown: evaluate timed out or threw).
+// Pre-submit callers fail closed on unknown via hasVisibleChallenge;
+// the post-submit poll must NOT treat unknown as a challenge — a
+// wedged evaluate previously invented a captchaWaitMs human window,
+// ignored the cancel/observation bound, and burned a landed answer
+// into BROWSER_CAPTCHA_REQUIRED.
+export async function hasVisibleChallengeState(page, { timeoutMs = 5000 } = {}) {
+  if (!page?.evaluate) return null
+  const found = await withBoundedRead(() => page.evaluate((selector) => {
       for (const node of document.querySelectorAll(selector)) {
         const src = node.getAttribute("src") || ""
         if (src.includes("size=invisible")) continue
@@ -577,10 +857,33 @@ export async function hasVisibleChallenge(page) {
         return true
       }
       return false
-      }, CHALLENGE_SELECTOR),
-      new Promise((resolve) => setTimeout(() => resolve(true), 5000).unref?.())
-    ])
-  } catch { return true }
+      }, CHALLENGE_SELECTOR), timeoutMs, null)
+  return found === true ? true : found === false ? false : null
+}
+export async function hasVisibleChallenge(page, options) {
+  // Bounded read: a wedged page evaluate must never hold the
+  // dispatch gate (and every later round) forever. On timeout the
+  // conservative answer is challenge-present, so dispatch pauses
+  // named instead of silently never arriving. An evaluate failure
+  // (navigation race, destroyed context, detached frame) is the
+  // same unknown and fails closed identically: unknown is never
+  // "no challenge", so no caller dispatches on a masked check.
+  return await hasVisibleChallengeState(page, options) !== false
+}
+// Closed challenge-kind enum (bug-monitor detail.challengeKind).
+// T3's hCaptcha is an invisible token flow: the only observed
+// failure shape is its render-timeout alert, with no widget a human
+// can solve. Naming it precisely keeps guidance from telling the
+// owner to solve a checkbox that does not exist; every other alert
+// text stays unknown, never page-text guessing beyond this exact
+// reviewed T3 token.
+export function classifyChallengeKind({ siteId, alertText, visibleChallenge } = {}) {
+  if (visibleChallenge === true) return "visible-interactive"
+  if (siteId === "t3-chat" && typeof alertText === "string"
+    && alertText.includes("HcaptchaRenderTimeoutError")
+    && alertText.includes("getHcaptchaToken"))
+    return "invisible-token"
+  return "unknown"
 }
 export const CAPTCHA_MESSAGE = "BROWSER_CAPTCHA_REQUIRED: the website is showing a CAPTCHA/bot check. Solve it yourself in the open plugin browser window, then send again. It is never solved or bypassed automatically"
 // Tagged so the host banner says a challenge is waiting for the human
@@ -589,11 +892,17 @@ export const CAPTCHA_MESSAGE = "BROWSER_CAPTCHA_REQUIRED: the website is showing
 // name exactly where the human pause happened (preflight, pre-submit,
 // dispatch-gate, post-submit) and whether resending the same turn is
 // safe (nothing dispatched) or must reconcile first (post-submit).
-export function captchaError(phase = null) {
-  const error = new Error(phase ? `${CAPTCHA_MESSAGE} (phase: ${phase})` : CAPTCHA_MESSAGE)
+export function captchaError(phase = null, challengeKind = "visible-interactive") {
+  const kind = ["visible-interactive", "invisible-token", "unknown"]
+    .includes(challengeKind) ? challengeKind : "unknown"
+  const message = kind === "invisible-token"
+    ? "BROWSER_CAPTCHA_REQUIRED: the website is waiting on an invisible hCaptcha token; there is no checkbox or widget to solve. Let it run normally in the visible isolated browser, or stop and report the hCaptcha alert. It is never solved, bypassed or resent around"
+    : CAPTCHA_MESSAGE
+  const error = new Error(phase ? `${message} (phase: ${phase})` : message)
   Object.defineProperties(error, {
     challengeWaiting: { value: true, configurable: true },
     challengePhase: { value: phase, configurable: true },
+    challengeKind: { value: kind, configurable: true },
     resumable: { value: true, configurable: true }
   })
   return error
@@ -625,11 +934,26 @@ export function loginRequiredError(phase = null, detail = "finish signing in on 
 // the composer neighbourhood) so a quoted phrase inside a chat
 // message, or the sign-in dialog's Google button alone, never
 // counts. Gemma-only; every other site keeps its reviewed map.
-export async function hasGemmaGuestQuotaGate(page, site, selectors) {
-  if (site?.id !== "gemma" || !page?.evaluate) return false
-  try {
-    const found = await Promise.race([
-      page.evaluate((arg) => {
+// Returns { kind: "guest" | "limit" | "unknown" } or null (proven clear).
+// "unknown" = the read failed/timed out or no composer anchor exists:
+// never conflated with clear (pre-submit fails closed notDispatched;
+// post-submit/reconciliation treat it as neither refusal nor proof). "guest" is the exact
+// live-observed banner. "limit" is the signed-in counterpart shape,
+// which has never been observed live (signed-in quota is unknown):
+// a short quota/usage-limit-reached banner directly above the
+// composer with an Upgrade/Sign-in action. It is classified
+// structurally, never claimed as observed wording, so a signed-in
+// limit fails precise (resumable pre-submit, site-refused
+// post-submit) instead of burning the bound into an uncertain turn
+// that poisons the tool loop. A quoted phrase in a chat message, a
+// promo far from the composer, or the sign-in dialog alone never
+// counts: short container + action + composer geometry are all
+// required. The button's aria-label and visible text are checked
+// independently — either may carry the exact phrase while the other
+// differs (icon aria-label, short visible text).
+export async function hasGemmaQuotaGate(page, site, selectors, { timeoutMs = 2000 } = {}) {
+  if (site?.id !== "gemma" || !page?.evaluate) return null
+  const found = await withBoundedRead(() => page.evaluate((arg) => {
         const visible = (node) => {
           const rect = node.getBoundingClientRect()
           if (rect.width <= 0 || rect.height <= 0) return false
@@ -638,57 +962,116 @@ export async function hasGemmaGuestQuotaGate(page, site, selectors) {
             && Number(style.opacity) !== 0
         }
         const norm = (text) => String(text ?? "").replace(/\s+/g, " ").trim()
-        const composer = arg.composerSelector
-          ? [...document.querySelectorAll(arg.composerSelector)].find(visible) || null
-          : null
-        const cRect = composer?.getBoundingClientRect()
-        for (const button of document.querySelectorAll(
-          'button, a, [role="button"]')) {
-          if (!visible(button)) continue
-          const label = norm(button.getAttribute("aria-label") || button.innerText)
-          if (label !== "Continue with Google") continue
-          // The banner container is short: exact quota text plus the
-          // button, nothing else. A conversation container quoting
-          // the phrase is long and never matches the length bound.
-          for (let node = button.parentElement, depth = 0;
-            node && depth < 6; node = node.parentElement, depth++) {
-            if (!visible(node)) continue
-            const text = norm(node.innerText)
-            if (text.length > 220) continue
-            if (!text.includes("Guest quota exceeded. Please sign in to continue."))
-              continue
-            const rect = node.getBoundingClientRect()
-            // Composer neighbourhood: the banner sits directly above
-            // the composer (live screenshot), horizontally overlapping
-            // it. Without a composer the short-container proof alone
-            // is not enough to name a gate.
-            if (!cRect) return false
-            const overlapX = Math.min(rect.right, cRect.right)
-              - Math.max(rect.left, cRect.left)
-            if (overlapX <= 0) continue
-            if (rect.bottom > cRect.bottom + 40 || cRect.top - rect.bottom > 480)
-              continue
-            return true
+        // Every visible composer candidate, not the first in DOM
+        // order: a decoy search textarea earlier in the page must
+        // not shadow the real composer the banner sits above.
+        const composers = arg.composerSelector
+          ? [...document.querySelectorAll(arg.composerSelector)].filter(visible)
+          : []
+        if (!composers.length) return "unknown"
+        const cRects = composers.map((node) => node.getBoundingClientRect())
+        const labelsOf = (button) => [
+          button.getAttribute("aria-label"), button.innerText,
+          button.getAttribute("title")
+        ].map((label) => norm(label).toLowerCase()).filter(Boolean)
+        const guestButton = (button) => labelsOf(button)
+          .some((label) => /^continue with google\b/.test(label))
+        const limitButton = (button) => labelsOf(button)
+          .some((label) => /^(upgrade|sign in|log in|login|continue with google|subscribe|get more)\b/.test(label))
+        const limitText = (text) =>
+          /\b(quota|usage limit|daily limit|rate limit|message limit)\b[^.]{0,60}\b(exceeded|reached)\b/i.test(text)
+          || /\b(exceeded|reached)\b[^.]{0,40}\b(quota|usage limit|daily limit|rate limit|message limit)\b/i.test(text)
+        for (const kind of ["guest", "limit"]) {
+          for (const button of document.querySelectorAll(
+            'button, a, [role="button"]')) {
+            if (!visible(button)) continue
+            if (kind === "limit" && (button.disabled
+              || button.getAttribute("aria-disabled") === "true")) continue
+            if (kind === "guest" ? !guestButton(button) : !limitButton(button)) continue
+            // The banner container is short: exact quota text plus the
+            // button, nothing else. A conversation container quoting
+            // the phrase is long and never matches the length bound.
+            for (let node = button.parentElement, depth = 0;
+              node && depth < 6; node = node.parentElement, depth++) {
+              if (!visible(node)) continue
+              const text = norm(node.innerText)
+              if (text.length > 220) continue
+              if (kind === "guest"
+                ? !text.includes("Guest quota exceeded. Please sign in to continue.")
+                : !limitText(text)
+                  || text.includes("Guest quota exceeded. Please sign in to continue."))
+                continue
+              if (kind === "limit" && arg.composerSelector
+                && node.querySelector(arg.composerSelector)) continue
+              if (kind === "limit" && node.closest?.(
+                'dialog, [role="dialog"], header, nav, aside')) continue
+              const rect = node.getBoundingClientRect()
+              // Composer neighbourhood: the banner sits directly above
+              // a composer (live screenshot), horizontally overlapping
+              // it. The signed-in shape is held tighter (directly
+              // above) so a distant promo cannot block chat.
+              const maxGap = kind === "guest" ? 480 : 200
+              for (const cRect of cRects) {
+                const overlapX = Math.min(rect.right, cRect.right)
+                  - Math.max(rect.left, cRect.left)
+                // Limit (unobserved shape) must really sit above the
+                // composer: >=50% overlap of the narrower box and its
+                // bottom at/above the composer top, never overlapping
+                // it. Guest keeps the live-observed looser geometry.
+                if (kind === "limit"
+                  ? overlapX < Math.min(rect.width, cRect.width) / 2
+                    || rect.bottom > cRect.top + 8
+                  : overlapX <= 0) continue
+                if (rect.bottom > cRect.bottom + 40 || cRect.top - rect.bottom > maxGap)
+                  continue
+                return kind
+              }
+            }
           }
         }
-        return false
-      }, { gemmaGuestQuotaGate: true, composerSelector: selectors?.composer || null }),
-      new Promise((resolve) => setTimeout(() => resolve(false), 2000).unref?.())
-    ])
-    return found === true
-  } catch { return false }
+        return null
+      }, { gemmaGuestQuotaGate: true, gemmaQuotaGate: true,
+           composerSelector: selectors?.composer || null }), timeoutMs, "unknown")
+  if (found === "guest" || found === "limit" || found === "unknown")
+    return { kind: found }
+  // Test doubles model the guest gate as a boolean.
+  if (found === true) return { kind: "guest" }
+  if (found === false || found === null) return null
+  return { kind: "unknown" }
+}
+export async function hasGemmaGuestQuotaGate(page, site, selectors, options) {
+  return (await hasGemmaQuotaGate(page, site, selectors, options))?.kind === "guest"
 }
 // Pre-submit: nothing dispatched, the exact pending turn (host or
-// internal guard/marker repair) resumes once after manual sign-in.
-// Post-submit: the site refused the dispatched turn; it is never
-// resent, and reconciliation proves site-refused from the gate.
-export function guestQuotaGateError(phase, { dispatched = false } = {}) {
+// internal guard/marker repair) resumes once after manual sign-in
+// (guest) or after the limit resets/upgrades (limit). Post-submit:
+// the site refused the dispatched turn; it is never resent, and
+// reconciliation proves site-refused from the gate.
+export function guestQuotaGateError(phase, { dispatched = false, kind = "guest" } = {}) {
+  if (kind === "unknown" && !dispatched) {
+    const error = new Error(`BROWSER_SITE_ERROR: could not verify whether Gemma AI is showing a quota gate; nothing was dispatched. Inspect the open plugin browser window, then send the same turn again${phase ? ` (phase: ${phase})` : ""}`)
+    Object.defineProperties(error, {
+      guestQuotaGate: { value: false, configurable: true },
+      quotaGate: { value: null, configurable: true },
+      quotaGateUnknown: { value: true, configurable: true },
+      innerStage: { value: "guest-quota-gate", configurable: true },
+      resumable: { value: true, configurable: true },
+      notDispatched: { value: true, configurable: true }
+    })
+    return error
+  }
+  const limit = kind === "limit"
   const error = dispatched
-    ? new Error("BROWSER_SITE_ERROR: Gemma AI guest quota exceeded; the website refused the submitted turn and no answer landed. Sign in manually in the open plugin browser window, then send a new deliberate message; the refused turn was not resent")
-    : loginRequiredError(phase,
-      "Gemma AI guest quota exceeded; nothing was dispatched")
+    ? new Error(limit
+      ? "BROWSER_SITE_ERROR: Gemma AI quota/usage limit reached; the website refused the submitted turn and no answer landed. Wait for the limit to reset, or upgrade/sign in manually in the open plugin browser window, then send a new deliberate message; the refused turn was not resent"
+      : "BROWSER_SITE_ERROR: Gemma AI guest quota exceeded; the website refused the submitted turn and no answer landed. Sign in manually in the open plugin browser window, then send a new deliberate message; the refused turn was not resent")
+    : limit
+      ? new Error(`BROWSER_SITE_ERROR: Gemma AI quota/usage limit reached; nothing was dispatched. Wait for the limit to reset, or upgrade/sign in manually in the open plugin browser window, then send the same turn again${phase ? ` (phase: ${phase})` : ""}`)
+      : loginRequiredError(phase,
+        "Gemma AI guest quota exceeded; nothing was dispatched")
   Object.defineProperties(error, {
-    guestQuotaGate: { value: true, configurable: true },
+    guestQuotaGate: { value: !limit, configurable: true },
+    quotaGate: { value: limit ? "limit" : "guest", configurable: true },
     innerStage: { value: "guest-quota-gate", configurable: true },
     resumable: { value: true, configurable: true },
     ...(dispatched ? {} : { notDispatched: { value: true, configurable: true } })
@@ -698,19 +1081,39 @@ export function guestQuotaGateError(phase, { dispatched = false } = {}) {
 // Bounded human window: poll structural challenge visibility only.
 // Returns true once clear, false when the bound expires. Never clicks,
 // solves, or otherwise touches the challenge.
-export async function waitChallengeClear(page, { timeoutMs, signal, onChallenge } = {}) {
-  const deadline = Date.now() + timeoutMs
+export async function waitChallengeClear(page, { timeoutMs, signal, onChallenge, deadline = null } = {}) {
+  // One shared human-challenge credit per host turn (lane D): a
+  // flap, a second pause, or a repair send draws from the same pool
+  // and never mints a fresh window.
+  const budgetMs = deadline
+    ? Math.min(timeoutMs ?? deadline.challengeRemainingMs(),
+        deadline.challengeRemainingMs())
+    : timeoutMs
+  const waitDeadline = Date.now() + Math.max(0, budgetMs ?? 0)
+  const endChallenge = deadline?.beginChallenge()
   let notified = false
-  for (;;) {
-    if (!await hasVisibleChallenge(page)) {
-      if (notified) onChallenge?.(false)
-      return true
+  let clearReads = 0
+  try {
+    for (;;) {
+      if (!await hasVisibleChallenge(page,
+        { timeoutMs: Math.min(1000, Math.max(0, waitDeadline - Date.now())) })) {
+        // Two consecutive clear reads: one can be a widget remount
+        // flap, and dispatching into a returning challenge is the
+        // failure this pause exists to prevent.
+        clearReads++
+        if (clearReads >= 2) {
+          if (notified) onChallenge?.(false)
+          return true
+        }
+      } else {
+        clearReads = 0
+        if (!notified) { notified = true; onChallenge?.(true) }
+      }
+      signal?.throwIfAborted()
+      if (Date.now() >= waitDeadline) return false
+      await delay(500, undefined, { signal }).catch((error) => { throw error })
     }
-    if (!notified) { notified = true; onChallenge?.(true) }
-    signal?.throwIfAborted()
-    if (Date.now() >= deadline) return false
-    await delay(500, undefined, { signal }).catch((error) => { throw error })
-  }
+  } finally { endChallenge?.() }
 }
 
 // ---- Turn-pair extraction (opt-in; see sites.mjs validateTurnMode) ----
@@ -797,15 +1200,27 @@ export async function preflightCheck(page, site, selectors, { signal } = {}) {
   if (!isSitePage(site, page.url())) throw loginRequiredError("preflight", "session is not on the original site (expired or signed out)")
   requireChatMapping(selectors)
   if (await hasVisibleChallenge(page)) throw captchaError("preflight")
-  if (await hasGemmaGuestQuotaGate(page, site, selectors))
-    throw guestQuotaGateError("preflight")
-  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true, nearSelector: selectors.send })
+  const quotaGate = await hasGemmaQuotaGate(page, site, selectors)
+  if (quotaGate) throw guestQuotaGateError("preflight", { kind: quotaGate.kind })
+  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true, nearSelector: selectors.send, requireNear: true })
   if (!await input.isEditable()) throw loginRequiredError("preflight", "composer is not editable (login wall or consent gate)")
   const busy = await hasActiveGeneration(page, selectors.busy)
   if (busy) throw new Error("BROWSER_CONVERSATION_BUSY: a generation is already running (phase: preflight)")
   const errors = selectors.error
     ? await page.locator(selectors.error).filter({ visible: true }).count().catch(() => 0) : 0
-  if (errors) throw new Error("BROWSER_SITE_ERROR: inspect the website; nothing was sent (phase: preflight)")
+  if (errors) {
+    // T3 invisible-hCaptcha alert: name the token flow precisely
+    // (nothing dispatched yet) instead of a generic site error or
+    // solve-the-checkbox guidance. Alert text is read bounded and
+    // locally only; it never leaves this check.
+    const alertText = site?.id === "t3-chat"
+      ? await page.locator(selectors.error).filter({ visible: true }).first()
+        .innerText({ timeout: 2_000 }).then((text) => text.slice(0, 512)).catch(() => "")
+      : ""
+    if (classifyChallengeKind({ siteId: site?.id, alertText }) === "invisible-token")
+      throw captchaError("preflight", "invisible-token")
+    throw new Error("BROWSER_SITE_ERROR: inspect the website; nothing was sent (phase: preflight)")
+  }
   return {
     ok: true,
     checks: { site: true, challenge: false, composer: true, busy: false, error: false },
@@ -818,23 +1233,49 @@ export async function preflightCheck(page, site, selectors, { signal } = {}) {
 export async function inspectTurnState(page, selectors, site = null) {
   try {
     if (!page || page.isClosed()) return null
-    const composer = page.locator(selectors.composer).filter({ visible: true }).first()
-    const composerValue = await composer.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
+    // Composer contents across EVERY visible composer candidate: a
+    // decoy textarea's draft is not the composer's draft, and its
+    // emptiness is not proof the composer cleared. Only a unanimous
+    // value (or a lone candidate) is reported; disagreement is
+    // unknown (null), which reconciliation treats fail-closed.
+    // Every read is bounded: a wedged evaluate must not hang
+    // reconciliation past its caller's bound.
+    const composers = page.locator(selectors.composer).filter({ visible: true })
+    const composerCount = await withBoundedRead(() => composers.count(), 1500, null)
+    let composerValue = null
+    if (Number.isInteger(composerCount) && composerCount >= 1 && composerCount <= 8) {
+      const values = []
+      for (let i = 0; i < composerCount; i++) {
+        const node = typeof composers.nth === "function" ? composers.nth(i) : composers.first()
+        values.push(await withBoundedRead(
+          () => node.evaluate((el) => el.isContentEditable ? el.innerText : el.value),
+          1500, null))
+      }
+      if (values.every((value) => typeof value === "string" && value === values[0]))
+        composerValue = values[0]
+    }
     // Gemma quota gate is terminal site-refusal evidence: beside an
     // unchanged answer count and idle busy it proves site-refused in
     // reconciliation instead of leaving the turn uncertain.
-    const guestQuotaGate = await hasGemmaGuestQuotaGate(page, site, selectors)
+    const quotaGate = await hasGemmaQuotaGate(page, site, selectors)
+    const guestQuotaGate = quotaGate?.kind === "guest"
     const common = {
-      busy: await hasActiveGeneration(page, selectors.busy).catch(() => true),
-      challenge: await hasVisibleChallenge(page),
+      busy: await withBoundedRead(
+        () => hasActiveGeneration(page, selectors.busy), 1500, true),
+      challenge: await hasVisibleChallenge(page, { timeoutMs: 1500 }),
       errors: (selectors.error
-        ? await page.locator(selectors.error).filter({ visible: true }).count().catch(() => 0) : 0)
-        + (guestQuotaGate ? 1 : 0),
+        ? await withBoundedRead(() => page.locator(selectors.error)
+          .filter({ visible: true }).count(), 1500, 0) : 0)
+        + (quotaGate && quotaGate.kind !== "unknown" ? 1 : 0),
       guestQuotaGate,
+      quotaGate: quotaGate && quotaGate.kind !== "unknown" ? quotaGate.kind : null,
+      quotaGateUnknown: quotaGate?.kind === "unknown",
       composerValue
     }
     if (isTurnPair(selectors)) {
-      const snapshot = await readTurnPairSnapshot(page, selectors)
+      const snapshot = await withBoundedRead(
+        () => readTurnPairSnapshot(page, selectors), 3000, null)
+      if (!snapshot) return null
       const alternation = turnPairAlternationOk(snapshot)
       // answers counts only complete proven pairs; an odd turn count
       // (user turn landed, answer pending) never reads as landed.
@@ -845,17 +1286,22 @@ export async function inspectTurnState(page, selectors, site = null) {
       }
     }
     const answers = page.locator(selectors.assistant).filter({ visible: true })
-    const count = await answers.count()
-    const lastAnswer = count ? (await answers.nth(count - 1).innerText({ timeout: 5_000 })).trim() : ""
+    const count = await withBoundedRead(() => answers.count(), 2000, null)
+    if (!Number.isInteger(count)) return null
+    const lastAnswer = count
+      ? (await withBoundedRead(
+        () => answers.nth(count - 1).innerText({ timeout: 2_000 }), 2500, "") || "").trim()
+      : ""
     // Terminal-marker proof for reconciliation: null when the map
     // has no done selector, otherwise whether it is still visible
     // (page scope, or inside the last answer). A vanished marker
     // must not let a timed-out turn reconcile as landed.
     const done = !selectors.done ? null
       : selectors.doneScope === "page"
-        ? await page.locator(selectors.done).filter({ visible: true }).count().catch(() => 0) > 0
-        : count > 0 && await answers.nth(count - 1).locator(selectors.done)
-          .filter({ visible: true }).count().catch(() => 0) > 0
+        ? await withBoundedRead(() => page.locator(selectors.done)
+          .filter({ visible: true }).count(), 1500, 0) > 0
+        : count > 0 && await withBoundedRead(() => answers.nth(count - 1)
+          .locator(selectors.done).filter({ visible: true }).count(), 1500, 0) > 0
     return { ...common, answers: count, lastAnswer, done }
   } catch { return null }
 }
@@ -865,7 +1311,7 @@ export async function assertReady(page, site, selectors, { signal } = {}) {
   assertSite(page, site)
   requireChatMapping(selectors)
   if (await hasVisibleChallenge(page)) throw captchaError("pre-submit")
-  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true, nearSelector: selectors.send })
+  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true, nearSelector: selectors.send, requireNear: true })
   if (!await input.isEditable()) throw loginRequiredError(null, "composer is not editable")
   // Send visibility is deliberately NOT readiness either: narrow layouts
   // reveal Send/Ask only after the composer is non-empty, so requiring it
@@ -993,7 +1439,7 @@ async function waitEmptyChat(page, site, selectors, { settleTimeoutMs, signal })
   for (;;) {
     signal?.throwIfAborted()
     assertSite(page, site)
-    const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true, nearSelector: selectors.send })
+    const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true, nearSelector: selectors.send, requireNear: true })
     const value = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value)
     const answers = await elementCount(page, selectors)
     const busy = await hasActiveGeneration(page, selectors.busy)
@@ -1024,7 +1470,8 @@ export async function waitForIdle(page, selector, { timeoutMs = 15_000, signal }
   let idleSince = null
   for (;;) {
     signal?.throwIfAborted()
-    if (await hasActiveGeneration(page, selector)) {
+    if (await hasActiveGeneration(page, selector,
+      { timeoutMs: Math.min(1000, Math.max(0, deadline - Date.now())) }).catch(() => true)) {
       idleSince = null
       if (Date.now() >= deadline) throw new Error("BROWSER_CONVERSATION_BUSY")
     } else {
@@ -1085,7 +1532,8 @@ function pickerProbeInPage(nodes, arg) {
   const attribute = arg?.attribute
   const textOf = (node) => typeof node?.innerText === "string" ? node.innerText
     : typeof node?.textContent === "string" ? node.textContent : ""
-  const normalized = (text) => String(text ?? "").replace(/\s+/g, " ").trim()
+  const normalized = (text) => String(text ?? "")
+    .replace(/[\u200b-\u200f\u2060\ufeff]/g, "").replace(/\s+/g, " ").trim()
   const attr = (node, name) => {
     try { return node?.getAttribute?.(name) ?? null } catch { return null }
   }
@@ -1118,7 +1566,14 @@ function pickerProbeInPage(nodes, arg) {
   }
   const badgeText = (node) => {
     const text = normalized(textOf(node))
-    if (!text || text.length > 40 || descendants(node).length) return null
+    if (!text || text.length > 40) return null
+    // A clickable Upgrade badge commonly carries an icon descendant
+    // (svg/img) beside its text; icon-only descendants (no text of
+    // their own) do not disqualify the badge. A container whose
+    // descendants carry other text (the row name/description) is
+    // not itself a badge, so its anchored phrase never locks a row.
+    if (descendants(node).some((child) => normalized(textOf(child))
+      && normalized(textOf(child)) !== text)) return null
     return badgePhrase(text)
   }
   const labelValues = (node) => [attr(node, "aria-label"), attr(node, "title"),
@@ -1223,8 +1678,31 @@ function pickerProbeInPage(nodes, arg) {
         }
       } catch { break }
     }
-    const style = styleOf(option)
-    if (style && (Number(style.opacity) === 0 || style.pointerEvents === "none")) disabled = true
+    // Invisible is not selectable, however the site hides it:
+    // display/opacity/content-visibility on any ancestor, the
+    // nearest explicit visibility/pointer-events value (a row may
+    // legitimately override an ancestor), or a zero-size rect
+    // (sr-only/clipped rows the visible locator still returns).
+    let visibilityDecided = false, pointerDecided = false
+    for (let node = option; node && !disabled; node = node.parentElement || node.getRootNode?.()?.host) {
+      const nodeStyle = styleOf(node)
+      if (!nodeStyle) continue
+      if (nodeStyle.display === "none" || nodeStyle.contentVisibility === "hidden" ||
+        (nodeStyle.opacity !== undefined && nodeStyle.opacity !== "" &&
+          Number(nodeStyle.opacity) === 0)) disabled = true
+      else if (!visibilityDecided && nodeStyle.visibility) {
+        if (nodeStyle.visibility === "hidden" || nodeStyle.visibility === "collapse")
+          disabled = true
+        visibilityDecided = true
+      }
+      if (!pointerDecided && nodeStyle.pointerEvents) {
+        if (nodeStyle.pointerEvents === "none") disabled = true
+        pointerDecided = true
+      }
+    }
+    const optionRect = typeof option.getBoundingClientRect === "function"
+      ? option.getBoundingClientRect() : null
+    if (optionRect && !(optionRect.width > 1 && optionRect.height > 1)) disabled = true
     const posinset = Number(attr(option, "aria-posinset"))
     const setsize = Number(attr(option, "aria-setsize"))
     return {
@@ -1281,7 +1759,8 @@ function pickerProbeInPage(nodes, arg) {
   // input still filters, so zero size only excludes candidates
   // with no search semantics at all.
   let filter = { present: false, count: 0, prefilled: false,
-    composerInsideMenu, filterIsComposer: false }
+    composerInsideMenu, filterIsComposer: false,
+    chips: { present: false, labels: [], activeLabels: [] } }
   if (menuContainer && typeof menuContainer.querySelectorAll === "function") {
     try {
       const menuId = attr(menuContainer, "id")
@@ -1309,13 +1788,46 @@ function pickerProbeInPage(nodes, arg) {
           (() => { try { return input.matches(arg.composerSelector) } catch { return false } })())
       const filterText = (input) => typeof input.value === "string"
         ? input.value : normalized(textOf(input))
+      // Filter chips (Arena Text/Code/Image/Search): a vocab-labelled
+      // button/tab group inside the picker scopes the visible rows
+      // to a subset exactly like a prefilled search. Mode tabs
+      // (Chat/Agent) are not in the vocabulary and never count; a
+      // lone vocab button (an upgrade CTA) counts only when it
+      // carries pressed/selected state, a group of two or more
+      // always counts. Labels only; active state from ARIA.
+      const FILTER_LABELS = new Set(["all", "text", "code", "image", "search",
+        "web search", "video", "free", "pro", "plus", "premium",
+        "favorites", "favourites", "recent"])
+      const chipCandidates = [...menuContainer.querySelectorAll(
+        'button,[role="tab"],[role="button"]')]
+        .filter((node) => !["menuitem", "menuitemradio", "option", "radio"]
+          .includes(attr(node, "role") || "") &&
+          !nodes.some((option) => option === node ||
+            (typeof option.contains === "function" && option.contains(node))))
+        .map((node) => ({ node,
+          label: normalized(attr(node, "aria-label") || textOf(node)).toLowerCase(),
+          stated: attr(node, "aria-pressed") !== null ||
+            attr(node, "aria-selected") !== null || attr(node, "role") === "tab",
+          active: attr(node, "aria-pressed") === "true" ||
+            attr(node, "aria-selected") === "true" }))
+        .filter((chip) => FILTER_LABELS.has(chip.label))
+      const chipsPresent = chipCandidates.length >= 2 ||
+        chipCandidates.some((chip) => chip.stated)
       filter = {
         present: candidates.length > 0,
         count: candidates.length,
         prefilled: candidates.some((input) => !isComposer(input) &&
           filterText(input).length > 0),
         composerInsideMenu,
-        filterIsComposer: candidates.some(isComposer)
+        filterIsComposer: candidates.some(isComposer),
+        chips: chipsPresent
+          ? { present: true,
+              labels: [...new Set(chipCandidates.map((chip) => chip.label))]
+                .map((label) => label.replace(/\b\w/g, (c) => c.toUpperCase())),
+              activeLabels: [...new Set(chipCandidates.filter((chip) => chip.active)
+                .map((chip) => chip.label))]
+                .map((label) => label.replace(/\b\w/g, (c) => c.toUpperCase())) }
+          : { present: false, labels: [], activeLabels: [] }
       }
     } catch { /* filter shape unproven: caller fails closed on other signals */ }
   }
@@ -1470,7 +1982,7 @@ export function clampPickerCollectBounds({ maxSteps, maxMs, settleMs, stabilityM
 export async function collectPickerRows(page, selectors, {
   signal, targetValue = null, maxSteps, maxMs, settleMs, stabilityMs,
   restoreScroll = targetValue === null, pickerSearch = null,
-  enforceFilterFact = false, proveCheckedUnion = false
+  enforceFilterFact = false, proveCheckedUnion = false, filterScope = null
 } = {}) {
   const bounds = clampPickerCollectBounds({ maxSteps, maxMs, settleMs, stabilityMs })
   const startedAt = Date.now()
@@ -1513,6 +2025,24 @@ export async function collectPickerRows(page, selectors, {
       if (enforceFilterFact && filter.present &&
         pickerSearch !== "present-empty-is-complete")
         throw incompleteCatalogue("model picker has a type-to-filter input with no reviewed completeness fact; the visible rows may be a filtered subset")
+      // An active filter chip scopes rows to a subset: completeness
+      // is provable only when exactly one chip is provably active
+      // and it is All or exactly the catalogue scope modality (a
+      // Search chip never aliases Web Search). Chips present with
+      // no/multiple active chips are an unknown subset. A rendered
+      // selection target is still selectable; absence under a
+      // blocking filter is incomplete, never unavailable.
+      const chips = filter.chips || { present: false, activeLabels: [] }
+      const expectedFilter = typeof filterScope === "string"
+        ? filterScope.replace(/\s+/g, " ").trim().toLowerCase() : null
+      const activeFilters = (chips.activeLabels || [])
+        .map((label) => String(label).toLowerCase())
+      const filterBlocker = chips.present &&
+        !(activeFilters.length === 1 &&
+          (activeFilters[0] === "all" ||
+            (expectedFilter !== null && activeFilters[0] === expectedFilter)))
+      if (filterBlocker && targetValue === null)
+        throw incompleteCatalogue("model picker filter chips do not provably show the complete catalogue for this scope; the visible rows may be a filtered subset")
       let added = 0
       const windowKeys = new Set()
       for (const row of rows) {
@@ -1621,6 +2151,8 @@ export async function collectPickerRows(page, selectors, {
       const signature = [...windowKeys].sort().join("\n")
       if (completeCandidate) {
         if (targetValue !== null) {
+          if (!foundTargetRow && filterBlocker)
+            throw incompleteCatalogue("model picker filter chips do not provably show the complete catalogue for this scope; target absence cannot be proven")
           if (proveCheckedUnion && foundTargetRow && !targetRow) {
             seekingTargetBack = true
             continue
@@ -1726,7 +2258,7 @@ async function assertSinglePickerContainer(options) {
 }
 async function openModelPicker(page, selectors, signal) {
   signal?.throwIfAborted()
-  const trigger = await usableVisible(page, selectors.modelTrigger, { stage: "model-trigger", signal, nearSelector: selectors.send })
+  const trigger = await usableVisible(page, selectors.modelTrigger, { stage: "model-trigger", settleMs: 15_000, signal, nearSelector: selectors.send })
   const options = page.locator(selectors.modelOptions).filter({ visible: true })
   const expanded = await withUiTimeoutStage("model-trigger-state", () => trigger.getAttribute("aria-expanded"))
   const preCount = await options.count()
@@ -1815,7 +2347,8 @@ const composerSnapshot = async (input) => {
 }
 function buildCatalogue(site, selectors, scope, rawRows, {
   secondReadRows, setSize = null, allowExactDuplicates = false,
-  requireStabilityProof = true, filterPresent = false, checkedValues = []
+  requireStabilityProof = true, filterPresent = false, checkedValues = [],
+  pickerSearchFact = null
 }) {
   if (site?.id === "arena" &&
     (!(typeof scope.mode === "string" && scope.mode.trim()) ||
@@ -1841,7 +2374,8 @@ function buildCatalogue(site, selectors, scope, rawRows, {
     .map((row) => ({ value: row.value, name: row.name }))
   const assessment = assessCatalogueCompleteness({
     site: site?.id, rawRows, parsedRows, secondReadRows, setSize,
-    allowExactDuplicates, requireUniqueNames: textIdentity,
+    allowExactDuplicates,
+    requireUniqueNames: textIdentity || site?.id === "arena",
     requireStabilityProof
   })
   if (!assessment.complete) {
@@ -1912,8 +2446,12 @@ function buildCatalogue(site, selectors, scope, rawRows, {
       "the reviewed model picker is present but offers no selectable models right now", assessment)
   Object.defineProperty(models, "catalogue", {
     value: Object.freeze({
-      complete: true, status: assessment.status, counts: assessment.counts,
-      filterPresent, checkedValue: uniqueCheckedValues.length === 1 ? uniqueCheckedValues[0] : null,
+      complete: true, status: assessment.status,
+      // Honest counts: raw rendered rows, Upgrade/locked/disabled
+      // exclusions, selectable, and advertised (the distinct
+      // selectable enabled rows actually listed, = models.size).
+      counts: Object.freeze({ ...assessment.counts, advertised: models.size }),
+      filterPresent, pickerSearchFact, checkedValue: uniqueCheckedValues.length === 1 ? uniqueCheckedValues[0] : null,
       scope: Object.freeze({
         site: site?.id ?? null, mode: scope.mode ?? null,
         modality: scope.modality ?? null, provider: scope.provider ?? null
@@ -1942,7 +2480,12 @@ export async function discoverUIModels(page, site, selectors, {
   // (for Arena) unscoped catalogue would mint identities that
   // collide across modes/modalities, so refuse up front instead of
   // disturbing the picker and failing afterwards.
-  try { modelScopeKey({ site: site?.id, ...identityScope }) }
+  // G4F provider scope is read from the page's reviewed #provider
+  // select during native discovery (below), never guessed: a
+  // caller-supplied provider is only a claim the page must match.
+  try { modelScopeKey({ site: site?.id, ...identityScope,
+    ...(site?.id === "g4f" && !identityScope.provider
+      ? { provider: "pending-page-read" } : {}) }) }
   catch {
     throw catalogueError("BROWSER_CATALOGUE_UNAVAILABLE",
       "model identity scope is invalid for this site/mode/provider")
@@ -1952,7 +2495,15 @@ export async function discoverUIModels(page, site, selectors, {
      !(typeof identityScope.modality === "string" && identityScope.modality.trim())))
     throw catalogueError("BROWSER_CATALOGUE_UNAVAILABLE",
       "Arena model identity requires an explicit mode and modality scope")
-  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true, nearSelector: selectors.send })
+  // Live Magpie proof 2026-12-20 (Duck.ai): connect discovered 6
+  // models, then gateway catalogue discovery failed reproducibly
+  // with BROWSER_LAYOUT_CHANGED composer-missing while the same
+  // profile showed exactly one visible composer ~1.9 s after
+  // navigation start. Discovery starts at domcontentloaded, so
+  // under host load hydration crosses the default 2 s settle
+  // bound. Wait boundedly for the composer to hydrate; one that
+  // never appears still fails closed with the same layout error.
+  const input = await usableVisible(page, selectors.composer, { stage: "composer", settleMs: 15_000, signal, editable: true, nearSelector: selectors.send, requireNear: true })
   if (!await input.isEditable()) throw new Error("BROWSER_LOGIN_REQUIRED")
   const composerBefore = await composerSnapshot(input)
   const assertComposerUnchanged = async () => {
@@ -1982,6 +2533,35 @@ export async function discoverUIModels(page, site, selectors, {
     // closed precise: settled zero selectable is BROWSER_CATALOGUE_EMPTY,
     // never-settled population is BROWSER_CATALOGUE_INCOMPLETE.
     const deadline = Date.now() + 30_000
+    // Reviewed provider dimension (G4F #provider): exactly one
+    // enabled select with exactly one selected, enabled, non-empty
+    // option. Provider options are never models; only the selected
+    // provider value scopes the model catalogue, and it must stay
+    // identical across the stability reads.
+    const readProvider = async () => {
+      if (!selectors.providerSelect) return null
+      const providerSelect = page.locator(selectors.providerSelect)
+      if (typeof providerSelect.locator !== "function"
+          || await providerSelect.count() !== 1) return null
+      if (await providerSelect.getAttribute("multiple") !== null
+          || !await providerSelect.isEnabled()
+          || await providerSelect.getAttribute("aria-disabled") === "true"
+          || await providerSelect.getAttribute("aria-hidden") === "true"
+          || await providerSelect.getAttribute("aria-busy") === "true")
+        return null
+      const selected = await providerSelect.locator("option").evaluateAll(
+        (options) => options.filter((option) => option.selected === true)
+          .map((option) => ({
+            value: typeof option.value === "string" ? option.value : "",
+            disabled: Boolean(option.disabled || option.hidden
+              || option.getAttribute?.("aria-disabled") === "true"
+              || option.getAttribute?.("aria-hidden") === "true"
+              || option.closest?.("optgroup[disabled]"))
+          })))
+      if (selected.length !== 1 || !selected[0].value
+          || selected[0].disabled) return null
+      return selected[0].value
+    }
     const readState = async () => {
       // aria-disabled/aria-hidden drift: the disabled property alone
       // does not prove selectability when the site marks the control
@@ -2005,7 +2585,7 @@ export async function discoverUIModels(page, site, selectors, {
             option.closest?.('optgroup[aria-hidden="true"]') || !option.value),
           badges: [], checked: option.selected === true
         })))
-      return { enabled, busy, rawRows }
+      return { enabled, busy, rawRows, providerValue: await readProvider() }
     }
     let state = null, confirm = null
     for (;;) {
@@ -2019,6 +2599,7 @@ export async function discoverUIModels(page, site, selectors, {
         await delay(200, undefined, { signal })
         confirm = await readState()
         if (confirm.enabled && !confirm.busy &&
+          confirm.providerValue === state.providerValue &&
           JSON.stringify(confirm.rawRows) === JSON.stringify(state.rawRows)) break
         state = confirm
         if (Date.now() >= deadline)
@@ -2040,6 +2621,20 @@ export async function discoverUIModels(page, site, selectors, {
       throw incompleteCatalogue("native model picker stayed busy; population never settled")
     const checkedValues = [...new Set(state.rawRows
       .filter((row) => row.checked && row.value).map((row) => row.value))]
+    if (selectors.providerSelect) {
+      // Zero selectable models is EMPTY regardless of provider
+      // state; a selectable catalogue without exactly one enabled
+      // selected provider cannot be scoped and fails incomplete.
+      const selectable = state.rawRows.filter((row) =>
+        classifyCatalogueRow(row) === "selectable")
+      if (selectable.length && !state.providerValue)
+        throw incompleteCatalogue("exactly one enabled selected provider is required to scope the model catalogue")
+      if (identityScope.provider
+          && identityScope.provider !== state.providerValue)
+        throw incompleteCatalogue("the page provider does not match the requested provider scope; no catalogue is advertised under the wrong provider")
+      identityScope.provider = state.providerValue ?? identityScope.provider
+    } else if (site?.id === "g4f")
+      throw incompleteCatalogue("G4F catalogue has no reviewed provider control to scope it; failing closed")
     return buildCatalogue(site, selectors, identityScope, state.rawRows, {
       secondReadRows: confirm?.rawRows || state.rawRows,
       allowExactDuplicates: true, checkedValues
@@ -2056,7 +2651,7 @@ export async function discoverUIModels(page, site, selectors, {
     collected = await collectPickerRows(page, selectors, {
       ...pickerCollect, signal, targetValue: null, proveCheckedUnion: false,
       pickerSearch: pickerSearch ?? selectors.pickerSearchFact ?? null,
-      enforceFilterFact: true
+      enforceFilterFact: true, filterScope: identityScope.modality ?? null
     })
   } catch (error) { discoveryFailed = true; throw error }
   finally { await dismissModelPickerAfter(page, selectors, discoveryFailed) }
@@ -2076,6 +2671,7 @@ export async function discoverUIModels(page, site, selectors, {
     // a single final window is not comparable to the scrolled union.
     requireStabilityProof: !scrolled,
     filterPresent: collected.filter.present === true,
+    pickerSearchFact: pickerSearch ?? selectors.pickerSearchFact ?? null,
     checkedValues: collected.checkedValues
   })
 }
@@ -2215,7 +2811,14 @@ async function exactModelOption(options, selectors, model, knownRow = null) {
       return [...node.querySelectorAll("*")].some((candidate) => {
         if (excluded && (candidate === excluded || excluded.contains(candidate))) return false
         const text = typeof candidate.innerText === "string" ? candidate.innerText : ""
-        const leafBadge = !candidate.querySelectorAll("*").length && badgePhrase(text)
+        // Icon descendants (svg/img, no text) beside badge text do
+        // not disqualify a clickable Upgrade badge.
+        const leafBadge = badgePhrase(text) &&
+          ![...candidate.querySelectorAll("*")].some((child) => {
+            const childText = normalized(
+              typeof child.innerText === "string" ? child.innerText : "")
+            return childText && childText !== normalized(text)
+          })
         return labelHasUpgrade(candidate) || labelHasLock(candidate) ||
           labelValues(candidate).some((value) => badgePhrase(value)) || leafBadge
       })
@@ -2273,16 +2876,49 @@ async function nativeModelSelected(page, selectors, model) {
       && (label === (expected.fullName || expected.name) || label === expected.name)
   }, model)
 }
+// Provider proof for native-select sites with a reviewed provider
+// control (G4F): the page's selected provider must exactly match
+// the model's scoped provider before and after selection. The
+// plugin never changes the provider itself (human choice); a
+// mismatch is a conflict, never a silent substitution.
+async function nativeProviderMatches(page, selectors, model) {
+  if (!selectors.providerSelect) return model.scope?.provider == null
+  const expected = model.scope?.provider
+  if (typeof expected !== "string" || !expected) return false
+  const providerSelect = page.locator(selectors.providerSelect)
+  if (typeof providerSelect.locator !== "function"
+      || await providerSelect.count() !== 1) return false
+  if (!await providerSelect.isEnabled()
+      || await providerSelect.getAttribute("multiple") !== null
+      || await providerSelect.getAttribute("aria-disabled") === "true"
+      || await providerSelect.getAttribute("aria-hidden") === "true")
+    return false
+  const selected = await providerSelect.locator("option").evaluateAll(
+    (options) => options.filter((option) => option.selected === true)
+      .map((option) => ({
+        value: typeof option.value === "string" ? option.value : "",
+        disabled: Boolean(option.disabled || option.hidden
+          || option.getAttribute?.("aria-disabled") === "true"
+          || option.getAttribute?.("aria-hidden") === "true"
+          || option.closest?.("optgroup[disabled]"))
+      })))
+  return selected.length === 1 && !selected[0].disabled
+    && selected[0].value === expected
+}
 export async function selectModel(page, selectors, model, { preserveCurrent = false, allowAbsentTrigger = false, signal, pickerCollect = {} } = {}) {
   signal?.throwIfAborted()
   if (model.value === null) return
   if (selectors.modelSelect) {
+    if (!await nativeProviderMatches(page, selectors, model))
+      throw new Error("BROWSER_CONVERSATION_CONFLICT: page provider does not match the model provider scope; the provider is a human choice and is never changed or substituted")
     if (preserveCurrent) {
       if (!await nativeModelSelected(page, selectors, model)) throw new Error("BROWSER_CONVERSATION_CONFLICT")
       return
     }
     await withUiTimeoutStage("model-select-option", () => page.locator(selectors.modelSelect).selectOption(model.value, { timeout: 10_000 }))
-    if (!await nativeModelSelected(page, selectors, model)) throw new Error("BROWSER_MODEL_UNAVAILABLE: website selection was not confirmed")
+    if (!await nativeModelSelected(page, selectors, model)
+        || !await nativeProviderMatches(page, selectors, model))
+      throw new Error("BROWSER_MODEL_UNAVAILABLE: website selection was not confirmed")
     return
   }
   // Conversation-page preserve-check: Duck.ai's Reply composer has no
@@ -2326,7 +2962,8 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
         let collected = null
         if (typeof visibleOptions.evaluateAll === "function") {
           collected = await collectPickerRows(page, selectors,
-            { ...pickerCollect, signal, targetValue: model.value, proveCheckedUnion: false })
+            { ...pickerCollect, signal, targetValue: model.value, proveCheckedUnion: false,
+              filterScope: model.scope?.modality ?? null })
           if (!collected.targetFound) throw new Error("BROWSER_MODEL_UNAVAILABLE")
         }
         await exactModelOption(visibleOptions, selectors, model, collected?.targetRow)
@@ -2348,7 +2985,8 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
     let collected = null
     if (typeof options.evaluateAll === "function") {
       collected = await collectPickerRows(page, selectors,
-        { ...pickerCollect, signal, targetValue: model.value, proveCheckedUnion: selectors.modelIdAttribute !== "text" })
+        { ...pickerCollect, signal, targetValue: model.value, proveCheckedUnion: selectors.modelIdAttribute !== "text",
+          filterScope: model.scope?.modality ?? null })
       if (!collected.targetFound) throw new Error("BROWSER_MODEL_UNAVAILABLE")
       if (collected.checkedValues.length > 1) throw new Error("BROWSER_MODEL_UNAVAILABLE")
     }
@@ -2381,7 +3019,8 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
       let collected = null
       if (typeof options.evaluateAll === "function") {
         collected = await collectPickerRows(page, selectors,
-          { ...pickerCollect, signal, targetValue: model.value, proveCheckedUnion: selectors.modelIdAttribute !== "text" })
+          { ...pickerCollect, signal, targetValue: model.value, proveCheckedUnion: selectors.modelIdAttribute !== "text",
+            filterScope: model.scope?.modality ?? null })
         if (!collected.targetFound) throw new Error("BROWSER_MODEL_UNAVAILABLE: website selection was not confirmed")
       }
       const match = await exactModelOption(options, selectors, model, collected?.targetRow)
@@ -2476,12 +3115,12 @@ export function transcriptOf(messages) {
 // composer-nearest buttons. Opacity is the only extra exclusion:
 // pointer-events:none or off-viewport alone can still be a live
 // generation (scrolled-away composer), so those keep counting busy.
-export async function countActiveGeneration(page, selector) {
+export async function countActiveGeneration(page, selector, { timeoutMs = 5000 } = {}) {
   if (!selector) return 0
   // Read the matched visible DOM in one snapshot. A live count() followed by
   // nth().isEnabled() can wait for the entire action timeout when Stop hides
   // between those calls, instead of simply observing the generation finish.
-  return withUiTimeoutStage("busy-state", () => page.locator(selector).filter({ visible: true }).evaluateAll((nodes) => nodes.filter((node) => {
+  const count = await withBoundedRead(() => withUiTimeoutStage("busy-state", () => page.locator(selector).filter({ visible: true }).evaluateAll((nodes) => nodes.filter((node) => {
     if (node.matches?.(":disabled")) return false
     // Honour explicit ARIA state and inherited disabled groups, including an
     // explicit false override. Walk shadow hosts as well as light-DOM parents.
@@ -2503,10 +3142,12 @@ export async function countActiveGeneration(page, selector) {
       }
     }
     return true
-  }).length))
+  }).length)), timeoutMs, null)
+  if (!Number.isInteger(count)) throw uiTimeoutError("busy-state")
+  return count
 }
-export async function hasActiveGeneration(page, selector) {
-  return await countActiveGeneration(page, selector) > 0
+export async function hasActiveGeneration(page, selector, options) {
+  return await countActiveGeneration(page, selector, options) > 0
 }
 // Hash prior visible final answers, not just the last one. Same-count
 // history replacement must not turn a follow-up into an unrelated website chat.
@@ -2575,7 +3216,9 @@ export async function resolveSendControl(page, selectors, { settleMs = 5000, sig
   for (;;) {
     signal?.throwIfAborted()
     const token = `send-${Date.now()}-${Math.floor(Math.random() * 1e9)}`
-    const candidates = await page.evaluate(({ composerSelector, sendSelector, excludeSelectors, token }) => {
+    // Bounded by the settle window: a hanging evaluate is unknown,
+    // never a reason to outlive the caller's bound or a cancel.
+    const candidates = await withBoundedRead(() => page.evaluate(({ composerSelector, sendSelector, excludeSelectors, token }) => {
       for (const stale of document.querySelectorAll("[data-multiverse-send]"))
         stale.removeAttribute("data-multiverse-send")
       const visible = (node) => {
@@ -2584,19 +3227,23 @@ export async function resolveSendControl(page, selectors, { settleMs = 5000, sig
         const style = getComputedStyle(node)
         return style.display !== "none" && style.visibility !== "hidden" && Number(style.opacity) !== 0
       }
-      const composer = composerSelector
-        ? [...document.querySelectorAll(composerSelector)].find(visible) || null : null
-      const cRect = composer?.getBoundingClientRect()
-      const near = (node, rect) => {
-        if (!composer || !cRect) return false
+      // Every visible composer candidate, not the first in DOM order:
+      // a decoy textarea must not shadow the real composer row (its
+      // Send would read as far and resolution would fail), and a
+      // fake Send beside the decoy makes the tier ambiguous, which
+      // fails closed below instead of guessing.
+      const composers = composerSelector
+        ? [...document.querySelectorAll(composerSelector)].filter(visible) : []
+      const near = (node, rect) => composers.some((composer) => {
         if (composer.form && node.form === composer.form) return true
         let ancestor = composer.parentElement
         for (let depth = 0; ancestor && depth < 5; depth++, ancestor = ancestor.parentElement)
           if (ancestor.contains(node)) return true
-        const dx = (rect.left + rect.width / 2) - (cRect.left + cRect.width / 2)
-        const dy = (rect.top + rect.height / 2) - (cRect.top + cRect.height / 2)
-        return Math.abs(dx) < 700 && Math.abs(dy) < 220
-      }
+        const cRect = composer.getBoundingClientRect()
+        const gapX = Math.max(0, Math.max(rect.left, cRect.left) - Math.min(rect.right, cRect.right))
+        const gapY = Math.max(0, Math.max(rect.top, cRect.top) - Math.min(rect.bottom, cRect.bottom))
+        return gapX < 700 && gapY < 220
+      })
       const found = []
       const nodes = [...document.querySelectorAll('button, input[type="submit"], [role="button"]')]
       nodes.forEach((node, index) => {
@@ -2611,7 +3258,7 @@ export async function resolveSendControl(page, selectors, { settleMs = 5000, sig
         try { if (sendSelector && node.matches(sendSelector)) tier = 0 } catch { /* reviewed map only */ }
         if (tier === null && label === "send") tier = 1
         if (tier === null && ["ask", "send message", "submit", "send prompt"].includes(label)) tier = 2
-        if (tier === null && submitTyped && composer?.form && node.form === composer.form) tier = 3
+        if (tier === null && submitTyped && composers.some((c) => c.form && node.form === c.form)) tier = 3
         if (tier === null && submitTyped) tier = 4
         if (tier === null) return
         if (!near(node, rect)) return
@@ -2628,7 +3275,7 @@ export async function resolveSendControl(page, selectors, { settleMs = 5000, sig
       sendSelector: selectors?.send || null,
       excludeSelectors: [selectors?.modelTrigger, selectors?.newChat, selectors?.busy].filter(Boolean),
       token
-    }).catch(() => [])
+    }), Math.max(0, deadline - Date.now()), [])
     const usable = candidates.filter((candidate) => candidate.area > 0)
     if (usable.length) {
       const bestTier = Math.min(...usable.map((candidate) => candidate.tier))
@@ -2692,11 +3339,20 @@ export async function sendChat(page, site, selectors, options) {
           chatPosts: chatNet.state.posts,
           chatRefusals: chatNet.state.refusals,
           chatFailed: chatNet.state.failed },
-        diagnosis: diagnoseTurn({ net: chatNet.state,
-          ans: snapshot?.counts.assistant ?? 0,
-          expected: options?.expectedAnswers ?? 0,
-          heading: snapshot?.counts.responseHeading ?? null }),
-        httpStatus: chatNet.state.lastStatus,
+        diagnosis: typeof error?.diagnosis === "string" ? error.diagnosis
+          : diagnoseTurn({ net: chatNet.state,
+            ans: snapshot?.counts.assistant ?? 0,
+            expected: options?.expectedAnswers ?? 0,
+            heading: snapshot?.counts.responseHeading ?? null }),
+        httpStatus: Number.isInteger(error?.httpStatus)
+          ? error.httpStatus : chatNet.state.lastStatus,
+        quotaGate: ["guest", "limit"].includes(error?.quotaGate)
+          ? error.quotaGate : null,
+        guestQuotaGate: error?.guestQuotaGate === true,
+        dispatched: error?.notDispatched ? false
+          : error?.diagnosis === "site-http-refusal"
+            || ["guest", "limit"].includes(error?.quotaGate)
+            || error?.guestQuotaGate === true ? true : null,
         mode: snapshot?.mode ?? null,
         busy: snapshot ? (snapshot.counts.busy ?? 0) > 0 : null,
         buttons: (snapshot?.buttons || []).map((button) => button.label).filter(Boolean),
@@ -2708,7 +3364,19 @@ export async function sendChat(page, site, selectors, options) {
     chatNet.detach()
   }
 }
-async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs = 120_000, abortObserveMs = 15_000, expectedAnswers = 0, expectedAnswerHashes, expectedModel, onSubmit, onDispatch, dispatchAfterTimeoutAbort = false, captchaPause = false, captchaWaitMs = 300_000, onChallenge, beforeSubmit, expectedDrafts, onEvent, eventHeartbeatMs = 15_000, chatNet = null }) {
+async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs = 120_000, turnTimeoutMs = null, deadline: hostDeadline = null, abortObserveMs = 15_000, expectedAnswers = 0, expectedAnswerHashes, expectedModel, onSubmit, onDispatch, dispatchAfterTimeoutAbort = false, captchaPause = false, captchaWaitMs = 300_000, onChallenge, beforeSubmit, expectedDrafts, onEvent, eventHeartbeatMs = 15_000, chatNet = null }) {
+  // Global host-turn deadline (lane D): prep counts against the same
+  // active budget as generation/repair/chunk; challenge pause draws
+  // one shared credit. A direct caller without a runtime deadline
+  // still gets a bounded total for this send.
+  const turnDeadline = hostDeadline ?? createHostTurnDeadline({
+    timeoutMs, turnTimeoutMs, captchaWaitMs })
+  // Deadline expiry before dispatch is BROWSER_HOST_TURN_TIMEOUT;
+  // expiry during generation observation keeps the precise stall
+  // contract (BROWSER_RESPONSE_TIMEOUT with busy/uncertain shape,
+  // diagnosis and counts, expired budget noted on the same error),
+  // so the bug monitor and uncertain-turn handling stay exact.
+  turnDeadline.assert("turn-prepare", { dispatched: false })
   const emit = (step, fields = {}) => { try { onEvent?.(step, fields) } catch { /* best-effort */ } }
   const heartbeatMs = Number.isFinite(eventHeartbeatMs)
     ? Math.min(60_000, Math.max(250, eventHeartbeatMs)) : 15_000
@@ -2772,17 +3440,18 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
   // a user cancel still stops pre-submit. Bound expiry fails precise
   // BROWSER_CAPTCHA_REQUIRED with nothing dispatched.
   if (captchaPause && await hasVisibleChallenge(page)) {
-    if (!await waitChallengeClear(page, { timeoutMs: captchaWaitMs, signal: prepSignal, onChallenge }))
+    if (!await waitChallengeClear(page, { timeoutMs: captchaWaitMs, signal: prepSignal, onChallenge, deadline: turnDeadline }))
       throw captchaError("pre-submit")
     prepSignal?.throwIfAborted()
   }
   await assertReady(page, site, selectors, { signal: prepSignal })
+  turnDeadline.assert("turn-prepare", { dispatched: false })
   // Quota gate already up (e.g. it appeared beside the previous
   // answer): refuse before fill/dispatch so an internal repair turn
   // is preserved exact for resume after manual sign-in, never sent
   // into the gate and never marked uncertain.
-  if (await hasGemmaGuestQuotaGate(page, site, selectors))
-    throw guestQuotaGateError("pre-submit")
+  const quotaGate = await hasGemmaQuotaGate(page, site, selectors)
+  if (quotaGate) throw guestQuotaGateError("pre-submit", { kind: quotaGate.kind })
   if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
   if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
   if (await elementCount(page, selectors) !== expectedElements(selectors, expectedAnswers)) throw new Error("BROWSER_CHAT_NOT_EMPTY")
@@ -2822,7 +3491,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     return (await trigger.innerText({ timeout: 2_000 }).catch(() => "")).replace(/\s+/g, " ").trim() || null
   }
   const labelBeforeFill = await triggerLabel()
-  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal: prepSignal, editable: true, nearSelector: selectors.send })
+  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal: prepSignal, editable: true, nearSelector: selectors.send, requireNear: true })
   // The trial click only probes actionability; it returns immediately as
   // soon as the bare textarea can be focused. It is not a hydration-settle
   // delay. Fresh Gemma probe tabs wait after navigation in BrowserRuntime;
@@ -2876,7 +3545,8 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
   // one usable control. No Send even after fill fails precisely here,
   // pre-submit; the runtime clears our exact-match draft on failure.
   emit("composer-filled", { counts: { expected: expectedAnswers } })
-  const send = await resolveSendControl(page, selectors, { settleMs: 5000, signal: prepSignal })
+  turnDeadline.assert("composer-fill", { dispatched: false })
+  const send = await resolveSendControl(page, selectors, { settleMs: Math.min(5000, Math.max(250, turnDeadline.remainingMs())), signal: prepSignal })
   emit("send-resolved", { counts: { expected: expectedAnswers } })
   // React/debounced composers can enable Send after the input event returns.
   // Only observe that same control; never click a disabled button or retry Send.
@@ -2920,7 +3590,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     for (;;) {
       if (await hasVisibleChallenge(page)) {
         if (!captchaPause) throw captchaError("dispatch-gate")
-        if (!await waitChallengeClear(page, { timeoutMs: captchaWaitMs, signal: prepSignal, onChallenge }))
+        if (!await waitChallengeClear(page, { timeoutMs: captchaWaitMs, signal: prepSignal, onChallenge, deadline: turnDeadline }))
           throw captchaError("dispatch-gate")
         prepSignal?.throwIfAborted()
         continue
@@ -2928,8 +3598,8 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
       break
     }
     assertSite(page, site)
-    if (await hasGemmaGuestQuotaGate(page, site, selectors))
-      throw guestQuotaGateError("dispatch-gate")
+    const quotaGate = await hasGemmaQuotaGate(page, site, selectors)
+    if (quotaGate) throw guestQuotaGateError("dispatch-gate", { kind: quotaGate.kind })
     if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
     if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR")
     if (await elementCount(page, selectors) !== expectedElements(selectors, expectedAnswers)) throw new Error("BROWSER_CHAT_NOT_EMPTY")
@@ -2976,7 +3646,10 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
   }
   if (!(dispatchAfterTimeoutAbort && signal?.aborted && signal.reason?.name === "TimeoutError"))
     signal?.throwIfAborted()
+  // Expired queued/prep work never dispatches later.
+  turnDeadline.assert("dispatch-gate", { dispatched: false })
   // Exactly one submit. No retries or alternate provider fallback after a click.
+  chatNet?.markDispatch?.()
   emit("dispatch", { outcome: "dispatched", dispatchCount: 1, timeoutMs,
     counts: { expected: expectedAnswers } })
   onSubmit?.()
@@ -3005,9 +3678,10 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     if (await hasActiveGeneration(page, selectors.busy).catch(() => false)) return true
     if (await elementCount(page, selectors).catch(() => expectedElements(selectors, expectedAnswers)) !== expectedElements(selectors, expectedAnswers)) return true
     if (await hasVisibleChallenge(page)) return true
-    if (await hasGemmaGuestQuotaGate(page, site, selectors)) return true
+    const gate = await hasGemmaQuotaGate(page, site, selectors)
+    if (gate && gate.kind !== "unknown") return true
     if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count().catch(() => 0)) return true
-    const value = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
+    const value = await withBoundedRead(() => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value), 1000, null)
     return value !== null && !String(value).trim()
   }
   const confirmDispatch = async (boundMs) => {
@@ -3025,7 +3699,8 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
       if (await hasActiveGeneration(page, selectors.busy)) return false
       if (await elementCount(page, selectors) !== expectedElements(selectors, expectedAnswers)) return false
       if (await hasVisibleChallenge(page)) return false
-      if (await hasGemmaGuestQuotaGate(page, site, selectors)) return false
+      // Unknown quota state is not negative proof either.
+      if (await hasGemmaQuotaGate(page, site, selectors)) return false
       if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) return false
       const value = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value)
       if (typeof value !== "string" || normalize(value) !== normalize(prompt)) return false
@@ -3060,7 +3735,9 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
   // surface, capped so a dead send fails uncertain instead of burning
   // the full response timeout, and never longer than the caller's
   // own turn bound (with a 1 s floor for tiny probe bounds).
-  const dispatchEvidenceMs = Math.min(10_000, Math.max(1_000, Number.isFinite(timeoutMs) ? timeoutMs : 10_000))
+  const dispatchEvidenceMs = Math.min(10_000,
+    Math.max(250, Math.min(Number.isFinite(timeoutMs) ? timeoutMs : 10_000,
+      turnDeadline.remainingMs())))
   let clickError = null
   // Final gates already proved Send enabled; 5 s of actionability
   // wait is generous, and its expiry is the not-delivered proof the
@@ -3113,6 +3790,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
             () => false)
           if (focused !== true)
             throw dispatchUncertainError("composer focus could not be proven before Enter recovery", clickError)
+          turnDeadline.assert("dispatch-gate", { dispatched: false })
           await page.keyboard.press("Enter").catch(() => {})
           onDispatch?.()
           if (!await confirmDispatch(dispatchEvidenceMs))
@@ -3121,7 +3799,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
       }
       // proof === "evidence": something dispatched; observe below.
     } else if (!clickError) {
-      const value = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
+      const value = await withBoundedRead(() => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value), 1000, null)
       if (value !== null && normalize(value) === normalize(prompt))
         throw dispatchUncertainError("no dispatch evidence after the send click and the exact draft is still present")
       // Composer changed/unreadable without dispatch evidence: state
@@ -3147,8 +3825,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
   let abortAt = signal?.aborted ? Date.now() : null
   const noteAbort = () => { abortAt ??= Date.now() }
   signal?.addEventListener("abort", noteAbort, { once: true })
-  const deadline = Date.now() + timeoutMs
-  let sawBusy = false, completionCandidate = null, driftCandidate = null, overCountSince = null, alertSince = null, emptySince = null, challengeSeen = false, busyStable = null, busyStuck = false, landedSeenText = null, landedTextChanged = false, quotaSince = null
+  let sawBusy = false, completionCandidate = null, driftCandidate = null, overCountSince = null, alertSince = null, emptySince = null, challengeSeen = false, busyStable = null, busyStuck = false, landedSeenText = null, landedTextChanged = false, quotaSince = null, quotaTextStable = null
   // Stall shape for the bound-expiry diagnostic (Duck.ai probe
   // 2026-12-19: heading + div[data-message-actions] rendered, Stop
   // visible throughout, assistant selector n=0 for 90 s). Counts and
@@ -3172,10 +3849,13 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
   // poisoned as TURN_UNCERTAIN). The extension is bounded by
   // captchaWaitMs from first sighting, plus a generation grace after
   // the human clears it; it is independent of the host abort.
-  let challengeDeadline = null, challengeActive = false
-  const observeDeadline = () => Math.max(
-    abortAt === null ? deadline : Math.min(deadline, abortAt + abortObserveMs),
-    challengeDeadline ?? 0)
+  let challengeActive = false, endChallengeCredit = null, challengeGraceUntil = 0
+  const observeDeadline = () => {
+    const global = turnDeadline.deadlineAt()
+    if (abortAt === null || challengeActive) return global
+    return Math.min(global,
+      Math.max(abortAt + abortObserveMs, challengeGraceUntil))
+  }
   try {
   while (Date.now() < observeDeadline()) {
     // Poll the flag as well as the event: an abort delivered before the
@@ -3183,7 +3863,12 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     // still bound observation instead of running to the full deadline.
     if (abortAt === null && signal?.aborted) abortAt = Date.now()
     assertSite(page, site)
-    if (await hasVisibleChallenge(page)) {
+    // Every poll read is capped by the remaining observation bound:
+    // a slow/failing evaluate can neither invent a challenge window
+    // (unknown is not a challenge) nor outlive the cancel bound.
+    const readCapMs = Math.min(500, Math.max(50, observeDeadline() - Date.now()))
+    const challengeState = await hasVisibleChallengeState(page, { timeoutMs: readCapMs })
+    if (challengeState === true) {
       // Pause, never solve: give the human the bounded captchaWaitMs
       // window to clear it in the open browser, then resume completion
       // checks. Notify the runtime so new probe dispatches pause
@@ -3192,7 +3877,9 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
         challengeActive = true
         emit("challenge-seen", { outcome: "challenge", busy: lastBusy, sawBusy,
           counts: { ans: lastAnswerCount ?? expectedAnswers, busy: lastBusy ? 1 : 0, err: lastErr, expected: expectedAnswers } })
-        challengeDeadline = Math.max(challengeDeadline ?? 0, Date.now() + captchaWaitMs)
+        // Shared credit pool: a flap back into challenge resumes
+        // drawing the same captchaWaitMs total, never a fresh one.
+        endChallengeCredit = turnDeadline.beginChallenge()
         onChallenge?.(true)
       }
       challengeSeen = true
@@ -3200,47 +3887,89 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
       await delay(500)
       continue
     }
-    if (challengeActive) {
+    if (challengeActive && challengeState === false) {
       challengeActive = false
+      endChallengeCredit?.()
+      endChallengeCredit = null
       emit("challenge-cleared", { outcome: "ok", busy: lastBusy, sawBusy,
         counts: { ans: lastAnswerCount ?? expectedAnswers, busy: lastBusy ? 1 : 0, err: lastErr, expected: expectedAnswers } })
       onChallenge?.(false)
-      // Generation grace after the solve: the answer still has to land.
-      challengeDeadline = Math.max(challengeDeadline ?? 0,
-        Date.now() + Math.max(abortObserveMs, Math.min(30_000, captchaWaitMs)))
+      // Generation grace after the solve, inside the global active
+      // budget: it only overrides the shorter host-abort observation
+      // bound, never the host-turn deadline itself.
+      challengeGraceUntil = Date.now()
+        + Math.max(abortObserveMs, Math.min(30_000, captchaWaitMs))
     }
-    let busy = await hasActiveGeneration(page, selectors.busy)
+    let busy = await withBoundedRead(
+      () => hasActiveGeneration(page, selectors.busy, { timeoutMs: readCapMs }),
+      readCapMs + 50, null)
+    if (busy === null) { await delay(100); continue }
     sawBusy ||= busy
-    // Guest-quota refusal after dispatch: banner up, generation idle,
-    // and the answer count never grew past the proven history. That
-    // is terminal site-refused evidence (stable 1 s), not a slow
-    // generation — fail precise instead of burning the full bound
-    // into BROWSER_TURN_UNCERTAIN (live ans=3 busy=0, 120 s). A new
-    // answer beside the banner (quota for the NEXT turn) still
-    // completes normally below; busy generation is never cut off.
-    if (!busy && await hasGemmaGuestQuotaGate(page, site, selectors)) {
-      const count = await elementCount(page, selectors)
-        .catch(() => expectedElements(selectors, expectedAnswers) + 1)
+    // Guest-quota refusal after dispatch: banner up and the answer
+    // count never grew past the proven history. That is terminal
+    // site-refused evidence (stable 1 s), not a slow generation —
+    // fail precise instead of burning the full bound into
+    // BROWSER_TURN_UNCERTAIN (live ans=3 busy=0, 120 s). A parked
+    // Stop beside the banner (busy) does not veto this: the gate
+    // is checked regardless of busy, or quota+parked-Stop burns
+    // the whole bound (reverify 2026-12-21). An answer element
+    // beside the banner is not proven final either — partial text
+    // truncated by the quota refusal must never false-complete —
+    // so completion is vetoed while the gate is up, and gate+text
+    // stable 2 s fails precise quota; reconciliation may still
+    // prove a truly landed final answer on an identical retry,
+    // without resending. Text still changing resets the stability
+    // clock, so a live stream is not cut off mid-growth.
+    const quotaGateRaw = await hasGemmaQuotaGate(page, site, selectors,
+      { timeoutMs: readCapMs })
+    const quotaGate = quotaGateRaw?.kind === "unknown" ? null : quotaGateRaw
+    if (quotaGate) {
+      const count = await withBoundedRead(() => elementCount(page, selectors),
+        readCapMs, null)
+      if (count === null) { await delay(100); continue }
       if (count === expectedElements(selectors, expectedAnswers)) {
         quotaSince ??= Date.now()
+        quotaTextStable = null
         if (Date.now() - quotaSince >= 1000)
-          throw guestQuotaGateError("post-submit", { dispatched: true })
+          throw guestQuotaGateError("post-submit", { dispatched: true, kind: quotaGate.kind })
+        await delay(100)
+        continue
+      }
+      if (count > expectedElements(selectors, expectedAnswers)
+        && !isTurnPair(selectors)) {
+        quotaSince ??= Date.now()
+        const answersNow = page.locator(selectors.assistant)
+          .filter({ visible: true })
+        const textNow = ((await withBoundedRead(
+          () => answersNow.nth(count - 1).innerText({ timeout: 2_000 }),
+          2500, null)) ?? "").trim()
+        lastAnsTextLen = textNow.length
+        if (!quotaTextStable || quotaTextStable.text !== textNow)
+          quotaTextStable = { text: textNow, since: Date.now() }
+        if (Date.now() - quotaSince >= 2000
+          && Date.now() - quotaTextStable.since >= 2000)
+          throw guestQuotaGateError("post-submit", { dispatched: true, kind: quotaGate.kind })
+        completionCandidate = null
         await delay(100)
         continue
       }
       quotaSince = null
-    } else quotaSince = null
+      quotaTextStable = null
+    } else { quotaSince = null; quotaTextStable = null }
     if (busy) {
       if (!busyStuck) completionCandidate = null
       // Busy marker stuck after the answer landed (Stop never
       // detaches): completion evidence only when the landed text was
       // OBSERVED to change (empty -> text, or streaming growth) and
-      // then held stable for 12 s with the composer cleared. A
+      // then held stable for 20 s with the composer cleared. A
       // partial answer that never changes while generation runs
       // (slow burst: 'par' stable for the whole 8 s generation) must
       // never complete on stability alone — the previous 6 s
-      // stable-only rule returned that partial as the answer. Text
-      // that never changed at all (answer landed complete before the
+      // stable-only rule returned that partial as the answer, and a
+      // burst pause beyond 12 s false-finalled the same way
+      // (reverify 2026-12-21). Refusal evidence vetoes this path
+      // outright: partial beside a refused chat POST is not final.
+      // Text that never changed at all (answer landed complete before the
       // first poll, marker stuck) needs 30 s stability, beyond any
       // slow-generation chunk cadence. Without this the turn burns
       // the full observation bound, marks uncertain, and poisons
@@ -3249,13 +3978,16 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
         : page.locator(selectors.assistant).filter({ visible: true })
       const landedCount = landedAnswers ? await landedAnswers.count().catch(() => 0) : 0
       if (landedCount >= expectedAnswers + 1) {
-        const landedText = ((await landedAnswers.nth(landedCount - 1).innerText({ timeout: 5_000 }).catch(() => "")) || "").trim()
+        const landedText = ((await withBoundedRead(
+          () => landedAnswers.nth(landedCount - 1).innerText({ timeout: 2_000 }),
+          2500, "")) || "").trim()
         lastAnsTextLen = landedText.length
         if (landedSeenText === null) landedSeenText = landedText
         else if (landedText !== landedSeenText) { landedTextChanged = true; landedSeenText = landedText }
-        if (landedText && busyStable?.text === landedText) {
-          if (Date.now() - busyStable.since >= (landedTextChanged ? 12_000 : 30_000)) {
-            const composerValue = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
+        if (landedText && busyStable?.text === landedText
+          && !chatRefusalVetoesCompletion(netState)) {
+          if (Date.now() - busyStable.since >= busyStuckStableMs({ textChanged: landedTextChanged })) {
+            const composerValue = await withBoundedRead(() => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value), 1000, null)
             if (composerValue !== null && !String(composerValue).trim()) { busy = false; busyStuck = true }
           }
         } else busyStable = landedText ? { text: landedText, since: Date.now() } : null
@@ -3265,7 +3997,11 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     // A transient alert during a live generation (retry notice, model
     // switch) must not kill a recoverable turn; a persistent alert with
     // no generation running is terminal. Bounded either way, no retry.
-    if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) {
+    const errorCount = selectors.error
+      ? await withBoundedRead(() => page.locator(selectors.error)
+        .filter({ visible: true }).count(), readCapMs, null) : 0
+    if (errorCount === null) { await delay(100); continue }
+    if (errorCount) {
       lastErr = 1
       alertSince ??= Date.now()
       if (!busy && Date.now() - alertSince >= 1000) throw new Error("BROWSER_SITE_ERROR: inspect the website; no retry was sent")
@@ -3277,22 +4013,25 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
       emit("busy-detached", { outcome: "ok", busy: false, sawBusy,
         counts: { ans: lastAnswerCount ?? expectedAnswers, busy: 0, err: lastErr, expected: expectedAnswers } })
     prevBusy = busy
-    // Repeated chat-POST refusal with no later success and no landed
-    // answer is terminal site refusal, not a slow generation: fail
-    // precise instead of burning the full bound into a bare timeout
-    // (Duck 418/429 shape). A SINGLE refusal never fails here — the
-    // site client may refresh its token and retry internally, and
-    // that recovery must complete normally. The turn was dispatched,
-    // so runtime uncertain/site-refused handling is unchanged and
+    // Chat-POST refusal terminal (see chatRefusalTerminal): repeated
+    // refusals since the last success fail precise even beside a
+    // parked Stop or a partial answer element — neither is proof of
+    // a final answer, and waiting burns the bound into a bare
+    // timeout (Duck 418 shape, reverify 2026-12-21). A single
+    // refusal fails here only idle after long silence; while busy
+    // the site client may refresh its token and retry internally,
+    // and that recovery must complete normally. The turn was
+    // dispatched, so runtime site-refused handling is unchanged and
     // nothing is resent.
-    if (netState.refusals >= 3 && netState.ok === 0
-      && (lastAnswerCount ?? expectedAnswers) <= expectedAnswers
-      && (netState.refusals >= 5
-        || Date.now() - (netState.lastRefusalAt ?? 0) >= 2000)) {
+    if (chatRefusalTerminal(netState, { busy })) {
+      const freshCount = await withBoundedRead(
+        () => elementCount(page, selectors), readCapMs, null)
+      if (freshCount !== null && !isTurnPair(selectors))
+        lastAnswerCount = freshCount
       await readHeadingActions()
       await readMode()
       const refusalError = new Error(
-        `BROWSER_SITE_ERROR: the website refused the submitted turn (chat request HTTP ${netState.lastRefusalStatus ?? netState.lastStatus}, ${netState.refusals} refusals, no answer landed); nothing was replayed`)
+        `BROWSER_SITE_ERROR: the website refused the submitted turn (chat request HTTP ${netState.lastRefusalStatus ?? netState.lastStatus}, ${netState.refusals} refusals, no proven final answer); nothing was replayed`)
       Object.defineProperties(refusalError, {
         innerStage: { value: "generation-stall", configurable: true },
         httpStatus: { value: netState.lastRefusalStatus ?? netState.lastStatus, configurable: true },
@@ -3325,13 +4064,15 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
       // ambiguity at terminal stability fails closed uncertain; the
       // user turn text is never returned as the answer, and an
       // assistant answer echoing the prompt still completes.
-      const snapshot = await readTurnPairSnapshot(page, selectors).catch(() => null)
+      const snapshot = await withBoundedRead(
+        () => readTurnPairSnapshot(page, selectors), 2000, null)
       if (!snapshot) { completionCandidate = null; await delay(100); continue }
       const want = expectedElements(selectors, expectedAnswers)
       const turns = snapshot.length
       lastAnswerCount = Math.floor(turns / 2)
       noteAnswerCount(lastAnswerCount)
-      const terminal = !busy && (sawBusy || await pageDoneVisible())
+      const pairDone = await pageDoneVisible()
+      const terminal = !busy && (sawBusy || pairDone)
       if (turns > want + 2) {
         completionCandidate = null
         overCountSince ??= Date.now()
@@ -3340,12 +4081,15 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
         await delay(100); continue
       }
       overCountSince = null
-      if ((turns === want + 1 || turns === want + 2) && terminal) {
+      if ((turns === want + 1 || turns === want + 2) && terminal
+        && !chatRefusalVetoesCompletion(netState)) {
         const key = `${turns}\0${snapshot[want].text}\0${snapshot.at(-1).answers.join("\0")}`
         if (!completionCandidate || completionCandidate.text !== key)
           completionCandidate = { text: key, since: Date.now(), samples: 1 }
         else completionCandidate.samples++
-        if (completionCandidate.samples < 3 || Date.now() - completionCandidate.since < 1000) {
+        if (completionCandidate.samples < 3
+          || Date.now() - completionCandidate.since
+            < completionStableMs({ explicitDone: pairDone, sawBusy })) {
           await delay(100); continue
         }
         if (turns === want + 1)
@@ -3359,12 +4103,13 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
           throw new Error("BROWSER_SITE_ERROR: the website completed with an empty answer; no retry was sent")
         if (utf8ByteLength(answer) > 2_000_000)
           throw new Error("BROWSER_RESPONSE_TOO_LARGE: the completed answer exceeds the local size bound; no retry was sent")
-        const composerValue = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
+        const composerValue = await withBoundedRead(() => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value), 1000, null)
         if (composerValue === null || String(composerValue).trim()) { await delay(100); continue }
         if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count())
           throw new Error("BROWSER_SITE_ERROR: inspect the website; no retry was sent")
         if (await hasActiveGeneration(page, selectors.busy)) { completionCandidate = null; continue }
-        const final = await readTurnPairSnapshot(page, selectors).catch(() => null)
+        const final = await withBoundedRead(
+          () => readTurnPairSnapshot(page, selectors), 2000, null)
         if (!final || final.length !== turns || !turnPairAlternationOk(final)
           || normalizeWhitespace(final[want].text) !== normalizeWhitespace(prompt)
           || final.at(-1).answers[0] !== answer
@@ -3386,7 +4131,9 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
         if (!completionCandidate || completionCandidate.text !== key)
           completionCandidate = { text: key, since: Date.now(), samples: 1 }
         else completionCandidate.samples++
-        if (completionCandidate.samples >= 3 && Date.now() - completionCandidate.since >= 1000)
+        if (completionCandidate.samples >= 3
+          && Date.now() - completionCandidate.since
+            >= completionStableMs({ explicitDone: pairDone, sawBusy }))
           throw ambiguousTurnPair("turn count shrank below the proven history")
       } else if (busy || turns === want) completionCandidate = null
       await delay(100); continue
@@ -3400,7 +4147,8 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     // the text must hold 300 ms. A stable last-answer text with a
     // stuck count is a stalled turn, not a completion.
     const answers = page.locator(selectors.assistant).filter({ visible: true })
-    const answerCount = await answers.count()
+    const answerCount = await withBoundedRead(() => answers.count(), readCapMs, null)
+    if (answerCount === null) { await delay(100); continue }
     lastAnswerCount = answerCount
     noteAnswerCount(answerCount)
     if (answerCount >= expectedAnswers + 1) {
@@ -3425,24 +4173,41 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
         ? await pageDoneVisible()
         : await answer.locator(selectors.done).filter({ visible: true }).count() > 0)
       if (!busy) {
-        const text = ((await withUiTimeoutStage("answer-text", () => answer.innerText({ timeout: 5_000 }))) || "").trim()
+        const rawText = await withBoundedRead(
+          () => answer.innerText({ timeout: 2_000 }), 2500, null)
+        if (rawText === null) { await delay(100); continue }
+        const text = (rawText || "").trim()
         if (utf8ByteLength(text) > 2_000_000) throw new Error("BROWSER_RESPONSE_TOO_LARGE: the completed answer exceeds the local size bound; no retry was sent")
         if (text) {
           emptySince = null
+          // Partial text beside refusal evidence is never a final,
+          // however stable: the refusal terminal above decides.
+          if (chatRefusalVetoesCompletion(netState)) {
+            completionCandidate = null
+            await delay(100)
+            continue
+          }
           // A terminal control can update before the final text render (or
-          // briefly disappear between phases: reasoning -> answer, search).
-          // Require terminal evidence + text stable across at least three
-          // samples spanning 1 s, never a 300 ms two-sample stability.
-          // A generation too fast to ever render Stop is corroborated
-          // instead by the new answer element + 2 s stability + a cleared
-          // composer; the count guard still excludes stale text.
+          // briefly disappear between phases: reasoning -> answer, search,
+          // or a burst pause with Stop detached between chunks — a 1 s
+          // stability window false-finalled the burst partial, reverify
+          // 2026-12-21). Require terminal evidence + text stable across
+          // at least three samples spanning 2.5 s. A generation too fast
+          // to ever render Stop is corroborated instead by the new answer
+          // element + 4 s stability + a cleared composer; the count guard
+          // still excludes stale text.
           const terminal = sawBusy || explicitlyDone
           if (!completionCandidate || completionCandidate.text !== text) completionCandidate = { text, since: Date.now(), samples: 1, terminal }
           else { completionCandidate.samples++; completionCandidate.terminal ||= terminal }
           const stableMs = Date.now() - completionCandidate.since
-          if (completionCandidate.samples < 3 || stableMs < (terminal ? 1000 : 2000)) { await delay(100); continue }
+          // No explicit done marker (Duck/Gemma): busy-detach alone
+          // can be a burst pause, so stable text must hold through
+          // the long silence window before it may final.
+          if (completionCandidate.samples < 3
+            || stableMs < completionStableMs({
+              explicitDone: !!explicitlyDone, sawBusy })) { await delay(100); continue }
           if (!terminal) {
-            const composerValue = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
+            const composerValue = await withBoundedRead(() => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value), 1000, null)
             if (composerValue === null || String(composerValue).trim()) { await delay(100); continue }
           }
           if (!busyStuck && await hasActiveGeneration(page, selectors.busy)) { completionCandidate = null; continue }
@@ -3462,8 +4227,8 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
             completionCandidate = null
             continue
           }
-          const final = await withUiTimeoutStage("answer-snapshot", () => answers.evaluateAll((nodes) => ({ count: nodes.length, text: (nodes.at(-1)?.innerText || "").trim() })))
-          if (final.count !== answerCount) { completionCandidate = null; continue }
+          const final = await withBoundedRead(() => answers.evaluateAll((nodes) => ({ count: nodes.length, text: (nodes.at(-1)?.innerText || "").trim() })), 2000, null)
+          if (!final || final.count !== answerCount) { completionCandidate = null; continue }
           if (final.text !== text) { completionCandidate = null; continue }
           assertSite(page, site)
           lastAnsTextLen = final.text.length
@@ -3481,7 +4246,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
           // empty. Fail precisely instead of a 120 s imprecise timeout.
           if (sawBusy || explicitlyDone) {
             emptySince ??= Date.now()
-            if (Date.now() - emptySince >= 1500) throw new Error("BROWSER_SITE_ERROR: the website completed with an empty answer; no retry was sent")
+            if (Date.now() - emptySince >= completionStableMs({ explicitDone: !!explicitlyDone, sawBusy })) throw new Error("BROWSER_SITE_ERROR: the website completed with an empty answer; no retry was sent")
           }
         }
       } else { completionCandidate = null; emptySince = null }
@@ -3494,9 +4259,11 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
       // rewritten); accepting the changed text would guess, and
       // waiting would report a bare timeout. Fail precise instead.
       if (expectedAnswers > 0 && priorLastHash && !busy) {
-        const composerValue = await input.evaluate((node) => node.isContentEditable ? node.innerText : node.value).catch(() => null)
+        const composerValue = await withBoundedRead(() => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value), 1000, null)
         const lastText = answerCount > 0
-          ? ((await answers.nth(answerCount - 1).innerText({ timeout: 5_000 }).catch(() => "")) || "").trim() : ""
+          ? ((await withBoundedRead(
+            () => answers.nth(answerCount - 1).innerText({ timeout: 2_000 }),
+            2500, "")) || "").trim() : ""
         const changed = answerCount < expectedAnswers
           || lastText && createHash("sha256").update(lastText).digest("hex") !== priorLastHash
         if (changed && composerValue !== null && !String(composerValue).trim()) {
@@ -3508,7 +4275,8 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
             driftCandidate = { text: lastText, since: Date.now(), samples: 1 }
           else driftCandidate.samples++
           if (driftCandidate.samples >= 3
-            && Date.now() - driftCandidate.since >= (terminal ? 1000 : 2000)) {
+            && Date.now() - driftCandidate.since
+              >= completionStableMs({ explicitDone: !!doneHere, sawBusy })) {
             const error = new Error("BROWSER_AMBIGUOUS_RESPONSE: answer count did not grow but the last answer changed after dispatch (per-turn heading/marker may move to the newest turn); refusing to guess, no retry was sent")
             Object.defineProperties(error, { innerStage: { value: "answer-count", configurable: true } })
             throw error
@@ -3525,17 +4293,28 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     // active challenge. The gate clears when the challenge actually
     // clears (notified in the loop) or its tab closes (runtime prunes
     // closed pages from the gate).
-    if (challengeActive && !await hasVisibleChallenge(page).catch(() => true)) onChallenge?.(false)
+    endChallengeCredit?.()
+    endChallengeCredit = null
+    if (challengeActive
+      && await hasVisibleChallengeState(page, { timeoutMs: 1000 }) === false)
+      onChallenge?.(false)
   }
+  if (challengeActive) throw captchaError("post-submit")
   if (challengeSeen) throw captchaError("post-submit")
-  // Precise bounded stall diagnostic: the bound is the caller's
-  // timeoutMs (observation never hangs past it, apart from the
-  // bounded challenge/abort extensions above), the code stays
-  // BROWSER_RESPONSE_TIMEOUT so runtime uncertain-turn handling is
-  // unchanged, and the shape separates still-generating (Stop never
-  // detached, no new answer element: the 2026-12-19 Duck stall) from
-  // ended-without-answer and answer-landed-but-still-busy. Counts
+  // Precise bounded stall diagnostic: observation is bounded by the
+  // shared host-turn deadline above (queue/prep/repair/generation
+  // share one active budget, defaulting to timeoutMs), but expiry
+  // during generation observation is a response stall in substance,
+  // so the code stays BROWSER_RESPONSE_TIMEOUT and the shape,
+  // diagnosis, counts and fingerprint below are never masked by a
+  // generic host-turn timeout. The shape separates
+  // still-generating (Stop never detached, no new answer element:
+  // the 2026-12-19 Duck stall) from ended-without-answer and
+  // answer-landed-but-still-busy. When the shared budget is what
+  // expired, that fact (and the raise-turnTimeoutMs guidance) rides
+  // on the same error instead of replacing the diagnosis. Counts
   // only; the turn stays uncertain and is never replayed.
+  const hostBudgetExpired = turnDeadline.expired()
   const stallAnswers = lastAnswerCount ?? expectedAnswers
   const stallElapsedMs = Date.now() - observeStartedAt
   const stallShape = stallAnswers > expectedAnswers
@@ -3547,18 +4326,6 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
       : sawBusy
         ? "generation ended (Stop detached) with no new answer element"
         : "no generation or new answer element was observed"
-  const stallError = new Error(
-    `BROWSER_RESPONSE_TIMEOUT: ${stallShape} (ans=${stallAnswers} expected=${expectedAnswers} busy=${lastBusy ? 1 : 0} after ${Math.round(stallElapsedMs / 1000)}s); completion was not confirmed; no retry was sent`)
-  Object.defineProperties(stallError, {
-    innerStage: { value: "generation-stall", configurable: true },
-    stallDetail: {
-      value: Object.freeze({
-        busy: lastBusy, sawBusy, answers: stallAnswers,
-        expectedAnswers, elapsedMs: stallElapsedMs
-      }),
-      configurable: true
-    }
-  })
   const stallSnapshot = await captureStructuralSnapshot(page, selectors,
     { stage: "send-and-wait", code: "BROWSER_RESPONSE_TIMEOUT" }).catch(() => null)
   if (stallSnapshot) {
@@ -3567,6 +4334,30 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     lastMode = stallSnapshot.mode ?? lastMode
   }
   const stallDiag = diagFields(stallAnswers)
+  const stallError = new Error(
+    `BROWSER_RESPONSE_TIMEOUT: ${stallShape} (ans=${stallAnswers} expected=${expectedAnswers} busy=${lastBusy ? 1 : 0} after ${Math.round(stallElapsedMs / 1000)}s); completion was not confirmed; no retry was sent`
+    + (hostBudgetExpired
+      ? `; the shared host-turn budget (${Math.round(turnDeadline.activeBudgetMs / 1000)}s) also expired at generation-stall, so raise turnTimeoutMs if this site legitimately needs longer`
+      : ""))
+  Object.defineProperties(stallError, {
+    innerStage: { value: "generation-stall", configurable: true },
+    browserStage: { value: "generation-stall", configurable: true },
+    dispatchAttempted: { value: true, configurable: true },
+    automaticRetry: { value: false, configurable: true },
+    diagnosis: { value: stallDiag.diagnosis, configurable: true },
+    httpStatus: { value: stallDiag.httpStatus, configurable: true },
+    ...(hostBudgetExpired ? {
+      hostTurnTimeout: { value: true, configurable: true },
+      turnTimeoutMs: { value: turnDeadline.activeBudgetMs, configurable: true }
+    } : {}),
+    stallDetail: {
+      value: Object.freeze({
+        busy: lastBusy, sawBusy, answers: stallAnswers,
+        expectedAnswers, elapsedMs: stallElapsedMs
+      }),
+      configurable: true
+    }
+  })
   emit("stall-timeout", {
     diagnosis: stallDiag.diagnosis, httpStatus: stallDiag.httpStatus,
     mode: stallDiag.mode,

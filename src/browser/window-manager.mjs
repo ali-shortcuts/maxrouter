@@ -153,7 +153,7 @@ function validateRequest(input, kind) {
     parallel: kind === "parallel",
     checkpoint: input.checkpoint ?? null,
     signal: input.signal ?? null,
-    queueTimeoutMs: input.queueTimeoutMs ?? null
+    queueTimeoutMs: input.queueTimeoutMs ?? 300_000
   }
 }
 

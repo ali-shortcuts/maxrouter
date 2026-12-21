@@ -76,13 +76,13 @@ test("explicit choice parsing: every spelling, malformed reported", () => {
   ]) expect(arenaExplicitSectionChoice(metadata).invalid).toBe(true)
 })
 
-test("no switcher (production): switch and explicit choice fail closed, no announcement", async () => {
+test("no switcher (production): exact mapping-required, no announcement", async () => {
   const decision = switchDecision()
   expect(decision.action).toBe("switch")
   const error = await rejects(applyArenaSectionSwitch({
     decision, explicitChoice: { section: "code", source: "section-hint" },
     currentSection: "text", switcher: null }),
-  "BROWSER_ARENA_SECTION_UNMAPPED")
+  "BROWSER_MAPPING_REQUIRED")
   expect(error.arenaRouting.announcement).toBeNull()
   expect(error.sectionSwitch).toMatchObject(
     { state: "refused", from: "text", to: "code", announced: false })
@@ -92,7 +92,7 @@ test("no switcher (production): switch and explicit choice fail closed, no annou
   expect(first.action).toBe("stay")
   await rejects(applyArenaSectionSwitch({ decision: first,
     explicitChoice: { section: "code" }, switcher: null }),
-  "BROWSER_ARENA_SECTION_UNMAPPED")
+  "BROWSER_MAPPING_REQUIRED")
   // Plain stay with no explicit choice still needs visible-UI
   // section verification (lane 4): the remembered section is a
   // claim, and a drifted page must not dispatch under the wrong
@@ -101,7 +101,7 @@ test("no switcher (production): switch and explicit choice fail closed, no annou
     current: { section: "text", turnState: "idle" } })
   await rejects(applyArenaSectionSwitch(
     { decision: stay, currentSection: "text", switcher: null }),
-  "BROWSER_ARENA_SECTION_UNMAPPED")
+  "BROWSER_MAPPING_REQUIRED")
   // Fail-closed routing never invokes the switcher.
   const closed = routeArenaRequest({ intent: "coding" })
   expect(closed.dispatchAllowed).toBe(false)
@@ -338,14 +338,15 @@ test("plan forms and provider code allowlist", () => {
 test("runtime production Arena: explicit section fails closed, no tab work", async () => {
   const runtime = new BrowserRuntime("arena")
   try {
-    expect(runtime.arenaSectionSwitcher).toBeNull()
+    expect(runtime.arenaCandidate).toBe(true)
+    expect(runtime.arenaSectionSwitcher.driverAbsent).toBe(false)
+    expect(runtime.arenaLifecycleObserver).not.toBeNull()
     const error = await runtime.chatTurn(randomUUID(), {
       model: "ui-model-x", messages: [{ role: "user", content: "hi" }],
       metadata: { maxrouter: { arenaSection: "code" } }
     }, undefined, { key: "b3-1", agent: "a".repeat(64) })
       .catch((caught) => caught)
     expect(error.arenaRouting.dispatchAllowed).toBe(false)
-    expect(error.arenaRouting.code).toBe("ARENA_SECTION_UNMAPPED")
     expect(runtime.contexts.size).toBe(0)
   } finally { await runtime.dispose() }
 })
