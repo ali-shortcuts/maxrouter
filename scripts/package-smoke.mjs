@@ -23,12 +23,22 @@ const server = await import(pathToFileURL(require.resolve("maxrouter/server")).h
 assert.equal(server.default.id, "maxrouter")
 assert.equal(typeof server.default.setup, "function")
 const plugins = await import(pathToFileURL(require.resolve("maxrouter")).href)
-// Exactly eight V1 provider functions, no default (a default hides
-// them from Magpie/V1 loaders).
-assert.equal(Object.keys(plugins).length, 8)
+// Exactly forty V1 provider functions (eight sites x five account
+// slots; slot 1 keeps the legacy eight exports), no default (a
+// default hides them from Magpie/V1 loaders).
+assert.equal(Object.keys(plugins).length, 40)
 assert.equal(plugins.default, undefined)
+let authHooks = 0
 for (const plugin of Object.entries(plugins).map(([, plugin]) => plugin)) {
   const hook = await plugin({})
+  // Account slot 2-5 exports stay inert ({}) until that account is
+  // registered; only the eight slot-1 exports carry auth hooks in a
+  // fresh install.
+  if (!hook.auth) {
+    assert.deepEqual(Object.keys(hook), [])
+    continue
+  }
+  authHooks += 1
   try {
     assert.equal(hook.auth.methods.length, 2)
     assert.match(hook.auth.methods[1].label, /Paste own site cookies/)
@@ -42,6 +52,7 @@ for (const plugin of Object.entries(plugins).map(([, plugin]) => plugin)) {
   }
   finally { await hook.dispose() }
 }
+assert.equal(authHooks, 8)
 const cliHelp = execFileSync(process.execPath, [resolve(pkgPath, "..", "bin/maxrouter.mjs"), "help"], { encoding: "utf8" })
 assert.match(cliHelp, /MaxRouter/)
 assert.match(cliHelp, /--google/)
@@ -70,16 +81,16 @@ const transport = new StdioClientTransport({ command: process.execPath, args: [r
 try {
   await client.connect(transport)
   const tools = await client.listTools()
-  // Six maxrouter_* tools plus their six multiverse_* compatibility aliases.
-  assert.equal(tools.tools.length, 12)
+  // Seven maxrouter_* tools plus their seven multiverse_* compatibility aliases.
+  assert.equal(tools.tools.length, 14)
   const toolNames = tools.tools.map((tool) => tool.name)
-  assert.equal(toolNames.filter((name) => name.startsWith("maxrouter_")).length, 6)
-  assert.equal(toolNames.filter((name) => name.startsWith("multiverse_")).length, 6)
+  assert.equal(toolNames.filter((name) => name.startsWith("maxrouter_")).length, 7)
+  assert.equal(toolNames.filter((name) => name.startsWith("multiverse_")).length, 7)
   const response = await client.callTool({ name: "maxrouter_sites", arguments: {} })
   const sites = JSON.parse(response.content[0].text).sites
   assert.equal(sites.length, 8)
   assert.ok(sites.every((site) => site.connectionConfigured === false && site.liveChatVerified === false))
-  console.log("Installed MCP CLI: stdio initialization, six maxrouter tools plus six multiverse aliases and offline eight-site status OK")
+  console.log("Installed MCP CLI: stdio initialization, seven maxrouter tools plus seven multiverse aliases and offline eight-site status OK")
 } finally {
   await client.close()
   await transport.close()
