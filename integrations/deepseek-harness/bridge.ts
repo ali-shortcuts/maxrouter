@@ -4,10 +4,16 @@ import type { HarnessChat, HarnessMessage, HarnessTool } from "maxrouter/harness
 
 // MaxRouter rename: maxrouter-* are the primary routes; multiverse-*
 // remain accepted compatibility aliases for existing DSH profiles.
-// Registering both aliases of one site is rejected (validateProviderRoutes).
-// Conversation/agent identity is canonical per site (see
+// Registering both aliases of one site's default route is rejected
+// (validateProviderRoutes). Per-account routes are
+// maxrouter-<site>--<accountId> (stable account UUID only, never a
+// label/email/profile reference; no multiverse-* account alias exists
+// because later accounts postdate the rename). DeepSeek Chat likewise
+// postdates the rename, so it has only the maxrouter-deepseek route
+// and no invented multiverse-deepseek legacy alias. Conversation/agent
+// identity is canonical per site+account (see
 // canonicalIdentityProvider), so switching spellings mid-task keeps the
-// same checkpoint and website tab.
+// same checkpoint and website tab, while two accounts never share one.
 const PROVIDER_SITES = Object.freeze({
   "maxrouter-duckai": "duckai",
   "maxrouter-g4f": "g4f",
@@ -16,6 +22,7 @@ const PROVIDER_SITES = Object.freeze({
   "maxrouter-gemma": "gemma",
   "maxrouter-infinall": "infinall",
   "maxrouter-arena": "arena",
+  "maxrouter-deepseek": "deepseek",
   "multiverse-duckai": "duckai",
   "multiverse-g4f": "g4f",
   "multiverse-askai": "askai",
@@ -39,6 +46,7 @@ const PROVIDER_NAMES = Object.freeze({
   "maxrouter-infinall": "MaxRouter · Infinall",
   "multiverse-infinall": "MaxRouter · Infinall",
   "maxrouter-arena": "MaxRouter · Arena",
+  "maxrouter-deepseek": "MaxRouter · DeepSeek Chat",
   "multiverse-arena": "MaxRouter · Arena",
 } as const)
 
@@ -49,18 +57,48 @@ export type MaxRouterSite = typeof PROVIDER_SITES[MaxRouterProvider]
 /** Pre-rename type name, kept as a compatibility alias. */
 export type MultiverseSite = MaxRouterSite
 
+const ACCOUNT_ROUTE =
+  /^maxrouter-(duckai|g4f|askai|t3-chat|gemma|infinall|arena|deepseek)--([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/
+export const ACCOUNT_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+/** Parsed DSH provider route: site plus explicit account, if any. */
+export interface ProviderRoute {
+  site: MaxRouterSite
+  accountId: string | null
+  legacy: boolean
+}
+
+export function providerRoute(provider: string): ProviderRoute {
+  if (typeof provider === "string" && Object.hasOwn(PROVIDER_SITES, provider)) {
+    return {
+      site: PROVIDER_SITES[provider as MaxRouterProvider],
+      accountId: null,
+      legacy: provider.startsWith("multiverse-"),
+    }
+  }
+  const account = typeof provider === "string" ? ACCOUNT_ROUTE.exec(provider) : null
+  if (account)
+    return { site: account[1] as MaxRouterSite, accountId: account[2], legacy: false }
+  throw new Error("BROWSER_PROVIDER_UNSUPPORTED")
+}
+
 export function providerName(provider: string): string {
-  // Own-key lookup only: "__proto__"/"constructor"/"toString" are
-  // not routes, however truthy the inherited members are.
-  if (!Object.hasOwn(PROVIDER_NAMES, provider))
-    throw new Error("BROWSER_PROVIDER_UNSUPPORTED")
-  return PROVIDER_NAMES[provider as MaxRouterProvider]
+  const route = providerRoute(provider)
+  const base = PROVIDER_NAMES[`maxrouter-${route.site}` as MaxRouterProvider]
+  // The adapter replaces this with the account label from the registry
+  // when it has one; the pure bridge knows only the stable ID, so it
+  // shows a short ID suffix rather than inventing a label.
+  return route.accountId ? `${base} · account ${route.accountId.slice(0, 8)}` : base
 }
 
 export function siteForProvider(provider: string): MaxRouterSite {
-  if (!Object.hasOwn(PROVIDER_SITES, provider))
-    throw new Error("BROWSER_PROVIDER_UNSUPPORTED")
-  return PROVIDER_SITES[provider as MaxRouterProvider]
+  return providerRoute(provider).site
+}
+
+/** Explicit account ID named by a per-account route, else null. */
+export function accountForProvider(provider: string): string | null {
+  return providerRoute(provider).accountId
 }
 
 /**
@@ -83,9 +121,15 @@ export function siteForProvider(provider: string): MaxRouterSite {
  * compatibility identifier, not branding; do not "modernize" it without a dual-lookup migration in
  * the runtime checkpoint/tab layers. DSH-facing fields (provider in
  * model listing/resolution) still echo the configured route verbatim.
+ * DeepSeek Chat has no legacy route; it uses the same internal
+ * identity form for uniformity, which is never a registerable route.
  */
-function canonicalIdentityProvider(site: MaxRouterSite): string {
-  return `multiverse-${site}`
+function canonicalIdentityProvider(site: MaxRouterSite, accountId?: string | null): string {
+  // Account-scoped identity: the same DSH Session on two accounts of
+  // one site is two website conversations/checkpoints, never one
+  // shared tab. The no-account form is byte-identical to the shipped
+  // legacy identity, so existing checkpoints keep matching.
+  return accountId ? `multiverse-${site}--${accountId}` : `multiverse-${site}`
 }
 
 interface ProjectedMessage {
@@ -146,9 +190,25 @@ function openAiTools(tools: GenerateOptions["tools"]): HarnessTool[] | undefined
   })
 }
 
-/** Convert DSH history and schemas to the bounded browser bridge's OpenAI-shaped request. */
-export function browserChatRequest(options: GenerateOptions): HarnessChat {
-  const site = siteForProvider(options.provider)
+/**
+ * Convert DSH history and schemas to the bounded browser bridge's
+ * OpenAI-shaped request. `resolvedAccountId` is the adapter-resolved
+ * account for a default route in registry mode (the active account);
+ * an explicit per-account route names its own. A mismatch between the
+ * two fails closed instead of silently routing to either account.
+ */
+export function browserChatRequest(
+  options: GenerateOptions,
+  resolvedAccountId?: string | null,
+): HarnessChat {
+  const route = providerRoute(options.provider)
+  const site = route.site
+  if (resolvedAccountId !== undefined && resolvedAccountId !== null
+    && !ACCOUNT_ID_PATTERN.test(resolvedAccountId))
+    throw new Error("BROWSER_ACCOUNT_INVALID")
+  if (route.accountId && resolvedAccountId && route.accountId !== resolvedAccountId)
+    throw new Error("BROWSER_ACCOUNT_MODEL_MISMATCH")
+  const accountId = route.accountId ?? resolvedAccountId ?? null
   const tools = openAiTools(options.tools)
   const hasHistory = options.messages.some((message) => message.role === "assistant" || message.role === "tool")
   // A blank SessionId is no identity: parent, child (subagent) and sibling
@@ -199,12 +259,13 @@ export function browserChatRequest(options: GenerateOptions): HarnessChat {
   // (multiverse-<site> <-> maxrouter-<site>) keeps the same checkpoint
   // and tab. The same site+session pair is stable across turns, restarts
   // and tool continuations.
-  const identityProvider = canonicalIdentityProvider(site)
+  const identityProvider = canonicalIdentityProvider(site, accountId)
   const conversationId = sessionKey
     ? createHash("sha256").update(`${identityProvider}\0${sessionKey}`).digest("hex")
     : randomUUID()
   return {
     site,
+    ...(accountId ? { account: accountId } : {}),
     model: options.model,
     messages,
     conversationId,
@@ -237,9 +298,23 @@ export interface GuardDecisionSummary {
   escalations: GuardEscalationNote[]
 }
 
+/** Sanitized Arena routing record (provider.mjs sanitizedArenaRouting shape). */
+export interface ArenaRoutingSummary {
+  action: string
+  code: string | null
+  targetSection: string | null
+  dispatchAllowed: boolean
+  substitution: string
+  announcement: string | null
+  sectionSwitch?: {
+    state: string; from: string | null; to: string | null
+    announced: boolean; fixture: boolean
+  }
+}
+
 export type BrowserBridgeResult =
-  | { text: string; toolCall?: never; guardDecision?: GuardDecisionSummary | null; guardEscalations?: GuardEscalationNote[] }
-  | { text: string; toolCall: { id: string; type: "function"; function: { name: string; arguments: string } }; guardDecision?: GuardDecisionSummary | null; guardEscalations?: GuardEscalationNote[] }
+  | { text: string; toolCall?: never; guardDecision?: GuardDecisionSummary | null; guardEscalations?: GuardEscalationNote[]; arenaRouting?: ArenaRoutingSummary }
+  | { text: string; toolCall: { id: string; type: "function"; function: { name: string; arguments: string } }; guardDecision?: GuardDecisionSummary | null; guardEscalations?: GuardEscalationNote[]; arenaRouting?: ArenaRoutingSummary }
 
 /** Describe the website's completed response using DSH's native chunk vocabulary. */
 export function resultKind(result: BrowserBridgeResult): "text" | "tool-call" {
@@ -284,10 +359,14 @@ export function validateProviderRoutes(providers: string[]): void {
   if (!Array.isArray(providers) || providers.length === 0 || new Set(providers).size !== providers.length) {
     throw new Error("BROWSER_PROVIDER_CONFIG_INVALID")
   }
-  const sites = providers.map((provider) => siteForProvider(provider))
-  // One route per site: maxrouter-gemma plus its multiverse-gemma alias
-  // would double-register the same website.
-  if (new Set(sites).size !== sites.length) throw new Error("BROWSER_PROVIDER_CONFIG_INVALID")
+  const keys = providers.map((provider) => {
+    const route = providerRoute(provider)
+    return `${route.site}\0${route.accountId ?? ""}`
+  })
+  // One default route per site (maxrouter-gemma plus its
+  // multiverse-gemma alias would double-register the same default
+  // account), plus any number of distinct per-account routes.
+  if (new Set(keys).size !== keys.length) throw new Error("BROWSER_PROVIDER_CONFIG_INVALID")
 }
 
 /**
@@ -328,7 +407,22 @@ export interface CatalogEntry {
   id: string
   name: string
   legacyId?: string
+  /** Verified scoped identity from the harness (site/mode/modality/
+   * provider/value/kind). Required before an Arena row may carry a
+   * tool claim: only named Chat+Text/Code identities are agent
+   * candidates; absent/mismatched identity proves no section. */
+  identity?: {
+    site: string; mode: string | null; modality: string | null
+    provider: string | null; value?: string; kind?: string
+    accountId?: string
+  }
   modelTestFlags?: ModelTestFlags
+  /** Explicit host-projection boolean from the harness: false
+   * unless validated L4+ flags or a labelled live owner opt-in.
+   * An explicit false outranks any flag/opt-in claim on the same
+   * row (contradictory evidence fails closed); absent is the
+   * legacy shape and the validated flags decide. */
+  tool_call?: boolean
   toolOptIn?: {
     modelId: string
     acknowledged?: string
@@ -404,39 +498,98 @@ function hasLiveToolOptIn(entry: CatalogEntry, now: number): boolean {
  * over L2/L3 proof keeps both facts. A recorded marker failure and
  * L4+ proof both outrank the opt-in label.
  */
-function capabilitySuffix(entry: CatalogEntry, now: number): string {
+interface ValidatedFlags {
+  level: number
+  failed: boolean
+  repairAssisted: boolean
+  expiresAt: number | null
+}
+
+/** Strictly validated model-test flags, or the untested baseline. */
+function validatedFlags(entry: CatalogEntry, now: number): ValidatedFlags {
+  const baseline: ValidatedFlags =
+    { level: -1, failed: false, repairAssisted: false, expiresAt: null }
   const flags = entry.modelTestFlags
-  let level = -1
-  let failed = false
-  let repairAssisted = false
-  if (flags && typeof flags === "object" && !Array.isArray(flags)
-    && !Object.keys(flags).some((key) => !FLAG_KEYS.has(key))
-    && Number.isInteger(flags.level) && flags.level >= -1 && flags.level <= 5) {
-    const candidate = flags.level
-    const consistent =
-      flags.listed === (candidate >= 0) && flags.selectable === (candidate >= 1) &&
-      flags.answers === (candidate >= 2) && flags.continues === (candidate >= 3) &&
-      flags.toolMarker === (candidate >= 4) && flags.codingLoop === (candidate >= 5) &&
-      flags.toolCallClaim === (candidate >= 4) && flags.codingAgentClaim === (candidate >= 5) &&
-      typeof flags.repairAssisted === "boolean" &&
-      (!flags.repairAssisted || candidate >= 4) &&
-      (flags.failed === undefined || typeof flags.failed === "boolean") &&
-      !(flags.failed === true && candidate >= 4) &&
-      (candidate < 0 ? flags.expiresAt === null
-        : typeof flags.expiresAt === "number" && Number.isFinite(flags.expiresAt)
-          && Number.isFinite(now) && flags.expiresAt > now
-          && flags.expiresAt <= now + MAX_CLAIM_TTL_MS + CLAIM_CLOCK_SKEW_MS)
-    if (consistent) {
-      level = candidate
-      failed = flags.failed === true
-      repairAssisted = flags.repairAssisted
+  if (!flags || typeof flags !== "object" || Array.isArray(flags)
+    || Object.keys(flags).some((key) => !FLAG_KEYS.has(key))
+    || !Number.isInteger(flags.level) || flags.level < -1 || flags.level > 5)
+    return baseline
+  const candidate = flags.level
+  const consistent =
+    flags.listed === (candidate >= 0) && flags.selectable === (candidate >= 1) &&
+    flags.answers === (candidate >= 2) && flags.continues === (candidate >= 3) &&
+    flags.toolMarker === (candidate >= 4) && flags.codingLoop === (candidate >= 5) &&
+    flags.toolCallClaim === (candidate >= 4) && flags.codingAgentClaim === (candidate >= 5) &&
+    typeof flags.repairAssisted === "boolean" &&
+    (!flags.repairAssisted || candidate >= 4) &&
+    (flags.failed === undefined || typeof flags.failed === "boolean") &&
+    !(flags.failed === true && candidate >= 4) &&
+    (candidate < 0 ? flags.expiresAt === null
+      : typeof flags.expiresAt === "number" && Number.isFinite(flags.expiresAt)
+        && Number.isFinite(now) && flags.expiresAt > now
+        && flags.expiresAt <= now + MAX_CLAIM_TTL_MS + CLAIM_CLOCK_SKEW_MS)
+  if (!consistent) return baseline
+  return {
+    level: candidate,
+    failed: flags.failed === true,
+    repairAssisted: flags.repairAssisted,
+    expiresAt: candidate >= 0 ? flags.expiresAt : null,
+  }
+}
+
+/** Mirror of arenaToolClaimEligible (model-identity.mjs): Arena tool
+ * claims need a named Chat+Text/Code identity on the Arena route. */
+function toolClaimEligible(entry: CatalogEntry, site: string): boolean {
+  if (site !== "arena") return true
+  const identity = entry.identity
+  if (!identity || identity.site !== "arena") return false
+  const norm = (v: unknown): string => typeof v === "string"
+    ? v.trim().toLowerCase().replace(/[-_]+/g, " ").replace(/\s+/g, " ") : ""
+  if (norm(identity.mode) !== "chat") return false
+  if (!["text", "code"].includes(norm(identity.modality))) return false
+  // A kind claim never overrides the label in the same record
+  // (mirroring arenaToolClaimEligible): kind:"named" beside a
+  // router display name/value is forged/drifted and fails closed.
+  // Each label is judged on its own, so an exact "Auto" or a
+  // "-max" tier in the display name counts even when the UI value
+  // is opaque; our own capability suffixes are stripped first so
+  // a re-projected "Auto (L4 tool proven)" cannot hide the label.
+  if (identity.kind !== undefined && identity.kind !== "named")
+    return false
+  const stripSuffixes = (name: string): string => {
+    let stripped = name.trim()
+    for (;;) {
+      const suffix = CAPABILITY_SUFFIXES.find((candidate) =>
+        stripped.endsWith(candidate) || stripped === candidate.trim())
+      if (!suffix) return stripped
+      stripped = stripped === suffix.trim()
+        ? "" : stripped.slice(0, -suffix.length).trim()
     }
   }
+  const labels = [stripSuffixes(entry.name ?? ""), identity.value ?? ""]
+  return labels.every((label) =>
+    !/(\bmaxrouter\b|\brouters?\b)/i.test(label)
+    && !/[a-z]Router\b/.test(label)
+    && !/[a-z0-9][\s_-]+max[)\].,;:]*$/i.test(label.trim())
+    && !/^auto$/i.test(label.trim()))
+}
+
+function capabilitySuffix(entry: CatalogEntry, now: number, site: string): string {
+  const eligible = toolClaimEligible(entry, site)
+  const validated = validatedFlags(entry, now)
+  // Ineligible Arena identity: cap below the tool tier (the
+  // contiguous L3 an L4 claim would imply), never label proven.
+  const level = eligible ? validated.level : Math.min(validated.level, 3)
+  const failed = validated.failed
+  const repairAssisted = eligible && validated.repairAssisted
   if (failed) return "(tool test failed)"
+  // Explicit tool_call:false contradicts any L4/opt-in claim on
+  // the same row: label untested, never proven/owner-enabled.
+  if (entry.tool_call === false) return "(untested)"
   const repair = repairAssisted ? ", repair-assisted" : ""
   if (level >= 5) return `(L5 coding proven${repair})`
   if (level >= 4) return `(L4 tool proven${repair})`
-  if (hasLiveToolOptIn(entry, now))
+  if (eligible && hasLiveToolOptIn(entry, now))
     return level >= 2
       ? `(L${level} proven; tools untested, owner enabled)`
       : "(tools untested, owner enabled)"
@@ -460,7 +613,7 @@ const CAPABILITY_SUFFIXES = [
   " (untested)",
 ]
 
-function displayName(entry: CatalogEntry, now: number): string {
+function displayName(entry: CatalogEntry, now: number, site: string): string {
   // Website-controlled name: strip our suffix text, then collapse
   // control characters/bidi overrides that could forge a second
   // line or reorder the honest suffix, strip again (a bidi mark can
@@ -480,7 +633,68 @@ function displayName(entry: CatalogEntry, now: number): string {
     }
   }
   const base = clean(strip(clean(strip(entry.name)))) || "Unnamed model"
-  return `${base} ${capabilitySuffix(entry, now)}`
+  return `${base} ${capabilitySuffix(entry, now, site)}`
+}
+
+/** Tool-schema gate decision for one exact catalogue identity. */
+export interface ToolUseDecision {
+  allowed: boolean
+  /** Coded refusal when not allowed; null when allowed. */
+  code: string | null
+  /** Evidence basis when allowed; never a tier claim for opt-in. */
+  basis: "l4" | "owner-opt-in" | null
+  /** Resolved scoped identity the decision is bound to. */
+  modelId: string
+  /** Evidence expiry (epoch ms) bounding any positive cache. */
+  expiresAt: number | null
+}
+
+/**
+ * DSH sends its active tool schemas on every agent turn and its model
+ * contract carries no tool-capability field this adapter can gate on,
+ * so the adapter gates here instead: schemas reach the website only
+ * for an exact identity with validated unexpired L4+ proof or a live
+ * owner tool opt-in (risk acceptance, labelled untested). A recorded
+ * marker failure outranks an opt-in. Anything else — untested,
+ * expired, forged, mismatched, ambiguous or unlisted — is refused
+ * before any schema or website turn is sent. Plain chat without
+ * schemas is not gated by this decision.
+ */
+export function toolUseDecision(
+  catalog: readonly CatalogEntry[],
+  model: string,
+  now: number = Date.now(),
+): ToolUseDecision {
+  const deny = (code: string, modelId = model): ToolUseDecision =>
+    ({ allowed: false, code, basis: null, modelId, expiresAt: null })
+  let rows = catalog.filter((candidate) =>
+    candidate.id === model && candidate.name?.trim() && usableCatalogId(candidate.id))
+  if (!rows.length && LEGACY_MODEL_ID.test(model)) {
+    rows = catalog.filter((candidate) =>
+      candidate.legacyId === model && candidate.name?.trim()
+      && usableCatalogId(candidate.id))
+    if (rows.length > 1) return deny("BROWSER_CATALOGUE_AMBIGUOUS")
+  }
+  if (!rows.length) return deny("BROWSER_MODEL_UNAVAILABLE")
+  if (new Set(rows.map((row) => displayName(row, now, row.identity?.site ?? ""))).size > 1)
+    return deny("BROWSER_CATALOGUE_AMBIGUOUS", rows[0].id)
+  const entry = rows[0]
+  const flags = validatedFlags(entry, now)
+  if (flags.failed) return deny("BROWSER_TOOL_TEST_FAILED", entry.id)
+  // Explicit tool_call:false outranks flag/opt-in claims on the
+  // same row; contradictory evidence never opens the schema gate.
+  if (entry.tool_call === false)
+    return deny("BROWSER_TOOL_OPT_IN_REQUIRED", entry.id)
+  // Arena tool claims are capped to named Chat+Text/Code identities:
+  // an ineligible identity never opens the schema gate on L4/opt-in.
+  const eligible = toolClaimEligible(entry, entry.identity?.site ?? "")
+  if (eligible && flags.level >= 4)
+    return { allowed: true, code: null, basis: "l4",
+      modelId: entry.id, expiresAt: flags.expiresAt }
+  if (eligible && hasLiveToolOptIn(entry, now))
+    return { allowed: true, code: null, basis: "owner-opt-in",
+      modelId: entry.id, expiresAt: entry.toolOptIn?.expiresAt ?? null }
+  return deny("BROWSER_TOOL_OPT_IN_REQUIRED", entry.id)
 }
 
 /**
@@ -497,22 +711,22 @@ export function resolvedModelFromCatalog(
   catalog: readonly CatalogEntry[],
   now: number = Date.now(),
 ): LlmResolvedModelInfo {
-  siteForProvider(provider)
+  const site = siteForProvider(provider)
   const exactRows = catalog.filter((candidate) =>
     candidate.id === model && candidate.name?.trim() && usableCatalogId(candidate.id))
   // Conflicting duplicates for one identity are ambiguous, never a
   // first-wins race a forged L4 row could win.
-  if (new Set(exactRows.map((row) => displayName(row, now))).size > 1)
+  if (new Set(exactRows.map((row) => displayName(row, now, site))).size > 1)
     throw new Error("BROWSER_CATALOGUE_AMBIGUOUS")
   const exact = exactRows[0]
   if (exact)
-    return { provider, id: exact.id, name: displayName(exact, now), inputModalities: ["text"] as const }
+    return { provider, id: exact.id, name: displayName(exact, now, site), inputModalities: ["text"] as const }
   if (LEGACY_MODEL_ID.test(model)) {
     const migrated = catalog.filter((candidate) =>
       candidate.legacyId === model && candidate.name?.trim() && usableCatalogId(candidate.id))
     if (migrated.length > 1) throw new Error("BROWSER_CATALOGUE_AMBIGUOUS")
     if (migrated.length === 1)
-      return { provider, id: migrated[0].id, name: displayName(migrated[0], now), inputModalities: ["text"] as const }
+      return { provider, id: migrated[0].id, name: displayName(migrated[0], now, site), inputModalities: ["text"] as const }
   }
   throw new Error("BROWSER_MODEL_UNAVAILABLE")
 }
@@ -523,9 +737,14 @@ export function resolvedModelFromCatalog(
  * the fail-closed diagnostic code, or null when discovery may proceed.
  */
 export function modelGateError(
-  status: { mappingReady: boolean; connectionConfigured: boolean } | undefined,
+  status: { mappingReady: boolean; connectionConfigured: boolean;
+    candidateDriver?: string | null } | undefined,
 ): string | null {
-  if (!status?.mappingReady) return "BROWSER_MAPPING_REQUIRED"
+  // Candidate structural driver (Arena): discovery may be attempted;
+  // the runtime validates every locator on the signed-in page and
+  // fails closed with zero dispatch otherwise.
+  if (!status?.mappingReady && !status?.candidateDriver)
+    return "BROWSER_MAPPING_REQUIRED"
   if (!status.connectionConfigured) return "BROWSER_LOGIN_REQUIRED"
   return null
 }
@@ -574,14 +793,14 @@ export function modelInfosFromCatalog(
   catalog: readonly CatalogEntry[],
   now: number = Date.now(),
 ): LlmModelInfo[] {
-  siteForProvider(provider)
+  const site = siteForProvider(provider)
   const byId = new Map<string, LlmModelInfo>()
   const ambiguous = new Set<string>()
   for (const entry of catalog) {
     if (!entry.id?.trim() || !entry.name?.trim()) continue
     if (!usableCatalogId(entry.id) || ambiguous.has(entry.id)) continue
     const info: LlmModelInfo = { provider, id: entry.id,
-      name: displayName(entry, now), inputModalities: ["text"] as const }
+      name: displayName(entry, now, site), inputModalities: ["text"] as const }
     const existing = byId.get(entry.id)
     if (existing && existing.name !== info.name) {
       byId.delete(entry.id)
@@ -604,6 +823,12 @@ export function resultChunks(
   tools: GenerateOptions["tools"],
 ): StreamChunk[] {
   if (result.toolCall) {
+    // A tool call whose Arena routing record says no dispatch (or a
+    // fixture switch only) is a forged live claim: never emit it.
+    const routing = sanitizedArenaRouting(result)
+    if (routing && (routing.dispatchAllowed !== true
+        || routing.sectionSwitch?.fixture === true))
+      throw new Error(routing.code || "ARENA_SECTION_UNMAPPED")
     const { id, function: call } = result.toolCall
     if (!tools?.some((tool) => tool.name === call.name))
       throw new Error("BROWSER_TOOL_CALL_NOT_ALLOWED")
@@ -665,6 +890,7 @@ const SURFACED_CODES = new Set([
   "BROWSER_SITE_UNAVAILABLE", "BROWSER_NAVIGATION_TIMEOUT",
   "BROWSER_NAVIGATION_FAILED", "BROWSER_UI_TIMEOUT",
   "BROWSER_CONTROL_OBSTRUCTED", "BROWSER_RESPONSE_TIMEOUT",
+  "BROWSER_HOST_TURN_TIMEOUT", "BROWSER_QUEUE_TIMEOUT",
   "BROWSER_AMBIGUOUS_RESPONSE", "BROWSER_RESPONSE_TOO_LARGE",
   "BROWSER_COMPOSER_MISMATCH", "BROWSER_TRANSCRIPT_TOO_LARGE",
   "BROWSER_USER_TURN_REQUIRED", "BROWSER_SINGLE_RESPONSE_ONLY",
@@ -735,10 +961,13 @@ const SURFACED_CODES = new Set([
   "BROWSER_ACCOUNT_INVALID", "BROWSER_ACCOUNT_NOT_FOUND",
   "BROWSER_ACCOUNT_DISABLED", "BROWSER_ACCOUNT_NOT_CONNECTED",
   "BROWSER_ACCOUNT_IDENTITY_REQUIRED", "BROWSER_ACCOUNT_MODEL_MISMATCH",
-  "BROWSER_ACCOUNT_CONNECT_UNSUPPORTED",
   "ONE_BROWSER_SWITCH_BLOCKED", "ONE_BROWSER_WINDOW_BUDGET",
   "ONE_BROWSER_WINDOW_CLOSE_FAILED",
-  "BROWSER_TOOL_OPT_IN_INVALID", "BROWSER_TOOL_RESULT_ACK_INVALID",
+  "BROWSER_TOOL_OPT_IN_INVALID", "BROWSER_TOOL_OPT_IN_REQUIRED",
+  "BROWSER_TOOL_TEST_FAILED", "BROWSER_TOOL_RESULT_ACK_INVALID",
+  "ACCOUNT_INVALID_REGISTRY", "ACCOUNT_REGISTRY_UNREADABLE",
+  "ACCOUNT_REGISTRY_UNTRUSTED", "ACCOUNT_REGISTRY_BUSY",
+  "ACCOUNT_REGISTRY_UNAVAILABLE",
   "BROWSER_TOOL_RESULT_CHUNK_DUPLICATE", "BROWSER_TOOL_RESULT_MISSING_PARTS",
   "BROWSER_TOOL_RESULT_REASSEMBLY_MISMATCH",
   "BROWSER_TOOL_RESULT_SPILL_REQUIRED",
@@ -775,6 +1004,16 @@ const FAILURE_GUIDANCE: Record<string, string> = {
     "This site has no reviewed chat map yet; choose a mapped route explicitly. Authorization cannot create the missing map.",
   BROWSER_SESSION_ID_REQUIRED:
     "The application that creates the Agent must supply a stable, non-blank DSH SessionId (each subagent its own); no website turn was sent.",
+  BROWSER_TOOL_OPT_IN_REQUIRED:
+    "This exact model identity has no validated L4 tool-marker proof and no live owner tool opt-in, so no tool schemas were sent to the website and no website turn was spent. Run the L4 model test for this exact identity, or explicitly accept untested tool use with a per-site toolOptIns entry naming this exact ui2-/ui3- model ID and acknowledged \"enable tools (untested)\" (bounded issuedAt/expiresAt), refresh the model list so it reads \"tools untested, owner enabled\", then send a new message in this Session. Plain chat without tools remains available.",
+  BROWSER_TOOL_TEST_FAILED:
+    "This exact model identity has a recorded L4 tool-marker failure, so no tool schemas were sent and no website turn was spent. An owner tool opt-in does not override a recorded failure: re-run the model test for this exact identity until L4 passes, or explicitly select another authorized model, then send a new message in this Session.",
+  BROWSER_ACCOUNT_NOT_FOUND:
+    "That per-account route names no account in the local registry; check the account ID from maxrouter_sites/status (never a label or email), fix the DSH provider route, restart DSH, then send a new message. No other account was substituted.",
+  BROWSER_ACCOUNT_DISABLED:
+    "That account is disabled; enable it explicitly or select another account route. Its models stay hidden and no other account was substituted.",
+  ACCOUNT_INVALID_REGISTRY:
+    "The local account registry is corrupt and was not trusted or overwritten; restore or repair it outside DSH, then restart DSH. No account was guessed.",
   BROWSER_SWITCH_NOT_EXPLICIT:
     "Switching site/model requires an explicit owner decision; no automatic failover was performed and the checkpoint is preserved. Choose explicitly, then send a new message in this Session.",
   BROWSER_SWITCH_TARGET_NOT_READY:
@@ -838,11 +1077,11 @@ export interface DiscoveryErrorRecord {
   automaticRetry: false
 }
 
-const DISCOVERY_SITES = new Set(["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena"])
+const DISCOVERY_SITES = new Set(["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"])
 
 /**
  * Validate a lastDiscoveryError record for display: exact shape, one
- * of the seven sites, a coded failure, automaticRetry false. Anything
+ * of the eight sites, a coded failure, automaticRetry false. Anything
  * malformed or forged is dropped whole — never partially echoed.
  */
 function discoveryErrorSuffix(raw: unknown): string {
@@ -956,6 +1195,90 @@ function guardSuffix(error: unknown): string {
   return ` Guard: ${head}.${notes}`
 }
 
+const ARENA_ROUTING_ACTIONS = new Set(["stay", "switch", "fail-closed"])
+const ARENA_ROUTING_SECTIONS = new Set(["text", "code", "side-by-side",
+  "search", "auto", "agent", "maxrouter-label", "image", "video"])
+const ARENA_ROUTING_CODES = new Set([
+  "ARENA_SECTION_UNMAPPED", "ARENA_SECTION_LOCKED", "ARENA_MODEL_LOCKED",
+  "ARENA_ROUTER_REQUIRES_OWNER_CHOICE", "ARENA_COMPARISON_NO_NAMED_MODEL",
+  "ARENA_ORCHESTRATOR_NO_NAMED_MODEL", "ARENA_TOOLS_REQUIRE_SELECTABLE_SECTION",
+  "ARENA_SWITCH_MID_TURN", "ARENA_SECTION_OUT_OF_SCOPE",
+  "ARENA_LOGIN_REQUIRED", "ARENA_RATE_LIMITED", "ARENA_ACCESS_DENIED",
+  "ARENA_ROUTING_HINT_CONFLICT", "INVALID_ARENA_ROUTING_HINT",
+  "INVALID_ARENA_SECTION", "BROWSER_CAPTCHA_REQUIRED",
+  "ARENA_LABEL_CATALOGUE_REQUIRED", "ARENA_LABEL_NOT_IN_SECTION",
+  "ARENA_LABEL_SECTION_AMBIGUOUS", "ARENA_SECTION_NOT_AGENT_CANDIDATE",
+  "BROWSER_ARENA_SECTION_UNMAPPED", "BROWSER_ARENA_WRONG_SECTION",
+  "BROWSER_ARENA_SECTION_DRIFT", "BROWSER_ARENA_SECTION_AMBIGUOUS",
+  "BROWSER_ARENA_SECTION_LOCKED", "BROWSER_ARENA_IDENTITY_DRIFT",
+  "BROWSER_ARENA_IDENTITY_UNPROVEN", "BROWSER_ARENA_SWITCH_UNCERTAIN",
+  "BROWSER_ARENA_SWITCH_NOT_BETWEEN_TURNS",
+  "BROWSER_ARENA_SWITCH_UNCERTAIN_TURN", "BROWSER_ARENA_SWITCH_CONFLICT",
+])
+
+/** Mirror of sanitizedArenaRouting (provider.mjs): coded fields only;
+ * a model label, free-text reason or scope hash never crosses, and
+ * anything malformed drops the whole record. */
+export function sanitizedArenaRouting(source: unknown): ArenaRoutingSummary | null {
+  const raw = (source && typeof source === "object"
+    ? (source as Record<string, unknown>).arenaRouting : null) as
+    Record<string, unknown> | null
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+  if (typeof raw.action !== "string" || !ARENA_ROUTING_ACTIONS.has(raw.action)) return null
+  if (!(raw.code === null || raw.code === undefined
+    || (typeof raw.code === "string" && ARENA_ROUTING_CODES.has(raw.code)))) return null
+  if (!(raw.targetSection === null || raw.targetSection === undefined
+    || (typeof raw.targetSection === "string"
+      && ARENA_ROUTING_SECTIONS.has(raw.targetSection)))) return null
+  if (typeof raw.dispatchAllowed !== "boolean") return null
+  if (raw.substitution !== "none" && raw.substitution !== "announced-fallback") return null
+  const announcement = typeof raw.announcement === "string"
+    && raw.announcement.length <= 512
+    && /^Arena section switch: [a-z-]+( -> [a-z-]+)?( between turns|.*)?\.$/
+      .test(raw.announcement)
+    ? raw.announcement : null
+  if (raw.announcement !== null && raw.announcement !== undefined
+    && !announcement) return null
+  let sectionSwitch: ArenaRoutingSummary["sectionSwitch"]
+  if (raw.sectionSwitch !== undefined && raw.sectionSwitch !== null) {
+    const sw = raw.sectionSwitch as Record<string, unknown>
+    const states = ["not-required", "switched", "already-there", "refused"]
+    const sectionOrNull = (value: unknown): boolean =>
+      value === null || value === undefined
+      || (typeof value === "string" && ARENA_ROUTING_SECTIONS.has(value))
+    if (!sw || typeof sw !== "object" || Array.isArray(sw)
+      || typeof sw.state !== "string" || !states.includes(sw.state)
+      || !sectionOrNull(sw.from) || !sectionOrNull(sw.to)
+      || typeof sw.announced !== "boolean"
+      || typeof sw.fixture !== "boolean"
+      || (sw.state === "switched" && !announcement)
+      || (sw.fixture && raw.dispatchAllowed)) return null
+    sectionSwitch = { state: sw.state, from: (sw.from as string) ?? null,
+      to: (sw.to as string) ?? null, announced: sw.announced, fixture: sw.fixture }
+  }
+  return {
+    action: raw.action, code: (raw.code as string) ?? null,
+    targetSection: (raw.targetSection as string) ?? null,
+    dispatchAllowed: raw.dispatchAllowed,
+    substitution: raw.substitution as string, announcement,
+    ...(sectionSwitch ? { sectionSwitch } : {}),
+  }
+}
+
+function arenaRoutingSuffix(error: unknown): string {
+  const routing = sanitizedArenaRouting(error)
+  if (!routing) return ""
+  const sw = routing.sectionSwitch
+  return ` Arena: action=${routing.action}`
+    + (routing.code ? ` code=${routing.code}` : "")
+    + ` targetSection=${routing.targetSection ?? "none"}`
+    + ` dispatchAllowed=${routing.dispatchAllowed}`
+    + ` substitution=${routing.substitution}`
+    + (sw ? ` sectionSwitch=${sw.state} from=${sw.from ?? "none"} to=${sw.to ?? "none"} announced=${sw.announced} fixture=${sw.fixture}` : "")
+    + (routing.announcement ? ` ${routing.announcement}` : "")
+    + " No section or model was substituted."
+}
+
 /**
  * Describe a harness/runtime failure for the DSH Session: an explicit
  * MAXROUTER_ code plus resumable guidance. Stall/checkpoint states keep
@@ -988,7 +1311,7 @@ export function failureDescriptor(error: unknown, lastDiscoveryError?: unknown):
     ? ` Checkpoint: ${checkpointId}.` : ""
   return {
     code: `MAXROUTER_${code}`,
-    message: `MaxRouter browser provider failed (${code}). ${guidance}${checkpoint}${guardSuffix(error)}${discoveryErrorSuffix(lastDiscoveryError)}`,
+    message: `MaxRouter browser provider failed (${code}). ${guidance}${checkpoint}${guardSuffix(error)}${arenaRoutingSuffix(error)}${discoveryErrorSuffix(lastDiscoveryError)}`,
   }
 }
 

@@ -2,12 +2,15 @@
 
 ## 2026-12-19 round — rename, mechanisms, probes (wave 1 + wave 2)
 
-Work on branch `muse/seven-site-agent-completion`; version bumped to **0.2** for delivery (owner-authorized 2026-12-19). No site was promoted: five maps remain incomplete (G4F, AskAI, T3, Infinall, Arena) and all seven `liveChatVerified` flags remain false.
+Eight-site framing (v0.3): eight registered providers, DeepSeek Chat eighth (login-gated structural toggle-mode driver, zero modes signed-out). No site was promoted to live-verified: four registered maps remain incomplete (G4F, AskAI, T3, Infinall), Arena is candidate-only, DeepSeek plugin live proof is pending owner sign-in, and all `liveChatVerified` flags remain false.
 
-**Final counts (2026-12-20, post-0.2 integration):** build and typecheck pass; `npm test`: **1348 passed, 3 skipped, 0 failed** (1351 tests, 92044 expects, 92 files); `npm pack --dry-run` listed 91 files for the v0.2 tarball (attached to the release as `maxrouter-0.2.tgz`); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
-(Known lane count: the suite grew from 466 to 531 passing tests with 3 skipped at the lane-2B checkpoint; exact final totals for the whole round are on the line above.)
+## Acceptance matrix (simulator, in the default tests)
 
-- **Rename:** package/display/binaries/routes/MCP tools/tool-call marker renamed to MaxRouter with legacy aliases and dual-read config/profile migration, covered by `test/rename-maxrouter.test.mjs`. An npm registry lookup for `maxrouter` returned HTTP 404 on 2026-12-19 (unclaimed at check time); the package is **not published** and the name is not reserved. The GitHub repository rename is pending, so `github:ali-shortcuts/maxrouter` does not resolve yet.
+`test/acceptance-matrix.test.mjs` runs a bounded seeded fixture/simulator matrix (`test/simulator/acceptance-matrix.mjs`): every host-visible model/mode row across the eight sites — Duck/Gemma selectable plus disabled/Upgrade and unmapped surfaces, G4F/AskAI/T3/Infinall blocked rows, Arena Text/Code with explicit Max Router/Auto/Web Search, @SideBySide and gated Agent/Image/Video, and the four DeepSeek DeepThink/Search toggle combinations — through connection/discovery/select/dispatch episodes in randomized seeded order with fault injection (slow, burst, partial, quota, challenge, drift, duplicate, ambiguous, restart, account-switch, one-window, tool-errors, fake-completion). Blocked rows dispatch zero times under every fault; uncertain turns dispatch once and are never resent. The per-model pass/fail-closed/blocked, iteration, virtual-timing and dispatch report is committed as [ACCEPTANCE-MATRIX.md](ACCEPTANCE-MATRIX.md) (`liveProof: false`), regenerated with `npm run acceptance:matrix -- --write`, and the default test fails if the committed report or the production grounding drifts. This is decision-logic evidence only, never live or installed-host proof.
+
+**Historical counts (2026-12-20, v0.2 integration checkpoint — superseded, not current totals):** at that checkpoint build/typecheck passed and `npm test` reported 1348 passed, 3 skipped, 0 failed; doctor reported 2/7 ready. The suite has grown since; do not quote these as current counts — run `npm test` for the present total.
+
+- **Rename:** package/display/binaries/routes/MCP tools/tool-call marker renamed to MaxRouter with legacy aliases and dual-read config/profile migration, covered by `test/rename-maxrouter.test.mjs`. An npm registry lookup for `maxrouter` returned HTTP 404 on 2026-12-19 (unclaimed at check time); the package is **not published** and the name is not reserved. The GitHub repository is renamed to `ali-shortcuts/maxrouter`; latest release is 0.2 and 0.3 is not yet released.
 - **Wired mechanisms (fixture evidence):** tool-call classification with at most two bounded repair rounds in the shared runtime (`test/browser/tool-calls-robustness.test.mjs`, `test/browser/repair-loop.test.mjs`; 128 KB argument / 96 KB schema bounds, nonce-framed untrusted results, also exercised via MCP); opt-in turn-pair selector mode with strict alternation proof (`test/browser/turn-pair.test.mjs`) — no production map enables it and G4F still fails closed; stall/checkpoint/preflight in the runtime (`test/browser/preflight.test.mjs`, `test/browser/checkpoint.test.mjs`, `test/browser/stall-resilience.test.mjs`, `test/browser/stall-integration.test.mjs`, `test/browser/challenge-edges.test.mjs`) with durable hash-only checkpoints, pause/resume and explicit-only switching; `SITE_SURFACES`/`mappingReport` doctor inventory (`test/browser/mapping-doctor.test.mjs`); Duck.ai multi-turn fixtures (`test/browser/duck-multiturn.test.mjs`, `test/browser/duck-send-stall.node.mjs`) proving precise failure, not live continuation.
 - **Wired mechanisms (fixture/synthetic evidence):** scoped model identity v2 `ui2-…` with router-label flagging and unique-match legacy migration (`test/browser/model-identity.test.mjs`, `test/browser/runtime-provider-wiring.test.mjs`; discovery emits `ui2-…`, not legacy `ui-…`), L0–L5 tiered model tests via harness/MCP `maxrouter_model_test` (`test/browser/model-tests.test.mjs`; dispatch-free to L1 by default, L5 blocked without a host coding-loop probe), compaction rollover on explicit host summary only (`test/browser/compaction.test.mjs` planner/record proofs plus `test/browser/compaction-safety.test.mjs` chatTurn-level safety: validation before stale retire/eviction, within-bounds explicit summary rolls over or refuses precisely, live-continuation conflict, original-history retry/continuation/tool/uncertain aliasing), tool-result chunk-ack/spill (`test/browser/tool-result-chunking.test.mjs` planner/ack/spill-prompt proofs, `test/browser/runtime-provider-wiring.test.mjs` delivery dedupe + spill pass-through hash-only snapshot, `test/browser/chatturn-roundtrip.test.mjs` chatTurn-level ack-internal/uncertain-ack/landed-ack-resume, `test/browser/checkpoint-internal-phase.test.mjs` landed ack/repair after restart fails closed), agent guards **fail-closed** on exception/malformed decision/unprovable schema keyword (`test/browser/agent-guards.test.mjs`, `test/browser/guard-fail-closed.test.mjs`), stall/checkpoint/preflight (above), config-trust refusal for current+legacy `browser.json` (`test/browser/config-trust.test.mjs`), and `tool_call` honesty — advertised only for a validated unexpired L4+ claim, forged/expired/inconsistent flags read untested (`test/browser/honesty-forgery.test.mjs`). These tests prove wiring against fixtures/doubles, not live website or installed-host behaviour; identity proves the UI row, not the backend model.
 - **Acceptance scripts:** `npm run acceptance:opencode` (`scripts/opencode-acceptance.mjs`) — real installed OpenCode, scripted site-model double in a throwaway copy, host contract only (`--load-only` SKIPs model/tool checks; exit 2 = OpenCode not found). `node scripts/dsh-acceptance.mjs` — offline overlay/route-gate checks, SKIPs reported and never upgraded to installed-DSH acceptance (`--strict` fails on SKIP). Neither is live-site acceptance.
@@ -15,6 +18,49 @@ Work on branch `muse/seven-site-agent-completion`; version bumped to **0.2** for
 - **OpenCode 2.6.4 real-host fixture proof:** a real OpenCode 2.6.4 install (temporary home) loaded the package via `./server`, connected all seven providers, listed models, and executed a full `read`/`edit`/`write` tool loop in a temporary workspace against a scripted site-model double — plus sequential multi-step calls, an error tool result, prose/malformed/parallel marker refusals, a 60 KB write, Persian/Unicode content, two-agent conversation-scope separation and stall-error continuation across a host restart. Contract regressions from that install are pinned in `test/opencode2.test.mjs`. This proves the host contract, not a live website: no real Duck.ai/Gemma model has read or edited a file through installed OpenCode.
 - **DSH overlay correction:** the coding/MCP/provider examples are profile patch overlays for the active profile's `cordis.patch.yml` (insert rows for new plugins, override-by-id rows restating whole config for canonical `dsh-base` rows), never standalone compositions that duplicate mounts; MCP reconnect stays disabled so an uncertain turn cannot be silently resent. Static/config tests cover this; no installed DSH process has loaded the adapter.
 - **Probe evidence (2026-12-19, recorded in READINESS.md):** Duck.ai picker 10 radios / 6 enabled, Send label drifts to Ask after typing, one turn stalled 90 s with assistant count 0, not retried; G4F structure changed (`section.chat-body`, `div.message > div.assistant`/`div.user`, provider `div`) but 0 enabled models and one dispatch produced two assistant error messages — 2 dispatches total, neither usable, still fail-closed; AskAI no guest chat; T3 stopped at HTTP 429, not retried; Gemma map re-confirmed (23 picker items, 13 Upgrade-tagged and excluded); Infinall email field and Google GSI element in DOM but not visibly rendered, no Google route claimed; Arena stopped at Cloudflare HTTP 403, not bypassed. Arena mode evidence stays Chat/Agent with modalities Text/Code/Auto/Image/Web Search/Video; Battle/Max are not in evidence and `MaxRouter` is a model label, not a mode.
+
+## Arena surface simulator (synthetic fixture, 2026-12-20)
+
+`test/fixtures/arena-simulator.mjs` is the one shared, deterministic
+Arena surface for the switcher, lifecycle, picker and host lanes: one
+state feeds `switcherObservation()` (the abstract switcher driver),
+`lifecycleObservation()`, `pickerObservation()` and `hostRows()`, so a
+scenario cannot drift between lanes. It models Chat/Agent modes, the
+six Chat modalities, picker search/filter chips/virtualized windows,
+"@" composer side-by-side (at most 2 models, never a section), the
+exact "Max Router" router label, the first-send Terms gate, the
+Generating.../Stop -> done -> Ask-followup lifecycle, and challenge /
+HTTP 403 / HTTP 429 / login / locked stops. The same options and step
+sequence always produce byte-identical observations, trace, snapshot
+and grade (fixed epoch, seeded opaque account fingerprint, no wall
+clock, no network).
+
+`gradeArenaSimulatorState()` grades simulator-state consistency and
+readiness for the decision logic under test — `ready-fixture`,
+`blocked` (a coded stop, busy turn, "@" state or Agent surface
+correctly refuses), `unproven` (picker narrowed/wrong-filter/
+virtualized-incomplete, router/Auto without a recorded explicit owner
+choice, unknown account) or `inconsistent` (duplicate controls,
+surplus/vanished assistant elements, selected-row/trigger mismatch).
+The grade is never an L0-L5 tested-tier claim: every grade carries
+`liveEvidence: false`, `evidenceSource: "synthetic-fixture"`,
+`testedClaim: null` and `dispatchAllowed: false`. The driver has no
+send path, no Terms-accept path and no challenge solver; Terms and
+challenge clearance exist only as explicit simulated-human steps,
+counted separately from driver counters. Host rows mint identities
+only for Chat+Text/Code/Web Search; Image/Video/Auto and Agent rows
+are unlisted (`id: null`) and host projections drop them.
+
+Coverage: `test/browser/arena-simulator.test.mjs` (determinism,
+grading, every surface feature) plus simulator-driven cases in
+`test/browser/arena-switcher.test.mjs`,
+`test/browser/arena-lifecycle.test.mjs`,
+`test/browser/arena-picker-discovery.test.mjs` and
+`test/arena-hosts-lane.test.mjs`. This is fixture evidence for
+decision logic only: it proves no selector, no signed-in behaviour,
+no model and no live Arena state, and Arena dispatch remains
+fail-closed until signed-in owner-machine evidence and a reviewed
+map change exist.
 
 ## DeepSeek Harness adapter contract (2026-12-19)
 
@@ -95,9 +141,8 @@ On a normal development machine / CI:
 ```sh
 npm ci
 npm run typecheck
-npm test
 npx playwright-core install --with-deps chromium
-npm run test:browser
+npm test
 ```
 
 `MULTIVERSE_TEST_CHROMIUM` can point tests at a suitable already installed executable. Production uses a **visible** local desktop browser and does not accept a headless/solver/stealth option.
@@ -160,7 +205,7 @@ The sandbox has restricted outbound connectivity. These failures do **not** esta
 
 - Live Google login or imported-cookie validity for any real site, including the provider accepting the managed desktop browser.
 - Google availability on Duck.ai, G4F, Gemma or Arena. It must not be invented or forced where absent.
-- A fully verified selector map for any live site. G4F is source-reviewed only; the other six intentionally stop with `BROWSER_MAPPING_REQUIRED`.
+- A fully verified selector map for any live site. G4F is source-reviewed only; five sites intentionally stop with `BROWSER_MAPPING_REQUIRED`, and DeepSeek Chat stops login-required signed-out.
 - Complete browser-runtime anonymous chat/continuation or complete current model lists on a real provider. One direct Gemma guest reply was observed later; see the dated follow-up below.
 - Magpie's exact installed-version two-method UI behavior, actual credential switching/reload events, host session-ID propagation and removal of stale saved registrations in the user's installation.
 - Website-thread resumption across runtime restarts (not implemented). IDs, hashes and cached replies are memory-only.

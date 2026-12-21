@@ -126,7 +126,7 @@ It proves only that these labels and controls were visible in an anonymous publi
 - a completed answer, final-answer selector, stop/error lifecycle or same-tab continuation;
 - authenticated readiness or installed OpenCode/DSH/Magpie acceptance.
 
-The seven-site browser integration remains fail-closed. Arena is still **not chat-ready** until a permitted authenticated map, one completed non-sensitive turn, same-tab follow-up/cache and installed-host acceptance are separately verified.
+The eight-site browser integration (seven registered plus the DeepSeek candidate) remains fail-closed where unmapped. Arena is still **not chat-ready** until a permitted authenticated map, one completed non-sensitive turn, same-tab follow-up/cache and installed-host acceptance are separately verified.
 
 
 ## Owner-local authenticated menu inspection

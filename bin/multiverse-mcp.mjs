@@ -2,8 +2,7 @@
 // Protocol output only on stdout. No HTTP listener or upstream API transport.
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { createMcpServer } from "../src/browser/mcp.mjs"
-import { BrowserHarness, readHarnessConnections } from "../src/browser/harness.mjs"
-import { loadAccountRegistry } from "../src/browser/host-accounts.mjs"
+import { createAccountBrowserHarness } from "../src/browser/harness.mjs"
 
 if (process.argv.length > 2) {
   console.error("USAGE_ERROR: maxrouter-mcp takes no arguments; it serves MCP over stdio.")
@@ -22,11 +21,7 @@ try {
   // refuses startup precisely instead of guessing accounts; it is
   // never overwritten. Registry changes made while this process
   // runs are picked up on restart.
-  const connections = readHarnessConnections()
-  const { registry, leases } = await loadAccountRegistry({ connections })
-  harness = new BrowserHarness({
-    connections, accountRegistry: registry, accountLeases: leases
-  })
+  harness = await createAccountBrowserHarness()
   server = createMcpServer(harness)
   const shutdown = () => { void close().finally(() => process.exit(0)) }
   process.once("SIGINT", shutdown)

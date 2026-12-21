@@ -31,7 +31,10 @@ needed, each with a stated reason.
 > arriving while a window is planner-closing waits for the close
 > and reacquires through the planner instead of using the dying
 > context; new managed tabs refuse precisely at the hard tab
-> ceilings (`ONE_BROWSER_TAB_BUDGET`); the planner queue and
+> ceilings (`ONE_BROWSER_TAB_BUDGET`), with the budget check and
+> the asynchronous tab open held as one reservation so concurrent
+> conversation/catalogue/probe opens cannot overshoot the cap;
+> the planner queue and
 > profile work leases are bounded; and a crashed/closed context
 > clears its anchor, catalogue and challenge state so it cannot
 > block or brick the next acquisition. A planner-initiated close
@@ -79,7 +82,7 @@ pretend otherwise:
   tabs.
 
 So "one browser, each site one window" is realised as **one
-window per site slot**: at most seven site windows exist, they
+window per site slot**: at most eight site windows exist, they
 open on demand, idle ones close, and the budget caps how many are
 open at once (three by default). Inside a site slot, account
 switching is serialised: the current account's window closes,

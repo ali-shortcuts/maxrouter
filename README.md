@@ -1,27 +1,43 @@
-# MaxRouter — seven-site browser bridge for Magpie / OpenCode
+# MaxRouter — eight-site browser bridge for Magpie / OpenCode
 
-**Current version: 0.3** · Browser-only · No API keys · No direct-HTTP fallback
+**Current version: 0.3** in development (not yet released; latest release: 0.2) · Browser-only · No API keys · No direct-HTTP fallback
 
-MaxRouter connects Magpie / OpenCode to seven AI chat websites through a
+MaxRouter connects Magpie / OpenCode to eight AI chat websites through a
 **visible local browser window**. Every model list, message and answer goes
 through the website's own user interface, exactly as a person would use it.
 There is no official-API adapter, no API-key method, no protocol replay and no
 hidden transport: if the website UI cannot do it, the plugin does not do it.
 
-## The seven sites
+## The eight sites
 
 | Site | Access | Status |
 | --- | --- | --- |
-| Duck.ai | Guest, no account needed | Reviewed offline chat map; 2026-12-19 probe: picker 10 radios / 6 enabled, Send label drifts to Ask after typing, one turn stalled 90 s with assistant count 0 — live reply/continuation/cache acceptance still pending |
-| Gemma AI | Guest, no account needed | Reviewed map (2026-12-19 re-confirmed: 23 picker items, 13 Upgrade-tagged and excluded); two-turn guest runtime flows verified; installed-host/login acceptance pending |
-| G4F Chat | Guest-capable | Map incomplete — fails closed. 2026-12-19: page structure changed (`section.chat-body`, `div.message > div.assistant`/`div.user`, provider `div`) but 0 enabled models, and one dispatch produced two assistant error messages (fallback), so no reviewed map is claimed |
-| AskAI.free | — | No map — fails closed; 2026-12-19 probe again found no guest chat |
-| T3 Chat | Sign-in | Map incomplete — fails closed; 2026-12-19 probe stopped at an HTTP 429 checkpoint, not retried |
-| Infinall | Sign-in | No chat map yet — cookie step 1 opens the signed-in page for mapping. 2026-12-19: email field and a Google GSI element were present in the DOM but not visibly rendered, so no Google route is claimed |
-| Arena | Sign-in | No chat map yet — cookie step 1 opens the signed-in page for mapping. Mode/modality evidence only (see below); 2026-12-19 probe stopped at Cloudflare HTTP 403 |
+| Duck.ai | Guest, no account needed | Reviewed offline chat map; fresh guest discovery listed 6 models (2026-12-21 reverify), but live chat/agent reply is **not proven**: chat POSTs were refused (HTTP 418) in the test browser/network and partial/busy shapes remain under repair — do not treat Duck.ai chat as working until a real Chrome/Edge guest turn on the owner's network proves it — live reply/continuation/cache acceptance still pending |
+| Gemma AI | Guest, no account needed | Reviewed map; two-turn guest runtime flows verified live (guest chat, follow-up and agent read/search, 2026-12-20) before guest quota stopped the run; shell/final/resume are **not proven**, and the live Magpie retest 2026-12-21 resolved the count: **10 selectable models** (helper = refresh = gateway; Duck.ai 6, 16 total) after Upgrade-tagged rows are excluded |
+| G4F Chat | Guest-capable | Map incomplete — fails closed, 0 models, nothing dispatched. A first-visit dialog blocks the surface and must be handled by the human normally; Observe now names that dialog instead of hanging |
+| AskAI.free | Signup/trial gate | No map — fails closed, 0 models. Signup/trial is an owner decision: nothing creates an account, activates a trial, or accepts terms/payment; Observe names the trial offer and never claims the hero form is a composer or that a cookie paste proved sign-in |
+| T3 Chat | Sign-in | Map incomplete — fails closed, 0 models. A signed-in cloud-browser attempt met an invisible hCaptcha token timeout with no reply; that is not plugin chat proof |
+| Infinall | Sign-in / Terms gate | No chat map — fails closed, 0 models. Continue-with-Google/Terms/Cloudflare are owner decisions handled manually; cookie step 1 only observes, and the preserved mapping profile is reused by the next Connect |
+| Arena | Sign-in | Candidate structural driver (Chat+Text/Code): role/accessible-name locators from signed-in evidence, enabled only when every locator validates uniquely on the current signed-in page; ambiguity/drift/Terms/challenge fail closed with zero dispatch. `liveChatVerified=false` — live plugin proof pending owner sign-in in the isolated browser (signed-in Arena in a separate cloud browser is not plugin proof) |
+| DeepSeek Chat | Sign-in, no guest | Structural driver ready: no model selector, four DeepThink/Search toggle modes listed only on the signed-in plugin-profile surface, zero modes signed-out. Website reply + follow-up proven in cloud browser 2026-12-21; plugin live proof pending owner manual sign-in. Terms bar robot/automatic capture-copying, free chat has an unpublished daily quota (never unlimited), data stored/processed in China; explicit opt-in at owner account risk; see [docs/DEEPSEEK-CHAT.md](docs/DEEPSEEK-CHAT.md) |
 
-These are **not seven live-verified integrations**: two guest sites have
-complete maps, five fail closed until reviewed maps exist. Only models that
+These are **not eight live-verified integrations**: two guest sites have
+complete maps, DeepSeek Chat's structural toggle-mode driver is ready
+pending owner sign-in live proof, four fail closed until reviewed maps
+exist, and Arena's candidate driver stays fail-closed (zero dispatch)
+unless every locator validates uniquely on the current signed-in page
+(in the 2026-12-21 live Magpie test environment Arena connect instead
+hit a Cloudflare navigation failure and stayed fail-closed, zero
+dispatch). A seeded fixture/simulator acceptance matrix covers every
+host-visible model/mode row across all eight sites (fault injection,
+per-model pass/fail-closed/blocked counts, `liveProof: false`): see
+[docs/ACCEPTANCE-MATRIX.md](docs/ACCEPTANCE-MATRIX.md), regenerated by
+`npm run acceptance:matrix -- --write` and enforced in the default
+tests; simulator evidence never promotes a site or model. Note:
+Magpie's gateway may display `tool_call:true` for untested models by
+host defaulting — the plugin explicitly reports `tool_call:false` /
+untested until L4 proof or a labelled owner opt-in, so the gateway
+flag is not a MaxRouter tool claim. Only models that
 are actually selectable in the site's UI are advertised.
 Disabled or Upgrade-tagged choices are never presented as usable models, and
 model names, limits or prices are never invented. A site with an incomplete
@@ -31,15 +47,12 @@ and [docs/SEVEN-SITE-COMPLETION-AUDIT.md](docs/SEVEN-SITE-COMPLETION-AUDIT.md). 
 
 ## Arena: owner-local read-only menu inspection
 
-For an optional local inspection of your own Arena account, run `npm run inspect:arena` from the package checkout. It opens a fresh isolated browser so you can sign in manually and open Arena's Mode, Modality or Model menu yourself. Capture each surface with `view direct`, `view text`, `view side`, `view agent`, `view code`, `view image`, `view video` or `view search`; these are one-shot navigations, and any HTTP 429, challenge or access error is a stop condition with no retry. `summary` then prints a per-surface inventory and a deduplicated label index across the latest capture for each surface. Earlier captures remain in the history but are not merged into the current catalogue, because Arena's menu changes between views/sessions. `clear` resets the in-memory captures. The inspector only reads visible menu labels/states; it never clicks, selects, sends, uploads, reads chat text, or exports credentials/cookies. Its temporary profile is removed on exit. This gathers UI catalogue evidence only; it does not make Arena chat-ready, reveal backend IDs, or turn Agent Mode's hidden orchestrator into a selectable model. For the full owner procedure — manual sign-in capture for Chat + Text, Chat + Code and Side-by-Side, the L0–L5 evidence bar, `MaxRouter` label proof, 403/429/challenge stop rules, and what evidence to send or never send — follow [docs/ARENA-RUNBOOK.md](docs/ARENA-RUNBOOK.md). Token harvesting, cookie forwarding and direct internal-API (arena2api-style) access are rejected there and by project policy; Arena stays fail-closed with `liveChatVerified=false` until a reviewed map and live evidence exist.
+For an optional local inspection of your own Arena account, run `npm run inspect:arena` from the package checkout. It opens a fresh isolated browser so you can sign in manually and open Arena's Mode, Modality or Model menu yourself. Capture each surface with `view direct`, `view text`, `view side`, `view agent`, `view code`, `view image`, `view video` or `view search`; these are one-shot navigations, and any HTTP 429, challenge or access error is a stop condition with no retry. `summary` then prints a per-surface inventory and a deduplicated label index across the latest capture for each surface. Earlier captures remain in the history but are not merged into the current catalogue, because Arena's menu changes between views/sessions. `clear` resets the in-memory captures. The inspector only reads visible menu labels/states; it never clicks, selects, sends, uploads, reads chat text, or exports credentials/cookies. Its temporary profile is removed on exit. This gathers UI catalogue evidence only and has **not yet been proven on the owner's machine** — it is separate from the candidate structural driver above, which still needs live plugin proof with the owner's sign-in in the isolated browser. It does not make Arena chat-ready, reveal backend IDs, or turn Agent Mode's hidden orchestrator into a selectable model. For the full owner procedure — manual sign-in capture for Chat + Text, Chat + Code and Side-by-Side, the L0–L5 evidence bar, `MaxRouter` label proof, 403/429/challenge stop rules, and what evidence to send or never send — follow [docs/ARENA-RUNBOOK.md](docs/ARENA-RUNBOOK.md). Token harvesting, cookie forwarding and direct internal-API (arena2api-style) access are rejected there and by project policy; Arena's candidate driver stays fail-closed on any ambiguity/drift/Terms/challenge with `liveChatVerified=false` until live plugin evidence exists.
 
 ## Install (Magpie)
 
-Install from GitHub — **rename pending:** the GitHub repository is still
-`ali-shortcuts/opencode-multiverse-auth`; renaming it to
-`ali-shortcuts/maxrouter` is a pending owner/parent action, so the target
-install string below does not resolve yet. Until the rename lands, install
-from the current repository name or a local checkout/tarball:
+Install from GitHub — the repository rename is done
+(`ali-shortcuts/maxrouter`, formerly `ali-shortcuts/opencode-multiverse-auth`):
 
 ```text
 github:ali-shortcuts/maxrouter
@@ -62,9 +75,8 @@ no stale registration survives the upgrade.
 
 This project was formerly **Multiverse Auth** (`opencode-multiverse-auth`).
 The display name and local package name are now **MaxRouter** / `maxrouter`,
-and the target install string is `github:ali-shortcuts/maxrouter`. Two
-rename steps are **not done yet**: the GitHub repository rename is pending
-(see Install above), and the package is **not published to npm** — a
+and the install string is `github:ali-shortcuts/maxrouter`. The package is
+**not published to npm** (npm publishing is off) — a
 registry lookup for `maxrouter` returned HTTP 404 on 2026-12-19, meaning
 the name was unclaimed at check time, not reserved or guaranteed. Do not
 `npm install maxrouter` expecting this project. Existing installs keep
@@ -167,15 +179,15 @@ is still rejected here.)
 
 See [the OpenCode provider setup](docs/INSTALL-OPENCODE.md#mode-a-opencode-provider-plugin) and [the local plugin config example](examples/opencode-provider.jsonc).
 
-**DeepSeek Harness native provider mode (experimental):** load `integrations/deepseek-harness/index.ts`. It registers seven routes: `maxrouter-duckai`, `maxrouter-g4f`, `maxrouter-askai`, `maxrouter-t3-chat`, `maxrouter-gemma`, `maxrouter-infinall` and `maxrouter-arena`. Each route discovers only the models exposed by its connected, reviewed UI map; at this revision Duck.ai and Gemma are selectable, while the other five fail closed with an empty model list. The adapter maps one site text-marker tool request to a DSH-native tool-call block, then DSH executes its own local tools. The website boundary is sequential, text-only and buffered (not token streaming); installed-DSH acceptance remains open. For file read/write/edit/patch, glob/grep, sandboxed PowerShell, background jobs/polling, todos and subagents, apply [the complete Windows coding-agent profile patch overlay](examples/deepseek-harness-coding.cordis.yml) to the active DSH profile (canonical rows only; it must not duplicate mounts already present in the profile). Its spawn subagent can discover and select a different child model from the routes explicitly authorized in the DSH Host's Subagent model-selection settings. See [DSH provider setup](docs/INSTALL-DEEPSEEK-HARNESS.md#native-provider-mode-experimental).
+**DeepSeek Harness native provider mode (experimental):** load `integrations/deepseek-harness/index.ts`. It registers eight default routes (`maxrouter-duckai`, `maxrouter-g4f`, `maxrouter-askai`, `maxrouter-t3-chat`, `maxrouter-gemma`, `maxrouter-infinall`, `maxrouter-arena`, `maxrouter-deepseek`) plus any per-account `maxrouter-<site>--<accountId>` routes you configure over the shared multi-account registry. Tool schemas reach the website only for an exact identity with validated L4 proof or a live owner tool opt-in (`MAXROUTER_BROWSER_TOOL_OPT_IN_REQUIRED` otherwise; plain chat is not gated). Each route discovers only the models exposed by its connected, reviewed UI map (Arena: its candidate structural driver, only when every locator validates uniquely on the signed-in page); at this revision Duck.ai and Gemma are selectable, DeepSeek Chat lists its four toggle modes only after owner sign-in in the isolated profile, Arena is candidate-only with `liveChatVerified=false`, and the other four fail closed with an empty model list. The adapter maps one site text-marker tool request to a DSH-native tool-call block, then DSH executes its own local tools. The website boundary is sequential, text-only and buffered (not token streaming); installed-DSH acceptance remains open. For file read/write/edit/patch, glob/grep, sandboxed PowerShell, background jobs/polling, todos and subagents, apply [the complete Windows coding-agent profile patch overlay](examples/deepseek-harness-coding.cordis.yml) to the active DSH profile (canonical rows only; it must not duplicate mounts already present in the profile). Its spawn subagent can discover and select a different child model from the routes explicitly authorized in the DSH Host's Subagent model-selection settings. See [DSH provider setup](docs/INSTALL-DEEPSEEK-HARNESS.md#native-provider-mode-experimental).
 
 **Tool-calling and stall resilience (2026-12-19 round, fixture-proven, not live acceptance):** the text-marker bridge now classifies malformed tool requests and allows at most two bounded repair rounds, with precise failure codes (for example `BROWSER_TOOL_CALL_INVALID`, `BROWSER_TOOL_CALL_MULTIPLE`, `BROWSER_TOOL_CALL_TOO_LARGE`, `BROWSER_TOOL_SCHEMA_INVALID`); tool arguments are bounded at 128 KB and tool schemas at 96 KB, and tool results are nonce-framed as untrusted data. The repair loop lives in the shared runtime, so the OpenCode, DeepSeek Harness and local MCP paths all exercise it. A turn-pair mechanism (strict user/assistant alternation proof before counting answers) is wired as an opt-in selector mode (`turnMode: "turn-pair"`) and proven in fixtures only — no production site map enables it; G4F still fails closed, and Duck.ai multi-turn still fails precisely rather than guessing. Stall handling is wired into the runtime: read-only preflight checks before dispatch, durable hash-only checkpoints for keyed/agent turns, pause/resume across a human-solved challenge or re-login, and explicit-only provider switching — never an automatic retry, failover or model substitution. Arena mode evidence is limited to what was observed: Mode Chat/Agent and modalities Text/Code/Auto/Image/Web Search/Video. Battle and Max modes are **not** in the evidence, and `MaxRouter` is a model label, not a mode.
 
 **OpenCode 2.6.4 real-host proof (fixture model, not a live website):** on 2026-12-19 the adapter was exercised in a real OpenCode 2.6.4 install (temporary home) with a scripted site-model double: plugin load via the `./server` entrypoint, all seven providers connecting and listing models, a full `read`/`edit`/`write` tool loop executed by OpenCode in a temporary workspace, sequential multi-step calls, error tool results, malformed/parallel marker refusals, a 60 KB write, Persian/Unicode content, two agents with separate conversation scopes, and stall-error continuation in the same session across a host restart. That proves the host contract only; an installed OpenCode session reading/editing a file through a real Duck.ai or Gemma model is still not accepted, and all `liveChatVerified` flags remain false.
 
-**Wired agent mechanisms (fixture/synthetic evidence, not live acceptance):** scoped model identity v2 is in discovery — models are emitted as `ui2-…` IDs binding site/mode/modality/provider/exact UI value, router labels such as Arena's `MaxRouter` are listed but flagged `kind: "router"` (never a named backend model), and a stored legacy `ui-…` ID migrates only through a unique live catalogue match, otherwise it fails closed with no substitution. The tiered model-test protocol (L0 Listed → L1 Selectable → L2 Answers → L3 Continues → L4 Tool marker → L5 Coding loop, fresh-nonce evidence, no tier skipping) is wired through the harness/MCP `maxrouter_model_test`: the default run is dispatch-free (`upTo` L1), L2+ explicitly opts into probe turns, claims expire and live in memory unless the host persists them, and L5 stays blocked/unproven unless the host supplies its own coding-loop probe — it is never faked. Advertised `tool_call` follows only a validated, unexpired L4+ claim for that exact identity; untested, L3-or-below, expired or forged/inconsistent flags read as untested with `tool_call: false`. Long-session compaction rollover is wired in the runtime but only on explicit host request (`compaction_summary` + `compaction_explicit: true`; no summary is invented, otherwise the bounds refusal stands), and oversized tool results are delivered by ordered chunk parts with exact acknowledgements or an explicit verified spill descriptor (never silent truncation). Host reachability is narrower than the runtime mechanism, and reaudit **R6 (chunk-ack/spill host wiring) and R7 (compaction host wiring) remain open** on exactly that point: chunk-ack delivery itself is automatic inside the runtime on every tool-continuation path that reaches it (provider/OpenCode primary, harness/MCP chat with tools, DSH adapter), but a spill descriptor (`spill` / `spill_summary` / `spill_read_tool`, or a tool-message `spill`) and the compaction fields only reach the runtime when a host puts them in the provider primary request body (passed through whole) or, for message-level `spill` only, in a direct harness tool message — standard Magpie/OpenCode generates none of these fields, OpenCode's auxiliary compaction request fails closed instead of becoming a website turn, and the harness top-level allowlist, the MCP `maxrouter_chat` schema and the DSH adapter expose no spill/compaction fields at all (DSH core's spill locator text and a DSH summary in presented history pass through as ordinary message text, not as a verified descriptor or a rollover). Beyond chunking bounds on those hosts the result still fails pre-dispatch with `BROWSER_TOOL_RESULT_SPILL_REQUIRED`, and an over-bound history still gets the bounds refusal. Agent loop/prose/marker-drift/deep-schema guards observe tool turns and **fail closed**: a guard exception, malformed decision or unprovable schema keyword (`$ref`, `format`, …) refuses with a precise code (`BROWSER_AGENT_GUARD_INVALID_INPUT` / `BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED`) instead of handing the call to the host. Stall/checkpoint/preflight handling is likewise wired (above). Honest limits: identity proves only the observed UI row in its scope, not the backend model or account; chunk parts are real website turns that enter the site's history/quota; guards are heuristic, run only when tools are enabled, and keep in-memory state a restart loses; none of this promotes any site — five maps still fail closed and all `liveChatVerified` flags remain false.
+**Wired agent mechanisms (fixture/synthetic evidence, not live acceptance):** scoped model identity v2 is in discovery — models are emitted as `ui2-…` IDs binding site/mode/modality/provider/exact UI value, router labels such as Arena's `MaxRouter` are listed but flagged `kind: "router"` (never a named backend model), and a stored legacy `ui-…` ID migrates only through a unique live catalogue match, otherwise it fails closed with no substitution. The tiered model-test protocol (L0 Listed → L1 Selectable → L2 Answers → L3 Continues → L4 Tool marker → L5 Coding loop, fresh-nonce evidence, no tier skipping) is wired through the harness/MCP `maxrouter_model_test`: the default run is dispatch-free (`upTo` L1), L2+ explicitly opts into probe turns, claims expire and live in memory unless the host persists them, and L5 stays blocked/unproven unless the host supplies its own coding-loop probe — it is never faked. Advertised `tool_call` follows only a validated, unexpired L4+ claim for that exact identity; untested, L3-or-below, expired or forged/inconsistent flags read as untested with `tool_call: false`. Long-session compaction rollover is wired in the runtime but only on explicit host request (`compaction_summary` + `compaction_explicit: true`; no summary is invented, otherwise the bounds refusal stands), and oversized tool results are delivered by ordered chunk parts with exact acknowledgements or an explicit verified spill descriptor (never silent truncation). Host reachability is narrower than the runtime mechanism, and reaudit **R6 (chunk-ack/spill host wiring) and R7 (compaction host wiring) remain open** on exactly that point: chunk-ack delivery itself is automatic inside the runtime on every tool-continuation path that reaches it (provider/OpenCode primary, harness/MCP chat with tools, DSH adapter), but a spill descriptor (`spill` / `spill_summary` / `spill_read_tool`, or a tool-message `spill`) and the compaction fields only reach the runtime when a host puts them in the provider primary request body (passed through whole) or, for message-level `spill` only, in a direct harness tool message — standard Magpie/OpenCode generates none of these fields, OpenCode's auxiliary compaction request fails closed instead of becoming a website turn, and the harness top-level allowlist, the MCP `maxrouter_chat` schema and the DSH adapter expose no spill/compaction fields at all (DSH core's spill locator text and a DSH summary in presented history pass through as ordinary message text, not as a verified descriptor or a rollover). Beyond chunking bounds on those hosts the result still fails pre-dispatch with `BROWSER_TOOL_RESULT_SPILL_REQUIRED`, and an over-bound history still gets the bounds refusal. Agent loop/prose/marker-drift/deep-schema guards observe tool turns and **fail closed**: a guard exception, malformed decision or unprovable schema keyword (`$ref`, `format`, …) refuses with a precise code (`BROWSER_AGENT_GUARD_INVALID_INPUT` / `BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED`) instead of handing the call to the host. Stall/checkpoint/preflight handling is likewise wired (above). Honest limits: identity proves only the observed UI row in its scope, not the backend model or account; chunk parts are real website turns that enter the site's history/quota; guards are heuristic, run only when tools are enabled, and keep in-memory state a restart loses; none of this promotes any site — five maps still fail closed, Arena remains candidate-only, and all `liveChatVerified` flags remain false.
 
-**MCP companion mode:** connect the local MCP server for `maxrouter_sites`, `maxrouter_models`, `maxrouter_chat`, `maxrouter_close_conversation`, `maxrouter_model_test` and `maxrouter_status` (the `multiverse_*` aliases remain registered). It exposes site answers as tools to a separate primary model. The official DSH MCP-client setup remains in [the DSH guide](docs/INSTALL-DEEPSEEK-HARNESS.md#mcp-companion-mode).
+**MCP companion mode:** connect the local MCP server for `maxrouter_sites`, `maxrouter_models`, `maxrouter_chat`, `maxrouter_close_conversation`, `maxrouter_model_test` and `maxrouter_status` (the `multiverse_*` aliases remain registered). It exposes site answers as tools to a separate primary model: text advice by default, or a host-executed read/search/edit/shell loop when the primary explicitly passes its tool schemas to `maxrouter_chat` (the server itself executes no local tool and refuses unlisted/malformed returned calls). The official DSH MCP-client setup remains in [the DSH guide](docs/INSTALL-DEEPSEEK-HARNESS.md#mcp-companion-mode).
 
 ## Connect a site
 
@@ -197,16 +209,28 @@ Each site has exactly two connection methods:
 Never paste a cookie or token into a chat, an issue, or a commit. The masked
 prompt inside the plugin is the only place a cookie belongs.
 
-A site can hold several accounts, each with its own isolated profile,
-label, models and readiness; your existing connection becomes
-**Account 1** in place, keeping its route and sign-in. Doctor/status
-name the account label and the exact next step per account, and never
+A site can hold up to five accounts, each with its own isolated
+profile, label, models and readiness; your existing connection
+becomes **Account 1** in place, keeping its route and sign-in.
+Manage accounts from the CLI (`maxrouter accounts add gemma
+--label Work`, `maxrouter accounts list`, `rename`, `enable`,
+`disable`, `set-active`, `remove --confirm --keep-profile|
+--delete-profile`) or MCP (`maxrouter_accounts`), then connect the
+named account with `maxrouter connect <site> --account <slot>`
+(`--google` for manual Google where offered, `--cookies` for an
+own-site cookie file) or from its own host entry
+(`MaxRouter · <Site> · <Label>` in Magpie, OpenCode 2.x and
+DeepSeek Harness; restart the host after adding so the entry
+appears). Both connect
+methods run on that account's isolated profile only, and another
+account's credential never serves its entry. Doctor/status name
+the account label and the exact next step per account, and never
 show an email address or cookie value. See
-[docs/ACCOUNTS.md](docs/ACCOUNTS.md) for add/remove/rename/enable/
-disable and the host/MCP naming design. The account registry and
-doctor/status projection are implemented and tested; wiring account
-selection into every host surface is still integration work, so a host
-that does not yet show the account actions still uses Account 1 only.
+[docs/ACCOUNTS.md](docs/ACCOUNTS.md). Magpie/OpenCode 1.x gets
+the same per-account entries through predeclared slot exports
+(eight sites x slots 2–5): absent or disabled slots register
+nothing, present slots bind that account; restart Magpie after
+adding an account.
 Likewise the one-browser/one-window-per-site model in
 [docs/ONE-BROWSER.md](docs/ONE-BROWSER.md) is implemented and tested,
 and runtime context acquisition is planner-gated (one open profile
@@ -268,9 +292,15 @@ present, and a persistent challenge fails precisely instead of stalling.
 ## Configuration
 
 Optional `~/.config/maxrouter/browser.json` (or
-`MAXROUTER_CONFIG_DIR`). Only the seven fixed site IDs are allowed; options
+`MAXROUTER_CONFIG_DIR`). Only the eight fixed site IDs are allowed; options
 are restricted to `selectors`, `channel`, `executablePath`, `timeoutMs`,
-`maxConversations` and `conversationIdleMs`. There is no configurable upstream
+`turnTimeoutMs`, `maxConversations`, `conversationIdleMs`, `captchaWaitMs`, `toolOptIns`
+and (Arena only) `catalogueScope` — exactly
+`{"mode":"Chat","modality":"Text"}` or `{"mode":"Chat","modality":"Code"}`;
+any other site or shape fails closed, and scope alone never enables
+Arena chat: with no custom selector map it only narrows the candidate
+driver to one modality (structural validation still decides), and with
+a custom map that map must still be complete. There is no configurable upstream
 URL, key, headers, proxy or solver. Config trust is enforced at read time
 for both the current and legacy `browser.json`: a symlinked file/directory,
 another owner's file, or a world-writable file/directory is refused with
@@ -281,6 +311,31 @@ instead of run. On Windows, ACLs are not verified (symlinks still are), so
 keep the config owner-only yourself. See
 [examples/browser.json](examples/browser.json) and
 [docs/BROWSER-MAPPING.md](docs/BROWSER-MAPPING.md).
+
+**Turn deadline and buffered streaming.** One host turn has one total
+active budget: `turnTimeoutMs` (default: `timeoutMs`, 120 s) covers
+queueing, preparation, catalogue/model selection and every internal
+repair/chunk send together — each send gets only the remaining time,
+never a fresh budget. A visible human CAPTCHA pause is credited on
+top, up to `captchaWaitMs` (default 300 s) **in total per turn**:
+flapping, a second pause, or a repair send hitting a new challenge
+draws from the same pool and cannot extend the deadline indefinitely.
+Queue waits (profile serial queue, probe lane, conversation claim,
+dispatch gate) are time-capped; expired queued work is removed and
+never dispatches later (`BROWSER_QUEUE_TIMEOUT`). Deadline expiry
+before dispatch (queue, preparation, repair/chunk gate) is a precise
+`BROWSER_HOST_TURN_TIMEOUT` and nothing was sent; expiry during
+generation observation is the precise `BROWSER_RESPONSE_TIMEOUT`
+stall diagnostic (shape, diagnosis, counts), with the expired shared
+budget noted on the same error. Either way a dispatched turn is
+uncertain, is never resent, and is reconciled from tab evidence.
+There is no token streaming: the host sees silence until the proven
+final answer arrives as one buffered
+chunk (`x-maxrouter-streaming: buffered`,
+`x-maxrouter-native-streaming: false`), and without an explicit
+terminal marker on the site a long text-silence window must hold
+before an answer may be read as final, so a burst pause is not a
+completion.
 
 ## Diagnostics
 
@@ -308,17 +363,16 @@ Arena bug report; see [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md).
 
 The plugin ships with a **bug-hunter layer** that runs in `npm test`:
 seeded invariant/fuzz batteries over every parser, validator and state
-machine, a counted matrix of **7,081 cases**, end-to-end host-path contracts
+machine, end-to-end host-path contracts
 (Magpie → provider → validation → routing → browser seam → response shape),
 and agent-coding scenarios (very large code payloads, hundreds of parameters,
-long code answers, multi-turn exactness) — **over 11,000 executed cases**,
-deterministic and fast. Intercepted-Chromium fixtures
+long code answers, multi-turn exactness), deterministic and fast.
+(Exact case/test totals change as the suite grows; run `npm test`.) Intercepted-Chromium fixtures
 (`npm run test:browser`) prove the browser layer against synthetic site UIs,
 including async New Chat transitions, stalls, mid-sequence tab closure, model
 drift and CAPTCHA pause/resume. Fixture evidence is never presented as live
-acceptance. Known lane count from the 2026-12-19 round: the suite grew from
-466 to 531 passing tests with 3 skipped at the lane-2B checkpoint.
-**Final counts (2026-12-20, post-0.2 integration):** build and typecheck pass; `npm test`: **1348 passed, 3 skipped, 0 failed** (1351 tests, 92044 expects, 92 files); `npm pack --dry-run` listed 91 files for the v0.2 tarball (attached to the release as `maxrouter-0.2.tgz`); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
+acceptance.
+**Historical counts (2026-12-20, v0.2 integration checkpoint — superseded, not current totals):** at that checkpoint build/typecheck passed and `npm test` reported 1348 passed, 3 skipped, 0 failed; doctor reported 2/7 ready. The suite has grown since; do not quote these as current counts — run `npm test` for the present total.
 Acceptance scripts: `npm run acceptance:opencode`
 (`scripts/opencode-acceptance.mjs`, real installed OpenCode against a
 scripted site-model double in a throwaway package copy — host contract only,
@@ -356,7 +410,8 @@ Live status per site is recorded honestly in
 - [Multiple accounts per site](docs/ACCOUNTS.md)
 - [One browser, one window per site](docs/ONE-BROWSER.md)
 - [Testing and the bug-hunter layer](docs/TESTING.md)
-- [Seven-site completion audit](docs/SEVEN-SITE-COMPLETION-AUDIT.md)
+- [Seven-site completion audit](docs/SEVEN-SITE-COMPLETION-AUDIT.md) (historical, pre-DeepSeek)
+- [DeepSeek Chat: toggle modes, login wall, Terms/quota/privacy risk, owner sign-in step](docs/DEEPSEEK-CHAT.md)
 - [Security policy](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## License

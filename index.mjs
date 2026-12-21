@@ -1,16 +1,20 @@
-import { defineBrowserProvider, testedFlagsOf } from "./src/browser/provider.mjs"
-import { SITES } from "./src/browser/sites.mjs"
+import { defineBrowserProvider, testedFlagsOf, capToolClaimFlags } from "./src/browser/provider.mjs"
+import { SITES, siteById, selectorMap, requireSiteChatMapping } from "./src/browser/sites.mjs"
+import { optionsForSite } from "./src/browser/config.mjs"
 import { buildInfo, banner } from "./src/core/version.mjs"
 import {
-  classifyModelId, createModelIdentity, matchesLegacyModelId
+  classifyModelId, createModelIdentity, matchesLegacyModelId,
+  arenaToolClaimEligible
 } from "./src/browser/model-identity.mjs"
 import { activeToolOptIn, TOOL_OPT_IN_SUFFIX } from "./src/browser/model-tests.mjs"
 import { hostProviderEntries, parseProviderRoute } from "./src/browser/host-accounts.mjs"
-import { profileIdForAccount } from "./src/browser/accounts.mjs"
+import {
+  profileIdForAccount, listAccounts, AccountRegistryStore
+} from "./src/browser/accounts.mjs"
 import { createAccountModelIdentity, parseAccountModelId } from "./src/browser/account-routing.mjs"
 
-// Closed allowlist (AGENTS.md): exactly these seven site providers.
-const SITE_IDS = ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena"]
+// Closed allowlist (AGENTS.md): exactly these eight site providers.
+const SITE_IDS = ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
 const record = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {})
 
 // ---- capability honesty + scoped identity projection -------------------
@@ -87,13 +91,18 @@ const stripCapabilitySuffix = (name) => {
 // the level label: a model that failed the marker is labelled failed,
 // never proven. L0/L1 proof is not a tool/answer claim, so it still
 // reads "untested" here, matching the provider's tool_call rule.
-function capabilityOf(entry, id, now = Date.now()) {
-  const tested = testedFlagsOf(entry, now)
+function capabilityOf(entry, id, now = Date.now(), scope = null) {
+  // Arena: only a named Chat+Text/Code identity may carry a tool
+  // claim (see arenaToolClaimEligible); other sections/router labels
+  // are capped below L4 and an opt-in there enables nothing.
+  const toolEligible = !scope || scope.site !== "arena"
+    || arenaToolClaimEligible(scope)
+  const tested = capToolClaimFlags(testedFlagsOf(entry, now), toolEligible)
   const proven = entry.tool_call === true && tested.toolCallClaim === true
   // The opt-in record must re-validate here and name this exact
   // advertised identity; the provider having set tool_call is not
   // enough on its own, and neither is the record alone.
-  const optIn = !proven && tested.failed !== true && entry.tool_call === true
+  const optIn = toolEligible && !proven && tested.failed !== true && entry.tool_call === true
     ? activeToolOptIn(entry.toolOptIn ? [entry.toolOptIn] : [], id, now)
     : null
   const tools = proven || optIn !== null
@@ -127,7 +136,7 @@ function scopeOf(entry, providerID, baseName) {
     && (typeof accountId !== "string"
       || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(accountId)))
     return null
-  // A generic (non-seven) host record makes no scoped-identity claim;
+  // A generic (non-eight) host record makes no scoped-identity claim;
   // its unrelated fields are not scope evidence to validate against.
   if (!SITE_IDS.includes(site)) return undefined
   const value = scope.value ?? scope.uiValue ?? entry.value ?? entry.uiValue
@@ -149,10 +158,10 @@ function scopeOf(entry, providerID, baseName) {
 }
 
 // Resolve one record to its advertised id: { id, migrated } or null to
-// fail closed. For the seven sites only scoped ui2- ids are listed; a
+// fail closed. For the eight sites only scoped ui2- ids are listed; a
 // legacy ui- id (as the record id, the list key, or `legacyId`)
 // migrates once when the scope verifies against its hash. A scoped id
-// carrying a scope must recompute exactly. Non-seven provider ids keep
+// carrying a scope must recompute exactly. Non-eight provider ids keep
 // the generic host-double behaviour (no scoped-identity claim made).
 function advertisedId(entry, key, providerID, baseName, expectedAccountId = null) {
   const rawId = typeof entry.id === "string" && entry.id ? entry.id : key
@@ -190,7 +199,7 @@ function advertisedId(entry, key, providerID, baseName, expectedAccountId = null
   // selection (migration/diagnostic data only).
   if (accountRoute) return null
   if (kind === "scoped-v2") {
-    // A scoped id on one of the seven sites must carry a scope that
+    // A scoped id on one of the eight sites must carry a scope that
     // recomputes to it; a bare ui2- hash is unverifiable and is never
     // advertised as-is. Generic host doubles make no scoped claim.
     if (SITE_IDS.includes(providerID) && !scope) return null
@@ -247,7 +256,7 @@ export function projectModelRecords(list, providerID, now = Date.now(), expected
     // tested flags are an ambiguous catalogue, not a first-wins
     // race a forged L4 row could win: the id fails closed whole.
     if (existing && existing.scoped && migrated) continue
-    const { tools, suffix, tested, optIn } = capabilityOf(entry, id, now)
+    const { tools, suffix, tested, optIn } = capabilityOf(entry, id, now, scope)
     const displayName = `${displayBase}${suffix}`
     const signature = JSON.stringify([displayName, tools, tested,
       optIn?.modelId ?? null, optIn?.expiresAt ?? null,
@@ -323,9 +332,23 @@ const sitePlugin = (siteId, binding = null) => {
   const plugin = defineBrowserProvider(siteId, binding)
   const providerID = binding
     ? (binding.slot === 1 ? `maxrouter-${siteId}` : `maxrouter-${siteId}--${binding.accountId}`)
-    : siteId
+    : siteId === "deepseek" ? "deepseek-chat" : siteId
   const wrapped = async (input, options) => {
     const hooks = await plugin(input, options)
+    // No selectable models on any host while the chat map is
+    // missing (custom selector maps that complete it pass): the
+    // Magpie/V1 face refuses precisely instead of projecting a
+    // catalogue-only picker list.
+    let mappingRequired = false
+    try {
+      requireSiteChatMapping(siteById(siteId), selectorMap(siteById(siteId),
+        optionsForSite(siteId, options ?? {}).selectors))
+    } catch { mappingRequired = true }
+    if (mappingRequired && hooks?.provider
+      && typeof hooks.provider.models === "function")
+      hooks.provider.models = async () => {
+        throw new Error("BROWSER_MAPPING_REQUIRED")
+      }
     if (hooks?.provider && typeof hooks.provider.models === "function") {
       const models = hooks.provider.models.bind(hooks.provider)
       hooks.provider.models = async (...args) =>
@@ -335,6 +358,9 @@ const sitePlugin = (siteId, binding = null) => {
       const action = hooks.auth.action.bind(hooks.auth)
       hooks.auth.action = async (...args) => {
         const result = await action(...args)
+        if (mappingRequired && result && typeof result === "object"
+          && result.models && typeof result.models === "object")
+          return { ...result, ok: false, message: "BROWSER_MAPPING_REQUIRED", models: {} }
         if (result?.ok && result.models && typeof result.models === "object")
           return { ...result, models: projectRecordsObject(result.models, providerID, binding?.accountId ?? null) }
         return result
@@ -344,17 +370,20 @@ const sitePlugin = (siteId, binding = null) => {
   }
   return Object.assign(wrapped, {
     siteId,
-    ...(binding ? { accountId: binding.accountId, providerRoute: providerID } : {})
+    ...(binding ? {
+      accountId: binding.accountId, providerRoute: providerID, slot: binding.slot
+    } : {})
   })
 }
 // One host plugin per ENABLED account in the registry
 // (docs/ACCOUNTS.md): slot 1 keeps the maxrouter-<site> route,
 // later accounts are suffixed with the account ID, and each entry
 // is bound to that account's isolated profile and ui3 identities.
-// Hosts that register these instead of the seven legacy site
-// plugins get per-account entries; the production OpenCode faces
-// still register the seven legacy entries until host account
-// connection/management is verified (see docs/ACCOUNTS.md).
+// OpenCode 2.x setup registers the slot>=2 entries beside the eight
+// legacy site entries (slot 1 keeps its shipped site-id route and
+// ui2 identities there, so existing selections keep working); DSH
+// takes per-account routes from its provider config. Magpie/V1
+// gets the same entries through predeclared slot exports below.
 export function accountSitePlugins(registry) {
   return hostProviderEntries(registry).map((entry) => sitePlugin(entry.siteId, {
     accountId: entry.accountId, label: entry.label, slot: entry.slot,
@@ -362,6 +391,78 @@ export function accountSitePlugins(registry) {
     profileId: profileIdForAccount(registry, entry.siteId, entry.accountId)
   }))
 }
+// Magpie/OpenCode 1.x per-account entries: ESM export NAMES are
+// static, but their VALUES are computed when the host calls them.
+// Eight sites x slots 2-5 are predeclared; each call reads the
+// durable account registry and, when that slot holds an enabled
+// account, returns exactly that account's bound plugin (isolated
+// profile, ui3 identities, bound authorize). An absent or disabled
+// slot returns empty hooks {} — the V1 contract treats every hook
+// as optional, so the host registers no provider, no sign-in
+// method and no fake entry for it. A corrupt/unreadable registry
+// likewise registers no slot entry (precise code on stderr) and
+// never breaks the legacy eight. Registry changes apply on host
+// restart/reload, when the host calls the exports again. Slot 1
+// keeps the legacy eight exports/routes below, unchanged.
+export function accountSlotPlugin(siteId, slot) {
+  siteById(siteId)
+  if (!Number.isInteger(slot) || slot < 2 || slot > 5)
+    throw new Error("BROWSER_ACCOUNT_INVALID: account slot export must be slot 2-5")
+  const wrapped = async (input, options = {}) => {
+    const { accountRegistry, accountRegistryStore, ...rest } = options ?? {}
+    let registry
+    try {
+      registry = accountRegistry
+        ?? await (accountRegistryStore ?? new AccountRegistryStore()).load()
+      const account = listAccounts(registry, siteId)
+        .find((entry) => entry.slot === slot) ?? null
+      if (!account || !account.enabled) return {}
+      return sitePlugin(siteId, {
+        accountId: account.id, label: account.label, slot: account.slot,
+        active: account.isActive,
+        profileId: profileIdForAccount(registry, siteId, account.id)
+      })(input, rest)
+    } catch (error) {
+      const code = /^[A-Z][A-Z0-9_]{2,63}/.exec(String(error?.message || ""))?.[0]
+        ?? "ACCOUNT_REGISTRY_UNAVAILABLE"
+      console.error(`maxrouter: ${siteId} account slot ${slot} not registered (${code}); legacy providers remain; fix the account registry and restart the host`)
+      return {}
+    }
+  }
+  return Object.assign(wrapped, { siteId, slot })
+}
+export const DuckAIAccount2Plugin = accountSlotPlugin("duckai", 2)
+export const DuckAIAccount3Plugin = accountSlotPlugin("duckai", 3)
+export const DuckAIAccount4Plugin = accountSlotPlugin("duckai", 4)
+export const DuckAIAccount5Plugin = accountSlotPlugin("duckai", 5)
+export const G4FAccount2Plugin = accountSlotPlugin("g4f", 2)
+export const G4FAccount3Plugin = accountSlotPlugin("g4f", 3)
+export const G4FAccount4Plugin = accountSlotPlugin("g4f", 4)
+export const G4FAccount5Plugin = accountSlotPlugin("g4f", 5)
+export const AskAIAccount2Plugin = accountSlotPlugin("askai", 2)
+export const AskAIAccount3Plugin = accountSlotPlugin("askai", 3)
+export const AskAIAccount4Plugin = accountSlotPlugin("askai", 4)
+export const AskAIAccount5Plugin = accountSlotPlugin("askai", 5)
+export const T3ChatAccount2Plugin = accountSlotPlugin("t3-chat", 2)
+export const T3ChatAccount3Plugin = accountSlotPlugin("t3-chat", 3)
+export const T3ChatAccount4Plugin = accountSlotPlugin("t3-chat", 4)
+export const T3ChatAccount5Plugin = accountSlotPlugin("t3-chat", 5)
+export const GemmaAccount2Plugin = accountSlotPlugin("gemma", 2)
+export const GemmaAccount3Plugin = accountSlotPlugin("gemma", 3)
+export const GemmaAccount4Plugin = accountSlotPlugin("gemma", 4)
+export const GemmaAccount5Plugin = accountSlotPlugin("gemma", 5)
+export const InfinallAccount2Plugin = accountSlotPlugin("infinall", 2)
+export const InfinallAccount3Plugin = accountSlotPlugin("infinall", 3)
+export const InfinallAccount4Plugin = accountSlotPlugin("infinall", 4)
+export const InfinallAccount5Plugin = accountSlotPlugin("infinall", 5)
+export const ArenaAccount2Plugin = accountSlotPlugin("arena", 2)
+export const ArenaAccount3Plugin = accountSlotPlugin("arena", 3)
+export const ArenaAccount4Plugin = accountSlotPlugin("arena", 4)
+export const ArenaAccount5Plugin = accountSlotPlugin("arena", 5)
+export const DeepSeekAccount2Plugin = accountSlotPlugin("deepseek", 2)
+export const DeepSeekAccount3Plugin = accountSlotPlugin("deepseek", 3)
+export const DeepSeekAccount4Plugin = accountSlotPlugin("deepseek", 4)
+export const DeepSeekAccount5Plugin = accountSlotPlugin("deepseek", 5)
 export const InfinallAuthPlugin = sitePlugin("infinall")
 export const ArenaAuthPlugin = sitePlugin("arena")
 export const G4FPlugin = sitePlugin("g4f")
@@ -369,6 +470,7 @@ export const AskAIPlugin = sitePlugin("askai")
 export const DuckAIPlugin = sitePlugin("duckai")
 export const GemmaPlugin = sitePlugin("gemma")
 export const T3ChatPlugin = sitePlugin("t3-chat")
+export const DeepSeekChatPlugin = sitePlugin("deepseek")
 
 // Browser-only surface. The pre-browser-bridge direct-HTTP/token stack
 // (transport, session codecs, SSE protocol parsers, credential vaults)

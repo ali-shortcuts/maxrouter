@@ -8,41 +8,69 @@ L0–L5 claims, and there is no automatic rotation, retry or failover
 between accounts — a turn always goes to the account you selected, or
 fails precisely.
 
-> Status: the doctor/status readiness projection, host/MCP naming and
-> the management copy in this guide are implemented
-> (`src/doctor.mjs`: `accountReadiness`, `accountsReadiness`,
-> `hostAccountNaming`, `accountManagementCopy`). The registry is now
-> wired into the MCP/harness surface (`src/browser/host-accounts.mjs`,
-> `src/browser/harness.mjs`, `src/browser/mcp.mjs`): the MCP entry
-> migrates the legacy connections map into the registry in place at
-> startup, every site-scoped tool takes the optional `account`
-> selector (omitted = the active account, resolved explicitly before
-> routing), `maxrouter_sites`/`maxrouter_status` return the
-> `accounts` list, model IDs on this surface are account-scoped
-> `ui3-…` (an unscoped `ui2-…` ID is refused as a selection), and
-> each turn/discovery runs on the selected account's isolated
-"> profile under a lease, and that lease is wired into the
-> one-browser runtime gate (a bounded profile work lease held from
-> account resolution until the call ends), so an account switch,
-> window eviction or idle close cannot close the window under
-> live work — including pre-queue catalogue/account resolution.
-> Account-bound host provider entries also
-> exist (`accountSitePlugins` in `index.mjs`: one entry per enabled
-> account, bound to that account's profile and `ui3-…` identities).
-> Still integration work, exactly: connecting a named account
-> through a host authorize flow (a bound entry's authorize refuses
-> with `BROWSER_ACCOUNT_CONNECT_UNSUPPORTED` instead of creating an
-> unregistered profile), the add/rename/disable/enable/remove
-> management actions in hosts, registering the per-account entries
-> in the production OpenCode/Magpie faces (they still register the
-> seven legacy site entries), per-account DeepSeek Harness routes,
-> live registry reload in a running host (restart picks up registry
-> changes), `needs-sign-in` state detection (a connected profile
-> whose website session expired surfaces at discovery/dispatch),
-> per-account filtering of unattributed checkpoint aggregates. Until a host
-> shows the account actions below, that host still uses Account 1
-> only. Nothing here changes any site's map or `liveChatVerified`
-> flag: five sites still fail closed without a reviewed map, on every
+> Status (v0.3): accounts 2–5 are activatable end to end on the
+> OpenCode 2.x, MCP/harness and DeepSeek Harness surfaces. The
+> registry is wired into the MCP/harness surface
+> (`src/browser/host-accounts.mjs`, `src/browser/harness.mjs`,
+> `src/browser/mcp.mjs`): the MCP entry migrates the legacy
+> connections map into the registry in place at startup, every
+> site-scoped tool takes the optional `account` selector (omitted =
+> the active account, resolved explicitly before routing),
+> `maxrouter_sites`/`maxrouter_status` return the `accounts` list,
+> model IDs on this surface are account-scoped `ui3-…` (an unscoped
+> `ui2-…` ID is refused as a selection), and each turn/discovery
+> runs on the selected account's isolated profile under a lease
+> wired into the one-browser runtime gate, so an account switch,
+> window eviction or idle close cannot close the window under live
+> work. Account-bound host provider entries exist
+> (`accountSitePlugins` in `index.mjs`): OpenCode 2.x setup
+> registers the slot>=2 entries beside the legacy eight (slot 1
+> keeps its shipped site-id route and `ui2-…` identities), and
+> DeepSeek Harness accepts per-account
+> `maxrouter-<site>--<accountId>` provider routes over the shared
+> multi-account harness. **Both authorize methods on a bound entry
+> connect that named account**: Connect website (manual sign-in,
+> including the website's own Google button where offered) and
+> Paste own-site cookies run bound to the account's registered
+> isolated profile — no fresh unregistered profile, no copying
+> from another account, a cancelled/failed connect never deletes
+> the registered profile, and the minted credential names the
+> account so another account's credential never serves the entry.
+> **Management is implemented** in the CLI (`maxrouter accounts
+> list|add|rename|enable|disable|set-active|remove`,
+> `maxrouter connect <site> --account <slot> [--google|--cookies]`)
+> and MCP (`maxrouter_accounts` / `multiverse_accounts` with
+> list/add/rename/enable/disable/set-active/remove/connect;
+> connect returns the exact CLI/host next step instead of launching
+> an interactive sign-in or accepting a cookie through MCP).
+> Adding an account on a legacy-only install migrates Account 1 in
+> place first **when the legacy connection is in the harness
+> connections map**; a sixth account is refused. Exact limitation
+> (live Magpie retest, 2026-12-21): a legacy connection held only
+> as a Magpie host credential is not visible to the CLI, so
+> `accounts add` could not migrate it and the new account took
+> slot 1 as not-connected while the legacy entry kept working with
+> its models — connect the slot explicitly or migrate via the
+> MCP/harness surface, which reads the connections map. Likewise,
+> disabling a slot takes effect in plugin entries on host restart,
+> but a host gateway may keep listing the disabled slot's cached
+> models until restart (observed: 26 listed incl. the disabled
+> slot's 10); that stale exposure is host cache, not a plugin
+> registration, and a restart clears it. Changes made through
+> the running MCP harness apply immediately; changes made by
+> another process (CLI) appear on host restart/provider reload —
+> there is no live cross-process registry reload. Magpie/OpenCode
+> 1.x gets per-account entries through 32 predeclared slot exports
+> (eight sites x slots 2–5, e.g. `GemmaAccount2Plugin`): export
+> names are static, values are computed from the registry when the
+> host calls them, an absent/disabled slot returns empty hooks so
+> no fake provider or sign-in registers, and a present slot binds
+> that account's profile, `ui3-…` identities and bound authorize.
+> Still not wired, exactly: `needs-sign-in` state detection (a connected profile whose
+> website session expired surfaces at discovery/dispatch), and
+> per-account filtering of unattributed checkpoint aggregates.
+> Nothing here changes any site's map or `liveChatVerified` flag:
+> six sites still fail closed without a reviewed map, on every
 > account. Owner tool opt-ins may name a `ui3-…` identity exactly
 > (a legacy `ui2-…` opt-in never carries across accounts, and a
 > `ui3-…` opt-in enables only that account's entry).
@@ -89,8 +117,27 @@ its real state.
 
 ## Adding an account
 
-Choose **Add account** on the site, give it a label, then connect it
-with the same two methods as any site connection:
+Add the account from the CLI or MCP, give it a label, then connect
+it with the same two methods as any site connection:
+
+```sh
+maxrouter accounts add gemma --label Work
+maxrouter accounts list gemma
+maxrouter connect gemma --account 2            # Connect website
+maxrouter connect gemma --account 2 --google   # manual Google, only if offered
+maxrouter connect gemma --account 2 --cookies  # own-site cookie JSON file
+```
+
+CLI output shows slot, label and state only — never an email,
+cookie, profile path or any UUID; CLI accounts are selected by
+slot, while hosts/MCP use the stable account ID. MCP equivalents:
+`maxrouter_accounts` with `action: "add"` / `"list"` / `"connect"`
+(connect returns the exact command/host step; it launches nothing
+and accepts no cookie). After adding, restart your host (or reload
+providers) so the new per-account entry appears; then either
+connect from the CLI above or choose the account's own entry
+(`MaxRouter · <Site> · <Label>`) in the host and use its two
+methods:
 
 1. **Connect website** — a new isolated browser profile opens. Guest
    where the site permits it; otherwise sign in yourself on the
@@ -130,6 +177,23 @@ the exact model identity **on that account**.
 
 ## Rename, disable, enable, remove
 
+```sh
+maxrouter accounts rename gemma 2 Personal
+maxrouter accounts disable gemma 2
+maxrouter accounts enable gemma 2
+maxrouter accounts set-active gemma 2
+maxrouter accounts remove gemma 2 --confirm --keep-profile
+maxrouter accounts remove gemma 2 --confirm --delete-profile
+```
+
+The same actions exist over MCP (`maxrouter_accounts` actions
+`rename`/`disable`/`enable`/`set-active`/`remove`, selecting by
+stable account ID). Removal always requires explicit confirmation
+plus an explicit keep/delete profile choice; a profile is deleted
+only with `--delete-profile` / `profileDisposition: "delete"`.
+The active account and an account with live work cannot be
+removed.
+
 - **Rename** — changes only the label shown in your host, doctor and
   status. Nothing else moves.
 - **Disable** — hides the account's models from hosts and stops
@@ -156,6 +220,10 @@ Hosts show one provider entry per enabled account:
 | Account 1 (slot 1, migrated) | `maxrouter-<site>` (legacy alias `multiverse-<site>`) | `MaxRouter · <Site> · <Label>` | omit `account` while it is active, else `account: "<accountId>"` |
 | Later accounts | `maxrouter-<site>--<accountId>` | `MaxRouter · <Site> · <Label>` | `account: "<accountId>"`, or omit while it is active |
 
+On Magpie/OpenCode 1.x the later-account entries come from the
+predeclared slot exports (`<Site>Account<2-5>Plugin`); restart
+Magpie after adding/enabling an account so it calls them again.
+
 One enabled account per site is the **active** account: initially the
 migrated Account 1. Making another account active changes only the
 default selection; disabling the active account promotes the
@@ -167,7 +235,9 @@ MCP tool names do not change per account. The same
 `maxrouter_sites` / `maxrouter_models` / `maxrouter_chat` /
 `maxrouter_status` / `maxrouter_model_test` /
 `maxrouter_close_conversation` tools (and their `multiverse_*`
-aliases) take an optional `account` argument holding the stable
+aliases) take an optional `account` argument, and
+`maxrouter_accounts` (alias `multiverse_accounts`) manages the
+accounts themselves holding the stable
 account ID; omitting it selects the active account (Account 1 until
 you change it), so existing MCP calls are unchanged. Internally the
 omitted selector is resolved to that account explicitly before any

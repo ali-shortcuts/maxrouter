@@ -1,6 +1,6 @@
 # MaxRouter — browser connections, agents and stable conversations
 
-The 0.1 patch line is experimental. These are implemented contracts, not proof that every live site works. Read [READINESS.md](READINESS.md) for the seven-site matrix.
+The 0.1 patch line is experimental. These are implemented contracts, not proof that every live site works. Read [READINESS.md](READINESS.md) for the eight-site matrix (READINESS.md is the dated seven-site snapshot; DeepSeek Chat status is in DEEPSEEK-CHAT.md).
 
 ## Two connection methods per site
 
@@ -60,7 +60,7 @@ The host stores a profile UUID/provider marker, not upstream tokens. Browser pro
 
 ## Session model discovery
 
-Discovery reads the current profile's enabled visible model options. It uses a reusable catalogue tab rather than repeatedly creating New Chat. Executable model choices are refreshed from the UI; no account-shared disk catalogue, hardcoded model names, fake limits/prices or API fallback exists.
+Discovery reads the current profile's enabled visible model options. It uses a reusable catalogue tab rather than repeatedly creating New Chat. Executable model choices are refreshed from the UI; no account-shared disk catalogue, hardcoded model names, fake limits/prices or API fallback exists. Connect/authorize discovers and caches the catalogue in memory for that exact profile: host enumeration (for example a gateway model list right after connect) serves that live discovery within its 10-minute TTL instead of depending on a second discovery seconds later, while the explicit Refresh models action and the L0 model-test probe always rediscover and surface their precise error. A discovery error recorded after caching, an expired cache, an ambiguous multi-scope cache, or a missing chat map never serves the cached list; chat still verifies the exact selection against the live picker before any submit. The cache is memory-only and per profile — a host restart rediscovers, and no catalogue is persisted to disk or shared across accounts.
 
 A picker-free map fails discovery with `BROWSER_CATALOGUE_UNAVAILABLE` instead of advertising a synthetic `current` model or confirming a connection. Native identical value/full-label duplicates may be deduplicated; conflicts fail. Checked models are preserved. Attribute-identity selection requires observable checked state; a click is not proof. Both native and custom model state are observed again after composer input, before Send. Model drift on the first turn or continuation fails without switching back or dispatching.
 

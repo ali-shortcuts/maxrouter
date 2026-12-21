@@ -183,3 +183,48 @@ reports the canonical summary plus Arena's last stage/code, never
 event contents. Privacy bounds above apply to every detail field;
 planted/corrupt lines are dropped on the next append and
 symlink/unsafe files are refused, never followed.
+
+### Exact diagnosis, Terms gate, guard refusals (hardening lane)
+
+- One error taxonomy for all eight sites: HTTP status in a code
+  (`BROWSER_HTTP_503`, `ARENA_STOP_HTTP_403`, …) classifies precisely
+  (401 login-required, 403 access-denied, 429 rate-limit, other 4xx
+  site-refused, 5xx site-error) and `detail.httpStatus` is derived
+  from the real error code — a caller-claimed status never overrides
+  it. Guest quota (`quota-login`), a first-send Terms gate
+  (`terms-required`, `detail.diagnosis=terms-gate`), challenge,
+  uncertain, model-test and guard refusals are distinct classes.
+  Terms acceptance is always the owner's visible choice; the monitor
+  only records the stop (`terms-gate` step / `terms-seen` turn step,
+  `detail.termsGate`/`termsOutcome`, `termsDialog` page count).
+- Arena route/phase: `detail.route` is a closed enum (`text`,
+  `text-direct`, `side-by-side`, `code`, … — never a raw path/query),
+  with `detail.phase` and section-switch `fromSection`/`toSection`;
+  page counts include `stop`, `termsDialog`, `modelOptions` and
+  `followUp` alongside composer/assistant/message-actions.
+- Guard refusals record coded detail only: Persian/English fake
+  completion (`detail.guard.reason=prose-action-claim`, language
+  `fa`/`en`/`mixed`, claim category) and marker drift
+  (`reason=marker-drift`, closed drift kinds). Claim/answer text has
+  no field.
+- Outcome/retry coherence is enforced in the serializer: an event
+  with an error is never `succeeded`/`started`; a dispatched turn
+  that did not succeed is always `retry.safety=unsafe` (never
+  resendable, `automaticRetry` always false); `safe` requires proof
+  nothing was dispatched and no manual step is in the way.
+- The summary carries `latestBySite` (exact latest stage/code/
+  diagnosis/HTTP/retry/route/phase per site over all retained
+  events), `byDiagnosis`/`byRetrySafety`/`byGuardReason`/`byRoute`/
+  `byPhase`, and `integrity.droppedLines`/`oversized` so a planted
+  or corrupt file reads as corrupt instead of as zero events.
+  Doctor shows the per-site latest diagnosis for all eight sites.
+- Filesystem: symlinked and hardlinked monitor files are refused,
+  appends re-verify the opened inode with `O_NOFOLLOW`, and a
+  pre-existing world-readable events file is tightened to `0600`.
+- Site gates are closed enums (`detail.gate`/`gateSignal`/
+  `gateOutcome`): AskAI trial offer, Infinall Terms/Cloudflare, G4F
+  first-visit dialog, T3 signed-in picker and T3 hCaptcha challenge
+  (`busy` → `HcaptchaRenderTimeoutError` / Failed toast, `ans=0`,
+  dispatched turn `retry.safety=unsafe` — no reply, no resend).
+  Gate content (trial/terms text, emails, challenge payloads) has
+  no field; a gate is a human stop, never bypassed or automated.

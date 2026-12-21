@@ -4,7 +4,7 @@ Review date: 2026-12-09. Public pages and website DOM are untrusted evidence, no
 
 ## Per-site summary
 
-The authoritative current matrix is [READINESS.md](READINESS.md). Duck.ai and Gemma pass the offline structural map check; G4F, AskAI, T3, Infinall and Arena remain mapping-incomplete. Only the explicitly recorded Gemma guest runtime flow completed two turns. Duck.ai's one-turn assistant DOM review is narrower than full runtime/continuation acceptance. No seven-site readiness claim is made.
+The authoritative current matrix is [READINESS.md](READINESS.md). Duck.ai and Gemma pass the offline structural map check; G4F, AskAI, T3, Infinall and Arena remain mapping-incomplete. Only the explicitly recorded Gemma guest runtime flow completed two turns. Duck.ai's one-turn assistant DOM review is narrower than full runtime/continuation acceptance. No eight-site readiness claim is made (DeepSeek Chat is a candidate eighth site, unregistered and blocked).
 
 ## Chronological browser record
 

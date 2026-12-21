@@ -4,7 +4,156 @@ All notable changes to this project are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3] - 2026-12-20
+## [0.3] - 2026-12-20 (unreleased, in development; latest release is 0.2)
+
+- Eight-site acceptance matrix over the eight registered
+  providers (DeepSeek Chat eighth: login-gated structural
+  toggle-mode driver, four DeepThink/Search modes signed-in, zero
+  signed-out; never eight live-verified integrations). A bounded seeded
+  fixture/simulator matrix now runs in the default tests over
+  every host-visible model/mode row — including Arena Text/Code,
+  explicit Max Router/Auto/Web Search, @SideBySide, gated
+  Agent/Image/Video and the four DeepSeek DeepThink/Search toggle
+  combinations — with randomized order/timing and fault injection
+  (slow, burst, partial, quota, challenge, drift, duplicate,
+  ambiguous, restart, account-switch, one-window, tool-errors,
+  fake-completion). The per-model pass/fail-closed/blocked report
+  is `docs/ACCEPTANCE-MATRIX.md` with `liveProof: false`; simulator
+  evidence promotes no site, model or L-tier. Version stays
+  two-number 0.3 everywhere user-visible. Live Magpie retest
+  (2026-12-21) resolved the Gemma count: 10 selectable models
+  (helper = refresh = gateway; Duck.ai 6, 16 total); gateway
+  `tool_call:true` on untested models is Magpie host defaulting —
+  the plugin explicitly reports false/untested. Arena connect in
+  that test environment hit a Cloudflare navigation failure and
+  stayed fail-closed with zero dispatch.
+
+- Host enumeration/tool-claim honesty: model enumeration right
+  after connect serves that profile's authorize-time live
+  discovery within its 10-minute in-memory TTL instead of
+  depending on a second discovery (which could render a proven
+  catalogue as a gateway list of zero); explicit Refresh models
+  and the L0 model-test probe always rediscover, and a later
+  discovery error, expired/ambiguous cache or missing chat map
+  never serves the cached list. Every host projection now carries
+  explicit `tool_call: false` for untested models (harness/MCP
+  rows and capabilities included; true only on validated L4+
+  proof or a labelled live owner opt-in), and DSH treats an
+  explicit `tool_call: false` as outranking contradictory
+  flag/opt-in claims. The OpenCode acceptance script now expects
+  exactly the two mapped sites to list/run and the five
+  mapping-required sites to list zero models and dispatch zero
+  turns, instead of demanding fake models from all seven.
+
+- Accounts 2–5 activation: both authorize methods on an
+  account-bound host entry now connect the named account on its
+  registered isolated profile (Connect website with manual
+  sign-in/Google where offered, and Paste own-site cookies; no
+  fresh unregistered profile, no copying between accounts, a
+  cancelled/failed connect never deletes the registered profile,
+  and the minted credential names the account so another
+  account's credential never serves the entry; the legacy
+  Account 1 credential form still serves its own bound entry).
+  Account management ships in the CLI (`maxrouter accounts
+  list|add|rename|enable|disable|set-active|remove`,
+  `maxrouter connect <site> --account <slot> [--google|--cookies]`;
+  legacy-only installs migrate Account 1 in place on add, the
+  sixth account is refused, removal needs explicit confirmation
+  plus a keep/delete profile choice, and CLI output shows no
+  email, cookie, profile path or UUID) and in MCP
+  (`maxrouter_accounts` / `multiverse_accounts`:
+  list/add/rename/enable/disable/set-active/remove/connect, strict
+  per-action schema; connect returns the exact CLI/host next step
+  instead of launching an interactive sign-in or accepting a
+  cookie through MCP). Newly added accounts appear in the running
+  MCP harness immediately and in OpenCode 2.x / DeepSeek Harness
+  on host restart/provider reload. Magpie/OpenCode 1.x registers
+  per-account entries through 28 predeclared slot exports (seven
+  sites x slots 2–5; absent/disabled slots return empty hooks and
+  register no fake provider or sign-in, present slots bind the
+  account profile/ui3 identities/bound authorize). Five sites
+  still fail
+  closed without a reviewed map, on every account.
+
+- DeepSeek Chat added as the eighth site (owner decision
+  2026-12-21): registered in Magpie/OpenCode, OpenCode 2.x,
+  DeepSeek Harness (`maxrouter-deepseek`, no legacy alias) and MCP
+  with connect-website + own-site-cookie methods, accounts 1–5 and
+  one-window isolation. Public inspection found a login wall
+  (`/sign_in`, Log in with Google / Login with Apple, no guest
+  chat); Observe detects it structurally and the bug monitor
+  records the `deepseek-login` gate. Signed-in cloud evidence
+  (2026-12-21, website reply + follow-up proven) shows no model
+  selector: the structural driver lists four DeepThink/Search
+  toggle-combination modes only on the signed-in plugin-profile
+  surface and fails closed signed-out/ambiguous; plugin live proof
+  is pending owner manual sign-in. Terms/quota/China
+  data-storage risk is documented in docs/DEEPSEEK-CHAT.md; free
+  chat is never described as unlimited.
+
+- Arena production wiring (round 3): `ArenaSectionSwitcher` and the
+  lifecycle evaluator are wired into the runtime/provider dispatch
+  path fail-closed. Production installs the switcher with an absent
+  driver and no lifecycle reader, so switch/guard/lifecycle refuse
+  exact `BROWSER_MAPPING_REQUIRED` with no guessed selectors and no
+  dispatch; a landed switch is guard-re-verified and only an
+  observed empty/not-dispatched lifecycle may proceed, with Terms
+  as `ARENA_TERMS_HUMAN_CHOICE_REQUIRED` (human choice only).
+  Fixture-driver tests prove switch/guard/Terms/lifecycle
+  integration offline; Arena chat remains unmapped/fail-closed.
+
+- Arena round-3 full audit: a `kind: "named"` claim no longer
+  overrides a router label in the same catalogue record — Arena
+  tool-claim eligibility (and its DeepSeek Harness mirror, which
+  also judged exact `Auto` / `-max` display names only via the UI
+  value) now fails closed for `Max Router` / `Auto` / `-max`
+  labels however the kind field reads, matching
+  `createModelIdentity`. The locator-proposal gate judges CSS
+  escapes decoded, so an escaped opaque attribute, positional
+  pseudo-class or credential-shaped name cannot slip a rejected
+  selector shape past it. Arena chat remains fail-closed without
+  a reviewed signed-in map.
+
+- Arena security round 2: restored section-switch snapshots are
+  untrusted (unkeyed integrity), so resume requires explicit owner
+  re-authorization in the live call before it may click, announce
+  or become dispatch-eligible, and snapshot-carried explicit-choice
+  claims authorize nothing after restore. Arena identity scope,
+  switch checkpoint (snapshot v3) and routing conversation/
+  checkpoint scope now bind an opaque hashed account/profile
+  fingerprint; unknown or changed account identity fails closed
+  and raw account identifiers are never accepted or stored. Arena
+  chat remains fail-closed without a reviewed signed-in map.
+
+- Arena multi-account hardening: fixture proof for five Arena
+  accounts in one window (isolated profiles, no session copying,
+  switch blocked by live work/challenge/queue/sign-in, challenge
+  checkpoints resumable only on their own account and never
+  capacity-evicted, per-account Chat/Text vs Chat/Code identities,
+  idle eviction skipping a live-challenge Arena window and never
+  closing an unmanaged sign-in popup). Managed tab opens now hold
+  a synchronous reservation across the asynchronous open, so
+  concurrent conversation/catalogue opens cannot overshoot the
+  hard tab cap. Arena chat remains fail-closed without a reviewed
+  signed-in map.
+
+- Arena picker completeness: the reviewed `pickerSearchFact`
+  (`present-empty-is-complete`) now actually plumbs through
+  config/selector-map merging into discovery (it was previously
+  rejected by the selector allowlist, so no production map could
+  carry it); it binds to one exact custom picker and is dropped
+  when the picker identity changes. Filter chips inside a picker
+  (Arena Text/Code/Image/Search) scope discovery like a prefilled
+  search: only a single provably active All/scope-modality chip
+  lists, everything else fails `BROWSER_CATALOGUE_INCOMPLETE` with
+  no partial list. Exact spaced `Max Router` is canonical;
+  `Max Router` beside `MaxRouter`, duplicate Arena visible names,
+  bidi-spoofed labels and invisible (opacity/visibility/display/
+  pointer-events/zero-rect) rows fail closed or are excluded. The
+  Arena inspector records picker search presence/prefilled state,
+  filter labels/active chip and identity attribute names with row
+  counts only (never search text or attribute values); a filtered
+  capture stays partial. Arena remains unmapped/fail-closed.
 
 - Duck.ai stall diagnosis: the live guest turn (GPT-6 Luna, Fast
   mode) dispatched in under a second, then held heading=1 ans=0

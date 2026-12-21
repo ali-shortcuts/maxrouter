@@ -9,11 +9,17 @@ in [../AGENTS.md](../AGENTS.md) governs every step below.
 
 ## Current status — this runbook changes nothing by itself
 
-- Arena has **no reviewed chat map** and no completed plugin reply.
-  `liveChatVerified` for Arena stays **`false`**, and Arena chat fails
-  closed (for example `BROWSER_MAPPING_REQUIRED`) until a reviewed map and
-  the evidence below exist. Writing or following the capture phase of this
-  runbook does not promote Arena.
+- Arena has a **candidate structural driver** (Chat+Text and Chat+Code
+  only) built from the signed-in evidence below: role/accessible-name/
+  text-anchored locators, no guessed CSS/IDs, no internal API/cookie/
+  token. It is enabled only when every locator validates uniquely on
+  the current signed-in page; ambiguity, drift, Terms or challenge
+  fail closed with zero dispatch, and an uncertain turn is recorded
+  and never resent. Web Search/Image/Video/Auto and the `Max Router`
+  label are explicit-owner-choice only; Side-by-Side `@` attribution
+  is never merged. `liveChatVerified` for Arena stays **`false`**:
+  live plugin proof is pending the owner's sign-in in the isolated
+  plugin browser, and fixture passes prove decision logic only.
 - Signed-in structural evidence was obtained 2026-12-20 in Muse's cloud
   browser (separate from the plugin profile, not the owner machine):
   Mode Chat/Agent; Modality Auto/Text/Code/Web Search/Image/Video;
@@ -28,6 +34,17 @@ in [../AGENTS.md](../AGENTS.md) governs every step below.
   owner-machine inspector capture below supplies roles, attributes and
   counts. Terms acceptance is always the owner's visible choice, never
   automated.
+- The lifecycle decision rules over that shape are coded in
+  `src/browser/arena-lifecycle.mjs` (pure counts/flags, fixture-proven,
+  still no selectors and no dispatch): the Terms dialog is the coded
+  stop state `ARENA_TERMS_HUMAN_CHOICE_REQUIRED` checkpointed as
+  `paused-terms`; generating requires `Generating...` plus a visible
+  enabled Stop; done requires exactly one new assistant element plus
+  Like/Dislike/Copy and the Ask-followup composer (the same rule counts
+  follow-up turns); error/challenge/checkpoint resume reconciles from
+  evidence and never resends. Bug-monitor phases are `terms-gate-seen`,
+  `busy-seen`, `completion`, `follow-up-ready`, `turn-error`,
+  `challenge-seen` and `checkpoint-resume`.
 - Earlier recorded evidence also includes anonymous public-UI menu
   snapshots on 2026-12-19: Mode **Chat** and **Agent**; modalities **Text, Code, Auto,
   Image, Web Search and Video**; 22 visible model labels on Text Direct and
@@ -160,13 +177,45 @@ establish access or generation support.
 5. Press Enter in the terminal to capture. The inspector emits only
    visible menu labels and simple option states (enabled/disabled/
    selected), redacting raw `data-model-id`/`data-value` attributes.
+   It also records menu container/option roles, attribute-presence
+   counts (never values), picker filter labels (`Text`/`Code`/
+   `Image`/`Search` — exact `Search` is a filter, never the
+   `Web Search` modality), exact-vocabulary trigger captures
+   (Mode/Modality/Model/Stop/Ask followup), capture phase and route
+   scope. If a Terms dialog appears, type `terms`: that is a coded
+   stop (`ARENA_STOP_TERMS_GATE`); Terms acceptance is your visible
+   choice only and is never automated, clicked through or resent
+   around. For Side-by-Side, record the ordered `@` mentions (up to
+   2 models); one mention is not a comparison and per-mention
+   attribution/vote requirement remain unproven until captured.
+   Discovery covers dialog/alertdialog/listbox/menu/tree/grid/
+   radiogroup/tablist containers and option/menuitem/radio/tab/
+   treeitem rows; a unified picker (search field + Text/Code/Image/
+   Search filter chips + model rows in one container) is captured as
+   one model picker with `hasSearch` and its filters, never as a
+   Modality menu. Each capture also records popup triggers (label
+   only when Mode/Modality/Model vocabulary, popup/expanded state),
+   attribute *presence* and state semantics (aria-selected/checked/
+   pressed, data-state enum — never attribute values or ids), the
+   route template (conversation ids replaced) and the lifecycle
+   phase (terms-gate / generating / menu-open / completed / idle)
+   from exact labels such as `Generating...`/Stop and
+   Like/Dislike/Copy. A Terms dialog is recorded as a human gate
+   only; the inspector never accepts it. Every inspector stage is
+   recorded in `maxrouter-bugs.jsonl` with route template, phase,
+   bounded counts and `dispatchCount: 0`.
 6. Declare the auth state in the terminal: `signed-in` only if you
    actually signed in manually in this isolated browser (owner-declared;
    the inspector never reads credentials or account identity), or
    `guest` for an anonymous capture. `ownerMappingReady` in the summary
    is true only for a complete Text/Code/Side-by-Side capture with
-   signed-in declared and no stop code; anonymous captures are
-   catalogue evidence only.
+   signed-in declared, no stop code, AND complete
+   trigger/attribute/phase/scope evidence (`scopeEvidence.complete`:
+   view, route path, selected Mode/Modality, picker filter and auth
+   must agree per surface; the legacy `/text/direct` alias never
+   proves `/text` scope). Menu completeness alone is not mapping
+   readiness; anonymous captures are catalogue evidence only. Even
+   then, dispatch stays fail-closed until a reviewed map change.
 7. After all three surfaces, enter `summary` for the latest-per-surface
    inventory and deduplicated label index. Review the JSON before sharing
    it (see "Evidence to send"). Do not merge captures from different
@@ -223,7 +272,18 @@ establish access or generation support.
      trigger or two), trigger label/accessible name, option count, and
      per-option visible label with enabled/disabled and checked/selected
      state; whether the menu closes and reopens with the same labels and
-     selection;
+     selection. The inspector also records picker search presence and
+     whether it is prefilled (never the search text), filter chip labels
+     and the active chip, and identity attribute NAMES with row counts
+     (never attribute values or backend IDs) so `modelIdAttribute` can be
+     pinned from the capture. Capture with the search empty and the
+     filter on All or this surface's modality: a prefilled search or a
+     mismatched/unknown active filter is a filtered subset and the
+     surface stays partial (`ARENA_SURFACE_PARTIAL_FILTERED_MODEL_MENU`),
+     never a complete catalogue. Duplicate labels in any visual
+     spelling (including `Max Router` beside `MaxRouter`) stay
+     ambiguous; the exact spaced `Max Router` is a router label, never
+     a named backend model;
    - Mode and Modality menus: exact visible choices and which is selected.
 4. Assistant/completion structure may only be observed from an
    **already-completed non-sensitive reply** if one exists on that exact
@@ -268,8 +328,44 @@ evidence, so those turns fail closed
 (`BROWSER_ARENA_SECTION_UNMAPPED`) with no guessed selectors and no
 announcement; Auto/MaxRouter remain explicit-owner-choice only and
 switching to Auto/Search/Side-by-Side never enables agent dispatch.
+Tool-bearing agent turns may switch Text <-> Code only between tool
+turns: a pending tool call, marker/guard/ack repair, chunk delivery,
+generating, dispatched-uncertain or Terms gate blocks the switch, a
+checkpoint carrying a pending call or repair stamp is never reused
+across sections, and a landed switch re-instructs the sequential
+text-marker bridge under a new checkpoint scope. Web Search,
+Side-by-Side/`@`, Auto, Agent, Image, Video and the `Max Router`
+label-as-section never carry tool turns; exact `Max Router` inside
+Text/Code requires explicit owner choice plus observed catalogue
+scope and is never a named backend model or native tool calling.
 Fixture/simulated-evidence tests prove the wiring offline only and
 change no readiness flag.
+Section-switcher and lifecycle production wiring
+(`src/browser/arena-production.mjs`, round 3) connects the routing
+decision, the `ArenaSectionSwitcher` state machine, its dispatch
+guard, and the lifecycle evaluator on the runtime/provider path:
+every dispatch-allowed Arena turn — a routed switch, an explicit
+section choice (`arenaSection` / `arenaOwnerChoice` host metadata),
+an explicit Auto/MaxRouter router choice, or a plain stay in the
+remembered section — must be verified or landed between turns,
+announced, guard-re-verified, and pass the lifecycle gate (only an
+observed empty/not-dispatched turn proceeds) before dispatch, with
+wrong-section observations refusing dispatch. A remembered section
+is a claim, not evidence: a page that drifted to another section
+refuses instead of dispatching under the wrong section-scoped
+identity. Placeholder trigger text (for example a bare `Model`
+button), duplicate picker labels in any visual spelling, and HTTP
+401/403/other error observations are coded fail-closed stops, never
+a model identity or a dispatch. Production always installs the
+switcher with an absent driver and no lifecycle reader, so those
+turns fail closed with exact `BROWSER_MAPPING_REQUIRED`, no guessed
+selectors, no announcement and no dispatch; a Terms observation is
+`ARENA_TERMS_HUMAN_CHOICE_REQUIRED` (human choice only, never
+auto-accepted). Auto/MaxRouter remain explicit-owner-choice only
+and switching to Auto/Search/Side-by-Side never enables agent
+dispatch. Fixture/simulated-evidence tests prove switch, guard,
+Terms and lifecycle integration offline only and change no
+readiness flag.
 
 ### Phase C — plugin live probes (explicit opt-in, per exact identity)
 
@@ -399,6 +495,23 @@ A blocked result is inconclusive — it neither passes nor fails the model.
 | **Layout drift** (composer/Send/trigger count not exactly as mapped, duplicate labels, hidden controls, changed menu) | Fail closed for that surface. Record counts and window size; do not hunt through repeated resizes, forced clicks, or overlay removal. Selector changes need reviewed evidence (Phase B). |
 | **Send/model anomalies** (Send enabled on empty composer, disabled after input, selected label changes before Send, assistant count unexpected, reasoning merged into final text, Stop never clears, mapped error appears) | Stop; no second send. Record counts/states and the error code only. |
 | **Uncertain dispatch** (timeout, crash, closed tab, unknown whether Send landed) | Never resend or replay. Record dispatch count as unknown and reconcile only from visible evidence under maintainer direction. |
+
+## Blocked? Legitimate alternatives only
+
+Research verdicts with sources are in
+[HARDENING-PATTERNS.md](HARDENING-PATTERNS.md) (Arena night research,
+rows 15–22). In short: a block changes the *evidence route*, never
+the transport. Owner-machine manual access in the isolated profile,
+observe-only inspector capture, owner-proposed locators judged by the
+offline locator-quality gate (fragile/positional/opaque-attribute
+selectors are rejected by slot + code, values never echoed), and
+synthetic-fixture regression are the alternatives. Cloud/residential
+browsers, proxy/IP rotation, attaching to the everyday Chrome
+profile, HAR/trace recording or sharing, vision/coordinate clicking,
+self-healing selectors, CAPTCHA solving, and token/cookie export are
+rejected — each is the arena2api-style approach under another name,
+and Arena stays fail-closed instead.
+
 
 ## Evidence to send
 

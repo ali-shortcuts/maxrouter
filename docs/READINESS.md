@@ -1,19 +1,41 @@
 # MaxRouter — seven-site readiness report
 
-Date: 2026-12-19. **This is an experimental build, not a completed seven-site integration.** Browser launch, a model menu, synthetic tests and green CI do not establish a completed live conversation.
+Date: 2026-12-19 (dated seven-site snapshot). DeepSeek Chat was added as the eighth site on 2026-12-21; its structural toggle-mode driver is ready from signed-in cloud evidence, login-gated with plugin live proof pending owner sign-in; see DEEPSEEK-CHAT.md. Counts below predate it. **This is an experimental build, not a completed seven-site integration.** Browser launch, a model menu, synthetic tests and green CI do not establish a completed live conversation.
+
+## Arena candidate update (2026-12-21, supersedes the Arena lines below)
+
+Arena now has a **candidate structural driver** for Chat+Text and Chat+Code
+(role/accessible-name locators from signed-in structural evidence obtained
+2026-12-20/21 in a separate cloud browser; no CSS selectors are pinned).
+It lists/dispatches only when every locator validates uniquely on the
+current signed-in page; ambiguity, drift, Terms, challenge or quota fail
+closed with zero dispatch, and an uncertain turn is never resent.
+`chatReady`/`pickerReady` stay false for the selector map,
+`chatMapped=false`, and **`liveChatVerified=false`** — signed-in cloud
+evidence is not live plugin proof, which remains pending owner sign-in in
+the isolated MaxRouter browser. Proof matrix at this revision: targeted
+Arena unit/fixture tests and a real-Chromium route-intercepted fixture
+(discovery, exact select including Max Router, send + follow-up, Terms,
+challenge/quota/login/mention fail-closed, virtualized picker, runtime
+tool read/edit/final) pass locally; these prove decision logic against a
+mirrored structure only. L0–L5 claims for any exact Arena identity remain
+**untested** until recorded live evidence exists (L0/L1 dispatch-free;
+L2+ explicit opt-in with fresh nonce, one dispatch per probe turn).
+Doctor/report inventory now names this candidate state consistently
+instead of the pre-candidate "anonymous menus only / configure a picker
+triple" guidance. The 2026-12-19 Arena statements below are historical.
 
 ## 2026-12-19 round — implementation hardening and probe results
 
 This round hardened mechanisms and re-probed the sites. **No site was promoted:** all seven `liveChatVerified` flags remain false, five maps remain incomplete (G4F, AskAI, T3, Infinall, Arena), and nothing below is installed-host or live-chat acceptance. The version is bumped to **0.2** for this delivery (owner-authorized 2026-12-19).
 
-**Final counts (2026-12-20, post-0.2 integration):** build and typecheck pass; `npm test`: **1348 passed, 3 skipped, 0 failed** (1351 tests, 92044 expects, 92 files); `npm pack --dry-run` listed 91 files for the v0.2 tarball (attached to the release as `maxrouter-0.2.tgz`); doctor `ok: false`, **2/7 ready**; targeted real-Chromium `ui.node` G4F catalogue tests pass (2 executed; full browser suite not run locally — CI runs the full synthetic Chromium suite).
-(Known lane count: the suite grew from 466 to 531 passing tests with 3 skipped at the lane-2B checkpoint; exact final totals for the whole round are on the line above.)
+**Historical counts (2026-12-20, v0.2 integration checkpoint — superseded, not current totals):** at that checkpoint build/typecheck passed and `npm test` reported 1348 passed, 3 skipped, 0 failed; doctor reported 2/7 ready. The suite has grown since; do not quote these as current counts — run `npm test` for the present total.
 
 ### MaxRouter rename status
 
 - Local rename is done in code/docs: package name `maxrouter`, display name, binaries, `maxrouter-<site>` routes, `maxrouter_*` MCP tools, `[[MAXROUTER_TOOL_CALL]]` marker, with legacy aliases and dual-read config/profile migration preserved.
 - **Not published:** an npm registry lookup for `maxrouter` returned HTTP 404 on 2026-12-19 — the name was unclaimed at check time, not reserved or guaranteed, and nothing has been published under it by this project.
-- **Repository rename pending:** GitHub still hosts `ali-shortcuts/opencode-multiverse-auth`; renaming to `ali-shortcuts/maxrouter` is a pending owner/parent action, so `github:ali-shortcuts/maxrouter` does not resolve yet.
+- **Repository renamed:** GitHub hosts `ali-shortcuts/maxrouter` (formerly `ali-shortcuts/opencode-multiverse-auth`); `github:ali-shortcuts/maxrouter` is the install string. Latest release is 0.2; 0.3 is in development and not yet released.
 
 ### Wiring status: wired, with honest limits
 
@@ -122,7 +144,7 @@ Execution order, remaining TODOs and completion criteria are tracked in [COMPLET
 | Infinall | Email field and Continue with email on the live sign-in UI. | Google was not observed there. No account created or credentials entered; authenticated chat/model mapping remains unavailable. |
 | Arena | Latest focused read-only run 50480538915 (job 155761509955): all five allowed views returned HTTP 200. Text Direct and Side-by-Side each exposed Mode, Modality and one Model picker with 22 model choices; Code exposed Mode, Video/Image/Web Search/Code/Text/Auto and 19 model choices. Agent exposed Mode=Agent but its Model button was disabled and no individual list appeared. Direct returned 200 but had no visible picker controls in that capture. | No authenticated login or completed reply. Labels are UI snapshot data, not verified backend IDs, entitlements or capabilities. No prompt entered, no model selected and no Send attempted. Arena's assistant/final-answer/completion map and continuation remain missing. |
 
-UI model labels are not independent proof of underlying model identity, entitlement, price or quota. Disabled/Upgrade choices must not be advertised as usable models. DeepSeek is available only if the connected site's selectable UI actually offers it; it is not an eighth provider or an API fallback.
+UI model labels are not independent proof of underlying model identity, entitlement, price or quota. Disabled/Upgrade choices must not be advertised as usable models. A DeepSeek model label on another site is available only if that site's selectable UI actually offers it; the label itself is not a provider or an API fallback. (DeepSeek Chat the website became the eighth site on 2026-12-21; see the note at the top and DEEPSEEK-CHAT.md.)
 
 ## Default maps and full-acceptance boundary
 
