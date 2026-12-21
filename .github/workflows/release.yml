@@ -46,11 +46,17 @@ jobs:
       - name: install dependencies, build and test
         run: |
           npm ci --no-audit --no-fund
+          # npm test runs the browser UI suite too, so Chromium must be
+          # installed before it. Retry only the install step (apt mirror
+          # flakes); tests themselves never retry.
+          for attempt in 1 2 3; do
+            if npx playwright-core install --with-deps chromium; then break; fi
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            sleep $((attempt * 15))
+          done
           npm run build
           npm run typecheck
           npm test
-          npx playwright-core install --with-deps chromium
-          npm run test:browser
 
       - name: pack
         run: |
@@ -83,7 +89,8 @@ jobs:
           files: |
             *.tgz
             sbom.cyclonedx.json
-          generate_release_notes: true
+          # Owner rule: release body stays empty (title/tag/assets only).
+          generate_release_notes: false
 
       - name: publish to npm if configured
         env:
