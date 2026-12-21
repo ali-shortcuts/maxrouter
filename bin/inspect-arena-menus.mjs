@@ -426,9 +426,16 @@ export function arenaMenuMetadata(containers) {
     // An ambiguous plain list (account menu) proves no kind at all.
     const kinds = []
     if (modelSignal) kinds.push("model")
-    if (modeRows.some((row) => row.exact.startsWith("chat")) &&
-      modeRows.some((row) => row.exact.startsWith("agent"))) kinds.push("mode")
-    if (!modelSignal && modalityRows.length > 0 &&
+    const modePair = modeRows.some((row) => row.exact.startsWith("chat")) &&
+      modeRows.some((row) => row.exact.startsWith("agent"))
+    if (modePair) kinds.push("mode")
+    // Mixed picker-filter + modality vocabulary without picker
+    // context is ambiguous, never proven modality: exact "Search"
+    // is a filter spelling, not Web Search.
+    const mixedFilterAxis = !modelSignal && !modePair &&
+      raw.some((row) => row.exact === "search") && modalityRows.length > 0
+    if (mixedFilterAxis) kinds.push("unknown")
+    else if (!modelSignal && modalityRows.length > 0 &&
       otherRows.length <= modalityRows.length) kinds.push("modality")
     for (const kind of kinds) {
       const filtered = raw.filter((row) => {
@@ -440,6 +447,7 @@ export function arenaMenuMetadata(containers) {
         }
         if (kind === "mode")
           return (row.exact.startsWith("chat") || row.exact.startsWith("agent")) && row.role !== null
+        if (kind === "unknown") return row.role !== null
         return modalityPrefixes.some((prefix) => row.exact.startsWith(prefix)) && row.role !== null
       })
       const optionRows = filtered.slice(0, 120)
@@ -570,8 +578,9 @@ export function arenaMenuMetadata(containers) {
             .filter((label) => ["Text", "Code", "Image", "Search", "Video",
               "Auto", "Web Search", "All"].includes(label)))],
           classification: { kind,
-            state: menuRoles.includes(container.getAttribute("role"))
-              ? "proven" : "ambiguous" },
+            state: kind === "unknown" ? "ambiguous"
+              : menuRoles.includes(container.getAttribute("role"))
+                ? "proven" : "ambiguous" },
           roleCounts,
           attributeCounts,
           role: menuRoles.includes(container.getAttribute("role")) ? container.getAttribute("role") : null,

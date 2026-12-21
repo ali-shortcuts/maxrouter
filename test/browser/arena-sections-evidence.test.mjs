@@ -93,6 +93,15 @@ test("inspector metadata: role/attribute counts and filter separation, no values
     ariaSelected: 1, ariaPressed: 1, dataModelMarker: 2,
     ariaSetSize: 2, ariaPosInset: 2 })
   expect(JSON.stringify(menu)).not.toContain("secret")
+  // Mixed filter+modality vocabulary, no picker context: unknown/
+  // ambiguous through arenaMenuMetadata itself, Search row retained.
+  const [mixed] = arenaMenuMetadata([
+    makeNode("div", { role: "menu" }, "", [
+      makeNode("button", {}, "Text"), makeNode("button", {}, "Code"),
+      makeNode("button", {}, "Search")])])
+  expect(mixed.kind).toBe("unknown")
+  expect(mixed.classification).toMatchObject({ kind: "unknown", state: "ambiguous" })
+  expect(mixed.options.map((o) => o.label)).toEqual(["Text", "Code", "Search"])
 })
 
 test("trigger/attribute/phase capture: exact vocabulary, presence only", () => {

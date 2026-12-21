@@ -165,7 +165,7 @@ exactly one next step. Account state outranks tier and map state:
 |---|---|---|
 | `connected` | Profile connected (guest or signed-in) | The model/map next step for that account (discover the exact model, run the named model test, or complete the reviewed map) |
 | `not-connected` | Label exists, no profile connected yet | Connect this account: **Connect website**, or **Paste own-site cookies** through the masked prompt |
-| `needs-sign-in` | The website session expired or was signed out | Sign in again in this account's isolated browser window, or paste own-site cookies through the masked prompt; other accounts are not affected |
+| `needs-sign-in` | The website session expired or was signed out | Sign in again in this account's isolated browser window (cookie paste is fresh-profile-only and refuses with `BROWSER_ACCOUNT_PROFILE_NOT_FRESH` once a profile exists); other accounts are not affected |
 | `disabled` | You disabled the account | Enable the account; its existing sign-in is kept, so no new login is needed |
 | `unknown` | Offline view (doctor) that reads no connections | Check status in your host for the real state |
 

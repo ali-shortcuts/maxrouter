@@ -129,6 +129,27 @@ fixtureTest("bound authorize browser method opens only the account profile and m
   } finally { await runtime.dispose() }
 })
 
+test("bound cookie import refuses a nonempty account profile (fresh only)", async () => {
+  await tmpRoot(async (root) => {
+    const previous = process.env.MAXROUTER_BROWSER_DIR
+    process.env.MAXROUTER_BROWSER_DIR = root
+    try {
+      const { work, profile2 } = fixtureRegistry()
+      await mkdir(join(root, "gemma", profile2), { recursive: true })
+      await writeFile(join(root, "gemma", profile2, "session"), "x")
+      const runtime = new BrowserRuntime("gemma")
+      try {
+        await expect(runtime.authorize("cookie-paste", "session=fixture-only",
+          { accountId: work.id, profileId: profile2 }))
+          .rejects.toThrow(/BROWSER_ACCOUNT_PROFILE_NOT_FRESH/)
+      } finally { await runtime.dispose() }
+    } finally {
+      if (previous === undefined) delete process.env.MAXROUTER_BROWSER_DIR
+      else process.env.MAXROUTER_BROWSER_DIR = previous
+    }
+  })
+})
+
 fixtureTest("bound authorize cookie-paste applies only into the account profile", { timeout: 30_000 }, async () => {
   const { work, profile2 } = fixtureRegistry()
   const { runtime, seen } = await fixtureRuntime()

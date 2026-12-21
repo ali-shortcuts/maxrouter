@@ -1,4 +1,4 @@
-import { mkdir, chmod, lstat, realpath, rm, open, rename, unlink } from "node:fs/promises"
+import { mkdir, chmod, lstat, realpath, rm, open, rename, unlink, readdir } from "node:fs/promises"
 import { constants as fsConstants } from "node:fs"
 import { existsSync } from "node:fs"
 import { homedir } from "node:os"
@@ -160,4 +160,14 @@ export async function forgetPreservedMappingProfile(siteId, { root = profileRoot
     if (target) await rm(target, { recursive: true, force: true })
   }
   return id
+}
+
+// Read-only freshness probe for bound cookie import: never creates
+// anything. Symlink/owner/mode discipline is profilePath's.
+export async function profileDirState(siteId, id, { root = profileRoot() } = {}) {
+  let target
+  try { target = await profilePath(siteId, id, { root, create: false }) }
+  catch (error) { if (error?.code === "ENOENT") return "absent"; throw error }
+  const entries = await readdir(target)
+  return entries.length === 0 ? "empty" : "nonempty"
 }

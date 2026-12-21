@@ -2,7 +2,7 @@ import { chromium } from "playwright-core"
 import { setTimeout as delay } from "node:timers/promises"
 import { siteById, selectorMap, requireChatMapping, requireSiteChatMapping, missingChatControls, manualGoogleStatus, isSitePage } from "./sites.mjs"
 import { navigateSite, navigationFailureCode, navigationFailureMessage, recordedNavigationFailure } from "./navigation.mjs"
-import { newProfileId, profilePath, validProfileId, removeProfile, readPreservedMappingProfile, rememberPreservedMappingProfile, forgetPreservedMappingProfile } from "./profiles.mjs"
+import { newProfileId, profileDirState, profilePath, validProfileId, removeProfile, readPreservedMappingProfile, rememberPreservedMappingProfile, forgetPreservedMappingProfile } from "./profiles.mjs"
 import { assertReady, freshChat, waitForIdle, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, observeAuthenticatedSession, describeSessionObservation, attachLayoutDiagnostics, attachSnifferDiagnostics, inspectTurnState, captchaError, hasVisibleChallenge, waitChallengeClear } from "./ui.mjs"
 import { confirmationPage } from "./confirmation.mjs"
 import { discoverDeepSeekModels, selectDeepSeekMode, freshDeepSeekChat, assertDeepSeekReady, assertDeepSeekAnswerHistory, inspectDeepSeekTurnState, sendDeepSeekChat } from "./deepseek-driver.mjs"
@@ -2424,6 +2424,13 @@ export class BrowserRuntime {
         throw error
       }
     }
+    // Bound cookie import is fresh-profile-only: merging pasted
+    // cookies into an existing account session would hybridize two
+    // website identities. Refuse precisely; Connect website signs
+    // in inside that account's own window instead.
+    if (bound && (mode === "cookie-paste" || mode === "cookies")
+      && await profileDirState(this.site.id, bound.profileId).catch(() => "absent") === "nonempty")
+      throw new Error("BROWSER_ACCOUNT_PROFILE_NOT_FRESH: this account already has a browser profile; sign in via Connect website — cookies are only imported into a fresh profile")
     const opening = mode === "cookie-paste"
       ? inline ? this.#authorizeInlineCookiePaste(inlineCookies, bound) : this.#authorizeCookiePaste(bound)
       : this.#authorizeFresh(mode, bound)
