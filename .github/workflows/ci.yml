@@ -15,7 +15,7 @@ jobs:
   test:
     name: unit (${{ matrix.os }}, node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -36,8 +36,14 @@ jobs:
       # npm ci installs the locked, integrity-checked binary; no separate
       # unpinned setup-bun download.
       - run: npm ci --no-audit --no-fund
+      # Unit matrix runs the bun suite only. The .node.mjs Chromium
+      # fixtures are owned by the dedicated browser job below: running
+      # them here too (npm test) duplicated a ~33-minute suite into
+      # every matrix leg, including Windows, and failed on missing
+      # Chromium / timing contention instead of unit regressions.
+      # Chromium-fixture bun tests skip here and run in the browser job.
       - run: npm run typecheck
-      - run: npm test
+      - run: npm run test:unit
       - run: node examples/smoke.mjs
       - name: only the browser driver and local MCP protocol SDK are runtime dependencies
         run: node -e "const assert=require('node:assert/strict'); assert.deepEqual(Object.keys(require('./package.json').dependencies||{}).sort(), ['@modelcontextprotocol/sdk', 'playwright-core'])"
@@ -85,7 +91,7 @@ jobs:
   browser:
     name: real Chromium, synthetic UI only
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -93,7 +99,12 @@ jobs:
           node-version: 22
       - run: npm ci --no-audit --no-fund
       - run: npx playwright-core install --with-deps chromium
-      - run: npm run test:browser
+      # Cap file-level parallelism: default concurrency launches a
+      # Chromium per test file and the timing-bounded fixtures flake
+      # under runner contention (33-minute failing run on PR #67).
+      - run: node --test --test-concurrency=2 test/browser/*.node.mjs
+      # Bun Chromium-fixture tests that skip in the unit matrix.
+      - run: ./node_modules/.bin/bun test test/browser/accounts-activation.test.mjs
 
   package:
     name: installed tarball smoke
