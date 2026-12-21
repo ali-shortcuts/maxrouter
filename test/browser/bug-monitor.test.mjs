@@ -3,6 +3,7 @@ import { execFile } from "node:child_process"
 import { mkdtemp, readFile, rm, stat, symlink, writeFile, mkdir } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import {
   BUG_MONITOR_MAX_BYTES,
@@ -264,7 +265,7 @@ test("doctor and CLI surface bug file path plus summary; export writes summary J
       if (previous === undefined) delete process.env.MAXROUTER_BROWSER_DIR
       else process.env.MAXROUTER_BROWSER_DIR = previous
     }
-    const cli = new URL("../../bin/maxrouter.mjs", import.meta.url).pathname
+    const cli = fileURLToPath(new URL("../../bin/maxrouter.mjs", import.meta.url))
     const env = { ...process.env, MAXROUTER_BROWSER_DIR: root }
     const listed = await execFileAsync(process.execPath, [cli, "bugs", "--json"], { env })
     expect(JSON.parse(listed.stdout).paths.events).toBe(bugMonitorPaths({ root }).events)

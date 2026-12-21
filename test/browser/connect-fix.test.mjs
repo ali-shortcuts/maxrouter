@@ -7,11 +7,18 @@ import { siteById } from "../../src/browser/sites.mjs"
 
 async function withRoot(check) {
   const previous = process.env.MULTIVERSE_BROWSER_DIR
+  const previousMax = process.env.MAXROUTER_BROWSER_DIR
   const root = await realpath(await mkdtemp(join(tmpdir(), "maxrouter-connect-fix-")))
+  // Pin both spellings: MAXROUTER_BROWSER_DIR wins in profileRoot(),
+  // so a leaked value from another test file must not redirect this
+  // root (CI failure: marker written under the leaked root).
   process.env.MULTIVERSE_BROWSER_DIR = root
+  process.env.MAXROUTER_BROWSER_DIR = root
   try { await check(root) } finally {
     if (previous === undefined) delete process.env.MULTIVERSE_BROWSER_DIR
     else process.env.MULTIVERSE_BROWSER_DIR = previous
+    if (previousMax === undefined) delete process.env.MAXROUTER_BROWSER_DIR
+    else process.env.MAXROUTER_BROWSER_DIR = previousMax
     await rm(root, { recursive: true, force: true })
   }
 }

@@ -109,6 +109,6 @@ test("committed report file matches the seeded matrix exactly", () => {
   const report = runAcceptanceMatrix({ seed: 42, iterations: 3 })
   const committed = readFileSync(
     new URL("../docs/ACCEPTANCE-MATRIX.md", import.meta.url), "utf8")
-  expect(committed).toBe(renderMatrixReportMarkdown(report))
+  expect(committed.replace(/\r\n/g, "\n")).toBe(renderMatrixReportMarkdown(report))
   expect(committed).toContain("liveProof: false")
 })

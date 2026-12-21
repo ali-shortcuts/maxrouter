@@ -67,6 +67,12 @@ const FIXTURE_HTML = `<!doctype html><html><body>
     if (event.key === "Escape") setOpen(false)
   })
 </script></body></html>`
+// Real-Chromium fixture tests run wherever Playwright Chromium is
+// installed (local + browser CI); unit CI without a browser skips
+// them instead of failing on a missing executable.
+const { chromium: fixtureChromium } = await import("playwright-core")
+const CHROMIUM_AVAILABLE = existsSync(fixtureChromium.executablePath())
+const fixtureTest = test.skipIf(!CHROMIUM_AVAILABLE)
 async function fixtureRuntime(siteId = "gemma") {
   const { chromium } = await import("playwright-core")
   const browser = await chromium.launch({ headless: true })
@@ -101,7 +107,7 @@ async function confirmHelper(runtime, flow) {
   return flow.callback()
 }
 
-test("bound authorize browser method opens only the account profile and mints an account credential", { timeout: 30_000 }, async () => {
+fixtureTest("bound authorize browser method opens only the account profile and mints an account credential", { timeout: 30_000 }, async () => {
   const { work, profile2, profile1 } = fixtureRegistry()
   const { runtime, seen } = await fixtureRuntime()
   try {
@@ -123,7 +129,7 @@ test("bound authorize browser method opens only the account profile and mints an
   } finally { await runtime.dispose() }
 })
 
-test("bound authorize cookie-paste applies only into the account profile", { timeout: 30_000 }, async () => {
+fixtureTest("bound authorize cookie-paste applies only into the account profile", { timeout: 30_000 }, async () => {
   const { work, profile2 } = fixtureRegistry()
   const { runtime, seen } = await fixtureRuntime()
   try {
@@ -139,7 +145,7 @@ test("bound authorize cookie-paste applies only into the account profile", { tim
   } finally { await runtime.dispose() }
 })
 
-test("bound authorize strict validation and pending-flow account isolation", { timeout: 30_000 }, async () => {
+fixtureTest("bound authorize strict validation and pending-flow account isolation", { timeout: 30_000 }, async () => {
   const { first, work, profile1, profile2 } = fixtureRegistry()
   const { runtime, seen } = await fixtureRuntime()
   try {
@@ -169,7 +175,7 @@ test("bound authorize strict validation and pending-flow account isolation", { t
   } finally { await runtime.dispose() }
 })
 
-test("bound authorize cancel/failure never deletes the registered account profile", { timeout: 30_000 }, async () => {
+fixtureTest("bound authorize cancel/failure never deletes the registered account profile", { timeout: 30_000 }, async () => {
   await tmpRoot(async (root) => {
     const previous = process.env.MAXROUTER_BROWSER_DIR
     process.env.MAXROUTER_BROWSER_DIR = root
@@ -534,7 +540,7 @@ test("management guards: sixth account, duplicate label, in-use and active remov
   })
 })
 
-test("bound google authorize stays manual on the account profile; un-offered google refuses", { timeout: 30_000 }, async () => {
+fixtureTest("bound google authorize stays manual on the account profile; un-offered google refuses", { timeout: 30_000 }, async () => {
   const { work, profile2 } = fixtureRegistry()
   const { runtime, seen } = await fixtureRuntime("gemma")
   try {

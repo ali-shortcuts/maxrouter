@@ -207,7 +207,7 @@ test("workflows/package-smoke follow MaxRouter rename; CI repo guard dual-accept
   expect(ci).toContain("MULTIVERSE_GUEST_DOM_REVIEW")
 
   const smoke = await read("scripts/package-smoke.mjs")
-  // Six maxrouter_* tools plus six multiverse_* aliases.
-  expect(smoke).toContain("assert.equal(tools.tools.length, 12)")
-  expect(smoke).toContain("six maxrouter tools plus six multiverse aliases")
+  // Seven maxrouter_* tools plus seven multiverse_* aliases.
+  expect(smoke).toContain("assert.equal(tools.tools.length, 14)")
+  expect(smoke).toContain("seven maxrouter tools plus seven multiverse aliases")
 })

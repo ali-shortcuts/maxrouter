@@ -120,7 +120,7 @@ test("five Arena accounts: one window at a time, isolated profiles, sentinel nev
   const dirs = profiles.map((profileId) =>
     accountProfileDir(root, "arena", { profileId }))
   expect(new Set(dirs).size).toBe(5)
-  for (const dir of dirs) expect(dir).toBe(join(root, "arena", dir.split("/").at(-1)))
+  for (const dir of dirs) expect(dir).toBe(join(root, "arena", dir.split(/[\\/]/).at(-1)))
 
   const launched = []
   const runtime = makeRuntime("arena", launched)
