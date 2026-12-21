@@ -120,7 +120,7 @@ test("duck busy: plain-visible Stop stall records precise monitor events + finge
       sink: (event) => events.push(event)
     })
     const error = await sendChat(page, site, selectors, {
-      prompt: "SECRET-PROMPT-TEXT", timeoutMs: 3_000, eventHeartbeatMs: 700,
+      prompt: "SECRET-PROMPT-TEXT", timeoutMs: 3000, eventHeartbeatMs: 700,
       onEvent: recorder.record
     }).then(() => null, (caught) => caught)
     await recorder.flush()

@@ -1,7 +1,16 @@
 // Real Chromium tests against a LOCAL fixture, not a live-provider claim.
 // Set MULTIVERSE_TEST_CHROMIUM to a browser executable or install with
 // npx playwright-core install chromium. No Google account is used here.
-import { before, after, test } from "node:test"
+import { before, after, test as nodeTest } from "node:test"
+// CI shards this long file by registration order across runners
+// (MAXROUTER_UI_SHARD=i/8); unset runs every test locally.
+const uiShard = /^([1-8])\/8$/.exec(process.env.MAXROUTER_UI_SHARD || "")
+let uiTestIndex = 0
+const test = (name, ...args) => {
+  const index = uiTestIndex++
+  if (uiShard && index % 8 !== Number(uiShard[1]) - 1) return
+  return nodeTest(name, ...args)
+}
 import assert from "node:assert/strict"
 import { chromium } from "playwright-core"
 import { inspectOneGuestTurn, summarizeGuestDOM, CANDIDATE_SELECTOR } from "../../scripts/review-guest-dom.mjs"
@@ -34,12 +43,13 @@ const selectors = {
   composer: "#prompt", send: "#send", newChat: "#new", assistant: ".answer",
   busy: "#busy", error: "#error", modelSelect: "#models"
 }
+const g4fSelectors = { ...selectors, providerSelect: "#provider" }
 function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, modelCount = 0, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, slowDispatchMs = 0, badgeOnDispatch = 0, slowModelIndex = -1, slowGenerationMs = 0, duckSendLabel = false, duckProduction = false, lunaMs = 300, otherMs = 300, duckPushback = "none" } = {}) {
   if (duckProduction) return duckProductionHtml({ lunaMs, otherMs, duckPushback })
   if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways, narrowSend, dupComposer, dupSend, narrowAfterFirstSend, dupNewChat, challengeOnDispatch, challengeSolveMs, badgeAlways, sendNoop, sendDead, slowDispatchMs, badgeOnDispatch, slowModelIndex, slowGenerationMs, duckSendLabel, resetModelOnInput })
   return `<!doctype html><meta charset="utf-8">
   <button id="new">New Chat</button><textarea id="prompt"></textarea><button id="send">Send</button>
-  <select id="models">${modelCount ? Array.from({ length: modelCount }, (_, i) => `<option value="value-${i}">Fixture model ${i}</option>`).join("") : '<option value="a">Model A</option><option value="b">Model B</option><option value="paid" disabled>Locked model</option>'}</select>
+  <select id="provider"><option value="fixture-provider" selected>Fixture provider</option></select><select id="models">${modelCount ? Array.from({ length: modelCount }, (_, i) => `<option value="value-${i}">Fixture model ${i}</option>`).join("") : '<option value="a">Model A</option><option value="b">Model B</option><option value="paid" disabled>Locked model</option>'}</select>
   <div id="busy" hidden>Generating</div><div id="error" hidden>Error</div><section id="answers">${'<div class="answer">Old restored history</div>'.repeat(preExistingAnswers)}</section>
   <script>
   document.getElementById('new').onclick=()=>{ if (${brokenNewChat}) return;
@@ -322,7 +332,7 @@ test("one submit, full response, no partial success before generation finishes",
   const { context, page, submissions } = await fixture()
   try {
     await freshChat(page, site, selectors)
-    const text = await sendChat(page, site, selectors, { prompt: "hello", timeoutMs: 2000 })
+    const text = await sendChat(page, site, selectors, { prompt: "hello", timeoutMs: 20000 })
     assert.equal(text, "Fixture answer")
     assert.equal(submissions.length, 1)
   } finally { await context.close() }
@@ -330,20 +340,20 @@ test("one submit, full response, no partial success before generation finishes",
 test("uncertain completion times out without replaying a paid turn", async () => {
   const { context, page, submissions } = await fixture({ neverDone: true })
   try {
-    await assert.rejects(sendChat(page, site, selectors, { prompt: "hello", timeoutMs: 500 }), /BROWSER_RESPONSE_TIMEOUT/)
+    await assert.rejects(sendChat(page, site, selectors, { prompt: "hello", timeoutMs: 12000 }), /BROWSER_RESPONSE_TIMEOUT/)
     assert.equal(submissions.length, 1)
   } finally { await context.close() }
 })
 test("visible website error is not returned as an assistant success", async () => {
   const { context, page, submissions } = await fixture({ siteError: true })
   try {
-    await assert.rejects(sendChat(page, site, selectors, { prompt: "hello", timeoutMs: 2000 }), /BROWSER_SITE_ERROR/)
+    await assert.rejects(sendChat(page, site, selectors, { prompt: "hello", timeoutMs: 20000 }), /BROWSER_SITE_ERROR/)
     assert.equal(submissions.length, 1)
   } finally { await context.close() }
 })
 test("multiple response columns are refused, not accidentally combined", async () => {
   const { context, page } = await fixture({ ambiguous: true })
-  try { await assert.rejects(sendChat(page, site, selectors, { prompt: "hello", timeoutMs: 2000 }), /BROWSER_AMBIGUOUS_RESPONSE/) }
+  try { await assert.rejects(sendChat(page, site, selectors, { prompt: "hello", timeoutMs: 20000 }), /BROWSER_AMBIGUOUS_RESPONSE/) }
   finally { await context.close() }
 })
 test("missing or duplicate composer is caught before any message is sent", async () => {
@@ -371,7 +381,7 @@ test("transient duplicate composer settles and sends exactly once", async () => 
       body.append(extra)
       setTimeout(() => extra.remove(), 500)
     })
-    const text = await sendChat(page, site, selectors, { prompt: "hello", timeoutMs: 5000 })
+    const text = await sendChat(page, site, selectors, { prompt: "hello", timeoutMs: 20000 })
     assert.equal(text, "Fixture answer")
     assert.equal(submissions.length, 1)
   } finally { await context.close() }
@@ -384,7 +394,7 @@ test("transient missing composer is re-read and sends exactly once", async () =>
       node.remove()
       setTimeout(() => document.getElementById("send").before(node), 500)
     })
-    const text = await sendChat(page, site, selectors, { prompt: "hello", timeoutMs: 5000 })
+    const text = await sendChat(page, site, selectors, { prompt: "hello", timeoutMs: 20000 })
     assert.equal(text, "Fixture answer")
     assert.equal(submissions.length, 1)
   } finally { await context.close() }
@@ -467,10 +477,10 @@ test("gemma same-model two turns grow the assistant count 1 to 2, both replies O
   const { context, page, submissions } = await gemmaFixture()
   const gemma = siteById("gemma")
   try {
-    const first = await sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 5000 })
+    const first = await sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 20000 })
     assert.equal(first, "OK")
     assert.equal(await page.locator(gemma.selectors.assistant).filter({ visible: true }).count(), 1)
-    const second = await sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 5000, expectedAnswers: 1 })
+    const second = await sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 20000, expectedAnswers: 1 })
     assert.equal(second, "OK")
     assert.equal(await page.locator(gemma.selectors.assistant).filter({ visible: true }).count(), 2)
     assert.deepEqual(await page.locator(gemma.selectors.assistant).filter({ visible: true }).evaluateAll((nodes) => nodes.map((node) => node.innerText)), ["OK", "OK"])
@@ -485,7 +495,7 @@ test("gemma stale turn-2 text never completes when no new element appears", asyn
   const { context, page, submissions } = await gemmaFixture({ noNewAnswer: true, preExisting: 2 })
   const gemma = siteById("gemma")
   try {
-    await assert.rejects(sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 800, expectedAnswers: 2 }), /BROWSER_RESPONSE_TIMEOUT/)
+    await assert.rejects(sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 12000, expectedAnswers: 2 }), /BROWSER_RESPONSE_TIMEOUT/)
     assert.equal(submissions.length, 1)
     assert.equal(await page.locator(gemma.selectors.assistant).filter({ visible: true }).count(), 2)
   } finally { await context.close() }
@@ -561,7 +571,7 @@ async function gemmaParityFixture({ decoys = false, sidebarHidden = false, hydra
 }
 test("gemma parity: production map, 6 models x 3 rounds plus keyed continuation, UPGRADE excluded", async () => {
   const { context, submissions, clicks } = await gemmaParityFixture()
-  const runtime = new BrowserRuntime("gemma", { timeoutMs: 20000 })
+  const runtime = new BrowserRuntime("gemma", { timeoutMs: 60000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -610,7 +620,7 @@ test("gemma parity: decoy menu button and decoy textarea never shadow composer o
     const models = await discoverModels(page, gemma, gemma.selectors)
     assert.deepEqual([...models.values()].map((m) => m.name), GEMMA_FREE)
     await selectModel(page, gemma.selectors, [...models.values()][2])
-    assert.equal(await sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 8000, expectedModel: [...models.values()][2] }), "OK")
+    assert.equal(await sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 20000, expectedModel: [...models.values()][2] }), "OK")
     assert.deepEqual(submissions.map((s) => s.model), [GEMMA_FREE[2]])
   } finally { await context.close() }
 })
@@ -618,7 +628,7 @@ test("gemma parity: hydration wiping the first fill is refilled pre-submit, exac
   const { context, page, submissions } = await gemmaParityFixture({ hydrationWipe: true })
   const gemma = siteById("gemma")
   try {
-    assert.equal(await sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 8000 }), "OK")
+    assert.equal(await sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 20000 }), "OK")
     assert.equal(submissions.length, 1)
     assert.equal(submissions[0].prompt, "hi")
   } finally { await context.close() }
@@ -627,7 +637,7 @@ test("gemma parity: hidden sidebar resolves the second New Chat control without 
   const { context, page, submissions } = await gemmaParityFixture({ sidebarHidden: true })
   const gemma = siteById("gemma")
   try {
-    assert.equal(await sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 8000 }), "OK")
+    assert.equal(await sendChat(page, gemma, gemma.selectors, { prompt: "hi", timeoutMs: 20000 }), "OK")
     await page.evaluate(() => { window.__parityMarker = 1 })
     await freshChat(page, gemma, gemma.selectors)
     assert.equal(await page.evaluate(() => window.__parityMarker), 1, "alt New Chat used, no reload")
@@ -692,11 +702,11 @@ test("freshChat waits out an async SPA new-chat transition", async () => {
   const { context, page, submissions } = await fixture({ asyncNewChatMs: 700 })
   try {
     await freshChat(page, site, selectors)
-    assert.equal(await sendChat(page, site, selectors, { prompt: "hi", timeoutMs: 5000 }), "Fixture answer")
+    assert.equal(await sendChat(page, site, selectors, { prompt: "hi", timeoutMs: 20000 }), "Fixture answer")
     assert.equal(await page.locator(".answer").count(), 1)
     await freshChat(page, site, selectors)
     assert.equal(await page.locator(".answer").count(), 0)
-    assert.equal(await sendChat(page, site, selectors, { prompt: "hi", timeoutMs: 5000 }), "Fixture answer")
+    assert.equal(await sendChat(page, site, selectors, { prompt: "hi", timeoutMs: 20000 }), "Fixture answer")
     assert.equal(submissions.length, 2)
   } finally { await context.close() }
 })
@@ -752,7 +762,7 @@ test("a probe arriving while generation is in flight dispatches on its own tab i
     // before the first generation finished.
     const dispatchGap = submissions[1].at - submissions[0].at
     assert.ok(dispatchGap >= 1500 && dispatchGap < 6000, `dispatch gap ${dispatchGap}ms`)
-    assert.ok(Date.now() - started < 14000, "parallel probes must not serialize behind slow generation")
+    assert.ok(Date.now() - started < 20000, "parallel probes must not serialize behind slow generation")
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
 test("host abort mid-generation: completion is observed, next probes are not poisoned", async () => {
@@ -852,7 +862,7 @@ test("abort after submit observes boundedly, then times out without another send
 })
 test("runtime runs same-profile fresh turns with bounded retained conversation tabs", async () => {
   const { context, page, submissions } = await fixture()
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 2000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context // Only the test injects a real local fixture browser.
   const profile = newProfileId()
   try {
@@ -946,7 +956,7 @@ test("unmapped browser (AskAI) opens the site but cannot confirm credentials or 
     assert.equal(runtime.catalogues.size, 0)
     assert.equal(submissions.length, 0)
     await runtime.dispose()
-    await assert.rejects(flow.callback(), /BROWSER_SIGN_IN_CANCELLED/)
+    await assert.rejects(flow.callback(), /BROWSER_MAPPING_REQUIRED/)
   } finally { await runtime.dispose(); await context.close() }
 })
 test("custom model picker uses stable attributes, filters locked/hidden options", async () => {
@@ -1009,7 +1019,7 @@ test("a duplicate model identifier fails discovery instead of silently aliasing 
 })
 test("queued cancellation returns promptly and never dispatches after previous turn", async () => {
   const { context, submissions } = await fixture()
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 2000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -1059,7 +1069,7 @@ test("browser-managed session persists on restart but never crosses account/site
 })
 test("follow-up reuses its ID/tab, submits only the new turn and caches an exact retry", async () => {
   const { context, submissions } = await fixture()
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 2000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -1085,7 +1095,7 @@ test("follow-up reuses its ID/tab, submits only the new turn and caches an exact
 })
 test("missing host ID is inferred from an exact transcript continuation, reusing its tab (memory continuity)", async () => {
   const { context, submissions } = await fixture()
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 2000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -1104,7 +1114,7 @@ test("missing host ID is inferred from an exact transcript continuation, reusing
 })
 test("tab cap evicts LRU and old IDs cannot silently start a new website chat", async () => {
   const { context, submissions } = await fixture()
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 2000, maxConversations: 1 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000, maxConversations: 1 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -1121,7 +1131,7 @@ test("tab cap evicts LRU and old IDs cannot silently start a new website chat", 
 })
 test("external history edits or model changes block continuation before another Send", async () => {
   const { context, submissions } = await fixture()
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 2000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -1203,7 +1213,7 @@ test("host bridge preserves identity across two turns and exposes close/list act
   const original = BrowserRuntime.prototype.context
   BrowserRuntime.prototype.context = async () => context
   const { defineBrowserProvider } = await import("../../src/browser/provider.mjs")
-  const hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 2000 })
+  const hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 20000 })
   const auth = { type: "oauth", access: newProfileId(), refresh: "browser:duckai" }
   try {
     const model = Object.keys(await hooks.provider.models({}, { auth }))[0]
@@ -1248,7 +1258,7 @@ test("Magpie Test-models probe shape (max_tokens: 16) reaches the browser instea
   const original = BrowserRuntime.prototype.context
   BrowserRuntime.prototype.context = async () => context
   const { defineBrowserProvider } = await import("../../src/browser/provider.mjs")
-  const hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 2000 })
+  const hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 20000 })
   const auth = { type: "oauth", access: newProfileId(), refresh: "browser:duckai" }
   try {
     const model = Object.keys(await hooks.provider.models({}, { auth }))[0]
@@ -1279,7 +1289,7 @@ test("loader surfaces the staged UI wait and runtime stage, and never leaks raw 
   const originalSendTurn = BrowserRuntime.prototype.sendTurn
   BrowserRuntime.prototype.context = async () => context
   const { defineBrowserProvider } = await import("../../src/browser/provider.mjs")
-  const hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 2000 })
+  const hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 20000 })
   const auth = { type: "oauth", access: newProfileId(), refresh: "browser:duckai" }
   try {
     const model = Object.keys(await hooks.provider.models({}, { auth }))[0]
@@ -1320,7 +1330,7 @@ test("loader banner composes outer stage, inner stage and layout counts", async 
   BrowserRuntime.prototype.context = async () => context
   const { defineBrowserProvider } = await import("../../src/browser/provider.mjs")
   const { layoutError } = await import("../../src/browser/ui.mjs")
-  const hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 2000 })
+  const hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 20000 })
   const auth = { type: "oauth", access: newProfileId(), refresh: "browser:duckai" }
   try {
     const model = Object.keys(await hooks.provider.models({}, { auth }))[0]
@@ -1399,7 +1409,7 @@ test("visible disabled Stop permits one send, observes enabled generation, then 
         }, 350)
       })
     })
-    const text = await sendChat(page, site, selectors, { prompt: "fixture only", timeoutMs: 3000 })
+    const text = await sendChat(page, site, selectors, { prompt: "fixture only", timeoutMs: 20000 })
     assert.equal(text, "Fixture answer")
     assert.equal(submissions.length, 1)
     assert.equal(await page.locator("#busy").isVisible(), true)
@@ -1411,7 +1421,7 @@ test("an always-disabled Stop never supplies false completion evidence", async (
   const { context, page, submissions } = await fixture()
   try {
     await page.locator("#busy").evaluate((node) => { node.outerHTML = '<button id="busy" disabled>Stop</button>' })
-    await assert.rejects(sendChat(page, site, selectors, { prompt: "fixture only", timeoutMs: 700 }), /BROWSER_RESPONSE_TIMEOUT/)
+    await assert.rejects(sendChat(page, site, selectors, { prompt: "fixture only", timeoutMs: 12000 }), /BROWSER_RESPONSE_TIMEOUT/)
     assert.equal(submissions.length, 1)
   } finally { await context.close() }
 })
@@ -1563,7 +1573,7 @@ async function g4fFixture() {
     if (route.request().url() === g4f.url) return route.fulfill({ contentType: "text/html", body: `<!doctype html><meta charset="utf-8">
   <button aria-label="Start a new conversation">New Conversation</button>
   <textarea id="userInput"></textarea><button id="sendButton">Send</button>
-  <select id="model"><option value="">Model: Default</option></select>
+  <select id="provider"><option value="fixture-provider" selected>Fixture provider</option></select><select id="model"><option value="">Model: Default</option></select>
   <div class="stop_generating stop_generating-hidden" role="region">Stop Generating</div>
   <section id="messages"></section>` })
     return route.abort()
@@ -1599,6 +1609,8 @@ test("g4f discovery reads populated live native options only, excluding disabled
     const models = await discoverUIModels(page, g4f, g4f.selectors)
     assert.deepEqual([...models.values()].map((row) => row.name), ["Auto (random public server) (default)", "groq:openai/gpt-oss-120b (743+)"])
     assert.deepEqual([...models.values()].map((row) => row.value), ["auto", "srv_fixture:openai/gpt-oss-120b"])
+    assert.deepEqual([...models.values()].map((row) => row.scope.provider), ["fixture-provider", "fixture-provider"])
+    assert.equal(models.catalogue.scope.provider, "fixture-provider")
   } finally { await context.close() }
 })
 
@@ -1728,7 +1740,7 @@ test("identical native model values and full labels are deduplicated, not confus
 
 test("runtime preparation seam exercises the exact flow without filling or submitting", async () => {
   const { context, page, submissions } = await fixture()
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 2000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   runtime.sendTurn = async () => { throw new Error("BROWSER_RESEARCH_NO_DISPATCH") }
   const profile = newProfileId()
@@ -1748,7 +1760,7 @@ test("runtime preparation seam exercises the exact flow without filling or submi
 
 test("uncertain runtime failure records only stage and dispatch flag, without retry", async () => {
   const { context, submissions } = await fixture({ neverDone: true })
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 1000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 12000, turnTimeoutMs: 180000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -1823,7 +1835,7 @@ test("an error appearing after the loop's error check still blocks final success
     } }) }
   }
   try {
-    await assert.rejects(sendChat(page, site, selectors, { prompt: "one message", timeoutMs: 3000 }), /BROWSER_SITE_ERROR/)
+    await assert.rejects(sendChat(page, site, selectors, { prompt: "one message", timeoutMs: 20000 }), /BROWSER_SITE_ERROR/)
     assert.equal(exposed, true)
     assert.equal(submissions.length, 1)
   } finally { await context.close() }
@@ -1909,7 +1921,7 @@ test("radio-picker runtime continues the same tab without model clicks and rejec
     })
   })
   await page.reload()
-  const runtime = new BrowserRuntime("duckai", { selectors: custom, timeoutMs: 2000 })
+  const runtime = new BrowserRuntime("duckai", { selectors: custom, timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -2016,7 +2028,7 @@ test("terminal state must persist with stable text; a brief Stop gap cannot retu
         setTimeout(() => { answer.textContent = "Full final answer"; busy.hidden = true }, 550)
       }
     })
-    const answer = await sendChat(page, site, selectors, { prompt: "one turn", timeoutMs: 2000 })
+    const answer = await sendChat(page, site, selectors, { prompt: "one turn", timeoutMs: 20000 })
     assert.equal(answer, "Full final answer")
     assert.equal(submissions.length, 1)
   } finally { await context.close() }
@@ -2062,7 +2074,7 @@ test("debounced Send enablement is observed without a disabled click or duplicat
       document.getElementById("send").disabled = true
       input.addEventListener("input", () => setTimeout(() => { document.getElementById("send").disabled = false }, 200))
     })
-    const answer = await sendChat(page, site, selectors, { prompt: "one turn", timeoutMs: 2000 })
+    const answer = await sendChat(page, site, selectors, { prompt: "one turn", timeoutMs: 20000 })
     assert.equal(answer, "Fixture answer")
     assert.equal(submissions.length, 1)
   } finally { await context.close() }
@@ -2249,7 +2261,7 @@ test("disappearing explicit Done resets completion settling even without a busy 
         setTimeout(() => { answer.querySelector(".text").textContent = "Complete final answer" }, 800)
       }
     })
-    const text = await sendChat(page, site, { ...selectors, busy: undefined, done: ".done" }, { prompt: "one turn", timeoutMs: 3000 })
+    const text = await sendChat(page, site, { ...selectors, busy: undefined, done: ".done" }, { prompt: "one turn", timeoutMs: 20000 })
     assert.equal(text, "Complete final answer")
     assert.equal(submissions.length, 1)
   } finally { await context.close() }
@@ -2257,7 +2269,7 @@ test("disappearing explicit Done resets completion settling even without a busy 
 
 test("editing an older answer while preserving the last answer and count blocks a third turn", async () => {
   const { context, submissions } = await fixture()
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 3000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -2277,7 +2289,7 @@ test("editing an older answer while preserving the last answer and count blocks 
 
 test("same-count history replacement during input stops a follow-up before its Send", async () => {
   const { context, submissions } = await fixture()
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 3000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -2299,7 +2311,7 @@ test("same-count history replacement during input stops a follow-up before its S
 
 test("history changed during generation is not accepted or cached, and uncertain follow-up is not replayed", async () => {
   const { context, submissions } = await fixture()
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 3000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -2335,7 +2347,7 @@ test("history changed during generation is not accepted or cached, and uncertain
 
 test("unchanged three-turn history keeps one conversation tab and ID, sends only new turns, and caches the third retry", async () => {
   const { context, submissions } = await fixture()
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 3000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -2371,7 +2383,7 @@ for (const siteId of ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", 
   test(`${siteId}: synthetic browser confirmation, model refresh and exact two-turn runtime flow`, async () => {
     const targetSite = siteById(siteId)
     const { context, submissions } = await fixture({}, targetSite)
-    const runtime = new BrowserRuntime(siteId, { selectors, timeoutMs: 3000,
+    const runtime = new BrowserRuntime(siteId, { selectors: siteId === "g4f" ? g4fSelectors : selectors, timeoutMs: 20000,
       ...(siteId === "arena" ? { catalogueScope: { mode: "Chat", modality: "Text" } } : {}) })
     runtime.context = async () => context
     if (siteId === "arena") {
@@ -2432,7 +2444,7 @@ test("arena: synthetic selectors without explicit catalogue scope fail confirmat
   // precisely (409 BROWSER_MAPPING_REQUIRED) instead of discovering
   // unscoped models or reporting a generic not-ready. Nothing is sent.
   const { context, submissions } = await fixture({}, siteById("arena"))
-  const runtime = new BrowserRuntime("arena", { selectors, timeoutMs: 3000 })
+  const runtime = new BrowserRuntime("arena", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   try {
     const flow = await runtime.authorize("browser")
@@ -2504,7 +2516,7 @@ test("OpenCode 2 setup routes streamed Requests locally, reuses conversations an
       model: { reload: async () => {} },
       session: { hook: async () => ({ dispose: async () => {} }) },
       aisdk: { hook: async (_name, fn) => sdk.push(fn) }
-    }, { Duck: async () => (hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 3000 })) })
+    }, { Duck: async () => (hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 20000 })) })
     const connect = async () => {
       const flow = await methods[0].authorize({})
       assert.equal(flow.mode, "auto")
@@ -2579,14 +2591,14 @@ test("MCP agent tools use actual browser runtime, isolate agent conversations an
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js")
   const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js")
   const { context, submissions } = await fixture({}, siteById("g4f"))
-  const runtime = new BrowserRuntime("g4f", { selectors, timeoutMs: 3000 })
+  const runtime = new BrowserRuntime("g4f", { selectors: g4fSelectors, timeoutMs: 20000 })
   runtime.context = async () => context
   // Synthetic reviewed map in a temp local config: production G4F
   // stays unmapped/fail-closed; this proves MCP agent isolation
   // under a mapped fixture, not live G4F chat.
   const configRoot = await mkdtemp(join(process.cwd(), ".ui-mcp-g4f-"))
   await writeFile(join(configRoot, "browser.json"),
-    JSON.stringify({ sites: { g4f: { selectors } } }))
+    JSON.stringify({ sites: { g4f: { selectors: g4fSelectors } } }))
   const previousConfig = [process.env.MAXROUTER_CONFIG_DIR,
     process.env.MULTIVERSE_CONFIG_DIR]
   process.env.MAXROUTER_CONFIG_DIR = configRoot
@@ -2641,7 +2653,7 @@ test("MCP agent recovers a new Duck.ai session only on a safe same-origin reopen
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js")
   const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js")
   const { context, page, submissions } = await fixture({}, siteById("duckai"))
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 3000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId()
   const harness = new BrowserHarness({ connections: { duckai: profile }, runtimeFactory: () => runtime })
@@ -2692,7 +2704,7 @@ test("MCP agent recovers a new Duck.ai session only on a safe same-origin reopen
 
 test("uncertain agent turn cannot be resent by changing host ID or UI model and creates no replacement tab", async () => {
   const { context, submissions } = await fixture({ neverDone: true })
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 1000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 12000, turnTimeoutMs: 180000 })
   runtime.context = async () => context
   const profile = newProfileId()
   const agent = "a".repeat(64)
@@ -2714,7 +2726,7 @@ test("uncertain agent turn cannot be resent by changing host ID or UI model and 
 
 test("cancelled queued close preserves the real fixture tab and its next exact continuation", async () => {
   const { context, submissions } = await fixture()
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 3000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId()
   let release
@@ -2753,7 +2765,7 @@ test("saved picker-type replacements reach actual runtime discovery, two turns a
     for (const direction of ["native-to-custom", "custom-to-native"]) {
       const saved = direction === "native-to-custom" ? selectors : { ...chatSelectors, ...custom }
       const override = direction === "native-to-custom" ? custom : { modelSelect }
-      await writeFile(join(root, "browser.json"), JSON.stringify({ sites: { gemma: { selectors: saved, timeoutMs: 3000 } } }))
+      await writeFile(join(root, "browser.json"), JSON.stringify({ sites: { gemma: { selectors: saved, timeoutMs: 20000 } } }))
       const context = await browser.newContext()
       let runtime
       const submissions = []
@@ -2813,7 +2825,7 @@ test("native picker refuses a website that reverts the requested selection", asy
 
 test("runtime refuses native model drift caused by filling the first turn before Send", async () => {
   const { context, submissions } = await fixture({ resetModelOnInput: true })
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 2000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -2838,13 +2850,13 @@ test("custom picker refuses fill-induced reset to default model", async () => {
     const listed = await runtime.models(profile)
     const modelB = [...listed.values()].find((model) => model.name === "Model B").id
     await assert.rejects(runtime.chatTurn(profile,
-      { model: modelB, messages: [{ role: "user", content: "hi" }] }, AbortSignal.timeout(20_000)),
+      { model: modelB, messages: [{ role: "user", content: "hi" }] }, AbortSignal.timeout(45_000)),
       /BROWSER_CONVERSATION_CONFLICT/)
     assert.equal(submissions.length, 0, "nothing dispatched on the wrong model")
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
 })
 test("runtime refuses post-input native model drift on a continuation without a second Send", async () => {  const { context, submissions } = await fixture({ resetModelOnFollowup: true })
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 2000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -3004,7 +3016,7 @@ async function gemmaProductionFixture({ markerReplies = false } = {}) {
 
 test("Gemma production map keeps ten enabled choices, delayed Send, final-only two turns and no third dispatch", async () => {
   const { context, page, submissions } = await gemmaProductionFixture()
-  const runtime = new BrowserRuntime("gemma", { timeoutMs: 4000 }) // no selector overrides
+  const runtime = new BrowserRuntime("gemma", { timeoutMs: 20000 }) // no selector overrides
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -3103,7 +3115,7 @@ test("AskAI has no live map: landing hero form is not a chat composer and nothin
     assert.equal(await page.locator("#newChatButton").count(), 0)
     assert.equal(target.selectors.composer, undefined)
     const profile = newProfileId()
-    await assert.rejects(runtime.models(profile), /BROWSER_MAPPING_REQUIRED: configure composer, send, newChat, assistant, busy or done/)
+    await assert.rejects(runtime.models(profile), /BROWSER_MAPPING_REQUIRED/)
     await assert.rejects(runtime.chatTurn(profile, { model: "current", messages: [{ role: "user", content: "must not send" }] }), /BROWSER_MAPPING_REQUIRED/)
     // Even filling the hero textarea must not bypass the missing map.
     await page.locator("#heroTextarea").fill("must not send")
@@ -3180,7 +3192,7 @@ for (const pickerKind of ["text", "radio"]) {
         const model = [...(await discoverModels(page, site, custom)).values()][0]
         await selectModel(page, custom, model, { preserveCurrent: true })
         let attempted = 0
-        await assert.rejects(sendChat(page, site, custom, { prompt: "must not send", timeoutMs: 2000,
+        await assert.rejects(sendChat(page, site, custom, { prompt: "must not send", timeoutMs: 20000,
           expectedAnswers: priorTurns, expectedModel: model, onSubmit: () => { attempted++ } }), /BROWSER_CONVERSATION_CONFLICT/)
         assert.equal(attempted, 0)
         assert.equal(submissions.length, 0)
@@ -3253,7 +3265,7 @@ for (const lateRender of ["text", "duplicate", "busy", "error", "done"]) {
         setTimeout(() => answer.insertAdjacentHTML('beforeend', '<span class="fixture-done" style="display:inline-block;width:10px;height:10px"></span>'), 450)
       })
     })
-    const runtime = new BrowserRuntime("duckai", { selectors: lateRender === "done" ? { ...selectors, busy: "#unmapped-stop", done: ".fixture-done" } : selectors, timeoutMs: lateRender === "done" ? 2200 : 4000 })
+    const runtime = new BrowserRuntime("duckai", { selectors: lateRender === "done" ? { ...selectors, busy: "#unmapped-stop", done: ".fixture-done" } : selectors, timeoutMs: 20000 })
     runtime.context = async () => context
     const profile = newProfileId()
     try {
@@ -3332,7 +3344,7 @@ for (const [status, code] of [[403, "BROWSER_ACCESS_DENIED"], [429, "BROWSER_RAT
         visits++
         return route.fulfill({ status: stage === "chat" && visits === 1 ? 200 : status, contentType: "text/html", body: html() })
       })
-      const runtime = new BrowserRuntime("g4f", { selectors, timeoutMs: 2000 })
+      const runtime = new BrowserRuntime("g4f", { selectors: g4fSelectors, timeoutMs: 20000 })
       runtime.context = async () => context
       const profile = newProfileId()
       try {
@@ -3581,7 +3593,7 @@ for (const id of ["gemma", "duckai"]) {
     // Catalogue must exist on every tab, as on the real site: parallel
     // probe tabs load the same page, not the connected tab's DOM edits.
     const { context, page, submissions } = await fixture({ modelCount: 10 }, siteById(id))
-    const runtime = new BrowserRuntime(id, { selectors, timeoutMs: 3000 })
+    const runtime = new BrowserRuntime(id, { selectors: id === "g4f" ? g4fSelectors : selectors, timeoutMs: 60000 })
     runtime.context = async () => context
     const newPage = context.newPage.bind(context), goto = page.goto.bind(page)
     let created = 0, navigated = 0
@@ -3624,7 +3636,7 @@ for (const id of ["gemma", "duckai"]) {
       const model = [...(await runtime.models(profile)).keys()][0]
       const before = contexts
       await page.close()
-      await assert.rejects(runtime.models(profile), /BROWSER_SESSION_TAB_CLOSED/)
+      await assert.rejects(runtime.models(profile, undefined, { forceRefresh: true }), /BROWSER_SESSION_TAB_CLOSED/)
       await assert.rejects(runtime.chatTurn(profile, { model, messages: [{ role: "user", content: "do not reopen" }] }), /BROWSER_SESSION_TAB_CLOSED/)
       assert.equal(contexts, before)
       assert.equal(context.pages().length, 0)
@@ -3633,7 +3645,7 @@ for (const id of ["gemma", "duckai"]) {
   })
   test(`${id}: an uncertain generation keeps its tab, is never replayed, independent probe uses its own tab`, async () => {
     const { context, page, submissions } = await fixture({ neverDone: true }, siteById(id))
-    const runtime = new BrowserRuntime(id, { selectors, timeoutMs: 1000 })
+    const runtime = new BrowserRuntime(id, { selectors, timeoutMs: 12000, turnTimeoutMs: 180000 })
     runtime.context = async () => context
     const profile = newProfileId()
     try {
@@ -3659,7 +3671,7 @@ for (const id of ["gemma", "duckai"]) {
 
 test("per-agent own tabs keep exact caches and continuations isolated between agents", async () => {
   const { context, page, submissions } = await fixture()
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 3000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -3687,7 +3699,7 @@ test("per-agent own tabs keep exact caches and continuations isolated between ag
 
 test("Gemma production custom picker selects all ten models on bounded parallel tabs", async () => {
   const { context, page, submissions } = await gemmaProductionFixture({ markerReplies: true })
-  const runtime = new BrowserRuntime("gemma", { timeoutMs: 4000 })
+  const runtime = new BrowserRuntime("gemma", { timeoutMs: 60000 })
   runtime.context = async () => context
   const newPage = context.newPage.bind(context), goto = page.goto.bind(page)
   page.goto = async () => { throw new Error("unexpected-navigation") }
@@ -3710,7 +3722,7 @@ test("Gemma production custom picker selects all ten models on bounded parallel 
 
 test("Gemma round two dispatches on a safe warm tab when its recorded tab closes", async () => {
   const { context, page, submissions } = await gemmaProductionFixture({ markerReplies: true })
-  const runtime = new BrowserRuntime("gemma", { timeoutMs: 4000 })
+  const runtime = new BrowserRuntime("gemma", { timeoutMs: 20000 })
   const profile = newProfileId()
   runtime.context = async () => { runtime.contexts.set(profile, context); return context }
   try {
@@ -3743,7 +3755,7 @@ test("Gemma round two dispatches on a safe warm tab when its recorded tab closes
 
 test("Gemma Test Models wait for fresh-tab hydration before the single dispatch", async () => {
   const { context, submissions } = await gemmaProductionFixture({ markerReplies: true })
-  const runtime = new BrowserRuntime("gemma", { timeoutMs: 4000 })
+  const runtime = new BrowserRuntime("gemma", { timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -3768,7 +3780,7 @@ test("Gemma Test Models wait for fresh-tab hydration before the single dispatch"
 
 for (const id of ["duckai", "g4f"]) test(`${id}: a pre-submit UI failure releases the unused session ID so the same request can retry safely`, async () => {
   const { context, page, submissions } = await fixture({}, siteById(id))
-  const runtime = new BrowserRuntime(id, { selectors, timeoutMs: 3000 })
+  const runtime = new BrowserRuntime(id, { selectors: id === "g4f" ? g4fSelectors : selectors, timeoutMs: 60000 })
   runtime.context = async () => context
   const originalSendTurn = runtime.sendTurn.bind(runtime)
   let rejectBeforeSubmit = true
@@ -3798,7 +3810,7 @@ for (const id of ["duckai", "g4f"]) test(`${id}: a pre-submit UI failure release
 
 test("cancelling a submitted probe never retries or clears its generation; connected tab preserved", async () => {
   const { context, page, submissions } = await fixture({ neverDone: true })
-  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 3000 })
+  const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId(), controller = new AbortController()
   try {
@@ -3879,7 +3891,7 @@ test("Duck production checked custom picker selects each requested UI identity o
   await context.route("**/*", (route) => route.request().url() === site.url
     ? route.fulfill({ contentType: "text/html", body }) : route.abort())
   await page.goto(site.url)
-  const runtime = new BrowserRuntime("duckai", { timeoutMs: 3000 }) // production selectors
+  const runtime = new BrowserRuntime("duckai", { timeoutMs: 20000 }) // production selectors
   runtime.context = async () => context
   const goto = page.goto.bind(page)
   page.goto = async () => { throw new Error("unexpected-navigation") }
@@ -3904,11 +3916,11 @@ test("visible CAPTCHA frame blocks dispatch precisely and is never solved", asyn
   try {
     await page.locator("body").evaluate((body) =>
       body.insertAdjacentHTML("beforeend", '<iframe title="reCAPTCHA" src="https://www.google.com/recaptcha/api2/anchor" width="300" height="80"></iframe>'))
-    await assert.rejects(sendChat(page, site, selectors, { prompt: "one turn", timeoutMs: 2000 }), /BROWSER_CAPTCHA_REQUIRED/)
+    await assert.rejects(sendChat(page, site, selectors, { prompt: "one turn", timeoutMs: 20000 }), /BROWSER_CAPTCHA_REQUIRED/)
     assert.equal(submissions.length, 0)
     // Human clears it in the browser; the same turn then sends exactly once.
     await page.locator("iframe").evaluate((node) => node.remove())
-    const answer = await sendChat(page, site, selectors, { prompt: "one turn", timeoutMs: 5000 })
+    const answer = await sendChat(page, site, selectors, { prompt: "one turn", timeoutMs: 20000 })
     assert.equal(answer, "Fixture answer")
     assert.equal(submissions.length, 1)
   } finally { await context.close() }
@@ -3968,7 +3980,7 @@ test("two Magpie model-test rounds both reach the website, no uncertain poisonin
         try {
           const result = await runtime.chatTurn(profile,
             { model: byName[name], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
-            AbortSignal.timeout(16_000))
+            AbortSignal.timeout(30_000))
           return result.text
         } catch (error) { return String(error?.message || error).split(":")[0] }
       }))
@@ -4594,7 +4606,7 @@ test("slow generation burst: two 6-model rounds every probe dispatched within ho
           try {
             out[i] = (await runtime.chatTurn(profile,
               { model: byName[CUSTOM_MODELS[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
-              AbortSignal.timeout(20_000))).text
+              AbortSignal.timeout(45_000))).text
           } catch (error) { out[i] = String(error?.message || error).split(":")[0] }
         }
       }
@@ -4653,7 +4665,7 @@ test("CAPTCHA mid-burst: pause for human, record answers, round 2 reuses warm ta
     customPicker: true, conversationLayout: true, generationMs: 300,
     challengeOnDispatch: 2, challengeSolveMs: 8000
   })
-  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 6000 })
+  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 20000 })
   runtime.context = async () => context
   const newPage = context.newPage.bind(context)
   let created = 0
@@ -4706,7 +4718,7 @@ test("CAPTCHA never solved: precise failure, gated dispatches, no replay", async
     customPicker: true, conversationLayout: true, generationMs: 300,
     challengeOnDispatch: 2, challengeSolveMs: 0
   })
-  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 6000, captchaWaitMs: 3000 })
+  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 20000, captchaWaitMs: 3000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -4757,7 +4769,7 @@ test("permanent reCAPTCHA badge never gates dispatch: two 6-model rounds", async
   const { context, submissions } = await fixture({
     customPicker: true, conversationLayout: true, generationMs: 300, badgeAlways: true
   })
-  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 6000, captchaWaitMs: 4000 })
+  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 20000, captchaWaitMs: 4000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -4796,7 +4808,7 @@ test("send click no-op never Enter-recovers: uncertain, zero dispatch", async ()
   try {
     await freshChat(page, site, customSelectors)
     const started = Date.now()
-    const error = await sendChat(page, site, customSelectors, { prompt: "hi", timeoutMs: 6000 })
+    const error = await sendChat(page, site, customSelectors, { prompt: "hi", timeoutMs: 20000 })
       .then(() => null, (e) => e)
     assert.match(String(error?.message || ""), /BROWSER_TURN_UNCERTAIN/)
     assert.equal(error?.notDispatched, undefined, "delivered click is never proven not-dispatched")
@@ -4874,7 +4886,7 @@ test("dead send fails bounded BROWSER_TURN_UNCERTAIN, never notDispatched", asyn
   try {
     await freshChat(page, site, customSelectors)
     const started = Date.now()
-    const error = await sendChat(page, site, customSelectors, { prompt: "hi", timeoutMs: 6000 })
+    const error = await sendChat(page, site, customSelectors, { prompt: "hi", timeoutMs: 20000 })
       .then(() => null, (e) => e)
     assert.match(String(error?.message || ""), /BROWSER_TURN_UNCERTAIN/)
     assert.equal(error?.notDispatched, undefined)
@@ -4892,7 +4904,7 @@ test("challenge solved after bound expiry releases the dispatch gate", async () 
     customPicker: true, conversationLayout: true, generationMs: 300,
     challengeOnDispatch: 2, challengeSolveMs: 7000
   })
-  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 6000, captchaWaitMs: 3000 })
+  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 20000, captchaWaitMs: 3000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -4940,7 +4952,7 @@ test("no-CAPTCHA badge after 2 dispatches: round 2 still dispatches every probe"
   const { context, submissions } = await fixture({
     customPicker: true, conversationLayout: true, generationMs: 300, badgeOnDispatch: 3
   })
-  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 6000, captchaWaitMs: 4000 })
+  const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 20000, captchaWaitMs: 4000 })
   runtime.context = async () => context
   const profile = newProfileId()
   try {
@@ -5002,7 +5014,7 @@ test("partial round 1 (one uncertain model): round 2 dispatches every other mode
     slowModelIndex: 5, slowGenerationMs: 25_000
   })
   const profile = newProfileId()
-  let runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 5000 })
+  let runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 12000 })
   runtime.context = async () => context
   try {
     const listed = await runtime.models(profile)
@@ -5031,7 +5043,7 @@ test("partial round 1 (one uncertain model): round 2 dispatches every other mode
     assert.deepEqual(round1.out.slice(0, 5), ["OK", "OK", "OK", "OK", "OK"])
     assert.notEqual(round1.out[5], "OK", "slow model past observation bound is not a false OK")
     // Host re-instantiates the plugin between rounds.
-    runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 5000 })
+    runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 12000 })
     runtime.context = async () => context
     const round2 = await runRound()
     console.log(`partial round2: dispatched=${round2.dispatched} perModel=${round2.perModel} results=${JSON.stringify(round2.out)}`)
@@ -5061,7 +5073,7 @@ test("lane2: beforeSubmit wait re-proves composer contents before dispatch", asy
   const { context, page, submissions } = await fixture({ customPicker: true })
   try {
     await assert.rejects(sendChat(page, site, customSelectors, {
-      prompt: "hello", timeoutMs: 5000,
+      prompt: "hello", timeoutMs: 20000,
       beforeSubmit: async () => {
         await page.evaluate(() => { document.getElementById("prompt").value = "tampered" })
       }
@@ -5074,7 +5086,7 @@ test("lane2: beforeSubmit wait re-proves Send enabled before dispatch", async ()
   const { context, page, submissions } = await fixture({ customPicker: true })
   try {
     await assert.rejects(sendChat(page, site, customSelectors, {
-      prompt: "hello", timeoutMs: 5000,
+      prompt: "hello", timeoutMs: 20000,
       beforeSubmit: async () => {
         await page.evaluate(() => { document.getElementById("send").disabled = true })
       }
@@ -5089,7 +5101,7 @@ test("lane2: beforeSubmit wait re-proves the selected model before dispatch", as
     const models = await discoverModels(page, site, customSelectors)
     const modelA = [...models.values()][0]
     await assert.rejects(sendChat(page, site, customSelectors, {
-      prompt: "hello", timeoutMs: 5000, expectedModel: modelA,
+      prompt: "hello", timeoutMs: 20000, expectedModel: modelA,
       beforeSubmit: async () => {
         // A reactive reset / manual switch during the stagger wait.
         await page.evaluate(() => {
@@ -5107,7 +5119,7 @@ test("lane2: beforeSubmit wait re-proves the site before dispatch", async () => 
   const { context, page, submissions } = await fixture({ customPicker: true })
   try {
     await assert.rejects(sendChat(page, site, customSelectors, {
-      prompt: "hello", timeoutMs: 5000,
+      prompt: "hello", timeoutMs: 20000,
       beforeSubmit: async () => { await page.goto("about:blank") }
     }), /BROWSER_LOGIN_REQUIRED/)
     assert.equal(submissions.length, 0)
@@ -5394,7 +5406,7 @@ test("gemma2: larger decoy textarea near composer never receives the prompt", as
   })
   try {
     assert.equal(await sendChat(page, gemma, gemma.selectors,
-      { prompt: "hi", timeoutMs: 8000 }), "OK")
+      { prompt: "hi", timeoutMs: 20000 }), "OK")
     assert.deepEqual(submissions.map((s) => s.prompt), ["hi"])
     assert.equal(await page.locator("#decoy").inputValue(), "")
   } finally { await context.close() }

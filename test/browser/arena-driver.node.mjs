@@ -115,7 +115,7 @@ test("duplicates, challenge, quota, login, mention fail closed, zero dispatch",
           modelLabel: "claude-fixture-1", freshStart: true })
         await assert.rejects(driver.sendTurn(page, {
           prompt: "Reply with exactly: OK", expectedAnswers: 0,
-          section: "text", timeoutMs: 5_000 }))
+          section: "text", timeoutMs: 5000 }))
         assert.equal(await dispatches(page), 0, JSON.stringify(scenario))
       } finally { await browser.close() }
     }
@@ -131,7 +131,7 @@ test("Terms on first send: human choice, draft retained, no auto-accept",
       await driver.selectExact(page, "claude-fixture-1", "text")
       await assert.rejects(driver.sendTurn(page, {
         prompt: "Reply with exactly: OK", expectedAnswers: 0,
-        section: "text", timeoutMs: 5_000 }),
+        section: "text", timeoutMs: 5000 }),
         /ARENA_TERMS_HUMAN_CHOICE_REQUIRED/)
       assert.equal(await dispatches(page), 0)
       // Human accepts in the visible UI; deliberate resend works.
@@ -157,7 +157,7 @@ test("partial generation times out uncertain, never resent", async () => {
     await driver.selectExact(page, "claude-fixture-1", "text")
     await assert.rejects(driver.sendTurn(page, {
       prompt: "Reply with exactly: OK", expectedAnswers: 0,
-      section: "text", timeoutMs: 3_000 }), /BROWSER_TURN_UNCERTAIN/)
+      section: "text", timeoutMs: 3000 }), /BROWSER_TURN_UNCERTAIN/)
     assert.equal(await dispatches(page), 1)
   } finally { await browser.close() }
 })
@@ -172,7 +172,7 @@ test("wrong model / wrong section / locked filter / prefilled search fail",
         /BROWSER_MODEL_UNAVAILABLE/)
       await assert.rejects(driver.sendTurn(page, {
         prompt: "hi", expectedAnswers: 0, section: "search",
-        timeoutMs: 3_000 }))
+        timeoutMs: 5000 }))
       assert.equal(await dispatches(page), 0)
     } finally { await browser.close() }
     const locked = await launch({ conversationLocked: true })

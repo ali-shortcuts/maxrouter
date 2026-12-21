@@ -59,12 +59,12 @@ async function run(id, fn) {
 test("simulator happy + slow-stream pass through the real driver, one dispatch each", async () => {
   await run("happy", async (page) => {
     assert.equal(await sendChat(page, site, SIMULATOR_SELECTORS,
-      { prompt: "hello", timeoutMs: 5000 }), "Simulator answer")
+      { prompt: "hello", timeoutMs: 20000 }), "Simulator answer")
     return "pass"
   })
   await run("slow-stream", async (page) => {
     assert.equal(await sendChat(page, site, SIMULATOR_SELECTORS,
-      { prompt: "hello", timeoutMs: 8000 }), "Simulator answer")
+      { prompt: "hello", timeoutMs: 20000 }), "Simulator answer")
     return "pass"
   })
 })

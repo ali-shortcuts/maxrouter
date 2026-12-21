@@ -210,7 +210,7 @@ test("partial answer without action row never completes as final", async () => {
     await page.evaluate(() => { window.__delay = 60_000 })
     await assert.rejects(sendDeepSeekChat(page, site, {
       prompt: "hello", expectedAnswers: 0, expectedModel: model,
-      timeoutMs: 2_500 }), /BROWSER_RESPONSE_TIMEOUT/)
+      timeoutMs: 2500 }), /BROWSER_RESPONSE_TIMEOUT/)
     assert.equal(await page.evaluate(() => window.__dispatches), 1)
   } finally { await page.close() }
 })
