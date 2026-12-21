@@ -4,7 +4,50 @@
 // validateTurnMode after merging, where cross-field rules live.
 import { normalizeToolOptIns } from "./model-tests.mjs"
 
-const ALLOWED_OPTIONS = new Set(["selectors", "channel", "executablePath", "timeoutMs", "maxConversations", "conversationIdleMs", "captchaWaitMs", "toolOptIns", "catalogueScope"])
+const ALLOWED_OPTIONS = new Set(["selectors", "channel", "executablePath", "timeoutMs", "turnTimeoutMs", "maxConversations", "conversationIdleMs", "captchaWaitMs", "toolOptIns", "catalogueScope"])
+// Effective browser class for doctor/bug-monitor/418 guidance.
+// Facts only, closed enums: the executablePath itself is never
+// returned or echoed (it carries the owner's home/username).
+// Launch precedence (runtime): executablePath overrides channel;
+// no choice defaults to Google Chrome with an Edge fallback only
+// when Chrome is missing. A bundled Chromium (Playwright cache /
+// headless shell / channel "chromium") is not Google Chrome: sites
+// such as Duck.ai may refuse its chat POSTs (HTTP 418) even though
+// pages and model discovery load, so the class must be visible.
+export const BROWSER_CLASSES = Object.freeze(
+  ["chrome", "msedge", "bundled-chromium", "custom-executable"])
+export function effectiveBrowser(options = {}) {
+  const source = options && typeof options === "object" ? options : {}
+  const configuredChannel = ["chrome", "msedge", "chromium"]
+    .includes(source.channel) ? source.channel : null
+  const executablePath = typeof source.executablePath === "string"
+    && source.executablePath ? source.executablePath : null
+  if (executablePath) {
+    const segments = executablePath.toLowerCase().split(/[\\/]+/)
+    const base = segments.at(-1) || ""
+    const bundledChromium = segments.some((segment) =>
+      segment === "ms-playwright" || segment.startsWith("chromium-")
+      || segment === "headless_shell" || segment === "chrome-headless-shell")
+      || /^chromium(\.exe)?$/.test(base) || /^headless_shell(\.exe)?$/.test(base)
+    return Object.freeze({
+      browserClass: bundledChromium ? "bundled-chromium" : "custom-executable",
+      effectiveChannel: null, configuredChannel,
+      channelOverridden: configuredChannel !== null,
+      bundledChromium, fallbackChannel: null })
+  }
+  if (configuredChannel === "chromium") return Object.freeze({
+    browserClass: "bundled-chromium", effectiveChannel: "chromium",
+    configuredChannel, channelOverridden: false,
+    bundledChromium: true, fallbackChannel: null })
+  if (configuredChannel) return Object.freeze({
+    browserClass: configuredChannel, effectiveChannel: configuredChannel,
+    configuredChannel, channelOverridden: false,
+    bundledChromium: false, fallbackChannel: null })
+  return Object.freeze({
+    browserClass: "chrome", effectiveChannel: "chrome",
+    configuredChannel: null, channelOverridden: false,
+    bundledChromium: false, fallbackChannel: "msedge" })
+}
 export function validateOptions(options) {
   if (!options || typeof options !== "object" || Array.isArray(options)) throw new Error("INVALID_BROWSER_OPTIONS")
   if (options.selectors !== undefined && (!options.selectors || typeof options.selectors !== "object" || Array.isArray(options.selectors))) throw new Error("INVALID_SELECTORS")
@@ -17,7 +60,7 @@ export function validateOptions(options) {
       : "BROWSER_ONLY_POLICY: unsupported option (name not shown)")
   if (options.channel !== undefined && !["chrome", "msedge", "chromium"].includes(options.channel)) throw new Error("INVALID_BROWSER_CHANNEL")
   if (options.executablePath !== undefined && (typeof options.executablePath !== "string" || !options.executablePath)) throw new Error("INVALID_BROWSER_EXECUTABLE")
-  for (const [key, min, max] of [["timeoutMs", 1000, 600_000], ["maxConversations", 1, 16], ["conversationIdleMs", 60_000, 86_400_000], ["captchaWaitMs", 1000, 900_000]]) {
+  for (const [key, min, max] of [["timeoutMs", 1000, 600_000], ["turnTimeoutMs", 1000, 1_800_000], ["maxConversations", 1, 16], ["conversationIdleMs", 60_000, 86_400_000], ["captchaWaitMs", 1000, 900_000]]) {
     if (options[key] !== undefined && (!Number.isInteger(options[key]) || options[key] < min || options[key] > max)) throw new Error("INVALID_BROWSER_OPTIONS")
   }
   // Explicit Arena catalogue scope: model identity is scoped by mode

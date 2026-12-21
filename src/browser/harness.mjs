@@ -28,15 +28,17 @@ import {
 } from "./accounts.mjs"
 import {
   resolveHostAccount, accountsProjection, accountModelIdentity,
-  isAccountModelId
+  isAccountModelId, loadAccountRegistry
 } from "./host-accounts.mjs"
+import { AccountManagement, ACCOUNT_CONNECT_METHODS } from "./account-management.mjs"
 import { readBoundedLocalText } from "./local-text.mjs"
 import { BrowserRuntime } from "./runtime.mjs"
 import { SITES, siteById, selectorMap, mappingReport } from "./sites.mjs"
 import { modelReadiness, accountReadiness } from "../doctor.mjs"
 import { digest, validConversationKey } from "./conversations.mjs"
 import { CheckpointStore, CHECKPOINT_PHASES } from "./checkpoint.mjs"
-import { testedFlagsOf, sanitizedArenaRouting } from "./provider.mjs"
+import { testedFlagsOf, sanitizedArenaRouting, capToolClaimFlags } from "./provider.mjs"
+import { createModelIdentity, arenaToolClaimEligible, classifyModelId } from "./model-identity.mjs"
 import {
   MODEL_TEST_TIERS, normalizeClaimKey, createClaim, createClaimStore,
   canRunTier, claimSummary, modelTestCapabilityFlags,
@@ -55,6 +57,12 @@ const UNTESTED = Object.freeze(modelTestCapabilityFlags(
 function capabilities(tested = UNTESTED) {
   return {
     textOnly: true, nativeTools: false, nativeStreaming: false,
+    // Explicit, never omitted: a host/gateway that defaults a
+    // missing tool_call to true must not advertise tools for an
+    // untested model. True only on validated L4+ tested flags;
+    // a per-model owner opt-in is labelled on the model row
+    // itself (toolOptIn), not upgraded here.
+    tool_call: tested?.toolCallClaim === true,
     toolBridge: { ...TOOL_BRIDGE }, tested: { ...tested }
   }
 }
@@ -202,6 +210,24 @@ export function readHarnessConnections(file) {
     ...readConnectionsFile(connectionsFile())
   })
 }
+/**
+ * Forget one legacy connection pointer (account removal): the map
+ * is rewritten without that site, but only when it still points at
+ * exactly this profile — another account's pointer is never
+ * cleared. The profile directory itself is untouched here.
+ */
+export async function forgetConnection(site, profile, file) {
+  checkedConnections({ [site]: profile })
+  const write = (current) => {
+    if (current[site] !== profile) return current
+    const next = { ...current }
+    delete next[site]
+    return next
+  }
+  if (file !== undefined)
+    return persistConnections(file, () => write(readHarnessConnections(file)))
+  return persistConnections(connectionsFile(), () => write(readHarnessConnections()))
+}
 /** Writes always land in the new directory, carrying legacy entries over. */
 export async function rememberConnection(site, profile, file) {
   checkedConnections({ [site]: profile })
@@ -238,7 +264,8 @@ export class BrowserHarness {
     runtimeFactory = (site) => new BrowserRuntime(site, optionsForSite(site)),
     modelTestClaims = [], modelTestProbeFactory = null,
     checkpointStore = null, now = Date.now,
-    accountRegistry = null, accountLeases = null, accountConnected = null
+    accountRegistry = null, accountLeases = null, accountConnected = null,
+    accountStore = null
   } = {}) {
     this.connections = checkedConnections(connections)
     this.runtimeFactory = runtimeFactory
@@ -255,6 +282,27 @@ export class BrowserHarness {
     if (accountConnected !== null && typeof accountConnected !== "function")
       throw new Error("BROWSER_ACCOUNT_INVALID: accountConnected must be a function")
     this.accountConnected = accountConnected
+    // Durable registry store for account management actions
+    // (maxrouter_accounts). Without it management refuses precisely
+    // instead of mutating a snapshot that would vanish on restart.
+    if (accountStore !== null
+      && (typeof accountStore?.load !== "function"
+        || typeof accountStore?.initializeFromLegacy !== "function"))
+      throw new Error("BROWSER_ACCOUNT_INVALID: accountStore must be an AccountRegistryStore")
+    this.accountStore = accountStore
+    this.accountManagement = accountStore ? new AccountManagement({
+      store: accountStore,
+      connections: () => this.connections,
+      connectedFor: accountConnected
+        ? (siteId, account) => accountConnected(siteId, account) : null,
+      forgetConnection: async (siteId, profileId) => {
+        if (this.connections[siteId] !== profileId) return
+        const next = { ...this.connections }
+        delete next[siteId]
+        this.connections = Object.freeze(next)
+        await forgetConnection(siteId, profileId)
+      }
+    }) : null
     // Per-account catalogue identity cache: site\0accountId ->
     // Map(ui3 -> baseModelId), from this account's own discovery.
     this.accountCatalogues = new Map()
@@ -409,7 +457,26 @@ export class BrowserHarness {
   // configError and as the mapping error, defaults never substituted.
   siteMapping(site) {
     try {
-      const mapping = mappingReport(site, selectorMap(site, optionsForSite(site.id).selectors))
+      const options = optionsForSite(site.id)
+      const mapping = mappingReport(site, selectorMap(site, options.selectors))
+      // Candidate Arena (no custom selector map): no reviewed map
+      // exists (chatReady stays false, liveChatVerified false), but
+      // the structural driver may attempt discovery/chat and fails
+      // closed with zero dispatch unless every locator validates
+      // uniquely on the current signed-in page. Gates allow the
+      // attempt; the runtime validation decides.
+      if (site.id === "arena"
+        && !(options.selectors && Object.keys(options.selectors).length))
+        return { mappingReady: false, candidateDriver: true,
+          mapping: { ...mapping, error: null } }
+      // Arena catalogueScope is wired through config/options; a
+      // complete map without an explicit scope still cannot mint
+      // scoped identities, so readiness stays mapping-required.
+      if (site.id === "arena" && mapping.chatReady && !options.catalogueScope)
+        return { mappingReady: false,
+          mapping: { ...mapping, chatReady: false,
+            missing: [...mapping.missing, "catalogueScope"],
+            error: "BROWSER_MAPPING_REQUIRED" } }
       const error = mapping.chatReady ? null
         : mapping.missing.length === 1 && /^[A-Z][A-Z0-9_]+$/.test(mapping.missing[0])
           ? mapping.missing[0] : "BROWSER_MAPPING_REQUIRED"
@@ -429,7 +496,7 @@ export class BrowserHarness {
   }
   listSites() {
     return SITES.map((site) => {
-      const { mappingReady, configError, mapping } = this.siteMapping(site)
+      const { mappingReady, candidateDriver, configError, mapping } = this.siteMapping(site)
       const toolOptIns = this.toolOptInsFor(site.id)
       if (this.accountRegistry) {
         const accounts = accountsProjection(this.accountRegistry, site.id, {
@@ -442,7 +509,8 @@ export class BrowserHarness {
           id: site.id, name: site.label,
           connectionConfigured: accounts.some(
             (account) => account.enabled && account.state === "connected"),
-          mappingReady, ...(configError ? { configError } : {}),
+          mappingReady, candidateDriver: candidateDriver ? "candidate-structural" : null,
+          ...(configError ? { configError } : {}),
           // Site readiness is the active account's readiness; every
           // account's own readiness rides in `accounts`.
           readiness: active?.readiness ?? modelReadiness({
@@ -456,7 +524,8 @@ export class BrowserHarness {
       return {
         id: site.id, name: site.label,
         connectionConfigured: Object.hasOwn(this.connections, site.id),
-        mappingReady, ...(configError ? { configError } : {}),
+        mappingReady, candidateDriver: candidateDriver ? "candidate-structural" : null,
+          ...(configError ? { configError } : {}),
         // Per-site readiness (no exact model identity here): tier
         // untested, tool_call reason, map state, one next action.
         readiness: modelReadiness({ site: site.id, mapping, now: this.now(), toolOptIns }),
@@ -512,6 +581,15 @@ export class BrowserHarness {
     fields(input, ["site", "account", ...IDENTITY_FIELDS])
     const keyFor = identityKeyFactory(input)
     signal?.throwIfAborted()
+    // No selectable models on any host while the chat map is
+    // missing: refuse precisely before a runtime/browser exists,
+    // whatever a catalogue-only picker (G4F modelSelect) could read.
+    const gate = this.siteMapping(siteById(input.site))
+    if (!gate.mappingReady && !gate.candidateDriver) {
+      const code = gate.mapping.error || "BROWSER_MAPPING_REQUIRED"
+      this.recordDiscovery(input.site, new Error(code))
+      throw new Error(code)
+    }
     return this.run(async () => {
       const { runtime, profile, account, lease } =
         this.connection(input.site, input.account)
@@ -530,9 +608,10 @@ export class BrowserHarness {
       return {
         site: input.site,
         ...(account ? { account: this.accountView(account) } : {}),
-        // Only id/name leave the harness, plus validated tested flags
-        // and a live config owner tool opt-in (below). Runtime-supplied
-        // capability/tested/opt-in claims are never passed through.
+        // Only id/name leave the harness, plus the verified scoped
+        // identity (below), validated tested flags and a live config
+        // owner tool opt-in. Runtime-supplied capability/tested/
+        // opt-in claims are never passed through.
         models: [...models.values()].flatMap((entry) => {
           // Website-controlled display name: one bounded line, no
           // control/bidi forgery; a nameless row is dropped, never
@@ -546,12 +625,32 @@ export class BrowserHarness {
           // Account mode advertises only ui3 identities minted from
           // this account's own catalogue rows; a row without a
           // verifiable scope is dropped, never listed unscoped.
-          let id = entry?.id, baseModelId = null
+          let id = entry?.id, baseModelId = null, identity = null
           if (account) {
-            const identity = accountModelIdentity(account.id, entry, input.site)
+            identity = accountModelIdentity(account.id, entry, input.site)
             if (!identity) return []
             id = identity.id
             baseModelId = identity.baseModelId
+          } else {
+            // Verified scoped identity propagation (Arena section/
+            // model kind for DSH/MCP labels): recompute from the
+            // row scope and require the advertised id to match.
+            // A scopeless/mismatched row keeps listing by id/name
+            // only, with no identity and no Arena tool claim.
+            const scope = entry?.identity ?? entry?.scope ?? null
+            const value = scope?.value ?? entry?.value
+            if (value !== undefined) {
+              try {
+                const scoped = createModelIdentity({
+                  site: scope?.site ?? input.site, mode: scope?.mode,
+                  modality: scope?.modality, provider: scope?.provider,
+                  value, name: entry?.fullName ?? entry?.name, kind: entry?.kind
+                })
+                if (scoped.site === input.site
+                    && (classifyModelId(id) !== "scoped-v2" || id === scoped.id))
+                  identity = scoped
+              } catch { identity = null }
+            }
           }
           // Forward the catalogue row's legacyId + modelTestFlags
           // (DSH bridge migration/labels). Row flags pass the one
@@ -564,7 +663,13 @@ export class BrowserHarness {
           const legacyId = typeof entry?.legacyId === "string"
             && /^ui-[0-9a-f]{32}$/.test(entry.legacyId) ? entry.legacyId : null
           const flags = testedFlagsOf(entry, this.now())
-          const tested = keyFor ? this.testedFor(keyFor(id)) : flags
+          // Arena tool claims need a named Chat+Text/Code identity;
+          // other sections/router labels (or no verified identity)
+          // are capped below L4 and get no owner opt-in.
+          const toolEligible = input.site !== "arena"
+            || (identity !== null && arenaToolClaimEligible(identity))
+          const tested = capToolClaimFlags(
+            keyFor ? this.testedFor(keyFor(id)) : flags, toolEligible)
           // Owner tool opt-in (model-tests.mjs): forwarded only from
           // this site's validated config for this exact scoped
           // identity, never from the catalogue row, and never over
@@ -575,9 +680,22 @@ export class BrowserHarness {
           // that is the ui3 id, so a legacy ui2 opt-in never carries
           // across accounts and a ui3 opt-in never enables another
           // account (or the unscoped entry).
-          const optIn = tested.toolCallClaim === true || tested.failed === true
+          const optIn = !toolEligible || tested.toolCallClaim === true
+              || tested.failed === true
             ? null : activeToolOptIn(toolOptIns, id, this.now())
-          return [{ id, name, tested, modelTestFlags: tested,
+          return [{ id, name,
+            // Explicit on every row (never omitted for a host to
+            // default true): false unless validated L4+ flags or
+            // the labelled live owner opt-in below. A runtime row
+            // claiming tool_call:true proves nothing here.
+            tool_call: tested.toolCallClaim === true || optIn !== null,
+            tested, modelTestFlags: tested,
+            ...(identity ? { identity: {
+              site: identity.site, mode: identity.mode,
+              modality: identity.modality, provider: identity.provider,
+              kind: identity.kind,
+              ...(account ? { accountId: account.id } : {})
+            } } : {}),
             ...(baseModelId ? { baseModelId } : {}),
             ...(legacyId ? { legacyId } : {}),
             ...(optIn ? { toolOptIn: { ...optIn } } : {}) }]
@@ -601,6 +719,10 @@ export class BrowserHarness {
     if (!validConversationKey(input.conversationId)) throw new Error("BROWSER_INVALID_CONVERSATION")
     const agent = agentScope(input.agent)
     signal?.throwIfAborted()
+    // Mapping-required precedes login-required on chat too.
+    const gate = this.siteMapping(siteById(input.site))
+    if (!gate.mappingReady && !gate.candidateDriver)
+      throw new Error(gate.mapping.error || "BROWSER_MAPPING_REQUIRED")
     return this.run(async () => {
       const { runtime, profile, account, lease } =
         this.connection(input.site, input.account)
@@ -631,6 +753,18 @@ export class BrowserHarness {
       // Arena routing crosses only in its sanitized coded shape.
       const { arenaRouting: _rawRouting, ...rest } = result
       const arena = sanitizedArenaRouting(result)
+      // A tool call whose own routing record says dispatch was not
+      // allowed (or only a fixture switch landed) is a forged live
+      // claim: fail closed with the routing code, never hand the
+      // host a call to execute.
+      if (result.toolCall && arena?.arenaRouting
+          && (arena.arenaRouting.dispatchAllowed !== true
+            || arena.arenaRouting.sectionSwitch?.fixture === true)) {
+        const error = new Error(arena.arenaRouting.code
+          || "ARENA_SECTION_UNMAPPED")
+        error.arenaRouting = arena.arenaRouting
+        throw error
+      }
       return { ...rest, ...(arena ?? {}),
         ...(account ? { account: this.accountView(account) } : {}),
         toolBridge: { ...TOOL_BRIDGE }, capabilities: capabilities() }
@@ -721,6 +855,18 @@ export class BrowserHarness {
     signal?.throwIfAborted()
     const claim = this.claimStore.get(key)
       ?? createClaim(key, { now: this.now() })
+    // L0/L1 must never claim listed/selectable while the chat map is
+    // missing, even if a picker could be read catalogue-only.
+    const gate = this.siteMapping(siteById(input.site))
+    if (!gate.mappingReady && !gate.candidateDriver) {
+      const code = gate.mapping.error || "BROWSER_MAPPING_REQUIRED"
+      this.recordDiscovery(input.site, new Error(code))
+      return this.modelTestResult({
+        key, claim, status: "blocked", code, dispatched: false,
+        results: [{ level: 0, tierId: MODEL_TEST_TIERS[0].id,
+          status: "blocked", code, dispatched: false, evidence: null }]
+      })
+    }
     if (level !== undefined) {
       const gate = canRunTier(claim, level, this.now())
       if (!gate.ok) return this.modelTestResult({
@@ -903,7 +1049,8 @@ export class BrowserHarness {
             ...checkpoint.stall,
             challengeWaiting: checkpoint.stall.kind === "challenge",
             paused: checkpoint.phase === "paused-challenge"
-              || checkpoint.phase === "paused-login",
+              || checkpoint.phase === "paused-login"
+              || checkpoint.phase === "paused-terms",
             resumable: checkpoint.resumable,
             checkpointId: checkpoint.checkpointId,
             phase: checkpoint.phase
@@ -921,6 +1068,7 @@ export class BrowserHarness {
         ...(account ? { account: this.accountView(account),
           accounts: site.accounts } : {}),
         mappingReady: site.mappingReady,
+        candidateDriver: site.candidateDriver ?? null,
         ...(site.configError ? { configError: site.configError } : {}),
         // Per-model readiness: exact tier/tool_call reason/next action
         // when model+auth identity was supplied, identity-required
@@ -960,6 +1108,87 @@ export class BrowserHarness {
       } finally { lease?.release() }
     })
   }
+  /**
+   * Account management (MCP maxrouter_accounts): list/add/rename/
+   * enable/disable/set-active/remove/connect over the durable
+   * registry, with strict per-action fields. Mutations update this
+   * harness's registry snapshot immediately, so the running host
+   * routes the new account without a restart; connect returns the
+   * exact CLI/host next step instead of launching an interactive
+   * sign-in (or accepting a cookie) through MCP.
+   */
+  async accounts(input, signal) {
+    fields(input, ["action", "site", "account", "label", "enabled",
+      "confirm", "profileDisposition", "method"])
+    signal?.throwIfAborted()
+    if (!this.accountManagement)
+      throw new Error("ACCOUNT_REGISTRY_UNAVAILABLE: account management needs the durable registry store; use the maxrouter accounts CLI or restart through the MCP entry")
+    const action = input.action
+    const actions = ["list", "add", "rename", "enable", "disable",
+      "set-active", "remove", "connect"]
+    if (!actions.includes(action)) throw new Error("INVALID_MESSAGES")
+    const allowed = {
+      list: ["action", "site"],
+      add: ["action", "site", "label", "enabled"],
+      rename: ["action", "site", "account", "label"],
+      enable: ["action", "site", "account"],
+      disable: ["action", "site", "account"],
+      "set-active": ["action", "site", "account"],
+      remove: ["action", "site", "account", "confirm", "profileDisposition"],
+      connect: ["action", "site", "account", "method"]
+    }[action]
+    if (Object.keys(input).some((key) => !allowed.includes(key)))
+      throw new Error("INVALID_MESSAGES")
+    if (action !== "list" && input.site === undefined)
+      throw new Error("INVALID_MESSAGES")
+    if (input.site !== undefined) siteById(input.site)
+    const needsAccount = !["list", "add"].includes(action)
+    if (needsAccount && (typeof input.account !== "string"
+      || !validProfileId(input.account)))
+      throw new Error("BROWSER_ACCOUNT_INVALID: account must be the stable account ID from maxrouter_accounts list, never a label, slot, email or profile reference")
+    if (action === "add" && input.enabled !== undefined
+      && typeof input.enabled !== "boolean")
+      throw new Error("INVALID_MESSAGES")
+    if (action === "rename" && typeof input.label !== "string")
+      throw new Error("INVALID_MESSAGES")
+    if (action === "connect" && input.method !== undefined
+      && !ACCOUNT_CONNECT_METHODS.includes(input.method))
+      throw new Error("INVALID_MESSAGES")
+    return this.run(async () => {
+      const management = this.accountManagement
+      let result
+      switch (action) {
+        case "list": result = await management.list(input.site ?? null); break
+        case "add": result = await management.add(input.site, {
+          ...(input.label === undefined ? {} : { label: input.label }),
+          ...(input.enabled === undefined ? {} : { enabled: input.enabled })
+        }); break
+        case "rename":
+          result = await management.rename(input.site, input.account, input.label); break
+        case "enable":
+          result = await management.setEnabled(input.site, input.account, true); break
+        case "disable":
+          result = await management.setEnabled(input.site, input.account, false); break
+        case "set-active":
+          result = await management.setActive(input.site, input.account); break
+        case "remove": {
+          result = await management.remove(input.site, input.account, {
+            confirm: input.confirm,
+            profileDisposition: input.profileDisposition
+          })
+          this.accountCatalogues.delete(`${input.site}\0${input.account}`)
+          this.discoveryErrors.delete(this.discoveryKey(input.site, input.account))
+          break
+        }
+        case "connect":
+          result = await management.connectNextStep(
+            input.site, input.account, input.method ?? "browser"); break
+      }
+      if (result?.registry) this.accountRegistry = result.registry
+      const { registry: _registry, ...publicResult } = result
+      return { action, ...publicResult }
+    })
+  }
   dispose() {
     if (this.disposing) return this.disposing
     this.closed = true
@@ -969,4 +1198,30 @@ export class BrowserHarness {
     })()
     return this.disposing
   }
+}
+
+/**
+ * Production harness with the multi-account registry wired in: the
+ * legacy connections map migrates into the durable registry in place
+ * (Account 1, same isolated profile), every call resolves its account
+ * explicitly (omitted = active), and model IDs are account-scoped
+ * ui3-. Shared by the MCP entry and the DSH adapter so both hosts see
+ * the same accounts, routes and identities. A corrupt registry
+ * refuses precisely and is never overwritten. Account management
+ * (maxrouter_accounts / CLI) mutates the durable registry; changes
+ * made through this harness apply immediately, changes made by
+ * another process are picked up on host restart/reload.
+ */
+export async function createAccountBrowserHarness(options = {}) {
+  const connections = options.connections ?? readHarnessConnections()
+  const { registry, leases, store } = await loadAccountRegistry({
+    connections,
+    ...(options.accountRegistryStore
+      ? { store: options.accountRegistryStore } : {})
+  })
+  const { accountRegistryStore: _store, ...rest } = options
+  return new BrowserHarness({
+    ...rest, connections, accountRegistry: registry, accountLeases: leases,
+    accountStore: store
+  })
 }

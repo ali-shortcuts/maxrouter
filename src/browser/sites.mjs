@@ -1,4 +1,5 @@
 import { canonicalModelLabelKey, classifyModelLabel, isPlaceholderModelLabel } from "./model-identity.mjs"
+import { validateLocatorProposal } from "./hardening.mjs"
 
 // This is a closed allowlist, not a configurable endpoint registry.
 // Conversation URLs are deliberately not defaults: never reopen somebody's old chat.
@@ -207,7 +208,7 @@ const definitions = [
     // manualGoogleStatus("g4f") is "not-offered".
     selectors: {
       composer: "#userInput", send: "#sendButton", newChat: 'button[aria-label="Start a new conversation"]',
-      busy: ".stop_generating:not(.stop_generating-hidden)", modelSelect: "#model"
+      busy: ".stop_generating:not(.stop_generating-hidden)", modelSelect: "#model", providerSelect: "#provider"
     }
   },
   {
@@ -284,9 +285,10 @@ const definitions = [
     // assistant/done. Do NOT run another VM load/send without fresh
     // user authorization; the corrected re-run already consumed load #4
     // / send #3.
-    // Google NOT offered: zero Google buttons/links on landing and
-    // after send, bodyMentionsGoogle false; manualGoogleStatus is
-    // "not-offered" below.
+    // Google NOT OBSERVED in that scope: zero Google buttons/links
+    // on the guest landing and after send, bodyMentionsGoogle false.
+    // No sign-in surface was opened, so absence there is unproven and
+    // manualGoogleStatus is "not-observed" below, never "not-offered".
     selectors: {
       composer: "textarea#chat-input", send: 'button[type="submit"][aria-label="Send message"]',
       newChat: 'a:has-text("New Chat")', busy: 'button:has-text("Cancel message")',
@@ -368,14 +370,35 @@ const definitions = [
     // the signed-in chat surface is unobserved and
     // requireChatMapping fails closed.
   },
-  { id: "arena", label: "Arena", url: "https://arena.ai/", anonymous: false }
+  { id: "arena", label: "Arena", url: "https://arena.ai/", anonymous: false },
+  {
+    id: "deepseek", label: "DeepSeek Chat", url: "https://chat.deepseek.com/", anonymous: false,
+    driver: "deepseek-structural"
+    // Public inspection 2026-12-21: the root redirects to /sign_in;
+    // no guest composer or model UI. Signed-in cloud evidence the
+    // same day (website reply + follow-up proven) shows NO model
+    // selector: only DeepThink/Search styling-only toggles, a
+    // Message DeepSeek composer, unnamed attachment/send, typing
+    // dots, and a Read aloud + Usage cost done row. Chat uses the
+    // reviewed structural driver (deepseek-driver.mjs), not a CSS
+    // selector map, so selectors stay empty and generic CSS
+    // dispatch can never fire. Listing still requires the signed-in
+    // surface in the plugin profile; plugin live proof is pending
+    // owner manual sign-in. The plugin never fills credentials,
+    // clicks Google/Apple, solves a challenge, or enters a
+    // verification code. Free chat is not unlimited: a daily quota
+    // of unpublished size and capacity refusals are reported, so
+    // quota/busy stops are terminal, never retried or evaded.
+    // Terms bar robot/automatic capture-copying and account
+    // sharing; see docs/DEEPSEEK-CHAT.md.
+  }
 ]
 export const SITES = Object.freeze(definitions.map((site) => Object.freeze({
   ...site, selectors: Object.freeze(site.selectors ?? {})
 })))
 export function siteById(id) {
   const site = SITES.find((entry) => entry.id === id)
-  if (!site) throw new Error("UNKNOWN_SITE: only the seven browser sites are supported")
+  if (!site) throw new Error("UNKNOWN_SITE: only the eight browser sites are supported")
   return site
 }
 // Availability of a manual method is not proof of a completed Google login.
@@ -388,28 +411,78 @@ export function manualGoogleStatus(id) {
   // snapshots plus timed samples), so Google sign-in is not offered for G4F.
   if (id === "g4f") return "not-offered"
   // Live 2026-12-10, guest-only Playwright probe, 1 send: zero Google
-  // buttons/links on the t3.chat landing AND after send, and the page
-  // body never mentions Google, so Google sign-in is not offered for T3.
-  if (id === "t3-chat") return "not-offered"
+  // buttons/links on the t3.chat guest landing AND after send, and
+  // the page body never mentions Google. That scope never opened a
+  // sign-in surface, so it cannot prove Google is not offered there:
+  // status is "not-observed", scoped by manualGoogleEvidence below.
+  if (id === "t3-chat") return "not-observed"
   // 2026-12-19: email gate + Google GSI iframe + "Continue with
   // Google" text x2, but no visibly rendered button; neither
   // "if-offered" nor "not-offered" is evidence-backed yet.
   if (id === "infinall") return "not-observed"
   return "if-offered"
 }
+// Scoped evidence behind manualGoogleStatus: what surface was
+// actually observed, and what remains unobserved. A status without
+// its scope overclaims (T3 guest landing vs its sign-in surface;
+// Infinall GSI iframe/text vs a visibly rendered button; G4F guest
+// chat UI vs its signed-in surface). Cloud/other-browser sign-in
+// evidence never transfers into the isolated MaxRouter profile and
+// never widens this scope; only owner-machine observation in the
+// isolated browser, recorded in a reviewed change, may move it.
+const GOOGLE_EVIDENCE = Object.freeze({
+  duckai: Object.freeze({ scope: "guest-only integration; no Google route in the reviewed UI",
+    observed: Object.freeze(["guest chat UI"]), unobserved: Object.freeze([]) }),
+  g4f: Object.freeze({ scope: "reviewed guest chat UI (four snapshots plus timed samples, 2026-12-10)",
+    observed: Object.freeze(["guest chat UI with no Google button or link"]),
+    unobserved: Object.freeze(["signed-in surface"]) }),
+  askai: Object.freeze({ scope: "guest landing plus login modal DOM (2026-12-10)",
+    observed: Object.freeze(["hidden Sign In with Google link in the login modal"]),
+    unobserved: Object.freeze(["signed-in chat surface"]) }),
+  "t3-chat": Object.freeze({ scope: "guest landing and after-send page only (2026-12-10); zero Google buttons/links, body never mentions Google",
+    observed: Object.freeze(["guest landing", "after-send page"]),
+    unobserved: Object.freeze(["sign-in surface", "signed-in chat surface"]) }),
+  gemma: Object.freeze({ scope: "guest page plus Login dialog (2026-12-10)",
+    observed: Object.freeze(["visible Continue with Google button inside the Login dialog"]),
+    unobserved: Object.freeze([]) }),
+  infinall: Object.freeze({ scope: "login gate only (2026-12-19): email gate, Google GSI iframe and Continue with Google text twice, no visibly rendered button",
+    observed: Object.freeze(["email gate", "Google GSI iframe", "Continue with Google text"]),
+    unobserved: Object.freeze(["visibly rendered Google button", "signed-in chat surface"]) }),
+  arena: Object.freeze({ scope: "anonymous menus (2026-12-19) plus signed-in structural evidence in a separate cloud browser (2026-12-20/21); that session does not transfer to the isolated MaxRouter profile",
+    observed: Object.freeze(["anonymous menu surface",
+      "signed-in Chat+Text/Code structure in a separate cloud browser"]),
+    unobserved: Object.freeze(["sign-in and live plugin proof in the isolated owner profile"]) }),
+  deepseek: Object.freeze({ scope: "sign-in page plus signed-in cloud surface (2026-12-21); in the cloud browser Log in with Google stopped at an OAuth destination-unavailable page after hCaptcha, while manual email/password + verification code signed in",
+    observed: Object.freeze(["sign-in page with Log in with Google and Login with Apple",
+      "signed-in cloud chat surface with website reply and follow-up proven"]),
+    unobserved: Object.freeze(["plugin isolated-profile Google outcome",
+      "plugin isolated-profile listing/chat/agent live proof"]) })
+})
+export function manualGoogleEvidence(id) {
+  siteById(id)
+  const evidence = GOOGLE_EVIDENCE[id]
+  return Object.freeze({ status: manualGoogleStatus(id), scope: evidence.scope,
+    observed: evidence.observed, unobserved: evidence.unobserved })
+}
 export function isSitePage(site, url) {
   try { return new URL(url).origin === new URL(site.url).origin } catch { return false }
 }
 
-const SELECTORS = new Set(["composer", "send", "newChat", "assistant", "busy", "done", "error", "modelSelect", "modelTrigger", "modelOptions", "modelIdAttribute", "turn", "turnAnswer", "turnExclude", "turnMode", "doneScope"])
-const ENUM_FIELDS = { turnMode: ["assistant", "turn-pair"], doneScope: ["answer", "page"] }
+const SELECTORS = new Set(["composer", "send", "newChat", "assistant", "busy", "done", "error", "modelSelect", "providerSelect", "modelTrigger", "modelOptions", "modelIdAttribute", "turn", "turnAnswer", "turnExclude", "turnMode", "doneScope"])
+const ENUM_FIELDS = { turnMode: ["assistant", "turn-pair"], doneScope: ["answer", "page"],
+  // Reviewed picker-search completeness fact (ui.mjs discovery): the
+  // picker has a type-to-filter input and its empty state was proven
+  // to render the complete catalogue. It is a fact about one exact
+  // picker, never a selector, and the only value that exists.
+  pickerSearchFact: ["present-empty-is-complete"] }
+const ENUM_ERRORS = { pickerSearchFact: "INVALID_PICKER_SEARCH_FACT" }
 const PICKER_KEYS = ["modelTrigger", "modelOptions", "modelIdAttribute"]
 const TURN_KEYS = ["turn", "turnAnswer", "turnExclude"]
 function validateSelectorFields(selectors) {
   if (!selectors || typeof selectors !== "object" || Array.isArray(selectors)) throw new Error("INVALID_SELECTORS")
   for (const [key, value] of Object.entries(selectors)) {
     if (ENUM_FIELDS[key]) {
-      if (!ENUM_FIELDS[key].includes(value)) throw new Error(`INVALID_TURN_MODE: ${key} must be one of ${ENUM_FIELDS[key].join(", ")}`)
+      if (!ENUM_FIELDS[key].includes(value)) throw new Error(`${ENUM_ERRORS[key] || "INVALID_TURN_MODE"}: ${key} must be one of ${ENUM_FIELDS[key].join(", ")}`)
       continue
     }
     if (!SELECTORS.has(key) || typeof value !== "string" || !value.trim() || value.length > 512) {
@@ -418,6 +491,8 @@ function validateSelectorFields(selectors) {
   }
   if (selectors.modelIdAttribute && selectors.modelIdAttribute !== "text" && !/^(?:data-[a-z0-9-]+|value|id)$/.test(selectors.modelIdAttribute)) throw new Error("INVALID_MODEL_ATTRIBUTE")
   if (selectors.modelSelect && PICKER_KEYS.some((key) => selectors[key])) throw new Error("INVALID_MODEL_PICKER: configure one model selection mechanism")
+  if (selectors.modelSelect && selectors.pickerSearchFact)
+    throw new Error("INVALID_PICKER_SEARCH_FACT: a native model select has no picker search; the fact binds only to the complete custom picker")
   // One layer must not contradict itself on extraction mode: the
   // merge below drops the opposite mode's fields only across layers
   // (an override switching mode wholesale), so assistant plus turn
@@ -471,8 +546,16 @@ export function mergeSelectorMaps(base = {}, custom = {}) {
   validateSelectorFields(base)
   validateSelectorFields(custom)
   const merged = { ...base, ...custom }
-  if (custom.modelSelect) for (const key of PICKER_KEYS) delete merged[key]
-  else if (PICKER_KEYS.some((key) => custom[key])) delete merged.modelSelect
+  if (custom.modelSelect) {
+    for (const key of PICKER_KEYS) delete merged[key]
+    delete merged.pickerSearchFact
+  } else if (PICKER_KEYS.some((key) => custom[key])) {
+    delete merged.modelSelect
+    // The search fact was reviewed for the previous picker identity;
+    // changing any picker field without re-stating it drops it, so a
+    // new picker can never inherit a completeness proof it never had.
+    if (custom.pickerSearchFact === undefined) delete merged.pickerSearchFact
+  }
   // Switching extraction mode wholesale drops the opposite mode's
   // fields, exactly like the picker mechanism above; a partial
   // same-mode override still inherits reviewed fields.
@@ -484,18 +567,53 @@ export function mergeSelectorMaps(base = {}, custom = {}) {
   return Object.freeze(merged)
 }
 export function selectorMap(site, custom = {}) {
+  // Provider-as-model gate: a provider control's options are
+  // providers, never models. Local reviewed mappings stay possible,
+  // but no layer may point the model picker at the provider select
+  // (or vice versa), and providerSelect exists only where the
+  // reviewed site map declares it (G4F #provider).
+  const providerSelect = custom.providerSelect ?? site.selectors.providerSelect
+  if (custom.providerSelect !== undefined && !site.selectors.providerSelect)
+    throw new Error("INVALID_SELECTORS: providerSelect is reviewed only where the site map declares it")
+  if (providerSelect && (custom.modelSelect === providerSelect
+      || custom.providerSelect !== undefined
+        && custom.providerSelect === (custom.modelSelect ?? site.selectors.modelSelect)))
+    throw new Error("INVALID_SELECTORS: the provider control can never be the model picker; provider options are not models")
   const merged = mergeSelectorMaps(site.selectors, custom)
   const picker = PICKER_KEYS.filter((key) => merged[key])
   if (picker.length && (picker.length !== 3 || merged.modelSelect)) throw new Error("INVALID_MODEL_PICKER: configure either modelSelect or the complete custom picker")
+  if (merged.pickerSearchFact && picker.length !== 3)
+    throw new Error("INVALID_PICKER_SEARCH_FACT: the picker-search fact requires the complete modelTrigger/modelOptions/modelIdAttribute picker it was reviewed for")
   validateTurnMode(merged)
   return merged
 }
-export function requireChatMapping(selectors) {
+// Closed-enum missing-control list for diagnostics/bug records:
+// control names only, never selector text. "busy or done" is the one
+// compound entry, exactly as requireChatMapping names it.
+export function missingChatControls(selectors) {
   validateTurnMode(selectors)
   const answerKeys = turnModeOf(selectors) === "turn-pair" ? ["turn", "turnAnswer"] : ["assistant"]
   const missing = ["composer", "send", "newChat", ...answerKeys].filter((key) => !selectors[key])
   if (!selectors.busy && !selectors.done) missing.push("busy or done")
+  return Object.freeze(missing)
+}
+export function requireChatMapping(selectors) {
+  const missing = missingChatControls(selectors)
   if (missing.length) throw new Error(`BROWSER_MAPPING_REQUIRED: configure ${missing.join(", ")}; see docs/BROWSER-MAPPING.md`)
+}
+// Site-aware mapping gate. DeepSeek's reviewed map is the structural
+// driver, not CSS: it counts only with the untouched empty selector
+// map, so a partial custom CSS map can never half-enable or shadow
+// the driver, and generic CSS dispatch never fires for DeepSeek.
+export function siteChatMapped(site, selectors = site?.selectors ?? {}) {
+  if (site?.driver === "deepseek-structural")
+    return Object.keys(selectors ?? {}).length === 0
+  try { requireChatMapping(selectors); return true } catch { return false }
+}
+export function requireSiteChatMapping(site, selectors = site?.selectors ?? {}) {
+  if (!siteChatMapped(site, selectors))
+    throw new Error("BROWSER_MAPPING_REQUIRED: configure "
+      + `${missingChatControls(selectors).join(", ")}; see docs/BROWSER-MAPPING.md`)
 }
 
 // Deep ordered mapping inventory: what each site's surface is known to
@@ -529,9 +647,11 @@ const stateEvidence = (observed) => Object.freeze(Object.fromEntries(
 const AUTH_MODES = Object.freeze(["browser-or-guest", "paste-own-site-cookies"])
 const authFacts = (id, guestChat) => Object.freeze({
   authModes: AUTH_MODES, guestChat, manualGoogle: manualGoogleStatus(id),
+  manualGoogleEvidence: manualGoogleEvidence(id),
   // Cookie entry on an unmapped site is observation step 1 only; it
   // never connects chat until a reviewed map exists (AGENTS.md).
-  cookieEntry: guestChat === "mapped" ? "available" : "observation-only-until-mapped"
+  cookieEntry: guestChat === "mapped" || guestChat === "login-gated-mapped"
+    ? "available" : "observation-only-until-mapped"
 })
 const mode = (name, kind, availability, chatMapped, reason, agentCandidate = false) =>
   Object.freeze({ name, kind, availability, chatMapped, reason, agentCandidate })
@@ -611,10 +731,18 @@ export function classifyArenaSurface(modeName, modalityName) {
 // Classification delegates to model-identity's classifyModelLabel:
 // one visible label has exactly one kind across modules.
 export function classifyArenaPickerLabel(label) {
+  // Bidi embedding/override/isolate controls are display spoofing,
+  // not label text: a label carrying one can render as a different
+  // model name, so it is invalid identity evidence, never cleaned
+  // into a selectable label. Zero-width/bidi marks are decoration
+  // and NBSP/extra spacing is not identity: the exact spaced label
+  // ("Max Router") is the canonical form.
   if (typeof label !== "string" || !label.trim() || label.trim().length > 256
+      || /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(label)
       || isPlaceholderModelLabel(label))
     throw new Error("INVALID_ARENA_PICKER_LABEL: a non-empty visible picker label is required; placeholder trigger text (for example a bare Model button) is not a model label")
-  const trimmed = label.trim()
+  const trimmed = label.replace(/[\u200b-\u200f\u2060\ufeff]/g, "")
+    .replace(/\s+/g, " ").trim()
   const router = classifyModelLabel({ site: "arena", name: trimmed }).kind === "router"
   return Object.freeze({
     label: trimmed,
@@ -770,7 +898,10 @@ export const ARENA_CANDIDATE_EVIDENCE = Object.freeze([
 ])
 const ARENA_SKELETON_SELECTORS = Object.freeze([
   "composer", "send", "newChat", "assistant", "busy", "done", "error",
-  "modelTrigger", "modelOptions", "modelIdAttribute"
+  "modelTrigger", "modelOptions", "modelIdAttribute",
+  // Optional reviewed fact, not a selector: only after the picker
+  // search empty state is proven complete on the owner machine.
+  "pickerSearchFact"
 ])
 const arenaCandidateSkeleton = (modalityName) => Object.freeze({
   key: `Chat+${modalityName}`, mode: "Chat", modality: modalityName,
@@ -787,7 +918,7 @@ const arenaCandidateSkeleton = (modalityName) => Object.freeze({
   requiredEvidence: checklist([
     "signed-in session in the isolated browser on the owner machine (human clears any challenge normally; anonymous menus never qualify)",
     `Chat mode + ${modalityName} modality selection proof (trigger label / checked state after selecting each)`,
-    "picker option capture with disabled/checked semantics and option counts for this surface",
+    "picker option capture with disabled/checked semantics and option counts for this surface, plus picker search/filter state (search present/prefilled, filter labels and the active filter) and identity attribute NAMES only (never values) so modelIdAttribute can be pinned without exporting backend IDs",
     "model selection proof scoped to this picker (trigger label change after selecting a label; MaxRouter/-max rows additionally proven as router rows)",
     "composer, send and newChat structure from the signed-in surface",
     "one completed non-sensitive reply: assistant element plus busy/done completion structure",
@@ -833,6 +964,17 @@ export function evaluateArenaCandidateMapping(key, submission = {}) {
     "modelTrigger", "modelOptions", "modelIdAttribute"])
     if (!provided[name]) missing.push(`selector:${name}`)
   if (!provided.busy && !provided.done) missing.push("selector:busy or done")
+  // Locator-quality gate (docs/HARDENING-PATTERNS.md): a complete
+  // evidence bundle still cannot pin a fragile/leaking selector.
+  // modelIdAttribute is an attribute NAME, not a selector, so it is
+  // judged by selectorMap's allowlist, not here. Issues name only
+  // slot + closed code; selector values are never echoed.
+  const locatorVerdict = validateLocatorProposal(
+    Object.fromEntries(Object.entries(provided)
+      .filter(([name]) => name !== "modelIdAttribute")),
+    { uniqueSlots: ["composer", "send", "newChat", "modelTrigger"] })
+  for (const issue of locatorVerdict.issues)
+    rejected.push(`locator:${issue.slot}:${issue.code}`)
   if (Object.keys(provided).length) {
     try {
       const map = selectorMap(siteById("arena"), provided)
@@ -880,6 +1022,519 @@ export const ARENA_SIGNED_IN_EVIDENCE = Object.freeze({
   }),
   selectorEvidence: "none: structural labels/states only; owner-machine inspector must capture roles/attributes/counts before any selector is pinned"
 })
+// Fresh signed-in structural evidence 2026-12-21 (no dispatch) plus
+// the candidate driver built from it (arena-driver.mjs). Role /
+// accessible-name / text-anchored locators only, no guessed CSS/IDs,
+// no internal API/cookie/token. Status stays honest: candidate,
+// liveChatVerified false, live plugin proof pending owner sign-in;
+// a dispatch is enabled only when every locator validates uniquely
+// on the current page, otherwise zero dispatch.
+export const ARENA_CANDIDATE_DRIVER = Object.freeze({
+  status: "candidate-structural",
+  evidenceSource: "candidate-structural",
+  date: "2026-12-21", source: "signed-in-structural-evidence",
+  ownerMachine: false, chatMapped: false, liveChatVerified: false,
+  livePluginProof: "pending-owner-sign-in",
+  dispatch: "enabled-only-when-every-locator-validates-uniquely-on-current-page",
+  sections: Object.freeze(["text", "code"]),
+  explicitOnlySections: Object.freeze(["search", "image", "video", "auto"]),
+  facts: Object.freeze([
+    "Mode combobox accessible name Mode value Chat (hydration may name it Chat); listbox Chat/Agent with descriptions; bare Chat elsewhere is ambiguous",
+    "Modality button named Modality: Text with dialog; options are plain buttons Video/Image/Web Search/Code/Text/Auto title+description; current modality from the trigger, option selected state not exposed",
+    "Model trigger button exact name Model with dialog; accessible name stays Model in an existing conversation, routed model is message attribution",
+    "picker dialog Mention a model; search combobox Search models; filters Text pressed, Code/Image/Search may be disabled with conversation-keeps-model-type suffix; listbox Suggestions, Top Text Models, role=option selected, Max Router first/selected exact",
+    "searching exact Max Router returns No models found; searching Max returns Max Router plus minimax rows; select unfiltered or search Max and match the exact option",
+    "vendor prefixes inconsistent in option accessible names; model IDs suffix-match",
+    "composer textbox Ask anything with rotating ellipsis placeholder; follow-up Ask followup one word; Send message button only while the draft is non-empty",
+    "New Chat button capital C in the wide sidebar; New chat link lowercase c in narrow/conversation layouts; role+case+visibility",
+    "messages have no article/region/labels; DOM order newest-first opposite visual; assistant preceded by model-name text; Like/Dislike/Copy per assistant, Retry latest only, Copy also per user message",
+    "@ opens the same Mention dialog, up to 2 models, attribution never merged; Battle Mode is separate and is not Side-by-Side; mention selection is not necessarily the routed model"
+  ])
+})
+// Cloud mapping evidence (2026-12-20): observations from a cloud
+// browser session, recorded for mapping/inspector planning ONLY. A
+// signed-in cloud Google session does not transfer to the isolated
+// MaxRouter profile; no cookie/session is copied, no selector is
+// pinned from this, no manualGoogleStatus moves, and no chat or
+// selectable model is enabled. Magpie/owner-machine proof in the
+// isolated browser is a separate, still-required step. Gates named
+// here (trial, Terms, Cloudflare verifying) are stop/report gates:
+// no account creation, trial activation, terms/payment acceptance
+// or CAPTCHA bypass without specific owner approval.
+const cloudEvidence = (observations, gates, ownerDecision = null) => Object.freeze({
+  source: "cloud-mapping-only", date: "2026-12-20",
+  transfersSession: false, enablesChat: false,
+  observations: Object.freeze(observations),
+  gates: Object.freeze(gates), ownerDecision
+})
+export const CLOUD_MAPPING_EVIDENCE = Object.freeze({
+  duckai: cloudEvidence([
+    "no login; 8 model labels plus View all; Fast mode label visible",
+    "label count is a snapshot, never a hardcoded catalogue"], []),
+  g4f: cloudEvidence([
+    "guest composer visible; Provider set to Auto; Model combobox with 122 entries including duplicates and a favorites group",
+    "an AI dialog blocks the surface; a Login control is present",
+    "duplicate/favorite rows mean catalogue identity must dedupe or fail ambiguous, never list duplicates as selectable models"],
+    ["AI dialog must be handled by the human normally; plugin never clicks consent/dialog choices"]),
+  askai: cloudEvidence([
+    "Google signup offered; 67 model cards; no composer observed",
+    "cards are not a selectable catalogue and no chat surface was reached"],
+    ["3-day trial gate: do not create an account, activate a trial, or accept terms/payment without specific owner approval"],
+    "queued for owner decision in the morning: whether to sign up / accept the trial at all; no creation or acceptance before that decision"),
+  "t3-chat": cloudEvidence([
+    "signed-in cloud composer and model picker observed; picker groups Favorites/OpenAI/Anthropic/Google/xAI/DeepSeek/Moonshot/Meta with Show more",
+    "current model label GPT-6 Luna in the cloud session",
+    "grouped picker structure is mapping evidence only; option element semantics, disabled/checked state and completion structure remain unproven in the isolated profile",
+    "one signed-in cloud send: busy state showed Response in progress with Cancel and disabled controls, then ended with HcaptchaRenderTimeoutError plus a Failed toast and no reply; no follow-up was sent and nothing was resent",
+    "busy shape is mapping evidence only (no selector pinned); a Failed toast plus hCaptcha alert with no reply is a site-refused/challenge terminal shape, never a completed answer"],
+    ["invisible hCaptcha token flow and any 429 remain wait/human gates; never bypass or rotate session",
+     "challenge resume design is fail-closed: pause named as invisible-token, human lets the check run or completes it normally in the visible isolated browser, the dispatched turn is never auto-resent or retried, and only an explicit new deliberate owner send may follow after reconciliation shows no reply landed"]),
+  gemma: cloudEvidence([
+    "no login; 23 picker labels observed",
+    "label count is a snapshot, never a hardcoded catalogue"], []),
+  infinall: cloudEvidence([
+    "Continue with Google presented in the cloud session; no composer or models observed",
+    "cloud visibility does not prove a visibly rendered button in the isolated owner profile, so manualGoogleStatus stays not-observed"],
+    ["Terms acceptance and Cloudflare verifying are stop/report gates: do not accept terms or bypass verification without specific owner approval"],
+    "queued for owner decision in the morning: whether to accept Terms / proceed past verification at all; no acceptance before that decision"),
+  arena: cloudEvidence([], ["signed-in owner-machine mapping still required"]),
+  deepseek: cloudEvidence([
+    "public root redirects to /sign_in; no guest composer or model UI (2026-12-21)",
+    "sign-in controls observed: phone/email and password fields, Log in, Log in with Google, Login with Apple, Forgot password, Sign up, Terms/Privacy consent sentence",
+    "signed-in cloud surface: no model selector and no Instant/Expert; only DeepThink/Search styling-only toggles (Search on/blue by default, no ARIA pressed/selected), Message DeepSeek composer, New chat, unnamed attachment/send, typing dots, done action row with Read aloud + Usage cost, duplicated message text",
+    "exact website reply and same-conversation follow-up proven in the cloud browser, each dispatched once",
+    "Google path in the cloud browser stopped at OAuth destination unavailable after hCaptcha; manual email/password + verification code signed in"],
+    ["manual sign-in in the plugin isolated profile still required before listing/chat; plugin never fills credentials, clicks Google/Apple, solves challenges, or enters codes",
+     "Terms bar robot/automatic capture-copying and account sharing; daily quota/capacity limits reported with unpublished size — never claim unlimited, never rotate accounts to evade limits",
+     "cloud session/cookies never transfer; plugin live proof pending owner sign-in"])
+})
+// ---- G4F/T3 candidate maps + AskAI/Infinall entry gates ------------
+// Candidate data and pure offline decision logic only. Nothing here is
+// merged into a production selector map, clicks a page, creates an
+// account, activates a trial, accepts Terms/payment, solves/bypasses a
+// challenge, or sends a message. Cloud/fixture evidence can describe a
+// candidate shape; only owner-machine isolated-browser evidence plus a
+// separate reviewed production map change may enable dispatch, and
+// liveChatVerified stays false throughout.
+const locatorSpec = (slot, role, label, scope, uniqueness, evidence) =>
+  Object.freeze({ slot, role, label, scope, uniqueness, evidence })
+const entryGate = (id, kind, forbiddenActions, resume) => Object.freeze({
+  id, kind, action: "stop-report", humanOnly: true, driverMayClear: false,
+  ownerDecisionRequired: true,
+  forbiddenActions: Object.freeze(forbiddenActions), resume
+})
+export const SITE_ENTRY_GATES = Object.freeze({
+  g4f: Object.freeze([entryGate("ai-dialog", "dialog",
+    ["click consent/dialog choices", "force-click through the dialog", "remove the dialog"],
+    "human handles the dialog normally in the visible isolated browser, then mapping is re-observed")]),
+  askai: Object.freeze([entryGate("signup-trial", "signup-trial",
+    ["create an account", "activate the 3-day trial", "accept terms or payment", "click Google signup"],
+    "explicit owner decision first; any signup/sign-in is manual by the owner, never a mapping shortcut")]),
+  "t3-chat": Object.freeze([
+    entryGate("invisible-hcaptcha", "challenge",
+      ["solve or bypass hCaptcha", "rotate session/profile/account", "resend or retry a dispatched turn"],
+      "human lets the invisible token flow run in the visible isolated browser; only an explicit new deliberate owner send may follow reconciliation"),
+    entryGate("rate-limit", "rate-limit",
+      ["rotate session/profile/account", "re-paste cookies to evade the limit", "retry automatically"],
+      "wait for normal access to return, then explicit reconnect only")]),
+  infinall: Object.freeze([
+    entryGate("terms", "terms",
+      ["accept Terms", "create an account", "click sign-in controls for the owner"],
+      "explicit owner decision first; any Terms acceptance is manual by the owner"),
+    entryGate("cloudflare-verifying", "challenge",
+      ["bypass Cloudflare verification", "rotate session/profile/account", "automate the verification"],
+      "human completes verification normally in the visible isolated browser after the owner decision")])
+})
+export const CANDIDATE_EVIDENCE_KEYS = Object.freeze({
+  g4f: Object.freeze(["composerSendNewChatStructure", "providerScopeReRead",
+    "modelCatalogueDuplicatesResolved", "exactlyOneAssistantTurn",
+    "multiTurnAlternation", "busyLifecycle", "errorBehaviourObserved",
+    "dialogGateObserved"]),
+  "t3-chat": Object.freeze(["composerSendNewChatStructure",
+    "groupedPickerComplete", "pickerOptionSemantics", "modelSelectionProof",
+    "completedReplyStructure", "multiTurnCounting", "busyLifecycle",
+    "errorBehaviourObserved", "challengeOutcomeObserved"]),
+  askai: Object.freeze(["authenticatedSurfaceObserved",
+    "composerSendNewChatStructure", "pickerOptionSemantics",
+    "modelSelectionProof", "completedReplyStructure", "multiTurnCounting",
+    "busyLifecycle", "errorBehaviourObserved"]),
+  infinall: Object.freeze(["authenticatedSurfaceObserved",
+    "composerSendNewChatStructure", "pickerOptionSemantics",
+    "modelSelectionProof", "completedReplyStructure", "multiTurnCounting",
+    "busyLifecycle", "errorBehaviourObserved"])
+})
+export const CANDIDATE_MAPS = Object.freeze({
+  g4f: Object.freeze({
+    site: "g4f", status: "candidate-fixture-only", chatMapped: false,
+    dispatch: "fail-closed", liveChatVerified: false,
+    evidence: "cloud 2026-12-20: guest composer, Provider Auto, Model combobox 122 entries with duplicates and a favorites group, AI dialog blocking; 2026-12-19 turn structure under section.chat-body",
+    // Candidate selectors are NOT production selectors. The turn-pair
+    // shape is fixture-proven only; recording it in the production map
+    // would enable dispatch before the evidence conditions below hold.
+    selectors: Object.freeze({
+      composer: "#userInput", send: "#sendButton",
+      newChat: 'button[aria-label="Start a new conversation"]',
+      busy: ".stop_generating:not(.stop_generating-hidden)",
+      turnMode: "turn-pair", turn: "section.chat-body > div.message",
+      turnAnswer: ".message:has(> .assistant) .content_inner",
+      modelSelect: "#model", providerSelect: "#provider"
+    }),
+    locators: Object.freeze([
+      locatorSpec("composer", "textbox", "Message", "guest chat surface", "usable-unique", "guest composer visible (cloud)"),
+      locatorSpec("send", "button", "Send", "composer neighbourhood", "usable-unique", "reviewed #sendButton"),
+      locatorSpec("newChat", "button", "Start a new conversation", "chat header", "usable-unique", "reviewed aria-label"),
+      locatorSpec("modelSelect", "combobox", "Model", "model panel", "unique", "122 entries incl. duplicates/favorites (cloud snapshot, never hardcoded)"),
+      locatorSpec("providerSelect", "combobox", "Provider", "provider panel", "unique", "Provider set to Auto (cloud); provider options are never models"),
+      locatorSpec("turn", "group", "Conversation turns", "section.chat-body", "counted", "2026-12-19 sibling turn structure"),
+      locatorSpec("turnAnswer", "group", "Assistant answer", "assistant turn only", "counted", "candidate content_inner discriminated by .assistant child"),
+      locatorSpec("busy", "status", "Stop generating", "chat surface", "counted", "stop_generating visible only while generating")
+    ]),
+    gates: SITE_ENTRY_GATES.g4f,
+    requiredEvidence: CANDIDATE_EVIDENCE_KEYS.g4f,
+    driverRules: Object.freeze([
+      "Provider Auto is a provider scope value, never a model; re-read the selected provider immediately before any future dispatch and never change it",
+      "exact duplicate model rows dedupe only when value and full label match; conflicting duplicates fail ambiguous and no catalogue is advertised",
+      "favorites-group rows are the same identity space as the full list, never a second catalogue",
+      "two assistant messages from provider fallback refuse ambiguous; provider error text is never an answer and nothing is resent",
+      "the AI dialog is a human gate: stop/report, never click consent/dialog choices"])
+  }),
+  "t3-chat": Object.freeze({
+    site: "t3-chat", status: "candidate-partial", chatMapped: false,
+    dispatch: "fail-closed", liveChatVerified: false,
+    evidence: "cloud 2026-12-20: signed-in composer and grouped model picker (Favorites/OpenAI/Anthropic/Google/xAI/DeepSeek/Moonshot/Meta, Show more), current label GPT-6 Luna; one cloud send ended HcaptchaRenderTimeoutError + Failed toast, no reply",
+    // Partial only: assistant/done and picker option semantics are
+    // unproven, so those slots stay null. The observed trigger is a
+    // locator candidate, never a lone production modelTrigger.
+    selectors: Object.freeze({
+      composer: "textarea#chat-input",
+      send: 'button[type="submit"][aria-label="Send message"]',
+      error: 'div[role="alert"]',
+      assistant: null, done: null, modelOptions: null, modelIdAttribute: null
+    }),
+    locators: Object.freeze([
+      locatorSpec("composer", "textbox", "Message input", "chat composer form", "usable-unique", "reviewed textarea#chat-input aria-label"),
+      locatorSpec("send", "button", "Send message", "composer form", "usable-unique", "reviewed submit aria-label"),
+      locatorSpec("newChat", "link", "New Chat", "chat navigation", "usable-unique", "exact text link; New Thread form is ambiguous and unused"),
+      locatorSpec("modelTrigger", "button", "Select model", "composer toolbar", "usable-unique", "observed aria-label prefix incl. current model; option semantics unproven"),
+      locatorSpec("modelOptions", "option", "Model options", "grouped picker only", "counted", "groups + Show more observed (cloud); element role/disabled/checked unproven"),
+      locatorSpec("busy", "button", "Cancel message", "composer form", "counted", "Cancel/Response in progress shape; busy-only evidence"),
+      locatorSpec("error", "alert", "Chat error", "thread surface", "counted", "role=alert hCaptcha stack-trace sighting")
+    ]),
+    gates: SITE_ENTRY_GATES["t3-chat"],
+    requiredEvidence: CANDIDATE_EVIDENCE_KEYS["t3-chat"],
+    driverRules: Object.freeze([
+      "grouped picker must be proven complete (Show more expanded or proven absent) before any catalogue is advertised; a partial group list fails incomplete",
+      "duplicate selectable identities across groups (incl. Favorites) fail ambiguous; favorites are not a separate catalogue",
+      "invisible hCaptcha has no checkbox: stop/report as a challenge, never solve/bypass, never resend the dispatched turn",
+      "a Failed toast plus hCaptcha alert with no reply is terminal site-refused/challenge, never a completed answer",
+      "current-model label text alone is not selection proof; trigger label must change after a scoped selection"])
+  }),
+  askai: Object.freeze({
+    site: "askai", status: "gate-only-no-candidate-map", chatMapped: false,
+    dispatch: "fail-closed", liveChatVerified: false,
+    evidence: "cloud 2026-12-20: Google signup offered, 67 model cards, no composer; landing hero form is not a composer and cards are not a catalogue",
+    selectors: Object.freeze({}), locators: Object.freeze([]),
+    gates: SITE_ENTRY_GATES.askai,
+    requiredEvidence: CANDIDATE_EVIDENCE_KEYS.askai,
+    driverRules: Object.freeze([
+      "no signup, trial activation, terms/payment acceptance or Google-signup click without the explicit owner decision, and then only manually by the owner",
+      "model cards and landing links are never a selectable catalogue; no selector is guessed from the landing page"])
+  }),
+  infinall: Object.freeze({
+    site: "infinall", status: "gate-only-no-candidate-map", chatMapped: false,
+    dispatch: "fail-closed", liveChatVerified: false,
+    evidence: "cloud 2026-12-20: Continue with Google presented plus Terms/Cloudflare verifying, no composer/models; isolated-profile button still not-observed",
+    selectors: Object.freeze({}), locators: Object.freeze([]),
+    gates: SITE_ENTRY_GATES.infinall,
+    requiredEvidence: CANDIDATE_EVIDENCE_KEYS.infinall,
+    driverRules: Object.freeze([
+      "no Terms acceptance or Cloudflare-verification bypass without the explicit owner decision, and then only manually by the owner",
+      "cloud visibility never moves manualGoogleStatus and never pins a selector; signed-in surface must be captured in the isolated owner profile"])
+  })
+})
+const CANDIDATE_SELECTOR_SLOTS = {
+  g4f: ["composer", "send", "newChat", "busy", "error", "turnMode", "turn",
+    "turnAnswer", "turnExclude", "modelSelect", "providerSelect"],
+  "t3-chat": ["composer", "send", "newChat", "assistant", "busy", "done",
+    "error", "modelTrigger", "modelOptions", "modelIdAttribute", "pickerSearchFact"],
+  askai: ["composer", "send", "newChat", "assistant", "busy", "done", "error",
+    "modelSelect", "modelTrigger", "modelOptions", "modelIdAttribute", "pickerSearchFact"],
+  infinall: ["composer", "send", "newChat", "assistant", "busy", "done", "error",
+    "modelSelect", "modelTrigger", "modelOptions", "modelIdAttribute", "pickerSearchFact"]
+}
+const CANDIDATE_REQUIRED_SELECTORS = {
+  g4f: ["composer", "send", "newChat", "busy", "turn", "turnAnswer",
+    "modelSelect", "providerSelect"],
+  "t3-chat": ["composer", "send", "newChat", "assistant", "error",
+    "modelTrigger", "modelOptions", "modelIdAttribute"],
+  askai: ["composer", "send", "newChat", "assistant"],
+  infinall: ["composer", "send", "newChat", "assistant"]
+}
+const CANDIDATE_REQUIRED_LOCATORS = {
+  g4f: ["composer", "send", "newChat", "modelSelect", "providerSelect", "turn", "turnAnswer", "busy"],
+  "t3-chat": ["composer", "send", "newChat", "modelTrigger", "modelOptions", "assistant", "busy", "error"],
+  askai: ["composer", "send", "newChat", "assistant", "busy"],
+  infinall: ["composer", "send", "newChat", "assistant", "busy"]
+}
+const UNIQUE_LOCATOR_SLOTS = new Set(["composer", "send", "newChat",
+  "modelSelect", "providerSelect", "modelTrigger"])
+const LOCATOR_ROLES = new Set(["textbox", "button", "link", "combobox",
+  "listbox", "option", "menuitem", "menuitemradio", "alert", "dialog",
+  "group", "status"])
+const isPlainObject = (value) =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value)
+const boundedText = (value, max = 128) => typeof value === "string"
+  && value.trim().length > 0 && value.trim().length <= max
+  && !/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(value)
+// Strict offline gate for a proposed candidate bundle. Even a complete
+// bundle only becomes readyForReviewedMapChange: chatMapped stays
+// false, dispatch stays fail-closed and liveChatVerified stays false
+// until a separate reviewed production map change plus live proof.
+export function evaluateCandidateMapping(siteId, submission = {}) {
+  const candidate = CANDIDATE_MAPS[siteId]
+  if (!candidate) throw new Error(
+    "CANDIDATE_SITE_NOT_SUPPORTED: candidate gates exist only for g4f, askai, t3-chat and infinall")
+  const missing = [], rejected = []
+  const verdict = () => {
+    const ready = missing.length === 0 && rejected.length === 0
+    return Object.freeze({
+      site: siteId, readyForReviewedMapChange: ready, chatMapped: false,
+      dispatch: "fail-closed", liveChatVerified: false,
+      missing: Object.freeze(missing), rejected: Object.freeze(rejected),
+      nextStep: ready
+        ? "reviewed production map change pinning the evidenced selectors; dispatch stays fail-closed until that change and live proof land"
+        : "collect the missing owner-machine evidence / owner gate decision; dispatch stays fail-closed"
+    })
+  }
+  if (!isPlainObject(submission)) { missing.push("submission"); return verdict() }
+  for (const key of Object.keys(submission))
+    if (!["evidenceSource", "evidence", "selectors", "locators",
+      "catalogue", "challenge", "gates", "gateDecision"].includes(key))
+      rejected.push(`unknown submission field: ${key}`)
+  if (submission.evidenceSource !== "owner-machine-isolated-browser")
+    missing.push("evidenceSource:owner-machine-isolated-browser (cloud, fixture and anonymous evidence never qualify)")
+  const evidence = isPlainObject(submission.evidence) ? submission.evidence : {}
+  for (const key of Object.keys(evidence))
+    if (!candidate.requiredEvidence.includes(key))
+      rejected.push(`unknown evidence field: ${key}`)
+  for (const key of candidate.requiredEvidence)
+    if (evidence[key] !== true) missing.push(`evidence:${key}`)
+  // Entry gates: every gate must be reported human-cleared or proven
+  // absent. A present gate is an owner decision, never driver work.
+  const gates = isPlainObject(submission.gates) ? submission.gates : {}
+  const gateIds = candidate.gates.map((gate) => gate.id)
+  for (const key of Object.keys(gates))
+    if (!gateIds.includes(key)) rejected.push(`unknown gate field: ${key}`)
+  for (const gate of candidate.gates) {
+    if (!["human-cleared", "absent-proven"].includes(gates[gate.id]))
+      missing.push(`gate:${gate.id}:${gates[gate.id] === "present"
+        ? "owner-decision-required" : "state-unproven"}`)
+  }
+  if (siteId === "askai" || siteId === "infinall") {
+    if (submission.gateDecision !== "owner-approved-manual-entry")
+      missing.push("gateDecision:owner-approved-manual-entry (no signup/trial/terms/verification action before the explicit owner decision)")
+  } else if (submission.gateDecision !== undefined
+      && submission.gateDecision !== "owner-approved-manual-entry")
+    rejected.push("gateDecision:driver gate clearance is never accepted")
+  // Selectors: candidate slots only, required slots present, locator
+  // quality judged offline. Production defaults never fill a candidate
+  // gap, so completeness is judged on the bundle alone.
+  const selectors = isPlainObject(submission.selectors) ? submission.selectors : {}
+  const allowedSlots = CANDIDATE_SELECTOR_SLOTS[siteId]
+  for (const key of Object.keys(selectors))
+    if (!allowedSlots.includes(key)) rejected.push(`selector slot not in the ${siteId} candidate: ${key}`)
+  const provided = Object.fromEntries(Object.entries(selectors)
+    .filter(([key, value]) => allowedSlots.includes(key)
+      && value !== null && value !== undefined))
+  for (const key of CANDIDATE_REQUIRED_SELECTORS[siteId])
+    if (!provided[key]) missing.push(`selector:${key}`)
+  if (siteId === "g4f") {
+    if (provided.turnMode !== "turn-pair")
+      missing.push("selector:turnMode:turn-pair (assistant-only extraction cannot refuse the two-assistant provider fallback)")
+    if (provided.modelSelect && provided.providerSelect
+        && provided.modelSelect === provided.providerSelect)
+      rejected.push("provider-as-model: the provider control can never be the model picker")
+    if (provided.modelSelect === "#provider" || provided.providerSelect === "#model")
+      rejected.push("provider-as-model: model/provider controls are swapped")
+  }
+  if (siteId === "askai" || siteId === "infinall") {
+    const triple = ["modelTrigger", "modelOptions", "modelIdAttribute"]
+      .filter((key) => provided[key]).length
+    if (!provided.modelSelect && triple !== 3)
+      missing.push("selector:modelSelect or complete modelTrigger/modelOptions/modelIdAttribute picker")
+    if (provided.modelSelect && triple) rejected.push("picker:configure one model selection mechanism")
+    if (!provided.busy && !provided.done) missing.push("selector:busy or done")
+  }
+  if (siteId === "t3-chat" && !provided.busy && !provided.done)
+    missing.push("selector:busy or done")
+  const locatorVerdict = validateLocatorProposal(
+    Object.fromEntries(Object.entries(provided)
+      .filter(([key]) => !["modelIdAttribute", "turnMode", "pickerSearchFact"].includes(key))),
+    { uniqueSlots: [...UNIQUE_LOCATOR_SLOTS] })
+  for (const issue of locatorVerdict.issues)
+    rejected.push(`locator:${issue.slot}:${issue.code}`)
+  if (CANDIDATE_REQUIRED_SELECTORS[siteId].every((key) => provided[key])) {
+    try {
+      selectorMap(siteById(siteId), provided)
+      requireChatMapping(provided)
+    } catch (error) {
+      rejected.push(String(error?.message || "INVALID_SELECTORS").split(";")[0])
+    }
+  }
+  // Role/label/text locator specs: scoped, uniqueness-typed, and free
+  // of duplicate identities. An unscoped or duplicated role+label in
+  // one scope is ambiguity, never a control identity.
+  const locators = Array.isArray(submission.locators) ? submission.locators : null
+  if (!locators) missing.push("locators:role/label/text specs with scope and uniqueness")
+  else {
+    const seenSlots = new Set(), seenIdentities = new Map()
+    for (const entry of locators) {
+      if (!isPlainObject(entry)
+          || Object.keys(entry).some((key) =>
+            !["slot", "role", "label", "text", "scope", "uniqueness"].includes(key))) {
+        rejected.push("locator-spec:unknown or malformed entry"); continue
+      }
+      const { slot, role, scope, uniqueness } = entry
+      const name = boundedText(entry.label) ? entry.label.trim()
+        : boundedText(entry.text) ? entry.text.trim() : null
+      if (!allowedSlots.includes(slot) && slot !== "modelOptions") {
+        rejected.push(`locator-spec:unknown slot ${String(slot)}`); continue
+      }
+      if (seenSlots.has(slot)) rejected.push(`locator-spec:duplicate slot ${slot}`)
+      seenSlots.add(slot)
+      if (!LOCATOR_ROLES.has(role)) rejected.push(`locator-spec:${slot}:role-unproven`)
+      if (!name) rejected.push(`locator-spec:${slot}:label-or-text-required`)
+      if (!boundedText(scope) || /^(page|global|document|body)$/i.test(scope.trim()))
+        rejected.push(`locator-spec:${slot}:scope-required (page-wide locators are ambiguous)`)
+      const expected = UNIQUE_LOCATOR_SLOTS.has(slot)
+        ? ["unique", "usable-unique"] : ["counted"]
+      if (!expected.includes(uniqueness))
+        rejected.push(`locator-spec:${slot}:uniqueness-must-be-${expected.join("-or-")}`)
+      if (name && boundedText(scope)) {
+        const identity = `${scope.trim().toLowerCase()}|${role}|${name.toLowerCase()}`
+        if (seenIdentities.has(identity) && seenIdentities.get(identity) !== slot)
+          rejected.push(`locator-spec:${slot}:duplicate role/label identity in scope`)
+        seenIdentities.set(identity, slot)
+      }
+      if (slot === "providerSelect" && name && !/\bprovider\b/i.test(name))
+        rejected.push("locator-spec:providerSelect:label must name the provider control, never a model")
+      if (slot === "modelSelect" && name && /\bprovider\b/i.test(name))
+        rejected.push("locator-spec:modelSelect:label names the provider control, not a model picker")
+      if (slot === "modelTrigger" && name && !/^select model\b/i.test(name))
+        rejected.push("locator-spec:modelTrigger:label must be the Select model trigger")
+    }
+    for (const slot of CANDIDATE_REQUIRED_LOCATORS[siteId])
+      if (!seenSlots.has(slot)) missing.push(`locator-spec:${slot}`)
+  }
+  // Catalogue shape: duplicates/groups are identity facts, not counts
+  // to hardcode. Conflicting duplicates or an incomplete grouped
+  // picker can never advertise a catalogue.
+  const catalogue = isPlainObject(submission.catalogue) ? submission.catalogue : null
+  if (!catalogue) missing.push("catalogue:entries/selectable/duplicate/group facts")
+  else {
+    for (const key of Object.keys(catalogue))
+      if (!["entries", "selectable", "duplicateExact", "duplicateConflicting",
+        "duplicateHandling", "groups", "showMoreState",
+        "disabledSemanticsProven", "checkedSemanticsProven"].includes(key))
+        rejected.push(`unknown catalogue field: ${key}`)
+    const count = (key) => Number.isInteger(catalogue[key])
+      && catalogue[key] >= 0 && catalogue[key] <= 10000
+    for (const key of ["entries", "selectable", "duplicateExact", "duplicateConflicting"])
+      if (!count(key)) rejected.push(`catalogue:${key}-must-be-a-bounded-count`)
+    if (count("selectable") && catalogue.selectable === 0)
+      missing.push("catalogue:selectable-models (zero enabled values fail closed; provider choices are not models)")
+    if (count("entries") && count("selectable") && catalogue.selectable > catalogue.entries)
+      rejected.push("catalogue:selectable-exceeds-entries")
+    if (catalogue.duplicateHandling !== "dedupe-exact-fail-conflicting")
+      missing.push("catalogue:duplicateHandling:dedupe-exact-fail-conflicting")
+    if (count("duplicateConflicting") && catalogue.duplicateConflicting > 0)
+      rejected.push("catalogue:duplicate-conflicting-identities fail ambiguous; no catalogue is advertised")
+    if (catalogue.disabledSemanticsProven !== true)
+      missing.push("catalogue:disabledSemanticsProven")
+    if (catalogue.checkedSemanticsProven !== true)
+      missing.push("catalogue:checkedSemanticsProven")
+    if (siteId === "t3-chat") {
+      const groups = catalogue.groups
+      if (!Array.isArray(groups) || !groups.length || groups.length > 32
+          || groups.some((group) => !boundedText(group, 64))
+          || new Set(groups.map((group) => group.trim().toLowerCase())).size !== groups.length)
+        missing.push("catalogue:groups (grouped picker groups must be captured exactly once each)")
+      if (!["expanded", "absent-proven"].includes(catalogue.showMoreState))
+        missing.push("catalogue:showMoreState:expanded-or-absent-proven (partial grouped picker fails incomplete)")
+    }
+  }
+  // Challenge/dialog outcome: human-cleared or proven absent only.
+  // Present/timeout is a stop; driver solving/bypassing or resending
+  // a dispatched turn is rejected outright.
+  if (siteId === "g4f" || siteId === "t3-chat") {
+    const challenge = isPlainObject(submission.challenge) ? submission.challenge : null
+    const kind = siteId === "g4f" ? "ai-dialog" : "invisible-hcaptcha"
+    if (!challenge) missing.push(`challenge:${kind}-outcome-unproven`)
+    else {
+      for (const key of Object.keys(challenge))
+        if (!["kind", "state", "driverAction", "dispatchedTurnResent"].includes(key))
+          rejected.push(`unknown challenge field: ${key}`)
+      if (challenge.kind !== kind) rejected.push(`challenge:kind-must-be-${kind}`)
+      if (!["human-cleared", "absent-proven"].includes(challenge.state))
+        missing.push(`challenge:${kind}:${challenge.state === "timeout"
+          ? "timeout-is-terminal-never-resent" : "present-stop-report"}`)
+      if (!["none", "human-wait"].includes(challenge.driverAction))
+        rejected.push("challenge:driver must never solve, bypass or click through a challenge/dialog")
+      if (challenge.dispatchedTurnResent !== false)
+        rejected.push("challenge:dispatchedTurnResent must be false; a dispatched turn is never resent")
+    }
+  }
+  return verdict()
+}
+// Pure pre-dispatch driver gate for a candidate observation. It can
+// never authorize dispatch (the candidate is not a production map);
+// it names exactly why the driver must stop/report instead.
+export function evaluateCandidateDriverState(siteId, observation = {}) {
+  if (!CANDIDATE_MAPS[siteId]) throw new Error(
+    "CANDIDATE_SITE_NOT_SUPPORTED: candidate gates exist only for g4f, askai, t3-chat and infinall")
+  const reasons = []
+  if (!isPlainObject(observation)) reasons.push("observation-unproven")
+  else {
+    const allowed = ["dialogPresent", "challengeState", "gatePresent",
+      "composerCount", "sendCount", "newChatCount", "catalogueSelectable",
+      "duplicateConflicting", "providerValue", "modelSource",
+      "pickerGroupsComplete", "dispatchedTurnState"]
+    for (const key of Object.keys(observation))
+      if (!allowed.includes(key)) reasons.push(`unknown-observation-field:${key}`)
+    if (observation.dialogPresent === true) reasons.push("dialog-present:human-gate-stop-report")
+    if (observation.gatePresent === true) reasons.push("entry-gate-present:owner-decision-required")
+    if (["present", "timeout", "unknown"].includes(observation.challengeState))
+      reasons.push(`challenge-${observation.challengeState}:stop-report-never-resend`)
+    for (const [key, label] of [["composerCount", "composer"],
+      ["sendCount", "send"], ["newChatCount", "new-chat"]]) {
+      if (observation[key] !== undefined && observation[key] !== 1)
+        reasons.push(`${label}-count-${observation[key] === 0 ? "missing" : "ambiguous"}:fail-closed`)
+    }
+    if (observation.catalogueSelectable !== undefined
+        && !(Number.isInteger(observation.catalogueSelectable)
+          && observation.catalogueSelectable > 0))
+      reasons.push("catalogue-empty-or-unproven:provider-choices-are-not-models")
+    if (Number.isInteger(observation.duplicateConflicting)
+        && observation.duplicateConflicting > 0)
+      reasons.push("duplicate-conflicting-identities:fail-ambiguous")
+    if (siteId === "g4f" && observation.providerValue !== undefined
+        && !boundedText(observation.providerValue, 64))
+      reasons.push("provider-scope-unproven:re-read-selected-provider")
+    if (observation.modelSource === "provider")
+      reasons.push("provider-as-model:provider-options-are-never-models")
+    if (siteId === "t3-chat" && observation.pickerGroupsComplete === false)
+      reasons.push("grouped-picker-incomplete:show-more-unexpanded")
+    if (["uncertain", "challenge-refused", "site-refused"]
+        .includes(observation.dispatchedTurnState))
+      reasons.push("dispatched-turn-terminal:never-resent-or-retried")
+  }
+  return Object.freeze({
+    site: siteId, canDispatch: false, dispatch: "fail-closed",
+    liveChatVerified: false, resendAllowed: false,
+    action: reasons.length ? "stop-report" : "await-reviewed-production-map",
+    reasons: Object.freeze(reasons)
+  })
+}
 export const SITE_SURFACES = Object.freeze({
   duckai: Object.freeze({
     states: TURN_STATES,
@@ -985,13 +1640,19 @@ export const SITE_SURFACES = Object.freeze({
       mechanism: "unmapped: trigger observed (button[aria-label^=\"Select model\"]) but option elements unmapped; a lone trigger must never be wired (INVALID_MODEL_PICKER)"
     }),
     enablingEvidence: checklist([
-      "owner-machine load that reaches the app (2026-12-19 probe got HTTP 429 Vercel Security Checkpoint, no app DOM; never bypass, human handles any hCaptcha in the visible browser)",
+      "owner-machine load that reaches the app (2026-12-19 probe got HTTP 429 Vercel Security Checkpoint, no app DOM; never bypass, wait out a 429 without rotating session/profile/account, and let any hCaptcha run normally in the visible browser)",
+      "invisible hCaptcha outcome on the owner machine: the token flow has no checkbox to solve (HcaptchaRenderTimeoutError alert, 2026-12-10), so record whether a normal visible-browser turn completes or the alert recurs; never solve, bypass or resend around it",
       "model picker option capture: option element role/tag and disabled/checked counts behind the observed Select model trigger",
       "one completed reply capturing assistant element and done/completion structure (no reply has ever rendered in a probe)",
       "multi-turn counting proof and a second sighting of the div[role=\"alert\"] error surface",
       "reviewed map change completing the picker triple and assistant only after the above"
     ]),
-    driverEdges: checklist([])
+    driverEdges: checklist([
+      "invisible hCaptcha: the chat request waits for an hCaptcha token with no visible checkbox (HcaptchaRenderTimeoutError alert observed 2026-12-10); guidance must say there is nothing to solve, never instruct solving a CAPTCHA, and never resend/bypass around the token flow",
+      "Google status is not-observed scoped to the guest landing and after-send page; the sign-in surface is unobserved, so a Google route may only be used if visibly rendered in the isolated browser",
+      "HTTP 429 is a wait stop: no session/profile/account rotation, no cookie re-paste, explicit reconnect only after normal access returns",
+      "signed-in cloud send ended HcaptchaRenderTimeoutError + Failed toast with no reply after a Response in progress/Cancel/disabled busy state (2026-12-20): terminal challenge/site-refused shape, follow-up not sent, dispatched turn never resent; resume is human-in-visible-browser plus an explicit new deliberate send only"
+    ])
   }),
   gemma: Object.freeze({
     states: TURN_STATES,
@@ -1025,7 +1686,10 @@ export const SITE_SURFACES = Object.freeze({
       "suggestion chips (Summary/Code/Design/Research/...) are never clicked as send/model controls",
       "reasoning also uses chat-markdown — final-answer selector must keep excluding reasoning elements",
       "submit is flaky until hydration (first click once did not submit) — settle before typing, never resend blindly",
-      "guest quota banner above the composer ('Guest quota exceeded. Please sign in to continue.' plus Continue with Google, live 2026-12-20 after a read/write tool loop) is a terminal login gate, not a slow generation — pre-submit login-required with nothing dispatched, post-submit site-refused, never uncertain-by-timeout and never resent"
+      "guest quota banner above the composer ('Guest quota exceeded. Please sign in to continue.' plus Continue with Google, live 2026-12-20 after a read/write tool loop) is a terminal login gate, not a slow generation — pre-submit login-required with nothing dispatched, post-submit site-refused, never uncertain-by-timeout and never resent",
+      "quota gate detection must not depend on the Continue-with-Google control's aria-label agreeing with its visible text, nor on the first visible textarea being the composer (decoy search/feedback textareas): either label form counts, geometry is proven against any visible composer, and a larger decoy near the composer never receives the prompt",
+      "signed-in quota wording is UNOBSERVED: a short quota/usage-limit-reached banner directly above the composer with an Upgrade/Sign-in action is classified structurally as a limit gate (resumable pre-submit, site-refused post-submit, never resent) so it cannot burn the bound into an uncertain turn; this is not a live signed-in claim",
+      "slow/failing page.evaluate in the post-submit poll is unknown, never a CAPTCHA: it invents no human window, every poll read is capped by the remaining observation/cancel bound, and a landed answer still completes"
     ])
   }),
   infinall: Object.freeze({
@@ -1052,7 +1716,7 @@ export const SITE_SURFACES = Object.freeze({
   arena: Object.freeze({
     states: TURN_STATES,
     stateEvidence: stateEvidence(["empty", "typing", "generating", "done", "challenge", "login"]),
-    auth: authFacts("arena", "anonymous-menus-only-unmapped"),
+    auth: authFacts("arena", "signed-in-candidate-structural"),
     // Names verbatim from docs/ARENA-PUBLIC-CATALOGUE.md (anonymous
     // read-only review, 2026-12-19): Mode choices Chat/Agent,
     // Modality choices Image/Web Search/Code/Text/Auto, plus Video
@@ -1067,13 +1731,13 @@ export const SITE_SURFACES = Object.freeze({
     // until signed-in lifecycle evidence exists.
     modes: Object.freeze([
       mode("Chat", "mode", "selectable", false,
-        "visible mode choice only; honest agent candidate with Text/Code modality, but no signed-in chat lifecycle mapped", true),
+        "candidate structural driver for Chat+Text/Code from signed-in evidence (2026-12-20/21); chatMapped stays false and live plugin proof is pending owner sign-in in the isolated browser", true),
       mode("Agent", "mode", "orchestrator-chosen", false,
         "no enabled individual model picker exposed; orchestrator not revealed, never mapped to a listed model"),
       mode("Text", "modality", "selectable", false,
-        "visible modality choice only; honest agent candidate under Chat mode (22-label Model menu observed anonymous), completion lifecycle unmapped", true),
+        "candidate structural section under Chat mode; dispatch only when every role/accessible-name locator validates uniquely on the current signed-in page, otherwise zero dispatch", true),
       mode("Code", "modality", "selectable", false,
-        "visible modality choice only; honest agent candidate under Chat mode (19-label Model menu observed anonymous), completion lifecycle unmapped", true),
+        "candidate structural section under Chat mode; dispatch only when every role/accessible-name locator validates uniquely on the current signed-in page, otherwise zero dispatch", true),
       mode("Side-by-Side", "surface", "selectable", false,
         "one shared Model trigger with 22 labels in the anonymous capture (2026-12-19); two independent pickers/slots and answer attribution unproven, never an agent route"),
       mode("Auto", "modality", "orchestrator-chosen", false,
@@ -1095,12 +1759,14 @@ export const SITE_SURFACES = Object.freeze({
     signedInEvidence: ARENA_SIGNED_IN_EVIDENCE,
     controls: controls([], "menu"),
     picker: pickerFacts({
-      search: "observed signed-in 2026-12-20 with Text/Code/Image/Search filters; selector unmapped",
-      mechanism: "unmapped selectors: signed-in cloud picker observed 2026-12-20 with search and Text/Code/Image/Search filters; Text Models dynamic (exact Max Router selected plus 19 specific labels in that snapshot), but no DOM selector/role/attribute evidence and no owner-machine capture",
+      search: "candidate combobox Search models (signed-in evidence 2026-12-21); searching exact Max Router returns No models found, so select from the unfiltered list or search Max and match the exact option; prefilled/ambiguous search fails closed",
+      mechanism: "candidate structural picker: Model button (dialog) -> Mention a model dialog -> Search models combobox + Text/Code/Image/Search filters + Suggestions listbox of role=option rows (signed-in evidence 2026-12-20/21); no CSS selectors are pinned and pickerReady stays false for the selector map; live plugin proof pending owner sign-in",
+      checkedState: "role=option selected state observed signed-in; exactly one selected row required, duplicates fail closed",
+      disabledSemantics: "disabled/locked/upgrade rows are never selectable; ambiguity fails closed with zero dispatch",
       routerLabels: Object.freeze([Object.freeze({
         label: "Max Router", kind: "router", orchestratorChosen: true,
         scope: "Arena Text Models label, exact spaced spelling selected in signed-in cloud session 2026-12-20 (anonymous snapshots spelled it MaxRouter); a router label scoped to that picker, not a mode and not this plugin",
-        selectable: "selected observed signed-in in cloud browser 2026-12-20; still not advertised from the plugin until owner-machine picker selectors are captured and reviewed"
+        selectable: "selected observed signed-in in cloud browser 2026-12-20; candidate driver may list/select it only when it validates uniquely on the current signed-in page, presented as orchestrator-chosen; live plugin proof pending"
       }), Object.freeze({
         label: "*-max", pattern: "-max suffix", kind: "router", orchestratorChosen: true,
         scope: "any Arena Model menu label ending in a -max suffix is an orchestrator-chosen router-tier label scoped to that picker, not a named backend model, mode or modality",
@@ -1108,18 +1774,60 @@ export const SITE_SURFACES = Object.freeze({
       })])
     }),
     enablingEvidence: checklist([
-      "signed-in session in the isolated browser on the owner machine (human clears any Cloudflare check normally; 2026-12-19 probe was challenge-blocked with zero app DOM)",
-      "per-candidate capture for Chat+Text and Chat+Code: mode/modality/model trigger presence and enabled state, picker option counts with disabled/checked semantics",
-      "composer, send, newChat, assistant, done/completion and error structure from one completed non-sensitive reply per candidate surface, plus multi-turn counting",
-      "Side-by-Side signed-in capture: one-vs-two pickers, per-slot assistant attribution and the vote requirement (required or not, and whether a next turn is blocked until a human votes) before any Side-by-Side claim; unknown vote requirement fails closed and the driver never votes automatically (anonymous capture showed one shared Model trigger)",
-      "Max Router/-max selection proof scoped to the Arena picker (trigger label change after selecting the label) before either is listed as a selectable router row; Agent/Auto stay orchestrator-chosen",
-      "reviewed map change only after the above; anonymous menu labels alone never enable chat"
+      "owner sign-in in the isolated MaxRouter browser on the owner machine (human clears any Cloudflare/Terms gate normally; signed-in cloud-browser evidence does not transfer)",
+      "live plugin proof per exact identity: L0 Listed and L1 Selectable dispatch-free, then explicit opt-in L2 Answers / L3 Continues / L4 Tool marker with fresh nonce evidence and no retry or resend; L5 only via a host coding-loop probe",
+      "Chat+Text and Chat+Code each proven separately; no claim transfers across section, model, router label or account state, and liveChatVerified stays false until that proof is recorded in a reviewed change",
+      "Side-by-Side signed-in capture: one-vs-two pickers, per-slot assistant attribution and the vote requirement before any Side-by-Side claim; unknown vote requirement fails closed and the driver never votes automatically",
+      "Agent/Auto stay orchestrator-chosen and are never listed as a chosen model; Max Router/-max stay router labels, never named backend models"
     ]),
     driverEdges: checklist([
-      "first send may present a Terms dialog (signed-in cloud, 2026-12-20): a human terms choice, never auto-accepted by the driver; dispatch must pause/fail closed until the owner accepts in the visible browser",
-      "busy shape observed signed-in: Generating... text with a Stop control; completion showed Like/Dislike/Copy actions and an Ask followup composer — labels only, no selector pinned until inspector captures roles/counts",
-      "side-by-side entry observed via @ adding up to 2 models; per-slot attribution and vote requirement remain unmapped, so comparison answers still fail closed",
+      "first send may present a Terms dialog (signed-in evidence, 2026-12-20): a human terms choice, never auto-accepted by the driver; the draft is retained and nothing is resent around it",
+      "candidate busy/completion shape: Generating... text plus a visible enabled Stop; completion is exactly one assistant increment with Like/Dislike/Copy actions and an Ask followup composer; surplus/vanished counts fail closed as ambiguous",
+      "searching the exact label Max Router returns No models found (site bug): select from the unfiltered list or search Max and match the exact option; vendor prefixes are inconsistent so model IDs suffix-match uniquely or fail",
+      "side-by-side entry via @ adds up to 2 models and opens the same Mention a model dialog; @ composer state blocks candidate dispatch, per-slot attribution and vote requirement remain unmapped, and comparison answers fail closed",
+      "New Chat is a capital-C button in the wide sidebar and a lowercase-c New chat link in narrow/conversation layouts; role+case+visibility must match exactly one visible control",
       "Text modality path observed as /text signed-in; legacy anonymous /text/direct is retained only as an inspector alias, never assumed equivalent for dispatch"
+    ])
+  }),
+  deepseek: Object.freeze({
+    states: TURN_STATES,
+    stateEvidence: stateEvidence(["empty", "typing", "generating", "done", "login", "challenge"]),
+    auth: authFacts("deepseek", "login-gated-mapped"),
+    modes: Object.freeze([
+      mode("Chat (Search on)", "mode", "selectable", true,
+        "default signed-in toggle state (Search on/blue, DeepThink off); toggle combination, never a backend model name", true),
+      mode("Chat (DeepThink + Search)", "mode", "selectable", true,
+        "both composer toggles on; toggle combination, never a backend model name", true),
+      mode("Chat (DeepThink)", "mode", "selectable", true,
+        "DeepThink on, Search off; toggle combination, never a backend model name", true),
+      mode("Chat (Search off)", "mode", "selectable", true,
+        "both composer toggles off; toggle combination, never a backend model name", true)
+    ]),
+    controls: controls(
+      ["composer", "send", "newChat", "assistant", "busy", "done", "modelTrigger", "modelOptions"],
+      "menu", { modelTrigger: "toggle", modelOptions: "toggle-combination" }),
+    picker: pickerFacts({
+      mechanism: "DeepThink/Search styling-only toggles; no model selector",
+      checkedState: "no ARIA pressed/selected; blue computed styling is on, neutral is off, anything else fails closed",
+      disabledSemantics: "login wall lists zero modes; duplicated toggle/unnamed-button shape fails closed",
+      search: "not a picker; Search is a composer toggle and also a sidebar tooltip label",
+      scroll: "not applicable; four toggle combinations",
+      virtualized: "not applicable"
+    }),
+    enablingEvidence: checklist([
+      "owner manual sign-in in the plugin isolated profile, then live mode listing in the host gateway",
+      "one bounded plugin-profile reply and same-conversation follow-up for the selected toggle mode",
+      "agent read/search/edit/shell/final loop in the host with exact-mode tool opt-in or recorded L4 proof",
+      "quota/capacity banner shape if the unpublished daily quota is ever reached"
+    ]),
+    driverEdges: checklist([
+      "root redirects to /sign_in: the login wall (password field plus Log in / Log in with Google / Login with Apple, no chat composer) is a resumable manual sign-in stop with zero dispatch and zero listed modes",
+      "toggle state is styling-only: blue computed color is on, neutral is off, red/green/mixed/missing styling is ambiguous and fails closed with zero dispatch; toggles switch only between messages with before/after verification",
+      "send/attachment are unnamed icon buttons: exactly two right-side composer buttons are required and the rightmost is send; any other count fails closed",
+      "done requires exactly one new assistant turn with Read aloud + Usage cost action row, stable text, idle busy and empty composer; partial text without the action row never completes",
+      "message text is duplicated in the accessibility tree: extraction scopes the assistant turn/action row and dedupes, never text-wait alone",
+      "Terms bar robot/automatic capture-copying and account sharing and data is stored/processed in China with training use unless opted out: explicit per-user opt-in at owner account risk, one own account only, no pooling/rotation, immediate stop on challenge or enforcement signals",
+      "reported daily quota, prompt-length cap and capacity-busy refusals are terminal site stops: surface exactly, never retry-loop, rotate accounts, or create bulk accounts"
     ])
   })
 })
@@ -1136,15 +1844,20 @@ export function mappingReport(site, selectors) {
     const match = /configure ([^;]+);/.exec(String(error?.message || ""))
     missing = match ? match[1].split(", ") : [String(error?.message || "INVALID").split(":")[0]]
   }
-  const pickerReady = Boolean(selectors.modelSelect
+  const driverReady = site.driver === "deepseek-structural"
+    && Object.keys(selectors).length === 0
+  if (driverReady) missing = []
+  const pickerReady = driverReady || Boolean(selectors.modelSelect
     || selectors.modelTrigger && selectors.modelOptions && selectors.modelIdAttribute)
   const guestChat = surface?.auth.guestChat ?? "unknown"
   return {
     site: site.id,
     turnMode: turnModeOf(selectors),
-    chatReady: missing.length === 0,
+    chatReady: driverReady || missing.length === 0,
     missing,
     pickerReady,
+    driver: driverReady ? site.driver : null,
+    pickerSearchFact: selectors.pickerSearchFact ?? null,
     picker: surface?.picker ?? pickerFacts({}),
     states: surface?.states ?? TURN_STATES,
     stateEvidence: surface?.stateEvidence ?? stateEvidence([]),
@@ -1155,8 +1868,13 @@ export function mappingReport(site, selectors) {
     guestChat,
     guestEligible: guestChat === "mapped" || guestChat === "observed-unmapped",
     manualGoogleStatus: manualGoogleStatus(site.id),
+    manualGoogleEvidence: manualGoogleEvidence(site.id),
+    cloudEvidence: CLOUD_MAPPING_EVIDENCE[site.id] ?? null,
+    candidate: CANDIDATE_MAPS[site.id] ?? null,
+    entryGates: SITE_ENTRY_GATES[site.id] ?? Object.freeze([]),
     enablingEvidence: surface?.enablingEvidence ?? [],
     driverEdges: surface?.driverEdges ?? [],
+    candidateDriver: site.id === "arena" ? ARENA_CANDIDATE_DRIVER : null,
     liveChatVerified: false
   }
 }

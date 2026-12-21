@@ -30,7 +30,7 @@ import { createHash } from "node:crypto"
 
 export const MODEL_IDENTITY_VERSION = 2
 export const KNOWN_SITE_IDS = Object.freeze([
-  "duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena"
+  "duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"
 ])
 const KNOWN_SITES = new Set(KNOWN_SITE_IDS)
 const MAX_VALUE_LENGTH = 256
@@ -190,7 +190,7 @@ function normalizeScope(input, { requireValue = true } = {}) {
   const rawSite = pickField(input, "site", "siteId")
   const site = typeof rawSite === "string" ? rawSite.trim().toLowerCase() : ""
   if (!KNOWN_SITES.has(site))
-    throw invalidIdentity("site must be one of the seven reviewed sites")
+    throw invalidIdentity("site must be one of the eight reviewed sites")
   const mode = normalizeLabel(input.mode, "mode", 64)
   if (site === "arena" && mode === "battle")
     throw invalidIdentity("the Arena compare surface is Side-by-Side, not Battle")
@@ -217,6 +217,34 @@ function normalizeScope(input, { requireValue = true } = {}) {
         + "Chat+Text, Chat+Code, Chat+Web Search or Side-by-Side+Text")
   }
   const provider = normalizeProvider(pickField(input, "provider", "providerValue"))
+  // DeepSeek Chat has no model selector: identity scope is closed to
+  // the four reviewed DeepThink/Search toggle combinations, mode
+  // chat, no modality/provider. A forged fifth "model" never mints,
+  // and the backend is site-chosen, so kind is always router.
+  const DEEPSEEK_VALUES = new Set([
+    "deepseek-chat:search-on+deepthink-off",
+    "deepseek-chat:search-on+deepthink-on",
+    "deepseek-chat:search-off+deepthink-on",
+    "deepseek-chat:search-off+deepthink-off"])
+  if (site === "deepseek") {
+    if (mode !== "chat" || modality !== null || provider !== null)
+      throw invalidIdentity("DeepSeek identity requires mode chat with "
+        + "no modality or provider (toggle combinations only)")
+    if (requireValue) {
+      const rawValue = pickField(input, "value", "uiValue")
+      if (!DEEPSEEK_VALUES.has(rawValue))
+        throw invalidIdentity("DeepSeek identity value must be one of the "
+          + "four reviewed toggle combinations")
+    }
+  }
+  // G4F models live under a provider select: a provider-less G4F
+  // identity would collide across providers sharing one model value
+  // and could never match a model-test claim, so minting fails
+  // instead (discovery reads the reviewed #provider select).
+  // Scope keys (requireValue false) may carry a pending provider.
+  if (requireValue && site === "g4f" && provider === null)
+    throw invalidIdentity("G4F identity requires the provider dimension; "
+      + "a provider-less G4F model identity is never minted")
   const value = requireValue
     ? normalizeValue(pickField(input, "value", "uiValue")) : null
   const name = normalizeName(input.name ?? input.label)
@@ -227,7 +255,8 @@ function normalizeScope(input, { requireValue = true } = {}) {
     orchestratorChosen: input.orchestratorChosen }).kind
   if (kind === "named" && detected === "router")
     throw invalidIdentity("a router label cannot be claimed as a named backend model")
-  kind = kind === "router" || detected === "router" ? "router" : "named"
+  kind = site === "deepseek" || kind === "router" || detected === "router"
+    ? "router" : "named"
   return { site, mode, modality, provider, value, name, kind }
 }
 
@@ -245,6 +274,37 @@ export function createModelIdentity(input) {
   })
 }
 export const modelIdFor = (input) => createModelIdentity(input).id
+
+// Tool-claim eligibility for a scoped identity. Only Arena Chat+Text
+// and Chat+Code with a named (non-router) label are agent candidates
+// (arena-routing.mjs candidate gate: tool-bearing requests need a
+// selectable Text/Code section, Side-by-Side carries no named model,
+// Web Search/Auto/Agent are not agent routes, and a router label's
+// backend is orchestrator-chosen). An L4/L5 flag or owner opt-in on
+// any other Arena identity therefore cannot advertise host tools,
+// however well-formed the flag record is. Non-Arena identities are
+// unaffected; an Arena identity that cannot be read is ineligible.
+export function arenaToolClaimEligible(identity) {
+  if (!identity || typeof identity !== "object") return false
+  const site = typeof identity.site === "string"
+    ? identity.site.trim().toLowerCase() : ""
+  if (site !== "arena") return site !== ""
+  const norm = (v) => typeof v === "string"
+    ? v.trim().toLowerCase().replace(/[-_]+/g, " ").replace(/\s+/g, " ") : ""
+  if (norm(identity.mode) !== "chat") return false
+  if (!["text", "code"].includes(norm(identity.modality))) return false
+  // A kind claim never overrides the label in the same record:
+  // createModelIdentity refuses kind:"named" on a router label, so
+  // a record carrying both is forged/drifted and fails closed.
+  // With no label fields present the kind claim stands alone
+  // (provider face strips name/value after deriving kind).
+  if (identity.kind !== undefined && identity.kind !== "named")
+    return false
+  return classifyModelLabel({ site, name: identity.name,
+    label: identity.label, value: identity.value,
+    router: identity.router,
+    orchestratorChosen: identity.orchestratorChosen }).kind === "named"
+}
 
 // Groups one catalogue (site/mode/modality/provider) without a model
 // value; suitable as a catalogue cache key so Arena Chat and Code, or
@@ -400,7 +460,7 @@ const REASON_DETAILS = {
   "duplicate-visible-names": "visible names repeat where text identity requires uniqueness"
 }
 const emptyCounts = () => ({
-  raw: 0, parsed: 0, selectable: 0, distinctSelectable: 0, disabled: 0,
+  raw: 0, parsed: 0, advertised: 0, selectable: 0, distinctSelectable: 0, disabled: 0,
   upgrade: 0, locked: 0, invalid: 0, skipped: 0, exactDuplicates: 0,
   conflictingDuplicates: 0, leakedLocked: 0, leakedDisabled: 0,
   leakedUpgrade: 0, routers: 0, rawRouters: 0, unstableAdded: 0,
@@ -493,14 +553,22 @@ export function assessCatalogueCompleteness(input) {
   counts.conflictingDuplicates = conflictingValues.size
   if (counts.conflictingDuplicates)
     addReason("duplicate-value-conflict", counts.conflictingDuplicates)
-  if (input.requireUniqueNames === true) {
+  if (input.requireUniqueNames === true || input.site === "arena") {
     // Text identity is the visible label, so uniqueness is judged on
     // the folded label a host/agent actually sees: case variants,
     // NFC/NFD spellings and zero-width/format characters must not
     // evade the check by being byte-distinct but visually identical.
-    const foldName = (name) => name.normalize("NFC")
-      .replace(/[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g, "")
-      .toLowerCase()
+    // Arena requires it under attribute identity too (duplicate
+    // visible rows are indistinguishable to hosts), and the router
+    // label's spelling variants ("Max Router" / "MaxRouter" /
+    // "max-router") are one label: a dynamic rename listing both
+    // spellings is ambiguous, never two routers.
+    const foldName = (name) => {
+      const folded = name.normalize("NFC")
+        .replace(/[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g, "")
+        .replace(/\s+/g, " ").trim().toLowerCase()
+      return folded.replace(/[\s_-]+/g, "") === "maxrouter" ? "maxrouter" : folded
+    }
     const valuesByName = new Map()
     for (const { row } of selectable) {
       const name = foldName(rowName(row))
@@ -544,6 +612,11 @@ export function assessCatalogueCompleteness(input) {
   const parsedValueSet = new Set(parsedValues)
   const duplicateParsed = parsedValues.length - parsedValueSet.size
   if (duplicateParsed) addReason("duplicate-parsed-rows", duplicateParsed)
+  // Advertised = distinct parsed values a host would list. On a
+  // complete catalogue this equals distinctSelectable (enabled,
+  // non-Upgrade/locked rows only): raw 23 with 13 Upgrade rows
+  // advertises 10, never 23.
+  counts.advertised = parsedValueSet.size
   for (const [kind, code, countKey] of [
     ["locked", "locked-row-listed", "leakedLocked"],
     ["disabled", "disabled-row-listed", "leakedDisabled"],

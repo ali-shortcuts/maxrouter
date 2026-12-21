@@ -30,10 +30,12 @@
 //   (Account 1, same profile), returning the registry snapshot and
 //   the leases hosts hold for the whole turn/discovery.
 //
-// Not wired here (see docs/ACCOUNTS.md status): connecting a bound
-// account through a host authorize flow (the runtime authorize path
-// still creates a fresh profile), account management UX, live
-// registry reload in a running host, and per-account DSH routes.
+// Bound authorize (provider.mjs/runtime.mjs) connects a named
+// account on its registered profile; account management lives in
+// account-management.mjs (CLI + MCP maxrouter_accounts). Not wired
+// here: live registry reload in a running host for changes made by
+// another process (restart/reload picks them up), and per-account
+// entries in the static Magpie/V1 face.
 import { SITES, siteById } from "./sites.mjs"
 import {
   parseAccountRegistry, listAccounts, activeAccount, AccountLeases,
@@ -116,7 +118,8 @@ export function parseProviderRoute(route) {
       return Object.freeze({ siteId: site.id, accountId: null, legacy: false })
     if (route === `maxrouter-${site.id}`)
       return Object.freeze({ siteId: site.id, accountId: null, legacy: false })
-    if (route === `multiverse-${site.id}`)
+    // DeepSeek Chat postdates the rename: no invented legacy alias.
+    if (site.id !== "deepseek" && route === `multiverse-${site.id}`)
       return Object.freeze({ siteId: site.id, accountId: null, legacy: true })
     const prefix = `maxrouter-${site.id}--`
     if (route.startsWith(prefix)) {
@@ -142,6 +145,9 @@ export function accountModelIdentity(accountId, row, siteId) {
   const scope = row.identity ?? row.scope ?? null
   const value = scope?.value ?? row.value
   if (value === undefined) return null
+  // A catalogue row scoped to another site must never mint an
+  // identity under this site's account.
+  if (scope?.site !== undefined && scope.site !== siteId) return null
   try {
     const identity = createAccountModelIdentity({
       accountSlot: accountId,
@@ -157,6 +163,19 @@ export function accountModelIdentity(accountId, row, siteId) {
 
 /** True when a presented model id is an account-scoped ui3 id. */
 export const isAccountModelId = (id) => parseAccountModelId(id) !== null
+
+// Defense in depth: only the bounded discovery-error shape
+// ({code, site, operation, at, automaticRetry}) may surface in a
+// projection, whatever a caller hands in — never a raw upstream
+// message, URL, cookie or token.
+function boundedDiscoveryError(raw, siteId) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+  if (typeof raw.code !== "string"
+    || !/^[A-Z][A-Z0-9_]{2,80}$/.test(raw.code)) return null
+  return { code: raw.code, site: siteId, operation: "models",
+    at: Number.isFinite(raw.at) && raw.at >= 0 ? raw.at : null,
+    automaticRetry: false }
+}
 
 /**
  * The `accounts` list for one site (maxrouter_sites / status):
@@ -187,7 +206,8 @@ export function accountsProjection(registry, siteId, {
         site: siteId, account: { ...account, state }, mapping, toolOptIns, now
       }),
       ...(lastDiscoveryErrorFor
-        ? { lastDiscoveryError: lastDiscoveryErrorFor(account) } : {})
+        ? { lastDiscoveryError: boundedDiscoveryError(
+            lastDiscoveryErrorFor(account), siteId) } : {})
     }
   })
 }

@@ -1,4 +1,5 @@
-import { mkdir, chmod, lstat, realpath, rm } from "node:fs/promises"
+import { mkdir, chmod, lstat, realpath, rm, open, rename, unlink } from "node:fs/promises"
+import { constants as fsConstants } from "node:fs"
 import { existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve, dirname, basename } from "node:path"
@@ -84,4 +85,79 @@ export async function removeProfile(siteId, id) {
   try { target = await profilePath(siteId, id, { create: false }) }
   catch (error) { if (error?.code === "ENOENT") return; throw error }
   await rm(target, { recursive: true, force: true })
+}
+
+// Preserved mapping profile (reverify 2026-12-21): while a site's
+// chat map is missing, Connect/Observe keeps the isolated profile so
+// the owner does not sign in from zero every time — but it used to
+// be orphaned: the next Connect minted a fresh profile and the
+// preserved session was never reused, only accumulated. The marker
+// below names the one preserved profile per site so the next
+// mapping-required Connect reuses it. It holds only the profile
+// UUID (the same identifier the host credential carries), in the
+// private site directory, owner-only, never a symlink target.
+// Deletion is explicit only: forgetPreservedMappingProfile (CLI
+// `maxrouter forget <site> --mapping-profile --confirm`) removes
+// the marker and, on request, the profile itself.
+const mappingMarkerPath = (siteId, root) => {
+  siteById(siteId)
+  return join(resolve(root), siteId, "mapping-profile.json")
+}
+export async function readPreservedMappingProfile(siteId, { root = profileRoot() } = {}) {
+  const marker = mappingMarkerPath(siteId, root)
+  let text
+  try {
+    const stat = await lstat(marker)
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) return null
+    const handle = await open(marker,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0))
+    try {
+      const opened = await handle.stat()
+      if (!opened.isFile() || opened.size > 4096) return null
+      text = await handle.readFile("utf8")
+    } finally { await handle.close() }
+  } catch { return null }
+  let parsed
+  try { parsed = JSON.parse(text) } catch { return null }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
+    || Object.keys(parsed).some((key) => key !== "profileId" && key !== "version")
+    || parsed.version !== 1 || !validProfileId(parsed.profileId)) return null
+  // A marker naming a deleted profile is never reused (and never
+  // recreates it silently as an empty signed-out profile).
+  try { await profilePath(siteId, parsed.profileId, { root, create: false }) }
+  catch { return null }
+  return parsed.profileId
+}
+export async function rememberPreservedMappingProfile(siteId, id, { root = profileRoot() } = {}) {
+  if (!validProfileId(id)) throw new Error("INVALID_BROWSER_PROFILE: reconnect through the browser")
+  const marker = mappingMarkerPath(siteId, root)
+  await privateDirectory(resolve(root))
+  await privateDirectory(dirname(marker))
+  try {
+    const stat = await lstat(marker)
+    if (stat.isSymbolicLink() || !stat.isFile())
+      throw new Error("UNSAFE_BROWSER_PROFILE_DIRECTORY: mapping profile marker is a symlink or not a file; move it aside and reconnect")
+  } catch (error) { if (error?.code !== "ENOENT") throw error }
+  const temporary = join(dirname(marker), `.mapping-profile.${randomUUID()}.tmp`)
+  try {
+    const handle = await open(temporary, "wx", 0o600)
+    try { await handle.writeFile(`${JSON.stringify({ version: 1, profileId: id })}\n`) }
+    finally { await handle.close() }
+    await rename(temporary, marker)
+  } catch (error) {
+    try { await unlink(temporary) } catch { /* already gone */ }
+    throw error
+  }
+}
+export async function forgetPreservedMappingProfile(siteId, { root = profileRoot(), deleteProfile = false } = {}) {
+  const id = await readPreservedMappingProfile(siteId, { root })
+  try { await unlink(mappingMarkerPath(siteId, root)) }
+  catch (error) { if (error?.code !== "ENOENT") throw error }
+  if (deleteProfile && id) {
+    let target
+    try { target = await profilePath(siteId, id, { root, create: false }) }
+    catch (error) { if (error?.code !== "ENOENT") throw error }
+    if (target) await rm(target, { recursive: true, force: true })
+  }
+  return id
 }

@@ -38,7 +38,8 @@
 // the value is read and only the boolean travels; draft text never
 // enters the observation, verdict or diagnostics.
 
-import { siteById, isSitePage, requireChatMapping } from "./sites.mjs"
+import { siteById, isSitePage, siteChatMapped } from "./sites.mjs"
+import { observeDeepSeekSurface } from "./deepseek-driver.mjs"
 import { hasVisibleChallenge, hasActiveGeneration, composerDraftMatchesExpected, usableVisible, hasGemmaGuestQuotaGate } from "./ui.mjs"
 import { recordedNavigationFailure } from "./navigation.mjs"
 
@@ -310,11 +311,23 @@ export async function pageObservation(page, site, selectors, {
   // mapping-required, never throw a raw TypeError at the caller.
   const map = selectors && typeof selectors === "object" && !Array.isArray(selectors)
     ? selectors : {}
-  let mappingReady = true
-  try { requireChatMapping(map) } catch { mappingReady = false }
+  const mappingReady = siteChatMapped(site, map)
   const navigationFailure = recordedNavigationFailure(page)
   let composer = {}
-  if (mappingReady && map.composer) {
+  let deepSeekScan = null
+  if (mappingReady && site.id === "deepseek") {
+    // Structural driver surface: composer/busy/login/challenge from
+    // the same scan the send path verifies; draft text never leaves.
+    deepSeekScan = await observeDeepSeekSurface(page).catch(() => null)
+    if (deepSeekScan) composer = {
+      count: deepSeekScan.composerCount,
+      editable: deepSeekScan.composerEditable,
+      empty: typeof deepSeekScan.composerValue === "string"
+        ? !deepSeekScan.composerValue.trim() : null,
+      draftMatchesExpected: typeof deepSeekScan.composerValue === "string"
+        ? composerDraftMatchesExpected(deepSeekScan.composerValue, expectedDrafts)
+        : null }
+  } else if (mappingReady && map.composer) {
     try {
       // Resolve the composer exactly as the send path does
       // (usableVisible): narrow/responsive layouts render an
@@ -325,7 +338,7 @@ export async function pageObservation(page, site, selectors, {
       // though sendChat dispatches fine. Equally usable duplicates
       // still fail closed here as composer-not-ready.
       const input = await usableVisible(page, map.composer,
-        { stage: "composer", editable: true, nearSelector: map.send })
+        { stage: "composer", editable: true, nearSelector: map.send, requireNear: true })
       const editable = await input.isEditable().catch(() => false)
       const value = await input
         .evaluate((node) => node.isContentEditable ? node.innerText : node.value)
@@ -352,7 +365,8 @@ export async function pageObservation(page, site, selectors, {
     tabOpen: true,
     onSite,
     mappingReady,
-    challenge: await hasVisibleChallenge(page).catch(() => null),
+    challenge: deepSeekScan ? deepSeekScan.challenge
+      : await hasVisibleChallenge(page).catch(() => null),
     // Functional session proof only: on-site with an editable
     // composer means the session can chat (guest or authenticated);
     // off-site, or a uniquely resolved but locked composer, reads
@@ -365,10 +379,14 @@ export async function pageObservation(page, site, selectors, {
     // composer stays editable: preflight must name it before the
     // first dispatch instead of letting the turn burn the bound.
     loginState: loginState ?? (!onSite
+      || deepSeekScan?.loginWall === true
+      || deepSeekScan?.errorKind === "login"
+      || deepSeekScan?.errorKind === "verification"
       || (composer.count === 1 && composer.editable === false)
       || await hasGemmaGuestQuotaGate(page, site, map)
       ? "login-required" : "unknown"),
-    busy: map.busy
+    busy: deepSeekScan ? deepSeekScan.busy
+      : map.busy
       ? await hasActiveGeneration(page, map.busy).catch(() => null)
       : map.done ? false : null,
     composer,

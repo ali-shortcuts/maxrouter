@@ -41,6 +41,7 @@ import { siteById } from "./sites.mjs"
 import { digest } from "./conversations.mjs"
 import { checkpointError, verifyResume, requiresReconciliation, CHECKPOINT_TRANSITIONS } from "./checkpoint.mjs"
 import { classifyFailure } from "./hardening.mjs"
+import { reconcileStableMs, RECONCILE_MIN_READS } from "./turn-deadline.mjs"
 
 export const STALL_CODES = Object.freeze([
   "BROWSER_STALL_PAUSED_RESUMABLE",
@@ -384,7 +385,8 @@ export async function pauseForChallenge({
 // or null. The landed answer text is returned to the caller and
 // only its hash is checkpointed. Nothing here ever resends.
 export async function reconcileAfterStall({
-  store, checkpoint, inspect, expectedAnswers = 0, draftHash = null, clock = Date.now
+  store, checkpoint, inspect, expectedAnswers = 0, draftHash = null, clock = Date.now,
+  sleep = defaultSleep
 } = {}) {
   if (typeof inspect !== "function")
     throw stallError("BROWSER_STALL_PAUSED_RESUMABLE", { checkpointId: checkpoint?.checkpointId, detail: "a read-only tab inspector is required to reconcile" })
@@ -427,15 +429,40 @@ export async function reconcileAfterStall({
   // the uncertainty refusal, never convert the send path's precise
   // final-gate failure (SITE_ERROR / AMBIGUOUS / TIMEOUT) into a
   // cached success.
+  // Stability proof (lane D): at least RECONCILE_MIN_READS reads
+  // spanning the reconcile silence window, every read agreeing.
+  // Two reads 400ms apart can both sit inside one burst pause: a
+  // partial would be recorded as landed, or an exact draft declared
+  // undispatched moments before a delayed submit lands and the
+  // resume dispatch duplicates it. Elapsed time is the later of the
+  // injected clock and real monotonic time, so a frozen test clock
+  // cannot spin the loop and a fake sleep that advances the clock
+  // still proves the span without real waiting.
+  const proveStable = async (first, agrees) => {
+    const windowMs = reconcileStableMs({ explicitDone: first.done === true })
+    const clockStart = clock()
+    const realStart = Date.now()
+    let reads = 1
+    let latest = first
+    for (let iteration = 0; iteration < 64; iteration++) {
+      const elapsed = Math.max(clock() - clockStart, Date.now() - realStart)
+      if (reads >= RECONCILE_MIN_READS && elapsed >= windowMs) return latest
+      await sleep(Math.min(250, Math.max(10, windowMs - elapsed)))
+      latest = await inspect().catch(() => null)
+      reads++
+      if (!latest || !agrees(latest)) return null
+    }
+    return null
+  }
   const landed = state.answers === expectedAnswers + 1 && state.lastAnswer
     && !state.busy && !state.errors && state.done !== false
+    && !state.challenge
   if (landed) {
-    // Confirm stability across a second read so a still-streaming
-    // partial is never recorded as the completed answer.
-    const confirm = await inspect().catch(() => null)
-    if (confirm && confirm.answers === state.answers && !confirm.busy
-      && confirm.lastAnswer === state.lastAnswer && !confirm.challenge
-      && !confirm.errors && confirm.done !== false) {
+    const confirm = await proveStable(state, (read) =>
+      read.answers === state.answers && !read.busy
+      && read.lastAnswer === state.lastAnswer && !read.challenge
+      && !read.errors && read.done !== false)
+    if (confirm) {
       const answerHash = digest(state.lastAnswer)
       // Some paused phases have no direct completed edge
       // (paused-login, preflight, failed-resumable): route to the
@@ -467,8 +494,13 @@ export async function reconcileAfterStall({
   const effectiveDraftHash = draftHash
     ?? current.internalPhase?.promptHash ?? checkpoint.internalPhase?.promptHash ?? null
   if (effectiveDraftHash && state.answers === expectedAnswers && !state.busy
+    && !state.errors && !state.challenge
     && typeof state.composerValue === "string"
-    && digest(normalize(state.composerValue)) === effectiveDraftHash) {
+    && digest(normalize(state.composerValue)) === effectiveDraftHash
+    && await proveStable(state, (read) =>
+      read.answers === expectedAnswers && !read.busy && !read.errors
+      && !read.challenge && typeof read.composerValue === "string"
+      && digest(normalize(read.composerValue)) === effectiveDraftHash)) {
     // Exact draft still in the composer, no answer, idle: dispatch
     // provably never happened (the challenge blocked it pre-send).
     // Ready with the pending tool call correlation intact is the
@@ -479,7 +511,11 @@ export async function reconcileAfterStall({
     return { outcome: "not-dispatched", checkpoint: ready,
       internalPhase: ready.internalPhase ?? null }
   }
-  if (state.answers === expectedAnswers && !state.busy && state.errors > 0) {
+  if (state.answers === expectedAnswers && !state.busy && state.errors > 0
+    && !state.challenge
+    && await proveStable(state, (read) =>
+      read.answers === expectedAnswers && !read.busy && read.errors > 0
+      && !read.challenge)) {
     // The site refused the submitted turn: terminal evidence, fail
     // resumable instead of poisoning every later resume as uncertain.
     const failed = await transitionViaLegalPath(store, current, "failed-resumable", {

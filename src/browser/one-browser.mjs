@@ -28,7 +28,7 @@
 //   separate headed windows, and could only be seeded per account
 //   by copying cookies/storage state — which MaxRouter forbids.
 // So "one browser, one window per site" is realised as one window
-// per site slot (at most seven, opened on demand, idle-closed, and
+// per site slot (at most eight, opened on demand, idle-closed, and
 // capped concurrently by the budget), with account switching
 // serialised inside the site slot: close the site's current account
 // window, then open the target account's profile window. It is one
@@ -46,7 +46,7 @@
 // estimate band or a caller-measured byte count passed through.
 
 export const ONE_BROWSER_MODE = "one-window-per-site"
-export const MAX_SITES = 7
+export const MAX_SITES = 8
 export const MAX_ACCOUNTS_PER_SITE = 5
 // Budget defaults: light first. At most three site windows open at
 // once by default (the other sites stay closed until used, and an
@@ -366,7 +366,7 @@ export function planSiteTab({ need, tabs = [], budget: budgetInput,
 // --- Opening a site window under the concurrent-window budget -----------------
 
 const LIVE_FLAGS = ["busy", "awaitingTool", "uncertain", "challenge",
-  "queued", "draftUnsent"]
+  "paused", "queued", "draftUnsent"]
 export function liveBlockers(activity = {}) {
   return LIVE_FLAGS.filter((flag) => activity?.[flag] === true
     || (typeof activity?.[flag] === "number" && activity[flag] > 0))
