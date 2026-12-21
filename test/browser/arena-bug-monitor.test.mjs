@@ -38,9 +38,13 @@ function arenaView(event, seq = 0) {
     fingerprint: event.detail?.fingerprint ?? null }
 }
 async function readDoc(root) {
+  // Hot-path records are initiated without being awaited (they must
+  // not stall the operation); the summary read drains initiated
+  // appends before the file is read directly.
+  await readBugMonitorSummary("arena", { root }).catch(() => {})
   const text = await readFile(bugMonitorPath("arena", { root }), "utf8")
   const events = text.trim() ? text.trim().split("\n").map((line) => JSON.parse(line)) : []
-  return { schema: 1, site: "arena", version: "v0.3",
+  return { schema: 1, site: "arena", version: "v0.4",
     eventCount: events.length, events: events.map(arenaView) }
 }
 
@@ -60,7 +64,7 @@ test("bug monitor: Cloudflare 403 connect stage is one valid JSON doc with preci
     }, { root })
     expect(path).toBe(join(root, "diagnostics", "maxrouter-bugs.jsonl"))
     expect(arenaView(event)).toMatchObject({
-      site: "arena", version: "v0.3", step: "connect-navigation",
+      site: "arena", version: "v0.4", step: "connect-navigation",
       authPath: "browser", googleReached: false,
       windowState: "open-preserved", profileState: "preserved",
       outcome: "blocked", code: "BROWSER_ACCESS_DENIED",
@@ -70,7 +74,7 @@ test("bug monitor: Cloudflare 403 connect stage is one valid JSON doc with preci
     expect(arenaView(event).pageFingerprint).toMatch(/^[0-9a-f]{64}$/)
     expect(arenaView(event).fingerprint).toMatch(/^[0-9a-f]{64}$/)
     const doc = await readDoc(root)
-    expect(doc).toMatchObject({ schema: 1, site: "arena", version: "v0.3", eventCount: 1 })
+    expect(doc).toMatchObject({ schema: 1, site: "arena", version: "v0.4", eventCount: 1 })
     expect(doc.events).toHaveLength(1)
     const text = JSON.stringify(doc)
     expect(text).not.toContain(SECRET)
@@ -226,7 +230,7 @@ async function arenaFixture(check, { status = 403, challenge = true } = {}) {
       isClosed: () => false,
       locator: () => ({ filter: () => ({ count: async () => 0 }) })
     }
-    return { pages: () => [page], addCookies: async () => {}, close: async () => { seen.closed++ }, once: () => {}, off: () => {} }
+    return { pages: () => [page], newPage: async () => ({ goto: async () => ({ status: () => 200 }), bringToFront: async () => {}, close: async () => {}, once: () => {}, off: () => {} }), addCookies: async () => {}, close: async () => { seen.closed++ }, once: () => {}, off: () => {} }
   }
   try { await check(runtime, seen, root) }
   finally {
@@ -248,7 +252,7 @@ test("Arena connect 403: window/profile preserved, Google not reached, stage rec
     expect(flow.instructions).toContain("never clicks, solves, reloads or retries")
     expect(flow.instructions).toContain("maxrouter-bugs.jsonl")
     expect(flow.instructions).toContain("Continue with Google")
-    const html = await (await fetch(flow.url)).text()
+    const html = await (await fetch([...runtime.helpers][0].url)).text()
     expect(html).toContain("HTTP 403")
     expect(html).toContain("Verify you are human")
     expect(html).not.toMatch(/disabled[^>]*>Observe/)
@@ -259,7 +263,7 @@ test("Arena connect 403: window/profile preserved, Google not reached, stage rec
       googleReached: false, windowState: "open-preserved",
       profileState: "preserved", dispatchCount: 0, challenge: true
     })
-    const confirm = await fetch(flow.url, { method: "POST", headers: { origin: new URL(flow.url).origin } })
+    const confirm = await fetch([...runtime.helpers][0].url, { method: "POST", headers: { origin: new URL([...runtime.helpers][0].url).origin } })
     expect(confirm.status).toBe(409)
     const body = await confirm.text()
     // Candidate driver: confirm revalidates structurally and fails

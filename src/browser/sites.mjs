@@ -372,7 +372,7 @@ const definitions = [
   },
   { id: "arena", label: "Arena", url: "https://arena.ai/", anonymous: false },
   {
-    id: "deepseek", label: "DeepSeek Chat", url: "https://chat.deepseek.com/", anonymous: false,
+    id: "deepseek", label: "DeepSeek Chat", url: "https://chat.deepseek.com/", anonymous: false, cookieDomains: Object.freeze(["chat.deepseek.com", "deepseek.com"]),
     driver: "deepseek-structural"
     // Public inspection 2026-12-21: the root redirects to /sign_in;
     // no guest composer or model UI. Signed-in cloud evidence the

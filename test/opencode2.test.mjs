@@ -53,7 +53,7 @@ test("OpenCode model metadata advertises only the guarded host-tool capability",
   // Raw tool_call without validated L4 evidence proves nothing.
   expect(models[1].capabilities.tools).toBe(false)
   expect(models.map((model) => model.name)).toEqual([
-    "Duck proven · tool marker proven (L4)", "Duck text only · untested"
+    "Duck proven", "Duck text only"
   ])
   expect(models[0].limit).toEqual({ context: 0, output: 0 })
   expect(models[0].status).toBe("active")
@@ -74,32 +74,32 @@ test("capability honesty: name suffix and tools follow strict tested flags only"
   )
   const models = modelsFrom(list, "duckai")
   const byId = Object.fromEntries(models.map((m) => [m.id, m]))
-  expect(byId[ui2("a")].name).toBe("Model a · untested")
+  expect(byId[ui2("a")].name).toBe("Model a")
   expect(byId[ui2("a")].capabilities.tools).toBe(false)
-  expect(byId[ui2("b")].name).toBe("Model b · tool marker proven (L4)")
+  expect(byId[ui2("b")].name).toBe("Model b")
   expect(byId[ui2("b")].capabilities.tools).toBe(true)
-  expect(byId[ui2("c")].name).toBe("Model c · answers proven (L2)")
+  expect(byId[ui2("c")].name).toBe("Model c")
   expect(byId[ui2("c")].name).not.toContain("tool")
   expect(byId[ui2("c")].capabilities.tools).toBe(false)
   // A recorded marker failure labels failed and keeps tools off while
   // plain chat stays listed and enabled.
-  expect(byId[ui2("d")].name).toBe("Model d · tool marker failed")
+  expect(byId[ui2("d")].name).toBe("Model d")
   expect(byId[ui2("d")].capabilities.tools).toBe(false)
   expect(byId[ui2("d")].enabled).toBe(true)
   // Expired, far-future (beyond the claim TTL cap) or legacy-shape
   // evidence proves nothing.
-  expect(byId[ui2("e")].name).toBe("Model e · untested")
-  expect(byId[ui2("f")].name).toBe("Model f · untested")
-  expect(byId[ui2("0")].name).toBe("Model 0 · untested")
+  expect(byId[ui2("e")].name).toBe("Model e")
+  expect(byId[ui2("f")].name).toBe("Model f")
+  expect(byId[ui2("0")].name).toBe("Model 0")
   expect(byId[ui2("0")].capabilities.tools).toBe(false)
-  expect(byId[ui2("1")].name).toBe("Model 1 · continuation proven (L3)")
+  expect(byId[ui2("1")].name).toBe("Model 1")
   // Suffix is projection-only: catalogue names are never mutated and
   // re-projecting a suffixed name never stacks suffixes.
   expect(list[ui2("b")].name).toBe("Model b")
   const again = modelsFrom(duckList(
     duckEntry("b", { name: byId[ui2("b")].name, tool_call: true, tested: flagsAt(4) })
   ), "duckai")
-  expect(again[0].name).toBe("Model b · tool marker proven (L4)")
+  expect(again[0].name).toBe("Model b")
 })
 
 test("scoped ui2- ids only for the eight; legacy ids migrate once with verifiable scope", () => {
@@ -121,7 +121,7 @@ test("scoped ui2- ids only for the eight; legacy ids migrate once with verifiabl
   expect(both[0].id).toBe(scoped)
   // Side-by-Side is not an agent candidate: even L4-shaped flags are
   // capped below the tool tier and tools stay off (Arena HOSTS lane).
-  expect(both[0].name).toBe("Model X · continuation proven (L3)")
+  expect(both[0].name).toBe("Model X")
   expect(both[0].capabilities.tools).toBe(false)
   // Fail closed: legacy without a verifiable value, legacy/scope
   // mismatch, malformed ui2-, a scoped id with no scope at all, a
@@ -379,12 +379,15 @@ test("2.x wrapper never falls back to SDK fetch when the local loader fetch is m
 })
 
 test("2.x wrapper forwards Request streams without reading their entire body before local validation", async () => {
-  const { readBridgeBody } = await import("../src/browser/request-body.mjs")
+  const { readBridgeBody, MAX_BRIDGE_BODY_BYTES } = await import("../src/browser/request-body.mjs")
   let cancelled = false, pulls = 0, local = 0
   const stream = new ReadableStream({ pull(controller) {
     pulls++
     // Finite safety ceiling even if the reader's overflow guard regresses.
-    if (pulls <= 16) controller.enqueue(new Uint8Array(128_000))
+    // Chunk size derives from the current bound (raised to 2 MiB for
+    // real agent turns): five chunks cross it, sixteen would be the
+    // whole stream, so cancellation must land well before that.
+    if (pulls <= 16) controller.enqueue(new Uint8Array(Math.ceil(MAX_BRIDGE_BODY_BYTES / 4)))
     else controller.close()
   }, cancel() { cancelled = true } })
   const wrapped = wrapFetch(() => { throw new Error("network fallback") }, "https://multiverse-browser.invalid/v1", async () => ({ fetch: async (request) => {
@@ -775,7 +778,7 @@ test("2.x model list change on credential update reuses the one transform", asyn
       await new Promise((r) => setTimeout(r, 10))
     expect(calls.transforms.provider).toBe(1)
     expect(calls.providers.at(-1).models.map((m) => m.id)).toEqual([ui2("b"), ui2("c")])
-    expect(calls.providers.at(-1).models.every((m) => m.name === "Same Label · untested")).toBe(true)
+    expect(calls.providers.at(-1).models.every((m) => m.name === "Same Label")).toBe(true)
   } finally { await cleanup() }
 })
 
@@ -859,7 +862,7 @@ test("Magpie/V1 records get the same strict suffix, tools rule and scoped migrat
   }, "duckai")
   expect(projected).toHaveLength(1)
   expect(projected[0].id).toBe(scoped)
-  expect(projected[0].name).toBe("Model X · tool marker failed")
+  expect(projected[0].name).toBe("Model X")
   expect(projected[0].tool_call).toBe(false)
   expect(projected[0].tested.failed).toBe(true)
 

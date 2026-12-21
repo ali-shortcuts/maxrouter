@@ -45,10 +45,16 @@ test("projection carries no forged capability/cost/route fields, base or legacy 
   })
   const [record] = projectModelRecords([entry], "duckai", NOW)
   expect(record.tool_call).toBe(false)
-  expect(record.name).toBe("Model x · untested")
-  for (const key of ["capabilities", "cost", "context", "api", "options",
+  expect(record.name).toBe("Model x")
+  for (const key of ["cost", "context", "api", "options",
     "provider", "value", "baseModelId", "legacyId"])
     expect(record[key]).toBeUndefined()
+  // Capabilities is derived from validated evidence, never the row's
+  // forged claim: explicit toolcall/tools false (a missing toolcall
+  // defaults true in Magpie's gateway), no vision invention.
+  expect(record.capabilities.toolcall).toBe(false)
+  expect(record.capabilities.tools).toBe(false)
+  expect(record.capabilities.vision).toBeUndefined()
   // A router claim is the cautious direction and may stand; the
   // reverse (a router label claimed as named) fails closed.
   expect(record.kind).toBe("router")
@@ -64,13 +70,12 @@ test("projection sanitizes website-controlled names and never leaves a forged su
     duckEntry("c", { name: "N".repeat(500) })
   ]
   const records = projectModelRecords(rows, "duckai", NOW)
-  expect(records[0].name).toBe("Unnamed model · untested")
-  expect(records[1].name).not.toContain("\n")
-  expect(records[1].name).not.toContain("\u202e")
-  expect(records[1].name).toEndWith("· untested")
-  expect(records[1].name).not.toContain("tool marker proven")
-  expect(records[2].name.length).toBeLessThanOrEqual(220)
-  expect(records[2].name).toEndWith("· untested")
+  expect(records).toHaveLength(2)
+  expect(records[0].name).not.toContain("\n")
+  expect(records[0].name).not.toContain("\u202e")
+  expect(records[0].name).not.toContain("untested")
+  expect(records[0].name).not.toContain("tool marker proven")
+  expect(records[1].name.length).toBeLessThanOrEqual(200)
 })
 
 test("conflicting duplicate identities fail closed instead of first-wins", () => {
@@ -109,16 +114,15 @@ test("DSH routes reject prototype keys; account ui3 rows list and resolve", () =
   const catalog = [{ id: identity.id, name: "Model x", toolOptIn: optIn }]
   const [info] = modelInfosFromCatalog("maxrouter-duckai", catalog, NOW)
   expect(info.id).toBe(identity.id)
-  expect(info.name).toBe("Model x (tools untested, owner enabled)")
+  expect(info.name).toBe("Model x")
   expect(resolvedModelFromCatalog("maxrouter-duckai", identity.id, catalog, NOW).id)
     .toBe(identity.id)
 })
 
 test("DSH display names cannot forge a suffix; extra sampling controls reject", () => {
   const id = `ui2-${"b".repeat(32)}`
-  const [info] = modelInfosFromCatalog("maxrouter-duckai",
-    [{ id, name: "(L4 tool proven)" }], NOW)
-  expect(info.name).toBe("Unnamed model (untested)")
+  expect(modelInfosFromCatalog("maxrouter-duckai",
+    [{ id, name: "(L4 tool proven)" }], NOW)).toEqual([])
   const [evil] = modelInfosFromCatalog("maxrouter-duckai",
     [{ id, name: "Real\n(L5 coding proven)\u2066" }], NOW)
   expect(evil.name).not.toContain("\n")
@@ -163,7 +167,7 @@ test("tool opt-in binds the exact ui3 account identity and expires", () => {
   expect(bound[mine.id].toolOptIn.modelId).toBe(mine.id)
   const [projected] = projectModelRecords(bound, "maxrouter-duckai", NOW, accountId)
   expect(projected.tool_call).toBe(true)
-  expect(projected.name).toBe("Model x · tools untested (owner enabled)")
+  expect(projected.name).toBe("Model x")
   expect(projected.baseModelId).toBe(mine.baseModelId)
   // The ui2 opt-in does not carry across to the account entry.
   const ui2Entry = { ...entry, modelId: mine.baseModelId }

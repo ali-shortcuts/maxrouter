@@ -1,9 +1,8 @@
-import { chromium } from "playwright-core"
 import { setTimeout as delay } from "node:timers/promises"
 import { siteById, selectorMap, requireChatMapping, requireSiteChatMapping, missingChatControls, manualGoogleStatus, isSitePage } from "./sites.mjs"
 import { navigateSite, navigationFailureCode, navigationFailureMessage, recordedNavigationFailure, clearRecordedNavigationFailure } from "./navigation.mjs"
 import { probeClearanceState, waitForHumanClearance, clearanceInstructions } from "./human-clearance.mjs"
-import { newProfileId, profileDirState, profilePath, validProfileId, removeProfile, readPreservedMappingProfile, rememberPreservedMappingProfile, forgetPreservedMappingProfile } from "./profiles.mjs"
+import { newProfileId, profilePath, validProfileId, removeProfile, readPreservedMappingProfile, rememberPreservedMappingProfile, forgetPreservedMappingProfile } from "./profiles.mjs"
 import { assertReady, freshChat, waitForIdle, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, observeAuthenticatedSession, describeSessionObservation, attachLayoutDiagnostics, attachSnifferDiagnostics, inspectTurnState, captchaError, hasVisibleChallenge, waitChallengeClear } from "./ui.mjs"
 import { confirmationPage } from "./confirmation.mjs"
 import { discoverDeepSeekModels, selectDeepSeekMode, freshDeepSeekChat, assertDeepSeekReady, assertDeepSeekAnswerHistory, inspectDeepSeekTurnState, sendDeepSeekChat } from "./deepseek-driver.mjs"
@@ -26,13 +25,14 @@ import { createArenaCandidateDriver, ARENA_CANDIDATE_SECTIONS, ARENA_CANDIDATE_S
 import { createHash, randomUUID } from "node:crypto"
 
 import { validateOptions, effectiveBrowser } from "./options.mjs"
+import { launchIsolatedBrowser } from "./cdp-launch.mjs"
 import { planOpenSiteWindow, planIdleCleanup, liveBlockers, normalizeBudget, HARD_MAX_TABS_PER_SITE, HARD_MAX_TOTAL_TABS } from "./one-browser.mjs"
 import { appendDiagnosticsLog, bugErrorClass } from "./diagnostics.mjs"
 import { createHostTurnDeadline, queueTimeoutError, resolveQueueWaitMs,
   reconcileStableMs, busyStuckStableMs, RECONCILE_MIN_READS }
   from "./turn-deadline.mjs"
 export { createHostTurnDeadline } from "./turn-deadline.mjs"
-import { createTurnEventRecorder, recordBugEvent, recordBugOperation, sanitizedBugRecord } from "./bug-monitor.mjs"
+import { createTurnEventRecorder, currentBugFlowKey, newBugFlowKey, recordBugEvent, recordBugOperation, sanitizedBugRecord, validBugFlowKey, withBugFlow } from "./bug-monitor.mjs"
 export { validateOptions } from "./options.mjs"
 
 // Precise launch-failure classification (live proof 2026-12-21): a
@@ -170,6 +170,14 @@ export function profileOf(auth, siteId, accountId = null) {
   if (auth?.type !== "oauth" || !validProfileId(auth.access)) return null
   if (auth.refresh === `browser:${siteId}`)
     return auth.accountId === undefined ? auth.access : null
+  // Some hosts drop the refresh field when storing the credential;
+  // the profile directory is per-site, so an absent refresh on the
+  // unbound entry still names only this site's profile. A present
+  // but mismatched refresh (below) stays a login failure, and bound
+  // account entries still require their exact refresh form.
+  if ((auth.refresh === undefined || auth.refresh === null)
+    && accountId === null && auth.accountId === undefined)
+    return auth.access
   const prefix = `browser:${siteId}:account:`
   if (typeof auth.refresh === "string" && auth.refresh.startsWith(prefix)) {
     const named = auth.refresh.slice(prefix.length)
@@ -781,6 +789,7 @@ export class BrowserRuntime {
     // and never receives prompt/reply/credential/profile content.
     this.bugMonitor = null
     this.bugMonitorHost = null
+    this.pendingBugRecords = new Set()
     this.bugMonitorFlows = new WeakSet()
     this.bugRecordedErrors = new WeakSet()
     this.stallClock = null
@@ -807,8 +816,9 @@ export class BrowserRuntime {
     }
     this.catalogueClock = null
     // Fixture seam (options stay closed by policy): tests inject a
-    // fake persistent-context launcher; production always uses
-    // Playwright's launchPersistentContext on the isolated profile.
+    // fake context launcher; production starts the installed
+    // Chrome/Edge as a normal visible process on the isolated
+    // profile and attaches over loopback CDP (cdp-launch.mjs).
     this.contextLauncher = null
     this.pendingSignInProfile = null
     this.lastCheckpointError = null
@@ -839,6 +849,15 @@ export class BrowserRuntime {
     if (!this.pools.has(profile)) this.pools.set(profile, new ConversationPool({ maximum: this.options.maxConversations || 8, idleMs: this.options.conversationIdleMs || 1_200_000, sharedPage: this.reuseConnectedTab }))
     return this.pools.get(profile)
   }
+  // Diagnostics observe the operation; they must never stall it.
+  // Recording is initiated synchronously (so call order is the
+  // append order and a "started" event is already in flight while
+  // the operation runs) but not awaited: each append does locked
+  // file work, and awaiting several per operation stacked into
+  // multi-second stalls whenever processes recorded in parallel
+  // (bound authorize/confirm and validation hops timed out).
+  // Pending records are tracked and flushed boundedly on dispose;
+  // a contended or failed record is dropped, never surfaced.
   async bugRecord(event) {
     // Browser class/effective channel (closed enums, never the
     // executable path): a Duck 418 under bundled Chromium must be
@@ -849,15 +868,32 @@ export class BrowserRuntime {
       detail: { browserClass: browser.browserClass,
         effectiveChannel: this.launchedChannel ?? browser.effectiveChannel,
         ...(event.detail || {}),
+        // Every particle carries the ambient user-action flowKey;
+        // an orphan stage is its own one-particle flow.
+        flowKey: validBugFlowKey(event.detail?.flowKey)
+          ?? currentBugFlowKey() ?? newBugFlowKey(),
         ...(event.error?.challengeKind && !event.detail?.challengeKind
           ? { challengeKind: event.error.challengeKind } : {}),
         ...(String(event.error?.message || "").startsWith("BROWSER_MAPPING_REQUIRED")
           && !event.detail?.missingControls
           ? { missingControls: missingChatControls(this.selectors) } : {}) } }
+    let recording
     try {
-      if (typeof this.bugMonitor === "function") await this.bugMonitor(enriched)
-      else await recordBugEvent(enriched)
-    } catch { /* bug monitor never replaces the real outcome */ }
+      recording = typeof this.bugMonitor === "function"
+        ? this.bugMonitor(enriched)
+        : recordBugEvent(enriched)
+    } catch { return /* bug monitor never replaces the real outcome */ }
+    const pending = Promise.resolve(recording).catch(() => {})
+    this.pendingBugRecords.add(pending)
+    pending.then(() => this.pendingBugRecords.delete(pending))
+  }
+  async flushBugRecords() {
+    if (!this.pendingBugRecords.size) return
+    // Bounded: shutdown must not hang on a contended diagnostics
+    // lock; records still in flight after the bound are abandoned
+    // (they may still land; nothing waits on them).
+    await Promise.race([Promise.allSettled([...this.pendingBugRecords]),
+      new Promise((resolve) => setTimeout(resolve, 1_000).unref?.())])
   }
   async bugOperation(base, operation, options = {}) {
     return recordBugOperation(async (event) => {
@@ -892,8 +928,9 @@ export class BrowserRuntime {
       askai: "askai-trial", g4f: "g4f-dialog" }
     return {
       gate: gate === "terms" ? (bySite[this.site.id] ?? "unknown")
-        : gate === "trial" ? "askai-trial"
-        : gate === "dialog" ? (this.site.id === "g4f" ? "g4f-dialog" : "unknown")
+        : gate === "trial" ? (this.site.id === "askai" ? "askai-trial" : "unknown")
+        : gate === "dialog" || gate === "consent"
+          ? (this.site.id === "g4f" ? "g4f-dialog" : "unknown")
         : "unknown",
       gateSignal: gate === "terms" ? "terms-dialog"
         : gate === "trial" ? "trial-offer"
@@ -917,11 +954,45 @@ export class BrowserRuntime {
       profileState: "preserved", dispatchCount: 0 })
     return true
   }
+
+  // Bounded code of a confirmation discovery failure, or null for a
+  // raw/unknown error (which must never be reflected to the helper).
+  confirmFailureCode(error) {
+    const raw = typeof error?.code === "string" ? error.code
+      : String(error?.message || "").split(":", 1)[0]
+    return /^[A-Z][A-Z0-9_]{2,63}$/.test(raw) ? raw : null
+  }
+  async recordConfirmFailure(step, authPath, error, started, { forceBlocked = false } = {}) {
+    if (await this.recordDeepseekLoginGate(error, step, authPath)) return
+    const code = this.confirmFailureCode(error) || "BROWSER_NOT_READY"
+    const blocked = forceBlocked || code.includes("TERMS") || [
+      "BROWSER_LOGIN_REQUIRED", "BROWSER_SESSION_EXPIRED",
+      "BROWSER_CAPTCHA_REQUIRED", "BROWSER_ACCESS_DENIED",
+      "BROWSER_RATE_LIMITED", "BROWSER_NOT_READY"
+    ].includes(code)
+    await this.recordBug({ step, authPath,
+      outcome: blocked ? "blocked" : "failed", code,
+      googleReached: null, windowState: "open-preserved",
+      profileState: "preserved",
+      durationMs: Date.now() - started, dispatchCount: 0,
+      ...(code === "BROWSER_CAPTCHA_REQUIRED" ? { challenge: true } : {}) })
+  }
   bugModel(modelId, profile = null) {
     let row = null
     try {
-      const catalogue = profile ? this.catalogueContaining(profile, modelId) : null
-      row = catalogue ? this.resolveCatalogueModel(catalogue, modelId) : null
+      // Hosts present `gemma/ui2-…` / `maxrouter-gemma/ui2-…`; the
+      // catalogue keys are the bare scoped ids, so resolve the label
+      // through this site's own route prefix too (a foreign prefix
+      // never resolves here).
+      const bare = typeof modelId === "string"
+        ? modelId.replace(new RegExp(
+            `^(?:maxrouter-|multiverse-)?${this.site.id}(?:--[0-9a-f-]{36})?/`), "")
+        : modelId
+      const catalogue = profile
+        ? this.catalogueContaining(profile, bare)
+          ?? this.catalogueContaining(profile, modelId) : null
+      row = catalogue ? this.resolveCatalogueModel(catalogue, bare)
+        ?? this.resolveCatalogueModel(catalogue, modelId) : null
     } catch { row = null }
     const scope = row?.identity ?? row?.scope ?? {}
     const modality = String(scope.modality ?? this.options.catalogueScope?.modality ?? "").toLowerCase()
@@ -1050,6 +1121,13 @@ export class BrowserRuntime {
   // Infinall stages are never recorded as Arena's.
   // Best-effort: a monitor failure never replaces the real outcome.
   async recordBug(record) {
+    // Remember the last terminal stage failure (code + time) so an
+    // outer wrapper (authorize) does not record the same failure a
+    // second time under a generic stage name.
+    if (typeof record?.code === "string"
+      && ["failed", "blocked", "fail-closed", "not-reached", "timeout"]
+        .includes(record.outcome))
+      this.lastBugStageFailure = { code: record.code, at: Date.now() }
     try {
       const enriched = record?.code === "BROWSER_MAPPING_REQUIRED"
         && !Array.isArray(record.missingControls)
@@ -1203,7 +1281,7 @@ export class BrowserRuntime {
     const recorded = this.shared.lastDiscoveryError
     return recorded ? { ...recorded } : null
   }
-  noteDiscoveryError(error) {
+  noteDiscoveryError(error, { record = true } = {}) {
     const raw = typeof error === "string" ? error
       : String(error?.message || "").split(":", 1)[0]
     const code = /^[A-Z][A-Z0-9_]{2,63}$/.test(raw) ? raw : "BROWSER_OPERATION_FAILED"
@@ -1211,8 +1289,21 @@ export class BrowserRuntime {
       code, site: this.site.id, operation: "models",
       at: this.catalogueNow(), automaticRetry: false
     }
-    void this.recordBug({ step: "model-discovery", outcome: "failed", code,
-      dispatchCount: 0 })
+    // Monitor recording is coalesced: hosts poll model enumeration
+    // for every site, and a not-connected/mapping-required note per
+    // poll filled the bounded monitor and evicted real failures.
+    // Internal callers whose wrapper records the terminal event
+    // pass record:false; provider-face notes (the only record on
+    // that path) record at most once per code per minute.
+    if (record) {
+      const now = this.catalogueNow()
+      const last = this.lastDiscoveryBugNote
+      if (!last || last.code !== code || now - last.at >= 60_000) {
+        this.lastDiscoveryBugNote = { code, at: now }
+        void this.recordBug({ step: "model-discovery", outcome: "failed", code,
+          dispatchCount: 0 })
+      }
+    }
     return this.lastDiscoveryError()
   }
   catalogueScopeOf(models) {
@@ -2297,6 +2388,7 @@ export class BrowserRuntime {
       try { path = await profilePath(this.site.id, profile, { create }) }
       catch { throw new Error("BROWSER_PROFILE_UNAVAILABLE: check local directory permissions; do not share profiles") }
       let context
+      const launchStarted = performance.now()
       try {
         const launchOptions = {
           headless: false, chromiumSandbox: true,
@@ -2305,7 +2397,9 @@ export class BrowserRuntime {
         }
         const launch = (options) => this.contextLauncher
           ? this.contextLauncher(path, options)
-          : chromium.launchPersistentContext(path, options)
+          : launchIsolatedBrowser({ profileDir: path,
+              channel: options.channel ?? "chrome",
+              executablePath: options.executablePath ?? null })
         try { context = await launch(launchOptions) }
         catch (error) {
           // Docs promise Chrome or Edge: an unconfigured install on
@@ -2321,6 +2415,9 @@ export class BrowserRuntime {
         }
       } catch (error) {
         const detail = launchFailureDetail(error)
+        void this.recordBug({ step: "browser-launch", outcome: "failed",
+          code: "BROWSER_LAUNCH_FAILED",
+          durationMs: performance.now() - launchStarted, dispatchCount: 0 })
         throw new Error('BROWSER_LAUNCH_FAILED: Chrome/Edge could not start. Install Google Chrome, or set "channel": "msedge" for Microsoft Edge (exactly "msedge"; executablePath overrides channel), close any other MaxRouter browser window for this site, then try Connect once more. On Linux do not run as root (the browser sandbox cannot start as root and is never disabled). Run maxrouter doctor to see which browser was found. Remote/headless Google login is not supported.' + (detail ? ` ${detail}` : ""))
       }
       if (this.shared.refs === 0) { await context.close().catch(() => {}); throw new Error("BROWSER_RUNTIME_CLOSED") }
@@ -2341,7 +2438,13 @@ export class BrowserRuntime {
         const gate = this.challengeGates.get(profile)
         if (gate) { gate.pages.clear(); gate.since = null }
         forgetWindow(this.site.id, profile)
+        void withBugFlow(newBugFlowKey(), () =>
+          this.recordBug({ step: "tab-close", outcome: "observed",
+            code: null, dispatchCount: 0 }))
       })
+      void this.recordBug({ step: "browser-launch", outcome: "succeeded",
+        code: null, durationMs: performance.now() - launchStarted,
+        dispatchCount: 0 })
       this.contexts.set(profile, context)
       // An explicit reconnect launched a fresh context for this profile:
       // the stale closed marker must not brick it for the runtime's life.
@@ -2365,16 +2468,35 @@ export class BrowserRuntime {
     return opening
   }
   async authorize(mode = "browser", inlineCookies, bound = null) {
+    // One flowKey for the whole connect action: google-path /
+    // cookie-validate / connect-open / connect-confirm stage
+    // particles, the started particle and any terminal record all
+    // link, including deferred helper validate/import callbacks
+    // that re-enter this flow (see #authorizeCookiePaste/Fresh).
+    return withBugFlow(currentBugFlowKey() ?? newBugFlowKey(),
+      () => this.#authorizeFlow(mode, inlineCookies, bound))
+  }
+  async #authorizeFlow(mode = "browser", inlineCookies, bound = null) {
     const started = performance.now()
+    const startedAt = Date.now()
     const stage = ["browser", "cookies", "google", "cookie-paste"].includes(mode)
       ? `connect-${mode}` : "connect-invalid"
     let flow
     try { flow = await this.#authorizeInner(mode, inlineCookies, validateBoundAccount(bound)) }
     catch (error) {
-      await this.bugRecord({ operation: "connect", stage,
-        outcome: String(error?.message || "").startsWith("BROWSER_CAPTCHA") ? "blocked" : "failed",
-        durationMs: performance.now() - started, error,
-        retry: { dispatched: false } })
+      // One failure, one terminal: an inner connect stage that
+      // already recorded this exact code during this authorize
+      // (google-path, cookie-paste, connect-confirm, ...) is the
+      // terminal record; a second generic connect-* event for the
+      // same code only spammed the bounded monitor.
+      const code = String(error?.message || "").split(":", 1)[0]
+      const alreadyRecorded = this.lastBugStageFailure?.code === code
+        && this.lastBugStageFailure.at >= startedAt
+      if (!alreadyRecorded)
+        await this.bugRecord({ operation: "connect", stage,
+          outcome: String(error?.message || "").startsWith("BROWSER_CAPTCHA") ? "blocked" : "failed",
+          durationMs: performance.now() - started, error,
+          retry: { dispatched: false } })
       throw error
     }
     if (flow && typeof flow === "object" && !this.bugMonitorFlows.has(flow)) {
@@ -2453,7 +2575,7 @@ export class BrowserRuntime {
     if (inline) {
       try { parseSiteCookies(inlineCookies, this.site) }
       catch (error) {
-        await this.recordBug({ step: "cookie-paste", authPath: "cookie-paste",
+        await this.recordBug({ step: "cookie-validate", authPath: "cookie-paste",
           outcome: "fail-closed",
           code: String(error?.message || "COOKIE_IMPORT_INVALID").split(":", 1)[0],
           detailRule: typeof error?.rule === "string" ? error.rule : null,
@@ -2461,12 +2583,10 @@ export class BrowserRuntime {
         throw error
       }
     }
-    // Bound cookie import is fresh-profile-only: merging pasted
-    // cookies into an existing account session would hybridize two
-    // website identities. Refuse precisely; Connect website signs
-    // in inside that account's own window instead.
-    if (bound && (mode === "cookie-paste" || mode === "cookies"))
-      await this.#assertBoundCookieFresh(bound)
+    // Bound cookie import replaces the site session in the account's
+    // own profile (the importer clears that site's cookies first);
+    // refusing nonempty profiles made the method unusable after any
+    // Connect attempt had created the profile.
     const opening = mode === "cookie-paste"
       ? inline ? this.#authorizeInlineCookiePaste(inlineCookies, bound) : this.#authorizeCookiePaste(bound)
       : this.#authorizeFresh(mode, bound)
@@ -2494,14 +2614,6 @@ export class BrowserRuntime {
       : { type: "success", access: profile, refresh: `browser:${this.site.id}`,
           expires: credentialExpires(), method }
   }
-  // Fresh-only bound cookie import, rechecked immediately before
-  // each browser launch/import attempt. Profile-state errors
-  // (symlink, untrusted owner, permission) fail closed here; they
-  // are never read as "absent/fresh".
-  async #assertBoundCookieFresh(bound) {
-    if (await profileDirState(this.site.id, bound.profileId) === "nonempty")
-      throw new Error("BROWSER_ACCOUNT_PROFILE_NOT_FRESH: this account already has a browser profile; sign in via Connect website — cookies are only imported into a fresh profile")
-  }
   // Preserved mapping profile: while the map is missing, Connect
   // reuses the one preserved isolated profile for this site instead
   // of minting a fresh profile and orphaning the signed-in session.
@@ -2522,6 +2634,16 @@ export class BrowserRuntime {
   async #preserveMappingProfile(profile, bound, mappingRequired) {
     if (!bound && (mappingRequired || this.arenaCandidate))
       await rememberPreservedMappingProfile(this.site.id, profile).catch(() => {})
+  }
+  // On success the candidate/mapping profile is remembered, not
+  // forgotten: the next Connect reuses the same isolated profile,
+  // so a human-cleared site check and the signed-in session are
+  // not thrown away and re-challenged from a fresh profile.
+  async #settlePreservedProfile(profile, bound, mappingRequired) {
+    if (bound) return
+    if (mappingRequired || this.arenaCandidate)
+      await rememberPreservedMappingProfile(this.site.id, profile).catch(() => {})
+    else await forgetPreservedMappingProfile(this.site.id).catch(() => {})
   }
   // Human-in-loop clearance resume for a recorded 403: if the owner
   // cleared the site's check in the visible isolated window and the
@@ -2549,7 +2671,8 @@ export class BrowserRuntime {
   // lands the real UI. Timeout/abort leaves window+profile preserved
   // with the exact 403 guidance already shown; nothing is retried.
   #watchHumanClearance(page, authPath, signal) {
-    const watch = (async () => {
+    const flowKey = currentBugFlowKey()
+    const watch = withBugFlow(flowKey, async () => {
       try { await page.bringToFront?.() } catch { /* window stays open */ }
       const result = await waitForHumanClearance(page, this.site, { signal })
       if (result.cleared) {
@@ -2563,16 +2686,21 @@ export class BrowserRuntime {
           dispatchCount: 0, challenge: result.state === "challenge" })
       }
       return result
-    })()
+    })
     watch.catch(() => {})
     return watch
   }
   async #authorizeCookiePaste(bound = null) {
     const mappingRequired = this.mappingRequired()
+    // Cookie profiles are always preserved and reused: deleting the
+    // profile when discovery cannot finish yet (consent/language
+    // screen, challenge) threw away the pasted session and forced a
+    // re-paste on every attempt.
+    const preserveProfile = true
     // Bound: the account's registered isolated profile, in place.
     // Nothing is copied from another account and a fresh unregistered
     // profile is never created for a named account.
-    const profile = await this.#authorizeProfile(bound, mappingRequired)
+    const profile = await this.#authorizeProfile(bound, preserveProfile)
     let context, helper, attempted = false, finished = false
     const browserClosed = () => helper?.cancel()
     const cleanup = async () => {
@@ -2584,9 +2712,7 @@ export class BrowserRuntime {
       this.invalidateCatalogues(profile)
       // A bound account's registered profile is never deleted by a
       // cancelled/failed connect; it may hold that account's session.
-      if (mappingRequired || this.arenaCandidate)
-        await this.#preserveMappingProfile(profile, bound, true)
-      else if (!bound) await removeProfile(this.site.id, profile).catch(() => {})
+      await this.#preserveMappingProfile(profile, bound, preserveProfile)
     }
     helper = await confirmationPage({
       label: this.site.label, mappingRequired, pasteCookies: true, cookieFirst: mappingRequired, candidateNotice: this.arenaCandidate,
@@ -2607,7 +2733,6 @@ export class BrowserRuntime {
         if (finished || this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
         attempted = true
         try {
-          if (bound) await this.#assertBoundCookieFresh(bound)
           context = await this.context(profile, { create: true, signIn: true })
           if (finished || this.disposed) { await cleanup(); throw new Error("BROWSER_RUNTIME_CLOSED") }
           context.once?.("close", browserClosed)
@@ -2626,6 +2751,8 @@ export class BrowserRuntime {
         }
       },
       validate: async () => {
+        const validateStarted = Date.now()
+        let confirmFailureRecorded = false, lastConfirmError = null
         if (!context || finished || this.disposed) throw new Error("BROWSER_NOT_READY")
         for (const page of context.pages()) {
           let pageUrl = null
@@ -2685,23 +2812,40 @@ export class BrowserRuntime {
             if (!this.arenaCandidate) this.cacheCatalogue(profile, models)
             return models.size
           } catch (error) {
-            await this.recordDeepseekLoginGate(error,
-              "cookie-paste", "cookie-paste")
+            confirmFailureRecorded = true
+            lastConfirmError = error
+            await this.recordConfirmFailure("cookie-paste", "cookie-paste",
+              error, validateStarted, { forceBlocked: this.arenaCandidate })
           }
         }
         // Cookie-first with no observable on-site page (redirect to a
         // login/auth host, or observation failed): the missing map is
         // still the precise known blocker, never a generic not-ready
         // that invites repeating the paste to repair it.
-        if (mappingRequired) return { observed: null }
-        throw new Error("BROWSER_NOT_READY")
+        if (mappingRequired) {
+          if (!confirmFailureRecorded)
+            await this.recordBug({ step: "cookie-paste", authPath: "cookie-paste",
+              outcome: "not-reached", code: "BROWSER_MAPPING_REQUIRED",
+              googleReached: null, windowState: "open-preserved",
+              profileState: "preserved",
+              durationMs: Date.now() - validateStarted, dispatchCount: 0 })
+          return { observed: null }
+        }
+        if (!confirmFailureRecorded)
+          await this.recordConfirmFailure("cookie-paste", "cookie-paste",
+            new Error("BROWSER_NOT_READY"), validateStarted)
+        throw new Error(this.confirmFailureCode(lastConfirmError)
+          || "BROWSER_NOT_READY")
       }
     })
     this.helpers.add(helper)
     if (this.disposed) helper.cancel()
     const completed = helper.completion.then(async () => {
       finished = true
-      if (!bound) await forgetPreservedMappingProfile(this.site.id).catch(() => {})
+      // Success settle: mapping/candidate profiles stay remembered for
+      // reuse; other sites retire the preserved marker (the credential
+      // names the profile). Failure preservation lives in cleanup().
+      await this.#settlePreservedProfile(profile, bound, mappingRequired)
       // Record which path actually confirmed (Gap G9). The host must
       // never record a guest confirmation as a Google login, or a
       // cookie confirmation as a Google login.
@@ -2717,7 +2861,7 @@ export class BrowserRuntime {
         outcome: code === "BROWSER_SIGN_IN_CANCELLED" ? "cancelled"
           : code === "BROWSER_SIGN_IN_TIMEOUT" ? "timeout" : "failed",
         code, windowState: "closed",
-        profileState: bound || mappingRequired || this.arenaCandidate ? "preserved" : "removed", dispatchCount: 0 })
+        profileState: "preserved", dispatchCount: 0 })
       throw error
     }).finally(() => {
       context?.off?.("close", browserClosed)
@@ -2739,15 +2883,14 @@ export class BrowserRuntime {
     // launch; this method applies it once into a fresh profile and runs
     // the same validate/observe logic as the helper path's validate().
     const mappingRequired = this.mappingRequired()
-    const profile = await this.#authorizeProfile(bound, mappingRequired)
+    const preserveProfile = true
+    const profile = await this.#authorizeProfile(bound, preserveProfile)
     let context
     const cleanup = async () => {
       if (context) await context.close().catch(() => {})
       this.cataloguePages.delete(profile)
       this.invalidateCatalogues(profile)
-      if (mappingRequired || this.arenaCandidate)
-        await this.#preserveMappingProfile(profile, bound, true)
-      else if (!bound) await removeProfile(this.site.id, profile).catch(() => {})
+      await this.#preserveMappingProfile(profile, bound, preserveProfile)
     }
     // A single shared promise: the pending-setup wrapper's immediate
     // callback call and the host's Finish call await the same one
@@ -2757,7 +2900,6 @@ export class BrowserRuntime {
     const completed = (async () => {
       if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
       try {
-        if (bound) await this.#assertBoundCookieFresh(bound)
         context = await this.context(profile, { create: true, signIn: true })
         if (this.disposed) { await cleanup(); throw new Error("BROWSER_RUNTIME_CLOSED") }
         const page = context.pages()[0] || await openManagedTab(context)
@@ -2770,7 +2912,7 @@ export class BrowserRuntime {
           code: error?.browserAccessCode
             || String(error?.message || "COOKIE_IMPORT_RESTART_REQUIRED").split(":", 1)[0],
           googleReached: false, windowState: "closed",
-          profileState: bound || mappingRequired || this.arenaCandidate ? "preserved" : "removed", dispatchCount: 0 })
+          profileState: "preserved", dispatchCount: 0 })
         if (String(error?.message || "").startsWith("ONE_BROWSER_")) throw error
         if (error?.message === "COOKIE_IMPORT_RESTART_REQUIRED") {
           const access = navigationFailureMessage(error.browserAccessCode)
@@ -2808,7 +2950,7 @@ export class BrowserRuntime {
           // Candidate discovery already cached each scope separately;
           // caching the merged list would mix Text/Code identities.
           if (!this.arenaCandidate) this.cacheCatalogue(profile, models)
-          if (!bound) await forgetPreservedMappingProfile(this.site.id).catch(() => {})
+          await this.#settlePreservedProfile(profile, bound, mappingRequired)
           return this.#credential(profile, "cookie-paste", bound)
         } catch (error) {
           await this.recordDeepseekLoginGate(error,
@@ -2820,7 +2962,7 @@ export class BrowserRuntime {
       // redirect) must not mask the known missing map.
       if (mappingRequired)
         return { type: "failed", error: "BROWSER_MAPPING_REQUIRED: Cookie paste applied (sign-in state not proven), but chat is unavailable until a reviewed chat map is configured. The page could not be observed on the site (it may have redirected to a login page), so no controls are reported. No chat was sent. The isolated profile is preserved and reused by the next Connect." }
-      throw new Error("BROWSER_NOT_READY")
+      throw new Error("BROWSER_NOT_READY: cookies were applied and the isolated profile is preserved; finish any consent/language/sign-in screen in the browser window, then reconnect — no re-paste is needed")
     })()
     completed.catch(() => {})
     return {
@@ -2843,7 +2985,6 @@ export class BrowserRuntime {
     const connectStarted = Date.now()
     let context
     try {
-      if (bound && mode === "cookies") await this.#assertBoundCookieFresh(bound)
       context = await this.context(profile, { create: true, signIn: true })
     }
     catch (error) {
@@ -2893,7 +3034,7 @@ export class BrowserRuntime {
             authPath: mode, outcome: "blocked", code, googleReached: false,
             windowState: "open-preserved", profileState: "preserved",
             durationMs: Date.now() - navigationStarted, dispatchCount: 0,
-            challenge, observed, viewport })
+            challenge, observed, viewport, ...this.observeGateFields(observed) })
         }
       }
       if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
@@ -2909,6 +3050,7 @@ export class BrowserRuntime {
         ...(mode === "cookies" ? { importCookies: createSiteCookieImporter(context, page, this.site) } : {}),
         validate: async () => {
           const validateStarted = Date.now()
+          let confirmFailureRecorded = false, lastConfirmError = null
           for (const candidate of context.pages()) {
             let candidateUrl = null
             try { candidateUrl = candidate.url() } catch { continue }
@@ -2936,7 +3078,7 @@ export class BrowserRuntime {
                     googleReached: null, windowState: "open-preserved",
                     profileState: "preserved",
                     durationMs: Date.now() - validateStarted, dispatchCount: 0,
-                    challenge, observed })
+                    challenge, observed, ...this.observeGateFields(observed) })
                   return { observed: null, accessCode: "BROWSER_CAPTCHA_REQUIRED", challenge }
                 }
                 await this.recordBug({ step: "connect-confirm", authPath: mode,
@@ -2944,8 +3086,8 @@ export class BrowserRuntime {
                   googleReached: null, windowState: "open-preserved",
                   profileState: "preserved",
                   durationMs: Date.now() - validateStarted, dispatchCount: 0,
-                  challenge, observed,
-                  ...(observed.loginWall ? { gate: "deepseek-login" } : {}) })
+                  challenge, observed, ...this.observeGateFields(observed),
+                  ...(observed.loginWall ? { gate: "deepseek-login", gateOutcome: "blocked" } : {}) })
                 return { observed, challenge }
               } catch { continue }
             }
@@ -2974,17 +3116,11 @@ export class BrowserRuntime {
               if (!this.arenaCandidate) this.cacheCatalogue(profile, models)
               return models.size
             } catch (error) {
-              await this.recordDeepseekLoginGate(error,
-                "connect-confirm", mode)
-              if (this.arenaCandidate)
-                await this.recordBug({ step: "connect-confirm",
-                  authPath: mode, outcome: "blocked",
-                  code: error?.code
-                    || String(error?.message || "").split(":", 1)[0],
-                  googleReached: null, windowState: "open-preserved",
-                  profileState: "preserved",
-                  durationMs: Date.now() - validateStarted,
-                  dispatchCount: 0 })
+              confirmFailureRecorded = true
+              lastConfirmError = error
+              await this.recordConfirmFailure("connect-confirm", mode,
+                error, validateStarted,
+                { forceBlocked: this.arenaCandidate })
             }
           }
           if (mappingRequired) {
@@ -2995,10 +3131,25 @@ export class BrowserRuntime {
               durationMs: Date.now() - validateStarted, dispatchCount: 0 })
             return { observed: null }
           }
-          throw new Error("BROWSER_NOT_READY")
+          if (!confirmFailureRecorded)
+            await this.recordConfirmFailure("connect-confirm", mode,
+              new Error("BROWSER_NOT_READY"), validateStarted)
+          throw new Error(this.confirmFailureCode(lastConfirmError)
+            || "BROWSER_NOT_READY")
         }
       })
       if (this.disposed) { helper.cancel(); throw new Error("BROWSER_RUNTIME_CLOSED") }
+      // ONE window: confirmation is a second tab in this isolated
+      // browser, never a helper URL for the host to open in the
+      // owner's personal Chrome (two Chrome icons confused owners
+      // and verification was attempted in the wrong window).
+      let helperPage
+      try {
+        helperPage = await context.newPage()
+        await helperPage.goto(helper.url)
+        helperPage.once?.("close", () => helper.cancel())
+        await page.bringToFront?.()
+      } catch (error) { helper.cancel(); throw error }
       const browserClosed = () => helper.cancel()
       context.once?.("close", browserClosed)
       // Closing the last website window is cancellation, not a reusable
@@ -3015,7 +3166,9 @@ export class BrowserRuntime {
       if (clearanceWatch)
         this.#watchHumanClearance(page, mode, clearanceWatch.signal)
       const completed = helper.completion.then(async () => {
-        if (!bound) await forgetPreservedMappingProfile(this.site.id).catch(() => {})
+        await helperPage.close?.().catch(() => {})
+        await page.bringToFront?.().catch(() => {})
+        await this.#settlePreservedProfile(profile, bound, mappingRequired)
         await this.recordBug({ step: "connect-confirm", authPath: mode,
           outcome: "succeeded", code: null,
           googleReached: null, // confirmation proves chat/models, not Google identity
@@ -3050,16 +3203,18 @@ export class BrowserRuntime {
       })
       completed.catch(() => {})
       return {
-        url: helper.url, method: "auto",
-        instructions: navigationNote + (mode === "google" ? "Manual Google sign-in: open the website's Google option yourself, only if offered, and complete sign-in manually in the isolated website browser. The plugin never clicks Google, handles Google tokens or imports cookies for this method. If the website does not offer Google, cancel rather than using a different method silently. Confirmation checks usable chat/models, not Google identity. " : "") + (mappingRequired
-          ? "Chat integration is not configured for this site. This is setup/inspection only, not a Google sign-in error. Sign in manually in the isolated browser if you choose, including Continue with Google only if the website offers it; the plugin never clicks Google. Then choose Observe page on the local helper: it reports generic visible controls and returns BROWSER_MAPPING_REQUIRED without connecting chat or sending anything. Cookie-file import is unavailable until a reviewed chat map is implemented; do not extract cookies or repeat sign-in to repair this missing map. Choosing Observe or cancelling finishes this attempt promptly and keeps this isolated profile on your computer; the next Connect for this site reuses it for later mapping. Delete it only explicitly with: maxrouter forget <site> --mapping-profile --confirm. " + (this.site.id === "arena" ? "See docs/ARENA-RUNBOOK.md." : "See docs/BROWSER-MAPPING.md.")
+        // Empty: host must not open anything in personal Chrome;
+        // site + confirmation tabs are already in one window.
+        url: "", method: "auto",
+        instructions: `ONE MaxRouter window with TWO tabs is open. Tab 1 is ${this.site.label}: do any security verification and sign-in ONLY there. Tab 2 is titled "MaxRouter Confirm — ${this.site.label}": switch to it only to Confirm or Cancel. Your personal Chrome is not used and no second Chrome window is needed. ` + navigationNote + (mode === "google" ? "Manual Google sign-in: open the website's Google option yourself, only if offered, and complete sign-in manually in the isolated website browser. The plugin never clicks Google, handles Google tokens or imports cookies for this method. If the website does not offer Google, cancel rather than using a different method silently. Confirmation checks usable chat/models, not Google identity. " : "") + (mappingRequired
+          ? "Chat integration is not configured for this site. This is setup/inspection only, not a Google sign-in error. Sign in manually in the isolated browser if you choose, including Continue with Google only if the website offers it; the plugin never clicks Google. Then switch to the MaxRouter Confirm tab in the same window and choose Observe page: it reports generic visible controls and returns BROWSER_MAPPING_REQUIRED without connecting chat or sending anything. Cookie-file import is unavailable until a reviewed chat map is implemented; do not extract cookies or repeat sign-in to repair this missing map. Choosing Observe or cancelling finishes this attempt promptly and keeps this isolated profile on your computer; the next Connect for this site reuses it for later mapping. Delete it only explicitly with: maxrouter forget <site> --mapping-profile --confirm. " + (this.site.id === "arena" ? "See docs/ARENA-RUNBOOK.md." : "See docs/BROWSER-MAPPING.md.")
           : mode === "cookies"
-            ? "Select your own site's JSON cookie file on the local helper page. The fresh website browser may stay blank until import. It is imported only into that separate browser, never into host credentials or an API client. Check the website, then confirm to discover models. Never provide Google cookies or share this file in chat."
+            ? "Select your own site's JSON cookie file on the MaxRouter Confirm tab in the same window. The website tab may stay blank until import. It is imported only into that separate browser, never into host credentials or an API client. Check the website, then confirm to discover models. Never provide Google cookies or share this file in chat."
             : mode === "google"
-              ? "Keep the local helper open while you complete the website's manual Google sign-in. Open a usable text chat on the original website and return to confirm models. Cancel if Google is unavailable; no sign-in button is clicked automatically and no cookie file is requested."
+              ? "Keep both tabs in the one MaxRouter window open while you complete the website's manual Google sign-in. Open a usable text chat on the original website and switch to the MaxRouter Confirm tab to confirm models. Cancel if Google is unavailable; no sign-in button is clicked automatically and no cookie file is requested."
             : this.site.id === "deepseek"
               ? "DeepSeek Chat has no guest chat. Sign in manually in the isolated browser (email/phone flow, or Log in with Google / Login with Apple only if visibly offered), solve any website check and enter any verification code yourself; the plugin never fills credentials, clicks Google/Apple, solves checks, or enters codes. Sign-in may create an account and activate Terms/Privacy consent. DeepSeek Terms bar robot/automatic capture-copying and account sharing, free chat has an unpublished daily quota (never unlimited), and data is stored/processed in China: continuing is your explicit opt-in at your own account risk. After sign-in, confirm to list the DeepThink/Search modes. "
-            : (this.site.id === "duckai" ? "Guest access: no Google sign-in is required. " : "Sign in on the website where required; use its Google option only if offered, or guest access where allowed. ") + "The isolated website browser manages its own session cookies; no cookie extraction or re-import is needed. It is not your personal Chrome profile. Do not sign in to Chrome or enable browser sync. Keep the helper page open and finish website welcome/language/consent screens in the separate window before confirming. Repeated connection clicks reuse this pending setup; use Cancel connection on the helper to abandon it.") + (this.arenaCandidate ? " Candidate driver: connection confirms only when every locator validates uniquely on the current signed-in page; ambiguity, drift, Terms or challenge fail closed with zero dispatch. liveChatVerified is false and live plugin proof is pending owner sign-in; no model is claimed before that validation." : ""),
+            : (this.site.id === "duckai" ? "Guest access: no Google sign-in is required. " : "Sign in on the website where required; use its Google option only if offered, or guest access where allowed. ") + "The isolated website browser manages its own session cookies; no cookie extraction or re-import is needed. It is not your personal Chrome profile. Do not sign in to Chrome or enable browser sync. Finish website welcome/language/consent screens in the website tab, then switch to the MaxRouter Confirm tab in the same window. Repeated connection clicks reuse this pending setup; use Cancel connection on the Confirm tab to abandon it.") + (this.arenaCandidate ? " Candidate driver: connection confirms only when every locator validates uniquely on the current signed-in page; ambiguity, drift, Terms or challenge fail closed with zero dispatch. liveChatVerified is false and live plugin proof is pending owner sign-in; no model is claimed before that validation." : ""),
         callback: () => completed
       }
     } catch (error) {
@@ -3638,16 +3793,16 @@ export class BrowserRuntime {
         // Enumeration cache: a single fresh scope only (ambiguous
         // Arena Text+Code serves nothing and rediscovers live).
         const cached = this.#freshCatalogueForEnumeration(profile)
-        if (cached) {
-          await this.bugRecord({ operation: "discovery", stage: "catalogue-cache",
-            outcome: "succeeded", durationMs: performance.now() - started,
-            counts: { models: cached.size }, retry: { dispatched: false } })
-          return cached
-        }
+        // A cache hit is not a monitor particle: hosts enumerate on
+        // every refresh/poll and every chat turn reuses the cache,
+        // so recording each hit evicted real failures from the
+        // bounded monitor. The live discovery that filled the cache
+        // already recorded its catalogue-complete terminal.
+        if (cached) return cached
       }
       return await this.serial(profile, () => this.readModels(profile, signal), signal)
     } catch (error) {
-      this.noteDiscoveryError(error)
+      this.noteDiscoveryError(error, { record: false })
       if (!(error instanceof Error) || !this.bugRecordedErrors.has(error))
         await this.bugRecord({ operation: "discovery", stage: "catalogue",
           outcome: "failed", durationMs: performance.now() - started, error,
@@ -3669,7 +3824,7 @@ export class BrowserRuntime {
     // must refuse before reading the cache or touching a page.
     try { if (!this.arenaCandidate) requireSiteChatMapping(this.site, this.selectors) }
     catch (error) {
-      this.noteDiscoveryError(error)
+      this.noteDiscoveryError(error, { record: false })
       await this.bugRecord({ operation: "discovery", stage: "catalogue",
         outcome: "failed", durationMs: 0, error,
         model: this.bugModel(modelId, profile), page: this.bugPage(profile),
@@ -3677,13 +3832,7 @@ export class BrowserRuntime {
       throw error
     }
     const cached = this.catalogueContaining(profile, modelId)
-    if (cached) {
-      await this.bugRecord({ operation: "discovery", stage: "catalogue-cache",
-        outcome: "succeeded", durationMs: 0,
-        model: this.bugModel(modelId, profile), counts: { models: cached.size },
-        retry: { dispatched: false } })
-      return cached
-    }
+    if (cached) return cached // cache hit: no monitor record (see models())
     // Concurrent turns must not race discovery; a cache miss
     // discovers through the serial lane exactly once when asked.
     try {
@@ -3691,7 +3840,7 @@ export class BrowserRuntime {
         ? this.serial(profile, () => this.readModels(profile, signal), signal, { deadline })
         : this.readModels(profile, signal))
     } catch (error) {
-      this.noteDiscoveryError(error)
+      this.noteDiscoveryError(error, { record: false })
       throw error
     }
   }
@@ -3797,7 +3946,7 @@ export class BrowserRuntime {
         return this.arenaCandidate ? models
           : this.cacheCatalogue(profile, models)
       } catch (error) {
-        this.noteDiscoveryError(error)
+        this.noteDiscoveryError(error, { record: false })
         throw error
       }
     }, { resultCounts: (models) => ({ models: models?.size ?? 0 }),
@@ -4079,6 +4228,14 @@ export class BrowserRuntime {
     }
     Object.defineProperties(error, { diagnosticsRecorded: { value: true, configurable: true } })
     await appendDiagnosticsLog(this.site.id, snapshot).catch(() => {})
+    // One failure, one bug-monitor terminal: if an inner wrapper
+    // (discovery catalogue, Arena routing, ...) already recorded
+    // this exact error, the diagnostics snapshot must not add a
+    // second terminal; and once diagnostics records it, the outer
+    // tool-loop/chat wrappers must not record it again.
+    if (this.bugRecordedErrors.has(error) || error.bugRecorded === true)
+      return
+    this.markBugRecorded(error)
     // Canonical bug monitor: Gemma quota/tool-loop precision lands in
     // the one maxrouter-bugs.jsonl (detail.toolLoop/guestQuotaGate),
     // alongside the sniffer snapshot above. Allowlist-only fields.
@@ -4104,6 +4261,11 @@ export class BrowserRuntime {
           ? error.dispatchAttempted : error.notDispatched ? false : null },
         counts: { sends: loop.sends, guardRepairs: loop.guardRepairs,
           markerRepairs: loop.markerRepairs, ackRepairs: loop.ackRepairs,
+          // Canonical dispatch count for this host turn (the
+          // stamped turn count outranks the loop send tally, which
+          // can be cumulative over the conversation).
+          dispatchCount: Number.isInteger(error.dispatchCount)
+            ? error.dispatchCount : loop.sends,
           answersBefore: loop.answersBefore,
           answersObserved: loop.answersObserved,
           expectedAnswers: loop.expectedAnswers },
@@ -4630,15 +4792,21 @@ export class BrowserRuntime {
     // An invalid model must never evict/retire a valid conversation:
     // claim() at the tab bound evicts LRU before the in-lane
     // catalogue check rejected the model, destroying the existing
-    // tab for a request that could never dispatch. When a fresh
-    // cached catalogue exists for this profile and no cached scope
-    // contains the model, refuse here, before any claim. With no
-    // cache, discovery still happens in-lane as before; cached
-    // retries/continuations (non-seed shapes) bypass this exactly
-    // as they bypass the catalogue.
+    // tab for a request that could never dispatch. But a cached
+    // catalogue can also be stale relative to the host gateway's
+    // listed models (owner Windows: Duck models listed, yet no
+    // request ever reached the site). A cache miss therefore forces
+    // one fresh discovery here, before any claim; only a model
+    // still absent after that refresh refuses, still pre-claim.
+    // Cached retries/continuations (non-seed shapes) bypass this
+    // exactly as they bypass the catalogue.
     if (seedShape && this.cachedCatalogue(profile)
-      && !this.catalogueContaining(profile, identity.model))
-      throw new Error("BROWSER_MODEL_UNAVAILABLE")
+        && !this.catalogueContaining(profile, identity.model)) {
+      const refreshed = await this.catalogueFor(
+        profile, identity.model, signal, { serialDiscovery: true, deadline })
+      if (!this.resolveCatalogueModel(refreshed, identity.model))
+        throw new Error("BROWSER_MODEL_UNAVAILABLE: refresh the model list")
+    }
     let compactionPlan = null
     // A repair-exhausted exact retry already refuses precise in the
     // claim loop; compaction preflight must not mask that code.
@@ -5073,6 +5241,13 @@ export class BrowserRuntime {
       let model, nextPrompt, available, delivery = null, deliveryContent = null
       let deliveryInstructions = ""
       entry.submitted = false
+      // Per-host-turn dispatch baseline: entry.dispatches is
+      // cumulative over the conversation, and entry.submitted
+      // resets when an internal answer lands, so neither alone
+      // proves whether THIS turn reached the site (a repair-
+      // exhausted agent turn dispatched several times yet read
+      // submitted:false). The delta is the truthful attempt count.
+      const dispatchBaseline = entry.dispatches ?? 0
       let page = entry.page ?? null
       if (!page) {
         signal?.throwIfAborted()
@@ -5509,16 +5684,15 @@ export class BrowserRuntime {
         // fingerprint/counts, outcome; never prompt/answer content,
         // credentials or personal data. Best-effort: a monitor write
         // failure never breaks the turn.
+        const turnModel = this.bugModel(model?.id ?? identity.model, profile)
         turnRecorder = createTurnEventRecorder({
           site: this.site.id,
-          modelId: model?.id ?? identity.model,
-          sink: (event) => this.bugRecord({
-            ...event,
-            model: { ...event.model,
-              section: event.model?.section
-                ?? arenaRouting?.targetSection
-                ?? this.bugModel(identity.model, profile).section }
-          })
+          // Exact model identity on every particle (label/auth/mode/
+          // modality/provider), matching the outer chat operation —
+          // not only the id hash.
+          model: { ...turnModel,
+            section: arenaRouting?.targetSection ?? turnModel.section },
+          sink: (event) => this.bugRecord(event)
         })
         turnRecorder.record("model-selected", { outcome: "ok",
           timeoutMs: this.options.timeoutMs || 120_000 })
@@ -5840,6 +6014,19 @@ export class BrowserRuntime {
           ...(arenaRouting ? { arenaRouting } : {}) }
       } catch (error) {
         const outcomeCode = String(error?.message || "").split(":", 1)[0]
+        // Dispatch truth for THIS host turn: sends attempted since
+        // the baseline (internal repair/chunk sends included), a
+        // still-submitted entry, or an already-stamped attempt.
+        // entry.submitted alone resets when an internal answer
+        // lands, which made repair-exhausted agent turns read as
+        // never dispatched. Proven not-delivered stays false.
+        const dispatchAttempts = Math.max(0,
+          (entry?.dispatches ?? 0) - dispatchBaseline)
+        const dispatchCount = Number.isInteger(error?.dispatchCount)
+          ? error.dispatchCount : dispatchAttempts
+        const dispatched = error?.notDispatched !== true
+          && (error?.dispatchAttempted === true
+            || entry?.submitted === true || dispatchAttempts > 0)
         turnRecorder?.record("turn-outcome", {
           outcome: /UNCERTAIN|RESPONSE_TIMEOUT/.test(outcomeCode) ? "uncertain" : "error",
           errorClass: /^[A-Z][A-Z0-9_]{2,63}$/.test(outcomeCode) ? outcomeCode : null,
@@ -5849,7 +6036,7 @@ export class BrowserRuntime {
             ? error.quotaGate : null,
           challengeKind: typeof error?.challengeKind === "string"
             ? error.challengeKind : null,
-          dispatched: error?.dispatchAttempted === true || entry?.submitted === true
+          dispatched, dispatchCount
         })
         this.noteHardStop(error, profile, identity)
         if (error?.notDispatched && entry) entry.submitted = false
@@ -5858,12 +6045,16 @@ export class BrowserRuntime {
           // A proven submitted refusal stays dispatchAttempted even
           // when reconciliation made the entry resumable again
           // (entry.submitted reset); never rewrite it to false.
-          const dispatched = error.dispatchAttempted === true
-            || entry?.submitted === true
+          // dispatchAttempted records the attempt even when
+          // notDispatched later proved non-delivery; host/bug
+          // faces derive delivered-ness from notDispatched.
+          const attempted = error.dispatchAttempted === true
+            || entry?.submitted === true || dispatchAttempts > 0
           Object.defineProperties(error, {
             browserStage: { value: browserStage, configurable: true },
-            dispatchAttempted: { value: dispatched, configurable: true },
-            ...(dispatched && preciseSiteRefusal(error)
+            dispatchAttempted: { value: attempted, configurable: true },
+            dispatchCount: { value: dispatchCount, configurable: true },
+            ...(attempted
               ? { automaticRetry: { value: false, configurable: true } } : {})
           })
           if (dispatched && preciseSiteRefusal(error) && entry)
@@ -6507,7 +6698,16 @@ export class BrowserRuntime {
         : new Error(code)
       Object.defineProperties(error, {
         repairExhausted: { value: true, configurable: true },
-        resumable: { value: true, configurable: true }
+        resumable: { value: true, configurable: true },
+        // Repair exhaustion is reached only after landed website
+        // answers, so the sends that produced them are dispatched
+        // turns; stamp the count before the state machine is
+        // cleared, or every downstream face reads dispatched:false
+        // for a turn the site already received several times.
+        dispatchAttempted: { value: state.sends > 0, configurable: true },
+        dispatchCount: { value: state.sends, configurable: true },
+        ...(state.sends > 0
+          ? { automaticRetry: { value: false, configurable: true } } : {})
       })
       return error
     }
@@ -7042,6 +7242,7 @@ export class BrowserRuntime {
     if (--this.shared.refs > 0) {
       await Promise.race([Promise.allSettled([...this.inflight]),
         new Promise((resolve) => setTimeout(resolve, 15_000).unref?.())])
+      await this.flushBugRecords()
       return
     }
     clearInterval(this.shared.reaper)
@@ -7086,5 +7287,6 @@ export class BrowserRuntime {
     for (const key of [...windowGate.lastUsed.keys()])
       if (key.startsWith(`${this.site.id}\0`)) windowGate.lastUsed.delete(key)
     this.shared.lastDiscoveryError = null
+    await this.flushBugRecords()
   }
 }

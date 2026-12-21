@@ -303,7 +303,7 @@ export class AccountManagement {
         ? `Run ${cliCommand} in an interactive terminal on your graphical desktop, then click Continue with Google yourself in the isolated browser only if the website offers it; if it does not, stop — no fallback is started. Or choose "Connect website · ${account.label}" on the "${account.displayName}" host entry and sign in manually there.`
         : method === "cookies"
           ? `Run ${cliCommand} in an interactive terminal on your graphical desktop and select that account's own-site cookie JSON file on the local helper page. Never paste a cookie into chat or MCP arguments.`
-          : `Run ${cliCommand} in an interactive terminal on your graphical desktop and finish sign-in (or guest access) in the isolated browser window for "${account.label}", then confirm on the local helper page. Or choose "Connect website · ${account.label}" on the "${account.displayName}" host entry.`
+          : `Run ${cliCommand} in an interactive terminal on your graphical desktop and finish sign-in (or guest access) in the isolated browser window for "${account.label}", then confirm on the MaxRouter Confirm tab in the same window. Or choose "Connect website · ${account.label}" on the "${account.displayName}" host entry.`
     return {
       registry, account, method, interactive: true,
       cliCommand, hostNextStep, nextStep: hostNextStep

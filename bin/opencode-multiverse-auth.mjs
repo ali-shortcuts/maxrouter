@@ -5,18 +5,22 @@ import { runInspection } from "./inspect-controls.mjs"
 import { removeProfile, forgetPreservedMappingProfile } from "../src/browser/profiles.mjs"
 import { connectionArgs, runConnection } from "../src/browser/connection-command.mjs"
 import { runAccountsCli, ACCOUNTS_CLI_USAGE } from "../src/browser/accounts-cli.mjs"
-import { bugMonitorPaths, bugMonitorSummary, exportBugMonitor } from "../src/browser/bug-monitor.mjs"
+import { appendBugRecord, bugMonitorPaths, bugMonitorSummary, exportBugMonitor, readBugEvents, siteBugMonitorSummary } from "../src/browser/bug-monitor.mjs"
+import { randomUUID } from "node:crypto"
+import { sendExistingBrowserCommand } from "../src/browser/existing-browser.mjs"
 
 const [command, siteId, ...rest] = process.argv.slice(2)
 const help = `MaxRouter — browser-only plugin (eight sites)
 
 Commands:
   doctor [--json]
-  bugs [--json]  (bug-monitor file path + summary)
+  bugs [--json] [--site <site-id>]  (one canonical bug-monitor timeline; optional per-site filtered view)
+  bugs timeline [--site <site-id>] [--limit <n>]  (particle-level events in global order)
   bugs export [--json]  (write summary JSON; send it with maxrouter-bugs.jsonl)
   connect <site-id> [--google | --cookies] [--account <slot>]  (local graphical desktop and interactive terminal)
   accounts list|add|rename|enable|disable|set-active|remove ...  (up to five accounts per site; see below)
   inspect <site-id>  (local graphical desktop and interactive terminal)
+  existing-browser ping|open <site-id>|state <site-id>  (tab in already-open Chrome/Edge via extension)
   forget <site-id> <profile-uuid> --confirm
   forget <site-id> --mapping-profile --confirm  (delete the preserved mapping profile reused by Connect while the chat map is missing)
 
@@ -25,13 +29,46 @@ ${ACCOUNTS_CLI_USAGE}
 --google: Path 1 — Continue with Google (manual) only if offered; no automatic login or cookie fallback. --cookies: Path 2 — own-site cookies (JSON file for this site only, validated, one import into the selected profile). The host offers the same path as a paste field. --account binds connect to that account's isolated profile; without it the single site connection is used.
 See README.md, docs/ACCOUNTS.md and docs/BROWSER-MAPPING.md. No API-key commands. Never paste Google cookies.`
 const usageError = (reason) => { console.error(`USAGE_ERROR: ${reason}\n\n${help}`); process.exitCode = 1 }
-if (command === "bugs" && (!siteId || siteId === "--json" && rest.length === 0
-  || siteId === "export" && (rest.length === 0 || rest[0] === "--json" && rest.length === 1))) {
+const bugsArgs = [siteId, ...rest].filter((arg) => arg !== undefined)
+const bugsSiteIndex = bugsArgs.indexOf("--site")
+const bugsSite = bugsSiteIndex >= 0 ? bugsArgs[bugsSiteIndex + 1] : null
+const bugsLimitIndex = bugsArgs.indexOf("--limit")
+const bugsLimit = bugsLimitIndex >= 0 ? Number(bugsArgs[bugsLimitIndex + 1]) : 50
+const bugsValid = command === "bugs"
+  && bugsArgs.every((arg, index) => ["export", "timeline", "--json", "--site", "--limit"].includes(arg)
+    || index === bugsSiteIndex + 1 || index === bugsLimitIndex + 1)
+  && (bugsSiteIndex < 0 || /^[a-z0-9][a-z0-9-]*$/.test(bugsSite || ""))
+  && (bugsLimitIndex < 0 || (Number.isInteger(bugsLimit) && bugsLimit >= 1 && bugsLimit <= 300))
+if (bugsValid) {
   try {
-    const exported = siteId === "export" ? await exportBugMonitor() : null
+    const exported = bugsArgs.includes("export") ? await exportBugMonitor() : null
     const summary = exported?.summary ?? await bugMonitorSummary()
-    const json = siteId === "--json" || rest[0] === "--json"
-    if (json) console.log(JSON.stringify(exported ?? { paths: bugMonitorPaths(), summary }, null, 2))
+    const json = bugsArgs.includes("--json")
+    if (bugsArgs.includes("timeline")) {
+      const { events } = await readBugEvents({ site: bugsSite, limit: bugsLimit })
+      if (json) console.log(JSON.stringify({ paths: bugMonitorPaths(), site: bugsSite, events }, null, 2))
+      else console.log(events.map((event) => [
+        `#${event.detail?.globalSeq ?? "-"}`, event.timestamp, event.site,
+        `${event.operation}/${event.stage}`, event.outcome,
+        `${event.durationMs}ms`,
+        event.error ? `${event.error.class}:${event.error.code}` : "-",
+        `cause=${event.detail?.cause ?? "-"}`,
+        `next=${event.detail?.nextAction ?? "-"}`
+      ].join(" ")).join("\n") || "No bug-monitor events recorded yet.")
+    } else if (json) console.log(JSON.stringify(exported ?? { paths: bugMonitorPaths(), summary,
+      ...(bugsSite ? { site: siteBugMonitorSummary(summary, bugsSite) } : {}) }, null, 2))
+    else if (bugsSite) {
+      const view = siteBugMonitorSummary(summary, bugsSite)
+      console.log([
+        `MaxRouter bug monitor v${summary.version} — site view: ${bugsSite} (filtered from the one canonical timeline)`,
+        `Events: ${bugMonitorPaths().events}`,
+        `Site events=${view.eventCount} failures=${view.detail?.failures ?? 0} successes=${view.detail?.successes ?? 0}`,
+        `Last: #${view.lastGlobalSeq ?? "-"} ${view.lastAt ?? "-"} ${view.lastStep ?? "-"} ${view.lastOutcome ?? "-"} ${view.lastCode ?? ""}`,
+        `Cause: ${view.lastCause ?? "-"}  Next action: ${view.lastNextAction ?? "-"}`,
+        `By stage: ${JSON.stringify(view.detail?.byStage ?? {})}`,
+        `By cause: ${JSON.stringify(view.detail?.byCause ?? {})}`
+      ].join("\n"))
+    }
     else console.log([
       `MaxRouter bug monitor v${summary.version}`,
       `Events: ${bugMonitorPaths().events}`,
@@ -53,6 +90,26 @@ if (command === "bugs" && (!siteId || siteId === "--json" && rest.length === 0
   const report = await runDoctor()
   console.log(siteId === "--json" ? JSON.stringify(report, null, 2) : formatReport(report))
   process.exitCode = report.ok ? 0 : 1
+} else if (command === "existing-browser" && ["ping", "open", "state"].includes(siteId)) {
+  try {
+    const type = siteId === "ping" ? "ping" : siteId === "open" ? "open-site" : "site-state"
+    const started = Date.now()
+    const result = await sendExistingBrowserCommand({ type, requestId: randomUUID(), ...(type === "ping" ? {} : { siteId: rest[0] }) })
+    // Existing-browser CLI particles belong in the one timeline too:
+    // ping/open/state were invisible in the v0.4 live evidence.
+    await appendBugRecord(rest[0] || "unknown", {
+      step: type === "ping" ? "tab-focus" : type === "open-site" ? (result.created ? "tab-open" : "tab-focus") : "login-state",
+      outcome: result.ok ? "succeeded" : "failed", gate: "existing-browser",
+      code: result.ok ? null : "EXISTING_BROWSER_STATE_UNKNOWN",
+      durationMs: Date.now() - started, dispatchCount: 0 }).catch(() => {})
+    console.log(JSON.stringify(result, null, 2))
+    process.exitCode = result.ok ? 0 : 1
+  } catch (error) {
+    const code = /^[A-Z][A-Z0-9_]+$/.test(String(error?.message || "").split(":")[0])
+      ? String(error.message).split(":")[0] : "EXISTING_BROWSER_STATE_UNKNOWN"
+    await appendBugRecord(rest[0] || "unknown", { step: "tab-focus", outcome: "failed",
+      gate: "existing-browser", code, dispatchCount: 0 }).catch(() => {})
+    console.error(String(error?.message || error)); process.exitCode = 1 }
 } else if (command === "accounts") {
   process.exitCode = await runAccountsCli([siteId, ...rest].filter((arg) => arg !== undefined))
 } else if (command === "connect" && siteId && connectionArgs(rest) !== null) {

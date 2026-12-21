@@ -574,32 +574,9 @@ function toolClaimEligible(entry: CatalogEntry, site: string): boolean {
     && !/^auto$/i.test(label.trim()))
 }
 
-function capabilitySuffix(entry: CatalogEntry, now: number, site: string): string {
-  const eligible = toolClaimEligible(entry, site)
-  const validated = validatedFlags(entry, now)
-  // Ineligible Arena identity: cap below the tool tier (the
-  // contiguous L3 an L4 claim would imply), never label proven.
-  const level = eligible ? validated.level : Math.min(validated.level, 3)
-  const failed = validated.failed
-  const repairAssisted = eligible && validated.repairAssisted
-  if (failed) return "(tool test failed)"
-  // Explicit tool_call:false contradicts any L4/opt-in claim on
-  // the same row: label untested, never proven/owner-enabled.
-  if (entry.tool_call === false) return "(untested)"
-  const repair = repairAssisted ? ", repair-assisted" : ""
-  if (level >= 5) return `(L5 coding proven${repair})`
-  if (level >= 4) return `(L4 tool proven${repair})`
-  if (eligible && hasLiveToolOptIn(entry, now))
-    return level >= 2
-      ? `(L${level} proven; tools untested, owner enabled)`
-      : "(tools untested, owner enabled)"
-  if (level >= 0) return "(untested for tools)"
-  return "(untested)"
-}
-
 // Suffixes this face ever emits. A website-controlled catalogue name
 // can carry our own suffix text (once or stacked) to forge a claim;
-// strip it before appending the honest suffix, mirroring index.mjs.
+// strip it so the name stays the exact site label, mirroring index.mjs.
 const CAPABILITY_SUFFIXES = [
   " (L3 proven; tools untested, owner enabled)",
   " (L2 proven; tools untested, owner enabled)",
@@ -616,8 +593,8 @@ const CAPABILITY_SUFFIXES = [
 function displayName(entry: CatalogEntry, now: number, site: string): string {
   // Website-controlled name: strip our suffix text, then collapse
   // control characters/bidi overrides that could forge a second
-  // line or reorder the honest suffix, strip again (a bidi mark can
-  // hide the suffix from the first pass), and bound the length. A
+  // line or reorder text, strip again (a bidi mark can hide a
+  // suffix from the first pass), and bound the length. A
   // name that was only suffix text is unnamed, never the claim.
   const clean = (value: string): string => value
     .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ")
@@ -632,8 +609,31 @@ function displayName(entry: CatalogEntry, now: number, site: string): string {
       base = base === suffix.trim() ? "" : base.slice(0, -suffix.length)
     }
   }
-  const base = clean(strip(clean(strip(entry.name)))) || "Unnamed model"
-  return `${base} ${capabilitySuffix(entry, now, site)}`
+  // Exact site label only: capability state is structured
+  // (toolUseDecision/tested flags), never a name suffix, and the
+  // internal ui2-/ui3- hash stays in the id field only.
+  const base = clean(strip(clean(strip(entry.name))))
+    .replace(/\s+ui[23]?-[0-9a-f]{32}$/i, "").trim()
+  return base
+}
+
+/** A row is displayable only with a real site label: missing names
+ * and raw internal ui-/ui2-/ui3- hashes are never listed. */
+/** Duplicate-identity signature: clean names no longer encode
+ * capability state, so conflicting flags/tool claims must still
+ * read as ambiguous, never first-wins. */
+function catalogSignature(entry: CatalogEntry, now: number, site: string): string {
+  const flags = validatedFlags(entry, now)
+  return JSON.stringify([displayName(entry, now, site), flags,
+    entry.tool_call === true, hasLiveToolOptIn(entry, now),
+    entry.identity?.site ?? null, entry.identity?.mode ?? null,
+    entry.identity?.modality ?? null, entry.identity?.provider ?? null,
+    entry.identity?.value ?? null, entry.identity?.kind ?? null])
+}
+
+function usableDisplayName(entry: CatalogEntry): boolean {
+  const name = displayName(entry, 0, "")
+  return Boolean(name) && !/^ui[23]?-[0-9a-f]{32}$/i.test(name)
 }
 
 /** Tool-schema gate decision for one exact catalogue identity. */
@@ -669,15 +669,15 @@ export function toolUseDecision(
   const deny = (code: string, modelId = model): ToolUseDecision =>
     ({ allowed: false, code, basis: null, modelId, expiresAt: null })
   let rows = catalog.filter((candidate) =>
-    candidate.id === model && candidate.name?.trim() && usableCatalogId(candidate.id))
+    candidate.id === model && usableDisplayName(candidate) && usableCatalogId(candidate.id))
   if (!rows.length && LEGACY_MODEL_ID.test(model)) {
     rows = catalog.filter((candidate) =>
-      candidate.legacyId === model && candidate.name?.trim()
+      candidate.legacyId === model && usableDisplayName(candidate)
       && usableCatalogId(candidate.id))
     if (rows.length > 1) return deny("BROWSER_CATALOGUE_AMBIGUOUS")
   }
   if (!rows.length) return deny("BROWSER_MODEL_UNAVAILABLE")
-  if (new Set(rows.map((row) => displayName(row, now, site || row.identity?.site || ""))).size > 1)
+  if (new Set(rows.map((row) => catalogSignature(row, now, site || row.identity?.site || ""))).size > 1)
     return deny("BROWSER_CATALOGUE_AMBIGUOUS", rows[0].id)
   const entry = rows[0]
   const flags = validatedFlags(entry, now)
@@ -717,17 +717,17 @@ export function resolvedModelFromCatalog(
 ): LlmResolvedModelInfo {
   const site = siteForProvider(provider)
   const exactRows = catalog.filter((candidate) =>
-    candidate.id === model && candidate.name?.trim() && usableCatalogId(candidate.id))
+    candidate.id === model && usableDisplayName(candidate) && usableCatalogId(candidate.id))
   // Conflicting duplicates for one identity are ambiguous, never a
   // first-wins race a forged L4 row could win.
-  if (new Set(exactRows.map((row) => displayName(row, now, site))).size > 1)
+  if (new Set(exactRows.map((row) => catalogSignature(row, now, site))).size > 1)
     throw new Error("BROWSER_CATALOGUE_AMBIGUOUS")
   const exact = exactRows[0]
   if (exact)
     return { provider, id: exact.id, name: displayName(exact, now, site), inputModalities: ["text"] as const }
   if (LEGACY_MODEL_ID.test(model)) {
     const migrated = catalog.filter((candidate) =>
-      candidate.legacyId === model && candidate.name?.trim() && usableCatalogId(candidate.id))
+      candidate.legacyId === model && usableDisplayName(candidate) && usableCatalogId(candidate.id))
     if (migrated.length > 1) throw new Error("BROWSER_CATALOGUE_AMBIGUOUS")
     if (migrated.length === 1)
       return { provider, id: migrated[0].id, name: displayName(migrated[0], now, site), inputModalities: ["text"] as const }
@@ -799,19 +799,21 @@ export function modelInfosFromCatalog(
 ): LlmModelInfo[] {
   const site = siteForProvider(provider)
   const byId = new Map<string, LlmModelInfo>()
+  const signatures = new Map<string, string>()
   const ambiguous = new Set<string>()
   for (const entry of catalog) {
-    if (!entry.id?.trim() || !entry.name?.trim()) continue
+    if (!entry.id?.trim() || !usableDisplayName(entry)) continue
     if (!usableCatalogId(entry.id) || ambiguous.has(entry.id)) continue
     const info: LlmModelInfo = { provider, id: entry.id,
       name: displayName(entry, now, site), inputModalities: ["text"] as const }
     const existing = byId.get(entry.id)
-    if (existing && existing.name !== info.name) {
+    const signature = catalogSignature(entry, now, site)
+    if (existing && signatures.get(entry.id) !== signature) {
       byId.delete(entry.id)
       ambiguous.add(entry.id)
       continue
     }
-    if (!existing) byId.set(entry.id, info)
+    if (!existing) { byId.set(entry.id, info); signatures.set(entry.id, signature) }
   }
   return [...byId.values()]
 }

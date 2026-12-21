@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test"
-import { mkdtemp, realpath, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BrowserRuntime } from "../../src/browser/runtime.mjs"
@@ -14,6 +14,7 @@ async function fixture(check, siteId = "duckai") {
   runtime.context = async (profile) => {
     seen.opened++
     seen.profiles.push(profile)
+    await mkdir(join(root, siteId, profile), { recursive: true })
     const target = siteById(siteId)
     const counts = { textarea: 1, 'button[type="submit"]': 1 }
     const page = {
@@ -21,7 +22,7 @@ async function fixture(check, siteId = "duckai") {
       goto: async (url) => { seen.navigations.push(url); return { status: () => 200 } },
       locator: (selector) => ({ filter: () => ({ count: async () => counts[selector] ?? 0 }) })
     }
-    return { pages: () => [page], addCookies: async (rows) => { seen.added.push(rows) }, close: async () => { seen.closed++ }, once: () => {}, off: () => {} }
+    return { pages: () => [page], newPage: async () => ({ goto: async () => ({ status: () => 200 }), bringToFront: async () => {}, close: async () => {}, once: () => {}, off: () => {} }), addCookies: async (rows) => { seen.added.push(rows) }, close: async () => { seen.closed++ }, once: () => {}, off: () => {} }
   }
   try { await check(runtime, seen) }
   finally {
@@ -41,14 +42,14 @@ test("repeated simultaneous browser authorization reuses one pending profile and
     const flows = await Promise.all(Array.from({ length: 8 }, () => runtime.authorize("browser")))
     expect(seen.opened).toBe(1)
     expect(new Set(seen.profiles).size).toBe(1)
-    expect(new Set(flows.map((flow) => flow.url)).size).toBe(1)
+    expect(new Set(flows.map((flow) => [...runtime.helpers][0].url)).size).toBe(1)
     expect(flows.every((flow) => flow === flows[0])).toBe(true)
     expect(seen.navigations).toEqual(["https://duck.ai/"])
     expect(runtime.helpers.size).toBe(1)
     await cancel(runtime, flows[0])
     expect(seen.closed).toBe(1)
     const next = await runtime.authorize("browser")
-    expect(next.url).not.toBe(flows[0].url)
+    expect(next.url).toBe("")
     expect(seen.opened).toBe(2)
     await cancel(runtime, next)
   })
@@ -59,7 +60,7 @@ test("switching connection methods cannot open another profile while a flow is p
     const flow = await runtime.authorize("browser")
     await expect(runtime.authorize("cookies")).rejects.toThrow("BROWSER_SIGN_IN_IN_PROGRESS")
     expect(seen.opened).toBe(1)
-    expect((await runtime.authorize("browser")).url).toBe(flow.url)
+    expect((await runtime.authorize("browser")).url).toBe("")
     await cancel(runtime, flow)
     const cookies = await runtime.authorize("cookies")
     expect(seen.opened).toBe(2)
@@ -123,7 +124,8 @@ for (const mode of ["browser", "cookies"]) {
     await fixture(async (runtime) => {
       const context = new EventEmitter()
       let closed = false
-      context.pages = () => closed ? [] : [{ goto: async () => ({ status: () => 200 }) }]
+      context.pages = () => closed ? [] : [{ goto: async () => ({ status: () => 200 }), bringToFront: async () => {} }]
+      context.newPage = async () => ({ goto: async () => ({ status: () => 200 }), close: async () => {}, once: () => {} })
       context.close = async () => { if (!closed) { closed = true; context.emit("close") } }
       runtime.context = async () => context
       const flow = await runtime.authorize(mode)
@@ -147,15 +149,15 @@ test("manual Google opens only the website, reuses pending setup and exposes no 
   await fixture(async (runtime, seen) => {
     const flow = await runtime.authorize("google")
     expect(seen.navigations).toEqual(["https://gemmaai.online/chat"])
-    expect((await runtime.authorize("google")).url).toBe(flow.url)
+    expect((await runtime.authorize("google")).url).toBe("")
     await expect(runtime.authorize("browser")).rejects.toThrow("BROWSER_SIGN_IN_IN_PROGRESS")
     expect(seen.opened).toBe(1)
     expect(flow.instructions).toContain("manually")
-    const html = await (await fetch(flow.url)).text()
+    const html = await (await fetch([...runtime.helpers][0].url)).text()
     expect(html).toContain("Manual Google sign-in")
     expect(html).not.toContain('type="file"')
     expect(html).not.toContain('type="password"')
-    const response = await fetch(`${flow.url}/cookies`, { method: "POST", headers: { origin: new URL(flow.url).origin } })
+    const response = await fetch(`${[...runtime.helpers][0].url}/cookies`, { method: "POST", headers: { origin: new URL([...runtime.helpers][0].url).origin } })
     expect(response.status).toBe(403)
     await cancel(runtime, flow)
   }, "gemma")
@@ -484,5 +486,18 @@ test("a second inline cookie paste during a pending flow is refused, never silen
     const next = await runtime.authorize("cookie-paste", "session=fixture-only")
     expect(next.url).toBe("")
     await expect(next.callback()).rejects.toThrow("BROWSER_NOT_READY")
+  }, "gemma")
+})
+
+test("inline cookie paste failure preserves profile; reconnect reuses it without re-paste profile loss", async () => {
+  await fixture(async (runtime, seen) => {
+    const value = "session=fixture-only"
+    const first = await runtime.authorize("cookie-paste", value)
+    await expect(first.callback()).rejects.toThrow("BROWSER_NOT_READY")
+    expect(seen.profiles).toHaveLength(1)
+    const second = await runtime.authorize("cookie-paste", value)
+    await expect(second.callback()).rejects.toThrow("no re-paste is needed")
+    expect(seen.profiles).toHaveLength(2)
+    expect(seen.profiles[1]).toBe(seen.profiles[0])
   }, "gemma")
 })

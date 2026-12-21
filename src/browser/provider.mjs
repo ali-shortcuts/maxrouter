@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto"
 import { BrowserRuntime, profileOf } from "./runtime.mjs"
+import {
+  EXISTING_BROWSER_CHAT_SITES, EXISTING_BROWSER_PROFILE_ID,
+  ExistingBrowserRuntime
+} from "./existing-browser.mjs"
+export { ExistingBrowserRuntime }
 import { parseSiteCookies } from "./cookies.mjs"
 import { siteById } from "./sites.mjs"
 import { readBridgeBody } from "./request-body.mjs"
@@ -11,6 +16,7 @@ import { createAccountModelIdentity, parseAccountModelId } from "./account-routi
 import { normalizeAccountLabel } from "./accounts.mjs"
 import { validProfileId } from "./profiles.mjs"
 import { NETWORK_FAILURE_CODES, networkFailureMessage } from "./network-errors.mjs"
+import { classifyBugError, recordBugEvent } from "./bug-monitor.mjs"
 
 const DUMMY_BASE = "https://multiverse-browser.invalid/v1"
 const CODES = new Set([
@@ -108,7 +114,20 @@ const CODES = new Set([
   "BROWSER_ARENA_SNAPSHOT_REAUTHORIZATION_REQUIRED",
   "BROWSER_ARENA_OBSERVATION_INVALID", "BROWSER_ARENA_DRIVER_INVALID",
   "ARENA_TERMS_HUMAN_CHOICE_REQUIRED", "ARENA_GENERATING_UNPROVEN",
-  "ARENA_COMPLETION_UNPROVEN"
+  "ARENA_COMPLETION_UNPROVEN",
+  // Existing-browser mode codes: precise bridge/tab states, never a
+  // generic failure and never a cookie/session claim.
+  "EXISTING_BROWSER_NOT_SET_UP", "EXISTING_BROWSER_NOT_CONNECTED",
+  "EXISTING_BROWSER_TIMEOUT", "EXISTING_BROWSER_SITE_INVALID",
+  "EXISTING_BROWSER_SITE_UNSUPPORTED",
+  "EXISTING_BROWSER_ACCOUNT_UNSUPPORTED",
+  "EXISTING_BROWSER_COOKIE_PASTE_NOT_USED",
+  "EXISTING_BROWSER_COMMAND_INVALID", "EXISTING_BROWSER_RESPONSE_INVALID",
+  "EXISTING_BROWSER_TAB_FAILED", "EXISTING_BROWSER_UNAUTHORIZED",
+  "EXISTING_BROWSER_MESSAGE_TOO_LARGE", "EXISTING_BROWSER_FAILED",
+  // Extension-side precise states (existing-browser content script).
+  "BROWSER_RESPONSE_INVALID", "BROWSER_REQUEST_INVALID",
+  "BROWSER_TAB_UNAVAILABLE", "BROWSER_TERMS_REQUIRED"
 ])
 // Precise next-step guidance per allowlisted code. Fixed local strings
 // only; never page text, selectors, URLs or raw browser messages.
@@ -215,7 +234,18 @@ const GUIDANCE = {
   BROWSER_ACCOUNT_DISABLED: "This account is disabled; enable it to use its models again (its sign-in is kept), or select another account explicitly. Nothing was dispatched.",
   BROWSER_ACCOUNT_NOT_CONNECTED: "This account is not connected yet; connect it explicitly (Connect website, or Paste own-site cookies through the masked prompt), then refresh models. Other accounts are not affected.",
   BROWSER_ACCOUNT_IDENTITY_REQUIRED: "Select the account-scoped ui3 model ID listed for this account; unscoped ui2 ids are migration data only and cannot select a model across accounts.",
-  BROWSER_ACCOUNT_PROFILE_NOT_FRESH: "This account already has a browser profile, so cookies cannot be imported into it (that would merge two sessions). Sign in via Connect website in that account's window instead.",
+  BROWSER_ACCOUNT_PROFILE_NOT_FRESH: "Cookie import could not replace this account's site session. Close that account's browser window and try Paste own-site cookies once more, or sign in via Connect website.",
+  EXISTING_BROWSER_NOT_SET_UP: "Existing-browser mode is not set up yet. Install the MaxRouter extension in your already-open Chrome/Edge and run the existing-browser setup, then reconnect. No cookie paste is used in this mode.",
+  EXISTING_BROWSER_NOT_CONNECTED: "The MaxRouter extension in your already-open Chrome/Edge is not connected. Open Chrome/Edge with the extension enabled, then reconnect. No cookie paste is used in this mode.",
+  EXISTING_BROWSER_TIMEOUT: "The existing-browser tab did not answer in time. Check the website tab in your already-open browser; if a turn was dispatched it will not be resent automatically.",
+  EXISTING_BROWSER_SITE_UNSUPPORTED: "Existing-browser model discovery and chat are wired only for Duck.ai, Gemma AI, Arena and DeepSeek Chat. This site fails closed in existing-browser mode; remove existingBrowser for it to use the isolated browser instead.",
+  EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: "Existing-browser mode uses your already-open browser tab and its own session, so per-account entries do not apply. Use the site's main entry in existing-browser mode, or remove existingBrowser to use isolated account profiles.",
+  EXISTING_BROWSER_COOKIE_PASTE_NOT_USED: "Existing-browser mode never pastes or imports cookies. Sign in manually in the website tab in your already-open browser instead.",
+  EXISTING_BROWSER_TAB_FAILED: "The website tab could not be opened or focused in your already-open Chrome/Edge. Check that browser and the MaxRouter extension, then reconnect.",
+  EXISTING_BROWSER_RESPONSE_INVALID: "The existing-browser extension returned a malformed response and nothing from it was trusted. Update/reload the MaxRouter extension, then reconnect.",
+  BROWSER_RESPONSE_INVALID: "The existing-browser extension returned a malformed response and nothing from it was trusted. Update/reload the MaxRouter extension, then reconnect.",
+  BROWSER_TAB_UNAVAILABLE: "The website tab in your already-open browser was unavailable (closed, still loading, or the extension was reloaded). Open the site tab there, then reconnect; nothing was dispatched.",
+  BROWSER_TERMS_REQUIRED: "The website is showing its Terms dialog in your browser tab; make that choice yourself there, then send again. It is never accepted automatically and nothing was dispatched.",
   BROWSER_ACCOUNT_MODEL_MISMATCH: "This model identity belongs to a different account; it was not rerouted and the same-named model on this account was not substituted. Refresh models on the selected account and pick its listed ID.",
 }
 // Site-specific guidance: the bug monitor and the legitimate next
@@ -290,6 +320,21 @@ export function sanitizedRefusalState(error) {
     dispatchAttempted: error?.dispatchAttempted === true,
     automaticRetry: false
   }
+}
+// Sanitized dispatch-state forwarding for every provider error, not
+// only a proven site refusal: a turn that reached the website and
+// then failed the tool-marker contract, timed out, or hit a
+// challenge is dispatched, and a host that reads a bare 400/502 as
+// "never sent" may retry a turn the site already received. Only a
+// stamped boolean crosses; unknown state stays absent, never
+// invented as false. Proven not-delivered (notDispatched) is
+// dispatch_attempted:false even when a submit gesture was tried.
+export function sanitizedDispatchState(error) {
+  if (error?.notDispatched === true)
+    return { dispatchAttempted: false, automaticRetry: false }
+  if (typeof error?.dispatchAttempted !== "boolean") return null
+  return { dispatchAttempted: error.dispatchAttempted,
+    automaticRetry: false }
 }
 export function safeFailure(error) {
   // A challenge waiting for the human is the precise state even when
@@ -583,6 +628,26 @@ export function capToolClaimFlags(tested, eligible) {
     expiresAt: tested.expiresAt
   }
 }
+// Explicit host capabilities for one advertised model. Magpie's
+// plugin-host normalization copies reasoning/attachment/modalities
+// into capabilities but NOT the flat tool_call field, and its
+// gateway defaults a missing capabilities.toolcall to true — so a
+// record carrying only flat tool_call:false still advertised
+// tool_call:true in the gateway for untested models. Every
+// Magpie-facing record therefore carries capabilities.toolcall
+// (and the OpenCode tools spelling) mirroring the one validated
+// boolean: true only on validated L4+ proof or a live labelled
+// owner opt-in, never derived from a row's own capabilities claim.
+// Input/output state this bridge's text-only truth; reasoning and
+// temperature stay unclaimed (unknown, not false).
+export function hostModelCapabilities(toolCall) {
+  const tools = toolCall === true
+  const textOnly = { text: true, image: false, audio: false, video: false, pdf: false }
+  return {
+    toolcall: tools, tools, attachment: false,
+    input: { ...textOnly }, output: { ...textOnly }
+  }
+}
 // Host projection of one live catalogue row. Identity scope
 // (site/mode/modality/provider/value), the pre-v2 legacyId and tested
 // flags ride along so OpenCode/DSH can advertise the scoped ui2- id,
@@ -602,6 +667,9 @@ export function modelRecords(models, siteId = null, now = Date.now(), toolOptIns
   const poisonedIds = new Set()
   for (const model of models.values()) {
     if (!model || typeof model.id !== "string" || typeof model.name !== "string") continue
+    // Exact site label only: hash-only names are not displayable rows.
+    const cleanName = model.name.trim().replace(/\s+ui[23]?-[0-9a-f]{32}$/i, "").trim()
+    if (!cleanName || /^ui[23]?-[0-9a-f]{32}$/i.test(cleanName)) continue
     const rawScope = model.identity ?? model.scope ?? null
     const value = rawScope?.value ?? model.value
     let identity = null, id = model.id, baseModelId = null, scopedKind = null
@@ -660,9 +728,11 @@ export function modelRecords(models, siteId = null, now = Date.now(), toolOptIns
         || tested.failed === true
       ? null : activeToolOptIn(toolOptIns, id, now)
     const kind = model.kind ?? scopedKind
+    const toolCall = tested.toolCallClaim === true || optIn !== null
     const record = {
-      id, name: model.name,
-      tool_call: tested.toolCallClaim === true || optIn !== null,
+      id, name: cleanName,
+      tool_call: toolCall,
+      capabilities: hostModelCapabilities(toolCall),
       ...(optIn ? { toolOptIn: { ...optIn } } : {}),
       ...(baseModelId ? { baseModelId } : {}),
       attachment: false,
@@ -787,8 +857,56 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
   const boundTarget = binding
     ? { accountId: binding.accountId, profileId: binding.profileId } : null
   return async function plugin(_input, options = {}) {
-    const resolvedOptions = optionsForSite(siteId, options)
-    const runtime = new BrowserRuntime(siteId, resolvedOptions)
+    // Fixture seam: a command sender injected through plugin options
+    // is stripped before config validation, so saved config can
+    // never carry a function (validateOptions rejects the key) and
+    // only code that constructs the plugin can inject one.
+    const pluginOptions = options && typeof options === "object"
+      && !Array.isArray(options) ? { ...options } : options
+    let existingBrowserSender
+    if (pluginOptions && typeof pluginOptions === "object"
+      && Object.hasOwn(pluginOptions, "existingBrowserSender")) {
+      existingBrowserSender = pluginOptions.existingBrowserSender
+      delete pluginOptions.existingBrowserSender
+    }
+    const resolvedOptions = optionsForSite(siteId, pluginOptions)
+    const existingBrowser = resolvedOptions.existingBrowser === true
+    if (existingBrowser && existingBrowserSender !== undefined
+      && typeof existingBrowserSender !== "function")
+      throw new Error("INVALID_BROWSER_OPTIONS: existingBrowserSender must be a function")
+    // Existing-browser mode swaps the runtime only: the tab/session
+    // live in the user's already-open Chrome/Edge, there is no
+    // isolated profile and no cookie paste. Isolated mode is
+    // unchanged when the option is absent/false.
+    const runtime = existingBrowser
+      ? new ExistingBrowserRuntime(siteId, resolvedOptions, existingBrowserSender)
+      : new BrowserRuntime(siteId, resolvedOptions)
+    const existingUnsupported = existingBrowser
+      && !EXISTING_BROWSER_CHAT_SITES.includes(siteId)
+    const existingAccountUnsupported = existingBrowser && binding !== null
+    // Credential profile for this entry: in existing-browser mode
+    // only the sentinel access plus the mode refresh marker serve
+    // (an isolated credential, or another site's, is a login
+    // failure); isolated/account entries keep profileOf binding.
+    const profileOfAuth = (auth) => {
+      if (!existingBrowser) return boundProfileOf(auth)
+      if (existingAccountUnsupported) return null
+      return (auth?.type === "oauth" || auth?.type === "success")
+        && auth.access === EXISTING_BROWSER_PROFILE_ID
+        && auth.refresh === `browser:${siteId}:existing-browser`
+        && auth.accountId === undefined
+        ? EXISTING_BROWSER_PROFILE_ID : null
+    }
+    const assertExistingUsable = () => {
+      if (existingAccountUnsupported)
+        throw new Error("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: existing-browser mode uses your already-open browser tab and its own session; per-account entries belong to the isolated-profile mode")
+      if (existingUnsupported)
+        throw new Error("EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser model discovery and chat are wired only for Duck.ai, Gemma AI, Arena and DeepSeek Chat; this site fails closed and nothing was dispatched")
+    }
+    // Tool opt-ins never advertise tools in existing-browser mode:
+    // this runtime returns answer text only (toolCall null), so a
+    // tool_call claim would be unproven on this surface.
+    const toolOptIns = existingBrowser ? [] : resolvedOptions.toolOptIns ?? []
     // Mapping-required includes Arena with a custom selector map but
     // no explicit catalogueScope (scope is wired through
     // config/options into the runtime). Candidate Arena (no custom
@@ -802,8 +920,40 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
       { id: "close-conversation", label: "Close a managed conversation tab" },
       { id: "discovery-status", label: "Show last model discovery error" }
     ]
+    // Provider-level bug-monitor records (chat refusals before the
+    // runtime is entered): initiated without awaiting locked file
+    // work, flushed boundedly on dispose, never prompt content.
+    const pendingBugRecords = new Set()
+    const recordProviderChatRefusal = (error, modelId, messageCount, startedAt) => {
+      const errorClass = classifyBugError(error)?.class
+      const outcome = errorClass === "cancelled" ? "cancelled"
+        : errorClass === "uncertain" ? "uncertain"
+        : ["human-required", "rate-limit", "access-denied",
+            "login-required", "quota-login", "terms-required",
+            "site-refused", "network"].includes(errorClass)
+          ? "blocked" : "failed"
+      let recording
+      try {
+        recording = recordBugEvent({
+          site: siteId, operation: "chat", stage: "chat-routing",
+          outcome, durationMs: Date.now() - startedAt,
+          model: { id: typeof modelId === "string" ? modelId : null },
+          error, counts: { messageCount, dispatchCount: 0 },
+          retry: { dispatched: false },
+          detail: { phase: "pre-dispatch" }
+        })
+      } catch { return }
+      const pending = Promise.resolve(recording).catch(() => {})
+      pendingBugRecords.add(pending)
+      pending.then(() => pendingBugRecords.delete(pending))
+    }
     return {
-      dispose: () => runtime.dispose(),
+      dispose: async () => {
+        await runtime.dispose()
+        if (pendingBugRecords.size)
+          await Promise.race([Promise.allSettled([...pendingBugRecords]),
+            new Promise((resolve) => setTimeout(resolve, 1_000).unref?.())])
+      },
       async "chat.headers"(input, output) {
         const provider = input?.model?.providerID ?? input?.provider?.id
         if (!output?.headers) return
@@ -816,7 +966,14 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
         // x-maxrouter-* spelling is emitted below.
         stripScopeHeaders(output.headers)
         if (provider !== providerId) return
-        const agent = input.agent
+        // Hosts may present the agent as {name} / {id}; coerce to
+        // its label instead of poisoning every request with an
+        // invalid-agent scope.
+        const agent = typeof input.agent === "string" ? input.agent
+          : input.agent && typeof input.agent === "object"
+            ? (typeof input.agent.name === "string" ? input.agent.name
+              : typeof input.agent.id === "string" ? input.agent.id : input.agent)
+            : input.agent
         const agentInvalid = agent !== undefined && agent !== null && agent !== ""
           && (typeof agent !== "string" || !agent.trim() || agent.length > 256)
         // Identity degradation fails closed (F11): a present-but-invalid
@@ -847,12 +1004,21 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
       auth: {
         actions: refreshActions,
         async action(name, getAuth, payload = {}) {
-          const profile = boundProfileOf(await getAuth?.())
+          const profile = profileOfAuth(await getAuth?.())
           if (name === "discovery-status")
             return { ok: true, lastDiscoveryError: runtime.lastDiscoveryError(),
               message: runtime.lastDiscoveryError()
                 ? `Last model discovery failed: ${runtime.lastDiscoveryError().code}; no automatic retry was sent`
                 : "No model discovery error recorded" }
+          if (name !== "discovery-status"
+            && (existingUnsupported || existingAccountUnsupported)) {
+            const code = existingAccountUnsupported
+              ? "EXISTING_BROWSER_ACCOUNT_UNSUPPORTED"
+              : "EXISTING_BROWSER_SITE_UNSUPPORTED"
+            runtime.noteDiscoveryError?.(code)
+            return { ok: false, message: code,
+              lastDiscoveryError: runtime.lastDiscoveryError() }
+          }
           // No selectable models on any host while the chat map is
           // missing: refresh refuses precisely before login/discovery,
           // never a stale or catalogue-only list.
@@ -873,7 +1039,7 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
               return { ok: await runtime.closeConversation(profile, payload.conversationId, payload.agent || ""), message: runtime.reuseConnectedTab ? "Local conversation closed; the connected website tab stays open. Website history is not deleted" : "Only the local tab is closed; website history is not deleted" }
             }
             if (name !== "refresh-models") return { ok: false, message: "Unknown browser action" }
-            return { ok: true, models: modelRecords(await runtime.models(profile, undefined, { forceRefresh: true }), siteId, Date.now(), resolvedOptions.toolOptIns ?? [], binding?.accountId ?? null),
+            return { ok: true, models: modelRecords(await runtime.models(profile, undefined, { forceRefresh: true }), siteId, Date.now(), toolOptIns, existingBrowser ? null : binding?.accountId ?? null),
               lastDiscoveryError: null, message: "Live browser model list refreshed" }
           } catch (error) {
             return { ok: false, message: safeFailure(error),
@@ -885,12 +1051,23 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
         // that the website gives this plugin a Google OAuth client.
         methods: [{
           type: "oauth",
-          label: `${mappingRequired ? "Open website setup (chat map missing)" : runtime.arenaCandidate ? "Connect website (candidate driver, live proof pending)" : "Connect website"} · ${(site.id === "duckai" || site.id === "gemma") ? "Guest (no registration)" : "isolated browser"}${binding ? ` · ${binding.label}` : ""}`,
+          label: existingBrowser
+            ? "Connect website · existing browser tab"
+            : `${mappingRequired ? "Open website setup (chat map missing)" : runtime.arenaCandidate ? "Connect website (candidate driver, live proof pending)" : "Connect website"} · ${(site.id === "duckai" || site.id === "gemma") ? "Guest (no registration)" : "isolated browser"}${binding ? ` · ${binding.label}` : ""}`,
           // Manual sign-in (including the website's own Google
           // button where offered) happens in this account's
-          // isolated profile; nothing is automated or substituted.
+          // isolated profile, or in the existing browser tab in
+          // existing-browser mode; nothing is automated or
+          // substituted, and no cookie is read in that mode.
           authorize: () => runtime.authorize("browser", undefined, boundTarget)
-        }, {
+        }, existingBrowser ? {
+          // No cookie paste in existing-browser mode: the second
+          // entry is the same open-tab + discover flow, labelled so
+          // nobody pastes a cookie into it. No prompts are declared.
+          type: "oauth",
+          label: "Connect website · existing browser tab · no cookie paste",
+          authorize: () => runtime.authorize("browser", undefined, boundTarget)
+        } : {
           type: "oauth", label: `Paste own site cookies · empty local field${mappingRequired ? " · session first, chat map pending" : runtime.arenaCandidate ? " · candidate driver, live proof pending" : ""}${binding ? ` · ${binding.label}` : ""}`,
           // Inline paste (owner rule): a prompting host asks this
           // method's prompts one at a time and passes the answers to
@@ -922,14 +1099,41 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
             async fetch(input, init = {}) {
               const request = input instanceof Request ? input : null
               let url
+              const policyRefusal = () => Response.json({ error: {
+                code: "BROWSER_ONLY_POLICY",
+                message: "Only the local browser chat bridge is available. No remote API fallback.",
+                type: "browser_bridge_error",
+                dispatch_attempted: false, automatic_retry: false
+              } }, { status: 400 })
               try { url = new URL(typeof input === "string" || input instanceof URL ? input : input.url) }
-              catch { return Response.json({ error: { code: "BROWSER_ONLY_POLICY" } }, { status: 400 }) }
+              catch { return policyRefusal() }
               if (url.origin !== new URL(DUMMY_BASE).origin || url.pathname !== "/v1/chat/completions" || (init.method || request?.method || "GET").toUpperCase() !== "POST") {
-                return Response.json({ error: { code: "BROWSER_ONLY_POLICY", message: "Only the local browser chat bridge is available. No remote API fallback." } }, { status: 400 })
+                return policyRefusal()
+              }
+              const chatStartedAt = Date.now()
+              let enteredRuntime = false
+              let presentedModelId = null
+              let messageCount = 0
+              // Monitor metadata only, from an already-materialized
+              // string body: a login/mapping refusal precedes the
+              // real body read, but its event should still name the
+              // presented model. Parse failure changes nothing —
+              // precedence and the real read below are untouched,
+              // and only the sanitized model id/count can land.
+              if (typeof init.body === "string"
+                && init.body.length <= 2_097_152) {
+                try {
+                  const peek = JSON.parse(init.body)
+                  if (typeof peek?.model === "string")
+                    presentedModelId = peek.model
+                  if (Array.isArray(peek?.messages))
+                    messageCount = peek.messages.length
+                } catch { /* real parse below reports it precisely */ }
               }
               try {
                 const liveAuth = await getAuth()
-                const profile = boundProfileOf(liveAuth)
+                assertExistingUsable()
+                const profile = profileOfAuth(liveAuth)
                 // Mapping-required precedes login-required: signing
                 // in cannot repair a missing map/scope. A credential
                 // naming another account stays a login/identity
@@ -944,13 +1148,27 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
                 if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("INVALID_MESSAGES")
                 const headers = new Headers(init.headers ?? request?.headers)
                 const scope = conversationScope(headers, body)
+                // Magpie's gateway names models provider/model
+                // (duckai/ui2-…); the runtime catalogue keys are the
+                // bare scoped ids. Strip only this provider's exact
+                // prefix — a foreign prefix stays and fails closed
+                // downstream — and keep the presented form in the
+                // response. Bare ids pass through unchanged.
+                const presentedModel = body.model
+                presentedModelId = typeof body.model === "string"
+                  ? body.model : null
+                messageCount = Array.isArray(body.messages)
+                  ? body.messages.length : 0
+                const modelId = typeof body.model === "string"
+                    && body.model.startsWith(`${providerId}/`)
+                  ? body.model.slice(providerId.length + 1) : body.model
                 // Account-bound entry: verify the ui3 selection
                 // against this account's catalogue and translate to
                 // the runtime's ui2 base; the response still names
                 // the presented ui3 identity.
-                let dispatchBody = body
+                let dispatchBody = { ...body, model: modelId }
                 if (binding) {
-                  if (!parseAccountModelId(body.model))
+                  if (!parseAccountModelId(modelId))
                     throw new Error("BROWSER_ACCOUNT_IDENTITY_REQUIRED: select the account-scoped ui3 model ID listed for this account")
                   const findBase = (rows) => {
                     for (const row of rows?.values() ?? []) {
@@ -964,19 +1182,29 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
                           modality: scopeRow?.modality, provider: scopeRow?.provider,
                           value, name: row.fullName ?? row.name, kind: row.kind
                         })
-                        if (identity.id === body.model) return identity.baseModelId
+                        if (identity.id === modelId) return identity.baseModelId
                       } catch {}
                     }
                     return null
                   }
                   const base = findBase(runtime.cachedCatalogue?.(profile))
-                    ?? findBase(await runtime.models(profile, signal))
+                    ?? findBase(await runtime.models(profile, signal, { forceRefresh: true }))
                   if (!base) throw new Error("BROWSER_MODEL_UNAVAILABLE")
                   dispatchBody = { ...body, model: base }
                 }
+                enteredRuntime = true
                 const result = await runtime.chatTurn(profile, dispatchBody, signal, scope)
-                return responseFor(result.text, body.model, body.stream === true, result.conversationId, result.toolCall, result)
+                return responseFor(result.text, presentedModel, body.stream === true, result.conversationId, result.toolCall, result)
               } catch (error) {
+                // A chat refusal before the runtime is entered
+                // (login/mapping/invalid request/account identity)
+                // is still a chat event in the canonical timeline,
+                // recorded exactly once here; once chatTurn is
+                // entered the runtime records its own started and
+                // terminal particles and this must not duplicate.
+                if (!enteredRuntime)
+                  recordProviderChatRefusal(error, presentedModelId,
+                    messageCount, chatStartedAt)
                 const code = safeFailure(error)
                 // Surface only allowlisted diagnostic tags: the staged UI
                 // wait (ui.mjs) and the runtime stage (runtime.mjs). Raw
@@ -996,7 +1224,10 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
                 const stateDetail = typeof error?.stateDetail === "string"
                   && /^state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+$/.test(error.stateDetail)
                   ? error.stateDetail : null
-                const detail = [uiStage, browserStage ? `stage ${browserStage}` : null,
+                const boundDetail = typeof error?.boundDetail === "string"
+                  && /^[a-z-]+(?::[A-Za-z0-9_.-]+)?(?:>\d+)?$/.test(error.boundDetail)
+                  ? `bound ${error.boundDetail}` : null
+                const detail = [uiStage, boundDetail, browserStage ? `stage ${browserStage}` : null,
                   innerStage && innerStage !== browserStage ? `inner ${innerStage}` : null,
                   error?.challengeWaiting ? "challenge-waiting" : null,
                   layoutDetail, snifferDetail, stateDetail].filter(Boolean).join(" ")
@@ -1010,6 +1241,7 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
                 const guard = sanitizedGuardState(error)
                 const arena = sanitizedArenaRouting(error)
                 const refusal = sanitizedRefusalState(error)
+                const dispatch = sanitizedDispatchState(error)
                 return Response.json({ error: {
                   code,
                   message: `${code}${detail ? `: ${detail}` : ""}. Check the browser window and selector mapping; no automatic retry was sent.${siteGuidance(code, siteId, error) ? ` ${siteGuidance(code, siteId, error)}` : ""}`,
@@ -1023,7 +1255,12 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
                     ...(refusal.diagnosis
                       ? { diagnosis: refusal.diagnosis } : {}),
                     ...(refusal.quotaGate
-                      ? { quota_gate: refusal.quotaGate } : {}),
+                      ? { quota_gate: refusal.quotaGate } : {})
+                  } : {}),
+                  ...(dispatch ? {
+                    dispatch_attempted: dispatch.dispatchAttempted,
+                    automatic_retry: false
+                  } : refusal ? {
                     dispatch_attempted: refusal.dispatchAttempted,
                     automatic_retry: false
                   } : {}),
@@ -1047,11 +1284,16 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
       provider: {
         id: providerId,
         async models(_provider, { auth } = {}) {
-          const profile = boundProfileOf(auth)
+          try { assertExistingUsable() }
+          catch (error) {
+            runtime.noteDiscoveryError?.(error)
+            throw error
+          }
+          const profile = profileOfAuth(auth)
           // A presented credential for ANOTHER account is a login
           // failure first (identity binding); with no credential at
           // all, the mapping gate precedes login on unmapped sites.
-          if (binding && auth?.access && !profile) {
+          if (!existingBrowser && binding && auth?.access && !profile) {
             runtime.noteDiscoveryError?.("BROWSER_LOGIN_REQUIRED")
             throw new Error("BROWSER_LOGIN_REQUIRED")
           }
@@ -1070,7 +1312,7 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
           // failure is a coded throw recorded as lastDiscoveryError,
           // never a silent empty list that hosts render as "site
           // offers no models".
-          return modelRecords(await runtime.models(profile), siteId, Date.now(), resolvedOptions.toolOptIns ?? [], binding?.accountId ?? null)
+          return modelRecords(await runtime.models(profile), siteId, Date.now(), toolOptIns, existingBrowser ? null : binding?.accountId ?? null)
         }
       },
     }

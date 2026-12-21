@@ -27,7 +27,8 @@ export function validConversationKey(value) {
 }
 export function conversationScope(headers, body = {}) {
   const supplied = [headers.get(CONVERSATION_HEADER), headers.get(LEGACY_CONVERSATION_HEADER),
-    headers.get("x-opencode-session"), body.conversation_id]
+    headers.get("x-opencode-session"), headers.get("x-opencode-session-id"),
+    body.conversation_id]
     .filter((value) => value !== undefined && value !== null)
   const agents = [headers.get(AGENT_HEADER), headers.get(LEGACY_AGENT_HEADER)]
     .filter((value) => value !== undefined && value !== null)

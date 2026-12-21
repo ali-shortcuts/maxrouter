@@ -1,0 +1,333 @@
+// Chromium fixture for extension/content.js bounded ops. Fixture
+// evidence only: no real site, sign-in, or live claim.
+import { chromium } from "playwright-core";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+
+const contentJs = await readFile(
+  new URL("../../extension/content.js", import.meta.url), "utf8");
+const browser = await chromium.launch();
+
+const STUB = `<script>
+  window.__listener = null;
+  window.chrome = { runtime: { onMessage: { addListener: (fn) => { window.__listener = fn; } } } };
+  window.__op = (msg) => new Promise((resolve) => {
+    const keep = window.__listener(msg, {}, resolve);
+    if (!keep) resolve({ ok: false, error: "NO_ASYNC" });
+  });
+</script>`;
+
+async function pageFor(origin, html) {
+  const page = await browser.newPage();
+  await page.route(origin + "/**", (route) =>
+    route.fulfill({ contentType: "text/html", body: STUB + html }));
+  await page.goto(origin + "/");
+  await page.addScriptTag({ content: contentJs });
+  return page;
+}
+const op = (page, msg) => page.evaluate((m) => window.__op(m), msg);
+let failures = 0;
+function check(name, cond, extra = "") {
+  if (!cond) console.log("FAIL", name, extra);
+  if (!cond) failures++;
+}
+
+test("content ops: four sites discover/chat/follow-up, fail-closed gates", async () => {
+try {
+// ---------- Duck ----------
+{
+  const page = await pageFor("https://duck.ai", `
+  <body>
+    <button data-testid="model-picker-button" aria-expanded="false">GPT-5 mini</button>
+    <div id="menu" style="display:none">
+      <button role="menuitemradio" data-testid="gpt-5-mini" aria-checked="true">GPT-5 mini</button>
+      <button role="menuitemradio" data-testid="claude-haiku">Claude Haiku</button>
+      <button role="menuitemradio" data-testid="locked-one" disabled>Locked One</button>
+    </div>
+    <div id="answers"></div>
+    <form><textarea name="user-prompt"></textarea><span id="sendSlot"></span></form>
+    <script>
+      const menu = document.getElementById('menu');
+      const trigger = document.querySelector('[data-testid=model-picker-button]');
+      trigger.onclick = () => { const open = menu.style.display !== 'none';
+        menu.style.display = open ? 'none' : 'block';
+        trigger.setAttribute('aria-expanded', String(!open)); };
+      menu.querySelectorAll('button').forEach(b => b.onclick = () => {
+        trigger.textContent = b.textContent;
+        menu.querySelectorAll('button').forEach(x => x.setAttribute('aria-checked','false'));
+        b.setAttribute('aria-checked','true');
+        menu.style.display = 'none'; trigger.setAttribute('aria-expanded','false'); });
+      const ta = document.querySelector('textarea');
+      ta.addEventListener('input', () => {
+        document.getElementById('sendSlot').innerHTML =
+          ta.value ? '<button type="button" aria-label="Ask">Ask</button>' : '';
+        const send = document.querySelector('button[aria-label=Ask]');
+        if (send) send.onclick = () => {
+          const prompt = ta.value; ta.value = '';
+          document.getElementById('sendSlot').innerHTML =
+            '<button aria-label="Stop generating">Stop</button>';
+          setTimeout(() => {
+            document.getElementById('sendSlot').innerHTML = '';
+            document.getElementById('answers').innerHTML +=
+              '<div><h3 data-response-heading="active">Duck.ai said</h3><div><div class="space-y-4 whitespace-normal"><p>Answer to: ' + prompt + '</p></div></div></div>';
+          }, 400);
+        };
+      });
+    </script>
+  </body>`);
+  const discover = await op(page, { type: "maxrouter-op", op: "discover-models", siteId: "duckai", timeoutMs: 10000 });
+  check("duck discover", discover.ok && discover.models.length === 2
+    && discover.models[1].value === "claude-haiku", JSON.stringify(discover));
+  const chat = await op(page, { type: "maxrouter-op", op: "chat-turn", siteId: "duckai",
+    model: { label: "Claude Haiku", value: "claude-haiku" }, prompt: "hello duck", timeoutMs: 15000 });
+  check("duck chat", chat.ok && chat.dispatched === true
+    && chat.text.includes("Answer to: hello duck"), JSON.stringify(chat));
+  const triggerText = await page.evaluate(() =>
+    document.querySelector('[data-testid=model-picker-button]').textContent);
+  check("duck model selected", triggerText === "Claude Haiku", triggerText);
+  await page.close();
+}
+
+// ---------- Gemma ----------
+{
+  const page = await pageFor("https://gemmaai.online", `
+  <body>
+    <div id="answers"></div>
+    <form>
+      <button type="button" aria-haspopup="menu" aria-expanded="false">Gemma 4 26B</button>
+      <div id="menu" style="display:none">
+        <div role="menuitem">Gemma 4 26B</div>
+        <div role="menuitem">GPT-5.4 Mini <span>UPGRADE</span></div>
+        <div role="menuitem">Llama Free</div>
+      </div>
+      <textarea placeholder="Ask Gemma AI"></textarea>
+      <button type="submit" aria-label="Send message" disabled>Send</button>
+    </form>
+    <script>
+      const menu = document.getElementById('menu');
+      const trigger = document.querySelector('button[aria-haspopup=menu]');
+      trigger.onclick = () => { const open = menu.style.display !== 'none';
+        menu.style.display = open ? 'none' : 'block';
+        trigger.setAttribute('aria-expanded', String(!open)); };
+      menu.querySelectorAll('[role=menuitem]').forEach(item => item.onclick = () => {
+        trigger.textContent = item.childNodes[0].textContent.trim();
+        menu.style.display = 'none'; trigger.setAttribute('aria-expanded','false'); });
+      const ta = document.querySelector('textarea');
+      const send = document.querySelector('button[aria-label="Send message"]');
+      ta.addEventListener('input', () => { send.disabled = !ta.value; });
+      send.onclick = (e) => { e.preventDefault();
+        const prompt = ta.value; ta.value = ''; send.disabled = true;
+        const stop = document.createElement('button');
+        stop.setAttribute('aria-label', 'Stop generating'); stop.textContent = 'Stop';
+        document.body.appendChild(stop);
+        setTimeout(() => { stop.remove();
+          document.getElementById('answers').innerHTML =
+            '<div class="chat-markdown bg-transparent text-foreground">Gemma reply: ' + prompt + '</div>';
+        }, 400);
+      };
+    </script>
+  </body>`);
+  const discover = await op(page, { type: "maxrouter-op", op: "discover-models", siteId: "gemma", timeoutMs: 10000 });
+  check("gemma discover excludes upgrade", discover.ok
+    && discover.models.map(m => m.label).join("|") === "Gemma 4 26B|Llama Free",
+    JSON.stringify(discover));
+  const chat = await op(page, { type: "maxrouter-op", op: "chat-turn", siteId: "gemma",
+    model: { label: "Llama Free", value: "Llama Free" }, prompt: "hi gemma", timeoutMs: 15000 });
+  check("gemma chat", chat.ok && chat.text.includes("Gemma reply: hi gemma"),
+    JSON.stringify(chat));
+  await page.close();
+}
+
+// ---------- Arena ----------
+{
+  const page = await pageFor("https://arena.ai", `
+  <body>
+    <button role="combobox" aria-label="Mode">Agent</button>
+    <div id="modeList" style="display:none" role="listbox">
+      <div role="option">Chat Direct chat</div>
+      <div role="option">Agent Agentic</div>
+    </div>
+    <button aria-label="Modality: Image">Modality</button>
+    <div id="modDialog" style="display:none" role="dialog" aria-label="Modality">
+      <button>Text Chat with models</button>
+      <button>Image Generate</button>
+    </div>
+    <button aria-label="Model">Model</button>
+    <div id="picker" style="display:none" role="dialog" aria-label="Mention a model">
+      <input role="combobox" aria-label="Search models">
+      <div role="option" aria-selected="false">Max Router</div>
+      <div role="option" aria-selected="false">claude-sonnet-4.5</div>
+      <div role="option" aria-disabled="true">disabled-model</div>
+    </div>
+    <div id="answers" style="display:flex;flex-direction:column-reverse"></div>
+    <div id="composerSlot">
+      <textarea aria-label="Ask anything…"></textarea>
+    </div>
+    <script>
+      const $ = (s) => document.querySelector(s);
+      const mode = $('button[role=combobox]');
+      mode.onclick = () => { $('#modeList').style.display = 'block'; };
+      $('#modeList').querySelectorAll('[role=option]').forEach(o => o.onclick = () => {
+        mode.textContent = o.textContent.split(' ')[0];
+        $('#modeList').style.display = 'none'; });
+      const modality = $('button[aria-label^="Modality:"]');
+      modality.onclick = () => { $('#modDialog').style.display = 'block'; };
+      $('#modDialog').querySelectorAll('button').forEach(b => b.onclick = () => {
+        modality.setAttribute('aria-label', 'Modality: ' + b.textContent.split(' ')[0]);
+        $('#modDialog').style.display = 'none'; });
+      const picker = $('#picker');
+      $('button[aria-label=Model]').onclick = () => { picker.style.display = 'block'; };
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { picker.style.display = 'none';
+          $('#modDialog').style.display = 'none'; $('#modeList').style.display = 'none'; } });
+      picker.querySelectorAll('[role=option]').forEach(o => o.onclick = () => {
+        picker.querySelectorAll('[role=option]').forEach(x => x.setAttribute('aria-selected','false'));
+        o.setAttribute('aria-selected','true');
+        picker.style.display = 'none';
+        window.__selected = o.textContent; });
+      const slot = $('#composerSlot');
+      function wireComposer() {
+        const ta = slot.querySelector('textarea');
+        ta.addEventListener('input', () => {
+          let send = slot.querySelector('button[aria-label="Send message"]');
+          if (ta.value && !send) {
+            send = document.createElement('button');
+            send.setAttribute('aria-label', 'Send message'); send.textContent = 'Send';
+            slot.appendChild(send);
+            send.onclick = () => {
+              const prompt = ta.value;
+              slot.innerHTML = '<span>Generating...</span><button aria-label="Stop">Stop</button>';
+              setTimeout(() => {
+                const wrap = document.createElement('div');
+                wrap.innerHTML = '<div>' + (window.__selected || 'model') + '</div>'
+                  + '<p>Arena answer: ' + prompt + '</p>'
+                  + '<div><button aria-label="Like">Like</button>'
+                  + '<button aria-label="Dislike">Dislike</button>'
+                  + '<button aria-label="Copy">Copy</button></div>';
+                $('#answers').appendChild(wrap);
+                slot.innerHTML = '<textarea aria-label="Ask followup…"></textarea>';
+                wireComposer();
+              }, 500);
+            };
+          }
+          if (!ta.value && send) send.remove();
+        });
+      }
+      wireComposer();
+    </script>
+  </body>`);
+  const discover = await op(page, { type: "maxrouter-op", op: "discover-models", siteId: "arena", timeoutMs: 15000 });
+  check("arena discover (mode/modality fixed, exact labels)", discover.ok
+    && discover.models.map(m => m.label).join("|") === "Max Router|claude-sonnet-4.5",
+    JSON.stringify(discover));
+  const chat = await op(page, { type: "maxrouter-op", op: "chat-turn", siteId: "arena",
+    model: { label: "Max Router", value: "Max Router" }, prompt: "hello arena", timeoutMs: 20000 });
+  check("arena chat", chat.ok && chat.text === "Arena answer: hello arena",
+    JSON.stringify(chat));
+  await page.close();
+}
+
+// ---------- DeepSeek ----------
+{
+  const page = await pageFor("https://chat.deepseek.com", `
+  <body>
+    <div id="answers"></div>
+    <div id="composerWrap" style="position:relative;width:700px;margin:200px auto">
+      <textarea placeholder="Message DeepSeek" style="width:680px;height:60px"></textarea>
+      <div>
+        <button id="deepThink" style="color:rgb(30,30,30);background:rgb(240,240,240)">DeepThink</button>
+        <button id="search" style="color:rgb(20,90,220);background:rgb(220,235,255)">Search</button>
+        <button id="attach" style="width:32px;height:32px;margin-left:420px"></button>
+        <button id="send" style="width:32px;height:32px"></button>
+      </div>
+    </div>
+    <script>
+      const blue = 'color:rgb(20,90,220);background:rgb(220,235,255)';
+      const neutral = 'color:rgb(30,30,30);background:rgb(240,240,240)';
+      for (const id of ['deepThink','search']) {
+        const el = document.getElementById(id);
+        el.onclick = () => { el.style.cssText =
+          el.style.color.includes('220') || el.style.color === 'rgb(20, 90, 220)' ? neutral : blue; };
+      }
+      const ta = document.querySelector('textarea');
+      document.getElementById('send').onclick = () => {
+        const prompt = ta.value; if (!prompt) return;
+        ta.value = '';
+        setTimeout(() => {
+          const wrap = document.createElement('div');
+          const body = 'DeepSeek answer: ' + prompt;
+          wrap.innerHTML = '<div>' + body + '</div><div>' + body + '</div>'
+            + '<button>Read aloud</button><button>Usage cost 0</button>';
+          document.getElementById('answers').appendChild(wrap);
+        }, 400);
+      };
+    </script>
+  </body>`);
+  const discover = await op(page, { type: "maxrouter-op", op: "discover-models", siteId: "deepseek", timeoutMs: 10000 });
+  check("deepseek discover four modes", discover.ok && discover.models.length === 4
+    && discover.models[0].label === "DeepSeek Chat (Search on)"
+    && discover.models[3].label === "DeepSeek Chat (Search off)",
+    JSON.stringify(discover));
+  // current: Search on, DeepThink off -> select DeepThink only (search off, deepthink on)
+  const chat = await op(page, { type: "maxrouter-op", op: "chat-turn", siteId: "deepseek",
+    model: { label: "DeepSeek Chat (DeepThink)", value: "deepseek-chat:search-off+deepthink-on" },
+    prompt: "hi deepseek", timeoutMs: 15000 });
+  check("deepseek chat deduped", chat.ok && chat.text === "DeepSeek answer: hi deepseek",
+    JSON.stringify(chat));
+  const states = await page.evaluate(() => [
+    document.getElementById('deepThink').style.color,
+    document.getElementById('search').style.color]);
+  check("deepseek toggles landed", states[0].includes('220') && !states[1].includes('220'),
+    states.join(" / "));
+  await page.close();
+}
+
+// ---------- fail-closed: challenge + login + uncertain ----------
+{
+  const page = await pageFor("https://duck.ai",
+    `<body><h1>Just a moment...</h1><p>Checking your browser</p></body>`);
+  const res = await op(page, { type: "maxrouter-op", op: "chat-turn", siteId: "duckai",
+    model: { label: "X", value: "x" }, prompt: "hi", timeoutMs: 5000 });
+  check("challenge fail closed", !res.ok && res.error === "BROWSER_CAPTCHA_REQUIRED"
+    && res.dispatched === false, JSON.stringify(res));
+  await page.close();
+}
+{
+  const page = await pageFor("https://chat.deepseek.com",
+    `<body><input type="password"><button>Log in</button>
+     <button>Log in with Google</button></body>`);
+  const res = await op(page, { type: "maxrouter-op", op: "discover-models", siteId: "deepseek", timeoutMs: 5000 });
+  check("deepseek login wall", !res.ok && res.error === "BROWSER_LOGIN_REQUIRED"
+    && res.dispatched === false, JSON.stringify(res));
+  await page.close();
+}
+{
+  // Send click happens but no reply ever: uncertain, dispatched, once.
+  const page = await pageFor("https://duck.ai", `
+  <body>
+    <button data-testid="model-picker-button">M</button>
+    <form><textarea name="user-prompt"></textarea><span id="s"></span></form>
+    <script>
+      window.__clicks = 0;
+      const ta = document.querySelector('textarea');
+      ta.addEventListener('input', () => {
+        document.getElementById('s').innerHTML =
+          ta.value ? '<button type="button" aria-label="Send">Send</button>' : '';
+        const send = document.querySelector('button[aria-label=Send]');
+        if (send) send.onclick = () => { window.__clicks++; ta.value = ''; };
+      });
+    </script>
+  </body>`);
+  const res = await op(page, { type: "maxrouter-op", op: "chat-turn", siteId: "duckai",
+    model: { label: "M", value: "m" }, prompt: "hi", timeoutMs: 3000 });
+  const clicks = await page.evaluate(() => window.__clicks);
+  check("uncertain no resend", !res.ok && res.error === "BROWSER_TURN_UNCERTAIN"
+    && res.dispatched === true && clicks === 1,
+    JSON.stringify(res) + " clicks=" + clicks);
+  await page.close();
+}
+
+assert.equal(failures, 0);
+} finally { await browser.close(); }
+});

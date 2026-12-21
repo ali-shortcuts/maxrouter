@@ -25,8 +25,16 @@ async function withRoot(check) {
 function fakeContext(siteId, status = 200) {
   const target = siteById(siteId)
   const page = { url: () => target.url, goto: async () => ({ status: () => status }),
+    bringToFront: async () => { page.front = (page.front || 0) + 1 },
     locator: () => ({ filter: () => ({ count: async () => 0 }) }) }
-  return { pages: () => [page], close: async () => {}, once: () => {}, off: () => {},
+  const pages = [page]
+  return { pages: () => pages, newPage: async () => {
+      const helper = { url: () => helper.target || "about:blank",
+        goto: async (url) => { helper.target = url; return { status: () => 200 } },
+        bringToFront: async () => {}, close: async () => { helper.closed = true },
+        once: () => {}, off: () => {} }
+      pages.push(helper); return helper
+    }, close: async () => {}, once: () => {}, off: () => {},
     setDefaultTimeout: () => {}, on: () => {} }
 }
 
@@ -35,7 +43,8 @@ test("403 navigation keeps setup flow and window open instead of tearing down", 
     const runtime = new BrowserRuntime("arena")
     runtime.context = async () => fakeContext("arena", 403)
     const flow = await runtime.authorize("browser")
-    expect(flow.url).toContain("127.0.0.1")
+    expect(flow.url).toBe("")
+    expect(flow.instructions).toContain("ONE MaxRouter window with TWO tabs")
     expect(flow.instructions).toContain("BROWSER_ACCESS_DENIED")
     for (const helper of runtime.helpers) helper.cancel()
     await expect(flow.callback()).rejects.toThrow("BROWSER_SIGN_IN_CANCELLED")
@@ -54,7 +63,8 @@ test("unconfigured launch falls back chrome to msedge when Chrome missing", asyn
     }
     const flow = await runtime.authorize("browser")
     expect(channels).toEqual(["chrome", "msedge"])
-    expect(flow.url).toContain("127.0.0.1")
+    expect(flow.url).toBe("")
+    expect(flow.instructions).toContain("ONE MaxRouter window with TWO tabs")
     for (const helper of runtime.helpers) helper.cancel()
     await flow.callback().catch(() => {})
     await runtime.dispose()

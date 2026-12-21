@@ -13,6 +13,7 @@ import {
   bugMonitorSummary,
   classifyBugError,
   exportBugMonitor,
+  recordBugEvent,
   recordBugOperation,
   sanitizeBugEvent
 } from "../../src/browser/bug-monitor.mjs"
@@ -62,7 +63,7 @@ test("bug event schema is exact, timed, identified and deeply redacted", () => {
   expect(event).toMatchObject({
     schemaVersion: 1,
     timestamp: "2026-12-20T12:00:00.000Z",
-    version: "0.3",
+    version: "0.4",
     site: "arena",
     operation: "arena-section",
     stage: "section-switch",
@@ -109,7 +110,7 @@ test("redaction fuzz: arbitrary secret-shaped strings never survive allowlisted 
     })
     const text = JSON.stringify(event)
     for (const fragment of fragments) expect(text).not.toContain(fragment)
-    expect(event.version).toBe("0.3")
+    expect(event.version).toBe("0.4")
     expect(event.site).toBe("unknown")
   }
 })
@@ -142,14 +143,14 @@ test("JSONL append is bounded, concurrent-safe, private and summary/export agree
     expect(lines.length).toBeGreaterThan(BUG_MONITOR_MAX_ENTRIES - 100)
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(BUG_MONITOR_MAX_BYTES)
     expect(text).not.toContain(SECRET)
-    expect(lines.every((line) => JSON.parse(line).version === "0.3")).toBe(true)
+    expect(lines.every((line) => JSON.parse(line).version === "0.4")).toBe(true)
     if (process.platform !== "win32") {
       expect((await stat(paths.events)).mode & 0o777).toBe(0o600)
       expect((await stat(join(root, "diagnostics"))).mode & 0o777).toBe(0o700)
     }
     const summary = await bugMonitorSummary({ root })
     expect(summary).toMatchObject({
-      schemaVersion: 1, version: "0.3",
+      schemaVersion: 1, version: "0.4",
       paths: { events: "diagnostics/maxrouter-bugs.jsonl",
         summary: "diagnostics/maxrouter-bugs-summary.json" },
       totals: { events: lines.length }
@@ -211,8 +212,13 @@ test("recordBugOperation times success/failure and never replaces the operation 
   const failure = new Error("BROWSER_TURN_UNCERTAIN: secret")
   await expect(recordBugOperation(record, { site: "duckai", operation: "chat", stage: "send-and-wait", model: { id: "ui2-duckai-guest-0123456789abcdef" } }, async () => { throw failure }))
     .rejects.toBe(failure)
-  expect(events.map((event) => event.outcome)).toEqual(["succeeded", "uncertain"])
-  expect(events[1].retry.safety).toBe("unsafe")
+  // Particle timeline: each operation emits started + terminal,
+  // linked by one flowKey.
+  expect(events.map((event) => event.outcome)).toEqual(
+    ["started", "succeeded", "started", "uncertain"])
+  expect(events[1].detail.flowKey).toBe(events[0].detail.flowKey)
+  expect(events[3].detail.flowKey).toBe(events[2].detail.flowKey)
+  expect(events[3].retry.safety).toBe("unsafe")
   expect(JSON.stringify(events)).not.toContain(SECRET)
 })
 
@@ -244,7 +250,7 @@ test("runtime integration records connect/discovery/chat/tool/Arena boundaries v
   expect(events.filter((event) => event.stage === "chat-routing")).toHaveLength(1)
   expect(events.map((event) => event.operation)).toContain("tool-loop")
   expect(events.map((event) => event.operation)).toContain("arena-section")
-  expect(events.every((event) => event.version === "0.3" && Number.isInteger(event.durationMs))).toBe(true)
+  expect(events.every((event) => event.version === "0.4" && Number.isInteger(event.durationMs))).toBe(true)
   expect(JSON.stringify(events)).not.toContain(SECRET)
 })
 
@@ -296,7 +302,42 @@ test("multi-process appends serialize through the lock without losing the bound"
 test("export with no prior events creates an empty summary; disabled env records nothing", async () => {
   await withRoot(async (root) => {
     const exported = await exportBugMonitor({ root })
-    expect(exported.summary.totals).toEqual({ events: 0, failures: 0, successes: 0 })
+    expect(exported.summary.totals).toEqual({ events: 0, failures: 0, successes: 0, evictedBeforeWindow: 0 })
     expect(await readFile(exported.eventsPath, "utf8")).toBe("")
+  })
+})
+
+test("hot-path record drops promptly under a held lock instead of stalling the operation", async () => {
+  await withRoot(async (root) => {
+    const previous = process.env.MAXROUTER_BUG_MONITOR
+    delete process.env.MAXROUTER_BUG_MONITOR
+    try {
+      const paths = bugMonitorPaths({ root })
+      await mkdir(join(root, "diagnostics"), { recursive: true })
+      // Another process holds the diagnostics lock (fresh mtime, so
+      // the stale breaker must not take it).
+      const lockPath = join(root, "diagnostics", ".maxrouter-bugs.lock")
+      await writeFile(lockPath, "held-by-other-process\n", { mode: 0o600 })
+      const started = Date.now()
+      await expect(recordBugEvent({
+        site: "gemma", operation: "connect", stage: "connect-browser",
+        outcome: "started"
+      }, { root })).rejects.toThrow("BROWSER_BUG_MONITOR_UNSAFE")
+      // Bounded well under the old 5s-per-record stall: several
+      // awaited records per operation stacked past test/host
+      // timeouts whenever processes recorded in parallel.
+      expect(Date.now() - started).toBeLessThan(2_000)
+      // Once the lock frees, recording works again.
+      await rm(lockPath, { force: true })
+      const recorded = await recordBugEvent({
+        site: "gemma", operation: "connect", stage: "connect-browser",
+        outcome: "started"
+      }, { root })
+      expect(recorded.path).toBe(paths.events)
+      expect((await bugMonitorSummary({ root })).totals.events).toBe(1)
+    } finally {
+      if (previous === undefined) delete process.env.MAXROUTER_BUG_MONITOR
+      else process.env.MAXROUTER_BUG_MONITOR = previous
+    }
   })
 })

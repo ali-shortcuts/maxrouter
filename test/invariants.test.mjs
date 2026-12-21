@@ -33,11 +33,15 @@ test("browser transport cannot call remote APIs or extract session secrets", () 
   expect(navigation).toContain('page.on("response", onResponse)')
   for (const banned of [/\.headers\s*\(/, /\.text\s*\(/, /\.body\s*\(/, /\.allHeaders\s*\(/, /\.headerValue\s*\(/])
     expect(banned.test(navigation)).toBe(false)
-  expect(runtime).toContain("launchPersistentContext")
+  // Production launch: installed Chrome/Edge as an ordinary visible
+  // process on the isolated profile + loopback CDP attach. Never the
+  // everyday profile, never a non-loopback endpoint.
+  expect(runtime).toContain("connectOverCDP")
+  expect(runtime).toContain("--remote-debugging-address=127.0.0.1")
   expect(runtime).toContain("headless: false")
 })
 test("no stealth, CAPTCHA solver, downloads, token tracing or automatic provider fallback", () => {
-  for (const banned of ["ignoreHTTPSErrors: true", "--disable-web-security", "--no-sandbox", "tracing.start", "recordHar", "solveCaptcha", "stealth", "api.openai.com", "openrouter.ai", "api.infinall.ai"]) expect(runtime).not.toContain(banned)
+  for (const banned of ["ignoreHTTPSErrors: true", "--disable-web-security", "--no-sandbox", "--enable-automation", "--remote-debugging-pipe", "AutomationControlled", "tracing.start", "recordHar", "solveCaptcha", "stealth", "api.openai.com", "openrouter.ai", "api.infinall.ai"]) expect(runtime).not.toContain(banned)
   expect(runtime).toContain("acceptDownloads: false")
   expect(read("src/browser/provider.mjs")).toContain("maxRetries: 0")
 })

@@ -122,9 +122,9 @@ const json = (v) => {
 // contract, through the shared strict capability/identity projection
 // in index.mjs (projectModelRecords): scoped ui2- ids only for the
 // eight and only with a recomputing scope, legacy migrated once with
-// verifiable scope, capability-honest name suffix, tools only on
-// validated L4+ tested flags or a live exact-identity owner opt-in
-// (labelled untested). OpenCode itself remains the executor of
+// verifiable scope, exact site-label name (hash in id only;
+// capability state structured), tools only on validated L4+ tested
+// flags or a live exact-identity owner opt-in. OpenCode remains executor of
 // every local tool.
 export function modelsFrom(list, providerID, now = Date.now(), expectedAccountId = null) {
   return projectModelRecords(list, providerID, now, expectedAccountId).map((entry) => ({
@@ -132,8 +132,15 @@ export function modelsFrom(list, providerID, now = Date.now(), expectedAccountId
     modelID: entry.id,
     providerID,
     name: entry.name,
+    // Every spelling a host/gateway reads carries the same validated
+    // boolean explicitly: flat tool_call, capabilities.tools and
+    // capabilities.toolcall (Magpie's gateway defaults a missing
+    // toolcall to true). True only on validated L4+ flags or a live
+    // labelled owner opt-in, via the shared projection above.
+    tool_call: entry.tool_call === true,
     capabilities: {
       tools: entry.tool_call === true,
+      toolcall: entry.tool_call === true,
       input: ["text"],
       output: ["text"]
     },

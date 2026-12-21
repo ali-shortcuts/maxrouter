@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test"
-import { classifyClearanceState, waitForHumanClearance,
+import { classifyClearanceState, waitForHumanClearance, probeClearanceState,
   clearanceInstructions } from "../../src/browser/human-clearance.mjs"
 import { navigateSite, recordedNavigationFailure,
   clearRecordedNavigationFailure } from "../../src/browser/navigation.mjs"
@@ -86,4 +86,14 @@ test("instructions name the human click and no plugin solving", () => {
   expect(text).toContain("never clicks, solves, reloads or retries")
   expect(text).toContain("Continue with Google")
   expect(text).toContain("Nothing was dispatched")
+})
+
+test("interstitial probe never evaluates in the challenge page", async () => {
+  let evaluates = 0
+  const page = { url: () => "https://arena.ai/",
+    title: async () => "Just a moment...",
+    evaluate: async () => { evaluates += 1; return false } }
+  const result = await probeClearanceState(page, siteById("arena"))
+  expect(result.state).toBe("challenge")
+  expect(evaluates).toBe(0)
 })

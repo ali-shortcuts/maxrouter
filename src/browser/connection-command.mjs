@@ -64,7 +64,7 @@ export async function runConnection(siteId, mode, {
     // the CLI must use the same path names: Path 1, Path 2, Browser.
     log(`Path: ${mode === "google" ? "Path 1 — Continue with Google (manual)" : mode === "cookies" ? "Path 2 — Paste own-site cookies" : "Browser / guest"}${bound ? ` · account ${boundLabel}` : ""}`)
     log(flow.instructions)
-    log(`Open this short-lived local confirmation page: ${flow.url}`)
+    log(flow.url ? `Open this short-lived local confirmation page: ${flow.url}` : "One MaxRouter window is open: website tab for verification/sign-in, MaxRouter Confirm tab in the same window to confirm.")
     const result = await flow.callback()
     connectedProfile = result.access
     if (bound) {

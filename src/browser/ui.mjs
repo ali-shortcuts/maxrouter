@@ -1321,13 +1321,13 @@ export async function inspectTurnState(page, selectors, site = null) {
     return { ...common, answers: count, lastAnswer, done }
   } catch { return null }
 }
-export async function assertReady(page, site, selectors, { signal } = {}) {
+export async function assertReady(page, site, selectors, { signal, settleMs } = {}) {
   signal?.throwIfAborted()
   assertNavigationAllowed(page)
   assertSite(page, site)
   requireChatMapping(selectors)
   if (await hasVisibleChallenge(page)) throw captchaError("pre-submit")
-  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true, nearSelector: selectors.send, requireNear: true })
+  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal, editable: true, nearSelector: selectors.send, requireNear: true, ...(settleMs === undefined ? {} : { settleMs }) })
   if (!await input.isEditable()) throw loginRequiredError(null, "composer is not editable")
   // Send visibility is deliberately NOT readiness either: narrow layouts
   // reveal Send/Ask only after the composer is non-empty, so requiring it
@@ -2351,7 +2351,18 @@ async function openModelPicker(page, selectors, signal) {
   }
 }
 export async function discoverModels(page, site, selectors, options = {}) {
-  await assertReady(page, site, selectors, { signal: options.signal })
+  // First-Confirm readiness (Duck.ai, v0.4): confirmation reaches
+  // discovery through here, often while the guest page is still
+  // hydrating. The readiness gate must wait as boundedly as
+  // discoverUIModels' own composer wait (15 s), or the first
+  // Confirm dies at the 2 s default settle bound and only a second
+  // Confirm succeeds. Waiting is not succeeding: a composer that
+  // never becomes usable, a challenge, or an empty/ambiguous
+  // catalogue still fails closed below, so Confirm can only settle
+  // once the page is truly ready and models were discovered.
+  await assertReady(page, site, selectors, {
+    signal: options.signal, settleMs: options.settleMs ?? 15_000
+  })
   return discoverUIModels(page, site, selectors, options)
 }
 const composerSnapshot = async (input) => {
@@ -3220,12 +3231,23 @@ export async function assertAnswerHistory(page, selectors, hashes, { additional 
 //   2 aria-label "Ask" / "Send message" / "Submit" / "Send prompt"
 //   3 submit-typed control of the composer's own form
 //   4 submit-typed control near the composer
-// Exactly one usable candidate in the best tier wins (enabled
-// preferred; a lone disabled candidate is returned so the caller
-// fails precise BROWSER_SEND_DISABLED; clear area dominance wins
-// among duplicates). Equally usable duplicates fail closed ambiguous
-// after the settle window, with the sniffer snapshot attached by the
-// runtime. Never a guessed click.
+// Exactly one usable candidate in the best tier wins (clear area
+// dominance wins among duplicates). Enabled candidates in the
+// reviewed tiers 0-3 outrank a disabled better-tier candidate: a
+// disabled map-labelled "Send" clone must not shadow the enabled
+// drift-labelled "Ask" beside the same composer (that shape filled
+// the composer, waited on the dead control and failed
+// BROWSER_SEND_DISABLED with a working Send on screen). With no
+// enabled reviewed candidate, the best-tier disabled candidate is
+// returned so the caller observes enablement and fails precise
+// BROWSER_SEND_DISABLED, never clicking disabled. A candidate below
+// the fold is still click-scrollable (the usableVisible rule for a
+// lone composer): viewport-intersecting candidates win first so a
+// parked off-viewport clone never competes, but when none intersect
+// the near-composer candidate resolves by full rect area instead of
+// reading as missing. Equally usable duplicates fail closed
+// ambiguous after the settle window, with the sniffer snapshot
+// attached by the runtime. Never a guessed click.
 export async function resolveSendControl(page, selectors, { settleMs = 5000, signal } = {}) {
   const deadline = Date.now() + settleMs
   let ambiguous = false
@@ -3282,7 +3304,8 @@ export async function resolveSendControl(page, selectors, { settleMs = 5000, sig
         found.push({
           index, tier,
           disabled: node.matches(":disabled") || node.getAttribute("aria-disabled") === "true",
-          area: ix * iy
+          area: ix * iy,
+          fullArea: rect.width * rect.height
         })
       })
       return found
@@ -3292,12 +3315,23 @@ export async function resolveSendControl(page, selectors, { settleMs = 5000, sig
       excludeSelectors: [selectors?.modelTrigger, selectors?.newChat, selectors?.busy].filter(Boolean),
       token
     }), Math.max(0, deadline - Date.now()), [])
-    const usable = candidates.filter((candidate) => candidate.area > 0)
+    const intersecting = candidates.filter((candidate) => candidate.area > 0)
+    // Below-fold fallback only when nothing intersects the viewport:
+    // dominance is then by full rect area, and the click scrolls the
+    // winner into view. Mock candidates without fullArea keep the
+    // intersecting-only contract.
+    const usable = intersecting.length ? intersecting
+      : candidates.filter((candidate) => candidate.fullArea > 0)
+        .map((candidate) => ({ ...candidate, area: candidate.fullArea }))
     if (usable.length) {
-      const bestTier = Math.min(...usable.map((candidate) => candidate.tier))
-      const tiered = usable.filter((candidate) => candidate.tier === bestTier)
-      const enabled = tiered.filter((candidate) => !candidate.disabled)
-      const pool = enabled.length ? enabled : tiered
+      // Enabled reviewed tiers (0-3) first; tier 4 (submit-typed
+      // near the composer, not its form) never jumps a disabled
+      // reviewed control that may still be debouncing to enabled.
+      const enabledReviewed = usable.filter(
+        (candidate) => !candidate.disabled && candidate.tier <= 3)
+      const ranked = enabledReviewed.length ? enabledReviewed : usable
+      const bestTier = Math.min(...ranked.map((candidate) => candidate.tier))
+      const pool = ranked.filter((candidate) => candidate.tier === bestTier)
       let winner = null
       if (pool.length === 1) winner = pool[0]
       else {
@@ -3320,17 +3354,38 @@ export async function resolveSendControl(page, selectors, { settleMs = 5000, sig
 // as a terminal stall/completion, so an uncertain/busy turn is always
 // in the monitor with its exact step, timing and counts.
 export async function sendChat(page, site, selectors, options) {
-  const { onEvent } = options || {}
+  const { onEvent, onSubmit } = options || {}
   const chatNet = createChatNetworkObserver(page, site)
   let terminalRecorded = false
+  // Dispatch boundary: onSubmit fires immediately before the single
+  // Send click (and only there), so any failure before it returns
+  // provably dispatched nothing — composer/layout/model/send-disabled
+  // /final-gate failures included, even after the caller's
+  // beforeSubmit stamped the durable checkpoint dispatch-pending.
+  // Tagging those notDispatched is what lets the runtime normalize
+  // that checkpoint back to ready and reset entry.submitted; without
+  // it one transient final-gate failure left the checkpoint
+  // dispatch-pending and every later turn refused
+  // BROWSER_TURN_UNCERTAIN without ever reaching the site. Failures
+  // at/after the click are never tagged here: delivery cannot be
+  // disproven from this boundary.
+  let submitStarted = false
   const emit = (step, fields = {}) => {
     if (step === "completion" || step === "stall-timeout") terminalRecorded = true
     try { onEvent?.(step, fields) } catch { /* monitor is best-effort */ }
   }
   try {
     return await sendChatInner(page, site, selectors,
-      { ...options, onEvent: emit, chatNet })
+      { ...options, onEvent: emit, chatNet,
+        onSubmit: () => { onSubmit?.(); submitStarted = true } })
   } catch (error) {
+    if (!submitStarted && error && typeof error === "object"
+      && Object.isExtensible(error) && error.notDispatched === undefined) {
+      try {
+        Object.defineProperties(error,
+          { notDispatched: { value: true, configurable: true } })
+      } catch { /* a frozen abort reason keeps its exact shape */ }
+    }
     if (onEvent && !terminalRecorded) {
       const code = String(error?.message || "").split(":", 1)[0]
       const snapshot = await captureStructuralSnapshot(page, selectors,

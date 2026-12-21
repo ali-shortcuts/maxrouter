@@ -35,23 +35,28 @@ test("bug-hunter: cookie parser never echoes input and always codes rejections",
   for (const site of SITES) {
     for (let i = 0; i < 300; i++) {
       const text = Array.from({ length: 1 + Math.floor(rand() * 6) }, () => pick(rand, fragments)).join(pick(rand, ["", "; ", "\n"]))
-      try {
-        const rows = parseSiteCookies(text, site)
+      // Capture first, assert after: an assertion failure inside the try
+      // would be caught as if it were a parser rejection, masking the
+      // real bug and echoing the marker in the failure text. Boolean
+      // assertions likewise keep row values out of failure output.
+      let rows, error
+      try { rows = parseSiteCookies(text, site) } catch (caught) { error = caught }
+      if (error) {
+        expect(error.message).toMatch(/^COOKIE_IMPORT_[A-Z_]+$/)
+        expect(error.message).not.toContain(MARKER)
+        expect(typeof error.rule).toBe("string")
+      } else {
         // Accepted rows must satisfy every invariant, whatever the input was.
         expect(rows.length).toBeGreaterThan(0)
         expect(rows.length).toBeLessThanOrEqual(100)
         for (const row of rows) {
-          expect(row.name).toMatch(/^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$/)
+          expect(/^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$/.test(row.name)).toBe(true)
           expect(row.value.length).toBeGreaterThan(0)
-          expect(row.value).not.toMatch(/[\x00-\x20\x7f;]/)
+          expect(/[\x00-\x20\x7f;]/.test(row.value)).toBe(false)
           const domain = (row.domain || new URL(row.url).hostname).replace(/^\./, "")
-          expect(domain).not.toContain("google.com")
+          expect(domain.includes("google.com")).toBe(false)
           if (row.expires !== undefined) expect(row.expires).toBeGreaterThan(Date.now() / 1000)
         }
-      } catch (error) {
-        expect(error.message).toMatch(/^COOKIE_IMPORT_[A-Z_]+$/)
-        expect(error.message).not.toContain(MARKER)
-        expect(typeof error.rule).toBe("string")
       }
     }
   }
@@ -68,12 +73,14 @@ test("bug-hunter: mutated valid cookie JSON either validates fully or codes the 
       const at = Math.floor(rand() * chars.length)
       chars[at] = pick(rand, [..."{}[]\",:0123456789truefalsn ._-"])
     }
-    try {
-      const rows = parseSiteCookies(chars.join(""), site)
-      for (const row of rows) expect((row.domain || new URL(row.url).hostname).replace(/^\./, "")).toBe("arena.ai")
-    } catch (error) {
+    let rows, error
+    try { rows = parseSiteCookies(chars.join(""), site) } catch (caught) { error = caught }
+    if (error) {
       expect(error.message).toMatch(/^COOKIE_IMPORT_[A-Z_]+$/)
       expect(error.message).not.toContain(MARKER)
+      expect(typeof error.rule).toBe("string")
+    } else {
+      for (const row of rows) expect((row.domain || new URL(row.url).hostname).replace(/^\./, "")).toBe("arena.ai")
     }
   }
 })

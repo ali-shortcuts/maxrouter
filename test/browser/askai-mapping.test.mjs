@@ -64,12 +64,25 @@ describe("askai cookie validation stays site-only while the map is missing", () 
       expect(() => parse([{ ...cookie, domain }])).toThrow("COOKIE_IMPORT_WRONG_SITE")
     })
   }
-  test("rejects oversized, expired, duplicate and partitioned exports", () => {
+  test("rejects oversized, expired and partitioned exports; bulk duplicates dedupe", () => {
     expect(() => parseSiteCookies("x".repeat(MAX_COOKIE_BYTES + 1), siteById("askai"))).toThrow("COOKIE_IMPORT_INVALID")
     expect(() => parse([{ ...cookie, expires: 1 }])).toThrow("COOKIE_IMPORT_EXPIRED")
-    expect(() => parse([cookie, cookie])).toThrow("COOKIE_IMPORT_INVALID")
+    // Bulk-export duplicate policy: identical rows (common in merged
+    // real exports) dedupe to one; conflicting rows keep the later one.
+    expect(parse([cookie, cookie])).toHaveLength(1)
+    const conflicting = parse([cookie, { ...cookie, value: "synthetic-newer" }])
+    expect(conflicting).toHaveLength(1)
+    expect(conflicting[0].value).toBe("synthetic-newer")
+    // A strict plain paste stays precise: duplicate names reject.
+    expect(() => parseSiteCookies("session=a; session=b", siteById("askai"))).toThrow("COOKIE_IMPORT_INVALID")
     expect(() => parse([{ ...cookie, partitionKey: { topLevelSite: "https://askai.free" } }])).toThrow("COOKIE_IMPORT_INVALID")
     expect(() => parse(Array.from({ length: 101 }, (_, index) => ({ ...cookie, name: `session${index}` })))).toThrow("COOKIE_IMPORT_INVALID")
+    // Rejections are coded and never echo the pasted value.
+    let caught
+    try { parse([{ ...cookie, value: "SECRET-MARKER-9f3c", partitionKey: { topLevelSite: "https://askai.free" } }]) }
+    catch (error) { caught = error }
+    expect(caught.message).toMatch(/^COOKIE_IMPORT_[A-Z_]+$/)
+    expect(caught.message).not.toContain("SECRET-MARKER-9f3c")
   })
 })
 

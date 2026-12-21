@@ -1,6 +1,6 @@
 {
   "name": "maxrouter",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "MaxRouter — browser-only Magpie/OpenCode plugin for Duck.ai, G4F Chat, AskAI.free, T3 Chat, Gemma AI, Infinall, Arena and DeepSeek Chat. Local browser profiles; no upstream API adapters. (Formerly opencode-multiverse-auth.)",
   "type": "module",
   "main": "./opencode.mjs",
@@ -42,7 +42,10 @@
     "integrations",
     "bin/inspect-arena-menus.mjs",
     "bin/maxrouter.mjs",
-    "bin/maxrouter-mcp.mjs"
+    "bin/maxrouter-mcp.mjs",
+    "extension",
+    "bin/maxrouter-native-host.mjs",
+    "scripts/setup-existing-browser.mjs"
   ],
   "keywords": [
     "maxrouter",

@@ -1,4 +1,4 @@
-import { defineBrowserProvider, testedFlagsOf, capToolClaimFlags } from "./src/browser/provider.mjs"
+import { defineBrowserProvider, testedFlagsOf, capToolClaimFlags, hostModelCapabilities } from "./src/browser/provider.mjs"
 import { SITES, siteById, selectorMap, requireSiteChatMapping } from "./src/browser/sites.mjs"
 import { optionsForSite } from "./src/browser/config.mjs"
 import { buildInfo, banner } from "./src/core/version.mjs"
@@ -33,12 +33,14 @@ const record = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {})
 // claim TTL cap. The legacy {tier, marker, consecutiveMarkerFailures}
 // shape, evidence/capabilityEvidence aliases, an absent/null/string/
 // far-future expiry, and a raw tool_call:true all prove nothing: the
-// model is "untested" with tools off. Tools are advertised on exactly
+// model is untested with tools off. Tools are advertised on exactly
 // two bases: validated L4+ flags agreeing with tool_call, or a live
 // owner tool opt-in (model-tests.mjs) for this exact scoped identity
 // agreeing with tool_call — owner risk acceptance, never evidence,
-// labelled "tools untested (owner enabled)" with tested flags
-// untouched, and outranked by a recorded marker failure. A malformed,
+// with tested flags untouched, and outranked by a recorded marker
+// failure. Capability state rides in structured tested/toolOptIn/
+// tool_call fields only: the display name is the exact site label,
+// never a capability suffix or the internal ui2-/ui3- hash. A malformed,
 // expired, revoked or identity-mismatched opt-in proves nothing. The
 // suffix is applied only here, at host-projection time; the catalogue name used for website
 // selection is never mutated. Projected records carry the validated
@@ -62,8 +64,7 @@ const CAPABILITY_SUFFIXES = [
 ]
 // Website-controlled display names: control characters (newlines
 // included) and bidi overrides can forge a second line or reorder
-// the honest suffix in a host picker, and an unbounded name can bury
-// it. Collapse to one bounded line; a name that was only our own
+// text in a host picker, and an unbounded name can bury it. Collapse to one bounded line; a name that was only our own
 // suffix text reads as unnamed, never as the forged claim.
 const sanitizeDisplayName = (name) => {
   const cleaned = name
@@ -86,11 +87,11 @@ const stripCapabilitySuffix = (name) => {
   }
 }
 
-// Capability label + tools boolean from strict tested flags only. A
-// recorded marker failure (failed:true, valid only below L4) outranks
-// the level label: a model that failed the marker is labelled failed,
-// never proven. L0/L1 proof is not a tool/answer claim, so it still
-// reads "untested" here, matching the provider's tool_call rule.
+// Tools boolean from strict tested flags only. A recorded marker
+// failure (failed:true, valid only below L4) outranks any opt-in.
+// L0/L1 proof is not a tool/answer claim, matching tool_call rules.
+// Display names stay the exact site label; tested/optIn fields carry
+// capability state structurally.
 function capabilityOf(entry, id, now = Date.now(), scope = null) {
   // Arena: only a named Chat+Text/Code identity may carry a tool
   // claim (see arenaToolClaimEligible); other sections/router labels
@@ -106,16 +107,7 @@ function capabilityOf(entry, id, now = Date.now(), scope = null) {
     ? activeToolOptIn(entry.toolOptIn ? [entry.toolOptIn] : [], id, now)
     : null
   const tools = proven || optIn !== null
-  let suffix
-  if (tested.failed === true) suffix = " · tool marker failed"
-  else if (tested.level >= 4) suffix = " · tool marker proven (L4)"
-  else if (optIn) suffix = `${tested.level === 3
-    ? " · continuation proven (L3)"
-    : tested.level === 2 ? " · answers proven (L2)" : ""}${TOOL_OPT_IN_SUFFIX}`
-  else if (tested.level === 3) suffix = " · continuation proven (L3)"
-  else if (tested.level === 2) suffix = " · answers proven (L2)"
-  else suffix = " · untested"
-  return { tools, suffix, tested, optIn }
+  return { tools, tested, optIn }
 }
 
 // The verifiable scope a record carries, or null. The upstream
@@ -221,7 +213,7 @@ function advertisedId(entry, key, providerID, baseName, expectedAccountId = null
 }
 
 // Project a provider model list (record object or Map values array)
-// to advertised records: scoped/migrated id, capability-honest name,
+// to advertised records: scoped/migrated id, exact site-label name,
 // strict tool_call, validated tested flags and normalized identity.
 // Raw evidence aliases and invented limit/status/enabled claims are
 // stripped, attachment/modalities are this bridge's text-only truth,
@@ -237,14 +229,23 @@ export function projectModelRecords(list, providerID, now = Date.now(), expected
   const ambiguous = new Set()
   for (const [key, m] of entries) {
     const entry = record(m)
-    const rawName = typeof entry.name === "string" && entry.name.trim() ? entry.name : key
-    const baseName = stripCapabilitySuffix(String(rawName))
+    // Exact site label only: a missing name or a raw internal
+    // ui-/ui2-/ui3- hash as the name is not a displayable model row
+    // (stale host picks render those as hash-only "Other" rows).
+    // Never fall back to the list key/id as the name.
+    if (typeof entry.name !== "string" || !entry.name.trim()) continue
+    const rawName = entry.name.trim()
+      .replace(/\s+ui[23]?-[0-9a-f]{32}$/i, "").trim()
+    if (!rawName || /^ui[23]?-[0-9a-f]{32}$/i.test(rawName)) continue
+    const baseName = stripCapabilitySuffix(rawName)
     // Scope verification reads the name only for router-label
     // detection; the sanitized bounded display name keeps control
     // characters or an overlong website name from dropping an
     // otherwise verifiable row (identity hashes never include it).
     const displayBase = sanitizeDisplayName(
       stripCapabilitySuffix(sanitizeDisplayName(baseName)))
+    if (displayBase === "Unnamed model"
+        || /^ui[23]?-[0-9a-f]{32}$/i.test(displayBase)) continue
     const resolved = advertisedId(entry, key, providerID,
       displayBase, expectedAccountId)
     if (!resolved) continue
@@ -257,8 +258,8 @@ export function projectModelRecords(list, providerID, now = Date.now(), expected
     // tested flags are an ambiguous catalogue, not a first-wins
     // race a forged L4 row could win: the id fails closed whole.
     if (existing && existing.scoped && migrated) continue
-    const { tools, suffix, tested, optIn } = capabilityOf(entry, id, now, scope)
-    const displayName = `${displayBase}${suffix}`
+    const { tools, tested, optIn } = capabilityOf(entry, id, now, scope)
+    const displayName = displayBase
     const signature = JSON.stringify([displayName, tools, tested,
       optIn?.modelId ?? null, optIn?.expiresAt ?? null,
       scope?.site ?? null, scope?.mode ?? null, scope?.modality ?? null,
@@ -273,7 +274,9 @@ export function projectModelRecords(list, providerID, now = Date.now(), expected
     if (existing && existing.scoped === !migrated) continue
     // Allowlist, never a spread: a row's capabilities/cost/context/
     // api/options/provider claims are website/host-double inventions
-    // this bridge cannot vouch for. baseModelId rides only on a
+    // this bridge cannot vouch for (capabilities below is derived
+    // from validated evidence, never the row's claim). baseModelId
+    // rides only on a
     // verified ui3 record (its ui2 base), legacyId only when it
     // hash-verifies against the scope value, and kind/
     // orchestratorChosen derive from the verified scope.
@@ -286,6 +289,14 @@ export function projectModelRecords(list, providerID, now = Date.now(), expected
       signature,
       record: {
         id, name: displayName, tool_call: tools,
+        // Explicit capabilities.toolcall/tools mirroring the same
+        // validated boolean: Magpie's host normalization drops the
+        // flat tool_call field and its gateway defaults a missing
+        // capabilities.toolcall to true, so flat-only records
+        // advertised tools for untested models in the gateway. A
+        // row's own capabilities claim is never forwarded; this is
+        // derived here from validated L4+/opt-in evidence only.
+        capabilities: hostModelCapabilities(tools),
         ...(optIn ? { toolOptIn: { ...optIn } } : {}),
         ...(scope?.accountId ? { baseModelId: scope.id } : {}),
         ...(legacyId ? { legacyId } : {}),
@@ -308,14 +319,15 @@ export function projectModelRecords(list, providerID, now = Date.now(), expected
 // Magpie/V1 face: the provider's model records pass through the same
 // projection as OpenCode 2.x before any host sees them — scoped ui2-
 // ids (legacy migrated once with verifiable scope, otherwise dropped),
-// capability-honest name suffix, tool_call only on validated L4+
-// flags or a live exact-identity owner opt-in (labelled untested).
+// exact site-label name (hash stays in the id field only), tool_call
+// only on validated L4+ flags or a live exact-identity owner opt-in.
 // Records are re-keyed by advertised id.
 const projectRecordsObject = (list, providerID, accountId = null) => Object.fromEntries(
   projectModelRecords(list, providerID, Date.now(), accountId).map((entry) => [entry.id, {
     id: entry.id,
     name: entry.name,
     tool_call: entry.tool_call === true,
+    capabilities: hostModelCapabilities(entry.tool_call === true),
     ...(entry.toolOptIn ? { toolOptIn: entry.toolOptIn } : {}),
     ...(entry.baseModelId ? { baseModelId: entry.baseModelId } : {}),
     attachment: false,
@@ -341,12 +353,16 @@ const sitePlugin = (siteId, binding = null) => {
     // Magpie/V1 face refuses precisely instead of projecting a
     // catalogue-only picker list.
     let mappingRequired = false
-    const configuredSelectors = optionsForSite(siteId, options ?? {}).selectors
+    const { existingBrowserSender: _sender, ...siteOptions } = options ?? {}
+    const resolvedSiteOptions = optionsForSite(siteId, siteOptions)
+    const configuredSelectors = resolvedSiteOptions.selectors
+    const existingBrowser = resolvedSiteOptions.existingBrowser === true
     // Arena candidate structural driver is the production default
     // with no custom selector map: listing/refresh must reach the
     // runtime's validated discovery (signed-out still fails precise
     // BROWSER_LOGIN_REQUIRED there), matching harness/MCP/DSH.
-    if (!(siteId === "arena" && Object.keys(configuredSelectors ?? {}).length === 0)) {
+    if (!existingBrowser
+      && !(siteId === "arena" && Object.keys(configuredSelectors ?? {}).length === 0)) {
       try {
         requireSiteChatMapping(siteById(siteId), selectorMap(siteById(siteId),
           configuredSelectors))

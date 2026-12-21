@@ -77,6 +77,12 @@ async function fixtureRuntime(siteId = "gemma") {
   const { chromium } = await import("playwright-core")
   const browser = await chromium.launch({ headless: true })
   const runtime = new BrowserRuntime(siteId)
+  // Fixture events must not write to (or queue on the lock of) the
+  // owner's real diagnostics file: under parallel test lanes that
+  // shared lock stalled bound authorize/confirm past the test
+  // timeout. Bug-monitor recording itself is covered by its own
+  // suite; these tests assert account binding only.
+  runtime.bugMonitor = async () => {}
   const seen = { profiles: [], added: [], closed: 0, navigations: [] }
   runtime.context = async (profile) => {
     seen.profiles.push(profile)
@@ -100,8 +106,9 @@ async function fixtureRuntime(siteId = "gemma") {
   return { runtime, seen }
 }
 async function confirmHelper(runtime, flow) {
-  const response = await fetch(flow.url, {
-    method: "POST", headers: { origin: new URL(flow.url).origin }
+  const helperUrl = [...runtime.helpers][0].url
+  const response = await fetch(helperUrl, {
+    method: "POST", headers: { origin: new URL(helperUrl).origin }
   })
   if (!response.ok) throw new Error(`helper confirm failed: ${response.status}`)
   return flow.callback()
@@ -129,7 +136,7 @@ fixtureTest("bound authorize browser method opens only the account profile and m
   } finally { await runtime.dispose() }
 })
 
-test("bound cookie import refuses a nonempty account profile (fresh only)", async () => {
+fixtureTest("bound cookie import replaces the session in a nonempty account profile", { timeout: 30_000 }, async () => {
   await tmpRoot(async (root) => {
     const previous = process.env.MAXROUTER_BROWSER_DIR
     process.env.MAXROUTER_BROWSER_DIR = root
@@ -137,11 +144,14 @@ test("bound cookie import refuses a nonempty account profile (fresh only)", asyn
       const { work, profile2 } = fixtureRegistry()
       await mkdir(join(root, "gemma", profile2), { recursive: true })
       await writeFile(join(root, "gemma", profile2, "session"), "x")
-      const runtime = new BrowserRuntime("gemma")
+      const { runtime, seen } = await fixtureRuntime()
       try {
-        await expect(runtime.authorize("cookie-paste", "session=fixture-only",
-          { accountId: work.id, profileId: profile2 }))
-          .rejects.toThrow(/BROWSER_ACCOUNT_PROFILE_NOT_FRESH/)
+        const flow = await runtime.authorize("cookie-paste", "session=fixture-only",
+          { accountId: work.id, profileId: profile2 })
+        const result = await flow.callback()
+        expect(result.type).toBe("success")
+        expect(result.access).toBe(profile2)
+        expect(seen.added).toHaveLength(1)
       } finally { await runtime.dispose() }
     } finally {
       if (previous === undefined) delete process.env.MAXROUTER_BROWSER_DIR

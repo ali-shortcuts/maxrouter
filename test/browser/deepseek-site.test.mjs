@@ -115,11 +115,16 @@ test("DeepSeek DSH route is maxrouter-deepseek only, with per-account routes and
     .toMatchObject({ providerRoute: "maxrouter-deepseek", legacyRoute: null })
 })
 
-test("DeepSeek cookie paste accepts only chat.deepseek.com cookies", () => {
+test("DeepSeek cookie paste accepts chat.deepseek.com and parent deepseek.com cookies", () => {
   const site = siteById("deepseek")
   expect(parseSiteCookies("session=abc123", site)).toHaveLength(1)
-  expect(() => parseSiteCookies(
+  expect(parseSiteCookies(
+    JSON.stringify([{ name: "session", value: "abc123", domain: ".deepseek.com" }]), site)).toHaveLength(1)
+  expect(parseSiteCookies(
     JSON.stringify([{ name: "session", value: "abc123", domain: "deepseek.com" }]), site))
+    .toHaveLength(1)
+  expect(() => parseSiteCookies(
+    JSON.stringify([{ name: "session", value: "abc123", domain: "example.com" }]), site))
     .toThrow("COOKIE_IMPORT_WRONG_SITE")
   expect(() => parseSiteCookies(
     JSON.stringify([{ name: "session", value: "abc123", domain: ".google.com" }]), site))

@@ -92,8 +92,13 @@ export function trimLineBoundary(text) {
   while (end > start && (text[end - 1] === "\r" || text[end - 1] === "\n")) end--
   return start === 0 && end === text.length ? text : text.slice(start, end)
 }
-export const MAX_TOOL_COUNT = 64
-export const MAX_TOOL_SCHEMA_BYTES = 96_000
+// Host agent toolsets (Magpie/OpenCode + MCP servers) routinely
+// exceed the old 64-tool / 96k-schema bounds; refusing there killed
+// every agent request pre-dispatch while listing worked (owner
+// v0.3). Bounds stay finite; descriptions truncate instead of
+// refusing, and refusals carry a sanitized bound detail.
+export const MAX_TOOL_COUNT = 128
+export const MAX_TOOL_SCHEMA_BYTES = 262_144
 export const MAX_TOOL_ARGUMENT_BYTES = 128_000
 export const MAX_TOOL_RESULT_BYTES = 96_000
 export const MAX_TOOL_CALL_REPAIRS = 2
@@ -299,8 +304,11 @@ export function normalizeToolRequest(request) {
     if (choiceInvalid) throw toolError("BROWSER_TOOL_SCHEMA_INVALID")
     return { enabled: false, tools: [], required: false, forcedName: null }
   }
-  if (!Array.isArray(raw) || raw.length > MAX_TOOL_COUNT)
-    throw toolError("BROWSER_TOOL_SCHEMA_INVALID")
+  if (!Array.isArray(raw))
+    throw toolError("BROWSER_TOOL_SCHEMA_INVALID", null, { boundDetail: "tools:not-array" })
+  if (raw.length > MAX_TOOL_COUNT)
+    throw toolError("BROWSER_TOOL_SCHEMA_INVALID", null,
+      { boundDetail: `tools:${raw.length}>${MAX_TOOL_COUNT}` })
 
   const seen = new Set()
   const tools = raw.map((item) => {
@@ -310,9 +318,9 @@ export function normalizeToolRequest(request) {
     if (typeof fn.name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(fn.name) || seen.has(fn.name))
       throw toolError("BROWSER_TOOL_SCHEMA_INVALID")
     if (fn.description !== undefined
-      && (typeof fn.description !== "string" || fn.description.length > MAX_DESCRIPTION_CHARS
-        || hasLoneSurrogate(fn.description)))
-      throw toolError("BROWSER_TOOL_SCHEMA_INVALID")
+      && (typeof fn.description !== "string" || hasLoneSurrogate(fn.description)))
+      throw toolError("BROWSER_TOOL_SCHEMA_INVALID", null,
+        { boundDetail: `description:${fn.name}` })
     if (!plainObject(fn.parameters) || !safeJsonValue(fn.parameters))
       throw toolError("BROWSER_TOOL_SCHEMA_INVALID")
     // Some hosts omit the redundant type:"object"; anything else is not an
@@ -328,20 +336,25 @@ export function normalizeToolRequest(request) {
         || parameters.required.some((name) => typeof name !== "string")))
       throw toolError("BROWSER_TOOL_SCHEMA_INVALID")
     if (utf8Size(JSON.stringify(parameters)) > MAX_TOOL_SCHEMA_BYTES)
-      throw toolError("BROWSER_TOOL_SCHEMA_INVALID")
+      throw toolError("BROWSER_TOOL_SCHEMA_INVALID", null,
+        { boundDetail: `schema-bytes:${fn.name}` })
     seen.add(fn.name)
     return {
       type: "function",
       function: {
         name: fn.name,
-        description: typeof fn.description === "string" ? fn.description : "",
+        // Long host descriptions truncate for the site prompt
+        // instead of refusing the whole agent turn.
+        description: typeof fn.description === "string"
+          ? fn.description.slice(0, MAX_DESCRIPTION_CHARS) : "",
         parameters
       }
     }
   })
 
   if (utf8Size(JSON.stringify(tools)) > MAX_TOOL_SCHEMA_BYTES)
-    throw toolError("BROWSER_TOOL_SCHEMA_INVALID")
+    throw toolError("BROWSER_TOOL_SCHEMA_INVALID", null,
+      { boundDetail: `schema-bytes:total>${MAX_TOOL_SCHEMA_BYTES}` })
 
   if (choice === "none") return { enabled: false, tools: [], required: false, forcedName: null }
   let required = choice === "required"

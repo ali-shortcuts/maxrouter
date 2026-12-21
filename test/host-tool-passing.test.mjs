@@ -50,11 +50,11 @@ test("OpenCode/V1 advertisement: tools only on validated L4+, untested stays sel
   )
   const models = modelsFrom(list, "duckai")
   expect(models.map((m) => [m.name, m.capabilities.tools, m.enabled, m.status])).toEqual([
-    ["Model a · untested", false, true, "active"],
-    ["Model b · untested", false, true, "active"],
-    ["Model c · tool marker proven (L4)", true, true, "active"],
-    ["Model d · tool marker failed", false, true, "active"],
-    ["Model e · untested", false, true, "active"]
+    ["Model a", false, true, "active"],
+    ["Model b", false, true, "active"],
+    ["Model c", true, true, "active"],
+    ["Model d", false, true, "active"],
+    ["Model e", false, true, "active"]
   ])
   // V1/Magpie records carry the identical rule, never a second claim.
   expect(projectModelRecords(list, "duckai").map((m) => m.tool_call))
@@ -83,18 +83,18 @@ test("owner opt-in flips only its exact identity, labelled untested; every other
   )
   const models = modelsFrom(list, "duckai", now)
   expect(models.map((m) => [m.name, m.capabilities.tools])).toEqual([
-    ["Model a · tools untested (owner enabled)", true],
-    ["Model b · untested", false],
-    ["Model c · untested", false],
-    ["Model d · untested", false],
-    ["Model e · untested", false],
-    ["Model f · tool marker failed", false]
+    ["Model a", true],
+    ["Model b", false],
+    ["Model c", false],
+    ["Model d", false],
+    ["Model e", false],
+    ["Model f", false]
   ])
   // V1/Magpie records carry the identical rule and label.
   const records = projectModelRecords(list, "duckai", now)
   expect(records.map((m) => m.tool_call))
     .toEqual([true, false, false, false, false, false])
-  expect(records[0].name).toBe("Model a · tools untested (owner enabled)")
+  expect(records[0].name).toBe("Model a")
   expect(records[0].tested.level).toBe(-1)
   // No generic projection parameter enables tools for an untested model.
   expect(modelsFrom(duckList(duckEntry("a")), "duckai", now)[0].capabilities.tools)
@@ -243,7 +243,7 @@ test("DSH advertisement carries no tool-capability field at any tier", () => {
     { id: `ui2-${"b".repeat(32)}`, name: "Proven", modelTestFlags: flagsAt(4) }
   ]
   const infos = modelInfosFromCatalog("maxrouter-gemma", catalog)
-  expect(infos.map((m) => m.name)).toEqual(["Untested (untested)", "Proven (L4 tool proven)"])
+  expect(infos.map((m) => m.name)).toEqual(["Untested", "Proven"])
   // No tools/tool_call/context field is invented for either tier, so
   // DSH tool offering cannot be gated by this adapter's claim; the
   // active ToolSchema[] in each request is the only tool signal.
@@ -367,19 +367,19 @@ test("DSH owner opt-in is labelled tools-untested; forged/expired/mismatched opt
     { id: id("4"), name: "Proven", modelTestFlags: flagsAt(4), toolOptIn: optInFor(id("4")) }
   ]
   expect(modelInfosFromCatalog("maxrouter-gemma", catalog, now).map((m) => m.name)).toEqual([
-    "Opted (tools untested, owner enabled)",
-    "Opted L3 (L3 proven; tools untested, owner enabled)",
-    "Expired (untested)",
-    "Forged ack (untested)",
-    "Mismatch (untested)",
-    "Too long (untested)",
-    "Extra field (untested)",
-    "Revoked (untested)",
-    "Failed (tool test failed)",
-    "Proven (L4 tool proven)"
+    "Opted",
+    "Opted L3",
+    "Expired",
+    "Forged ack",
+    "Mismatch",
+    "Too long",
+    "Extra field",
+    "Revoked",
+    "Failed",
+    "Proven"
   ])
   expect(resolvedModelFromCatalog("maxrouter-gemma", id("a"), catalog, now).name)
-    .toBe("Opted (tools untested, owner enabled)")
+    .toBe("Opted")
 })
 
 test("catalogue names cannot forge a capability suffix on either host face", () => {
@@ -392,10 +392,10 @@ test("catalogue names cannot forge a capability suffix on either host face", () 
     { id: `ui2-${"c".repeat(32)}`, name: "Fake (tools untested, owner enabled)" }
   ], now)
   expect(dsh.map((m) => m.name)).toEqual([
-    "Fake (untested)", "Fake (untested)", "Fake (untested)"])
+    "Fake", "Fake", "Fake"])
   const entry = duckEntry("a", { name: "Model a · tool marker proven (L4) · untested" })
   expect(projectModelRecords(duckList(entry), "duckai", now)[0].name)
-    .toBe("Model a · untested")
+    .toBe("Model a")
   expect(modelsFrom(duckList(entry), "duckai", now)[0].capabilities.tools).toBe(false)
 })
 

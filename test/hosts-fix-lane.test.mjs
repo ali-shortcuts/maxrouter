@@ -131,7 +131,7 @@ test("DSH explicit tool_call:false outranks L4 flags and opt-in claims", () => {
   expect(decision.allowed).toBe(false)
   expect(decision.code).toBe("BROWSER_TOOL_OPT_IN_REQUIRED")
   expect(modelInfosFromCatalog("maxrouter-gemma", [entry])[0].name)
-    .toBe("Model 0 (untested)")
+    .toBe("Model 0")
   // Same row without the explicit false: validated L4 opens the gate.
   const { tool_call: _drop, ...legacy } = entry
   expect(toolUseDecision([legacy], identity.id).allowed).toBe(true)

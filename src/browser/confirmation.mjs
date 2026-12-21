@@ -3,11 +3,23 @@ import { randomBytes } from "node:crypto"
 import { MAX_COOKIE_BYTES } from "./cookies.mjs"
 import { describeSessionObservation } from "./ui.mjs"
 import { navigationFailureMessage } from "./navigation.mjs"
+import { currentBugFlowKey, withBugFlow } from "./bug-monitor.mjs"
 
 // Browser sign-in receives an empty confirmation only. The explicitly chosen
 // cookie-import flows accept bounded own-site text or a legacy file on loopback.
 export async function confirmationPage({ label, timeoutMs = 1_800_000, validate, importCookies, mappingRequired = false, guestOnly = false, manualGoogle = false, pasteCookies = false, cookieFirst = false, mappingObservation = null, accessNotice = null, candidateNotice = false }) {
   if (manualGoogle && importCookies || pasteCookies && typeof importCookies !== "function") throw new Error("INVALID_BROWSER_AUTH_MODE")
+  // Deferred helper callbacks fire from the HTTP handler, outside
+  // the connect action's async context: re-enter its flowKey so
+  // cookie-paste/connect-confirm particles link to that connect.
+  const flowKey = currentBugFlowKey()
+  if (flowKey) {
+    const rawValidate = validate, rawImport = importCookies
+    if (typeof rawValidate === "function")
+      validate = (...args) => withBugFlow(flowKey, () => rawValidate(...args))
+    if (typeof rawImport === "function")
+      importCookies = (...args) => withBugFlow(flowKey, () => rawImport(...args))
+  }
   const nonce = randomBytes(32).toString("hex")
   const route = `/${nonce}`
   // Escape every interpolated value, including the site label: it is an
@@ -15,7 +27,7 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, validate,
   // caller supplies a label derived from site/host data.
   const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char])
   const safeLabel = escapeHtml(label)
-  const recovery = (res, status, message, settleError = null) => {
+  const recovery = (res, status, message, settleError = null, finished = false) => {
     // Only fixed application messages are supplied; never reflect raw errors.
     const text = escapeHtml(message)
     res.writeHead(status, { "Content-Type": "text/html; charset=utf-8" })
@@ -25,11 +37,11 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, validate,
     // outcome (missing map / access stop / challenge) is already
     // known. The isolated profile is preserved by the caller and
     // reused by the next Connect; nothing is connected or sent.
-    const body = `<!doctype html><meta charset="utf-8"><title>Connection not ready</title><h1>Connection not ready</h1><p role="status">${text}</p><p>No chat message was sent by this confirmation check.${settleError ? " This attempt has finished; return to your host. The isolated profile is preserved and reused by the next Connect for this site." : " Returning to the connection page does not retry validation or start a new browser."}</p><a href="${route}">Back to connection</a>${settleError ? "" : `<form method="post" action="${route}/cancel"><button type="submit">Cancel connection</button></form>`}`
+    const body = `<!doctype html><meta charset="utf-8"><title>Connection not ready</title><h1>Connection not ready</h1><p role="status">${text}</p><p>No chat message was sent by this confirmation check.${settleError || finished ? " This attempt has finished; return to your host. The isolated profile is preserved and reused by the next Connect for this site." : " Returning to the connection page does not retry validation or start a new browser."}</p>${finished ? "" : `<a href="${route}">Back to connection</a>${settleError ? "" : `<form method="post" action="${route}/cancel"><button type="submit">Cancel connection</button></form>`}`}`
     if (settleError) res.end(body, () => finish(settleError))
     else res.end(body)
   }
-  let settle, fail, settled = false, checking = false, imported = false, timer, origin
+  let settle, fail, settled = false, checking = null, imported = false, timer, origin
   const completion = new Promise((resolve, reject) => { settle = resolve; fail = reject })
   completion.catch(() => {})
   const close = () => { clearTimeout(timer); server.close(); server.closeAllConnections() }
@@ -73,7 +85,7 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, validate,
           ? "Import your own site file below first. The separate fresh browser can remain blank until import; then check the website and complete any required consent manually. Import may still reach a website login gate; it does not guarantee a valid session."
           : manualGoogle ? "Complete Google sign-in manually inside the website only if offered. If unavailable, cancel this setup. Do not enter a password or cookie into this helper."
           : guestOnly ? "Guest access: no Google sign-in is required for this connection. Complete the website's language, welcome and consent screens yourself, then open its text chat." : "Sign in on the website if required. Use its Google option only if offered, or guest access where allowed. Complete the website's language, welcome and consent screens yourself, then open its text chat."
-      res.end(`<!doctype html><meta charset="utf-8"><title>Browser connection</title><h1>${safeLabel}: ${mappingRequired ? "browser setup only" : candidateNotice ? "connect browser (candidate, live proof pending)" : "connect browser"}</h1>${mappingNotice}${candidateNoticeHtml}${accessNoticeHtml}${googleNotice}${pasteCookies ? "" : sessionNotice}<h2>${pasteCookies ? "Local cookie entry" : "Two windows, one connection"}</h2><ol><li>Keep this local helper page open. It is not Google sign-in and does not accept passwords.</li><li>${pasteCookies ? "After a valid cookie import, switch to the website browser." : "Switch to the separate website browser window opened by the plugin."} It uses an isolated profile, not your personal Chrome profile; an empty browser profile is expected.</li><li>Do not sign in to Chrome or enable Chrome sync. ${access}</li><li>${mappingRequired && mappingObservation === "browser" ? "Return here and choose Observe page: it reports generic visible controls only and returns BROWSER_MAPPING_REQUIRED; it does not connect chat." : `Return here to confirm the session and discover models${mappingRequired ? " after a verified chat map is available; confirmation is currently disabled" : ""}.`}</li></ol>${cookieForm}<form method="post" action="${route}"><button type="submit"${mappingRequired && mappingObservation !== "browser" ? ' disabled aria-disabled="true"' : ""}>${mappingRequired && mappingObservation === "browser" ? "Observe page and report (chat map missing)" : "Confirm session and discover models"}</button></form><form method="post" action="${route}/cancel"><button type="submit">Cancel connection</button></form><p>Repeated Connect clicks reuse the same pending setup in this plugin instance. Cancel closes only its temporary browser profile; it does not touch your personal Chrome profile. Confirmation reads the model picker but sends no chat message. A verified selector map is required. This page expires after ${Math.max(1, Math.round(timeoutMs / 60000))} minutes.</p>`)
+      res.end(`<!doctype html><meta charset="utf-8"><title>MaxRouter Confirm — ${safeLabel}</title><h1>MaxRouter Confirm — ${safeLabel}: ${mappingRequired ? "browser setup only" : candidateNotice ? "connect browser (candidate, live proof pending)" : "connect browser"}</h1>${mappingNotice}${candidateNoticeHtml}${accessNoticeHtml}${googleNotice}${pasteCookies ? "" : sessionNotice}<h2>${pasteCookies ? "Local cookie entry" : "One window, two tabs"}</h2><ol><li>This is the MaxRouter Confirm tab. It is not Google sign-in, does not accept passwords, and is not where security verification happens.</li><li>${pasteCookies ? "After a valid cookie import, switch to the website tab in this same window." : "Switch to the website tab in this same MaxRouter window for any security verification and sign-in — only there."} It uses an isolated profile, not your personal Chrome profile; an empty browser profile is expected. Your personal Chrome is not used.</li><li>Do not sign in to Chrome or enable Chrome sync. ${access}</li><li>${mappingRequired && mappingObservation === "browser" ? "Return to this Confirm tab and choose Observe page: it reports generic visible controls only and returns BROWSER_MAPPING_REQUIRED; it does not connect chat." : `Return to this Confirm tab to confirm the session and discover models${mappingRequired ? " after a verified chat map is available; confirmation is currently disabled" : ""}.`}</li></ol>${cookieForm}<form method="post" action="${route}"><button type="submit"${mappingRequired && mappingObservation !== "browser" ? ' disabled aria-disabled="true"' : ""}>${mappingRequired && mappingObservation === "browser" ? "Observe page and report (chat map missing)" : "Confirm session and discover models"}</button></form><form method="post" action="${route}/cancel"><button type="submit">Cancel connection</button></form><p>Repeated Connect clicks reuse the same pending setup in this plugin instance. Cancel closes only its temporary browser profile; it does not touch your personal Chrome profile. Confirmation reads the model picker but sends no chat message. A verified selector map is required. This page expires after ${Math.max(1, Math.round(timeoutMs / 60000))} minutes.</p>`)
       return
     }
     if (req.method !== "POST" || req.headers.origin !== origin || !isImport && (Number(req.headers["content-length"] || 0) > 0 || req.headers["transfer-encoding"])) {
@@ -83,14 +95,20 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, validate,
       // Cancellation must settle even while a long validation/import is
       // running; the late result is ignored because finish() is idempotent
       // and the settled flag blocks any second settlement.
-      if (settled) { recovery(res, 409, "This connection setup has already finished."); return }
+      if (settled) { recovery(res, 409, "This connection setup has already finished. Return to your host and start a new Connect if you still want to connect; cancelling, confirming or importing again cannot reopen this setup.", null, true); return }
       res.setHeader("Content-Type", "text/plain; charset=utf-8")
       res.end("Connection cancelled. Return to your host. Only this pending setup is being closed; your personal Chrome profile is unchanged.",
         () => finish(new Error("BROWSER_SIGN_IN_CANCELLED")))
       return
     }
-    if (checking || settled) { recovery(res, 409, "Operation already in progress. Wait for it to finish before confirming again."); return }
-    checking = true
+    if (settled) { recovery(res, 409, "This connection setup has already finished. Return to your host and start a new Connect if you still want to connect; confirming or importing again cannot reopen this setup.", null, true); return }
+    if (checking) {
+      const running = checking === "import" ? "A cookie import" : "A confirmation check"
+      const attempted = isImport ? "importing cookies" : "confirming"
+      recovery(res, 409, `${running} is already in progress. Wait for it to finish before ${attempted}; nothing was started twice and no chat was sent.`)
+      return
+    }
+    checking = isImport ? "import" : "confirm"
     try {
       // A missing map is already known before looking at any uploaded file.
       // Reject both methods before parsing or mutating a browser session —
@@ -181,10 +199,18 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, validate,
           recovery(res, 409, `BROWSER_MAPPING_REQUIRED: ${sessionKind}, but chat is unavailable until a reviewed chat map is configured. No chat was sent.`, new Error("BROWSER_MAPPING_REQUIRED"))
           return
         }
-        // validate() now returns the discovered model count (Gap G8).
+        // validate() returns the discovered model count (Gap G8).
         // State the number so the user can check it against the menu
-        // they saw. A count of 0 cannot occur here: discoverModels()
-        // throws on an empty catalogue.
+        // they saw. Confirm succeeds ONLY on a positive count: zero
+        // models, or no count at all, means the site was not truly
+        // ready (still hydrating, welcome/consent unfinished, or an
+        // empty catalogue), however validation produced it. That is
+        // a retryable not-ready on this same helper, never a
+        // connection with "Discovered 0/undefined models".
+        if (!Number.isInteger(result) || result < 1) {
+          recovery(res, 409, "Not ready. No usable models were discovered yet. Finish any welcome, language or consent screens in the website tab, wait until its chat and model picker are visible, then try confirmation again.")
+          return
+        }
         const modelCount = result
         // Finish only after the response flushes: finish() destroys
         // connections, which must not reset this success page.
@@ -199,13 +225,33 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, validate,
       const rowDetail = typeof error?.rowIndex === "number" && typeof error?.rule === "string"
         ? ` Cookie row ${error.rowIndex + 1}: ${error.rule}. No cookie name or value is shown.`
         : ""
+      const codeHead = typeof error?.code === "string" ? error.code
+        : String(error?.message || "").split(":", 1)[0]
+      const code = /^[A-Z][A-Z0-9_]{2,63}$/.test(codeHead) ? codeHead : null
+      const failureMessage = isImport
+        ? pasteCookies
+          ? `Not ready.${rowDetail} The cookie paste was not accepted and no session was imported. Correct the paste (only your own ${label} cookie, as name=value or a JSON export; never Google cookies or another person's session), then apply the corrected paste again. Confirmation comes after a successful import. No raw error or credential is shown.`
+          : `Not ready.${rowDetail} The cookie file was not accepted and no session was imported. Choose a correct own-site JSON cookie file for ${label} (never Google cookies or another person's session), then import it again. Confirmation comes after a successful import. No raw error or credential is shown.`
+        : code === "BROWSER_LOGIN_REQUIRED" || code === "BROWSER_SESSION_EXPIRED"
+          ? importCookies
+            ? `${code}: Not ready — the imported session is not signed in on the website tab, or it has expired. Finish any sign-in or consent the website itself asks for there, open a usable text chat, then confirm again. A second import cannot be applied to this setup; if the website will not accept this session, cancel and start a new connection. No raw error or credential is shown.`
+            : `${code}: Not ready — sign in manually in the website tab${manualGoogle ? " (Continue with Google only if the website offers it)" : guestOnly ? " or finish the guest welcome/consent screens" : ""}, finish any consent or language screens, open a usable text chat, then return here and confirm again. No cookie extraction or re-import is needed for this browser sign-in. No raw error or credential is shown.`
+          : code === "BROWSER_CAPTCHA_REQUIRED"
+            ? `${code}: Not ready — a CAPTCHA/bot check is showing in the website tab. Complete it yourself there if you choose, then confirm again; it is never solved or bypassed automatically. No raw error or credential is shown.`
+            : code === "BROWSER_ACCESS_DENIED" || code === "BROWSER_RATE_LIMITED"
+              ? `${code}: Not ready — ${label} refused access (${code === "BROWSER_ACCESS_DENIED" ? "HTTP 403" : "HTTP 429"}) before confirmation could finish. The isolated profile is preserved and reused by the next Connect; complete any ordinary website check yourself in the website tab, or stop and reconnect explicitly only after normal access returns. MaxRouter will not bypass, solve, reload or retry the access stop. No raw error or credential is shown.`
+              : code && code.includes("TERMS")
+                ? `${code}: Not ready — the website is asking for a Terms/consent choice in the website tab. Accept or decline it yourself there, then confirm again only if you accepted. No raw error or credential is shown.`
+                : importCookies
+                  ? `Not ready${code ? ` (${code})` : ""}. Check the website tab: finish any consent, language or sign-in screen there and open a usable text chat with models visible, then confirm again. A second import cannot be applied to this setup. No raw error or credential is shown.`
+                  : `Not ready${code ? ` (${code})` : ""}. Finish sign-in, consent and language screens in the website tab, open a usable text chat with models visible, then confirm again. No cookie extraction or re-import is needed for this browser sign-in. No raw error or credential is shown.`
       const message = error?.message === "COOKIE_IMPORT_RESTART_REQUIRED"
         ? error.browserAccessCode === "BROWSER_RATE_LIMITED"
           ? `${access ? access + " " : ""}Cookie import stopped at the rate limit for ${label}. Wait until normal access is restored, then explicitly reconnect; do not rotate session, profile or account, do not re-paste cookies, and do not resend to evade the limit. No second file can be applied to this setup. No raw error or credential is shown.`
           : `${access ? access + " " : ""}Cookie import could not finish safely. ${access ? "Cancel this setup. Only after normal website access is restored, explicitly start a new connection with a fresh profile" : "Cancel and start a new connection with a fresh profile"}; no second file can be applied to this profile. No raw error or credential is shown.`
-        : `Not ready.${rowDetail} Check the selected site's cookie file, session, consent and selector mapping locally, then try confirmation again. No raw error or credential is shown.`
+        : failureMessage
       recovery(res, 409, message)
-    } finally { checking = false }
+    } finally { checking = null }
   })
   server.headersTimeout = 5_000
   // Validation/import handlers legitimately run longer than 10 s

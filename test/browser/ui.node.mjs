@@ -44,6 +44,7 @@ const selectors = {
   busy: "#busy", error: "#error", modelSelect: "#models"
 }
 const g4fSelectors = { ...selectors, providerSelect: "#provider" }
+const helperUrl = (runtime) => [...runtime.helpers][0].url
 function html({ neverDone = false, siteError = false, ambiguous = false, resetModelOnSelect = false, resetModelOnInput = false, resetModelOnFollowup = false, asyncNewChatMs = 0, generationMs = 350, customPicker = false, conversationLayout = false, newChatAfterAnswer = null, newChatHiddenAlways = false, brokenNewChat = false, preExistingAnswers = 0, narrowSend = false, dupComposer = false, dupSend = false, narrowAfterFirstSend = false, dupNewChat = false, modelCount = 0, challengeOnDispatch = 0, challengeSolveMs = 0, badgeAlways = false, sendNoop = false, sendDead = false, slowDispatchMs = 0, badgeOnDispatch = 0, slowModelIndex = -1, slowGenerationMs = 0, duckSendLabel = false, duckProduction = false, lunaMs = 300, otherMs = 300, duckPushback = "none" } = {}) {
   if (duckProduction) return duckProductionHtml({ lunaMs, otherMs, duckPushback })
   if (customPicker) return customPickerHtml({ asyncNewChatMs, generationMs, conversationLayout, newChatAfterAnswer, newChatHiddenAlways, narrowSend, dupComposer, dupSend, narrowAfterFirstSend, dupNewChat, challengeOnDispatch, challengeSolveMs, badgeAlways, sendNoop, sendDead, slowDispatchMs, badgeOnDispatch, slowModelIndex, slowGenerationMs, duckSendLabel, resetModelOnInput })
@@ -302,6 +303,7 @@ async function fixture(options = {}, targetSite = site) {
   const submissions = []
   await context.exposeBinding("recordSubmit", (_source, entry) => submissions.push({ ...entry, at: Date.now() }))
   await context.route("**/*", (route) => {
+    if (route.request().url().startsWith("http://127.0.0.1:")) return route.continue()
     if (route.request().url() === targetSite.url) return route.fulfill({ contentType: "text/html", body: html(options) })
     return route.abort()
   })
@@ -926,7 +928,7 @@ test("browser authorization completes only after explicit user confirmation", as
     const result = flow.callback().then((credential) => { resolved = true; return credential })
     await new Promise((resolve) => setTimeout(resolve, 25))
     assert.equal(resolved, false)
-    const response = await fetch(flow.url, { method: "POST", headers: { origin: new URL(flow.url).origin } })
+    const response = await fetch(helperUrl(runtime), { method: "POST", headers: { origin: new URL(helperUrl(runtime)).origin } })
     assert.equal(response.status, 200)
     assert.match(await response.text(), /Discovered 2 enabled models/)
     const credential = await result
@@ -948,9 +950,9 @@ test("unmapped browser (AskAI) opens the site but cannot confirm credentials or 
     const flow = await runtime.authorize()
     assert.equal(page.url(), target.url)
     assert.equal(await page.locator("#prompt").count(), 1)
-    const helperPage = await (await fetch(flow.url)).text()
+    const helperPage = await (await fetch(helperUrl(runtime))).text()
     assert.ok(helperPage.includes("BROWSER_MAPPING_REQUIRED"))
-    const response = await fetch(flow.url, { method: "POST", headers: { origin: new URL(flow.url).origin } })
+    const response = await fetch(helperUrl(runtime), { method: "POST", headers: { origin: new URL(helperUrl(runtime)).origin } })
     assert.equal(response.status, 409)
     assert.ok((await response.text()).includes("BROWSER_MAPPING_REQUIRED"))
     assert.equal(runtime.catalogues.size, 0)
@@ -1153,12 +1155,12 @@ test("cookie connection seeds only its isolated browser, discovers models and sa
     const flow = await runtime.authorize("cookies")
     const form = new FormData()
     form.set("cookies", new Blob([JSON.stringify([{ name: "fixture_session", value: "synthetic-import", domain: "duck.ai", path: "/", secure: true, httpOnly: false }, { name: "__Host-fixture", value: "synthetic-host", domain: "duck.ai", path: "/", secure: true, httpOnly: false }])], { type: "application/json" }), "own-site.json")
-    const origin = new URL(flow.url).origin
-    const imported = await fetch(`${flow.url}/cookies`, { method: "POST", headers: { origin }, body: form })
+    const origin = new URL(helperUrl(runtime)).origin
+    const imported = await fetch(`${helperUrl(runtime)}/cookies`, { method: "POST", headers: { origin }, body: form })
     assert.equal(imported.status, 200)
     const sessionPage = context.pages()[0]
     assert.equal(await sessionPage.evaluate(() => document.cookie.includes("fixture_session=synthetic-import") && document.cookie.includes("__Host-fixture=synthetic-host")), true)
-    const confirmed = await fetch(flow.url, { method: "POST", headers: { origin } })
+    const confirmed = await fetch(helperUrl(runtime), { method: "POST", headers: { origin } })
     assert.equal(confirmed.status, 200)
     assert.match(await confirmed.text(), /Discovered 2 enabled models/)
     const credential = await flow.callback()
@@ -1178,7 +1180,7 @@ test("inline cookie paste returns no URL and connects a mapped site from the pas
   try {
     const value = JSON.stringify([{ name: "fixture_session", value: "synthetic-inline", domain: "gemmaai.online", path: "/", secure: true, httpOnly: true, sameSite: "lax" }])
     const flow = await runtime.authorize("cookie-paste", value)
-    assert.equal(flow.url, "")
+    assert.equal(helperUrl(runtime), "")
     assert.equal(flow.method, "auto")
     assert.match(flow.instructions, /No helper page was opened/)
     assert.equal(runtime.helpers.size, 0)
@@ -2411,8 +2413,8 @@ for (const siteId of ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", 
     }
     try {
       const flow = await runtime.authorize("browser")
-      const origin = new URL(flow.url).origin
-      assert.equal((await fetch(flow.url, { method: "POST", headers: { origin } })).status, 200)
+      const origin = new URL(helperUrl(runtime)).origin
+      assert.equal((await fetch(helperUrl(runtime), { method: "POST", headers: { origin } })).status, 200)
       const credential = await flow.callback()
       assert.equal(credential.refresh, `browser:${siteId}`)
       const models = await runtime.models(credential.access)
@@ -2448,8 +2450,8 @@ test("arena: synthetic selectors without explicit catalogue scope fail confirmat
   runtime.context = async () => context
   try {
     const flow = await runtime.authorize("browser")
-    const origin = new URL(flow.url).origin
-    const response = await fetch(flow.url, { method: "POST", headers: { origin } })
+    const origin = new URL(helperUrl(runtime)).origin
+    const response = await fetch(helperUrl(runtime), { method: "POST", headers: { origin } })
     assert.equal(response.status, 409)
     assert.match(await response.text(), /BROWSER_MAPPING_REQUIRED/)
     assert.equal(submissions.length, 0)
@@ -2520,7 +2522,10 @@ test("OpenCode 2 setup routes streamed Requests locally, reuses conversations an
     const connect = async () => {
       const flow = await methods[0].authorize({})
       assert.equal(flow.mode, "auto")
-      assert.equal((await fetch(flow.url, { method: "POST", headers: { origin: new URL(flow.url).origin } })).status, 200)
+      assert.equal(flow.url, "")
+      const fixtureContext = (await [...fixtures.values()][0]).context
+      const confirmUrl = fixtureContext.pages().find((page) => page.url().startsWith("http://127.0.0.1:")).url()
+      assert.equal((await fetch(confirmUrl, { method: "POST", headers: { origin: new URL(confirmUrl).origin } })).status, 200)
       active = await flow.callback
       return active
     }
@@ -2878,16 +2883,16 @@ test("repeated Connect opens one fixture setup and the real helper confirms gues
   const runtime = new BrowserRuntime("duckai", { selectors })
   let opened = 0
   runtime.context = async () => { opened++; return context }
-  const helperContext = await browser.newContext()
   try {
     const [first, repeated] = await Promise.all([runtime.authorize(), runtime.authorize()])
     assert.equal(first, repeated)
+    assert.equal(first.url, "")
     assert.equal(opened, 1)
-    const helperOrigin = new URL(first.url).origin
-    await helperContext.route("**/*", (route) => new URL(route.request().url()).origin === helperOrigin ? route.continue() : route.abort())
-    const page = await helperContext.newPage()
-    await page.goto(first.url)
-    assert.equal(await page.getByRole("heading", { name: "Two windows, one connection" }).count(), 1)
+    assert.equal(context.pages().length, 2)
+    const page = context.pages().find((candidate) => candidate.url().startsWith("http://127.0.0.1:"))
+    assert.ok(page)
+    assert.match(await page.title(), /MaxRouter Confirm/)
+    assert.equal(await page.getByRole("heading", { name: "One window, two tabs" }).count(), 1)
     assert.ok((await page.locator("body").innerText()).includes("Do not sign in to Chrome"))
     assert.ok((await page.locator("body").innerText()).includes("Guest access"))
     const confirm = page.getByRole("button", { name: "Confirm session and discover models", exact: true })
@@ -2898,21 +2903,19 @@ test("repeated Connect opens one fixture setup and the real helper confirms gues
     assert.equal(runtime.authorization, null)
     assert.equal(submissions.length, 0)
     assert.equal(opened, 1)
-  } finally { await runtime.dispose(); await helperContext.close(); await context.close() }
+  } finally { await runtime.dispose(); await context.close() }
 })
 
 test("unmapped helper (AskAI) offers Observe instead of impossible confirmation and Cancel closes only its setup", async () => {
   const { context, submissions } = await fixture({}, siteById("askai"))
   const runtime = new BrowserRuntime("askai")
   runtime.context = async () => context
-  const helperContext = await browser.newContext()
   try {
     const flow = await runtime.authorize()
-    const helperOrigin = new URL(flow.url).origin
-    await helperContext.route("**/*", (route) => new URL(route.request().url()).origin === helperOrigin ? route.continue() : route.abort())
-    const page = await helperContext.newPage()
-    await page.goto(flow.url)
-    assert.equal(await page.getByRole("heading", { name: "AskAI.free: browser setup only", exact: true }).count(), 1)
+    assert.equal(flow.url, "")
+    const page = context.pages().find((candidate) => candidate.url().startsWith("http://127.0.0.1:"))
+    assert.ok(page)
+    assert.equal(await page.getByRole("heading", { name: "MaxRouter Confirm — AskAI.free: browser setup only", exact: true }).count(), 1)
     // No impossible confirmation: the only submit action is the
     // read-only Observe report, which cannot connect chat.
     assert.equal(await page.getByRole("button", { name: "Confirm session and discover models", exact: true }).count(), 0)
@@ -2920,10 +2923,9 @@ test("unmapped helper (AskAI) offers Observe instead of impossible confirmation 
     await page.getByRole("button", { name: "Cancel connection", exact: true }).click()
     await assert.rejects(flow.callback(), /BROWSER_SIGN_IN_CANCELLED/)
     assert.equal(context.pages().length, 0)
-    assert.equal(page.isClosed(), false) // helper/personal browser is not the plugin website context
     assert.equal(runtime.authorization, null)
     assert.equal(submissions.length, 0)
-  } finally { await runtime.dispose(); await helperContext.close(); await context.close() }
+  } finally { await runtime.dispose(); await context.close() }
 })
 
 test("failed confirmation offers real Back and Cancel controls without opening another setup or auto-retrying", async () => {
@@ -2955,28 +2957,23 @@ test("failed confirmation offers real Back and Cancel controls without opening a
   } finally { helper.cancel(); await context.close() }
 })
 
-test("closing the actual pending website context settles authorization and leaves the helper browser untouched", async () => {
+test("closing the actual pending one-window context settles authorization", async () => {
   const { context, submissions } = await fixture()
   const runtime = new BrowserRuntime("duckai")
   let opened = 0, timer
   runtime.context = async () => { opened++; return context }
-  const helperContext = await browser.newContext()
   try {
     const flow = await runtime.authorize()
-    const origin = new URL(flow.url).origin
-    await helperContext.route("**/*", (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
-    const page = await helperContext.newPage()
-    await page.goto(flow.url)
+    assert.equal(flow.url, "")
+    assert.equal(context.pages().length, 2)
     const outcome = flow.callback().then(() => "unexpected-success", (error) => error.message)
     await context.close()
     assert.equal(await Promise.race([outcome, new Promise((resolve) => { timer = setTimeout(() => resolve("still-pending"), 2000) })]), "BROWSER_SIGN_IN_CANCELLED")
     assert.equal(runtime.authorization, null)
     assert.equal(runtime.helpers.size, 0)
-    assert.equal(page.isClosed(), false)
-    assert.equal(helperContext.pages().length, 1)
     assert.equal(submissions.length, 0)
     assert.equal(opened, 1) // closure must never open a replacement browser
-  } finally { clearTimeout(timer); await runtime.dispose(); await helperContext.close(); await context.close() }
+  } finally { clearTimeout(timer); await runtime.dispose(); await context.close() }
 })
 
 // Site-shaped, sanitized intercepted fixtures. Never evidence of live access.
@@ -3377,11 +3374,11 @@ for (const [status, code] of [[403, "BROWSER_ACCESS_DENIED"], [429, "BROWSER_RAT
 for (const [status, code] of [[403, "BROWSER_ACCESS_DENIED"], [429, "BROWSER_RATE_LIMITED"]]) {
   test(`cookie navigation ${status} is explained safely and cannot apply a second file or connect`, async () => {
     const context = await browser.newContext()
-    const helperContext = await browser.newContext()
     let visits = 0, mutations = 0
     const addCookies = context.addCookies.bind(context)
     context.addCookies = async (cookies) => { mutations++; return addCookies(cookies) }
     await context.route("**/*", (route) => {
+      if (route.request().url().startsWith("http://127.0.0.1:")) return route.continue()
       if (route.request().url() !== site.url) return route.abort()
       visits++
       return route.fulfill({ status, contentType: "text/html", body: html() })
@@ -3390,13 +3387,14 @@ for (const [status, code] of [[403, "BROWSER_ACCESS_DENIED"], [429, "BROWSER_RAT
     runtime.context = async () => context
     try {
       const flow = await runtime.authorize("cookies")
-      const helper = await helperContext.newPage()
-      await helper.goto(flow.url)
+      assert.equal(flow.url, "")
+      const helper = context.pages().find((candidate) => candidate.url().startsWith("http://127.0.0.1:"))
+      assert.ok(helper)
       const file = JSON.stringify([{ name: "session", value: "synthetic-cookie-not-for-output", domain: "duck.ai", path: "/", secure: true, httpOnly: true }])
       const form = new FormData()
       form.set("cookies", new Blob([file], { type: "application/json" }), "fixture.json")
-      const origin = new URL(flow.url).origin
-      const response = await fetch(`${flow.url}/cookies`, { method: "POST", headers: { origin }, body: form })
+      const origin = new URL(helperUrl(runtime)).origin
+      const response = await fetch(`${helperUrl(runtime)}/cookies`, { method: "POST", headers: { origin }, body: form })
       assert.equal(response.status, 409)
       const text = await response.text()
       assert.match(text, new RegExp(code))
@@ -3408,14 +3406,14 @@ for (const [status, code] of [[403, "BROWSER_ACCESS_DENIED"], [429, "BROWSER_RAT
       } else assert.match(text, /fresh profile/)
       assert.match(text, /no second file/i)
       assert.equal(text.includes("synthetic-cookie-not-for-output"), false)
-      assert.equal((await fetch(`${flow.url}/cookies`, { method: "POST", headers: { origin }, body: form })).status, 409)
-      assert.equal((await fetch(flow.url, { method: "POST", headers: { origin } })).status, 409)
+      assert.equal((await fetch(`${helperUrl(runtime)}/cookies`, { method: "POST", headers: { origin }, body: form })).status, 409)
+      assert.equal((await fetch(helperUrl(runtime), { method: "POST", headers: { origin } })).status, 409)
       assert.equal(visits, 1)
       assert.equal(mutations, 1)
       assert.equal(runtime.catalogues.size, 0)
       await helper.getByRole("button", { name: "Cancel connection", exact: true }).click()
       await assert.rejects(flow.callback(), /BROWSER_SIGN_IN_CANCELLED/)
-    } finally { await runtime.dispose(); await helperContext.close(); await context.close() }
+    } finally { await runtime.dispose(); await context.close() }
   })
 }
 

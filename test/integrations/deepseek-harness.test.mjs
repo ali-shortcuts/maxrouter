@@ -202,7 +202,7 @@ test("DSH exact model resolution validates the live catalogue and preserves the 
   expect(resolvedModelFromCatalog("multiverse-gemma", "ui2-22222222222222222222222222222222", catalog)).toEqual({
     provider: "multiverse-gemma",
     id: "ui2-22222222222222222222222222222222",
-    name: "Gemma Fast (untested)",
+    name: "Gemma Fast",
     inputModalities: ["text"],
   })
   expect(() => resolvedModelFromCatalog("multiverse-gemma", "removed-model", catalog)).toThrow("BROWSER_MODEL_UNAVAILABLE")
@@ -418,7 +418,7 @@ test("DSH model gate and catalogue projection fail closed on conflicting duplica
   // One id with two different labels is an ambiguous catalogue:
   // the id fails closed whole instead of first-wins.
   expect(infos).toEqual([
-    { provider: "multiverse-gemma", id: "ui2-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", name: "Gemma A (untested)", inputModalities: ["text"] },
+    { provider: "multiverse-gemma", id: "ui2-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", name: "Gemma A", inputModalities: ["text"] },
   ])
 })
 
@@ -764,22 +764,22 @@ test("DSH capability honesty: name suffix from model-test flags only, no invente
   ]
   const infos = modelInfosFromCatalog("maxrouter-gemma", catalog)
   expect(infos.map((m) => m.name)).toEqual([
-    "No Flags (untested)",
-    "Empty Claim (untested)",
-    "Answers Only (untested for tools)",
-    "Tool Proven (L4 tool proven)",
-    "Repair Proven (L4 tool proven, repair-assisted)",
-    "Coding Proven (L5 coding proven)",
-    "Tool Failed (tool test failed)",
-    "Stale Proof (untested)",
-    "Inflated (untested)",
-    "Junk Flags (untested)",
+    "No Flags",
+    "Empty Claim",
+    "Answers Only",
+    "Tool Proven",
+    "Repair Proven",
+    "Coding Proven",
+    "Tool Failed",
+    "Stale Proof",
+    "Inflated",
+    "Junk Flags",
   ])
   // Exactly the DSH fields already in use: no context/pricing/tool fields invented.
   for (const info of infos)
     expect(Object.keys(info).sort()).toEqual(["id", "inputModalities", "name", "provider"])
   // Resolution carries the same honest suffix as listing.
-  expect(resolvedModelFromCatalog("maxrouter-gemma", "ui2-44444444444444444444444444444444", catalog).name).toBe("Tool Proven (L4 tool proven)")
+  expect(resolvedModelFromCatalog("maxrouter-gemma", "ui2-44444444444444444444444444444444", catalog).name).toBe("Tool Proven")
 })
 
 test("DSH stall/checkpoint failures surface MAXROUTER_ codes, checkpoint id and resumable guidance", () => {
@@ -974,7 +974,7 @@ test("DSH empty or all-dropped catalogue is a coded error, not a silent empty li
   expect(() => listedModelInfos("maxrouter-gemma", [{ id: "ui-nothex", name: "Broken" }]))
     .toThrow("BROWSER_CATALOGUE_EMPTY")
   expect(listedModelInfos("maxrouter-gemma", [{ id: "ui2-11111111111111111111111111111111", name: "Gemma UI" }]))
-    .toEqual([{ provider: "maxrouter-gemma", id: "ui2-11111111111111111111111111111111", name: "Gemma UI (untested)", inputModalities: ["text"] }])
+    .toEqual([{ provider: "maxrouter-gemma", id: "ui2-11111111111111111111111111111111", name: "Gemma UI", inputModalities: ["text"] }])
 })
 
 test("DSH concurrent list/resolve discovery coalesces; failures are neither retried nor cached", async () => {
@@ -1040,18 +1040,18 @@ test("DSH capability expiry is capped at the claim TTL plus clock skew (M2)", ()
     { id: `ui2-${"5".repeat(32)}`, name: "L4 Past Cap", modelTestFlags: at(4, cap + 1) },
   ]
   expect(modelInfosFromCatalog("maxrouter-gemma", catalog, now).map((m) => m.name)).toEqual([
-    "At Cap (L5 coding proven)",
-    "Past Cap (untested)",
-    "Year 9999 (untested)",
-    "L4 At Cap (L4 tool proven)",
-    "L4 Past Cap (untested)",
+    "At Cap",
+    "Past Cap",
+    "Year 9999",
+    "L4 At Cap",
+    "L4 Past Cap",
   ])
   // Resolution applies the same cap as listing.
   expect(resolvedModelFromCatalog("maxrouter-gemma", catalog[2].id, catalog, now).name)
-    .toBe("Year 9999 (untested)")
+    .toBe("Year 9999")
   // A non-finite clock cannot validate any expiry.
   expect(modelInfosFromCatalog("maxrouter-gemma", [catalog[0]], Number.NaN)[0].name)
-    .toBe("At Cap (untested)")
+    .toBe("At Cap")
 })
 
 test("DSH catalogue rows require a scoped ui2- or legacy ui- identity shape (M2)", () => {

@@ -1,6 +1,7 @@
 import { link, lstat, mkdir, open, rename, unlink } from "node:fs/promises"
 import { constants as fsConstants } from "node:fs"
 import { createHash, randomUUID } from "node:crypto"
+import { AsyncLocalStorage } from "node:async_hooks"
 import { dirname, join } from "node:path"
 import { profileRoot } from "./profiles.mjs"
 import { validFingerprint } from "./hardening.mjs"
@@ -10,6 +11,34 @@ import { buildInfo } from "../core/version.mjs"
 import { NETWORK_FAILURE_CODES } from "./network-errors.mjs"
 
 const NETWORK_CODES = new Set(NETWORK_FAILURE_CODES)
+
+// One flowKey per user action, linking its connect -> discovery ->
+// chat particles. The ambient context carries the key through every
+// nested operation/stage/turn particle of that action (tool-loop
+// inside chat, discovery inside connect, stage records inside any
+// wrapper), so no route has to thread it by hand and no inner
+// particle mints a competing key. Hash-only: derived from a random
+// UUID, never from profile/conversation/account identity.
+const FLOW_KEY = /^[0-9a-f]{16}$/
+const bugFlowContext = new AsyncLocalStorage()
+export function validBugFlowKey(value) {
+  return typeof value === "string" && FLOW_KEY.test(value) ? value : null
+}
+export function newBugFlowKey() {
+  return createHash("sha256").update(randomUUID()).digest("hex").slice(0, 16)
+}
+export function currentBugFlowKey() {
+  return validBugFlowKey(bugFlowContext.getStore())
+}
+// Run fn as one user action: an explicit/ambient key is reused
+// (nested wrappers share the outer flow), otherwise a fresh key is
+// minted. Deferred callbacks that fire outside the originating
+// async context (helper-page validate/import) re-enter with the
+// captured key so their terminal particles join the same flow.
+export function withBugFlow(flowKey, fn) {
+  return bugFlowContext.run(
+    validBugFlowKey(flowKey) ?? currentBugFlowKey() ?? newBugFlowKey(), fn)
+}
 
 // MaxRouter bug monitor: the OMNIX-style flight recorder for the
 // browser bridge. One bounded JSONL file records connect, discovery,
@@ -26,6 +55,16 @@ export const BUG_MONITOR_SCHEMA_VERSION = 1
 export const BUG_MONITOR_MAX_ENTRIES = 300
 export const BUG_MONITOR_MAX_BYTES = 262_144
 const MAX_LINE_BYTES = 8_192
+// Hot-path recording (recordBugEvent, awaited inside connect/chat/
+// discovery) must never stall the operation it observes: when another
+// process holds the diagnostics lock, the record is dropped after this
+// short wait instead of queueing for the full lock deadline. Several
+// awaited records per operation at the old 5s deadline stacked into
+// 15s+ stalls (and test timeouts) whenever hosts/lanes ran in
+// parallel. Direct appendBugEvent/export callers keep the full wait:
+// they explicitly asked for the write and must not lose it.
+const BUG_RECORD_LOCK_WAIT_MS = 250
+const BUG_LOCK_WAIT_MS = 5_000
 const SITES = new Set(["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek", "unknown"])
 const OPERATIONS = new Set(["connect", "discovery", "chat", "tool-loop", "arena-section", "runtime", "doctor", "test"])
 const OUTCOMES = new Set(["started", "succeeded", "failed", "blocked", "cancelled", "uncertain"])
@@ -38,7 +77,7 @@ const COUNT_KEYS = ["models", "tools", "dispatchCount", "repairCount", "answerCo
   "menus", "modeOptions", "modalityOptions", "modelPickers",
   "triggers", "filters", "composerControls", "sendControls", "stopControls",
   "newChatControls", "answerActions", "generatingMarkers", "termsDialogs",
-  "selectedModels", "captures"]
+  "selectedModels", "captures", "tabs", "windows", "cookieRows"]
 const STAGE = /^[a-z][a-z0-9-]{0,63}$/
 const CODE = /^[A-Z][A-Z0-9_]{2,63}$/
 // Error names are an allowlist, not a shape: an arbitrary
@@ -131,10 +170,26 @@ function hostOf(value) {
       ? source.arch : process.arch
   }
 }
-function modelOf(value) {
+function modelOf(value, site = null) {
   const source = plain(value) ? value : {}
-  const id = typeof source.id === "string" && MODEL_ID.test(source.id) && !SECRETISH.test(source.id)
-    ? source.id : null
+  // Hosts present models provider-prefixed (`gemma/ui2-…`,
+  // `maxrouter-gemma/ui2-…`, account route
+  // `maxrouter-gemma--<account-uuid>/ui3-…`); the canonical identity
+  // is the bare ui2/ui3 hash. Strip only this site's own route
+  // prefixes — a foreign site's prefix is a wrong-site identity and
+  // stays dropped, never recorded as this site's model.
+  let rawId = typeof source.id === "string" ? source.id : null
+  if (rawId && typeof site === "string" && SITES.has(site) && site !== "unknown") {
+    const prefixes = [site, `maxrouter-${site}`, `multiverse-${site}`,
+      ...(site === "deepseek" ? ["deepseek-chat"] : [])]
+    for (const prefix of prefixes) {
+      if (rawId.startsWith(`${prefix}/`)) { rawId = rawId.slice(prefix.length + 1); break }
+      const account = new RegExp(`^${prefix}--[0-9a-f-]{36}/`).exec(rawId)
+      if (account) { rawId = rawId.slice(account[0].length); break }
+    }
+  }
+  const id = rawId && MODEL_ID.test(rawId) && !SECRETISH.test(rawId)
+    ? rawId : null
   const label = safeBugModelLabel(source.label)
   const identityText = id || label
   return {
@@ -165,7 +220,7 @@ export function classifyBugError(error) {
   if (!error) return null
   const source = plain(error) || error instanceof Error ? error : {}
   const codeAllowed = (value) => typeof value === "string" && CODE.test(value)
-    && /^(?:BROWSER|ARENA|INVALID|MODEL|COOKIE|ONE|MAXROUTER|MULTIVERSE)_/.test(value)
+    && /^(?:BROWSER|ARENA|INVALID|MODEL|COOKIE|ONE|MAXROUTER|MULTIVERSE|EXISTING)_/.test(value)
   let code = codeAllowed(source.code) ? source.code : null
   if (!code && typeof source.message === "string") {
     const head = source.message.split(":", 1)[0].trim()
@@ -188,13 +243,14 @@ export function classifyBugError(error) {
     // Gemma signed-in limit kind rides guestQuotaGate=false; the
     // false must not hide the quota diagnosis as a generic site error.
     errorClass = "rate-limit"; retrySafety = "manual"
-  } else if (/TERMS/.test(code) && code !== "ARENA_TERMS_HUMAN_CHOICE_REQUIRED") {
+  } else if (/TERMS/.test(code)) {
+    // Includes ARENA_TERMS_HUMAN_CHOICE_REQUIRED: a Terms stop the
+    // owner must accept/decline, never a CAPTCHA to solve.
     errorClass = "terms-required"; retrySafety = "manual"
   } else if (code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_AMBIGUOUS_RESPONSE"
     || (/_UNCERTAIN(?:_|$)/.test(code) && /TURN|SWITCH/.test(code))) {
     errorClass = "uncertain"; retrySafety = "unsafe"
   } else if (/CAPTCHA|CHALLENGE/.test(code)
-    || code === "ARENA_TERMS_HUMAN_CHOICE_REQUIRED"
     || source.challengeWaiting === true) {
     errorClass = "human-required"; retrySafety = "manual"
   } else if (code.startsWith("COOKIE_")) {
@@ -229,8 +285,8 @@ export function classifyBugError(error) {
     errorClass = "guard"; retrySafety = "unknown"
   } else if (code.startsWith("MODEL_TEST_")) {
     errorClass = "model-test"; retrySafety = "unknown"
-  } else if (code === "BROWSER_LAYOUT_CHANGED" || code.includes("MAPPING") || code.includes("CATALOGUE")) {
-    errorClass = code === "BROWSER_LAYOUT_CHANGED" ? "layout" : "discovery"; retrySafety = "manual"
+  } else if (/LAYOUT/.test(code) || code.includes("MAPPING") || code.includes("CATALOGUE")) {
+    errorClass = /LAYOUT/.test(code) ? "layout" : "discovery"; retrySafety = "manual"
   } else if (code.includes("TOOL")) {
     errorClass = "tool"; retrySafety = "unknown"
   } else if (/GOOGLE_NOT_AVAILABLE/.test(code)) {
@@ -250,7 +306,8 @@ export function classifyBugError(error) {
     errorClass = "navigation"; retrySafety = "unknown"
   } else if (code.includes("TIMEOUT") || code.includes("BUSY") || code.includes("CAPACITY")) {
     errorClass = "transient"; retrySafety = "unknown"
-  } else if (/LAUNCH|PROFILE/.test(code)) {
+  } else if (/LAUNCH|PROFILE/.test(code)
+    || /^INVALID_BROWSER_(EXECUTABLE|CHANNEL|ENV_PATH|OPTIONS)$/.test(code)) {
     errorClass = "launch"; retrySafety = "manual"
   } else if (code.startsWith("INVALID_") || code.includes("UNSUPPORTED")) {
     errorClass = "invalid-request"; retrySafety = "manual"
@@ -317,8 +374,127 @@ export const BUG_STEPS = Object.freeze([
   "connect-confirm", "google-path",
   "cookie-paste", "cookie-import", "inspector-open", "inspector-view",
   "inspector-capture", "inspector-summary", "chat-routing",
-  "section-switch", "model-discovery", "chat-dispatch", "terms-gate", "unknown"
+  "section-switch", "model-discovery", "chat-dispatch", "terms-gate",
+  // Particle-level timeline steps (owner rule 2026-12-21): browser
+  // and tab lifecycle, human verification, login state, cookie
+  // validation and model selection are their own events in the one
+  // canonical timeline, never folded into a generic failure.
+  "browser-launch", "tab-open", "tab-focus", "tab-close",
+  "verification-seen", "verification-cleared", "login-state",
+  "cookie-validate", "model-select", "unknown"
 ])
+// Cause + next action: closed enums derived from the error class /
+// gate / outcome, so every failure in the one timeline names why it
+// stopped and the one exact next step. Never free text.
+export const BUG_CAUSES = Object.freeze(["none", "human-verification",
+  "login-required", "quota", "rate-limit", "site-refused",
+  "access-denied", "network", "mapping-missing", "layout-changed",
+  "cookie-rejected", "model-unavailable", "uncertain-dispatch",
+  "tool-guard", "timeout", "launch-failed", "terms-required",
+  "cancelled", "invalid-request", "site-error", "not-connected", "unknown"])
+export const BUG_NEXT_ACTIONS = Object.freeze(["none",
+  "solve-verification-in-site-tab", "sign-in-manually-in-site-tab",
+  "wait-then-retry-manually", "check-network-or-proxy",
+  "paste-own-site-cookie", "reconnect-website", "update-site-mapping",
+  "choose-another-model", "do-not-resend-check-site-tab",
+  "install-or-configure-browser", "accept-terms-manually-or-stop",
+  "fix-request-and-retry", "send-bug-monitor-file",
+  "open-browser-with-extension", "check-site-tab-manually"])
+function causeNextOf({ errorClass, code, gate, outcome, dispatched, stage, quotaGate }) {
+  if (outcome === "succeeded" || outcome === "started")
+    return { cause: "none", nextAction: "none" }
+  if (gate && /cloudflare|challenge/.test(gate))
+    return { cause: "human-verification", nextAction: "solve-verification-in-site-tab" }
+  if (gate && /terms|trial|dialog/.test(gate))
+    return { cause: "terms-required", nextAction: "accept-terms-manually-or-stop" }
+  if (gate === "gemma-quota")
+    return { cause: "quota", nextAction: quotaGate === "limit"
+      ? "wait-then-retry-manually" : "sign-in-manually-in-site-tab" }
+  if (gate === "deepseek-login" || gate === "google-sign-in")
+    return { cause: "login-required", nextAction: "sign-in-manually-in-site-tab" }
+  if (/EXISTING_BROWSER_(NOT_CONNECTED|NOT_SET_UP)/.test(code || ""))
+    return { cause: "not-connected", nextAction: "open-browser-with-extension" }
+  if (/EXISTING_BROWSER_/.test(code || ""))
+    return { cause: "unknown", nextAction: "check-site-tab-manually" }
+  if (gate === "cookie-entry")
+    return { cause: "cookie-rejected", nextAction: "paste-own-site-cookie" }
+  if (gate === "mapping")
+    return { cause: "mapping-missing", nextAction: "update-site-mapping" }
+  if (/MODEL_UNAVAILABLE|MODEL_NOT|MODEL_REQUIRED|MODEL_SELECTION_REQUIRED|ACCOUNT_MODEL_MISMATCH/.test(code || ""))
+    return { cause: "model-unavailable", nextAction: "choose-another-model" }
+  // Exact-code overrides: the class alone named the wrong owner
+  // step for these live connect/chat stops (reconnecting cannot fix
+  // an invalid request; signing in cannot create a Google button on
+  // a site that offers none; a cookie restart needs a reconnect,
+  // not another paste).
+  if (/GOOGLE_NOT_AVAILABLE/.test(code || ""))
+    return { cause: "login-required", nextAction: "reconnect-website" }
+  if (/ACCOUNT_NOT_CONNECTED|ACCOUNT_NOT_FOUND|ACCOUNT_IDENTITY_REQUIRED|ACCOUNT_DISABLED|BROWSER_NOT_READY|SESSION_TAB_CLOSED|TAB_UNAVAILABLE|WINDOW_CLOSED|CONNECT_FAILED|SIGN_IN_FAILED|REAUTHORIZATION_REQUIRED/.test(code || ""))
+    return { cause: "not-connected", nextAction: "reconnect-website" }
+  if (code === "COOKIE_IMPORT_RESTART_REQUIRED")
+    return { cause: "cookie-rejected", nextAction: "reconnect-website" }
+  // Codeless blocked particles: the stage itself is the diagnosis
+  // (a challenge/Terms/uncertain-dispatch observation carries no
+  // error code, and must not read as unknown/send-the-file).
+  if (!code && ["challenge-seen", "verification-seen"].includes(stage))
+    return { cause: "human-verification", nextAction: "solve-verification-in-site-tab" }
+  if (!code && ["terms-seen", "terms-gate", "terms-gate-seen"].includes(stage))
+    return { cause: "terms-required", nextAction: "accept-terms-manually-or-stop" }
+  if (!code && ["dispatch-uncertain", "stall-timeout"].includes(stage))
+    return { cause: "uncertain-dispatch", nextAction: "do-not-resend-check-site-tab" }
+  switch (errorClass) {
+    case "human-required": case "challenge":
+      return { cause: "human-verification", nextAction: "solve-verification-in-site-tab" }
+    case "login-required":
+      return { cause: "login-required", nextAction: "sign-in-manually-in-site-tab" }
+    case "google-not-available":
+      return { cause: "login-required", nextAction: "reconnect-website" }
+    case "quota-login":
+      return { cause: "quota", nextAction: "sign-in-manually-in-site-tab" }
+    case "rate-limit": case "rate-limited":
+      return { cause: "rate-limit", nextAction: "wait-then-retry-manually" }
+    case "access-denied":
+      return { cause: "access-denied", nextAction: "solve-verification-in-site-tab" }
+    case "site-refused":
+      return { cause: "site-refused", nextAction: "wait-then-retry-manually" }
+    case "network": case "navigation":
+      return { cause: "network", nextAction: "check-network-or-proxy" }
+    case "mapping-required": case "discovery": case "catalogue":
+      return { cause: /MODEL_UNAVAILABLE|MODEL_NOT/.test(code || "")
+        ? "model-unavailable" : "mapping-missing",
+        nextAction: /MODEL_UNAVAILABLE|MODEL_NOT/.test(code || "")
+        ? "choose-another-model" : "update-site-mapping" }
+    case "layout":
+      return { cause: "layout-changed", nextAction: "update-site-mapping" }
+    case "cookie-import":
+      return { cause: "cookie-rejected", nextAction: "paste-own-site-cookie" }
+    case "uncertain":
+      return { cause: "uncertain-dispatch", nextAction: "do-not-resend-check-site-tab" }
+    case "guard": case "tool": case "arena-section": case "section":
+    case "identity": case "model-test":
+      return { cause: "tool-guard", nextAction: "send-bug-monitor-file" }
+    case "transient": case "timeout":
+      // Queue/busy/capacity/sign-in timeouts precede any dispatch;
+      // a response timeout with unknown dispatch may already be on
+      // the site, so only proven-undispatched may advise a retry.
+      return { cause: "timeout", nextAction:
+        /QUEUE|BUSY|CAPACITY|SIGN_IN_TIMEOUT/.test(code || "")
+          || dispatched === false
+          ? "wait-then-retry-manually" : "do-not-resend-check-site-tab" }
+    case "launch":
+      return { cause: "launch-failed", nextAction: "install-or-configure-browser" }
+    case "terms-required": case "terms-gate": case "terms-human-choice":
+      return { cause: "terms-required", nextAction: "accept-terms-manually-or-stop" }
+    case "cancelled":
+      return { cause: "cancelled", nextAction: "none" }
+    case "invalid-request":
+      return { cause: "invalid-request", nextAction: "fix-request-and-retry" }
+    case "site-error":
+      return { cause: "site-error", nextAction: "wait-then-retry-manually" }
+    default:
+      return { cause: "unknown", nextAction: "send-bug-monitor-file" }
+  }
+}
 export const BUG_SECTIONS = Object.freeze([...SECTIONS])
 export const BUG_OUTCOMES = Object.freeze([
   "blocked", "fail-closed", "not-reached", "observed", "stopped",
@@ -337,7 +513,7 @@ const STALL_SHAPES = new Set(["busy-no-answer", "ended-no-answer",
 // enum + status/counts only; no URL, query, header or body field.
 const DIAGNOSES = new Set(["site-http-refusal", "stream-no-token",
   "chat-request-failed", "no-chat-request", "heading-only",
-  "answer-partial", "terms-gate", "quota-login", "challenge",
+  "answer-partial", "terms-gate", "quota-login", "challenge", "session-not-accepted",
   "marker-drift", "fake-completion", "unknown"])
 // Arena signed-in evidence (2026-12-20) exposed monitor gaps: the
 // route actually observed (/text vs the anonymous /text/direct
@@ -363,7 +539,7 @@ const TERMS_OUTCOMES = new Set(["seen", "accepted-by-owner",
 const GATES = new Set(["askai-trial", "infinall-terms",
   "infinall-cloudflare", "g4f-dialog", "t3-picker", "t3-challenge",
   "arena-terms", "arena-cloudflare", "gemma-quota", "duck-challenge", "deepseek-login",
-  "google-sign-in", "cookie-entry", "mapping", "unknown"])
+  "google-sign-in", "cookie-entry", "mapping", "existing-browser", "unknown"])
 const GATE_SIGNALS = new Set(["trial-offer", "email-offer",
   "terms-dialog", "cloudflare-challenge", "consent-dialog",
   "language-dialog", "panel-dialog", "picker-trigger",
@@ -529,13 +705,53 @@ function detailOf(value, error, errorCode = null, context = {}) {
   // The real error code outranks a caller-claimed detail code/status:
   // a rate-limit failure can never be relabelled 403 by its detail.
   const classified = classifyBugCode(errorCode ?? code)
+  const quotaGateValue = ["guest", "limit"].includes(source.quotaGate)
+    ? source.quotaGate
+    : ["guest", "limit"].includes(error?.quotaGate) ? error.quotaGate
+    : source.guestQuotaGate === true || error?.guestQuotaGate === true
+      ? "guest" : null
+  // Gemma's quota banner is a named site gate (gemma-quota), exactly
+  // like DeepSeek's login gate: derive it from the closed-enum quota
+  // fields the turn actually observed, so a quota stop never reads
+  // as a generic chat failure with no gate. An explicit caller gate
+  // always wins; another site never gains Gemma's gate.
+  const gateValue = GATES.has(source.gate) ? source.gate
+    : context.site === "gemma" && quotaGateValue
+        && !["succeeded", "started"].includes(context.outcome)
+      ? "gemma-quota"
+    : context.site === "deepseek"
+      && ["connect", "discovery"].includes(context.operation)
+      && (errorCode ?? code) === "BROWSER_LOGIN_REQUIRED"
+      ? "deepseek-login" : null
+  const causeNext = causeNextOf({
+    errorClass: context.errorClass ?? classified.errorClass,
+    code: errorCode ?? code, gate: gateValue, quotaGate: quotaGateValue,
+    outcome: context.outcome, dispatched: context.dispatched,
+    stage: context.stage ?? null })
   const full = {
     seq: intOrNull(source.seq, 100_000),
+    // Global order inside the one canonical timeline, assigned by
+    // the append path under the file lock (authoritative), plus the
+    // flow hash linking connect -> discovery -> chat particles of
+    // one user action. Hash-only: no profile/conversation identity.
+    globalSeq: intOrNull(source.globalSeq, 100_000_000),
+    flowKey: typeof source.flowKey === "string" && /^[0-9a-f]{16}$/.test(source.flowKey)
+      ? source.flowKey : null,
+    cause: causeNext.cause,
+    nextAction: causeNext.nextAction,
     turnKey,
     stepOutcome: DETAIL_OUTCOMES.has(source.stepOutcome) ? source.stepOutcome
       : DETAIL_OUTCOMES.has(source.outcome) ? source.outcome : null,
     stallShape: STALL_SHAPES.has(source.stallShape) ? source.stallShape : null,
-    diagnosis: DIAGNOSES.has(source.diagnosis) ? source.diagnosis
+    // A proven Gemma guest-quota gate outranks the network-shape
+    // diagnosis (a pre-submit quota stop has no chat POST, which
+    // otherwise misreads as no-chat-request).
+    diagnosis: gateValue === "gemma-quota" && quotaGateValue === "guest"
+      ? "quota-login"
+      : context.site === "deepseek" && source.authPath === "cookies"
+        && (errorCode ?? code) === "BROWSER_LOGIN_REQUIRED"
+        ? "session-not-accepted"
+      : DIAGNOSES.has(source.diagnosis) ? source.diagnosis
       : DIAGNOSES.has(error?.diagnosis) ? error.diagnosis : null,
     mode: TURN_MODES.has(source.mode) ? source.mode : null,
     busy: boolOrNull(source.busy),
@@ -552,8 +768,7 @@ function detailOf(value, error, errorCode = null, context = {}) {
       .includes(source.browserClass) ? source.browserClass : null,
     effectiveChannel: ["chrome", "msedge", "chromium"]
       .includes(source.effectiveChannel) ? source.effectiveChannel : null,
-    quotaGate: ["guest", "limit"].includes(source.quotaGate) ? source.quotaGate
-      : ["guest", "limit"].includes(error?.quotaGate) ? error.quotaGate : null,
+    quotaGate: quotaGateValue,
     toolLoop: {
       stage: TOOL_STAGES.has(loop.stage) ? loop.stage : null,
       outcome: DETAIL_OUTCOMES.has(loop.outcome) ? loop.outcome : null
@@ -607,13 +822,11 @@ function detailOf(value, error, errorCode = null, context = {}) {
     // only the code (connect-confirm/discovery paths). Derived from
     // closed enums only; an explicit caller gate always wins, and
     // chat/other sites never gain this gate by derivation.
-    gate: GATES.has(source.gate) ? source.gate
-      : context.site === "deepseek"
-        && ["connect", "discovery"].includes(context.operation)
-        && (errorCode ?? code) === "BROWSER_LOGIN_REQUIRED"
-        ? "deepseek-login" : null,
-    gateSignal: GATE_SIGNALS.has(source.gateSignal) ? source.gateSignal : null,
+    gate: gateValue,
+    gateSignal: GATE_SIGNALS.has(source.gateSignal) ? source.gateSignal
+      : gateValue === "gemma-quota" ? "quota-banner" : null,
     gateOutcome: GATE_OUTCOMES.has(source.gateOutcome) ? source.gateOutcome
+      : gateValue === "gemma-quota" ? "blocked"
       : context.site === "deepseek"
         && ["connect", "discovery"].includes(context.operation)
         && (errorCode ?? code) === "BROWSER_LOGIN_REQUIRED"
@@ -637,9 +850,14 @@ export function sanitizeBugEvent(input = {}) {
   const stageCandidate = source.stage ?? source.error?.browserStage
     ?? source.error?.innerStage ?? source.error?.snifferSnapshot?.stage
   const retrySource = plain(source.retry) ? source.retry : {}
-  const dispatched = typeof retrySource.dispatched === "boolean" ? retrySource.dispatched
+  // Proven not-delivered outranks every dispatch claim: a submit
+  // gesture was attempted (dispatchAttempted) yet bounded negative
+  // evidence proved the site never received the turn, so
+  // retry.dispatched is false, never true.
+  const dispatched = source.error?.notDispatched === true ? false
+    : typeof retrySource.dispatched === "boolean" ? retrySource.dispatched
     : typeof source.error?.dispatchAttempted === "boolean" ? source.error.dispatchAttempted
-      : source.error?.notDispatched === true ? false : null
+      : null
   // Outcome coherence: an event carrying an error is never recorded
   // as started/succeeded, whatever the caller claimed; the class
   // names blocked vs uncertain vs cancelled precisely.
@@ -656,7 +874,9 @@ export function sanitizeBugEvent(input = {}) {
   // no manual step (login/mapping/Terms) in the way; a succeeded or
   // merely-started event has nothing to retry.
   let safety = enumValue(retrySource.safety, RETRY_SAFETY)
-  if (!safety) safety = error ? error.retrySafety : "not-applicable"
+  if (!safety) safety = error ? error.retrySafety
+    : ["blocked", "failed", "uncertain", "cancelled"].includes(outcome)
+      ? "manual" : "not-applicable"
   if (outcome === "succeeded" || outcome === "started") safety = "not-applicable"
   else if (outcome === "uncertain" || error?.class === "uncertain") safety = "unsafe"
   else if (dispatched === true) safety = "unsafe"
@@ -676,7 +896,7 @@ export function sanitizeBugEvent(input = {}) {
     outcome,
     durationMs: boundedInt(source.durationMs, 7 * 24 * 3600_000) ?? 0,
     host: hostOf(source.host),
-    model: modelOf(source.model),
+    model: modelOf(source.model, source.site),
     error: error ? { class: error.class, code: error.code, name: error.name } : null,
     page: pageOf(source.page, source.error),
     retry: {
@@ -689,7 +909,9 @@ export function sanitizeBugEvent(input = {}) {
     },
     counts: countsOf(source.counts),
     detail: detailOf(source.detail, source.error, error?.code ?? null,
-      { site: source.site, operation: source.operation })
+      { site: source.site, operation: source.operation, outcome,
+        dispatched, errorClass: error?.class ?? null,
+        stage: typeof stageCandidate === "string" ? stageCandidate : null })
   }
 }
 
@@ -787,10 +1009,10 @@ async function removeLockIf(dir, lockPath, accept) {
   } catch { /* displaced lock left quarantined, never deleted */ }
   return false
 }
-async function withFileLock(dir, operation) {
+async function withFileLock(dir, operation, waitMs = BUG_LOCK_WAIT_MS) {
   const lockPath = join(dir, ".maxrouter-bugs.lock")
   const token = randomUUID()
-  const deadline = Date.now() + 5_000
+  const deadline = Date.now() + waitMs
   let handle = null
   for (;;) {
     try {
@@ -822,7 +1044,8 @@ async function withFileLock(dir, operation) {
         continue
       }
       if (Date.now() >= deadline) throw unsafe()
-      await new Promise((resolve) => setTimeout(resolve, 10))
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.min(10, deadline - Date.now())))
     }
   }
   // Heartbeat: a live holder refreshes the lock mtime so the stale
@@ -864,6 +1087,12 @@ async function readBoundedNoFollow(path, maxBytes) {
     return buffer.toString("utf8", 0, bytes)
   } finally { await handle.close().catch(() => {}) }
 }
+const canonicalJson = (value) => Array.isArray(value)
+  ? `[${value.map(canonicalJson).join(",")}]`
+  : plain(value)
+    ? `{${Object.keys(value).sort().map((key) =>
+        `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`
+    : JSON.stringify(value)
 async function readEvents(paths) {
   const stat = await checkedFile(paths.events)
   if (!stat) return { events: [], droppedLines: 0, oversized: false, lineCount: 0 }
@@ -879,12 +1108,23 @@ async function readEvents(paths) {
     try { parsed = JSON.parse(line) } catch { droppedLines++; continue }
     if (!plain(parsed)) { droppedLines++; continue }
     const sanitized = sanitizeBugEvent(parsed)
-    // Retain only lines already in exact sanitized form. A planted,
-    // legacy or hand-edited line is dropped, never carried into a
-    // support export — and counted, so doctor/summary can say the
-    // file was corrupt instead of silently reporting zero events.
-    if (JSON.stringify(sanitized) === line) events.push(sanitized)
-    else droppedLines++
+    // Retain only lines already in exact sanitized form. A planted
+    // or hand-edited line is dropped, never carried into a support
+    // export — and counted, so doctor/summary can say the file was
+    // corrupt instead of silently reporting zero events. One
+    // exception: a genuine pre-particle-timeline line (exact except
+    // the derived globalSeq/flowKey/cause/nextAction detail fields)
+    // is upgraded in place, never dropped for lacking new fields.
+    if (canonicalJson(sanitized) === canonicalJson(parsed)) events.push(sanitized)
+    else {
+      const legacy = { ...sanitized, detail: { ...sanitized.detail } }
+      delete legacy.detail.globalSeq
+      delete legacy.detail.flowKey
+      delete legacy.detail.cause
+      delete legacy.detail.nextAction
+      if (canonicalJson(legacy) === canonicalJson(parsed)) events.push(sanitized)
+      else droppedLines++
+    }
   }
   return { events: events.slice(-BUG_MONITOR_MAX_ENTRIES),
     droppedLines, oversized: false, lineCount: events.length + droppedLines }
@@ -904,6 +1144,10 @@ function summaryOf(events, paths, integrity = { droppedLines: 0, oversized: fals
   const displayPaths = { events: "diagnostics/maxrouter-bugs.jsonl",
     summary: "diagnostics/maxrouter-bugs-summary.json" }
   const failures = events.filter((event) => event.outcome !== "succeeded" && event.outcome !== "started")
+  const firstSeq = events.find((e) => Number.isInteger(e.detail?.globalSeq))?.detail.globalSeq ?? null
+  // Rotation evicts oldest particles; name how many are gone so a
+  // retained window starting at seq 147 is never read as complete.
+  const evictedBeforeWindow = firstSeq === null ? 0 : Math.max(0, firstSeq - 1)
   return {
     schemaVersion: BUG_MONITOR_SCHEMA_VERSION,
     generatedAt: new Date().toISOString(),
@@ -912,7 +1156,8 @@ function summaryOf(events, paths, integrity = { droppedLines: 0, oversized: fals
     totals: {
       events: events.length,
       failures: failures.length,
-      successes: events.filter((event) => event.outcome === "succeeded").length
+      successes: events.filter((event) => event.outcome === "succeeded").length,
+      evictedBeforeWindow
     },
     firstAt: events[0]?.timestamp ?? null,
     lastAt: events.at(-1)?.timestamp ?? null,
@@ -931,8 +1176,42 @@ function summaryOf(events, paths, integrity = { droppedLines: 0, oversized: fals
     byRetrySafety: tally(events, (event) => event.retry?.safety),
     byGuardReason: tally(events, (event) => event.detail?.guard?.reason),
     byGate: tally(events, (event) => event.detail?.gate),
+    byCause: tally(events, (event) => event.detail?.cause),
+    byNextAction: tally(events, (event) => event.detail?.nextAction),
+    // One canonical timeline: global order range plus a per-site
+    // filtered view of the SAME events (never separate per-site
+    // monitor files), so one site can be read alone without losing
+    // cross-site order.
+    seqRange: { first: events.find((e) => Number.isInteger(e.detail?.globalSeq))?.detail.globalSeq ?? null,
+      last: [...events].reverse().find((e) => Number.isInteger(e.detail?.globalSeq))?.detail.globalSeq ?? null },
+    bySiteDetail: Object.fromEntries(
+      [...SITES].filter((site) => events.some((event) => event.site === site))
+        .map((site) => {
+          const own = events.filter((event) => event.site === site)
+          const last = own.at(-1)
+          return [site, {
+            events: own.length,
+            failures: own.filter((e) => e.outcome !== "succeeded" && e.outcome !== "started").length,
+            successes: own.filter((e) => e.outcome === "succeeded").length,
+            firstAt: own[0]?.timestamp ?? null,
+            lastAt: last?.timestamp ?? null,
+            lastGlobalSeq: last?.detail?.globalSeq ?? null,
+            lastOperation: last?.operation ?? null,
+            lastStage: last?.stage ?? null,
+            lastOutcome: last?.outcome ?? null,
+            lastDurationMs: last?.durationMs ?? null,
+            lastErrorCode: last?.error?.code ?? null,
+            lastErrorClass: last?.error?.class ?? null,
+            lastCause: last?.detail?.cause ?? null,
+            lastNextAction: last?.detail?.nextAction ?? null,
+            byOperation: tally(own, (e) => e.operation),
+            byStage: tally(own, (e) => e.stage),
+            byErrorClass: tally(own, (e) => e.error?.class),
+            byCause: tally(own, (e) => e.detail?.cause)
+          }]
+        })),
     integrity: { droppedLines: integrity.droppedLines ?? 0,
-      oversized: integrity.oversized === true },
+      oversized: integrity.oversized === true, evictedBeforeWindow },
     // Latest diagnosis per site, computed over ALL retained events:
     // filtering the global latest-10 made a site vanish from doctor
     // as soon as another site recorded ten newer events.
@@ -960,7 +1239,12 @@ function summaryOf(events, paths, integrity = { droppedLines: 0, oversized: fals
             guardReason: event.detail?.guard?.reason ?? null,
             gate: event.detail?.gate ?? null,
             gateSignal: event.detail?.gateSignal ?? null,
-            gateOutcome: event.detail?.gateOutcome ?? null
+            gateOutcome: event.detail?.gateOutcome ?? null,
+            globalSeq: event.detail?.globalSeq ?? null,
+            flowKey: event.detail?.flowKey ?? null,
+            cause: event.detail?.cause ?? null,
+            nextAction: event.detail?.nextAction ?? null,
+            durationMs: event.durationMs ?? null
           }]
         })),
     latest: events.slice(-10),
@@ -999,7 +1283,12 @@ export async function bugMonitorSummary({ root } = {}) {
 const appendBatches = new Map()
 function flushAppendBatch(paths) {
   const batch = appendBatches.get(paths.events)
-  if (!batch) return Promise.resolve()
+  // No unflushed batch can still mean an append is in flight on the
+  // serialized queue (hot-path records are initiated without being
+  // awaited): summary/export reads must drain that queue first or
+  // they race the very events they are meant to include.
+  if (!batch) return queues.get(paths.events)?.catch(() => {})
+    ?? Promise.resolve()
   appendBatches.delete(paths.events)
   const items = batch.items
   return serialized(paths.events, () => appendBatchLocked(paths, items))
@@ -1009,6 +1298,10 @@ function flushAppendBatch(paths) {
 async function appendBatchLocked(paths, items) {
   await privateDir(dirname(dirname(paths.events)))
   await privateDir(dirname(paths.events))
+  // A batch coalesced from mixed callers waits as long as its most
+  // patient item: a direct append must not be dropped because a
+  // hot-path record rode along in the same microtask batch.
+  const waitMs = Math.max(...items.map((item) => item.lockWaitMs))
   return withFileLock(dirname(paths.events), async () => {
     await checkedFile(paths.events)
     await checkedFile(paths.summary)
@@ -1024,8 +1317,11 @@ async function appendBatchLocked(paths, items) {
       && priorRead.lineCount === prior.length
     const appendedLines = []
     const results = []
+    let nextSeq = events.reduce((max, entry) =>
+      Math.max(max, entry.detail?.globalSeq ?? 0), 0) + 1
     for (const item of items) {
-      let stored = item.event
+      let stored = { ...item.event,
+        detail: { ...item.event.detail, globalSeq: nextSeq++ } }
       if (stored.detail.dedupe && stored.detail.fingerprint
         && events.at(-1)?.detail?.fingerprint === stored.detail.fingerprint
         && events.at(-1)?.site === stored.site) {
@@ -1049,13 +1345,21 @@ async function appendBatchLocked(paths, items) {
           plainAppend = false
         }
       }
-      const storedLine = stored === item.event
-        ? item.line : JSON.stringify(stored)
+      const storedLine = JSON.stringify(stored)
       events.push(stored)
       bytes += Buffer.byteLength(storedLine) + 1
-      while (bytes > BUG_MONITOR_MAX_BYTES && events.length > 1) {
-        bytes -= Buffer.byteLength(JSON.stringify(events[0])) + 1
-        events = events.slice(1)
+      // Amortized byte rotation, like the count bound above: at the
+      // byte bound (the steady state for an active install) dropping
+      // only until just under the bound rewrote the whole file under
+      // the lock on every append, lengthening every other process's
+      // lock wait. Drop to bound-minus-headroom once, then plain
+      // appends resume until the bound is reached again.
+      if (bytes > BUG_MONITOR_MAX_BYTES) {
+        const target = BUG_MONITOR_MAX_BYTES - 32_768
+        while (bytes > target && events.length > 1) {
+          bytes -= Buffer.byteLength(JSON.stringify(events[0])) + 1
+          events = events.slice(1)
+        }
         plainAppend = false
       }
       if (plainAppend) appendedLines.push(storedLine)
@@ -1094,14 +1398,25 @@ async function appendBatchLocked(paths, items) {
     const summary = results.at(-1).summary
     await atomicWrite(paths.summary, `${JSON.stringify(summary, null, 2)}\n`)
     return results
-  })
+  }, waitMs)
 }
-export async function appendBugEvent(input, { root, maxEntries = BUG_MONITOR_MAX_ENTRIES } = {}) {
+export async function appendBugEvent(input, { root, maxEntries = BUG_MONITOR_MAX_ENTRIES, lockWaitMs } = {}) {
   const paths = bugMonitorPaths(root ? { root } : {})
   const limit = Number.isInteger(maxEntries)
     ? Math.min(BUG_MONITOR_MAX_ENTRIES, Math.max(1, maxEntries))
     : BUG_MONITOR_MAX_ENTRIES
-  const event = sanitizeBugEvent(input)
+  const waitMs = Number.isInteger(lockWaitMs)
+    ? Math.min(BUG_LOCK_WAIT_MS, Math.max(0, lockWaitMs))
+    : BUG_LOCK_WAIT_MS
+  const sanitized = sanitizeBugEvent(input)
+  // Sink guarantee: every newly appended particle carries a
+  // flowKey. Inner particles inherit the ambient user-action key;
+  // an orphan route (provider refusal, CLI tab-focus, inspector)
+  // is its own one-particle flow. sanitizeBugEvent itself never
+  // mints, so legacy/planted-line exactness checks stay honest.
+  const event = sanitized.detail.flowKey ? sanitized
+    : { ...sanitized, detail: { ...sanitized.detail,
+        flowKey: currentBugFlowKey() ?? newBugFlowKey() } }
   const line = JSON.stringify(event)
   if (Buffer.byteLength(line) > MAX_LINE_BYTES) throw unsafe()
   return new Promise((resolve, reject) => {
@@ -1111,7 +1426,7 @@ export async function appendBugEvent(input, { root, maxEntries = BUG_MONITOR_MAX
       appendBatches.set(paths.events, batch)
       queueMicrotask(() => { flushAppendBatch(paths) })
     }
-    batch.items.push({ limit, event, line, resolve, reject })
+    batch.items.push({ limit, event, line, resolve, reject, lockWaitMs: waitMs })
   })
 }
 export async function exportBugMonitor({ root } = {}) {
@@ -1140,7 +1455,10 @@ export function bugMonitorEnabled(env = process.env) {
 }
 export async function recordBugEvent(input, options = {}) {
   if (!bugMonitorEnabled()) return null
-  return appendBugEvent(input, options)
+  // Hot path: bounded lock wait (see BUG_RECORD_LOCK_WAIT_MS). The
+  // caller already treats recording as fail-soft, so a contended
+  // record is dropped promptly instead of stalling the operation.
+  return appendBugEvent(input, { ...options, lockWaitMs: BUG_RECORD_LOCK_WAIT_MS })
 }
 function outcomeForError(error) {
   const classified = classifyBugError(error)
@@ -1154,19 +1472,38 @@ export async function recordBugOperation(record, base, operation, {
   resultCounts = null, resultModel = null, resultStage = null
 } = {}) {
   const started = performance.now()
+  const flowKey = validBugFlowKey(base.detail?.flowKey)
+    ?? currentBugFlowKey() ?? newBugFlowKey()
   const emit = async (event) => {
-    try { await record(event) } catch { /* monitor never replaces work */ }
+    try { await record({ ...event,
+      detail: { ...(event.detail || {}), flowKey } }) }
+    catch { /* monitor never replaces work */ }
   }
+  // Particle timeline: the start is its own event (ms timestamp,
+  // same flowKey), so a hang shows exactly which operation began
+  // and never terminated, instead of only a terminal failure.
+  await emit({ ...base, outcome: "started", durationMs: 0 })
   try {
-    const result = await operation()
+    // Inner stage/turn/nested-operation particles inherit this key.
+    const result = await withBugFlow(flowKey, operation)
+    const counts = { ...(base.counts || {}),
+      ...(resultCounts?.(result) || {}) }
     await emit({
       ...base,
       stage: resultStage?.(result) ?? base.stage,
       model: resultModel?.(result) ?? base.model,
       outcome: "succeeded",
       durationMs: performance.now() - started,
-      counts: { ...(base.counts || {}), ...(resultCounts?.(result) || {}) },
-      retry: { ...(base.retry || {}), safety: base.retry?.safety ?? "not-applicable" }
+      counts,
+      retry: { ...(base.retry || {}),
+        // A counted dispatch is a dispatched turn (and a counted
+        // zero, e.g. a cached retry, is not); never leave the
+        // terminal record at unknown when the count proves it.
+        dispatched: typeof base.retry?.dispatched === "boolean"
+          ? base.retry.dispatched
+          : Number.isInteger(counts.dispatchCount)
+            ? counts.dispatchCount > 0 : null,
+        safety: base.retry?.safety ?? "not-applicable" }
     })
     return result
   } catch (error) {
@@ -1175,10 +1512,15 @@ export async function recordBugOperation(record, base, operation, {
       outcome: outcomeForError(error),
       durationMs: performance.now() - started,
       error,
+      counts: { ...(base.counts || {}),
+        ...(Number.isInteger(error?.dispatchCount)
+          && error.dispatchCount >= 0
+          ? { dispatchCount: error.dispatchCount } : {}) },
       retry: {
         ...(base.retry || {}),
-        dispatched: typeof error?.dispatchAttempted === "boolean"
-          ? error.dispatchAttempted : base.retry?.dispatched ?? null
+        dispatched: error?.notDispatched === true ? false
+          : typeof error?.dispatchAttempted === "boolean"
+            ? error.dispatchAttempted : base.retry?.dispatched ?? null
       }
     })
     throw error
@@ -1233,6 +1575,7 @@ export function sanitizeTurnEvent(input) {
       ? true : typeof input.dispatched === "boolean" ? input.dispatched : null },
     counts,
     detail: { seq: input.seq, turn: input.turn, turnKey: input.turnKey,
+      flowKey: validBugFlowKey(input.flowKey) ?? currentBugFlowKey() ?? input.turnKey,
       stepOutcome: input.outcome, stallShape: input.stallShape,
       diagnosis: input.diagnosis, mode: input.mode,
       httpStatus: input.httpStatus,
@@ -1247,7 +1590,17 @@ export function sanitizeTurnEvent(input) {
       challengeKind: input.challengeKind }
   })
 }
-export function createTurnEventRecorder({ site, modelId = null, sink, now = Date.now } = {}) {
+export function createTurnEventRecorder({ site, modelId = null, model = null, sink, now = Date.now, flowKey = null } = {}) {
+  // Full canonical model identity (id/label/auth/mode/modality/
+  // provider/section), not only the id hash: every turn particle
+  // names the exact model the outer chat operation names. A bare
+  // modelId keeps working for existing callers.
+  const modelFields = plain(model) ? {
+    modelId: typeof model.id === "string" ? model.id : modelId,
+    modelLabel: model.label ?? null, auth: model.auth ?? null,
+    modelMode: model.mode ?? null, modality: model.modality ?? null,
+    provider: model.provider ?? null, section: model.section ?? null
+  } : { modelId }
   const turn = randomUUID()
   const startedAt = now()
   let seq = 0
@@ -1260,10 +1613,17 @@ export function createTurnEventRecorder({ site, modelId = null, sink, now = Date
       if (recorded >= TURN_EVENT_MAX_PER_TURN - 2 && !terminal.has(step)) return null
       if (recorded >= TURN_EVENT_MAX_PER_TURN) return null
       const event = sanitizeTurnEvent({
-        ...fields, site, step, seq, turn,
+        ...fields, ...modelFields,
+        // A section switch mid-turn names its own section; the
+        // recorder's starting section must not overwrite it.
+        ...(fields.section != null ? { section: fields.section } : {}),
+        site, step, seq, turn,
+        // Turn particles join the enclosing chat flow when there
+        // is one; a standalone recorder keeps its turn-derived key.
+        flowKey: validBugFlowKey(flowKey) ?? currentBugFlowKey()
+          ?? createHash("sha256").update(turn).digest("hex").slice(0, 16),
         at: new Date(now()).toISOString(),
-        elapsedMs: Math.max(0, Math.round(now() - startedAt)),
-        modelId
+        elapsedMs: Math.max(0, Math.round(now() - startedAt))
       })
       if (!event) return null
       seq++
@@ -1290,7 +1650,7 @@ export function sanitizedBugRecord(siteId, record, at) {
   const step = BUG_STEPS.includes(source.step) ? source.step : "unknown"
   // Stage records are per-site: only Arena stages are arena-section.
   // Another site's chat-routing is chat, never Arena's section work.
-  const operation = step.startsWith("connect") || ["google-path", "cookie-paste", "cookie-import"].includes(step)
+  const operation = step.startsWith("connect") || ["google-path", "cookie-paste", "cookie-import", "cookie-validate", "browser-launch", "tab-open", "tab-focus", "tab-close", "verification-seen", "verification-cleared", "login-state"].includes(step)
     ? "connect"
     : step.startsWith("inspector") ? "runtime"
     : step === "model-discovery" ? "discovery"
@@ -1354,6 +1714,7 @@ export function sanitizedBugRecord(siteId, record, at) {
         ? source.dispatchCount > 0 : null },
     counts: eventCounts,
     detail: { stepOutcome: source.outcome, authPath: source.authPath,
+      flowKey: validBugFlowKey(source.flowKey) ?? currentBugFlowKey(),
       routeTemplate: source.routeTemplate, phase: source.phase,
       googleReached: source.googleReached, windowState: source.windowState,
       profileState: source.profileState, severity: source.severity
@@ -1406,9 +1767,37 @@ export function siteBugMonitorSummary(summary, siteId) {
     lastGate: last?.gate ?? null,
     lastGateSignal: last?.gateSignal ?? null,
     lastGateOutcome: last?.gateOutcome ?? null,
+    lastCause: last?.cause ?? null,
+    lastNextAction: last?.nextAction ?? null,
+    lastGlobalSeq: last?.globalSeq ?? null,
+    detail: summary?.bySiteDetail?.[siteId] ?? null,
     lastAt: last?.timestamp ?? null }
 }
 export async function readBugMonitorSummary(siteId, { root } = {}) {
   const summary = await bugMonitorSummary(root ? { root } : {})
   return siteBugMonitorSummary(summary, siteId)
+}
+
+// Filtered view of the ONE canonical timeline: same events, same
+// global order, optionally one site only. There are no per-site
+// monitor files to drift apart or send separately.
+export async function readBugEvents({ root, site = null, limit = 100 } = {}) {
+  const paths = bugMonitorPaths(root ? { root } : {})
+  await flushAppendBatch(paths)
+  let read
+  try {
+    const dirStat = await lstat(dirname(paths.events))
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()
+      || localFileTrustIssues({ dir: dirStat }).some(trustIssueRefuses)) throw unsafe()
+    read = await readEvents(paths)
+  } catch (error) {
+    if (error?.code === "ENOENT") return { events: [], droppedLines: 0, oversized: false }
+    throw error?.message?.startsWith("BROWSER_BUG_MONITOR_UNSAFE") ? error : unsafe()
+  }
+  const bounded = Number.isInteger(limit)
+    ? Math.min(BUG_MONITOR_MAX_ENTRIES, Math.max(1, limit)) : 100
+  const filtered = site ? read.events.filter((event) => event.site === site)
+    : read.events
+  return { events: filtered.slice(-bounded),
+    droppedLines: read.droppedLines, oversized: read.oversized }
 }

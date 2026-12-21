@@ -2,8 +2,10 @@
 
 ## Bug monitor (send this first)
 
-Like OMNIX's bug monitor, MaxRouter records connect, model-discovery,
-chat, tool-loop and Arena-section outcomes in one bounded local file:
+Like OMNIX's bug monitor, MaxRouter records **one canonical timeline
+for all eight sites** — never a separate monitor per site — in one
+bounded local file. Per-site reading is a filtered view of the same
+events, so cross-site order is never lost:
 
 ```text
 ~/.local/share/maxrouter/browser/diagnostics/maxrouter-bugs.jsonl
@@ -14,12 +16,51 @@ chat, tool-loop and Arena-section outcomes in one bounded local file:
 The JSONL keeps at most 300 events / 256 KiB, is written atomically
 under a lock with owner-only permissions, and the summary JSON is
 regenerated from the retained events. Each event has schema version,
-timestamp, MaxRouter version (`0.3`), host/runtime/platform, site,
+timestamp, MaxRouter version (`0.4`), host/runtime/platform, site,
 operation, exact stage, outcome, duration, canonical model identity
 (ID/label/auth/mode/modality/provider/Arena section when known),
 error class/code/name, structural page fingerprint/counts/state,
 retry/resend safety (`automaticRetry` is always false; an uncertain
-submitted turn is `unsafe`), and bounded counts.
+submitted turn is `unsafe`), and bounded counts. Particle-level
+detail: every event carries a millisecond timestamp, `durationMs`,
+a global sequence number (`detail.globalSeq`, assigned under the
+file lock in append order across all sites), a hash-only
+`detail.flowKey` linking the particles of one user action
+(connect → browser launch → tab → verification/login → discovery →
+model select → dispatch → busy → reply → tool loop → cookie
+validation), and closed-enum `detail.cause` + `detail.nextAction`
+naming why it stopped and the one exact next step (for example
+`human-verification` → `solve-verification-in-site-tab`,
+`cookie-rejected` → `paste-own-site-cookie`,
+`uncertain-dispatch` → `do-not-resend-check-site-tab`). Operations
+emit a `started` particle plus their terminal event under the same
+flowKey, so a hang shows exactly what began and never finished.
+Coverage is complete for connect, discovery and chat on every
+route (isolated profile, existing-browser tab, provider refusal,
+CLI/inspector stage records): nested operations and inner stage
+or turn particles inherit the enclosing action's flowKey instead
+of minting a competing one, deferred helper-page confirm/import
+callbacks re-enter the connect flow they belong to, and an orphan
+one-particle route carries its own flowKey. Only pre-flowKey
+legacy lines already on disk may read back with a null flowKey.
+One failure records one terminal event: inner stage/diagnostics
+records are not re-recorded by outer connect/discovery/chat/tool
+wrappers, a cached-catalogue hit records nothing (the live
+discovery that filled the cache already recorded its terminal),
+and repeated not-connected/mapping discovery notes from host model
+polling coalesce to at most one event per code per minute, so
+polling cannot evict real failures from the bounded file. The
+next action is the step that actually unblocks: an Arena Terms
+human-choice stop is `accept-terms-manually-or-stop` (never a
+CAPTCHA), Google-unavailable and not-connected stops are
+`reconnect-website`, an invalid request is `fix-request-and-retry`,
+and a response timeout whose dispatch is not proven undispatched
+is `do-not-resend-check-site-tab`, never a retry. The
+summary adds `seqRange`, `byCause`, `byNextAction` and a per-site
+`bySiteDetail` view (totals, last stage/outcome/cause/next action,
+per-operation/stage/error-class/cause tallies) derived from the same
+timeline. Lines written before the particle fields existed are
+upgraded on read; planted or hand-edited lines are still dropped.
 
 It never contains prompt or reply content, credentials, cookies,
 tokens, profile/conversation IDs, URLs (including query strings), or
@@ -31,6 +72,9 @@ disable recording.
 ```sh
 node bin/maxrouter.mjs doctor          # includes bug-monitor path + totals
 node bin/maxrouter.mjs bugs            # path + summary
+node bin/maxrouter.mjs bugs --site arena   # per-site filtered view of the one timeline
+node bin/maxrouter.mjs bugs timeline --limit 50          # particle events in global order
+node bin/maxrouter.mjs bugs timeline --site duckai       # one site only, same order
 node bin/maxrouter.mjs bugs export     # rewrite summary JSON, print paths/totals
 node bin/maxrouter.mjs bugs export --json
 ```
@@ -223,7 +267,24 @@ integrated detail, in each event's allowlisted `detail` object:
 - **Gemma guest quota / tool loop**: `detail.guestQuotaGate` and
   `detail.toolLoop` (`final-confirmation`, guard/marker/ack repair,
   chunk stages) plus send/repair/answer counts, so a quota login gate
-  or a final-confirmation uncertain is recorded exactly.
+  or a final-confirmation uncertain is recorded exactly. A proven
+  Gemma quota stop also names its site gate (`detail.gate=gemma-quota`,
+  `gateSignal=quota-banner`, `gateOutcome=blocked`; guest quota reads
+  `detail.diagnosis=quota-login`, never a network-shape guess), and
+  turn particles carry the exact model identity (label/auth/mode/
+  modality/provider), with provider-prefixed presented ids
+  (`gemma/ui2-…`) canonicalized to the bare scoped id — a foreign
+  site's prefix is dropped, never recorded as this site's model.
+- **Existing-browser and provider refusals**: existing-browser chat
+  (Duck.ai/Gemma/Arena/DeepSeek tab route) records a `chat-turn`
+  started particle plus exactly one terminal (`chat-complete` or the
+  coded failure with exact dispatch truth) under one flow key; the
+  extension owns the in-tab steps, so no composer/busy particles are
+  invented. A provider chat refusal before the runtime is entered
+  (login/mapping/invalid request/account identity) records one
+  `chat-routing` pre-dispatch event with `dispatched=false`; once the
+  runtime is entered it records its own particles and the provider
+  never duplicates them.
 - **Arena stages**: connect, Google-path, cookie-paste, inspector,
   model-discovery, routing and section-switch events with section,
   safe model label, auth path, whether Google was reached,
@@ -281,3 +342,5 @@ symlink/unsafe files are refused, never followed.
   dispatched turn `retry.safety=unsafe` — no reply, no resend).
   Gate content (trial/terms text, emails, challenge payloads) has
   no field; a gate is a human stop, never bypassed or automated.
+
+Rotation note: the summary names `totals.evictedBeforeWindow` (also under `integrity`) — how many oldest particles were evicted before the retained window, derived from the first retained global sequence. Existing-browser CLI ping/open/state and inline cookie validation record their own particles in the same timeline.

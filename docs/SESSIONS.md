@@ -6,7 +6,7 @@ The 0.1 patch line is experimental. These are implemented contracts, not proof t
 
 ### Browser / permitted guest
 
-The plugin opens a visible browser with an isolated site/account profile. Select Google yourself on the website where offered, or guest access where permitted. The plugin does not request passwords, create a Google OAuth client or force registration for guest sites. Confirm on the short-lived local helper after opening a usable text chat. Confirmation reads selectable model UI and sends no message.
+The plugin opens a visible browser with an isolated site/account profile. Select Google yourself on the website where offered, or guest access where permitted. The plugin does not request passwords, create a Google OAuth client or force registration for guest sites. Confirm on the MaxRouter Confirm tab in the same isolated window after opening a usable text chat. Confirmation reads selectable model UI and sends no message.
 
 Duck.ai explicitly labels this method Guest (no registration). Guest eligibility does not establish free/unlimited chat. Infinall's observed UI was email-only; do not invent Google availability. Follow each website's normal access requirements.
 
@@ -24,7 +24,7 @@ The older explicit CLI --google and --cookies paths remain separate compatibilit
 
 ### Why two browser windows appear
 
-The host opens a short-lived loopback helper in your default browser. The plugin separately opens the selected website in its own isolated Chrome/Edge profile. Those two windows belong to one connection attempt. The helper is neither Google login nor a provider error page, and your personal Chrome session is not imported or attached. Do not sign in to Chrome, enable sync or expect the personal profile's Google session to appear automatically. Website Google login, when offered, happens inside the isolated website window.
+Connect website opens ONE isolated Chrome/Edge window with TWO tabs: the website tab (security verification and sign-in only there) and a tab titled "MaxRouter Confirm — <site>" (Confirm/Cancel only). The host is given no helper URL to open in your default/personal Chrome. Your personal Chrome session is not imported or attached. Do not sign in to Chrome, enable sync or expect the personal profile's Google session to appear automatically. Website Google login, when offered, happens in the website tab. The cookie-paste fallback helper is the only exception: no website browser exists before a valid paste, so its empty entry field may open in the default browser.
 
 A website can show a first-visit language, welcome or consent screen in that clean profile (for example G4F's Language Selection page). Finish normal website setup yourself; the plugin does not remove/force-click overlays or accept consent for you. A mapping warning is different: `BROWSER_MAPPING_REQUIRED` means the adapter's chat map is missing, not that Google rejected your account. Login retries cannot supply that map.
 
@@ -32,7 +32,7 @@ Unmapped browser methods are labelled **Open website setup (chat map missing)** 
 
 Repeated same-method Connect requests reuse one pending flow/profile/helper **within the same BrowserRuntime/plugin instance**, including while Chrome starts. Switching between browser, manual-Google and legacy CLI cookie modes while pending is refused with `BROWSER_SIGN_IN_IN_PROGRESS`; finish or cancel the existing flow first. This is not cross-process locking: separate host processes/instances, or an explicit fresh connection after completion/cancellation, can still create separate isolated profiles. Reusing a pending flow does not migrate a previously saved account or reuse a personal browser.
 
-**Cancel connection** on the helper cancels that pending setup and triggers its normal temporary-profile cleanup. It does not close the default/personal Chrome window, delete saved profiles or revoke website sessions. Cancellation is a nonce-scoped, same-origin empty POST; GETs, foreign origins and request bodies are refused. Cancellation does not provide automatic retry or quota rotation.
+**Cancel connection** on the MaxRouter Confirm tab cancels that pending setup and triggers its normal temporary-profile cleanup. It does not touch personal Chrome, delete saved profiles or revoke website sessions. Cancellation is a nonce-scoped, same-origin empty POST; GETs, foreign origins and request bodies are refused. Cancellation does not provide automatic retry or quota rotation.
 
 ### Recovering without another browser setup
 

@@ -4,7 +4,19 @@ All notable changes to this project are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3] - 2026-12-20 (unreleased, in development; latest release is 0.2)
+## [0.4] - 2026-12-21
+
+- Magpie gateway tool advertisement: Magpie's plugin-host
+  normalization drops the flat `tool_call` field and its gateway
+  defaults a missing `capabilities.toolcall` to true, so untested
+  models could advertise `tool_call:true` in the gateway despite
+  the plugin reporting flat `tool_call:false`. Every Magpie-facing
+  record (provider records, the shared host projection, the
+  Magpie/V1 records object and the OpenCode 2.x face) now carries
+  explicit `capabilities.toolcall` / `capabilities.tools`
+  mirroring the one validated boolean — false unless validated
+  L4+ proof or a live labelled owner opt-in for that exact
+  identity; a row's own capabilities claim is never forwarded.
 
 - Live Edge/Magpie evidence (2026-12-21): Gemma AI listed 10
   selectable models and chat, follow-up, agent work and the final

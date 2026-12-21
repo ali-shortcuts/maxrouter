@@ -621,7 +621,10 @@ export class BrowserHarness {
               .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ")
               .replace(/\s+/g, " ").trim().slice(0, 200).trim()
             : ""
-          if (!name) return []
+          // Exact site label only: raw internal hash names and a
+          // trailing hash token are never display names.
+          const cleanName = name.replace(/\s+ui[23]?-[0-9a-f]{32}$/i, "").trim()
+          if (!cleanName || /^ui[23]?-[0-9a-f]{32}$/i.test(cleanName)) return []
           // Account mode advertises only ui3 identities minted from
           // this account's own catalogue rows; a row without a
           // verifiable scope is dropped, never listed unscoped.
@@ -683,7 +686,7 @@ export class BrowserHarness {
           const optIn = !toolEligible || tested.toolCallClaim === true
               || tested.failed === true
             ? null : activeToolOptIn(toolOptIns, id, this.now())
-          return [{ id, name,
+          return [{ id, name: cleanName,
             // Explicit on every row (never omitted for a host to
             // default true): false unless validated L4+ flags or
             // the labelled live owner opt-in below. A runtime row
