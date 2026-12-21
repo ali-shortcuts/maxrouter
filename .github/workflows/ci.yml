@@ -123,7 +123,14 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --no-audit --no-fund
-      - run: npx playwright-core install --with-deps chromium
+      # apt mirrors occasionally 403 a single install (files-8/8
+      # flake); retry the whole install, never the tests.
+      - run: |
+          for attempt in 1 2 3; do
+            npx playwright-core install --with-deps chromium && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep $((attempt * 15))
+          done
       # 16 parallel runners (free-plan ceiling is 20 concurrent
       # jobs; unit/other jobs keep the remaining room), one file at
       # a time per runner. ui.node.mjs is the long pole, so it is
