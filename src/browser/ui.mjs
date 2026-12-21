@@ -3868,8 +3868,17 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
   let challengeActive = false, endChallengeCredit = null, challengeGraceUntil = 0
   const observeDeadline = () => {
     const global = turnDeadline.deadlineAt()
-    if (abortAt === null || challengeActive) return global
-    return Math.min(global,
+    // Per-send observation is bounded by timeoutMs (plus accrued
+    // human-challenge credit) inside the shared host-turn budget:
+    // a larger turnTimeoutMs must not stretch one send's stall
+    // detection, or the precise RESPONSE_TIMEOUT never lands
+    // before the generic host-turn deadline masks it.
+    const creditMs = turnDeadline.challengeBudgetMs
+      - turnDeadline.challengeRemainingMs()
+    const perSend = observeStartedAt + timeoutMs + creditMs
+    const bound = Math.min(global, perSend)
+    if (abortAt === null || challengeActive) return bound
+    return Math.min(bound,
       Math.max(abortAt + abortObserveMs, challengeGraceUntil))
   }
   try {

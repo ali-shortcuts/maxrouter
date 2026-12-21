@@ -63,8 +63,35 @@ test("browser process crash: state cleans up and reopen recovers the same profil
   const runtime = makeRuntime("g4f")
   const profile = newProfileId()
   const context = await runtime.context(profile, { create: true })
-  await context.addCookies([{ name: "fixture", value: "survives-crash",
-    domain: "example.invalid", path: "/", expires: Date.now() / 1000 + 3600 }])
+  // Profile marker in localStorage on a routed fixture origin.
+  // (A persistent cookie's on-disk value is encrypted and its
+  // flush timing is Chromium-internal; localStorage proves the
+  // same profile directory was recovered, which is the product
+  // claim. Cookie isolation/persistence is covered above.)
+  await context.route("https://example.invalid/**", (route) =>
+    route.fulfill({ contentType: "text/html", body: "<title>fixture</title>" }))
+  const markerPage = context.pages()[0] || await context.newPage()
+  await markerPage.goto("https://example.invalid/")
+  await markerPage.evaluate(() =>
+    localStorage.setItem("fixture", "survives-crash"))
+  // Wait until the marker is flushed into the profile on disk;
+  // killing inside the flush window tests write timing, not
+  // profile recovery.
+  const flushDeadline = Date.now() + 20_000
+  for (;;) {
+    let flushed = false
+    const walk = async (dir) => {
+      for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+        const path = join(dir, entry.name)
+        if (entry.isDirectory()) await walk(path)
+        else if ((await readFile(path).catch(() => Buffer.alloc(0)))
+          .includes("survives-crash")) flushed = true
+      }
+    }
+    await walk(join(root, "g4f", profile))
+    if (flushed || Date.now() >= flushDeadline) break
+    await new Promise((resolve) => setTimeout(resolve, 250))
+  }
   runtime.connectedPages.set(profile, context.pages()[0])
   // Find the browser main process by its user-data-dir (Playwright
   // does not expose the persistent-context process) and SIGKILL it:
@@ -91,5 +118,10 @@ test("browser process crash: state cleans up and reopen recovers the same profil
     "stale anchor must not survive a crash")
   const recovered = await runtime.context(profile)
   assert.deepEqual([...runtime.contexts.keys()], [profile])
-  assert.equal(await cookieValue(recovered), "survives-crash")
+  await recovered.route("https://example.invalid/**", (route) =>
+    route.fulfill({ contentType: "text/html", body: "<title>fixture</title>" }))
+  const recoveredPage = recovered.pages()[0] || await recovered.newPage()
+  await recoveredPage.goto("https://example.invalid/")
+  assert.equal(await recoveredPage.evaluate(() =>
+    localStorage.getItem("fixture")), "survives-crash")
 })

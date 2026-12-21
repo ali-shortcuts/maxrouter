@@ -4066,7 +4066,7 @@ test("post-answer conversation layout: 6-model round and second round all send",
             AbortSignal.timeout(60_000))
         }
       }
-      await Promise.all([worker(), worker(), worker(), worker()])
+      await Promise.all([worker(), worker(), worker(), worker(), worker(), worker()])
       assert.deepEqual(out.map((result) => result.text), CUSTOM_MODELS.map(() => "OK"))
       assert.equal(submissions.length - before, 6, `round ${round} every request reached the website`)
       // Explicit model refresh on the conversation page also recovers.
@@ -4303,7 +4303,7 @@ test("endurance challenge at dispatch 13: queued probes survive host timeout, ne
 // trigger labels, round 2 is served the late-landed answer exactly
 // once without replay, and round 3 dispatches Luna fresh again.
 test("duck production: slow default Luna times out named, late answer served once, then fresh", async () => {
-  const { context, submissions } = await fixture({ duckProduction: true, lunaMs: 16_000, otherMs: 200 })
+  const { context, submissions } = await fixture({ duckProduction: true, lunaMs: 45_000, otherMs: 200 })
   const runtime = new BrowserRuntime("duckai", { timeoutMs: 60_000 })
   runtime.context = async () => context
   const profile = newProfileId()
@@ -4333,7 +4333,7 @@ test("duck production: slow default Luna times out named, late answer served onc
     assert.deepEqual([...listed.values()].map((model) => model.name),
       DUCK_MODELS.map((model) => model.name), "catalogue excludes disabled PLUS option")
     byName = Object.fromEntries([...listed.values()].map((model) => [model.name, model.id]))
-    const round1 = await runRound(10_000)
+    const round1 = await runRound(20_000)
     console.log(`duck production round1: dispatched=${submissions.length} results=${JSON.stringify(round1)}`)
     assert.equal(submissions.length, 6, "round 1 every probe dispatched")
     assert.deepEqual(submissions.map((entry) => entry.model).sort(), [0, 1, 2, 3, 4, 5])
@@ -4351,7 +4351,7 @@ test("duck production: slow default Luna times out named, late answer served onc
     assert.ok(Math.max(...pickerOpens) <= 2,
       `picker cycles bounded despite abbreviated labels: ${pickerOpens}`)
     const before2 = submissions.length
-    const round2 = await runRound(30_000)
+    const round2 = await runRound(60_000)
     console.log(`duck production round2: dispatched=${submissions.length - before2} results=${JSON.stringify(round2)}`)
     assert.deepEqual(round2.map((r) => r.text), DUCK_MODELS.map(() => "OK"),
       `round 2 all answer: ${JSON.stringify(round2)}`)
@@ -4359,7 +4359,7 @@ test("duck production: slow default Luna times out named, late answer served onc
       "round 2 Luna served the late-landed answer, not replayed")
     assert.equal(submissions.length - before2, 5, "round 2 other five dispatch fresh")
     const before3 = submissions.length
-    const round3 = await runRound(10_000)
+    const round3 = await runRound(20_000)
     console.log(`duck production round3: dispatched=${submissions.length - before3} results=${JSON.stringify(round3)}`)
     assert.equal(submissions.slice(before3).filter((entry) => entry.model === 0).length, 1,
       "round 3 Luna dispatches fresh again (undelivered serve was exactly once)")

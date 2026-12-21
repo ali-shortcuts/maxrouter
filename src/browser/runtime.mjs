@@ -3415,9 +3415,13 @@ export class BrowserRuntime {
     // Bounded by the host-turn deadline when present; otherwise a
     // finite reconcile bound long enough for the busy-stuck silence
     // proof, never an open-ended wait.
+    // Cap at 45 s inside the host budget: adding the challenge
+    // credit on top double-counted it (remainingMs already
+    // includes accrued credit) and let reconcile outlive the
+    // host deadline, so the generic host-turn timeout masked
+    // the precise BROWSER_TURN_UNCERTAIN refusal.
     const deadline = Date.now() + (hostDeadline
-      ? Math.max(0, hostDeadline.remainingMs()
-          + hostDeadline.challengeRemainingMs())
+      ? Math.min(45_000, Math.max(0, hostDeadline.remainingMs()))
       : Math.min(Math.max(this.options.timeoutMs || 120_000, 45_000), 45_000))
     // No uncertain mark yet, but the identical probe is still
     // generating in the background (host timed out round 1, plugin
@@ -3750,6 +3754,13 @@ export class BrowserRuntime {
       if (!page) throw new Error(pages.length
         ? "BROWSER_NOT_READY: finish signing in on the website tab, then retry; no tab was navigated away"
         : "BROWSER_SESSION_TAB_CLOSED: no existing website tab; no new tab was opened")
+      // A denied document can leave the tab on about:blank; its
+      // recorded 403/429 is a retained stop, never a blank tab to
+      // navigate again as a fresh probe.
+      const recordedStop = recordedNavigationFailure(page)
+      if (recordedStop === "BROWSER_ACCESS_DENIED"
+        || recordedStop === "BROWSER_RATE_LIMITED")
+        throw new Error(recordedStop)
       this.connectedPages.set(profile, page)
       // Only initial profile reopening may need navigation on its existing
       // blank tab. Once selected, never reload it for a chat/model probe.
@@ -3833,7 +3844,13 @@ export class BrowserRuntime {
       // catalogue, and a recorded navigation failure keeps the
       // dedicated-tab retry path below.
       const candidate = anchor && !anchor.isClosed() ? anchor
-        : await this.connectedPage(profile, signal).catch(() => null)
+        : await this.connectedPage(profile, signal).catch((error) => {
+          // A retained 403/429 stop must not fall through to opening
+          // a dedicated catalogue tab: that is the re-probe it forbids.
+          if (error?.message === "BROWSER_ACCESS_DENIED"
+            || error?.message === "BROWSER_RATE_LIMITED") throw error
+          return null
+        })
       const onSite = candidate && (() => {
         try { return new URL(candidate.url()).origin === new URL(this.site.url).origin }
         catch { return false }
@@ -4291,7 +4308,26 @@ export class BrowserRuntime {
           dispatchCount: result?.dispatchCount ?? (result?.cached ? 0 : 1),
           answerCount: result?.answerCountAfter ?? 0 }) })
     inner.then(() => lease?.release(), () => lease?.release())
-    return Promise.race([inner, deadline.expiryPromise("host-turn")])
+    // Deadline hierarchy: expiry starts a short grace window in
+    // which the inner turn's precise verdict (response timeout,
+    // uncertain, captcha, cancel) wins over the generic host-turn
+    // timeout. The observation bound is the same budget, so the
+    // precise error lands within a poll+snapshot of expiry; only a
+    // genuinely hung inner operation surfaces the generic code.
+    const expiry = deadline.expiryPromise("host-turn").catch(async (error) => {
+      const grace = new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(null), 2_500)
+        timer.unref?.()
+      })
+      const settled = await Promise.race([
+        inner.then((value) => ({ value }), (innerError) => ({ innerError })),
+        grace
+      ])
+      if (settled?.innerError) throw settled.innerError
+      if (settled && "value" in settled) return settled.value
+      throw error
+    })
+    return Promise.race([inner, expiry])
   }
   async #chatTurnInner(profile, request, signal, scope = {}, deadline = null) {
     // The website remains a text UI. Host tool schemas are translated into
