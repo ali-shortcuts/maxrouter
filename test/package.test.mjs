@@ -43,24 +43,29 @@ describe("package: the declared surface exists", () => {
 
 describe("package: exports match how each entry is loaded", () => {
   test("exports[\".\"] is the dual-face entry, so a V1/Magpie root loader sees providers", () => {
-    // opencode.mjs carries both faces: the seven named V1/Magpie provider
+    // opencode.mjs carries both faces: the eight named V1/Magpie provider
     // functions and the default { id, setup } OpenCode 2.x requires.
     // Pointing "." at opencode2.mjs alone gave root loaders zero providers.
     expect(pkg.exports["."]).toBe("./opencode.mjs")
   })
 
-  test("the root entry exposes exactly seven providers and no default", async () => {
+  test("the root entry exposes eight legacy providers plus 32 account slots, no default", async () => {
     const rootEntry = await import(new URL(pkg.exports["."], root))
     const providers = [
-      "ArenaAuthPlugin", "AskAIPlugin", "DuckAIPlugin", "G4FPlugin",
+      "ArenaAuthPlugin", "AskAIPlugin", "DeepSeekChatPlugin", "DuckAIPlugin", "G4FPlugin",
       "GemmaPlugin", "InfinallAuthPlugin", "T3ChatPlugin"
     ]
-    for (const name of providers) {
+    // Predeclared per-account slots (8 sites x slots 2-5): static
+    // names, dynamic values; absent/disabled slots return empty
+    // hooks so Magpie registers no fake provider or sign-in.
+    const slots = ["DuckAI", "G4F", "AskAI", "T3Chat", "Gemma", "Infinall", "Arena", "DeepSeek"]
+      .flatMap((prefix) => [2, 3, 4, 5].map((slot) => `${prefix}Account${slot}Plugin`))
+    for (const name of [...providers, ...slots]) {
       expect({ name, type: typeof rootEntry[name] }).toEqual({ name, type: "function" })
     }
     // A default {id,...} makes Magpie ignore every named export.
     expect(rootEntry.default).toBeUndefined()
-    expect(Object.keys(rootEntry).sort()).toEqual([...providers].sort())
+    expect(Object.keys(rootEntry).sort()).toEqual([...providers, ...slots].sort())
   })
 
   test("the 2.x-only entry is reachable by its own export", () => {
@@ -100,5 +105,21 @@ describe("package: visible version is two-number, internal version stays", () =>
     for (const doc of ["docs/INSTALL-MAGPIE.md", "docs/INSTALL-OPENCODE.md"]) {
       expect(readFileSync(new URL(doc, root), "utf8")).not.toContain(pkg.version)
     }
+  })
+})
+
+describe("package: default test gate includes browser fixtures", () => {
+  test("npm test / check run unit plus .node.mjs Chromium fixtures", () => {
+    // bun test naming never picks up *.node.mjs, so a bun-only default
+    // silently hid the Duck 418 fixture failure behind a green suite.
+    expect(pkg.scripts["test:unit"]).toContain("bun test")
+    expect(pkg.scripts["test:browser"])
+      .toBe("node --test test/browser/*.node.mjs")
+    expect(pkg.scripts.test).toContain("test:unit")
+    expect(pkg.scripts.test).toContain("test:browser")
+    expect(pkg.scripts.check).toContain("npm test")
+    // The glob must actually cover the Duck 418 diagnosis fixture.
+    expect(existsSync(new URL(
+      "test/browser/duck-stall-diagnosis.node.mjs", root))).toBe(true)
   })
 })

@@ -12,14 +12,19 @@ test("offline doctor reports unmapped sites honestly and never claims live succe
   try {
     const report = await runDoctor()
     expect(report.ok).toBe(false)
-    expect(report.sites).toHaveLength(7)
+    expect(report.sites).toHaveLength(8)
     expect(report.sites.every((site) => site.liveChatVerified === false)).toBe(true)
     expect(report.sites.every((site) => JSON.stringify(site.authModes) === JSON.stringify(["browser-or-guest", "paste-own-site-cookies"]))).toBe(true)
     expect(report.sites.find((site) => site.id === "duckai").manualGoogleStatus).toBe("not-offered")
     expect(report.sites.find((site) => site.id === "infinall").manualGoogleStatus).toBe("not-observed")
     expect(report.sites.find((site) => site.id === "g4f").mappingReady).toBe(false)
     expect(report.sites.find((site) => site.id === "gemma").mappingReady).toBe(true)
-    expect(report.sites.filter((site) => site.mappingReady)).toHaveLength(2)
+    expect(report.sites.filter((site) => site.mappingReady)).toHaveLength(3)
+    // DeepSeek mappingReady is the structural driver only: login-gated,
+    // zero modes signed-out, plugin live proof pending owner sign-in.
+    expect(report.sites.find((site) => site.id === "deepseek").mappingReady).toBe(true)
+    expect(report.checks.some((check) => check.id === "deepseek-login-gated"
+      && check.warning)).toBe(true)
     expect(report.sites.find((site) => site.id === "duckai").mappingReady).toBe(true)
     expect(formatReport(report)).toContain("setup required")
     expect(JSON.stringify(report)).not.toContain("access_token")
@@ -210,7 +215,8 @@ test("pickerReady blocks ok: chat-ready without a picker is not configuration-re
     askai: { selectors: chat },
     "t3-chat": { selectors: { assistant: ".answer", modelSelect: "#model" } },
     infinall: { selectors: complete },
-    arena: { selectors: complete }
+    arena: { selectors: complete },
+    deepseek: { selectors: complete }
   }
   const report = await doctorWithSites(sites)
   const askai = siteOf(report, "askai")
@@ -538,7 +544,7 @@ test("doctor names Google Chrome when unconfigured and Chrome is found", async (
 test("doctor does not probe when every site configures a browser", async () => {
   let probes = 0
   const sites = Object.fromEntries(
-    ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena"]
+    ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
       .map((id) => [id, { channel: "msedge" }]))
   const report = await doctorWithSites(sites, {
     browserProbe: async () => { probes++; return { chrome: false, msedge: false } }

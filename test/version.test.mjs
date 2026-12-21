@@ -7,7 +7,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { readFileSync, readdirSync } from "node:fs"
-import { buildInfo, banner } from "../src/core/version.mjs"
+import { buildInfo, banner, displayVersion } from "../src/core/version.mjs"
 
 const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
 
@@ -15,9 +15,19 @@ describe("version: one source of truth", () => {
   test("display version is two numbers; internal semver stays internal", () => {
     // Owner rule: v0.2, v0.3, ..., v1.0 everywhere user-visible.
     expect(buildInfo().internalVersion).toBe(pkg.version)
-    expect(buildInfo().version).toBe(pkg.version.replace(/\.0$/, ""))
+    expect(buildInfo().version).toBe(displayVersion(pkg.version))
     expect(buildInfo().version).toMatch(/^\d+\.\d+$/)
     expect(buildInfo().version).not.toBe("unknown")
+  })
+
+  test("display version is two numbers even with a nonzero patch", () => {
+    expect(displayVersion("0.3.0")).toBe("0.3")
+    expect(displayVersion("0.3.1")).toBe("0.3")
+    expect(displayVersion("1.0.12")).toBe("1.0")
+    expect(displayVersion("0.4.0-beta.1")).toBe("0.4")
+    expect(displayVersion("unknown")).toBe("unknown")
+    expect(displayVersion("")).toBe("unknown")
+    expect(displayVersion(null)).toBe("unknown")
   })
 
   test("the banner carries the same version", () => {

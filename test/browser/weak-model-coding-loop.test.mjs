@@ -23,7 +23,7 @@
 // This proves fixture/decision logic only (AGENTS.md L0-L5): it is not
 // live evidence for any website model and claims no tested tier.
 import { test as bunTest, expect } from "bun:test"
-const test = (name, fn) => bunTest(name, fn, 25_000)
+const test = (name, fn, opts) => typeof fn === "object" ? bunTest(name, opts, fn.timeout ?? 25_000) : bunTest(name, fn, 25_000)
 import { execFile } from "node:child_process"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"

@@ -20,10 +20,10 @@ import {
 // follows validated unexpired L4+ flags, or a live owner tool opt-in
 // for the exact scoped identity (risk acceptance, labelled "tools
 // untested (owner enabled)", never a tier claim; a recorded marker
-// failure outranks it). No other switch flips it. What the adapters
-// must never do is strip tools/system a
-// host DID send because the model is untested: forwarding below is
-// capability-blind on both faces.
+// failure outranks it). No other switch flips it. OpenCode forwarding
+// below is capability-blind (the host gates its offer on the
+// advertised boolean); DSH has no such boolean, so its adapter gates
+// schemas on the same evidence before forwarding (hosts2 lane).
 
 const flagsAt = (level, extra = {}) => ({
   level, listed: level >= 0, selectable: level >= 1, answers: level >= 2,

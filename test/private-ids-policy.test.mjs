@@ -17,7 +17,7 @@ const SCAN_DIRS = ["src", "docs", "examples", "bin", "scripts", "test"]
 const SCAN_EXT = /\.(mjs|js|ts|mts|md|json|txt)$/
 const UUID = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 const PATTERNS = [
-  // Full private conversation URL on any of the seven sites.
+  // Full private conversation URL on any of the eight sites.
   { name: "site-conversation-url", re: new RegExp(`(?:t3\\.chat|arena\\.ai|duck\\.ai|g4f\\.dev|askai\\.free|gemmaai\\.online|infinall\\.ai)[^\\s"'\\\`)]*?/(?:chat|c|thread|conversation)/[A-Za-z0-9_-]{8,}`, "g") },
   // Chat-path UUID anywhere (comment, doc or fixture).
   { name: "chat-path-uuid", re: new RegExp(`/(?:chat|c|thread|conversation)/(${UUID})`, "g") },

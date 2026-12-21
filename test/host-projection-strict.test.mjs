@@ -7,7 +7,7 @@ import { UNTESTED_FLAGS } from "../src/browser/provider.mjs"
 // WAVE7-11 M1+L3: host projection is a strict boundary, not a weaker
 // re-derivation. Only testedFlagsOf-valid evidence (exact flag/level
 // consistency, live expiry within the claim TTL cap) may label a model
-// proven or enable tools; a scoped ui2- id on one of the seven sites
+// proven or enable tools; a scoped ui2- id on one of the eight sites
 // must carry a scope that recomputes to it; invented limit/status/
 // enabled claims never ride through.
 
@@ -117,7 +117,7 @@ test("M1: expired, far-future, inconsistent or extra-key flags read untested", (
   expect(withheld.capabilities.tools).toBe(false)
 })
 
-test("M1: scoped ui2- id on a seven site requires a recomputing scope", () => {
+test("M1: scoped ui2- id on an eight site requires a recomputing scope", () => {
   const scopeless = `ui2-${"a".repeat(32)}`
   const dropped = modelsFrom({
     [scopeless]: { id: scopeless, name: "Forged", tool_call: true, tested: flagsAt(4) }
@@ -140,7 +140,7 @@ test("M1: scoped ui2- id on a seven site requires a recomputing scope", () => {
       id: modelIdFor(scopeFor("x", "arena")), name: "Arena row",
       identity: scopeFor("x", "arena"), tool_call: true, tested: flagsAt(4) }
   }, "duckai")).toEqual([])
-  // Generic (non-seven) host doubles keep their ids, but capability
+  // Generic (non-eight) host doubles keep their ids, but capability
   // claims on them are still strict.
   const [generic] = modelsFrom({
     [scopeless]: { id: scopeless, name: "Double", tool_call: true, tested: { tier: 4 } }

@@ -8,7 +8,7 @@ import { modelIdFor, legacyModelId } from "../src/browser/model-identity.mjs"
 import { projectModelRecords } from "../index.mjs"
 import { conversationScope } from "../src/browser/conversations.mjs"
 
-// Strict projection (WAVE7-11 M1): a ui2- id on a seven site is listed
+// Strict projection (WAVE7-11 M1): a ui2- id on an eight site is listed
 // only with a scope that recomputes to it, and tools only on
 // testedFlagsOf-valid L4+ flags. Doubles therefore carry real scoped
 // identities and strict flag shapes, never bare hashes or {tier,marker}.
@@ -27,11 +27,15 @@ const flagsAt = (level, extra = {}) => ({
   expiresAt: level >= 0 ? Date.now() + 3_600_000 : null, ...extra
 })
 
-const names = ["ArenaAuthPlugin", "AskAIPlugin", "DuckAIPlugin", "G4FPlugin", "GemmaPlugin", "InfinallAuthPlugin", "T3ChatPlugin"]
-test("1.x surface contains exactly seven provider functions", () => {
-  expect(Object.keys(plugins).filter((k) => k !== "default").sort()).toEqual(names)
-  expect(pluginsOf(plugins)).toHaveLength(7)
-  expect(names.every((name) => typeof plugins[name] === "function")).toBe(true)
+const names = ["ArenaAuthPlugin", "AskAIPlugin", "DeepSeekChatPlugin", "DuckAIPlugin", "G4FPlugin", "GemmaPlugin", "InfinallAuthPlugin", "T3ChatPlugin"]
+const slotNames = ["DuckAI", "G4F", "AskAI", "T3Chat", "Gemma", "Infinall", "Arena", "DeepSeek"]
+  .flatMap((prefix) => [2, 3, 4, 5].map((slot) => `${prefix}Account${slot}Plugin`))
+test("1.x surface contains eight legacy providers plus 32 predeclared account slots", () => {
+  expect(Object.keys(plugins).filter((k) => k !== "default").sort())
+    .toEqual([...names, ...slotNames].sort())
+  expect(pluginsOf(plugins)).toHaveLength(40)
+  expect([...names, ...slotNames]
+    .every((name) => typeof plugins[name] === "function")).toBe(true)
 })
 test("package root presents the OpenCode 2.x id/setup plugin contract", () => {
   expect(v2Plugin.id).toBe("maxrouter")
@@ -98,7 +102,7 @@ test("capability honesty: name suffix and tools follow strict tested flags only"
   expect(again[0].name).toBe("Model b · tool marker proven (L4)")
 })
 
-test("scoped ui2- ids only for the seven; legacy ids migrate once with verifiable scope", () => {
+test("scoped ui2- ids only for the eight; legacy ids migrate once with verifiable scope", () => {
   const scope = { site: "arena", mode: "Side-by-Side", modality: "text", value: "model-x" }
   const scoped = modelIdFor(scope)
   const legacy = legacyModelId("model-x")
@@ -115,11 +119,14 @@ test("scoped ui2- ids only for the seven; legacy ids migrate once with verifiabl
   }, "arena")
   expect(both).toHaveLength(1)
   expect(both[0].id).toBe(scoped)
-  expect(both[0].name).toBe("Model X · tool marker proven (L4)")
+  // Side-by-Side is not an agent candidate: even L4-shaped flags are
+  // capped below the tool tier and tools stay off (Arena HOSTS lane).
+  expect(both[0].name).toBe("Model X · continuation proven (L3)")
+  expect(both[0].capabilities.tools).toBe(false)
   // Fail closed: legacy without a verifiable value, legacy/scope
   // mismatch, malformed ui2-, a scoped id with no scope at all, a
   // scoped id whose scope recomputes to a different id, another
-  // site's identity, and unscoped ids under one of the seven are
+  // site's identity, and unscoped ids under one of the eight are
   // never advertised.
   const dropped = modelsFrom({
     [legacyModelId("model-y")]: { id: legacyModelId("model-y"), name: "No scope", tool_call: true },
@@ -143,7 +150,13 @@ test("each provider advertises valid OAuth host flow, no API/anonymous auth meth
       expect(hooks.auth.methods.every((method) => method.type === "oauth" && typeof method.authorize === "function")).toBe(true)
       expect(hooks.auth.methods[0].type).toBe("oauth")
       expect(typeof hooks.auth.methods[0].authorize).toBe("function")
-      await expect(hooks.provider.models({}, {})).rejects.toThrow("BROWSER_LOGIN_REQUIRED")
+      // No selectable models while the chat map is missing: the
+      // mapping gate precedes login on every host face. DeepSeek's
+      // structural driver is ready, so signed-out it is precisely
+      // login-required with zero modes, never a fake list.
+      await expect(hooks.provider.models({}, {})).rejects.toThrow(
+        ["duckai", "gemma", "deepseek-chat"].includes(hooks.auth.provider)
+          ? "BROWSER_LOGIN_REQUIRED" : "BROWSER_MAPPING_REQUIRED")
       const config = {}
       await hooks.config(config)
       expect(config.provider[hooks.auth.provider].models).toEqual({})
@@ -165,9 +178,9 @@ test("2.x registers two methods per provider, routes requests locally, cleans up
   }
   const cleanup = await setup(ctx)
   try {
-    expect(methods).toHaveLength(14)
-    expect(providers).toHaveLength(7)
-    expect(sdk).toHaveLength(7)
+    expect(methods).toHaveLength(16)
+    expect(providers).toHaveLength(8)
+    expect(sdk).toHaveLength(8)
     // Real 2.6.4: native package + activation "enabled" is what makes a
     // listed model actually runnable; "auto" lists but run says unavailable.
     expect(providers.every(({ info }) => info.package === "@opencode/ai/providers/openai-compatible")).toBe(true)
@@ -181,7 +194,7 @@ test("2.x registers two methods per provider, routes requests locally, cleans up
     expect(methods.filter(({ method }) => method.id === "v1-0").every(({ method }) => method.prompts === undefined)).toBe(true)
     expect(methods.every(({ method }) => !method.label.includes("Manual Google"))).toBe(true)
     expect(providers.every(({ models }) => models.length === 0)).toBe(true)
-    expect(new Set(methods.map(({ integrationID }) => integrationID)).size).toBe(7)
+    expect(new Set(methods.map(({ integrationID }) => integrationID)).size).toBe(8)
   } finally { await cleanup() }
 })
 test("profile reference survives 2.x credential metadata", () => {
@@ -503,17 +516,17 @@ function fakeCtx(overrides = {}) {
   return { ctx, calls }
 }
 
-test("V1 entry has seven functions and no default; V2 default is separate", async () => {
+test("V1 entry has eight functions and no default; V2 default is separate", async () => {
   // Real 2.6.4 loads ./server (opencode2.mjs) and fails without a default.
   expect(v2Plugin.id).toBe("maxrouter")
   expect(typeof v2Plugin.setup).toBe("function")
   expect(v2Plugin.server).toBeUndefined()
   // Magpie/V1 loaders treat default {id,...} as the ONLY plugin and
-  // ignore named exports; that hid all seven providers live
+  // ignore named exports; that hid all eight providers live
   // ("no plugin signs in to arena"). The V1 entry must have no default.
   expect(plugins.default).toBeUndefined()
-  expect(Object.keys(plugins).sort()).toEqual(names)
-  expect(pluginsOf(plugins)).toHaveLength(7)
+  expect(Object.keys(plugins).sort()).toEqual([...names, ...slotNames].sort())
+  expect(pluginsOf(plugins)).toHaveLength(40)
 })
 
 test("2.x setup fails loudly when required host domains are missing", async () => {
@@ -525,16 +538,16 @@ test("2.x registers enabled native providers, named integrations, retry veto and
   const { ctx, calls } = fakeCtx()
   const cleanup = await setup(ctx)
   try {
-    expect(calls.providers).toHaveLength(7)
+    expect(calls.providers).toHaveLength(8)
     expect(calls.providers.every(({ info }) => info.activation === "enabled")).toBe(true)
     expect(calls.providers.every(({ info }) => info.package === "@opencode/ai/providers/openai-compatible")).toBe(true)
-    expect(calls.integrations).toHaveLength(7)
+    expect(calls.integrations).toHaveLength(8)
     expect(calls.integrations.every((i) => i.name && i.name !== i.id)).toBe(true)
     const byName = (n) => calls.hooks.filter((h) => h.name === n)
-    expect(byName("http.request")).toHaveLength(7)
-    expect(byName("model.request")).toHaveLength(7)
-    expect(byName("retry")).toHaveLength(7)
-    expect(byName("title")).toHaveLength(7)
+    expect(byName("http.request")).toHaveLength(8)
+    expect(byName("model.request")).toHaveLength(8)
+    expect(byName("retry")).toHaveLength(8)
+    expect(byName("title")).toHaveLength(8)
     expect(calls.hooks.every((h) => h.opts?.providerID)).toBe(true)
     // Retry veto: a website turn must never be resent by the host.
     const evt = { decision: { retry: true, delay: 1000 } }

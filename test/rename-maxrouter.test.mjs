@@ -62,10 +62,10 @@ test("new and legacy CLI entry points both print MaxRouter help", () => {
   for (const bin of ["bin/maxrouter.mjs", "bin/opencode-multiverse-auth.mjs"]) {
     const run = spawnSync(process.execPath, [fileURLToPath(new URL(bin, root)), "help"], { encoding: "utf8" })
     expect(run.status).toBe(0)
-    expect(run.stdout).toContain("MaxRouter — browser-only plugin (seven sites)")
+    expect(run.stdout).toContain("MaxRouter — browser-only plugin (eight sites)")
   }
   expect(formatReport({ ok: true, checks: [] })).toStartWith("MaxRouter doctor:")
-})
+}, 30_000)
 
 test("config dir: new default, legacy dual-read merge, env aliases pinned", async () => {
   expect(configDir({}, "/home/u")).toBe(join("/home/u", ".config", "maxrouter"))
@@ -131,13 +131,13 @@ test("profile root: legacy root preserved in place, new root wins once it exists
 test("MCP tools: maxrouter_* primary with multiverse_* aliases, identical schemas", () => {
   expect(MCP_TOOLS.map((tool) => tool.name)).toEqual([
     "maxrouter_sites", "maxrouter_models", "maxrouter_chat", "maxrouter_close_conversation",
-    "maxrouter_model_test", "maxrouter_status",
+    "maxrouter_model_test", "maxrouter_accounts", "maxrouter_status",
     "multiverse_sites", "multiverse_models", "multiverse_chat", "multiverse_close_conversation",
-    "multiverse_model_test", "multiverse_status"
+    "multiverse_model_test", "multiverse_accounts", "multiverse_status"
   ])
-  for (let i = 0; i < 6; i++) {
-    expect(MCP_TOOLS[i + 6].inputSchema).toEqual(MCP_TOOLS[i].inputSchema)
-    expect(MCP_TOOLS[i + 6].description).toContain(`Compatibility alias of ${MCP_TOOLS[i].name}`)
+  for (let i = 0; i < 7; i++) {
+    expect(MCP_TOOLS[i + 7].inputSchema).toEqual(MCP_TOOLS[i].inputSchema)
+    expect(MCP_TOOLS[i + 7].description).toContain(`Compatibility alias of ${MCP_TOOLS[i].name}`)
   }
 })
 

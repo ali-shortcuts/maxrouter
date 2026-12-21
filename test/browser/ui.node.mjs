@@ -14,7 +14,7 @@ import { newProfileId, profilePath } from "../../src/browser/profiles.mjs"
 import { mkdtemp, rm, realpath, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { clickUIControl, assertReady, freshChat, discoverModels, discoverUIModels, probePickerWindow, sendChat, selectModel, attachLayoutDiagnostics, compactSnifferDetail, usableVisible, hasActiveGeneration } from "../../src/browser/ui.mjs"
+import { clickUIControl, assertReady, freshChat, discoverModels, discoverUIModels, probePickerWindow, sendChat, selectModel, attachLayoutDiagnostics, compactSnifferDetail, usableVisible, hasActiveGeneration, hasGemmaGuestQuotaGate, hasGemmaQuotaGate, inspectTurnState } from "../../src/browser/ui.mjs"
 import { ARENA_SECTIONS, ArenaSectionSwitcher, createArenaSwitcherFixtureDom } from "../../src/browser/arena-switcher.mjs"
 // Sniffer diagnostics log must never write into the real profile root
 // during fixture runs.
@@ -2385,6 +2385,17 @@ for (const siteId of ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", 
           section.id,
           { mapped: true, evidenceSource: "signed-in-owner-machine" }]))
       })
+      // Round 3 lifecycle gate: structural empty-turn observation.
+      runtime.arenaLifecycleObserver = async (context) => ({
+        assistantBefore: context.assistantBefore,
+        assistantCount: context.assistantBefore,
+        dispatchState: "not-dispatched", termsDialog: false,
+        generatingText: false,
+        stopControl: { visible: false, enabled: false,
+          opacityHidden: false },
+        answerActions: { like: false, dislike: false, copy: false },
+        followUpComposer: false, errorCount: 0, challenge: false,
+        login: false, draftRetained: true })
     }
     try {
       const flow = await runtime.authorize("browser")
@@ -2570,6 +2581,16 @@ test("MCP agent tools use actual browser runtime, isolate agent conversations an
   const { context, submissions } = await fixture({}, siteById("g4f"))
   const runtime = new BrowserRuntime("g4f", { selectors, timeoutMs: 3000 })
   runtime.context = async () => context
+  // Synthetic reviewed map in a temp local config: production G4F
+  // stays unmapped/fail-closed; this proves MCP agent isolation
+  // under a mapped fixture, not live G4F chat.
+  const configRoot = await mkdtemp(join(process.cwd(), ".ui-mcp-g4f-"))
+  await writeFile(join(configRoot, "browser.json"),
+    JSON.stringify({ sites: { g4f: { selectors } } }))
+  const previousConfig = [process.env.MAXROUTER_CONFIG_DIR,
+    process.env.MULTIVERSE_CONFIG_DIR]
+  process.env.MAXROUTER_CONFIG_DIR = configRoot
+  delete process.env.MULTIVERSE_CONFIG_DIR
   const harness = new BrowserHarness({ connections: { g4f: newProfileId() }, runtimeFactory: () => runtime })
   const [a, b] = InMemoryTransport.createLinkedPair()
   const server = createMcpServer(harness)
@@ -2606,6 +2627,11 @@ test("MCP agent tools use actual browser runtime, isolate agent conversations an
     assert.equal(context.pages().length, 2) // catalogue + the other agent's tab
   } finally {
     await client.close(); await server.close(); await harness.dispose(); await context.close()
+    ;[process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR] =
+      previousConfig
+    if (previousConfig[0] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    if (previousConfig[1] === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
+    await rm(configRoot, { recursive: true, force: true })
   }
 })
 
@@ -2863,7 +2889,7 @@ test("repeated Connect opens one fixture setup and the real helper confirms gues
   } finally { await runtime.dispose(); await helperContext.close(); await context.close() }
 })
 
-test("unmapped helper (AskAI) visibly disables impossible confirmation and Cancel closes only its setup", async () => {
+test("unmapped helper (AskAI) offers Observe instead of impossible confirmation and Cancel closes only its setup", async () => {
   const { context, submissions } = await fixture({}, siteById("askai"))
   const runtime = new BrowserRuntime("askai")
   runtime.context = async () => context
@@ -2875,7 +2901,10 @@ test("unmapped helper (AskAI) visibly disables impossible confirmation and Cance
     const page = await helperContext.newPage()
     await page.goto(flow.url)
     assert.equal(await page.getByRole("heading", { name: "AskAI.free: browser setup only", exact: true }).count(), 1)
-    assert.equal(await page.getByRole("button", { name: "Confirm session and discover models", exact: true }).isEnabled(), false)
+    // No impossible confirmation: the only submit action is the
+    // read-only Observe report, which cannot connect chat.
+    assert.equal(await page.getByRole("button", { name: "Confirm session and discover models", exact: true }).count(), 0)
+    assert.equal(await page.getByRole("button", { name: "Observe page and report (chat map missing)", exact: true }).isEnabled(), true)
     await page.getByRole("button", { name: "Cancel connection", exact: true }).click()
     await assert.rejects(flow.callback(), /BROWSER_SIGN_IN_CANCELLED/)
     assert.equal(context.pages().length, 0)
@@ -3359,8 +3388,13 @@ for (const [status, code] of [[403, "BROWSER_ACCESS_DENIED"], [429, "BROWSER_RAT
       assert.equal(response.status, 409)
       const text = await response.text()
       assert.match(text, new RegExp(code))
-      assert.match(text, /fresh profile/)
-      assert.match(text, /no second file/)
+      if (status === 429) {
+        // Rate-limit guidance never suggests a fresh profile/session
+        // rotation to evade the limit.
+        assert.match(text, /do not rotate session, profile or account/)
+        assert.doesNotMatch(text, /fresh profile/)
+      } else assert.match(text, /fresh profile/)
+      assert.match(text, /no second file/i)
       assert.equal(text.includes("synthetic-cookie-not-for-output"), false)
       assert.equal((await fetch(`${flow.url}/cookies`, { method: "POST", headers: { origin }, body: form })).status, 409)
       assert.equal((await fetch(flow.url, { method: "POST", headers: { origin } })).status, 409)
@@ -5264,5 +5298,138 @@ test("lane2: freshChat alt New Chat never clicks a chat-history title", async ()
     // No usable alt control: home navigation fallback, history untouched.
     await freshChat(page, gemma, gemma.selectors, { settleTimeoutMs: 1500 })
     assert.equal(await page.evaluate(() => localStorage.getItem("historyClicked")), null)
+  } finally { await context.close() }
+})
+
+// ---- Gemma lane-2 hardening (2026-12-20) ---------------------------------
+// Quota detector: the Continue-with-Google control's aria-label and
+// visible text need not agree (icon buttons carry a different
+// aria-label; labelled buttons may show short text), and a decoy
+// visible textarea earlier in the DOM must not shadow the real
+// composer the banner sits above.
+test("gemma2: quota gate survives aria-label/text mismatch and a decoy first textarea", async () => {
+  const { gemma, context, page } = await gemmaLaneFixture(() => {
+    document.body.innerHTML =
+      '<div style="position:fixed;top:0;left:0"><textarea aria-label="Search chats" style="width:200px;height:40px"></textarea></div>' +
+      '<main style="margin-top:320px">' +
+      '<div id="banner" style="width:560px">Guest quota exceeded. Please sign in to continue.' +
+      '<button aria-label="Sign in with Google">Continue with Google</button></div>' +
+      '<div id="composer"><textarea aria-label="Ask Gemma AI" style="width:500px;height:60px"></textarea>' +
+      '<button aria-label="Send message" disabled>Send</button></div></main>'
+  })
+  try {
+    assert.equal(await hasGemmaGuestQuotaGate(page, gemma, gemma.selectors), true)
+    // Variant: exact phrase only in the aria-label, short visible text.
+    await page.evaluate(() => {
+      const button = document.querySelector("#banner button")
+      button.setAttribute("aria-label", "Continue with Google to sign in")
+      button.textContent = "Continue"
+    })
+    assert.equal(await hasGemmaGuestQuotaGate(page, gemma, gemma.selectors), true)
+    // Quoted phrase inside a long chat message beside a Google button
+    // in the sign-in dialog shape still never counts.
+    await page.evaluate(() => {
+      document.body.innerHTML =
+        '<main><div class="chat-markdown bg-transparent text-foreground">' +
+        "Guest quota exceeded. Please sign in to continue. ".repeat(12) + "</div>" +
+        '<div id="composer"><textarea aria-label="Ask Gemma AI" style="width:500px;height:60px"></textarea>' +
+        '<button aria-label="Send message" disabled>Send</button></div></main>'
+    })
+    assert.equal(await hasGemmaGuestQuotaGate(page, gemma, gemma.selectors), false)
+  } finally { await context.close() }
+})
+
+test("gemma2: signed-in quota/limit banner above composer is a terminal gate, not guest", async () => {
+  const { gemma, context, page } = await gemmaLaneFixture(() => {
+    document.body.innerHTML =
+      '<main style="margin-top:320px">' +
+      '<div id="banner" style="width:560px">Daily usage limit reached. Upgrade to continue chatting.' +
+      '<button>Upgrade</button></div>' +
+      '<div id="composer"><textarea aria-label="Ask Gemma AI" style="width:500px;height:60px"></textarea>' +
+      '<button aria-label="Send message" disabled>Send</button></div></main>'
+  })
+  try {
+    const gate = await hasGemmaQuotaGate(page, gemma, gemma.selectors)
+    assert.equal(gate?.kind, "limit")
+    assert.equal(await hasGemmaGuestQuotaGate(page, gemma, gemma.selectors), false)
+    // A normal page (no banner) and a promo mentioning limits far from
+    // the composer are not gates.
+    await page.evaluate(() => {
+      document.getElementById("banner").remove()
+      document.body.insertAdjacentHTML("afterbegin",
+        '<header style="position:fixed;top:0;left:0">Usage limit reached? Upgrade for more.<button>Upgrade</button></header>')
+    })
+    assert.equal(await hasGemmaQuotaGate(page, gemma, gemma.selectors), null)
+  } finally { await context.close() }
+})
+
+// Decoy visible textarea NEAR the composer and larger than it (a
+// feedback/search panel sharing the composer neighbourhood): area
+// dominance must not fill the decoy; the composer sharing a container
+// with Send wins, the decoy stays byte-identical, one dispatch.
+test("gemma2: larger decoy textarea near composer never receives the prompt", async () => {
+  const { gemma, context, page, submissions } = await gemmaLaneFixture(() => {
+    document.body.innerHTML =
+      '<main style="margin-top:200px">' +
+      '<div id="feedback"><textarea id="decoy" aria-label="Feedback" style="width:700px;height:160px"></textarea></div>' +
+      '<section id="answers"></section>' +
+      '<div id="composer"><textarea id="real" aria-label="Ask Gemma AI" style="width:400px;height:50px"></textarea>' +
+      '<button id="send" aria-label="Send message" disabled>Send</button></div>' +
+      '<button aria-label="Start a new chat from the sidebar">New chat</button>' +
+      '<button aria-haspopup="menu" aria-expanded="false">Model A</button>' +
+      '<button aria-label="Stop generating" hidden>Stop</button></main>'
+    const ta = document.getElementById("real"), send = document.getElementById("send")
+    ta.addEventListener("input", () => { send.disabled = !ta.value.trim() })
+    send.onclick = () => {
+      if (send.disabled) return
+      window.recordSubmit?.({ prompt: ta.value })
+      ta.value = ""; send.disabled = true
+      const stop = document.querySelector('[aria-label^="Stop"]'); stop.hidden = false
+      const answer = document.createElement("div")
+      answer.className = "chat-markdown bg-transparent text-foreground"
+      answer.textContent = "OK"
+      document.getElementById("answers").append(answer)
+      setTimeout(() => { stop.hidden = true }, 200)
+    }
+  })
+  try {
+    assert.equal(await sendChat(page, gemma, gemma.selectors,
+      { prompt: "hi", timeoutMs: 8000 }), "OK")
+    assert.deepEqual(submissions.map((s) => s.prompt), ["hi"])
+    assert.equal(await page.locator("#decoy").inputValue(), "")
+  } finally { await context.close() }
+})
+
+// A lone visible textarea far from a visible Send is a decoy (the real
+// composer is hidden/not rendered): composer resolution must fail
+// closed instead of filling it.
+test("gemma2: lone far textarea is not the composer when Send is visible elsewhere", async () => {
+  const { gemma, context, page } = await gemmaLaneFixture(() => {
+    document.body.innerHTML =
+      '<div style="position:fixed;top:0;left:0"><textarea aria-label="Search chats" style="width:300px;height:50px"></textarea></div>' +
+      '<main style="margin-top:600px"><button aria-label="Send message">Send</button></main>'
+  })
+  try {
+    await assert.rejects(usableVisible(page, gemma.selectors.composer, {
+      stage: "composer", settleMs: 400, editable: true,
+      nearSelector: gemma.selectors.send, requireNear: true
+    }), /BROWSER_LAYOUT_CHANGED/)
+  } finally { await context.close() }
+})
+
+// Reconciliation must not read a decoy textarea's draft as the
+// composer's (or its emptiness as proof the composer cleared).
+test("gemma2: inspectTurnState does not read a decoy textarea as the composer", async () => {
+  const { gemma, context, page } = await gemmaLaneFixture(() => {
+    document.body.innerHTML =
+      '<div><textarea aria-label="Search chats">decoy draft</textarea></div>' +
+      '<main><section><div class="chat-markdown bg-transparent text-foreground">prior</div></section>' +
+      '<div id="composer"><textarea aria-label="Ask Gemma AI"></textarea>' +
+      '<button aria-label="Send message" disabled>Send</button></div></main>'
+  })
+  try {
+    const turn = await inspectTurnState(page, gemma.selectors, gemma)
+    assert.equal(turn.answers, 1)
+    assert.notEqual(turn.composerValue, "decoy draft")
   } finally { await context.close() }
 })
