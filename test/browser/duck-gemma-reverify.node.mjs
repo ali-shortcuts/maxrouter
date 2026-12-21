@@ -87,6 +87,10 @@ function duckHtml(mode) {
       stop.style.opacity = '0'; // parked Stop: idle, not generation
       return;
     }
+    if (mode === 'single418-busy') {
+      await post();
+      return; // Stop stays visible/active, no answer ever lands
+    }
     if (mode === 'partial-refusal') {
       answer('par');
       for (let i = 0; i < 3; i++) await post();
@@ -135,6 +139,25 @@ test("reverify duck: single 418 + parked Stop fails precise fast, one dispatch",
     assert.equal(error.diagnosis, "site-http-refusal")
     assert.ok(Date.now() - started < 14_000,
       `precise fast, not the bound (${Date.now() - started}ms)`)
+    assert.equal(await page.evaluate(() => window.__sent), 1)
+    assert.equal(posts(), 1, "never resent")
+  } finally { await context.close() }
+})
+
+test("reverify duck: single 418 + busy Stop + no answer fails precise after recovery window, one dispatch", async () => {
+  const { context, page, posts } = await duckFixture("single418-busy")
+  try {
+    const started = Date.now()
+    const error = await sendChat(page, duck, duckSelectors,
+      { prompt: "hi", timeoutMs: 60_000 }).then(() => null, (e) => e)
+    const elapsed = Date.now() - started
+    assert.match(error.message, /^BROWSER_SITE_ERROR/)
+    assert.match(error.message, /418/)
+    assert.equal(error.httpStatus, 418)
+    assert.equal(error.diagnosis, "site-http-refusal")
+    // Recovery window honoured (not instant), bound not burned.
+    assert.ok(elapsed >= 19_000, `recovery window (${elapsed}ms)`)
+    assert.ok(elapsed < 40_000, `precise fast, not the bound (${elapsed}ms)`)
     assert.equal(await page.evaluate(() => window.__sent), 1)
     assert.equal(posts(), 1, "never resent")
   } finally { await context.close() }

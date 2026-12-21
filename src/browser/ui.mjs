@@ -210,11 +210,23 @@ export function createChatNetworkObserver(page, site) {
 // A partial answer element beside the refusals is likewise not a
 // final: it never completes, the refusal is the terminal truth
 // (reconciliation may still prove a landed answer on retry).
-// A SINGLE refusal ends the turn only when generation is idle and
-// a longer silence proves no token-refresh retry is coming; while
-// busy, a single refusal may still recover and must wait. There is
-// no refusal count that skips the silence window.
-export function chatRefusalTerminal(net, { busy = false, now = Date.now() } = {}) {
+// A SINGLE refusal ends the turn quickly only when generation is
+// idle and a longer silence proves no token-refresh retry is
+// coming. While busy (a visible Stop that never detaches), one or
+// two refusals may still recover, so they get a bounded recovery
+// window instead of the whole turn bound: 20 s of total request
+// silence (any retry request resets the clock, a retry in flight
+// vetoes, a success cancels) with no new answer element landed.
+// Past that window no recovery is in progress — the client has
+// issued nothing for 20 s — so the known refusal is the terminal
+// truth and fails precise instead of burning ~116 s into an
+// uncertain timeout. A landed (partial) answer beside a busy
+// single refusal still waits: only the no-answer shape is proven
+// dead. There is no refusal count that skips the silence window,
+// and nothing here ever resends the turn.
+export const CHAT_REFUSAL_BUSY_SILENCE_MS = 20_000
+export function chatRefusalTerminal(net, { busy = false, now = Date.now(),
+  answerCount = null, expectedAnswers = 0 } = {}) {
   if (!net || !(net.refusals >= 1)) return false
   // A retry still in flight (request seen, no response/failure yet)
   // may yet land an answer; never declare refusal over it.
@@ -222,7 +234,11 @@ export function chatRefusalTerminal(net, { busy = false, now = Date.now() } = {}
   const silenceMs = now - Math.max(net.lastRefusalAt ?? 0, net.lastRequestAt ?? 0)
   const refusalsSinceOk = net.refusalsSinceOk ?? (net.ok === 0 ? net.refusals : 0)
   if (refusalsSinceOk >= 3) return silenceMs >= 2000
-  return net.ok === 0 && !busy && silenceMs >= 6000
+  if ((net.ok ?? 0) !== 0) return false
+  if (!busy) return silenceMs >= 6000
+  const noAnswer = Number.isInteger(answerCount)
+    && answerCount <= expectedAnswers
+  return noAnswer && silenceMs >= CHAT_REFUSAL_BUSY_SILENCE_MS
 }
 // Completion veto beside refusal evidence: partial text with a
 // refused chat POST and no success since is never a proven final,
@@ -4018,12 +4034,14 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     // parked Stop or a partial answer element — neither is proof of
     // a final answer, and waiting burns the bound into a bare
     // timeout (Duck 418 shape, reverify 2026-12-21). A single
-    // refusal fails here only idle after long silence; while busy
-    // the site client may refresh its token and retry internally,
-    // and that recovery must complete normally. The turn was
-    // dispatched, so runtime site-refused handling is unchanged and
-    // nothing is resent.
-    if (chatRefusalTerminal(netState, { busy })) {
+    // refusal fails here idle after long silence, or busy after the
+    // bounded 20 s recovery window with no answer landed; inside
+    // that window the site client may refresh its token and retry
+    // internally, and that recovery must complete normally. The
+    // turn was dispatched, so runtime site-refused handling is
+    // unchanged and nothing is resent.
+    if (chatRefusalTerminal(netState, { busy,
+      answerCount: lastAnswerCount, expectedAnswers })) {
       const freshCount = await withBoundedRead(
         () => elementCount(page, selectors), readCapMs, null)
       if (freshCount !== null && !isTurnPair(selectors))

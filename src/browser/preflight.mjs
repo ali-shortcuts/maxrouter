@@ -42,6 +42,7 @@ import { siteById, isSitePage, siteChatMapped } from "./sites.mjs"
 import { observeDeepSeekSurface } from "./deepseek-driver.mjs"
 import { hasVisibleChallenge, hasActiveGeneration, composerDraftMatchesExpected, usableVisible, hasGemmaGuestQuotaGate } from "./ui.mjs"
 import { recordedNavigationFailure } from "./navigation.mjs"
+import { NETWORK_FAILURE_CODES, networkFailureMessage } from "./network-errors.mjs"
 
 export const PREFLIGHT_CODES = Object.freeze([
   "BROWSER_PREFLIGHT_TAB_CLOSED",
@@ -63,7 +64,9 @@ export const PREFLIGHT_CODES = Object.freeze([
   "BROWSER_RATE_LIMITED",
   "BROWSER_SITE_UNAVAILABLE",
   "BROWSER_NAVIGATION_TIMEOUT",
-  "BROWSER_NAVIGATION_FAILED"
+  "BROWSER_NAVIGATION_FAILED",
+  // Precise local-network navigation classes surface as themselves.
+  ...NETWORK_FAILURE_CODES
 ])
 // The only navigationFailure values assessPreflight may pass through.
 // Anything else is untrusted text and fails closed as unknown; it is
@@ -71,7 +74,7 @@ export const PREFLIGHT_CODES = Object.freeze([
 const NAVIGATION_FAILURE_CODES = new Set([
   "BROWSER_ACCESS_DENIED", "BROWSER_RATE_LIMITED", "BROWSER_LOGIN_REQUIRED",
   "BROWSER_SITE_UNAVAILABLE", "BROWSER_NAVIGATION_TIMEOUT",
-  "BROWSER_NAVIGATION_FAILED"
+  "BROWSER_NAVIGATION_FAILED", ...NETWORK_FAILURE_CODES
 ])
 // Owner-facing next step per code. Fixed local strings only; never
 // page text, URLs or selectors.
@@ -92,7 +95,11 @@ export const PREFLIGHT_GUIDANCE = Object.freeze({
   BROWSER_RATE_LIMITED: "The website returned HTTP 429 for its document. Stop until normal access is restored; no automatic retry or session rotation was attempted. Nothing was dispatched.",
   BROWSER_SITE_UNAVAILABLE: "The website document returned an HTTP error. This does not establish a plugin installation or Google login failure. Nothing was dispatched.",
   BROWSER_NAVIGATION_TIMEOUT: "Website browser navigation timed out. No automatic reload or retry was attempted. Nothing was dispatched.",
-  BROWSER_NAVIGATION_FAILED: "Website browser navigation did not provide a usable document response. No raw browser error or private URL is shown. Nothing was dispatched."
+  BROWSER_NAVIGATION_FAILED: "Website browser navigation did not provide a usable document response. No raw browser error or private URL is shown. Nothing was dispatched.",
+  // Fixed local-network guidance, code prefix stripped, plus the
+  // preflight dispatch fact every entry here carries.
+  ...Object.fromEntries(NETWORK_FAILURE_CODES.map((code) => [code,
+    `${networkFailureMessage(code).slice(code.length + 2)} Nothing was dispatched.`]))
 })
 
 const LOGIN_STATES = new Set(["authenticated", "guest", "login-required", "expired", "unknown"])

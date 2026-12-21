@@ -77,7 +77,7 @@ pretend otherwise:
   MaxRouter forbids. Cookies are never copied, exported or moved
   between accounts.
 - **A window per account or per model is the sprawl being
-  removed:** up to 35 account windows (7 sites × 5 accounts),
+  removed:** up to 40 account windows (8 sites × 5 accounts),
   each a browser process with its own memory, before any model
   tabs.
 

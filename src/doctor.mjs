@@ -32,11 +32,22 @@ const ISSUE_PHRASES = {
   "dir-unreadable": "its directory cannot be inspected"
 }
 export function securityWarnings({
-  platform = process.platform, configMode = null, configDirMode = null,
+  platform = process.platform, uid = null, configMode = null, configDirMode = null,
   profileDirMode = null, executableSiteIds = [], selectorSiteIds = [],
   executablePermissionSiteIds = [], configSources = []
 } = {}) {
   const warnings = []
+  // Linux as root: Chromium's sandbox cannot start as root, so launch
+  // fails. Warn and guide only -- MaxRouter never adds --no-sandbox
+  // or otherwise weakens the sandbox on any platform (the Windows
+  // default is untouched); the fix is a non-root user (in a
+  // container, a non-root user with user namespaces available).
+  // Linux is a development/test environment here, not a supported
+  // install target (README); uid is injected so this stays pure.
+  if (platform === "linux" && uid === 0) warnings.push({
+    id: "linux-root-sandbox", ok: true, warning: true,
+    detail: "Doctor is running as root on Linux: Google Chrome/Microsoft Edge cannot start their sandbox as root, so Connect will fail with BROWSER_LAUNCH_FAILED. MaxRouter does not and will not add --no-sandbox or disable the browser sandbox to work around this. Run the host and doctor as a normal non-root user instead (in a container, use a non-root user with user namespaces enabled), then run doctor again."
+  })
   for (const siteId of executableSiteIds) warnings.push({
     id: `${siteId}-executable-path`, ok: true, warning: true,
     detail: "executablePath is set: it is trusted local code-adjacent configuration and that binary will be run as you. "
@@ -611,6 +622,42 @@ export function browserPresenceCheck({
       + 'set "channel": "msedge" for the site in browser.json if you use Microsoft Edge, '
       + "then run doctor again." }
 }
+/**
+ * Checks for sites that explicitly configure "channel": "chrome" or
+ * "channel": "msedge" (and no executablePath, which would override
+ * the channel). An explicit channel is never silently substituted:
+ * if that browser is missing, Connect fails, so doctor names the
+ * missing browser and the exact alternatives. Presence booleans
+ * only; candidate paths are never shown and nothing is launched.
+ */
+export function browserChannelChecks({
+  chrome = null, msedge = null, chromeSiteIds = [], msedgeSiteIds = []
+} = {}) {
+  const clean = (ids) => [...new Set((Array.isArray(ids) ? ids : [])
+    .filter((id) => typeof id === "string" && /^[a-z0-9-]{1,64}$/.test(id)))]
+  const checks = []
+  const edgeSites = clean(msedgeSiteIds)
+  if (edgeSites.length) {
+    const sites = edgeSites.join(", ")
+    if (msedge === true) checks.push({ id: "browser-msedge", ok: true,
+      detail: `Site(s) ${sites} explicitly use "channel": "msedge", and Microsoft Edge was found on this computer. No executablePath is needed for a standard Edge install; if you set one it overrides the channel.` })
+    else if (msedge === false) checks.push({ id: "browser-msedge", ok: true, warning: true,
+      detail: `Site(s) ${sites} explicitly use "channel": "msedge", but Microsoft Edge was not found on this computer, and an explicit channel is never silently substituted, so Connect will fail with BROWSER_LAUNCH_FAILED. Install Microsoft Edge, or change the site to "channel": "chrome" if you use Google Chrome, or set an absolute executablePath to your Edge binary (executablePath overrides channel), then run doctor again.` })
+    else checks.push({ id: "browser-msedge", ok: true, warning: true,
+      detail: `Site(s) ${sites} explicitly use "channel": "msedge", but Microsoft Edge presence could not be checked on this computer. Confirm Microsoft Edge is installed (a standard install needs no executablePath), or set "channel": "chrome" for Google Chrome, then run doctor again.` })
+  }
+  const chromeSites = clean(chromeSiteIds)
+  if (chromeSites.length) {
+    const sites = chromeSites.join(", ")
+    if (chrome === true) checks.push({ id: "browser-chrome", ok: true,
+      detail: `Site(s) ${sites} explicitly use "channel": "chrome", and Google Chrome was found on this computer.` })
+    else if (chrome === false) checks.push({ id: "browser-chrome", ok: true, warning: true,
+      detail: `Site(s) ${sites} explicitly use "channel": "chrome", but Google Chrome was not found on this computer, and an explicit channel is never silently substituted, so Connect will fail with BROWSER_LAUNCH_FAILED. Install Google Chrome, or change the site to "channel": "msedge" if you use Microsoft Edge, or set an absolute executablePath to your Chrome binary (executablePath overrides channel), then run doctor again.` })
+    else checks.push({ id: "browser-chrome", ok: true, warning: true,
+      detail: `Site(s) ${sites} explicitly use "channel": "chrome", but Google Chrome presence could not be checked on this computer. Confirm Google Chrome is installed, or set "channel": "msedge" for Microsoft Edge, then run doctor again.` })
+  }
+  return checks
+}
 async function bugMonitorReport() {
   try { return await bugMonitorSummary() }
   catch (error) {
@@ -624,7 +671,10 @@ async function bugMonitorReport() {
       latest: [], latestFailures: [] }
   }
 }
-export async function runDoctor({ browserProbe = null } = {}) {
+export async function runDoctor({
+  browserProbe = null, platform = process.platform,
+  uid = typeof process.getuid === "function" ? process.getuid() : null
+} = {}) {
   const checks = []
   // A relative/control-char env directory is refused before any file
   // is named: report it as the config check (code only, value never
@@ -660,7 +710,7 @@ export async function runDoctor({ browserProbe = null } = {}) {
     return { ok: false, version: buildInfo().version, transport: "browser-ui-only", sites: [],
       bugMonitor: await bugMonitorReport(),
       checks: [{ id: "config", ok: false, detail },
-        ...securityWarnings({ profileDirMode, configSources: trust.sources,
+        ...securityWarnings({ platform, uid, profileDirMode, configSources: trust.sources,
           executableSiteIds: union("executableSiteIds"),
           selectorSiteIds: union("selectorSiteIds") })] }
   }
@@ -672,6 +722,8 @@ export async function runDoctor({ browserProbe = null } = {}) {
   const selectorSiteIds = []
   const executablePermissionSiteIds = []
   const unconfiguredSiteIds = []
+  const chromeSiteIds = []
+  const msedgeSiteIds = []
   for (const site of SITES) {
     let optionsValid = false, optionsError = null, mapping
     const options = Object.hasOwn(config.sites, site.id) ? config.sites[site.id] : {}
@@ -699,6 +751,12 @@ export async function runDoctor({ browserProbe = null } = {}) {
     // an invalid channel/executablePath already fails by name above.
     if (optionsValid && !hasExecutable && !options.channel)
       unconfiguredSiteIds.push(site.id)
+    // Explicit channel (no executablePath overriding it): presence of
+    // exactly that browser is checked; it is never substituted.
+    if (optionsValid && !hasExecutable && options.channel === "chrome")
+      chromeSiteIds.push(site.id)
+    if (optionsValid && !hasExecutable && options.channel === "msedge")
+      msedgeSiteIds.push(site.id)
     if (!optionsValid) mapping = unusableMapping(site, optionsError)
     else try {
       const report = mappingReport(site, selectorMap(site, options.selectors))
@@ -758,7 +816,11 @@ export async function runDoctor({ browserProbe = null } = {}) {
     // was actually determined (valid options and selectors); a
     // broken selector map already names its own error.
     const failures = []
-    if (!optionsValid) failures.push(`${optionsError}: Invalid site options; check browser.json locally. No raw option value is shown.`)
+    if (!optionsValid) failures.push(optionsError === "INVALID_BROWSER_CHANNEL"
+      ? 'INVALID_BROWSER_CHANNEL: channel must be exactly "chrome" (Google Chrome), "msedge" (Microsoft Edge, not "edge") or "chromium" (bundled Chromium); or remove channel and set an absolute executablePath instead (executablePath overrides channel). Check browser.json locally; no raw option value is shown.'
+      : optionsError === "INVALID_BROWSER_EXECUTABLE"
+        ? 'INVALID_BROWSER_EXECUTABLE: executablePath must be a non-empty absolute path to a trusted local browser binary (it overrides channel); for a standard Microsoft Edge install remove executablePath and set "channel": "msedge" instead ("chrome" for Google Chrome). Check browser.json locally; no raw option value is shown.'
+        : `${optionsError}: Invalid site options; check browser.json locally. No raw option value is shown.`)
     else if (mapping.error === "BROWSER_MAPPING_REQUIRED")
       failures.push(`BROWSER_MAPPING_REQUIRED: configure ${mapping.missing.join(", ")}; follow docs/BROWSER-MAPPING.md`)
     else if (mapping.error)
@@ -771,12 +833,12 @@ export async function runDoctor({ browserProbe = null } = {}) {
     if (executableIssues.some((issue) => issue === "owner" || issue === "writable"))
       failures.push("INVALID_BROWSER_EXECUTABLE: executablePath target is owned by another user or world-writable; it will be refused instead of run. The path is not shown.")
     if (executableFound === false && !executableIssues.includes("relative"))
-      failures.push("Configured browser executable was not found or is not an executable file.")
+      failures.push('INVALID_BROWSER_EXECUTABLE: the configured executablePath was not found or is not an executable file, and no browser was substituted. Fix the absolute path locally (the value is not shown), or remove executablePath and set "channel": "msedge" for Microsoft Edge ("chrome" for Google Chrome) so the standard install is used; executablePath overrides channel when both are set.')
     checks.push({ id: site.id, ok: failures.length === 0,
       detail: failures.length ? failures.join(" | ")
         : "Mapping and model picker present, not live-verified. Browser/site access must be checked locally." })
   }
-  if (unconfiguredSiteIds.length) {
+  if (unconfiguredSiteIds.length || chromeSiteIds.length || msedgeSiteIds.length) {
     // A failed probe warns as unknown; it never crashes doctor or
     // silently claims a browser is present.
     let presence = { chrome: null, msedge: null }
@@ -790,8 +852,9 @@ export async function runDoctor({ browserProbe = null } = {}) {
     } catch { /* keep unknown presence */ }
     const browserCheck = browserPresenceCheck({ ...presence, unconfiguredSiteIds })
     if (browserCheck) checks.push(browserCheck)
+    checks.push(...browserChannelChecks({ ...presence, chromeSiteIds, msedgeSiteIds }))
   }
-  checks.push(...securityWarnings({ profileDirMode, executableSiteIds, selectorSiteIds,
+  checks.push(...securityWarnings({ platform, uid, profileDirMode, executableSiteIds, selectorSiteIds,
     executablePermissionSiteIds, configSources: trust.sources }))
   return { ok: checks.every((check) => check.ok), version: buildInfo().version, transport: "browser-ui-only", sites, checks,
     bugMonitor: bugSummary }

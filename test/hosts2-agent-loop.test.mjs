@@ -211,7 +211,8 @@ test.skipIf(!adapterModule)("DSH per-account route lists ui3, selects that accou
   const harness = dshHarness({
     accounts,
     catalog: (input) => input.account === ACCOUNT
-      ? [{ id: identity.id, name: "Arena Fixture", modelTestFlags: flagsAt(4) }]
+      ? [{ id: identity.id, name: "Arena Fixture", modelTestFlags: flagsAt(4), tool_call: true,
+          identity: { site: "arena", mode: "Chat", modality: "Text", provider: null, kind: "named", value: "arena-fixture", accountId: ACCOUNT } }]
       : [],
     script: [{ text: "arena account done" }]
   })

@@ -155,7 +155,7 @@ test("each provider advertises valid OAuth host flow, no API/anonymous auth meth
       // structural driver is ready, so signed-out it is precisely
       // login-required with zero modes, never a fake list.
       await expect(hooks.provider.models({}, {})).rejects.toThrow(
-        ["duckai", "gemma", "deepseek-chat"].includes(hooks.auth.provider)
+        ["duckai", "gemma", "deepseek-chat", "arena"].includes(hooks.auth.provider)
           ? "BROWSER_LOGIN_REQUIRED" : "BROWSER_MAPPING_REQUIRED")
       const config = {}
       await hooks.config(config)

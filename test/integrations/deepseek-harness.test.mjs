@@ -1163,3 +1163,25 @@ test("DSH mid-conversation alias switch continues the same checkpoint/tab identi
   expect(otherSession.conversationId).not.toBe(before.conversationId)
   expect(otherSession.agent).toBe(before.agent)
 })
+
+test("DSH acceptance script agrees with shipped overlay timeout and Arena candidate gate", () => {
+  // Regression (hosts/accounts verify lane): the acceptance script
+  // demanded toolCallTimeoutMs 360000 while the shipped example and
+  // install docs set 480000 (120s turn + 300s CAPTCHA pause +
+  // cleanup), and it gated Arena as BROWSER_MAPPING_REQUIRED even
+  // though the candidate structural driver intentionally gates on
+  // sign-in then fails closed in discovery. The script must not
+  // FAIL a correct tree.
+  const script = read("scripts/dsh-acceptance.mjs")
+  const example = read("examples/deepseek-harness-mcp.cordis.yml")
+  expect(example).toContain("toolCallTimeoutMs: 480000")
+  expect(script).toContain("config.toolCallTimeoutMs !== 480000")
+  expect(script).not.toContain("toolCallTimeoutMs !== 360000")
+  expect(script).toContain("site.candidateDriver")
+  expect(modelGateError({ mappingReady: false, connectionConfigured: false, candidateDriver: "arena" }))
+    .toBe("BROWSER_LOGIN_REQUIRED")
+  expect(modelGateError({ mappingReady: false, connectionConfigured: true, candidateDriver: "arena" }))
+    .toBeNull()
+  expect(modelGateError({ mappingReady: false, connectionConfigured: true }))
+    .toBe("BROWSER_MAPPING_REQUIRED")
+})

@@ -30,6 +30,7 @@ import {
 } from "./accounts.mjs"
 import { hostAccountNaming, sanitizeAccountLabel } from "../doctor.mjs"
 import { profilePath, profileRoot, validProfileId } from "./profiles.mjs"
+import { CheckpointStore, profileHashOf } from "./checkpoint.mjs"
 
 const fail = (code, detail) => {
   const error = new Error(detail ? `${code}: ${detail}` : code)
@@ -57,7 +58,8 @@ export class AccountManagement {
     connections = () => ({}),
     forgetConnection = null,
     connectedFor = null,
-    profileRoot: root = undefined
+    profileRoot: root = undefined,
+    checkpointStore = null
   } = {}) {
     if (!store || typeof store.load !== "function"
       || typeof store.initializeFromLegacy !== "function")
@@ -69,6 +71,8 @@ export class AccountManagement {
     this.forgetConnection = forgetConnection
     this.connectedFor = connectedFor
     this.profileRoot = root
+    this.checkpointStore = checkpointStore
+      ?? new CheckpointStore({ root: root ?? profileRoot() })
     if (root !== undefined) {
       // Explicit profile deletion must use the same root the
       // connected-state check reads, with the verified-path
@@ -87,6 +91,36 @@ export class AccountManagement {
   async #registry() {
     const { registry } = await this.store.initializeFromLegacy(this.connections())
     return registry
+  }
+  // Cross-process durable-work guard: leases are process-local, so
+  // CLI/MCP/another host must also refuse to disable, switch away
+  // from, or remove an account whose profile carries awaiting,
+  // paused or reconciliation-required checkpoint work. Corrupt
+  // checkpoint evidence is site-wide busy (its profile is unknown).
+  async #assertNoDurableWork(siteId, profileId, action) {
+    let entries
+    try { entries = await this.checkpointStore.list(siteId) }
+    catch {
+      throw fail("ACCOUNT_IN_USE",
+        `durable work for ${siteId} could not be verified; ${action} was refused and nothing changed`)
+    }
+    const superseded = new Set(entries
+      .filter((entry) => !entry.corrupt && entry.parentCheckpointId)
+      .map((entry) => entry.parentCheckpointId))
+    const hash = profileHashOf(siteId, profileId)
+    const blocking = entries.some((entry) => {
+      if (entry.corrupt) return true
+      if (superseded.has(entry.checkpointId) || entry.profileHash !== hash)
+        return false
+      if (entry.expired && !entry.requiresReconciliation) return false
+      return entry.requiresReconciliation || entry.hasPendingToolCall
+        || ["preflight", "dispatch-pending", "dispatched-uncertain",
+          "awaiting-tool-result", "paused-challenge", "paused-login",
+          "paused-terms"].includes(entry.phase)
+    })
+    if (blocking)
+      throw fail("ACCOUNT_IN_USE",
+        `this account has live, paused or uncertain work on ${siteId}; reconcile or finish it on this account first — ${action} was refused and nothing was moved to another account`)
   }
   #state(siteId, account, profileId) {
     if (!account.enabled) return "disabled"
@@ -167,9 +201,11 @@ export class AccountManagement {
         : `Enable this account, then connect it: ${accountConnectCommand(siteId, view.slot)}.`
     }
   }
-  async #mutate(siteId, selector, operation) {
+  async #mutate(siteId, selector, operation, guard = null) {
     const registry = await this.#registry()
-    const { account } = this.#resolve(registry, siteId, selector)
+    const resolved = this.#resolve(registry, siteId, selector)
+    const { account } = resolved
+    if (guard) await guard(registry, resolved)
     const result = await operation(account.id)
     const view = this.#view(result.registry, siteId,
       listAccounts(result.registry, siteId)
@@ -184,11 +220,21 @@ export class AccountManagement {
     if (typeof enabled !== "boolean")
       throw fail("BROWSER_ACCOUNT_INVALID", "enabled must be boolean")
     return this.#mutate(siteId, selector,
-      (id) => this.store.setEnabled(siteId, id, enabled))
+      (id) => this.store.setEnabled(siteId, id, enabled),
+      enabled ? null : async (_registry, resolved) =>
+        this.#assertNoDurableWork(siteId, resolved.profileId, "disabling it"))
   }
   async setActive(siteId, selector) {
     return this.#mutate(siteId, selector,
-      (id) => this.store.setActive(siteId, id))
+      (id) => this.store.setActive(siteId, id),
+      async (registry, resolved) => {
+        const current = listAccounts(registry, siteId)
+          .find((entry) => entry.isActive)
+        if (!current || current.id === resolved.account.id) return
+        await this.#assertNoDurableWork(siteId,
+          profileIdForAccount(registry, siteId, current.id),
+          "switching the active account away from it")
+      })
   }
   async remove(siteId, selector, { confirm = undefined, profileDisposition = undefined } = {}) {
     if (confirm !== true)
@@ -199,6 +245,7 @@ export class AccountManagement {
         "choose explicitly whether the isolated profile is retained or deleted; nothing was removed")
     const registry = await this.#registry()
     const { account, view, profileId } = this.#resolve(registry, siteId, selector)
+    await this.#assertNoDurableWork(siteId, profileId, "removing it")
     const result = await this.store.remove(siteId, account.id, { profileDisposition })
     // The migrated account's legacy pointer must not resurrect it
     // on the next legacy merge. Other accounts have no pointer.

@@ -271,3 +271,34 @@ test("T3 challenge: busy then HcaptchaRenderTimeoutError/Failed toast, no reply,
   expect(toast.detail.gateSignal).toBe("failed-toast")
   expect(toast.retry.safety).toBe("unsafe")
 })
+
+test("deepseek-login gate derived on connect/discovery login stops only", () => {
+  const login = new Error("BROWSER_LOGIN_REQUIRED: sign in")
+  for (const operation of ["connect", "discovery"]) {
+    const event = sanitizeBugEvent({ site: "deepseek", operation,
+      outcome: "blocked", error: login })
+    expect(event.detail.gate).toBe("deepseek-login")
+    expect(event.detail.gateOutcome).toBe("blocked")
+  }
+  // Stage-record path (recordBug) derives the same gate.
+  for (const step of ["connect-confirm", "cookie-paste", "model-discovery"]) {
+    const event = sanitizedBugRecord("deepseek",
+      { step, outcome: "blocked", code: "BROWSER_LOGIN_REQUIRED",
+        dispatchCount: 0 })
+    expect(event.detail.gate, step).toBe("deepseek-login")
+    expect(event.detail.gateOutcome, step).toBe("blocked")
+  }
+  // Never derived for chat, other sites, or other codes; an
+  // explicit caller gate always wins.
+  expect(sanitizeBugEvent({ site: "deepseek", operation: "chat",
+    outcome: "blocked", error: login }).detail.gate).toBeUndefined()
+  expect(sanitizeBugEvent({ site: "gemma", operation: "connect",
+    outcome: "blocked", error: login }).detail.gate).toBeUndefined()
+  expect(sanitizeBugEvent({ site: "deepseek", operation: "connect",
+    outcome: "blocked",
+    error: new Error("BROWSER_NOT_READY") }).detail.gate).toBeUndefined()
+  expect(sanitizeBugEvent({ site: "deepseek", operation: "connect",
+    outcome: "blocked", error: login,
+    detail: { gate: "google-sign-in" } }).detail.gate)
+    .toBe("google-sign-in")
+})

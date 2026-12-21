@@ -28,7 +28,7 @@
 //   activates the enabled account.
 // - Public account views omit profileId so UIs/logs cannot leak it;
 //   internal callers use profileIdForAccount / includeProfileId.
-// - Bounds: 5 accounts/site (35 total), 40-codepoint labels, 64 KiB
+// - Bounds: 5 accounts/site (40 total), 40-codepoint labels, 64 KiB
 //   registry file, bounded leases. All mutations are pure functions
 //   over a strictly validated, frozen registry; the store adds an
 //   atomic, locked, owner-only file (accounts.json in the MaxRouter

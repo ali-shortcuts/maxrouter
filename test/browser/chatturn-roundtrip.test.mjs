@@ -327,6 +327,26 @@ test("R1: keyed first-turn uncertain landed retry reconciles instead of CONFLICT
   } finally { await f.runtime.dispose() }
 })
 
+test("R1: keyed uncertain retry with closed tab stays TURN_UNCERTAIN, never CONFLICT", async () => {
+  // Live Duck.ai/Magpie evidence (2026-12-21): one dispatch, busy
+  // seen, no answer landed, turn uncertain; the host's identical
+  // retry surfaced BROWSER_CONVERSATION_CONFLICT because find()'s
+  // live-entry guard fired and the tab was already closed, so
+  // reconciliation could not run. The true state is uncertain.
+  const f = await fixture()
+  try {
+    f.scriptSend(async () => { throw new Error("BROWSER_RESPONSE_TIMEOUT") })
+    const messages = [{ role: "user", content: "keyed uncertain closed tab q" }]
+    await expect(f.turn(messages)).rejects.toThrow("BROWSER_TURN_UNCERTAIN")
+    expect(f.sends).toHaveLength(1)
+    await f.entries()[0].page.close()
+    f.scriptSend(async () => "MUST NOT DISPATCH")
+    await expect(f.turn(messages)).rejects.toThrow("BROWSER_TURN_UNCERTAIN")
+    expect(f.sends).toHaveLength(1)
+    f.expectNoClaimLeak()
+  } finally { await f.runtime.dispose() }
+})
+
 test("R1: parallel draft-evidence retry dispatches fresh in that same retry", async () => {
   // Observed: reconcile proves not-dispatched (exact draft in the
   // composer), deletes the entry and keeps the tab warm, then the

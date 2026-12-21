@@ -40,6 +40,33 @@ test("enumeration serves the authorize-time catalogue; explicit refresh rediscov
   } finally { await runtime.dispose() }
 })
 
+test("gateway enumeration on a fresh plugin instance serves the shared authorize-time catalogue", async () => {
+  // Magpie may instantiate the plugin again for its gateway model
+  // list after Connect ran on another instance. Catalogues are
+  // shared per site in-process, so that fresh instance must serve
+  // the authorize-time discovery within its TTL without a second
+  // live discovery; if the host never re-pulls provider.models
+  // after connect, its cached inventory stays stale host-side
+  // (the plugin API is pull-only, no push/invalidation signal).
+  const authorizeInstance = new BrowserRuntime("gemma")
+  const profile = newProfileId()
+  let gatewayInstance
+  try {
+    authorizeInstance.cacheCatalogue(profile, rows("gemma", 10))
+    gatewayInstance = new BrowserRuntime("gemma")
+    let discoveries = 0
+    gatewayInstance.readModels = async () => {
+      discoveries++
+      throw new Error("BROWSER_CATALOGUE_UNAVAILABLE")
+    }
+    expect((await gatewayInstance.models(profile)).size).toBe(10)
+    expect(discoveries).toBe(0)
+  } finally {
+    await gatewayInstance?.dispose()
+    await authorizeInstance.dispose()
+  }
+})
+
 test("a discovery error after caching, or a missing map, never serves the cache", async () => {
   const runtime = new BrowserRuntime("gemma")
   const profile = newProfileId()
@@ -110,10 +137,33 @@ test("DSH explicit tool_call:false outranks L4 flags and opt-in claims", () => {
   expect(toolUseDecision([legacy], identity.id).allowed).toBe(true)
 })
 
-test("opencode acceptance expects 2 mapped listing, 5 mapping-required zero dispatch", async () => {
+test("opencode acceptance expects 4 driver listing, 4 mapping-required zero dispatch", async () => {
   const script = await Bun.file(new URL("../scripts/opencode-acceptance.mjs", import.meta.url)).text()
-  expect(script).toContain('const MAPPED_SITE_IDS = ["duckai", "gemma"]')
+  expect(script).toContain('const MAPPED_SITE_IDS = ["duckai", "gemma", "arena", "deepseek"]')
+  expect(script).toContain('deepseek: "deepseek-chat"')
   expect(script).toContain("MAPPING_REQUIRED_ZERO_DISPATCH")
   expect(script).not.toContain('["arena", [0, 1, 2, 3, 4, 5]]')
   expect(script).toContain('["gemma", [0, 1, 2, 3, 4, 5]]')
+})
+
+test("deepseek-chat projection is site-bound; Arena candidate listing reaches login gate", async () => {
+  const { projectModelRecords, ArenaAuthPlugin } = await import("../index.mjs")
+  const duck = createModelIdentity({ site: "duckai", value: "v-0", name: "Model 0" })
+  const forged = [{ id: duck.id, name: "Model 0", value: "v-0", tool_call: true,
+    tested: flagsAt(4), modelTestFlags: flagsAt(4),
+    identity: { site: "duckai", mode: null, modality: null, provider: null, value: "v-0" } },
+    { id: "plain-id", name: "Plain", tool_call: true,
+      tested: flagsAt(4), modelTestFlags: flagsAt(4) }]
+  expect(projectModelRecords(forged, "deepseek-chat")).toEqual([])
+  const hooks = await ArenaAuthPlugin({})
+  try {
+    await expect(hooks.provider.models({}, {})).rejects.toThrow("BROWSER_LOGIN_REQUIRED")
+  } finally { await hooks.dispose() }
+  // DSH Arena route: missing/foreign identity never opens tool gate.
+  const arenaRow = { id: duck.id, name: "Model 0", tool_call: true,
+    tested: flagsAt(4), modelTestFlags: flagsAt(4) }
+  expect(toolUseDecision([arenaRow], duck.id, Date.now(), "arena").allowed).toBe(false)
+  expect(toolUseDecision([{ ...arenaRow,
+    identity: { site: "gemma", mode: "Chat", modality: "Text", provider: null, kind: "named", value: "v-0" } }],
+    duck.id, Date.now(), "arena").allowed).toBe(false)
 })

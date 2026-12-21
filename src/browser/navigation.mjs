@@ -1,4 +1,7 @@
 import { siteById } from "./sites.mjs"
+import {
+  NETWORK_FAILURE_CODES, classifyNetworkError, networkFailureMessage
+} from "./network-errors.mjs"
 
 // Observe only the main document response produced by browser navigation.
 // Never fetch/replay a URL, read a body/header, inspect subresources or retry.
@@ -10,17 +13,34 @@ const MESSAGES = Object.freeze({
   BROWSER_NAVIGATION_TIMEOUT: "Website browser navigation timed out. No automatic reload or retry was attempted.",
   BROWSER_NAVIGATION_FAILED: "Website browser navigation did not provide a usable document response. No raw browser error or private URL is shown."
 })
+const NETWORK_CODES = new Set(NETWORK_FAILURE_CODES)
 export function navigationFailureCode(error) {
-  return typeof error?.message === "string" && Object.hasOwn(MESSAGES, error.message) ? error.message : null
+  return typeof error?.message === "string"
+    && (Object.hasOwn(MESSAGES, error.message) || NETWORK_CODES.has(error.message))
+    ? error.message : null
 }
 export function navigationFailureMessage(code) {
-  return typeof code === "string" && Object.hasOwn(MESSAGES, code) ? `${code}: ${MESSAGES[code]}` : null
+  if (typeof code === "string" && Object.hasOwn(MESSAGES, code))
+    return `${code}: ${MESSAGES[code]}`
+  // Precise local-network classes (proxy tunnel/connect, TLS, DNS,
+  // refused/reset/timeout) carry their own fixed guidance; the raw
+  // browser error (which can carry proxy userinfo) is never shown.
+  return networkFailureMessage(code)
 }
 // Remember only the bounded failure code, never a URL/document/session value.
 // Re-reading the same denied DOM must not turn an earlier error into models.
 const failedPages = new WeakMap()
 export function recordedNavigationFailure(page) {
   return failedPages.get(page) ?? null
+}
+// Human clearance resume: the owner cleared the site's own check in
+// the visible window and the page structurally reached the real site
+// UI (human-clearance.mjs). Only the exact recorded code may be
+// cleared, only by that structural proof — never by a reload/retry.
+export function clearRecordedNavigationFailure(page, expectedCode) {
+  if (!expectedCode || failedPages.get(page) !== expectedCode) return false
+  failedPages.delete(page)
+  return true
 }
 export function assertNavigationAllowed(page) {
   const code = failedPages.get(page)
@@ -34,10 +54,59 @@ export async function navigateSite(page, site) {
   // Resolve through the closed allowlist even if a caller supplies another URL.
   const target = siteById(site.id).url
   let response
+  // Cloudflare-style interstitials can return 403 yet never fire
+  // DOMContentLoaded, so awaiting goto alone misreports them as a
+  // 45s navigation timeout. Observe only the main-document response
+  // status (never headers/body/subresources) and fail fast on an
+  // HTTP error document; successful documents still wait for DOM.
+  let deniedStatus = null
+  let resolveDenied
+  const denied = new Promise((resolve) => { resolveDenied = resolve })
+  const onResponse = (candidate) => {
+    try {
+      const request = candidate?.request?.()
+      if (!request?.isNavigationRequest?.()) return
+      // Fail fast only on a verifiably main-frame document; without a
+      // mainFrame() to check against, a subframe error must not deny
+      // the site — the goto verdict below decides instead.
+      if (typeof page.mainFrame !== "function" || candidate.frame?.() !== page.mainFrame()) return
+      const status = candidate.status?.()
+      if (Number.isInteger(status) && status >= 400 && status <= 599) {
+        deniedStatus = status
+        resolveDenied(status)
+      }
+    } catch { /* structural observation only; goto verdict remains */ }
+  }
+  // Observation is best-effort: a throwing on/off must never leak a raw
+  // error or override the goto verdict.
+  try { if (typeof page.on === "function") page.on("response", onResponse) } catch { /* goto verdict remains */ }
   try {
-    response = await page.goto(target, { waitUntil: "domcontentloaded", timeout: 45_000 })
-  } catch (error) {
-    return failNavigation(page, error?.name === "TimeoutError" ? "BROWSER_NAVIGATION_TIMEOUT" : "BROWSER_NAVIGATION_FAILED")
+    // Normalize a synchronous throw / non-promise return into the same
+    // redacted, recorded failure path as an asynchronous rejection.
+    let goto
+    try { goto = Promise.resolve(page.goto(target, { waitUntil: "domcontentloaded", timeout: 45_000 })) }
+    catch (error) { goto = Promise.reject(error) }
+    goto.catch(() => {})
+    const outcome = await Promise.race([
+      goto.then((value) => ({ response: value }), (error) => ({ error })),
+      denied.then((status) => ({ deniedStatus: status }))
+    ])
+    if (outcome.deniedStatus) response = { status: () => outcome.deniedStatus }
+    else if (outcome.error) {
+      if (deniedStatus) response = { status: () => deniedStatus }
+      // A Playwright goto timeout is a navigation timeout (the DOM
+      // may simply never settle); any other transport error is
+      // classified precisely from its allowlisted net:: token, and
+      // ambiguous/unknown evidence stays the generic failure.
+      else return failNavigation(page, outcome.error?.name === "TimeoutError"
+        ? "BROWSER_NAVIGATION_TIMEOUT"
+        : classifyNetworkError(outcome.error) ?? "BROWSER_NAVIGATION_FAILED")
+    } else response = outcome.response
+  } finally {
+    try {
+      if (typeof page.off === "function") page.off("response", onResponse)
+      else if (typeof page.removeListener === "function") page.removeListener("response", onResponse)
+    } catch { /* goto verdict remains */ }
   }
   const status = typeof response?.status === "function" ? response.status() : null
   if (!Number.isInteger(status) || status < 200 || status > 599) return failNavigation(page, "BROWSER_NAVIGATION_FAILED")

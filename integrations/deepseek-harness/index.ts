@@ -174,7 +174,7 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
     const now = Date.now()
     for (const entry of catalog) {
       if (!entry?.id) continue
-      const decision = toolUseDecision(catalog, entry.id, now)
+      const decision = toolUseDecision(catalog, entry.id, now, context.site)
       if (!decision.allowed) continue
       const until = Math.min(
         now + TOOL_EVIDENCE_CACHE_MS, decision.expiresAt ?? now + TOOL_EVIDENCE_CACHE_MS)
@@ -206,7 +206,7 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
       throw failureOf(error, this.lastDiscoveryError(harness, context.site, context.accountId))
     }
     if (signal?.aborted) throw sanitizedAbortReason()
-    const decision = toolUseDecision(catalog, model)
+    const decision = toolUseDecision(catalog, model, Date.now(), context.site)
     if (!decision.allowed) throw failureOf(new Error(decision.code ?? "BROWSER_TOOL_OPT_IN_REQUIRED"))
   }
 

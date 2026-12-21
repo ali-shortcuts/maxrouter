@@ -39,6 +39,59 @@ For support, run `bugs export`, then send
 `maxrouter-bugs-summary.json` and `maxrouter-bugs.jsonl` complete.
 Nothing is uploaded automatically.
 
+## Local network failures (proxy / TLS / DNS)
+
+When the local browser cannot reach a site at the transport level,
+navigation fails with a precise `BROWSER_NETWORK_*` code instead of a
+generic navigation failure, and the bug monitor records error class
+`network` with manual retry safety. The raw browser error is never
+shown or recorded (it can carry a proxy address with credentials);
+only the bounded code and fixed guidance surface. MaxRouter has no
+proxy option of its own, never rotates proxies, never ignores
+certificate errors and never retries automatically — fix the local
+network, then reconnect explicitly.
+
+| Code | Meaning | First check |
+| --- | --- | --- |
+| `BROWSER_NETWORK_PROXY_TUNNEL_FAILED` | The system proxy refused/dropped the CONNECT tunnel | System proxy/VPN settings; proxy allows this site |
+| `BROWSER_NETWORK_PROXY_CONNECT_FAILED` | The browser could not connect to the system proxy, or proxy auth failed | Proxy running/reachable; proxy sign-in in OS/browser settings (never in MaxRouter config) |
+| `BROWSER_NETWORK_TLS_CERTIFICATE_FAILED` | Certificate rejected (untrusted/expired/revoked/wrong name, possibly TLS interception) | Computer date/time; proxy/antivirus TLS settings; do not install an unknown root certificate |
+| `BROWSER_NETWORK_TLS_HANDSHAKE_FAILED` | TLS handshake failed (protocol/cipher or middlebox reset) | Proxy/VPN/antivirus TLS settings; Chrome/Edge up to date |
+| `BROWSER_NETWORK_DNS_FAILED` | DNS resolution failed | Internet connection, DNS resolver, VPN/proxy |
+| `BROWSER_NETWORK_CONNECTION_REFUSED` | Connection refused (often a local proxy/firewall) | System proxy/VPN/firewall settings |
+| `BROWSER_NETWORK_CONNECTION_RESET` | Connection reset/closed before a usable page | Proxy/VPN/firewall, unstable network |
+| `BROWSER_NETWORK_CONNECTION_TIMEOUT` | Connection timed out | Internet connection, proxy/VPN |
+| `BROWSER_NETWORK_UNREACHABLE` | Offline / address unreachable / network changed | Internet connection, proxy/VPN |
+| `BROWSER_NETWORK_PROTOCOL_FAILED` | HTTP/2/QUIC protocol error or empty response | Proxy/VPN/antivirus middlebox |
+
+Ambiguous or unknown transport evidence stays
+`BROWSER_NAVIGATION_FAILED`. An HTTP 403/429 document is not a network
+failure: it stays `BROWSER_ACCESS_DENIED` / `BROWSER_RATE_LIMITED` and
+is never bypassed or routed around.
+
+## Browser choice, Edge channel and Linux root
+
+- No browser configured: Google Chrome is used by default, with an
+  Edge fallback only when Chrome is missing. `doctor` probes
+  Chrome/Edge presence and warns naming what it found.
+- Microsoft Edge explicitly: set `"channel": "msedge"` for the site
+  in `browser.json` (exactly `msedge`, not `edge`). A standard Edge
+  install needs no `executablePath`. An explicit channel is never
+  silently substituted: `doctor` warns (`browser-msedge` /
+  `browser-chrome`) when that browser is not found.
+- `executablePath` must be an absolute path to a trusted local
+  browser binary and overrides `channel` when both are set. Invalid
+  channel/executable values fail with `INVALID_BROWSER_CHANNEL` /
+  `INVALID_BROWSER_EXECUTABLE` and guidance naming the exact fix; the
+  configured value is never echoed.
+- Linux is a development/test environment, not a supported install
+  target. Running the host/doctor as root on Linux cannot start the
+  Chrome/Edge sandbox, so `doctor` warns (`linux-root-sandbox`) and
+  Connect fails with `BROWSER_LAUNCH_FAILED`. MaxRouter never adds
+  `--no-sandbox` or disables the sandbox on any platform (the Windows
+  default is unchanged); run as a normal non-root user instead (in a
+  container, a non-root user with user namespaces enabled).
+
 ## Structural error sniffer
 
 When a layout, send or dispatch failure occurs, the plugin captures a

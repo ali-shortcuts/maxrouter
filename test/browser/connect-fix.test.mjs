@@ -80,3 +80,27 @@ test("mapping-required setup profile is preserved on cancel for later mapping", 
     await runtime.dispose()
   })
 })
+
+test("launch failure names exact cause without leaking raw error paths", async () => {
+  const { launchFailureDetail } = await import("../../src/browser/runtime.mjs")
+  expect(launchFailureDetail(new Error("FATAL: Socket path too long: /very/long/path/SingletonSocket")))
+    .toContain("TMPDIR to a short path")
+  expect(launchFailureDetail(new Error("Looks like you launched a headed browser without having a XServer running")))
+    .toContain("no graphical display")
+  expect(launchFailureDetail(new Error("Failed to create a ProcessSingleton for your profile directory")))
+    .toContain("still locked")
+  expect(launchFailureDetail(new Error("Chromium sandboxing failed!")))
+    .toContain("sandbox could not start")
+  expect(launchFailureDetail(new Error("something else entirely"))).toBeNull()
+  await withRoot(async () => {
+    const runtime = new BrowserRuntime("arena", { channel: "msedge" })
+    runtime.contextLauncher = async () => {
+      throw new Error("Socket path too long: /home/someone/secret-long-path/SingletonSocket")
+    }
+    const failure = await runtime.authorize("browser").catch((error) => error)
+    expect(String(failure.message)).toContain("BROWSER_LAUNCH_FAILED")
+    expect(String(failure.message)).toContain("Exact cause:")
+    expect(String(failure.message)).not.toContain("secret-long-path")
+    await runtime.dispose()
+  })
+})

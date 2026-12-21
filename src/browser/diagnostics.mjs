@@ -4,6 +4,9 @@ import { dirname, join } from "node:path"
 import { profileRoot } from "./profiles.mjs"
 import { validFingerprint } from "./hardening.mjs"
 import { localFileTrustIssues, trustIssueRefuses } from "./local-text.mjs"
+import { NETWORK_FAILURE_CODES } from "./network-errors.mjs"
+
+const NETWORK_CODES = new Set(NETWORK_FAILURE_CODES)
 
 // Local diagnostics log for the structural error sniffer (ui.mjs
 // captureStructuralSnapshot). One JSON line per layout/send/dispatch
@@ -73,7 +76,7 @@ export const BUG_RECORD_SCHEMA = "maxrouter-bug-v1"
 const BUG_ERROR_CLASSES = new Set([
   "turn-uncertain", "response-timeout", "quota-login", "login-required",
   "site-error", "challenge", "rate-limited", "access-denied", "layout",
-  "guard", "tool", "conversation", "cancelled", "other"
+  "guard", "tool", "conversation", "cancelled", "network", "other"
 ])
 const BUG_TOOL_STAGES = new Set([
   "host", "tool-result", "final-confirmation", "guard-repair",
@@ -100,6 +103,7 @@ export function bugErrorClass(code, error = null) {
   if (value === "BROWSER_CAPTCHA_REQUIRED") return "challenge"
   if (value === "BROWSER_RATE_LIMITED") return "rate-limited"
   if (value === "BROWSER_ACCESS_DENIED") return "access-denied"
+  if (NETWORK_CODES.has(value)) return "network"
   if (value.startsWith("BROWSER_LAYOUT") || value === "BROWSER_SEND_DISABLED"
     || value === "BROWSER_CONTROL_OBSTRUCTED") return "layout"
   if (value.startsWith("BROWSER_AGENT_")) return "guard"

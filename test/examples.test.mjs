@@ -141,6 +141,20 @@ test("DeepSeek Harness example uses the official stdio MCP client without claimi
   expect(guide).toContain("mcp__maxrouter__maxrouter_chat")
   expect(guide).toContain("official [\`dsh-mcp-client\` package guide]")
   const hostMatrix = read("docs/HOSTS-AND-AGENTS.md")
+  // Host truth: Magpie = named exports, OpenCode 2.x = ./server,
+  // OpenCode 1.x (installed 1.19.6) registers no named exports and
+  // no 1.x shim is shipped; docs must never conflate Magpie/1.x.
+  for (const doc of [hostMatrix, read("README.md"),
+    read("docs/INSTALL-OPENCODE.md"), read("docs/ACCOUNTS.md")]) {
+    expect(doc).toContain("1.19.6")
+    expect(doc).toMatch(/shim[\s\S]{0,80}not shipped/)
+    expect(doc).not.toContain("Magpie/OpenCode 1.x")
+    expect(doc).not.toContain("Magpie / OpenCode 1.x")
+  }
+  expect(hostMatrix).toContain("Eight named plugin exports")
+  expect(hostMatrix).not.toContain("Seven named plugin exports")
+  expect(hostMatrix).toContain("`./server` entrypoint")
+  expect(read("README.md")).toContain("OpenCode 1.x is not supported")
   expect(hostMatrix).toContain("Experimental native `LlmAdapter`: eight default routes plus per-account")
   expect(hostMatrix).toContain("installed DSH session tested")
 })
@@ -251,9 +265,9 @@ test("Arena public UI snapshot records the 2026-12-19 labels without promoting t
 
 test("DSH readiness describes the eight routes, local coding boundary and unsupported controls accurately", () => {
   const readiness = read("docs/READINESS.md")
-  expect(readiness).toContain("registers seven allowlisted routes")
+  expect(readiness).toContain("registers eight allowlisted routes")
   expect(readiness).toContain("DeepSeek Chat was added as the eighth site")
-  expect(readiness).toContain("Only Duck.ai and Gemma currently pass the offline chat-map gate")
+  expect(readiness).toContain("Only Duck.ai, Gemma and DeepSeek Chat currently pass the offline chat-map/driver gate")
   expect(readiness).toContain("examples/deepseek-harness-coding.cordis.yml")
   expect(readiness).toContain("No installed DSH process has yet loaded or exercised the plugin")
   expect(readiness).toContain("projects files to read-only path-handle text")

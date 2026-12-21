@@ -116,6 +116,8 @@ export function parseProviderRoute(route) {
   for (const site of sites) {
     if (route === site.id)
       return Object.freeze({ siteId: site.id, accountId: null, legacy: false })
+    if (site.id === "deepseek" && route === "deepseek-chat")
+      return Object.freeze({ siteId: site.id, accountId: null, legacy: false })
     if (route === `maxrouter-${site.id}`)
       return Object.freeze({ siteId: site.id, accountId: null, legacy: false })
     // DeepSeek Chat postdates the rename: no invented legacy alias.

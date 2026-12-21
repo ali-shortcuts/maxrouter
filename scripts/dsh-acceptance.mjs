@@ -343,8 +343,11 @@ function checkMcpInsert(row, label, explicit) {
     fail("DSH_OVERLAY_MCP_SERVER_NAME_INVALID", `${label}: serverName must be "maxrouter" (tools become mcp__maxrouter__*)`)
   if (config.transport !== "stdio")
     fail("DSH_OVERLAY_MCP_TRANSPORT_INVALID", `${label}: transport must be stdio; MaxRouter opens no HTTP listener`)
-  if (config.toolCallTimeoutMs !== 360000)
-    fail("DSH_OVERLAY_MCP_TIMEOUT_INVALID", `${label}: toolCallTimeoutMs must be 360000 (site wait + human CAPTCHA pause), got ${JSON.stringify(config.toolCallTimeoutMs)}`)
+  // 480000 = 120s total active turn + 300s shared human CAPTCHA pause
+  // + cleanup headroom (docs/INSTALL-DEEPSEEK-HARNESS.md); a shorter
+  // bound would kill a legitimate turn mid-pause.
+  if (config.toolCallTimeoutMs !== 480000)
+    fail("DSH_OVERLAY_MCP_TIMEOUT_INVALID", `${label}: toolCallTimeoutMs must be 480000 (120s turn + 300s human CAPTCHA pause + cleanup), got ${JSON.stringify(config.toolCallTimeoutMs)}`)
   if (config.reconnect?.enabled !== false)
     fail("DSH_OVERLAY_MCP_RECONNECT_UNSAFE", `${label}: reconnect.enabled must stay false; auto-reconnect could silently resend an uncertain website turn`)
   if (config.command !== "node")
@@ -355,7 +358,7 @@ function checkMcpInsert(row, label, explicit) {
     fail("DSH_OVERLAY_MCP_CONFIG_DIR_MISSING", `${label}: env.MAXROUTER_CONFIG_DIR must name the same private config directory used by the connect command (value not shown)`)
   else checkPathField(`${label}: MAXROUTER_CONFIG_DIR`, config.env.MAXROUTER_CONFIG_DIR, false)
   if (!results.some((r) => r.status === "FAIL" && r.code.startsWith("DSH_OVERLAY_MCP")))
-    pass("DSH_OVERLAY_MCP_OK", `${label}: MCP companion row is stdio, serverName maxrouter, 360000 ms timeout, reconnect disabled`)
+    pass("DSH_OVERLAY_MCP_OK", `${label}: MCP companion row is stdio, serverName maxrouter, 480000 ms timeout, reconnect disabled`)
 }
 // Returns { providerInserts, mcpInserts } counts for cross-file checks.
 function checkOverlay(path, explicit) {
@@ -546,6 +549,11 @@ async function main(opts) {
     if (bridge.modelGateError({ mappingReady: false, connectionConfigured: true }) !== "BROWSER_MAPPING_REQUIRED") problems.push("unmapped site does not gate as BROWSER_MAPPING_REQUIRED")
     if (bridge.modelGateError({ mappingReady: true, connectionConfigured: false }) !== "BROWSER_LOGIN_REQUIRED") problems.push("mapped-but-unconnected site does not gate as BROWSER_LOGIN_REQUIRED")
     if (bridge.modelGateError({ mappingReady: true, connectionConfigured: true }) !== null) problems.push("mapped+connected site is still gated")
+    // Arena candidate structural driver: unmapped but discovery may be
+    // attempted on the signed-in page (runtime fails closed, zero
+    // dispatch); unconnected still gates as login-required.
+    if (bridge.modelGateError({ mappingReady: false, connectionConfigured: false, candidateDriver: "arena" }) !== "BROWSER_LOGIN_REQUIRED") problems.push("candidate-driver site unconnected does not gate as BROWSER_LOGIN_REQUIRED")
+    if (bridge.modelGateError({ mappingReady: false, connectionConfigured: true, candidateDriver: "arena" }) !== null) problems.push("candidate-driver site connected is still gated")
     const unsupported = bridge.unsupportedControls({ temperature: 0.5, maxTokens: 10, stop: ["x"], reasoningEffort: "low" })
     if (unsupported.join(",") !== "temperature,maxTokens,stop,reasoningEffort") problems.push("unsupported DSH controls are not all reported")
     const descriptor = bridge.failureDescriptor(new Error("BROWSER_CAPTCHA_REQUIRED"))
@@ -574,7 +582,13 @@ async function main(opts) {
         const gateOff = bridge.modelGateError(site)
         const gateOn = bridge.modelGateError(connected.listSites().find((s) => s.id === site.id))
         if (site.configError) problems.push(`${site.id} reports configError ${site.configError}`)
-        if (!site.mappingReady && (gateOff !== "BROWSER_MAPPING_REQUIRED" || gateOn !== "BROWSER_MAPPING_REQUIRED"))
+        if (!site.mappingReady && site.candidateDriver) {
+          // Candidate structural driver (Arena): listing may attempt
+          // signed-in discovery; the runtime validates locators and
+          // fails closed with zero dispatch. Unconnected gates first.
+          if (gateOff !== "BROWSER_LOGIN_REQUIRED" || gateOn !== null)
+            problems.push(`${site.id} is a candidate-driver site but does not gate as login-required unconnected / open connected`)
+        } else if (!site.mappingReady && (gateOff !== "BROWSER_MAPPING_REQUIRED" || gateOn !== "BROWSER_MAPPING_REQUIRED"))
           problems.push(`${site.id} is unmapped but does not gate as BROWSER_MAPPING_REQUIRED`)
         if (site.mappingReady) {
           mapped.push(site.id)
@@ -583,7 +597,7 @@ async function main(opts) {
         }
       }
       if (!problems.length)
-        pass("DSH_GATE_BEHAVIOUR_OK", `offline gate per site agrees with harness mapping state; mapped site(s) at this revision: ${mapped.join(", ") || "none"}; every other route lists no models and refuses with BROWSER_MAPPING_REQUIRED (synthetic connection only, no browser launched)`)
+        pass("DSH_GATE_BEHAVIOUR_OK", `offline gate per site agrees with harness mapping state; mapped site(s) at this revision: ${mapped.join(", ") || "none"}; every other route lists no models and refuses with BROWSER_MAPPING_REQUIRED, candidate-driver routes gate on sign-in then fail closed in discovery (synthetic connection only, no browser launched)`)
       else
         fail("DSH_GATE_BEHAVIOUR_FAILED", problems.join("; "))
     } else {

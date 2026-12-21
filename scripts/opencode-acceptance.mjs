@@ -1,9 +1,10 @@
 // Installed-OpenCode host-contract acceptance for MaxRouter (Mode A).
 //
 // What this proves, against a real installed OpenCode 2.x binary:
-//   version -> plugin load (./server entrypoint) -> all seven site
-//   providers connect; only the two mapped sites (Duck.ai, Gemma)
-//   list scoped ui2- models, while the five mapping-required sites
+//   version -> plugin load (./server entrypoint) -> all eight site
+//   providers connect; only the four driver sites (Duck.ai, Gemma,
+//   Arena candidate, DeepSeek Chat as deepseek-chat) list scoped
+//   ui2- models, while the four mapping-required sites
 //   list zero models and dispatch zero turns (fail-closed, never a
 //   fake catalogue) -> capability name
 //   suffixes -> full host agent loops on the Duck.ai and Gemma
@@ -28,7 +29,7 @@
 //   --opencode   Path to the installed opencode binary
 //                (default: "opencode" from PATH).
 //   --load-only  Load the unmodified shipped copy only: version, plugin
-//                activation and the seven providers listed, but no
+//                activation and the eight providers listed, but no
 //                connect attempt (connecting for real would open a
 //                browser), so model/tool checks report SKIP, not PASS.
 //
@@ -52,10 +53,15 @@ import { dirname, join, resolve, sep } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
 const SITE_IDS = ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
-// Only duckai/gemma have a reviewed chat map; the other six must stay
-// mapping-required with zero listed models and zero dispatch (Arena/G4F/T3
-// candidate drivers included). This split is the shipped honesty contract.
-const MAPPED_SITE_IDS = ["duckai", "gemma"]
+// Host provider IDs differ from site IDs only for DeepSeek Chat
+// (deepseek-chat, avoiding Magpie/OpenCode's built-in DeepSeek API
+// catalogue). Duck.ai/Gemma/DeepSeek have reviewed drivers and Arena
+// lists through its candidate structural driver; the other four must
+// stay mapping-required with zero listed models and zero dispatch.
+const PROVIDER_ID = { deepseek: "deepseek-chat" }
+const providerIdOf = (siteId) => PROVIDER_ID[siteId] ?? siteId
+const PROVIDER_IDS = SITE_IDS.map(providerIdOf)
+const MAPPED_SITE_IDS = ["duckai", "gemma", "arena", "deepseek"]
 const UNMAPPED_SITE_IDS = SITE_IDS.filter((id) => !MAPPED_SITE_IDS.includes(id))
 const DOUBLE_MARKER = "MAXROUTER_ACCEPTANCE_DOUBLE_TEMP_COPY_ONLY"
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
@@ -147,8 +153,16 @@ BrowserRuntime.prototype.authorize = async function (mode) {
 BrowserRuntime.prototype.models = async function () {
   log("models", this.site.id)
   const rows = ["a", "b"].map((suffix) => {
-    const value = "acceptance-fixture-" + this.site.id + "-" + suffix
-    const identity = createModelIdentity({ site: this.site.id, value, name: "Acceptance Fixture Model" })
+    // Site-valid scoped identities: DeepSeek toggle combinations and
+    // Arena named Chat+Text only; generic values elsewhere.
+    const value = this.site.id === "deepseek"
+      ? (suffix === "a" ? "deepseek-chat:search-on+deepthink-off" : "deepseek-chat:search-on+deepthink-on")
+      : "acceptance-fixture-" + this.site.id + "-" + suffix
+    const identity = createModelIdentity(this.site.id === "deepseek"
+      ? { site: "deepseek", mode: "chat", value, name: "Acceptance Fixture Model", kind: "router" }
+      : this.site.id === "arena"
+        ? { site: "arena", mode: "Chat", modality: "Text", value, name: "Acceptance Fixture Model", kind: "named" }
+        : { site: this.site.id, value, name: "Acceptance Fixture Model" })
     return [identity.id, { id: identity.id, name: "Acceptance Fixture Model", value,
       identity: { site: identity.site, mode: identity.mode, modality: identity.modality,
         provider: identity.provider, value: identity.value } }]
@@ -374,18 +388,18 @@ async function main() {
     { cwd: work, env: { ...env, OPENCODE_PASSWORD: serverPassword }, timeoutMs })
 
   // --- plugin load + providers listed ----------------------------------
-  // Poll until setup has registered all seven providers; this is the
+  // Poll until setup has registered all eight providers; this is the
   // activation barrier one-shot commands do not provide.
   let providers = null
   while (Date.now() < deadline) {
     providers = await api("/api/provider")
-    if (providers && SITE_IDS.every((id) => providers.some((p) => p?.id === id))) break
+    if (providers && PROVIDER_IDS.every((id) => providers.some((p) => p?.id === id))) break
     providers = null
     await new Promise((r) => setTimeout(r, 1_000))
   }
   if (!providers) {
     fail("plugin-load", "PLUGIN_ACTIVATION_TIMEOUT",
-      `seven site providers not registered within ${opt.timeoutMs}ms; check the OpenCode log under the temp HOME`)
+      `eight site providers not registered within ${opt.timeoutMs}ms; check the OpenCode log under the temp HOME`)
     return 1
   }
   if (!opt.loadOnly && !(await doubleLog()).includes("double-installed")) {
@@ -401,7 +415,7 @@ async function main() {
 
   if (opt.loadOnly) {
     const models = await api("/api/model")
-    const leaked = (models ?? []).filter((m) => SITE_IDS.includes(m?.providerID))
+    const leaked = (models ?? []).filter((m) => PROVIDER_IDS.includes(m?.providerID))
     if (leaked.length) {
       fail("models", "MODELS_LISTED_BEFORE_CONNECT",
         `${leaked.length} site model(s) listed with no connection`)
@@ -414,10 +428,10 @@ async function main() {
     return checks.some((c) => c.status === "FAIL") ? 1 : 0
   }
 
-  // --- connect all seven (double authorize; no browser, no login) -----
+  // --- connect all eight (double authorize; no browser, no login) -----
   const connectFailures = []
   for (const site of SITE_IDS) {
-    const login = await oc(["auth", "login", site, "--method", "v1-0"])
+    const login = await oc(["auth", "login", providerIdOf(site), "--method", "v1-0"])
     if (login.code !== 0 || login.timedOut) connectFailures.push(site)
   }
   if (connectFailures.length) {
@@ -426,7 +440,7 @@ async function main() {
     return 1
   }
   pass("connect", "PROVIDERS_CONNECTED_OK",
-    "all seven connected through the double authorize flow (no browser, no live login)")
+    "all eight connected through the double authorize flow (no browser, no live login)")
 
   // Models as the host lists them: scoped ui2- ids and the capability
   // suffix in the name. The double has no tested evidence, so the
@@ -437,12 +451,12 @@ async function main() {
   const modelDeadline = Date.now() + opt.timeoutMs
   while (Date.now() < modelDeadline) {
     const models = await api("/api/model")
-    siteModels = (models ?? []).filter((m) => SITE_IDS.includes(m?.providerID))
-    if (MAPPED_SITE_IDS.every((id) => siteModels.some((m) => m.providerID === id))) break
+    siteModels = (models ?? []).filter((m) => PROVIDER_IDS.includes(m?.providerID))
+    if (MAPPED_SITE_IDS.every((id) => siteModels.some((m) => m.providerID === providerIdOf(id)))) break
     await new Promise((r) => setTimeout(r, 1_000))
   }
-  const missing = MAPPED_SITE_IDS.filter((id) => !siteModels.some((m) => m.providerID === id))
-  const leakedUnmapped = siteModels.filter((m) => UNMAPPED_SITE_IDS.includes(m.providerID))
+  const missing = MAPPED_SITE_IDS.filter((id) => !siteModels.some((m) => m.providerID === providerIdOf(id)))
+  const leakedUnmapped = siteModels.filter((m) => UNMAPPED_SITE_IDS.map(providerIdOf).includes(m.providerID))
   const malformedModels = siteModels.filter((m) =>
     !/^ui2-[0-9a-f]{32}$/.test(m.id ?? "") || m.name !== "Acceptance Fixture Model \u00b7 untested"
     || m.capabilities?.tools !== false)
@@ -453,7 +467,7 @@ async function main() {
     return 1
   }
   pass("models", "MODELS_LISTED_OK",
-    `${siteModels.length} scoped ui2- models across the two mapped providers (duckai, gemma), each named "... \u00b7 untested" with no tool-call claim; five mapping-required providers listed zero`)
+    `${siteModels.length} scoped ui2- models across the four driver providers (duckai, gemma, arena candidate, deepseek-chat), each named "... \u00b7 untested" with no tool-call claim; four mapping-required providers listed zero`)
 
   // --- capability suffixes ---------------------------------------------
   // The untested suffix was verified above in the host's own model
@@ -554,7 +568,7 @@ async function main() {
   pass("malformed-refusal", "MALFORMED_REFUSAL_OK",
     "BROWSER_TOOL_CALL_INVALID surfaced; nothing executed")
 
-  // Five mapping-required sites: zero listed models (above), and
+  // Four mapping-required sites: zero listed models (above), and
   // the double log proves zero model discovery and zero chat
   // dispatch reached their runtimes — the mapping gate refused
   // before either, so no fake model or turn exists for them.
@@ -568,7 +582,7 @@ async function main() {
     return 1
   }
   pass("fail-closed", "MAPPING_REQUIRED_ZERO_DISPATCH",
-    `five mapping-required providers (${UNMAPPED_SITE_IDS.join(", ")}) listed zero models and dispatched zero turns`)
+    `four mapping-required providers (${UNMAPPED_SITE_IDS.join(", ")}) listed zero models and dispatched zero turns`)
 
   pass("boundary", "HOST_CONTRACT_ONLY",
     "scripted double in a temp copy; no live website, login or browser was used")

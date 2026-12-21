@@ -1,7 +1,8 @@
 import { chromium } from "playwright-core"
 import { setTimeout as delay } from "node:timers/promises"
 import { siteById, selectorMap, requireChatMapping, requireSiteChatMapping, missingChatControls, manualGoogleStatus, isSitePage } from "./sites.mjs"
-import { navigateSite, navigationFailureCode, navigationFailureMessage, recordedNavigationFailure } from "./navigation.mjs"
+import { navigateSite, navigationFailureCode, navigationFailureMessage, recordedNavigationFailure, clearRecordedNavigationFailure } from "./navigation.mjs"
+import { probeClearanceState, waitForHumanClearance, clearanceInstructions } from "./human-clearance.mjs"
 import { newProfileId, profileDirState, profilePath, validProfileId, removeProfile, readPreservedMappingProfile, rememberPreservedMappingProfile, forgetPreservedMappingProfile } from "./profiles.mjs"
 import { assertReady, freshChat, waitForIdle, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, observeAuthenticatedSession, describeSessionObservation, attachLayoutDiagnostics, attachSnifferDiagnostics, inspectTurnState, captchaError, hasVisibleChallenge, waitChallengeClear } from "./ui.mjs"
 import { confirmationPage } from "./confirmation.mjs"
@@ -33,6 +34,26 @@ import { createHostTurnDeadline, queueTimeoutError, resolveQueueWaitMs,
 export { createHostTurnDeadline } from "./turn-deadline.mjs"
 import { createTurnEventRecorder, recordBugEvent, recordBugOperation, sanitizedBugRecord } from "./bug-monitor.mjs"
 export { validateOptions } from "./options.mjs"
+
+// Precise launch-failure classification (live proof 2026-12-21): a
+// generic "could not start" hid three distinct, fixable causes —
+// a too-long TMPDIR/profile path (Chromium SingletonSocket limit),
+// no graphical display for the headed window, and a profile still
+// locked by an orphaned browser. Classify from the launch error
+// text internally; never surface the raw error (it can contain
+// local paths).
+export function launchFailureDetail(error) {
+  const text = String(error?.message || error || "")
+  if (/socket path too long/i.test(text))
+    return "Exact cause: the temporary/profile path is too long for the browser singleton socket. Set TMPDIR to a short path (for example /tmp) and keep the MaxRouter profile path short, then try Connect once more."
+  if (/headed browser without|missing x server|no display|display.*not set|cannot open display/i.test(text))
+    return "Exact cause: no graphical display is available to the host process, and MaxRouter opens a visible browser window. Run the host inside your desktop session (or provide DISPLAY/WAYLAND_DISPLAY to it); remote/headless login is not supported."
+  if (/singleton|profile.*in use|already running|process_singleton/i.test(text))
+    return "Exact cause: this site's isolated profile is still locked by another browser process. Close that MaxRouter browser window (check for an orphaned Chrome/Edge process for this profile), then try Connect once more; the profile and its sign-in are preserved."
+  if (/sandbox|zygote|user namespace/i.test(text))
+    return "Exact cause: the browser sandbox could not start. On Linux run the host as a normal non-root user with user namespaces enabled; MaxRouter never disables the sandbox."
+  return null
+}
 
 export const MAX_PROFILE_QUEUE = 32
 export const MAX_RUNTIME_QUEUE = 64
@@ -880,6 +901,21 @@ export class BrowserRuntime {
       gateOutcome: "blocked",
       ...(gate === "terms" ? { termsGate: true, termsOutcome: "seen" } : {})
     }
+  }
+  // DeepSeek connect/discovery login stop: record the closed-enum
+  // deepseek-login gate at the stage that actually saw it, instead
+  // of letting the generic not-ready terminal mask it. No page
+  // text, no dispatch; returns true only for that exact shape.
+  async recordDeepseekLoginGate(error, step, authPath) {
+    if (!this.isDeepSeek) return false
+    const code = error?.code
+      || String(error?.message || "").split(":", 1)[0]
+    if (code !== "BROWSER_LOGIN_REQUIRED") return false
+    await this.recordBug({ step, authPath, outcome: "blocked",
+      code, gate: "deepseek-login", gateOutcome: "blocked",
+      googleReached: null, windowState: "open-preserved",
+      profileState: "preserved", dispatchCount: 0 })
+    return true
   }
   bugModel(modelId, profile = null) {
     let row = null
@@ -2283,8 +2319,9 @@ export class BrowserRuntime {
           }
           else throw error
         }
-      } catch {
-        throw new Error("BROWSER_LAUNCH_FAILED: Chrome/Edge could not start. Install Google Chrome or Microsoft Edge, close any other MaxRouter browser window for this site, then try Connect once more. Remote/headless Google login is not supported.")
+      } catch (error) {
+        const detail = launchFailureDetail(error)
+        throw new Error('BROWSER_LAUNCH_FAILED: Chrome/Edge could not start. Install Google Chrome, or set "channel": "msedge" for Microsoft Edge (exactly "msedge"; executablePath overrides channel), close any other MaxRouter browser window for this site, then try Connect once more. On Linux do not run as root (the browser sandbox cannot start as root and is never disabled). Run maxrouter doctor to see which browser was found. Remote/headless Google login is not supported.' + (detail ? ` ${detail}` : ""))
       }
       if (this.shared.refs === 0) { await context.close().catch(() => {}); throw new Error("BROWSER_RUNTIME_CLOSED") }
       context.setDefaultTimeout(10_000)
@@ -2428,9 +2465,8 @@ export class BrowserRuntime {
     // cookies into an existing account session would hybridize two
     // website identities. Refuse precisely; Connect website signs
     // in inside that account's own window instead.
-    if (bound && (mode === "cookie-paste" || mode === "cookies")
-      && await profileDirState(this.site.id, bound.profileId).catch(() => "absent") === "nonempty")
-      throw new Error("BROWSER_ACCOUNT_PROFILE_NOT_FRESH: this account already has a browser profile; sign in via Connect website — cookies are only imported into a fresh profile")
+    if (bound && (mode === "cookie-paste" || mode === "cookies"))
+      await this.#assertBoundCookieFresh(bound)
     const opening = mode === "cookie-paste"
       ? inline ? this.#authorizeInlineCookiePaste(inlineCookies, bound) : this.#authorizeCookiePaste(bound)
       : this.#authorizeFresh(mode, bound)
@@ -2458,6 +2494,14 @@ export class BrowserRuntime {
       : { type: "success", access: profile, refresh: `browser:${this.site.id}`,
           expires: credentialExpires(), method }
   }
+  // Fresh-only bound cookie import, rechecked immediately before
+  // each browser launch/import attempt. Profile-state errors
+  // (symlink, untrusted owner, permission) fail closed here; they
+  // are never read as "absent/fresh".
+  async #assertBoundCookieFresh(bound) {
+    if (await profileDirState(this.site.id, bound.profileId) === "nonempty")
+      throw new Error("BROWSER_ACCOUNT_PROFILE_NOT_FRESH: this account already has a browser profile; sign in via Connect website — cookies are only imported into a fresh profile")
+  }
   // Preserved mapping profile: while the map is missing, Connect
   // reuses the one preserved isolated profile for this site instead
   // of minting a fresh profile and orphaning the signed-in session.
@@ -2478,6 +2522,50 @@ export class BrowserRuntime {
   async #preserveMappingProfile(profile, bound, mappingRequired) {
     if (!bound && (mappingRequired || this.arenaCandidate))
       await rememberPreservedMappingProfile(this.site.id, profile).catch(() => {})
+  }
+  // Human-in-loop clearance resume for a recorded 403: if the owner
+  // cleared the site's check in the visible isolated window and the
+  // page structurally reached the real site/login UI, clear exactly
+  // that recorded stop so sign-in/discovery continue in the same
+  // window/profile — no reload, retry, click, or dispatch by us.
+  // Still-challenge or drift keeps the stop exactly as recorded.
+  async #resumeAfterHumanClearance(page, authPath) {
+    const accessCode = recordedNavigationFailure(page)
+    if (accessCode !== "BROWSER_ACCESS_DENIED") return false
+    const probe = await probeClearanceState(page, this.site).catch(() => null)
+    if (!probe || (probe.state !== "cleared-chat"
+      && probe.state !== "cleared-login")) return false
+    if (!clearRecordedNavigationFailure(page, accessCode)) return false
+    await this.recordBug({ step: "connect-clearance", authPath,
+      outcome: "succeeded", code: null, googleReached: null,
+      windowState: "open-preserved", profileState: "preserved",
+      dispatchCount: 0, challenge: false,
+      ...(probe.observed ? { observed: probe.observed } : {}) })
+    return true
+  }
+  // Bounded background watch while the confirmation helper is open:
+  // bring the isolated window to front once, poll structure only,
+  // and clear the recorded 403 the moment the human's clearance
+  // lands the real UI. Timeout/abort leaves window+profile preserved
+  // with the exact 403 guidance already shown; nothing is retried.
+  #watchHumanClearance(page, authPath, signal) {
+    const watch = (async () => {
+      try { await page.bringToFront?.() } catch { /* window stays open */ }
+      const result = await waitForHumanClearance(page, this.site, { signal })
+      if (result.cleared) {
+        await this.#resumeAfterHumanClearance(page, authPath)
+        try { await page.bringToFront?.() } catch { /* sign-in continues there */ }
+      } else if (!result.aborted && !this.disposed) {
+        await this.recordBug({ step: "connect-clearance", authPath,
+          outcome: "timeout", code: "BROWSER_ACCESS_DENIED",
+          googleReached: false, windowState: "open-preserved",
+          profileState: "preserved", durationMs: result.elapsedMs,
+          dispatchCount: 0, challenge: result.state === "challenge" })
+      }
+      return result
+    })()
+    watch.catch(() => {})
+    return watch
   }
   async #authorizeCookiePaste(bound = null) {
     const mappingRequired = this.mappingRequired()
@@ -2519,6 +2607,7 @@ export class BrowserRuntime {
         if (finished || this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
         attempted = true
         try {
+          if (bound) await this.#assertBoundCookieFresh(bound)
           context = await this.context(profile, { create: true, signIn: true })
           if (finished || this.disposed) { await cleanup(); throw new Error("BROWSER_RUNTIME_CLOSED") }
           context.once?.("close", browserClosed)
@@ -2548,6 +2637,7 @@ export class BrowserRuntime {
           // map CAN be built; this never claims chat works and never
           // installs a selector. Chat still requires a reviewed map.
           if (mappingRequired) {
+            await this.#resumeAfterHumanClearance(page, "cookie-paste")
             const accessCode = recordedNavigationFailure(page)
             const challenge = await hasVisibleChallenge(page).catch(() => true)
             if (accessCode) {
@@ -2577,6 +2667,7 @@ export class BrowserRuntime {
             continue
           }
           if (this.arenaCandidate) {
+            await this.#resumeAfterHumanClearance(page, "cookie-paste")
             const accessCode = recordedNavigationFailure(page)
             if (accessCode === "BROWSER_ACCESS_DENIED"
               || accessCode === "BROWSER_RATE_LIMITED") {
@@ -2593,7 +2684,10 @@ export class BrowserRuntime {
             this.cataloguePages.set(profile, page)
             if (!this.arenaCandidate) this.cacheCatalogue(profile, models)
             return models.size
-          } catch {}
+          } catch (error) {
+            await this.recordDeepseekLoginGate(error,
+              "cookie-paste", "cookie-paste")
+          }
         }
         // Cookie-first with no observable on-site page (redirect to a
         // login/auth host, or observation failed): the missing map is
@@ -2663,6 +2757,7 @@ export class BrowserRuntime {
     const completed = (async () => {
       if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
       try {
+        if (bound) await this.#assertBoundCookieFresh(bound)
         context = await this.context(profile, { create: true, signIn: true })
         if (this.disposed) { await cleanup(); throw new Error("BROWSER_RUNTIME_CLOSED") }
         const page = context.pages()[0] || await openManagedTab(context)
@@ -2715,7 +2810,10 @@ export class BrowserRuntime {
           if (!this.arenaCandidate) this.cacheCatalogue(profile, models)
           if (!bound) await forgetPreservedMappingProfile(this.site.id).catch(() => {})
           return this.#credential(profile, "cookie-paste", bound)
-        } catch {}
+        } catch (error) {
+          await this.recordDeepseekLoginGate(error,
+            "cookie-paste", "cookie-paste")
+        }
       }
       await cleanup()
       // As in the helper path: an unobservable landing (off-site
@@ -2744,7 +2842,10 @@ export class BrowserRuntime {
     const profile = await this.#authorizeProfile(bound, mappingRequired)
     const connectStarted = Date.now()
     let context
-    try { context = await this.context(profile, { create: true, signIn: true }) }
+    try {
+      if (bound && mode === "cookies") await this.#assertBoundCookieFresh(bound)
+      context = await this.context(profile, { create: true, signIn: true })
+    }
     catch (error) {
       // Only a fresh mapped profile may be removed on a launch
       // failure; bound and preserved mapping profiles keep data.
@@ -2780,7 +2881,10 @@ export class BrowserRuntime {
           const status = code === "BROWSER_ACCESS_DENIED" ? "HTTP 403"
             : code === "BROWSER_RATE_LIMITED" ? "HTTP 429"
             : code === "BROWSER_LOGIN_REQUIRED" ? "HTTP 401" : code
-          navigationNote = `${this.site.label} answered ${status} (${code}) on first load, before sign-in: Continue with Google was not reached. The isolated profile is preserved and reused by the next Connect. If the website shows an ordinary check, complete it yourself in that window; MaxRouter will not bypass, solve, reload or retry it, and no guest or cookie fallback was started. If access stays refused, stop and cancel this setup, and only reconnect explicitly after normal access returns. This stage was recorded in maxrouter-bugs.jsonl for ${this.site.label} (no credentials, cookies or page content). `
+          navigationNote = code === "BROWSER_ACCESS_DENIED"
+            ? clearanceInstructions(this.site.label)
+              + `This stage was recorded in maxrouter-bugs.jsonl for ${this.site.label} (no credentials, cookies or page content). `
+            : `${this.site.label} answered ${status} (${code}) on first load, before sign-in: Continue with Google was not reached. The isolated profile is preserved and reused by the next Connect. If the website shows an ordinary check, complete it yourself in that window; MaxRouter will not bypass, solve, reload or retry it, and no guest or cookie fallback was started. If access stays refused, stop and cancel this setup, and only reconnect explicitly after normal access returns. This stage was recorded in maxrouter-bugs.jsonl for ${this.site.label} (no credentials, cookies or page content). `
           const challenge = await hasVisibleChallenge(page).catch(() => true)
           const observed = await observeAuthenticatedSession(page, this.site).catch(() => null)
           let viewport = null
@@ -2810,6 +2914,7 @@ export class BrowserRuntime {
             try { candidateUrl = candidate.url() } catch { continue }
             if (!isSitePage(this.site, candidateUrl)) continue
             if (mappingRequired) {
+              await this.#resumeAfterHumanClearance(candidate, mode)
               const accessCode = recordedNavigationFailure(candidate)
               const challenge = await hasVisibleChallenge(candidate).catch(() => true)
               if (accessCode) {
@@ -2850,6 +2955,7 @@ export class BrowserRuntime {
             // discovery against the denied page, never hang the host
             // in "connecting", profile preserved, zero dispatch.
             if (this.arenaCandidate) {
+              await this.#resumeAfterHumanClearance(candidate, mode)
               const accessCode = recordedNavigationFailure(candidate)
               if (accessCode === "BROWSER_ACCESS_DENIED"
                 || accessCode === "BROWSER_RATE_LIMITED") {
@@ -2868,6 +2974,8 @@ export class BrowserRuntime {
               if (!this.arenaCandidate) this.cacheCatalogue(profile, models)
               return models.size
             } catch (error) {
+              await this.recordDeepseekLoginGate(error,
+                "connect-confirm", mode)
               if (this.arenaCandidate)
                 await this.recordBug({ step: "connect-confirm",
                   authPath: mode, outcome: "blocked",
@@ -2898,6 +3006,14 @@ export class BrowserRuntime {
       // startup too, before the close listener could be attached.
       if (!context.pages().length) helper.cancel()
       this.helpers.add(helper)
+      // 403 human check: keep the isolated window in front and poll
+      // structure only until the owner's clearance lands the real
+      // UI (then manual sign-in/discovery continue in this setup),
+      // bounded by the helper lifetime; abort on any completion.
+      const clearanceWatch = navigationCode === "BROWSER_ACCESS_DENIED"
+        ? new AbortController() : null
+      if (clearanceWatch)
+        this.#watchHumanClearance(page, mode, clearanceWatch.signal)
       const completed = helper.completion.then(async () => {
         if (!bound) await forgetPreservedMappingProfile(this.site.id).catch(() => {})
         await this.recordBug({ step: "connect-confirm", authPath: mode,
@@ -2928,6 +3044,7 @@ export class BrowserRuntime {
           durationMs: Date.now() - connectStarted, dispatchCount: 0 })
         throw error
       }).finally(() => {
+        clearanceWatch?.abort()
         context.off?.("close", browserClosed)
         this.helpers.delete(helper)
       })
@@ -4642,7 +4759,15 @@ export class BrowserRuntime {
         const entry = (record?.entryId ? pool.entries.get(record.entryId) : null) || scopeEntry
         const checkpoint = durable ? await this.lookupCheckpoint(profile, identity) : null
         if (!entry || !entry.page || entry.page.isClosed() || !checkpoint)
-          throw this.tagStall(error, checkpoint)
+          // Live Duck.ai evidence (2026-12-21): the host retried an
+          // uncertain submitted turn, find() surfaced it as an
+          // identity CONFLICT, and reconciliation was impossible
+          // (tab closed), so the caller saw CONFLICT instead of the
+          // true state. An uncertain record for this exact
+          // transcript means the turn is uncertain, never a history
+          // conflict; nothing is dispatched either way.
+          throw this.tagStall(uncertainConflict
+            ? new Error("BROWSER_TURN_UNCERTAIN") : error, checkpoint)
         // R5: never reconcile concurrently with the in-flight
         // original turn. Wait bounded for it to settle, then loop
         // back to claim (cached if it completed, reconcile if it

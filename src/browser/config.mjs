@@ -161,9 +161,9 @@ function validateExecutablePath(value) {
   if (value === undefined) return
   const issues = executablePathIssues(value)
   if (issues.includes("relative"))
-    throw new Error("INVALID_BROWSER_EXECUTABLE: executablePath must be an absolute path; relative paths are refused")
+    throw new Error('INVALID_BROWSER_EXECUTABLE: executablePath must be an absolute path; relative paths are refused. For a standard Microsoft Edge install remove executablePath and set "channel": "msedge" instead ("chrome" for Google Chrome); executablePath overrides channel when both are set. The configured value is not shown')
   if (issues.some((issue) => issue !== "group-writable"))
-    throw new Error("INVALID_BROWSER_EXECUTABLE: executablePath target is owned by another user or world-writable; refused")
+    throw new Error('INVALID_BROWSER_EXECUTABLE: executablePath target is owned by another user or world-writable; refused. Point it at a trusted local browser binary, or remove it and set "channel": "msedge" for Microsoft Edge ("chrome" for Google Chrome). The configured value is not shown')
 }
 export function optionsForSite(siteId, overrides = {}) {
   siteById(siteId)

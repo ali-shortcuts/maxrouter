@@ -131,7 +131,7 @@ export const WINDOW_MODEL_OPTIONS = Object.freeze([
     parallelSites: true,
     persistentProfiles: true,
     cookieCopying: false,
-    verdict: "rejected by the owner window model: up to 35 account windows (and a tab per model) is exactly the sprawl and memory cost this design removes"
+    verdict: "rejected by the owner window model: up to 40 account windows (and a tab per model) is exactly the sprawl and memory cost this design removes"
   })
 ])
 

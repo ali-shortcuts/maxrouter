@@ -32,6 +32,27 @@ test("effective browser: default/explicit/bundled/override classes, no path leak
     .toMatchObject({ browserClass: "custom-executable",
       effectiveChannel: null, channelOverridden: false,
       bundledChromium: false })
+  // Channel + matching wrapper executable: that browser's class,
+  // channel still overridden for launch, no path leak.
+  for (const executablePath of ["/usr/bin/microsoft-edge",
+    "/opt/microsoft/msedge/msedge",
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "/home/secret-owner/bin/msedge-wrapper.sh"])
+    expect(effectiveBrowser({ channel: "msedge", executablePath }))
+      .toMatchObject({ browserClass: "msedge", effectiveChannel: null,
+        configuredChannel: "msedge", channelOverridden: true,
+        bundledChromium: false })
+  expect(effectiveBrowser({ channel: "chrome",
+    executablePath: "/usr/bin/google-chrome-stable" }))
+    .toMatchObject({ browserClass: "chrome", effectiveChannel: null,
+      channelOverridden: true })
+  // Mismatched/unknown wrappers stay custom; bundled path wins.
+  expect(effectiveBrowser({ channel: "msedge",
+    executablePath: "/usr/bin/google-chrome" }).browserClass)
+    .toBe("custom-executable")
+  expect(effectiveBrowser({ channel: "msedge",
+    executablePath: "/usr/local/bin/my-browser" }).browserClass)
+    .toBe("custom-executable")
 })
 
 test("doctor: bundled Chromium + channel override warn by class, never by path", async () => {

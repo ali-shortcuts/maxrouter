@@ -100,6 +100,25 @@ function failureCode(error) {
 // inputs and must not ride through to the harness, whose wider
 // allowlist serves direct local callers only.
 const TOOL_BY_NAME = new Map(MCP_TOOLS.map((tool) => [tool.name, tool]))
+// Recursive additionalProperties:false enforcement: nested message/
+// tool objects must not smuggle spill/metadata past the advertised
+// schema. Free-form objects (tool parameters) carry no properties
+// map and stay untouched.
+function schemaKeysOk(value, schemaNode) {
+  if (!schemaNode || typeof schemaNode !== "object") return true
+  if (schemaNode.type === "array" && Array.isArray(value))
+    return value.every((item) => schemaKeysOk(item, schemaNode.items))
+  if (value && typeof value === "object" && !Array.isArray(value)
+      && schemaNode.properties) {
+    const allowed = new Set(Object.keys(schemaNode.properties))
+    if (Object.keys(value).some((key) => !allowed.has(key))) return false
+    if ((schemaNode.required ?? []).some((key) => value[key] === undefined))
+      return false
+    return Object.entries(value)
+      .every(([key, item]) => schemaKeysOk(item, schemaNode.properties[key]))
+  }
+  return true
+}
 function checkedArgs(name, rawArgs) {
   const tool = TOOL_BY_NAME.get(name)
   if (!tool) throw new Error("INVALID_MESSAGES")
@@ -108,7 +127,8 @@ function checkedArgs(name, rawArgs) {
     throw new Error("INVALID_MESSAGES")
   const allowed = new Set(Object.keys(tool.inputSchema.properties))
   if (Object.keys(args).some((key) => !allowed.has(key))
-      || tool.inputSchema.required.some((key) => args[key] === undefined))
+      || tool.inputSchema.required.some((key) => args[key] === undefined)
+      || !schemaKeysOk(args, tool.inputSchema))
     throw new Error("INVALID_MESSAGES")
   return args
 }

@@ -12,8 +12,8 @@ hidden transport: if the website UI cannot do it, the plugin does not do it.
 
 | Site | Access | Status |
 | --- | --- | --- |
-| Duck.ai | Guest, no account needed | Reviewed offline chat map; fresh guest discovery listed 6 models (2026-12-21 reverify), but live chat/agent reply is **not proven**: chat POSTs were refused (HTTP 418) in the test browser/network and partial/busy shapes remain under repair — do not treat Duck.ai chat as working until a real Chrome/Edge guest turn on the owner's network proves it — live reply/continuation/cache acceptance still pending |
-| Gemma AI | Guest, no account needed | Reviewed map; two-turn guest runtime flows verified live (guest chat, follow-up and agent read/search, 2026-12-20) before guest quota stopped the run; shell/final/resume are **not proven**, and the live Magpie retest 2026-12-21 resolved the count: **10 selectable models** (helper = refresh = gateway; Duck.ai 6, 16 total) after Upgrade-tagged rows are excluded |
+| Duck.ai | Guest, no account needed | Reviewed offline chat map; fresh guest discovery listed 6 models (2026-12-21 reverify), but live chat/agent reply is **not proven**: the latest Edge/Magpie chat turn ended uncertain with no reply (earlier chat POSTs were refused with HTTP 418 in the test browser/network) and partial/busy shapes remain under repair — do not treat Duck.ai chat as working until a real Chrome/Edge guest turn on the owner's network proves it — live reply/continuation/cache acceptance still pending |
+| Gemma AI | Guest, no account needed | Reviewed map; **10 selectable models** (helper = refresh = gateway; Duck.ai 6, 16 total) after Upgrade-tagged rows are excluded, two-turn guest runtime flows verified live earlier, and live Edge/Magpie evidence 2026-12-21 proved chat, follow-up, agent work and the final answer in that run — not a 100%-complete or L4/`tool_call` claim, which still needs a validated exact-identity claim record |
 | G4F Chat | Guest-capable | Map incomplete — fails closed, 0 models, nothing dispatched. A first-visit dialog blocks the surface and must be handled by the human normally; Observe now names that dialog instead of hanging |
 | AskAI.free | Signup/trial gate | No map — fails closed, 0 models. Signup/trial is an owner decision: nothing creates an account, activates a trial, or accepts terms/payment; Observe names the trial offer and never claims the hero form is a composer or that a cookie paste proved sign-in |
 | T3 Chat | Sign-in | Map incomplete — fails closed, 0 models. A signed-in cloud-browser attempt met an invisible hCaptcha token timeout with no reply; that is not plugin chat proof |
@@ -160,6 +160,17 @@ Step-by-step guide: [docs/INSTALL-MAGPIE.md](docs/INSTALL-MAGPIE.md).
 
 ## Use Duck.ai, Gemma and other site models as OpenCode coding models
 
+**Host entry points, exactly:** Magpie loads the package root's eight
+named provider exports (plus the predeclared per-account slot exports).
+OpenCode 2.x loads the `./server` entrypoint (`opencode2.mjs`, default
+`{ id, setup }`). **OpenCode 1.x is not supported as a provider-plugin
+host:** the installed OpenCode 1.19.6 checked for this claim does not
+register the root's named exports, and the compatibility shim that
+1.x would need is not shipped — do not point OpenCode 1.x at this
+package expecting the site providers to appear. Use Magpie, OpenCode
+2.x, or the MCP companion mode below (a separate primary model calling
+MaxRouter's local MCP tools).
+
 **OpenCode 2.x provider mode (experimental):** load this package as an OpenCode plugin. The site model receives the host's OpenAI-compatible function-tool schemas; when it requests a local operation, this bridge returns a standard assistant `tool_calls` response. OpenCode—not this browser plugin—executes its own file, search, edit and shell tools under the workspace and permission rules you configured. The result is returned to the site model as untrusted tool output so it can continue. This is a guarded text-marker bridge, not native function calling provided by the website: a site model can fail to follow the marker format. Calls are sequential (one at a time); parallel tool calls are not supported.
 
 **Sampling and output controls are accepted and ignored on the
@@ -226,11 +237,13 @@ methods run on that account's isolated profile only, and another
 account's credential never serves its entry. Doctor/status name
 the account label and the exact next step per account, and never
 show an email address or cookie value. See
-[docs/ACCOUNTS.md](docs/ACCOUNTS.md). Magpie/OpenCode 1.x gets
+[docs/ACCOUNTS.md](docs/ACCOUNTS.md). Magpie gets
 the same per-account entries through predeclared slot exports
 (eight sites x slots 2–5): absent or disabled slots register
 nothing, present slots bind that account; restart Magpie after
-adding an account.
+adding an account. OpenCode 1.x gets none of these entries: its
+installed 1.19.6 loader does not register named exports and no
+1.x shim is shipped (see the host entry points above).
 Likewise the one-browser/one-window-per-site model in
 [docs/ONE-BROWSER.md](docs/ONE-BROWSER.md) is implemented and tested,
 and runtime context acquisition is planner-gated (one open profile
@@ -300,8 +313,19 @@ and (Arena only) `catalogueScope` — exactly
 any other site or shape fails closed, and scope alone never enables
 Arena chat: with no custom selector map it only narrows the candidate
 driver to one modality (structural validation still decides), and with
-a custom map that map must still be complete. There is no configurable upstream
-URL, key, headers, proxy or solver. Config trust is enforced at read time
+a custom map that map must still be complete. Browser choice per site:
+no choice uses Google Chrome by default (Edge fallback only when Chrome
+is missing); `"channel": "msedge"` selects Microsoft Edge explicitly
+(exactly `msedge`, not `edge`; a standard Edge install needs no
+`executablePath`), `"channel": "chrome"` Google Chrome and
+`"channel": "chromium"` bundled Chromium. An explicit channel is never
+silently substituted — `doctor` warns when that browser is not found —
+and an absolute `executablePath` to a trusted local binary overrides
+`channel` when both are set. There is no configurable upstream
+URL, key, headers, proxy or solver: a system proxy/TLS/DNS failure
+surfaces as a precise `BROWSER_NETWORK_*` code with local-network
+guidance (docs/DIAGNOSTICS.md), never with the raw browser error, and
+is never retried, rotated or bypassed automatically. Config trust is enforced at read time
 for both the current and legacy `browser.json`: a symlinked file/directory,
 another owner's file, or a world-writable file/directory is refused with
 `BROWSER_CONFIG_UNTRUSTED` and nothing from it is honored (no path or value

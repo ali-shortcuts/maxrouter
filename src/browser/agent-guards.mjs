@@ -872,8 +872,11 @@ export function detectProseActionClaim(text, context = {}) {
     || (completed > 0 && context.strictProse !== true
       && (!evidence || evidence.successful > 0))
   if (substantiated && evidence?.successfulWriteOrExec === 0
-      && /\b(?:edited|wrote|created|deleted|removed|renamed|moved|patched|fixed|implemented|ran|executed|tests? (?:pass|passed|passing)|build (?:succeed|passed))\b/i.test(text))
-    { /* fall through to claim detection: unsubstantiated edit/run claim */ }
+      && context.claimSubstantiated !== true)
+    { /* fall through to FULL claim detection (EN+FA): read-only
+         evidence substantiates no completion/action claim, whatever
+         vocabulary it uses; non-claim read summaries still accept
+         below when no claim is detected. */ }
   else if (substantiated)
     return { kind: "text", claims: [], acceptedAsDone: true }
   const claims = []

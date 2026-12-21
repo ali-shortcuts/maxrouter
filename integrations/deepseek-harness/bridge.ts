@@ -664,6 +664,7 @@ export function toolUseDecision(
   catalog: readonly CatalogEntry[],
   model: string,
   now: number = Date.now(),
+  site: string = "",
 ): ToolUseDecision {
   const deny = (code: string, modelId = model): ToolUseDecision =>
     ({ allowed: false, code, basis: null, modelId, expiresAt: null })
@@ -676,7 +677,7 @@ export function toolUseDecision(
     if (rows.length > 1) return deny("BROWSER_CATALOGUE_AMBIGUOUS")
   }
   if (!rows.length) return deny("BROWSER_MODEL_UNAVAILABLE")
-  if (new Set(rows.map((row) => displayName(row, now, row.identity?.site ?? ""))).size > 1)
+  if (new Set(rows.map((row) => displayName(row, now, site || row.identity?.site || ""))).size > 1)
     return deny("BROWSER_CATALOGUE_AMBIGUOUS", rows[0].id)
   const entry = rows[0]
   const flags = validatedFlags(entry, now)
@@ -687,7 +688,10 @@ export function toolUseDecision(
     return deny("BROWSER_TOOL_OPT_IN_REQUIRED", entry.id)
   // Arena tool claims are capped to named Chat+Text/Code identities:
   // an ineligible identity never opens the schema gate on L4/opt-in.
-  const eligible = toolClaimEligible(entry, entry.identity?.site ?? "")
+  // Route site wins over a row's self-declared identity site: an
+  // Arena-route row with missing/foreign identity is ineligible.
+  const eligible = toolClaimEligible(entry, site || entry.identity?.site || "")
+    && (!site || !entry.identity?.site || entry.identity.site === site)
   if (eligible && flags.level >= 4)
     return { allowed: true, code: null, basis: "l4",
       modelId: entry.id, expiresAt: flags.expiresAt }

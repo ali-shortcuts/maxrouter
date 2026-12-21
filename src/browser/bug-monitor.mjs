@@ -7,6 +7,9 @@ import { validFingerprint } from "./hardening.mjs"
 import { sanitizedStateCounts } from "./diagnostics.mjs"
 import { localFileTrustIssues, trustIssueRefuses } from "./local-text.mjs"
 import { buildInfo } from "../core/version.mjs"
+import { NETWORK_FAILURE_CODES } from "./network-errors.mjs"
+
+const NETWORK_CODES = new Set(NETWORK_FAILURE_CODES)
 
 // MaxRouter bug monitor: the OMNIX-style flight recorder for the
 // browser bridge. One bounded JSONL file records connect, discovery,
@@ -238,6 +241,11 @@ export function classifyBugError(error) {
     errorClass = "arena-section"; retrySafety = "manual"
   } else if (/CANCELLED/.test(code)) {
     errorClass = "cancelled"; retrySafety = "unknown"
+  } else if (NETWORK_CODES.has(code)) {
+    // Precise local-network class (proxy/TLS/DNS/refused/reset/…):
+    // a manual local-network fix, never an automatic retry. Before
+    // the TIMEOUT branch so the network-timeout code stays network.
+    errorClass = "network"; retrySafety = "manual"
   } else if (/NAVIGATION/.test(code)) {
     errorClass = "navigation"; retrySafety = "unknown"
   } else if (code.includes("TIMEOUT") || code.includes("BUSY") || code.includes("CAPACITY")) {
@@ -305,7 +313,8 @@ export const TURN_EVENT_STEPS = Object.freeze([
   "terms-gate-seen", "follow-up-ready", "checkpoint-resume"
 ])
 export const BUG_STEPS = Object.freeze([
-  "connect-open", "connect-navigation", "connect-confirm", "google-path",
+  "connect-open", "connect-navigation", "connect-clearance",
+  "connect-confirm", "google-path",
   "cookie-paste", "cookie-import", "inspector-open", "inspector-view",
   "inspector-capture", "inspector-summary", "chat-routing",
   "section-switch", "model-discovery", "chat-dispatch", "terms-gate", "unknown"
@@ -484,6 +493,7 @@ export function classifyBugCode(code) {
   if (/GOOGLE_NOT_AVAILABLE/.test(code)) return { errorClass: "google-not-available", httpStatus: null }
   if (/IDENTITY/.test(code)) return { errorClass: "identity", httpStatus: null }
   if (/(SECTION|ROUTER|SWITCH|ROUTING)/.test(code)) return { errorClass: "section", httpStatus: null }
+  if (NETWORK_CODES.has(code)) return { errorClass: "network", httpStatus: null }
   if (/NAVIGATION|SITE_UNAVAILABLE|HTTP_4XX|HTTP_5XX/.test(code)) return { errorClass: "navigation", httpStatus: null }
   if (/LAYOUT/.test(code)) return { errorClass: "layout", httpStatus: null }
   if (/(CATALOGUE|MODEL_)/.test(code)) return { errorClass: "catalogue", httpStatus: null }
@@ -492,7 +502,7 @@ export function classifyBugCode(code) {
   if (/(LAUNCH|PROFILE)/.test(code)) return { errorClass: "launch", httpStatus: null }
   return { errorClass: "unknown", httpStatus: null }
 }
-function detailOf(value, error, errorCode = null) {
+function detailOf(value, error, errorCode = null, context = {}) {
   const source = plain(value) ? value : {}
   const loop = plain(source.toolLoop) ? source.toolLoop : {}
   const observedSource = plain(source.observed) ? source.observed : null
@@ -592,9 +602,22 @@ function detailOf(value, error, errorCode = null) {
     toSection: enumValue(source.toSection, SECTIONS),
     termsGate: boolOrNull(source.termsGate),
     termsOutcome: TERMS_OUTCOMES.has(source.termsOutcome) ? source.termsOutcome : null,
-    gate: GATES.has(source.gate) ? source.gate : null,
+    // DeepSeek has no guest chat: a login-required connect/discovery
+    // stop IS the deepseek-login gate, even when the caller recorded
+    // only the code (connect-confirm/discovery paths). Derived from
+    // closed enums only; an explicit caller gate always wins, and
+    // chat/other sites never gain this gate by derivation.
+    gate: GATES.has(source.gate) ? source.gate
+      : context.site === "deepseek"
+        && ["connect", "discovery"].includes(context.operation)
+        && (errorCode ?? code) === "BROWSER_LOGIN_REQUIRED"
+        ? "deepseek-login" : null,
     gateSignal: GATE_SIGNALS.has(source.gateSignal) ? source.gateSignal : null,
-    gateOutcome: GATE_OUTCOMES.has(source.gateOutcome) ? source.gateOutcome : null,
+    gateOutcome: GATE_OUTCOMES.has(source.gateOutcome) ? source.gateOutcome
+      : context.site === "deepseek"
+        && ["connect", "discovery"].includes(context.operation)
+        && (errorCode ?? code) === "BROWSER_LOGIN_REQUIRED"
+        && !GATES.has(source.gate) ? "blocked" : null,
     guard: guardOf(source, error)
   }
   const detail = {}
@@ -625,7 +648,7 @@ export function sanitizeBugEvent(input = {}) {
     outcome = error.class === "cancelled" ? "cancelled"
       : error.class === "uncertain" ? "uncertain"
         : ["human-required", "rate-limit", "access-denied", "login-required",
-          "quota-login", "terms-required", "site-refused"].includes(error.class)
+          "quota-login", "terms-required", "site-refused", "network"].includes(error.class)
           ? "blocked" : "failed"
   // Retry safety coherence: a dispatched turn that did not succeed
   // is never resendable ("manual" included — a human resend would
@@ -665,7 +688,8 @@ export function sanitizeBugEvent(input = {}) {
         ? boundedInt(retrySource.attempt, 100) : null
     },
     counts: countsOf(source.counts),
-    detail: detailOf(source.detail, source.error, error?.code ?? null)
+    detail: detailOf(source.detail, source.error, error?.code ?? null,
+      { site: source.site, operation: source.operation })
   }
 }
 
@@ -1123,7 +1147,7 @@ function outcomeForError(error) {
   if (classified?.class === "cancelled") return "cancelled"
   if (classified?.class === "uncertain") return "uncertain"
   if (["human-required", "rate-limit", "access-denied", "login-required",
-    "quota-login", "terms-required", "site-refused"].includes(classified?.class)) return "blocked"
+    "quota-login", "terms-required", "site-refused", "network"].includes(classified?.class)) return "blocked"
   return "failed"
 }
 export async function recordBugOperation(record, base, operation, {

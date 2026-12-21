@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test"
 import { SITES, siteById } from "../../src/browser/sites.mjs"
-import { navigateSite, navigationFailureCode, navigationFailureMessage, assertNavigationAllowed } from "../../src/browser/navigation.mjs"
+import { navigateSite, navigationFailureCode, navigationFailureMessage, assertNavigationAllowed, recordedNavigationFailure } from "../../src/browser/navigation.mjs"
 import { safeFailure } from "../../src/browser/provider.mjs"
 
 for (const [status, code] of [[401, "BROWSER_LOGIN_REQUIRED"], [403, "BROWSER_ACCESS_DENIED"], [429, "BROWSER_RATE_LIMITED"], [404, "BROWSER_SITE_UNAVAILABLE"], [500, "BROWSER_SITE_UNAVAILABLE"], [503, "BROWSER_SITE_UNAVAILABLE"]]) {
@@ -61,6 +61,63 @@ test("a 200 document is only navigation evidence, not an auth/chat/Cloudflare ve
   for (const raw of ["__proto__", "raw-private-browser-error", undefined]) expect(navigationFailureMessage(raw)).toBeNull()
 })
 
+
+test("403 interstitial that never reaches DOMContentLoaded fails fast as access denied", async () => {
+  const listeners = new Map()
+  const mainFrame = {}
+  const page = {
+    mainFrame: () => mainFrame,
+    on: (event, fn) => listeners.set(event, fn),
+    off: (event, fn) => { if (listeners.get(event) === fn) listeners.delete(event) },
+    goto: () => new Promise(() => {})
+  }
+  const pending = navigateSite(page, siteById("arena"))
+  listeners.get("response")({
+    status: () => 403,
+    frame: () => mainFrame,
+    request: () => ({ isNavigationRequest: () => true })
+  })
+  await expect(pending).rejects.toThrow("BROWSER_ACCESS_DENIED")
+  expect(listeners.size).toBe(0)
+})
+
+test("subframe or unverifiable-frame 403 never denies a document that loads", async () => {
+  for (const withMainFrame of [true, false]) {
+    const mainFrame = {}
+    let listener
+    const page = {
+      ...(withMainFrame ? { mainFrame: () => mainFrame } : {}),
+      on: (_event, fn) => { listener = fn },
+      off: () => {},
+      goto: () => new Promise((resolve) => setTimeout(() => resolve({ status: () => 200 }), 20))
+    }
+    const pending = navigateSite(page, siteById("arena"))
+    listener({
+      status: () => 403,
+      frame: () => ({}),
+      request: () => ({ isNavigationRequest: () => true })
+    })
+    expect((await pending).status()).toBe(200)
+    expect(recordedNavigationFailure(page)).toBeNull()
+  }
+})
+
+test("synchronous goto throw and throwing listener hooks stay redacted and recorded", async () => {
+  const syncThrow = { goto: () => { throw new Error("raw-private-sync") } }
+  await expect(navigateSite(syncThrow, siteById("arena"))).rejects.toThrow("BROWSER_NAVIGATION_FAILED")
+  expect(recordedNavigationFailure(syncThrow)).toBe("BROWSER_NAVIGATION_FAILED")
+  const badHooks = {
+    on: () => { throw new Error("raw-private-on") },
+    goto: async () => ({ status: () => 200 })
+  }
+  expect((await navigateSite(badHooks, siteById("arena"))).status()).toBe(200)
+  const badOff = {
+    on: () => {},
+    off: () => { throw new Error("raw-private-off") },
+    goto: async () => ({ status: () => 200 })
+  }
+  expect((await navigateSite(badOff, siteById("arena"))).status()).toBe(200)
+})
 
 test("a denied page stays blocked on inspection until an explicitly successful browser navigation", async () => {
   let status = 403, visits = 0

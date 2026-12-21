@@ -6,6 +6,42 @@ All notable changes to this project are documented here, following
 
 ## [0.3] - 2026-12-20 (unreleased, in development; latest release is 0.2)
 
+- Live Edge/Magpie evidence (2026-12-21): Gemma AI listed 10
+  selectable models and chat, follow-up, agent work and the final
+  answer were proven live in that run; Duck.ai listed 6 models but
+  its chat turn ended uncertain with no reply, so Duck.ai chat
+  remains **unproven**. This is not a 100%-complete claim and
+  promotes no model to L4/`tool_call: true` by itself — that still
+  needs a validated exact-identity claim record. The Duck turn also
+  exposed an error-labelling bug, now fixed: an identical host retry
+  of an uncertain submitted turn whose tab had closed surfaced
+  `BROWSER_CONVERSATION_CONFLICT`; it now stays
+  `BROWSER_TURN_UNCERTAIN` and nothing is redispatched. Gateway
+  stale-list diagnosis: the plugin side is pull-only
+  (`provider.models` plus the Refresh models action; there is no
+  push/invalidation signal in the host plugin API), and enumeration
+  serves the authorize-time live discovery from the shared
+  per-site in-process catalogue within its 10-minute TTL — proven
+  also on a fresh plugin instance. If the Magpie gateway shows
+  0/stale models after connect, the host has not re-pulled since
+  connect; run **Refresh models from connected session** once (or
+  reload the provider/restart the host) before judging the list.
+
+- Live Edge evidence, Arena/DeepSeek (2026-12-21): the Edge
+  sandbox stayed intact; Arena connect met a Cloudflare 403 with
+  zero dispatch, and connect now pauses with the isolated window
+  in front for the owner to clear the human check themselves —
+  structural detection of the real site/sign-in UI then resumes
+  the exact connect step (manual sign-in/discovery) with no
+  plugin click, reload, retry, resend or CAPTCHA bypass; still-
+  challenge/drift/timeout keeps the precise 403 stop and preserved
+  profile. DeepSeek Chat showed its exact login wall with zero modes
+  signed-out. Neither is live chat proof. Browser launch failures
+  now name the exact cause when classifiable (too-long
+  TMPDIR/profile socket path, no graphical display, profile locked
+  by an orphaned browser, sandbox start failure) without leaking
+  raw local paths from the launch error.
+
 - Eight-site acceptance matrix over the eight registered
   providers (DeepSeek Chat eighth: login-gated structural
   toggle-mode driver, four DeepThink/Search modes signed-in, zero

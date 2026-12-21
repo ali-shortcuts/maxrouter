@@ -541,7 +541,7 @@ test("doctor names Google Chrome when unconfigured and Chrome is found", async (
   expect(browser.detail).toContain("used by default")
 })
 
-test("doctor does not probe when every site configures a browser", async () => {
+test("doctor probes an explicit msedge channel instead of assuming Edge exists", async () => {
   let probes = 0
   const sites = Object.fromEntries(
     ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
@@ -549,8 +549,14 @@ test("doctor does not probe when every site configures a browser", async () => {
   const report = await doctorWithSites(sites, {
     browserProbe: async () => { probes++; return { chrome: false, msedge: false } }
   })
-  expect(probes).toBe(0)
+  // An explicit channel is never substituted, so its presence is
+  // probed once and a missing Edge warns by name.
+  expect(probes).toBe(1)
   expect(checkOf(report, "browser")).toBeUndefined()
+  const edge = checkOf(report, "browser-msedge")
+  expect(edge).toBeDefined()
+  expect(edge.warning).toBe(true)
+  expect(edge.detail).toContain('"channel": "msedge"')
 })
 
 test("doctor browser warning names only the unconfigured sites", async () => {

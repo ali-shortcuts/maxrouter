@@ -26,6 +26,7 @@
 //    key the site honours, so MaxRouter never resends it.
 
 import { createHash } from "node:crypto"
+import { NETWORK_FAILURE_CODES } from "./network-errors.mjs"
 
 const COUNT_KEYS = Object.freeze([
   "composer", "send", "newChat", "modelTrigger",
@@ -140,7 +141,11 @@ const TRANSIENT = new Set([
   "BROWSER_CANCELLED", "BROWSER_RESPONSE_TIMEOUT",
   // Only transient when the caller proves not-dispatched (queue
   // expiry / pre-dispatch deadline); dispatched stays uncertain.
-  "BROWSER_HOST_TURN_TIMEOUT", "BROWSER_QUEUE_TIMEOUT"
+  "BROWSER_HOST_TURN_TIMEOUT", "BROWSER_QUEUE_TIMEOUT",
+  // Local-network classes: an explicit later attempt may work once
+  // the owner fixes the local proxy/TLS/DNS problem, but only when
+  // nothing was dispatched; never an automatic retry.
+  ...NETWORK_FAILURE_CODES
 ])
 const DETERMINISTIC = new Set([
   "BROWSER_LAYOUT_CHANGED", "BROWSER_ACCESS_DENIED",

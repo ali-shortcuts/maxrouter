@@ -698,3 +698,46 @@ test("Magpie slot entry reads the durable registry store when called", async () 
     } finally { await hooks.dispose() }
   })
 })
+
+test("durable uncertain work blocks disable, set-active away and remove cross-process", async () => {
+  await tmpRoot(async (root) => {
+    const browserRoot = join(root, "browser")
+    const store = new AccountRegistryStore({ file: join(root, "accounts.json") })
+    const management = new AccountManagement({
+      store, connections: () => ({}), profileRoot: browserRoot
+    })
+    await management.add("duckai", { label: "One" })
+    await management.add("duckai", { label: "Two" })
+    const accounts = (await store.load()).sites.duckai.accounts
+    const one = accounts.find((a) => a.slot === 1)
+    const profileDir = join(browserRoot, "duckai", one.profileId)
+    await mkdir(profileDir, { recursive: true })
+    await writeFile(join(profileDir, "Cookies"), "fixture")
+    const { CheckpointStore } = await import("../../src/browser/checkpoint.mjs")
+    const { messageKeys } = await import("../../src/browser/conversations.mjs")
+    const checkpoints = new CheckpointStore({ root: browserRoot })
+    const created = await checkpoints.create({
+      siteId: "duckai", profileId: one.profileId,
+      conversationKey: "fixture-session", agent: "fixture",
+      modelId: "ui-fixture", phase: "ready",
+      messageKeys: messageKeys([{ role: "user", content: "fixture" }])
+    })
+    await checkpoints.transition("duckai", created.checkpointId, "dispatch-pending")
+    // A fresh management instance (CLI / another host process shape,
+    // no in-process leases) must still refuse all three mutations.
+    const otherProcess = new AccountManagement({
+      store: new AccountRegistryStore({ file: join(root, "accounts.json") }),
+      connections: () => ({}), profileRoot: browserRoot
+    })
+    await expect(otherProcess.setActive("duckai", 2)).rejects.toThrow("ACCOUNT_IN_USE")
+    await expect(otherProcess.setEnabled("duckai", 1, false)).rejects.toThrow("ACCOUNT_IN_USE")
+    await expect(otherProcess.remove("duckai", 1,
+      { confirm: true, profileDisposition: "delete" })).rejects.toThrow("ACCOUNT_IN_USE")
+    const afterSite = (await store.load()).sites.duckai
+    const after = afterSite.accounts
+    expect(after).toHaveLength(2)
+    expect(afterSite.activeAccountId).toBe(one.id)
+    expect(after.find((a) => a.slot === 1).enabled).toBe(true)
+    expect(existsSync(join(profileDir, "Cookies"))).toBe(true)
+  })
+})

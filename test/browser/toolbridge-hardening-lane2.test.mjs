@@ -130,11 +130,17 @@ test("final summary after a completed tool result terminates; strict prose still
   expect(allowed.decision.action).toBe("allow")
   state = observeToolResult(allowed.state, { content: "file body" }).state
   // No explicit toolCallsCompleted: the guard state itself proves a
-  // completed call, so the normal summary is not repair-looped.
-  const summary = observeAnswer(state, "I read the file and it is ready.",
-    { policy: p })
+  // completed call, so a normal (non-claim) read summary terminates
+  // instead of repair-looping. Read-only evidence substantiates no
+  // completion claim, though: "it is ready" after only a read is
+  // still a fake-completion repair (agent-guards evidence policy).
+  const summary = observeAnswer(state,
+    "The file contains the expected body.", { policy: p })
   expect(summary.decision.action).toBe("accept")
   expect(summary.decision.acceptedAsDone).toBe(true)
+  const readyClaim = observeAnswer(state,
+    "I read the file and it is ready.", { policy: p })
+  expect(readyClaim.decision.action).toBe("repair")
   const strict = observeAnswer(state, "I edited the file successfully.",
     { policy: p, strictProse: true })
   expect(strict.decision.action).toBe("repair")

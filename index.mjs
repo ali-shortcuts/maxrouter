@@ -131,6 +131,7 @@ function scopeOf(entry, providerID, baseName) {
   // Another site's identity under this provider is a mix-up, not a model.
   if (route && site !== route.siteId) return null
   if (SITE_IDS.includes(providerID) && site !== providerID) return null
+  if (providerID === "deepseek-chat" && site !== "deepseek") return null
   const accountId = scope.accountId ?? entry.accountId
   if (accountId !== undefined
     && (typeof accountId !== "string"
@@ -202,7 +203,7 @@ function advertisedId(entry, key, providerID, baseName, expectedAccountId = null
     // A scoped id on one of the eight sites must carry a scope that
     // recomputes to it; a bare ui2- hash is unverifiable and is never
     // advertised as-is. Generic host doubles make no scoped claim.
-    if (SITE_IDS.includes(providerID) && !scope) return null
+    if ((SITE_IDS.includes(providerID) || providerID === "deepseek-chat") && !scope) return null
     if (scope && scope.id !== rawId) return null
     if (legacyIds.length && (!scope || !legacyIds.every((id) => matchesLegacyModelId(id, scope.value))))
       return null
@@ -215,7 +216,7 @@ function advertisedId(entry, key, providerID, baseName, expectedAccountId = null
     if (!scope || !legacyIds.every((id) => matchesLegacyModelId(id, scope.value))) return null
     return { id: scope.id, migrated: true, scope }
   }
-  if (SITE_IDS.includes(providerID)) return null
+  if (SITE_IDS.includes(providerID) || providerID === "deepseek-chat") return null
   return { id: rawId, migrated: false, scope }
 }
 
@@ -340,10 +341,17 @@ const sitePlugin = (siteId, binding = null) => {
     // Magpie/V1 face refuses precisely instead of projecting a
     // catalogue-only picker list.
     let mappingRequired = false
-    try {
-      requireSiteChatMapping(siteById(siteId), selectorMap(siteById(siteId),
-        optionsForSite(siteId, options ?? {}).selectors))
-    } catch { mappingRequired = true }
+    const configuredSelectors = optionsForSite(siteId, options ?? {}).selectors
+    // Arena candidate structural driver is the production default
+    // with no custom selector map: listing/refresh must reach the
+    // runtime's validated discovery (signed-out still fails precise
+    // BROWSER_LOGIN_REQUIRED there), matching harness/MCP/DSH.
+    if (!(siteId === "arena" && Object.keys(configuredSelectors ?? {}).length === 0)) {
+      try {
+        requireSiteChatMapping(siteById(siteId), selectorMap(siteById(siteId),
+          configuredSelectors))
+      } catch { mappingRequired = true }
+    }
     if (mappingRequired && hooks?.provider
       && typeof hooks.provider.models === "function")
       hooks.provider.models = async () => {

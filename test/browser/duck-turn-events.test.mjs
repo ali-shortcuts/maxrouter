@@ -203,12 +203,29 @@ test("chat refusal terminal: parked Stop/partial never veto, silence always requ
   expect(chatRefusalTerminal(net, { busy: true, now: 99_000 })).toBe(true)
   expect(chatRefusalTerminal(net, { busy: false, now: 11_999 })).toBe(false)
   expect(chatRefusalTerminal(net, { busy: false, now: 12_000 })).toBe(true)
-  // Few refusals: terminal only idle after the longer silence (no
-  // token-refresh retry coming); while busy it may still recover.
+  // Few refusals: terminal idle after the longer silence (no
+  // token-refresh retry coming). While busy it may still recover,
+  // but only inside the bounded 20 s recovery window: past it, with
+  // no answer landed and nothing in flight, the known refusal is
+  // terminal precise instead of an uncertain bound-length timeout.
   expect(chatRefusalTerminal({ ...net, refusals: 1 },
     { busy: false, now: 15_999 })).toBe(false)
   expect(chatRefusalTerminal({ ...net, refusals: 1 },
     { busy: false, now: 16_000 })).toBe(true)
+  expect(chatRefusalTerminal({ ...net, refusals: 1 },
+    { busy: true, answerCount: 0, expectedAnswers: 0, now: 29_999 }))
+    .toBe(false)
+  expect(chatRefusalTerminal({ ...net, refusals: 1 },
+    { busy: true, answerCount: 0, expectedAnswers: 0, now: 30_000 }))
+    .toBe(true)
+  expect(chatRefusalTerminal({ ...net, refusals: 2 },
+    { busy: true, answerCount: 1, expectedAnswers: 1, now: 99_000 }))
+    .toBe(true)
+  // A landed partial beside a busy single refusal still waits, and
+  // an unknown answer count never proves the no-answer shape.
+  expect(chatRefusalTerminal({ ...net, refusals: 1 },
+    { busy: true, answerCount: 1, expectedAnswers: 0, now: 99_000 }))
+    .toBe(false)
   expect(chatRefusalTerminal({ ...net, refusals: 1 },
     { busy: true, now: 99_000 })).toBe(false)
   expect(chatRefusalTerminal({ ...net, ok: 1 },

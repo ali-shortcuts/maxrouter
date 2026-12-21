@@ -51,7 +51,8 @@ test("DeepSeek sign-in fixture is a login wall and Observe reports no chat contr
     assert.equal(await detectDeepSeekLoginWall(page), true)
     const observed = await observeAuthenticatedSession(page, siteById("deepseek"))
     assert.deepEqual(observed, { composer: false, send: false, newChat: false,
-      picker: false, assistant: false, done: false, error: false, loginWall: true })
+      picker: false, assistant: false, done: false, error: false, loginWall: true,
+      gate: null })
   } finally { await page.close() }
 })
 

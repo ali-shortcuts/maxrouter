@@ -12,7 +12,7 @@ async function connect(harness) {
   await client.connect(b)
   return { client, server }
 }
-test("MCP initializes through the standard SDK and advertises six maxrouter tools plus multiverse aliases", async () => {
+test("MCP initializes through the standard SDK and advertises seven maxrouter tools plus multiverse aliases", async () => {
   const harness = new BrowserHarness({ connections: {} })
   const { client, server } = await connect(harness)
   try {
@@ -199,5 +199,20 @@ test("MCP errors preserve model-test codes and surface sanitized discovery and s
     })
     expect(result.content[0].text).not.toContain("secret")
     expect(result.content[0].text).not.toContain("private.test")
+  } finally { await client.close(); await server.close() }
+})
+
+test("MCP nested message fields are schema-bound; spill never reaches harness", async () => {
+  let seen = 0
+  const harness = { chat: async () => { seen++; return { text: "x" } },
+    dispose: async () => {} }
+  const { client, server } = await connect(harness)
+  try {
+    const result = await client.callTool({ name: "maxrouter_chat", arguments: {
+      site: "gemma", model: "ui-choice", conversationId: "s", agent: "a",
+      messages: [{ role: "tool", content: "x", tool_call_id: "c1",
+        spill: { locator: "fixture" } }] } })
+    expect(result.isError).toBe(true)
+    expect(seen).toBe(0)
   } finally { await client.close(); await server.close() }
 })

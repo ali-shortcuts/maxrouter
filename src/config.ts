@@ -25,11 +25,19 @@ export interface BrowserSelectors {
 }
 export interface BrowserSiteOptions {
   selectors?: BrowserSelectors;
+  /**
+   * Browser channel: "chrome" (Google Chrome), "msedge" (Microsoft
+   * Edge; exactly this spelling, not "edge") or "chromium" (bundled
+   * Chromium). An explicit channel is never silently substituted:
+   * doctor warns when that browser is not found. A standard Edge
+   * install needs only "msedge", no executablePath.
+   */
   channel?: "chrome" | "msedge" | "chromium";
   /**
-   * Absolute path to a trusted local browser binary. Relative paths
-   * and targets owned by another user or world-writable are
-   * refused (INVALID_BROWSER_EXECUTABLE) where POSIX checks apply.
+   * Absolute path to a trusted local browser binary; overrides
+   * `channel` when both are set. Relative paths and targets owned
+   * by another user or world-writable are refused
+   * (INVALID_BROWSER_EXECUTABLE) where POSIX checks apply.
    */
   executablePath?: string;
   /**

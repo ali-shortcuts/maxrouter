@@ -10,6 +10,7 @@ import { MAX_CLAIM_TTL_MS, CLAIM_CLOCK_SKEW_MS, activeToolOptIn } from "./model-
 import { createAccountModelIdentity, parseAccountModelId } from "./account-routing.mjs"
 import { normalizeAccountLabel } from "./accounts.mjs"
 import { validProfileId } from "./profiles.mjs"
+import { NETWORK_FAILURE_CODES, networkFailureMessage } from "./network-errors.mjs"
 
 const DUMMY_BASE = "https://multiverse-browser.invalid/v1"
 const CODES = new Set([
@@ -17,6 +18,10 @@ const CODES = new Set([
   "BROWSER_SIGN_IN_CANCELLED", "BROWSER_SIGN_IN_TIMEOUT", "BROWSER_LAUNCH_FAILED", "BROWSER_SIGN_IN_FAILED", "BROWSER_CONNECTIONS_BUSY",
   "BROWSER_GOOGLE_NOT_AVAILABLE", "BROWSER_CONNECTIONS_CLEANUP_PENDING",
   "BROWSER_ACCESS_DENIED", "BROWSER_RATE_LIMITED", "BROWSER_SITE_UNAVAILABLE", "BROWSER_NAVIGATION_TIMEOUT", "BROWSER_NAVIGATION_FAILED",
+  // Precise local-network classes (proxy tunnel/connect, TLS, DNS,
+  // refused/reset/timeout/unreachable/protocol): never collapsed to
+  // the generic navigation failure.
+  ...NETWORK_FAILURE_CODES,
   "BROWSER_SESSION_TAB_CLOSED", "BROWSER_RUNTIME_CLOSED", "BROWSER_SIGN_IN_IN_PROGRESS", "BROWSER_PROFILE_UNAVAILABLE", "BROWSER_MAPPING_REQUIRED", "BROWSER_LAYOUT_CHANGED", "BROWSER_UI_TIMEOUT", "BROWSER_CONTROL_OBSTRUCTED", "BROWSER_LOGIN_REQUIRED", "BROWSER_TEXT_ONLY",
   "COOKIE_IMPORT_GOOGLE_NOT_ALLOWED", "COOKIE_IMPORT_NAME_REQUIRED", "COOKIE_IMPORT_INVALID",
   "COOKIE_IMPORT_WRONG_SITE", "COOKIE_IMPORT_EXPIRED", "COOKIE_IMPORT_RESTART_REQUIRED",
@@ -130,7 +135,9 @@ const GUIDANCE = {
   ARENA_COMPLETION_UNPROVEN: "An Arena answer landed without the full completion shape; it was not served as done and nothing was resent. Check the browser window.",
   BROWSER_ARENA_COMPOSER_SIDE_BY_SIDE: "Arena composer side-by-side (@) is active; clear it between turns in the browser window. It is composer state, not a section, and blocks single-model dispatch.",
   INVALID_TURN_MODE: "The custom selector map mixes assistant and turn-pair extraction fields; fix browser.json locally (docs/BROWSER-MAPPING.md). Site defaults are not substituted and nothing was dispatched.",
-  BROWSER_LAUNCH_FAILED: "The browser could not start. Install Google Chrome, or if you use Microsoft Edge set \"channel\": \"msedge\" for this site in browser.json. Close any other MaxRouter browser window for this site (another window may be using the same profile), then try Connect once more. Run maxrouter doctor to see which browser was found on this computer.",
+  BROWSER_LAUNCH_FAILED: "The browser could not start. Install Google Chrome, or if you use Microsoft Edge set \"channel\": \"msedge\" for this site in browser.json (exactly \"msedge\", not \"edge\"; a standard Edge install needs no executablePath, and executablePath overrides channel when both are set). Close any other MaxRouter browser window for this site (another window may be using the same profile), then try Connect once more. On Linux, do not run the host as root: the browser sandbox cannot start as root and MaxRouter will not disable it; run as a normal user instead. Run maxrouter doctor to see which browser was found on this computer.",
+  INVALID_BROWSER_CHANNEL: "The configured browser channel is invalid and no browser was substituted. Use exactly \"chrome\" for Google Chrome, \"msedge\" for Microsoft Edge (not \"edge\"), or \"chromium\" for bundled Chromium, per site in browser.json; or remove the channel and set an absolute executablePath instead (executablePath overrides channel). The configured value is not shown. Run maxrouter doctor after fixing it.",
+  INVALID_BROWSER_EXECUTABLE: "The configured browser executablePath is invalid, missing or refused, and no browser was substituted. For a standard Microsoft Edge install remove executablePath and set \"channel\": \"msedge\" instead (\"chrome\" for Google Chrome); otherwise executablePath must be the absolute path to a trusted local browser binary (it overrides channel). The configured value is not shown. Run maxrouter doctor after fixing it.",
   BROWSER_PROFILE_UNAVAILABLE: "The isolated browser profile could not be opened. Close any other MaxRouter browser window for this site, then try Connect once more. If it still fails, check that your user account can read and write the MaxRouter profile folder and that no other program is locking it; do not delete or share the profile to fix this.",
   BROWSER_LOGIN_REQUIRED: "Sign in manually in the isolated browser window (or paste your own site cookie), then reconnect.",
   BROWSER_MODEL_UNAVAILABLE: "That model is not selectable in the website UI right now; refresh models and pick a listed one.",
@@ -229,6 +236,10 @@ const MAPPING_ALTERNATIVES = {
   deepseek: "Legitimate next steps for DeepSeek Chat: sign in manually in the isolated browser (email/phone flow, or Log in with Google / Login with Apple only if visibly offered there; solve any website check and enter any verification code yourself), or paste your own-site cookie, then confirm to list the DeepThink/Search modes per docs/DEEPSEEK-CHAT.md; there is no guest chat and signed-out listing fails closed with zero modes. DeepSeek Terms bar robot/automatic capture-copying and account sharing, free chat has an unpublished daily quota (never unlimited), and data is stored/processed in China — continuing is explicit opt-in at your own account risk."
 }
 export function siteGuidance(code, siteId, error = null) {
+  // Local-network classes carry fixed guidance from network-errors;
+  // strip the code prefix like every other GUIDANCE entry.
+  const network = networkFailureMessage(code)
+  if (network) return network.slice(code.length + 2)
   let label = "this site"
   try { label = siteById(siteId).label } catch { /* generic guidance */ }
   if (code === "BROWSER_CAPTCHA_REQUIRED"

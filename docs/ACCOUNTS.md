@@ -59,8 +59,8 @@ fails precisely.
 > registration, and a restart clears it. Changes made through
 > the running MCP harness apply immediately; changes made by
 > another process (CLI) appear on host restart/provider reload —
-> there is no live cross-process registry reload. Magpie/OpenCode
-> 1.x gets per-account entries through 32 predeclared slot exports
+> there is no live cross-process registry reload. Magpie
+> gets per-account entries through 32 predeclared slot exports
 > (eight sites x slots 2–5, e.g. `GemmaAccount2Plugin`): export
 > names are static, values are computed from the registry when the
 > host calls them, an absent/disabled slot returns empty hooks so
@@ -220,9 +220,12 @@ Hosts show one provider entry per enabled account:
 | Account 1 (slot 1, migrated) | `maxrouter-<site>` (legacy alias `multiverse-<site>`) | `MaxRouter · <Site> · <Label>` | omit `account` while it is active, else `account: "<accountId>"` |
 | Later accounts | `maxrouter-<site>--<accountId>` | `MaxRouter · <Site> · <Label>` | `account: "<accountId>"`, or omit while it is active |
 
-On Magpie/OpenCode 1.x the later-account entries come from the
+On Magpie the later-account entries come from the
 predeclared slot exports (`<Site>Account<2-5>Plugin`); restart
 Magpie after adding/enabling an account so it calls them again.
+OpenCode 1.x registers none of these named exports (installed
+1.19.6 checked; the 1.x shim is not shipped) — per-account provider
+entries exist in Magpie and OpenCode 2.x (`./server`) only.
 
 One enabled account per site is the **active** account: initially the
 migrated Account 1. Making another account active changes only the

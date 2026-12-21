@@ -29,8 +29,25 @@ export function effectiveBrowser(options = {}) {
       segment === "ms-playwright" || segment.startsWith("chromium-")
       || segment === "headless_shell" || segment === "chrome-headless-shell")
       || /^chromium(\.exe)?$/.test(base) || /^headless_shell(\.exe)?$/.test(base)
+    // A wrapper executable for the configured channel (the standard
+    // Edge/Chrome binary or its microsoft-edge/google-chrome wrapper
+    // script) is that browser class, not an unknown custom binary:
+    // channel "msedge" + an msedge/microsoft-edge executable reports
+    // msedge in doctor/bug-monitor/418 guidance. The channel is
+    // still overridden for launch (effectiveChannel stays null) and
+    // a bundled-Chromium path always wins over the channel claim.
+    const wrapperClass = bundledChromium ? null
+      : configuredChannel === "msedge"
+        && (/^(msedge|microsoft-edge|microsoft edge|edge)([._-].*)?$/.test(base)
+          || segments.includes("microsoft edge")
+          || (segments.includes("microsoft") && segments.includes("edge")))
+        ? "msedge"
+      : configuredChannel === "chrome"
+        && /^(google-chrome|google chrome|chrome)([._-].*)?$/.test(base)
+        ? "chrome" : null
     return Object.freeze({
-      browserClass: bundledChromium ? "bundled-chromium" : "custom-executable",
+      browserClass: bundledChromium ? "bundled-chromium"
+        : wrapperClass ?? "custom-executable",
       effectiveChannel: null, configuredChannel,
       channelOverridden: configuredChannel !== null,
       bundledChromium, fallbackChannel: null })
@@ -58,8 +75,13 @@ export function validateOptions(options) {
     throw new Error(/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(key)
       ? `BROWSER_ONLY_POLICY: unsupported option ${key}`
       : "BROWSER_ONLY_POLICY: unsupported option (name not shown)")
-  if (options.channel !== undefined && !["chrome", "msedge", "chromium"].includes(options.channel)) throw new Error("INVALID_BROWSER_CHANNEL")
-  if (options.executablePath !== undefined && (typeof options.executablePath !== "string" || !options.executablePath)) throw new Error("INVALID_BROWSER_EXECUTABLE")
+  // Guidance names the exact accepted spellings (Edge is "msedge",
+  // never "edge") and the channel/executablePath precedence; the
+  // configured value itself is never echoed.
+  if (options.channel !== undefined && !["chrome", "msedge", "chromium"].includes(options.channel))
+    throw new Error('INVALID_BROWSER_CHANNEL: channel must be exactly "chrome" (Google Chrome), "msedge" (Microsoft Edge, not "edge") or "chromium" (bundled Chromium); or remove channel and set an absolute executablePath instead (executablePath overrides channel). The configured value is not shown')
+  if (options.executablePath !== undefined && (typeof options.executablePath !== "string" || !options.executablePath))
+    throw new Error('INVALID_BROWSER_EXECUTABLE: executablePath must be a non-empty absolute path to a trusted local browser binary (it overrides channel); for a standard Microsoft Edge install remove executablePath and set "channel": "msedge" instead ("chrome" for Google Chrome). The configured value is not shown')
   for (const [key, min, max] of [["timeoutMs", 1000, 600_000], ["turnTimeoutMs", 1000, 1_800_000], ["maxConversations", 1, 16], ["conversationIdleMs", 60_000, 86_400_000], ["captchaWaitMs", 1000, 900_000]]) {
     if (options[key] !== undefined && (!Number.isInteger(options[key]) || options[key] < min || options[key] > max)) throw new Error("INVALID_BROWSER_OPTIONS")
   }
