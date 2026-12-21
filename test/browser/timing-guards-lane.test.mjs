@@ -74,6 +74,24 @@ test("host-turn deadline: one active budget, one shared challenge credit", () =>
     .toThrow(/BROWSER_HOST_TURN_TIMEOUT/)
 })
 
+test("host-turn deadline: plugin pacing wait earns bounded credit", () => {
+  let now = 0
+  const deadline = createHostTurnDeadline({
+    timeoutMs: 12_000, captchaWaitMs: 300_000, now: () => now })
+  // Dispatch stagger / lane queue: wall clock passes, active budget does not.
+  const end = deadline.beginPacing()
+  now += 8_000
+  end()
+  expect(deadline.remainingMs()).toBe(12_000)
+  expect(deadline.challengeRemainingMs()).toBe(300_000)
+  // Pacing pool is capped: excess queueing burns active budget again.
+  const end2 = deadline.beginPacing()
+  now += 70_000
+  end2()
+  expect(deadline.remainingMs()).toBe(0)
+  expect(deadline.expired()).toBe(true)
+})
+
 test("turnTimeoutMs is a validated total-budget override", () => {
   expect(() => validateOptions({ turnTimeoutMs: 60_000 })).not.toThrow()
   expect(() => validateOptions({ turnTimeoutMs: 10 })).toThrow()

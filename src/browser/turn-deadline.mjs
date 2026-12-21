@@ -117,14 +117,28 @@ export function createHostTurnDeadline({
   let challengeUsedMs = 0
   let challengeDepth = 0
   let challengeSince = null
+  // Plugin-imposed pacing (probe dispatch stagger, probe-lane queue)
+  // is not site generation: a queued probe must not burn its active
+  // budget before dispatch, or healthy models late in a parallel
+  // round time out on queueing alone. Bounded shared pool, separate
+  // from the human-challenge credit.
+  const pacingBudgetMs = 60_000
+  let pacingUsedMs = 0
+  let pacingDepth = 0
+  let pacingSince = null
 
   const challengeCreditMs = () => {
     const inProgress = challengeSince === null
       ? 0 : Math.max(0, clock() - challengeSince)
     return Math.min(challengeBudgetMs, challengeUsedMs + inProgress)
   }
+  const pacingCreditMs = () => {
+    const inProgress = pacingSince === null
+      ? 0 : Math.max(0, clock() - pacingSince)
+    return Math.min(pacingBudgetMs, pacingUsedMs + inProgress)
+  }
   const deadlineAt = () =>
-    startedAt + activeBudgetMs + challengeCreditMs()
+    startedAt + activeBudgetMs + challengeCreditMs() + pacingCreditMs()
   const remainingMs = () => Math.max(0, deadlineAt() - clock())
   const challengeRemainingMs = () =>
     Math.max(0, challengeBudgetMs - challengeCreditMs())
@@ -193,6 +207,21 @@ export function createHostTurnDeadline({
       }
     },
     challengeActive: () => challengeDepth > 0,
+    beginPacing() {
+      if (pacingDepth === 0) pacingSince = clock()
+      pacingDepth++
+      let ended = false
+      return () => {
+        if (ended) return
+        ended = true
+        pacingDepth = Math.max(0, pacingDepth - 1)
+        if (pacingDepth === 0 && pacingSince !== null) {
+          pacingUsedMs = Math.min(pacingBudgetMs,
+            pacingUsedMs + Math.max(0, clock() - pacingSince))
+          pacingSince = null
+        }
+      }
+    },
     // Resolve/reject helper for caller-visible racing: rejects with
     // the precise timeout error once the deadline truly expires
     // (challenge credit keeps pushing it out only up to the cap).

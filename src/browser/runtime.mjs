@@ -3185,7 +3185,8 @@ export class BrowserRuntime {
     if (lane.active + lane.waiters.length >= MAX_PROFILE_QUEUE) throw new Error("BROWSER_SESSION_CAPACITY")
     if (lane.active >= MAX_PARALLEL_PROBES) {
       const capMs = resolveQueueWaitMs({ queueTimeoutMs, deadline })
-      await new Promise((resolve, reject) => {
+      const endLanePacing = deadline?.beginPacing?.()
+      try { await new Promise((resolve, reject) => {
         const waiter = { resolve, reject, timer: null }
         // Lane queue time cap: an expired waiter is removed and its
         // probe never dispatches when a slot later frees. The host
@@ -3221,7 +3222,7 @@ export class BrowserRuntime {
             reject(error)
           }
         }, { once: true })
-      })
+      }) } finally { endLanePacing?.() }
       // Slot was handed off by the releaser; active already counts us.
     } else lane.active++
     const current = (async () => {
@@ -3288,11 +3289,14 @@ export class BrowserRuntime {
       ? deadline.remainingMs() + deadline.challengeRemainingMs()
       : captchaWaitMs + 60_000
     let gateExpired = false
+    const endQueuePacing = deadline?.beginPacing?.()
     const turn = gate.chain.then(async () => {
+      endQueuePacing?.()
       if (gateExpired) throw queueTimeoutError("dispatch-gate", capMs)
       deadline?.assert("dispatch-gate", { dispatched: false })
       const endChallenge = gate.pages.size
         ? deadline?.beginChallenge() : null
+      let endStaggerPacing = null
       try {
       // One shared human window across flaps: accumulated active
       // challenge time plus the current episode, never a fresh
@@ -3330,6 +3334,9 @@ export class BrowserRuntime {
           }
         }
         const staggerWait = gate.lastDispatchAt + PROBE_STAGGER_MS - Date.now()
+        if (!gate.pages.size && staggerWait > 0)
+          endStaggerPacing ??= deadline?.beginPacing?.() ?? null
+        else if (endStaggerPacing) { endStaggerPacing(); endStaggerPacing = null }
         if (!gate.pages.size && staggerWait <= 0) break
         // Deadline expiry fails precise only while a challenge is
         // confirmed present on the latest recheck. A stale note whose
@@ -3347,7 +3354,7 @@ export class BrowserRuntime {
       // gate releases) end up at least PROBE_STAGGER_MS apart
       // even when post-gate checks delay the first click.
       gate.lastDispatchAt = Date.now()
-      } finally { endChallenge?.() }
+      } finally { endChallenge?.(); endStaggerPacing?.() }
     })
     // A failed gate turn (cancel/CAPTCHA bound) must not poison the chain.
     gate.chain = turn.catch(() => {})
@@ -3360,7 +3367,7 @@ export class BrowserRuntime {
       gateTimer.unref?.()
     })
     return Promise.race([turn, gateCap])
-      .finally(() => clearTimeout(gateTimer))
+      .finally(() => { clearTimeout(gateTimer); endQueuePacing?.() })
   }
   noteProbeDispatch(profile) {
     this.challengeGate(profile).lastDispatchAt = Date.now()

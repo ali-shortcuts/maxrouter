@@ -4919,7 +4919,7 @@ test("challenge solved after bound expiry releases the dispatch gate", async () 
           try {
             out[i] = (await runtime.chatTurn(profile,
               { model: byName[CUSTOM_MODELS[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
-              AbortSignal.timeout(30_000))).text
+              AbortSignal.timeout(90_000))).text
           } catch (error) { out[i] = String(error?.message || error).split(":")[0] }
         }
       }
@@ -5011,10 +5011,13 @@ test("aborted and expired gate waiters do not poison the dispatch chain", async 
 test("partial round 1 (one uncertain model): round 2 dispatches every other model", async () => {
   const { context, submissions } = await fixture({
     customPicker: true, conversationLayout: true, generationMs: 300,
-    slowModelIndex: 5, slowGenerationMs: 25_000
+    slowModelIndex: 5, slowGenerationMs: 90_000
   })
   const profile = newProfileId()
-  let runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 12000 })
+  // Healthy budget must cover prep + dispatch stagger + 5 s completion
+  // stability under parallel-tab CPU contention; the slow model (90 s)
+  // still exceeds it, so round 1 leaves it uncertain as asserted.
+  let runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 30_000 })
   runtime.context = async () => context
   try {
     const listed = await runtime.models(profile)
@@ -5029,7 +5032,7 @@ test("partial round 1 (one uncertain model): round 2 dispatches every other mode
           try {
             out[i] = (await runtime.chatTurn(profile,
               { model: byName[CUSTOM_MODELS[i]], max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] },
-              AbortSignal.timeout(30_000))).text
+              AbortSignal.timeout(90_000))).text
           } catch (error) { out[i] = String(error?.message || error).split(":")[0] }
         }
       }
@@ -5043,7 +5046,7 @@ test("partial round 1 (one uncertain model): round 2 dispatches every other mode
     assert.deepEqual(round1.out.slice(0, 5), ["OK", "OK", "OK", "OK", "OK"])
     assert.notEqual(round1.out[5], "OK", "slow model past observation bound is not a false OK")
     // Host re-instantiates the plugin between rounds.
-    runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 12000 })
+    runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 30_000 })
     runtime.context = async () => context
     const round2 = await runRound()
     console.log(`partial round2: dispatched=${round2.dispatched} perModel=${round2.perModel} results=${JSON.stringify(round2.out)}`)
@@ -5058,7 +5061,7 @@ test("partial round 1 (one uncertain model): round 2 dispatches every other mode
       `slow model refused or served from landed answer, got ${round2.out[5]}`)
     // The slow answer lands; a later round records/serves it instead
     // of refusing forever, and healthy models dispatch again.
-    await new Promise((resolve) => setTimeout(resolve, 12000))
+    await new Promise((resolve) => setTimeout(resolve, 60_000))
     const round3 = await runRound()
     console.log(`partial round3: dispatched=${round3.dispatched} perModel=${round3.perModel} results=${JSON.stringify(round3.out)}`)
     assert.deepEqual(round3.out, CUSTOM_MODELS.map(() => "OK"), "round 3 all answer after the slow answer lands")
