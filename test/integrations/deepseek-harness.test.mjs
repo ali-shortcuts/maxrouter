@@ -23,7 +23,7 @@ const base = {
   }],
 }
 
-test("DSH registers exactly the seven approved site routes with human-readable provider labels", () => {
+test("DSH registers exactly the eight approved site routes with human-readable provider labels", () => {
   const routes = [
     ["multiverse-duckai", "duckai", "MaxRouter · Duck.ai"],
     ["multiverse-g4f", "g4f", "MaxRouter · G4F Chat"],
@@ -32,6 +32,8 @@ test("DSH registers exactly the seven approved site routes with human-readable p
     ["multiverse-gemma", "gemma", "MaxRouter · Gemma AI"],
     ["multiverse-infinall", "infinall", "MaxRouter · Infinall"],
     ["multiverse-arena", "arena", "MaxRouter · Arena"],
+    // DeepSeek Chat postdates the rename: primary route only.
+    ["maxrouter-deepseek", "deepseek", "MaxRouter · DeepSeek Chat"],
   ]
   for (const [provider, site, label] of routes) {
     expect(siteForProvider(provider)).toBe(site)
@@ -39,6 +41,7 @@ test("DSH registers exactly the seven approved site routes with human-readable p
   }
   expect(() => siteForProvider("deepseek")).toThrow("BROWSER_PROVIDER_UNSUPPORTED")
   expect(() => providerName("deepseek")).toThrow("BROWSER_PROVIDER_UNSUPPORTED")
+  expect(() => siteForProvider("multiverse-deepseek")).toThrow("BROWSER_PROVIDER_UNSUPPORTED")
 })
 
 test("DSH request projects system/user messages, active schemas and stable session scope", () => {
@@ -225,10 +228,10 @@ test("DSH preserves a valid empty tool result with its original call ID", () => 
 })
 
 
-test("DSH provider configuration accepts all seven unique allowlisted routes", () => {
+test("DSH provider configuration accepts all eight unique allowlisted routes", () => {
   const all = [
     "multiverse-duckai", "multiverse-g4f", "multiverse-askai", "multiverse-t3-chat",
-    "multiverse-gemma", "multiverse-infinall", "multiverse-arena",
+    "multiverse-gemma", "multiverse-infinall", "multiverse-arena", "maxrouter-deepseek",
   ]
   expect(() => validateProviderRoutes(all)).not.toThrow()
   expect(() => validateProviderRoutes(["multiverse-duckai", "multiverse-gemma"])).not.toThrow()
@@ -400,7 +403,7 @@ test("DSH result chunks validate the tool call against the active schemas before
   expect(chunks[1].argumentsDelta).toBe(big)
 })
 
-test("DSH model gate and catalogue projection fail closed and dedupe duplicate labels", () => {
+test("DSH model gate and catalogue projection fail closed on conflicting duplicate identities", () => {
   expect(modelGateError({ mappingReady: true, connectionConfigured: true })).toBeNull()
   expect(modelGateError({ mappingReady: false, connectionConfigured: true })).toBe("BROWSER_MAPPING_REQUIRED")
   expect(modelGateError({ mappingReady: true, connectionConfigured: false })).toBe("BROWSER_LOGIN_REQUIRED")
@@ -412,8 +415,9 @@ test("DSH model gate and catalogue projection fail closed and dedupe duplicate l
     { id: "", name: "broken" },
     { id: "ui2-cccccccccccccccccccccccccccccccc", name: "" },
   ])
+  // One id with two different labels is an ambiguous catalogue:
+  // the id fails closed whole instead of first-wins.
   expect(infos).toEqual([
-    { provider: "multiverse-gemma", id: "ui2-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", name: "Gemma A (untested)", inputModalities: ["text"] },
     { provider: "multiverse-gemma", id: "ui2-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", name: "Gemma A (untested)", inputModalities: ["text"] },
   ])
 })
@@ -442,7 +446,16 @@ function siteDouble(script) {
     ],
     models: async ({ site }) => {
       calls.push({ models: site })
-      return { site, models: [{ id: "ui2-11111111111111111111111111111111", name: "Gemma UI" }], capabilities: { textOnly: true, nativeTools: false, nativeStreaming: false } }
+      // Owner-enabled untested identity: the DSH tool-schema gate
+      // admits schemas only on L4 proof or this exact live opt-in.
+      return { site, models: [{
+        id: "ui2-11111111111111111111111111111111", name: "Gemma UI",
+        toolOptIn: {
+          modelId: "ui2-11111111111111111111111111111111",
+          acknowledged: "enable tools (untested)",
+          issuedAt: Date.now() - 1_000, expiresAt: Date.now() + 3_600_000
+        }
+      }], capabilities: { textOnly: true, nativeTools: false, nativeStreaming: false } }
     },
     chat: async (request) => {
       calls.push({ chat: request })
@@ -508,7 +521,7 @@ test.skipIf(!adapterModule)("DSH fixture loop: read, approved edit, command, cor
   }
   expect(harness.calls.filter((c) => c.models)).toHaveLength(0)
   expect(await adapter.listModels("multiverse-gemma")).toEqual([
-    { provider: "multiverse-gemma", id: "ui2-11111111111111111111111111111111", name: "Gemma UI (untested)", inputModalities: ["text"] },
+    { provider: "multiverse-gemma", id: "ui2-11111111111111111111111111111111", name: "Gemma UI (tools untested, owner enabled)", inputModalities: ["text"] },
   ])
   expect((await adapter.resolveModel("multiverse-gemma", "ui2-11111111111111111111111111111111")).id).toBe("ui2-11111111111111111111111111111111")
   // Model drift: a removed model id no longer resolves.
@@ -590,7 +603,8 @@ test.skipIf(!adapterModule)("DSH fixture failures: missing session, unsupported 
   const abortError = await collect(adapter, { ...options, signal: controller.signal }).catch((e) => e)
   expect(abortError.name).toBe("AbortError")
   expect(abortError.message).not.toContain("secret-token")
-  expect(harness.calls.filter((c) => c.chat)).toHaveLength(1)
+  // Pre-aborted: the tool gate stops before any website turn is spent.
+  expect(harness.calls.filter((c) => c.chat)).toHaveLength(0)
   // Tool error result is correlated and flagged, then the model recovers.
   harness = siteDouble([
     { toolCall: { id: "call_bad", type: "function", function: { name: "read", arguments: '{"path":"missing.txt"}' } } },
@@ -942,7 +956,7 @@ test("DSH discovery failure shows the sanitized lastDiscoveryError; forged shape
   // Forged / malformed records are dropped whole, never partially echoed.
   for (const forged of [
     { ...record, site: "https://evil.example" },
-    { ...record, site: "deepseek" },
+    { ...record, site: "openrouter" },
     { ...record, operation: "chat" },
     { ...record, automaticRetry: true },
     { ...record, code: "evil code https://evil.example" },
@@ -1004,7 +1018,7 @@ test("DSH adapter wires coded discovery diagnostics into list/resolve (source co
   // a silently empty list for unmapped/unconnected sites.
   expect(adapter).toContain("createDiscoveryCoalescer")
   expect(adapter).toContain("listedModelInfos")
-  expect(adapter).toContain("lastDiscoveryError(site)")
+  expect(adapter).toContain("lastDiscoveryError(harness, context.site, context.accountId)")
   expect(adapter).toContain("gateDiagnostics")
   expect(adapter).toContain("model discovery unavailable")
   expect(adapter).toContain("no automatic retry was sent")
@@ -1148,4 +1162,26 @@ test("DSH mid-conversation alias switch continues the same checkpoint/tab identi
   const otherSession = browserChatRequest({ ...base, provider: "maxrouter-gemma", sessionId: "session-456" })
   expect(otherSession.conversationId).not.toBe(before.conversationId)
   expect(otherSession.agent).toBe(before.agent)
+})
+
+test("DSH acceptance script agrees with shipped overlay timeout and Arena candidate gate", () => {
+  // Regression (hosts/accounts verify lane): the acceptance script
+  // demanded toolCallTimeoutMs 360000 while the shipped example and
+  // install docs set 480000 (120s turn + 300s CAPTCHA pause +
+  // cleanup), and it gated Arena as BROWSER_MAPPING_REQUIRED even
+  // though the candidate structural driver intentionally gates on
+  // sign-in then fails closed in discovery. The script must not
+  // FAIL a correct tree.
+  const script = read("scripts/dsh-acceptance.mjs")
+  const example = read("examples/deepseek-harness-mcp.cordis.yml")
+  expect(example).toContain("toolCallTimeoutMs: 480000")
+  expect(script).toContain("config.toolCallTimeoutMs !== 480000")
+  expect(script).not.toContain("toolCallTimeoutMs !== 360000")
+  expect(script).toContain("site.candidateDriver")
+  expect(modelGateError({ mappingReady: false, connectionConfigured: false, candidateDriver: "arena" }))
+    .toBe("BROWSER_LOGIN_REQUIRED")
+  expect(modelGateError({ mappingReady: false, connectionConfigured: true, candidateDriver: "arena" }))
+    .toBeNull()
+  expect(modelGateError({ mappingReady: false, connectionConfigured: true }))
+    .toBe("BROWSER_MAPPING_REQUIRED")
 })

@@ -1,5 +1,5 @@
 import { describe, test, expect } from "bun:test"
-import { siteById, requireChatMapping, manualGoogleStatus } from "../../src/browser/sites.mjs"
+import { siteById, selectorMap, requireChatMapping, manualGoogleStatus } from "../../src/browser/sites.mjs"
 import { parseSiteCookies, MAX_COOKIE_BYTES } from "../../src/browser/cookies.mjs"
 import { BrowserRuntime } from "../../src/browser/runtime.mjs"
 
@@ -105,4 +105,16 @@ describe("g4f cookie validation is site-only and refuses Google cookies by name"
     expect(() => parse(Array.from({ length: 101 }, (_, i) => ({ ...cookie, name: `session-${i}` })))).toThrow("COOKIE_IMPORT_INVALID")
     expect(() => parseSiteCookies("x".repeat(MAX_COOKIE_BYTES + 1), siteById("g4f"))).toThrow("COOKIE_IMPORT_INVALID")
   })
+})
+
+test("provider control can never be repointed as the model picker", () => {
+  const g4f = siteById("g4f")
+  expect(selectorMap(g4f).providerSelect).toBe("#provider")
+  expect(() => selectorMap(g4f, { modelSelect: "#provider" }))
+    .toThrow("INVALID_SELECTORS")
+  expect(() => selectorMap(siteById("duckai"), { providerSelect: "#provider" }))
+    .toThrow("INVALID_SELECTORS")
+  // Chat stays fail-closed: provider wiring does not enable dispatch.
+  expect(() => requireChatMapping(selectorMap(g4f)))
+    .toThrow("BROWSER_MAPPING_REQUIRED")
 })

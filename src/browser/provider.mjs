@@ -1,18 +1,27 @@
 import { randomUUID } from "node:crypto"
 import { BrowserRuntime, profileOf } from "./runtime.mjs"
 import { parseSiteCookies } from "./cookies.mjs"
-import { siteById, requireChatMapping } from "./sites.mjs"
+import { siteById } from "./sites.mjs"
 import { readBridgeBody } from "./request-body.mjs"
 import { optionsForSite } from "./config.mjs"
 import { conversationScope, stripScopeHeaders, CONVERSATION_HEADER, AGENT_HEADER, validConversationKey, digest } from "./conversations.mjs"
-import { createModelIdentity, legacyModelId, classifyModelId, matchesLegacyModelId } from "./model-identity.mjs"
+import { createModelIdentity, legacyModelId, classifyModelId, matchesLegacyModelId, arenaToolClaimEligible } from "./model-identity.mjs"
 import { MAX_CLAIM_TTL_MS, CLAIM_CLOCK_SKEW_MS, activeToolOptIn } from "./model-tests.mjs"
+import { createAccountModelIdentity, parseAccountModelId } from "./account-routing.mjs"
+import { normalizeAccountLabel } from "./accounts.mjs"
+import { validProfileId } from "./profiles.mjs"
+import { NETWORK_FAILURE_CODES, networkFailureMessage } from "./network-errors.mjs"
 
 const DUMMY_BASE = "https://multiverse-browser.invalid/v1"
 const CODES = new Set([
+  "BROWSER_CANCELLED",
   "BROWSER_SIGN_IN_CANCELLED", "BROWSER_SIGN_IN_TIMEOUT", "BROWSER_LAUNCH_FAILED", "BROWSER_SIGN_IN_FAILED", "BROWSER_CONNECTIONS_BUSY",
   "BROWSER_GOOGLE_NOT_AVAILABLE", "BROWSER_CONNECTIONS_CLEANUP_PENDING",
   "BROWSER_ACCESS_DENIED", "BROWSER_RATE_LIMITED", "BROWSER_SITE_UNAVAILABLE", "BROWSER_NAVIGATION_TIMEOUT", "BROWSER_NAVIGATION_FAILED",
+  // Precise local-network classes (proxy tunnel/connect, TLS, DNS,
+  // refused/reset/timeout/unreachable/protocol): never collapsed to
+  // the generic navigation failure.
+  ...NETWORK_FAILURE_CODES,
   "BROWSER_SESSION_TAB_CLOSED", "BROWSER_RUNTIME_CLOSED", "BROWSER_SIGN_IN_IN_PROGRESS", "BROWSER_PROFILE_UNAVAILABLE", "BROWSER_MAPPING_REQUIRED", "BROWSER_LAYOUT_CHANGED", "BROWSER_UI_TIMEOUT", "BROWSER_CONTROL_OBSTRUCTED", "BROWSER_LOGIN_REQUIRED", "BROWSER_TEXT_ONLY",
   "COOKIE_IMPORT_GOOGLE_NOT_ALLOWED", "COOKIE_IMPORT_NAME_REQUIRED", "COOKIE_IMPORT_INVALID",
   "COOKIE_IMPORT_WRONG_SITE", "COOKIE_IMPORT_EXPIRED", "COOKIE_IMPORT_RESTART_REQUIRED",
@@ -22,7 +31,8 @@ const CODES = new Set([
   "BROWSER_CONNECTIONS_UNREADABLE", "INVALID_BROWSER_PROFILE", "UNSAFE_BROWSER_PROFILE_DIRECTORY",
   "INVALID_BROWSER_AUTH_MODE", "INVALID_BROWSER_OPTIONS", "BROWSER_ONLY_POLICY",
   "BROWSER_CAPTCHA_REQUIRED", "BROWSER_SEND_DISABLED", "BROWSER_CHAT_NOT_EMPTY", "BROWSER_SITE_ERROR", "BROWSER_AMBIGUOUS_RESPONSE",
-  "BROWSER_RESPONSE_TIMEOUT", "BROWSER_MODEL_UNAVAILABLE", "BROWSER_CATALOGUE_UNAVAILABLE",
+  "BROWSER_RESPONSE_TIMEOUT", "BROWSER_HOST_TURN_TIMEOUT", "BROWSER_QUEUE_TIMEOUT",
+  "BROWSER_MODEL_UNAVAILABLE", "BROWSER_CATALOGUE_UNAVAILABLE",
   "BROWSER_CATALOGUE_AMBIGUOUS", "BROWSER_TRANSCRIPT_TOO_LARGE", "BROWSER_USER_TURN_REQUIRED",
   "BROWSER_MODEL_REQUIRED", "BROWSER_SINGLE_RESPONSE_ONLY", "BROWSER_UNSUPPORTED_PARAMETER", "INVALID_MESSAGES",
   "BROWSER_TOOL_SCHEMA_INVALID", "BROWSER_TOOL_SCHEMA_UNSUPPORTED", "BROWSER_TOOL_CALL_REQUIRED", "BROWSER_TOOL_CALL_INVALID", "BROWSER_TOOL_CALL_NOT_ALLOWED", "BROWSER_TOOL_HISTORY_INVALID", "BROWSER_TOOL_RESULT_INVALID",
@@ -46,6 +56,9 @@ const CODES = new Set([
   // tool-result delivery and agent guards surface precisely, never as
   // a generic failure or a silent empty model list.
   "BROWSER_DISCOVERY_WOULD_DISTURB", "BROWSER_CATALOGUE_EMPTY", "BROWSER_CATALOGUE_INCOMPLETE",
+  // One-browser window gate: precise switch/budget refusals.
+  "ONE_BROWSER_SWITCH_BLOCKED", "ONE_BROWSER_WINDOW_BUDGET",
+  "ONE_BROWSER_WINDOW_CLOSE_FAILED", "ONE_BROWSER_TAB_BUDGET",
   "BROWSER_BOUNDS_EXCEEDED", "BROWSER_COMPACTION_SUMMARY_REQUIRED",
   "BROWSER_COMPACTION_SUMMARY_TOO_LARGE", "BROWSER_COMPACTION_INSUFFICIENT",
   "BROWSER_COMPACTION_NOTHING_TO_SUMMARIZE", "BROWSER_COMPACTION_HISTORY_PROOF_FAILED",
@@ -62,6 +75,7 @@ const CODES = new Set([
   // WAVE5-18: untrusted local config and unprovable tool-schema
   // keywords are precise refusals, never a generic failure.
   "BROWSER_CONFIG_UNTRUSTED", "BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED",
+  "INVALID_BROWSER_ENV_PATH", "BROWSER_CONNECTIONS_UNTRUSTED",
   "BROWSER_TOOL_OPT_IN_INVALID",
   // Arena routing boundary codes: precise fail-closed section state,
   // never a generic failure or a silent section/model substitution.
@@ -73,7 +87,28 @@ const CODES = new Set([
   "ARENA_ROUTING_HINT_CONFLICT", "INVALID_ARENA_ROUTING_HINT",
   "INVALID_ARENA_SECTION", "ARENA_LABEL_CATALOGUE_REQUIRED",
   "ARENA_LABEL_NOT_IN_SECTION", "ARENA_LABEL_SECTION_AMBIGUOUS",
-  "ARENA_SECTION_NOT_AGENT_CANDIDATE"
+  "ARENA_SECTION_NOT_AGENT_CANDIDATE",
+  // Multi-account codes (lane B1): precise account selection states,
+  // never a generic failure and never a silent account switch.
+  "BROWSER_ACCOUNT_INVALID", "BROWSER_ACCOUNT_NOT_FOUND",
+  "BROWSER_ACCOUNT_DISABLED", "BROWSER_ACCOUNT_NOT_CONNECTED",
+  "BROWSER_ACCOUNT_IDENTITY_REQUIRED", "BROWSER_ACCOUNT_MODEL_MISMATCH",
+  "BROWSER_ACCOUNT_PROFILE_NOT_FRESH",
+  // Arena section-switcher wiring codes (lane B3).
+  "BROWSER_ARENA_SECTION_UNMAPPED", "BROWSER_ARENA_WRONG_SECTION",
+  "BROWSER_ARENA_SECTION_DRIFT", "BROWSER_ARENA_SECTION_AMBIGUOUS",
+  "BROWSER_ARENA_SECTION_LOCKED", "BROWSER_ARENA_IDENTITY_DRIFT",
+  "BROWSER_ARENA_IDENTITY_UNPROVEN", "BROWSER_ARENA_SWITCH_UNCERTAIN",
+  "BROWSER_ARENA_SWITCH_NOT_BETWEEN_TURNS",
+  "BROWSER_ARENA_SWITCH_UNCERTAIN_TURN", "BROWSER_ARENA_SWITCH_CONFLICT",
+  "BROWSER_ACCESS_DENIED", "BROWSER_SITE_ERROR",
+  // Arena production wiring (round 3): dispatch-guard and lifecycle
+  // codes, precise fail-closed states, never generic failures.
+  "BROWSER_ARENA_TERMS_REQUIRED", "BROWSER_ARENA_COMPOSER_SIDE_BY_SIDE",
+  "BROWSER_ARENA_SNAPSHOT_REAUTHORIZATION_REQUIRED",
+  "BROWSER_ARENA_OBSERVATION_INVALID", "BROWSER_ARENA_DRIVER_INVALID",
+  "ARENA_TERMS_HUMAN_CHOICE_REQUIRED", "ARENA_GENERATING_UNPROVEN",
+  "ARENA_COMPLETION_UNPROVEN"
 ])
 // Precise next-step guidance per allowlisted code. Fixed local strings
 // only; never page text, selectors, URLs or raw browser messages.
@@ -85,13 +120,25 @@ const GUIDANCE = {
   BROWSER_CONVERSATION_ID_REQUIRED: "Send the conversation ID from the earlier response so the right tab is reused.",
   BROWSER_CONVERSATION_CONFLICT: "The history or model does not match the open conversation; start a new conversation instead of mixing histories.",
   BROWSER_SESSION_TAB_CLOSED: "Reopen the connection explicitly (Connect website); no browser was restarted automatically.",
-  BROWSER_ACCESS_DENIED: "The site refused this browser/network (403). Finish any site check manually in the browser window, then explicitly reconnect (Connect website); refreshing models will not retry while this stop is retained.",
-  BROWSER_RATE_LIMITED: "The site rate-limited this session (429). Wait until normal access is restored, then explicitly reconnect (Connect website); limits are never bypassed and refreshing models will not retry while this stop is retained.",
-  BROWSER_MAPPING_REQUIRED: "This site's chat map is not reviewed yet; cookie sign-in can establish the session, but chat stays disabled until the map exists.",
+  BROWSER_ACCESS_DENIED: "The site refused this browser/network (403), before sign-in: Continue with Google was not reached. The browser window and profile are preserved; finish any ordinary site check manually there, or stop and explicitly reconnect only after normal access returns. Nothing is bypassed or retried automatically, and refreshing models will not retry while this stop is retained. The stage was recorded in the local bug monitor (maxrouter-bugs.jsonl for this site).",
+  BROWSER_RATE_LIMITED: "The site rate-limited this session (429). Wait until normal access is restored, then explicitly reconnect (Connect website); do not rotate session, profile or account, do not re-paste cookies, and do not resend. Limits are never bypassed and refreshing models will not retry while this stop is retained.",
+  BROWSER_MAPPING_REQUIRED: "This site's chat map is not reviewed yet; browser setup observation and cookie sign-in can establish the session for mapping, but chat stays disabled until the map exists. The stage was recorded in the local bug monitor (maxrouter-bugs.jsonl for this site).",
   ARENA_SECTION_UNMAPPED: "That Arena section has no reviewed signed-in chat map; dispatch stays fail-closed and no section or model was substituted.",
   ARENA_ROUTER_REQUIRES_OWNER_CHOICE: "Auto, Agent and router labels are orchestrator-chosen; only an explicit owner choice may select them, never inference.",
   ARENA_SWITCH_MID_TURN: "Arena section switches happen only between turns and are announced; finish or stop the current turn first. Nothing was dispatched.",
+  BROWSER_ARENA_SECTION_UNMAPPED: "That Arena section has no reviewed signed-in section map or driver; the switch was not attempted with guessed selectors and nothing was dispatched.",
+  BROWSER_ARENA_WRONG_SECTION: "Arena is showing a different section than this conversation expects; nothing was clicked or dispatched. Check the section in the browser window.",
+  BROWSER_ARENA_SECTION_DRIFT: "The Arena section changed unexpectedly; dispatch is blocked and no corrective click was attempted. Check the browser window.",
+  ARENA_TERMS_HUMAN_CHOICE_REQUIRED: "Arena is showing its Terms dialog; make that choice yourself in the browser window, then send again. It is never accepted automatically and nothing was dispatched.",
+  BROWSER_ARENA_TERMS_REQUIRED: "Arena is showing its Terms dialog; make that choice yourself in the browser window, then send again. It is never accepted automatically and nothing was dispatched.",
+  ARENA_GENERATING_UNPROVEN: "Arena generation state could not be proven from the visible controls; nothing was dispatched or resent. Check the browser window.",
+  ARENA_COMPLETION_UNPROVEN: "An Arena answer landed without the full completion shape; it was not served as done and nothing was resent. Check the browser window.",
+  BROWSER_ARENA_COMPOSER_SIDE_BY_SIDE: "Arena composer side-by-side (@) is active; clear it between turns in the browser window. It is composer state, not a section, and blocks single-model dispatch.",
   INVALID_TURN_MODE: "The custom selector map mixes assistant and turn-pair extraction fields; fix browser.json locally (docs/BROWSER-MAPPING.md). Site defaults are not substituted and nothing was dispatched.",
+  BROWSER_LAUNCH_FAILED: "The browser could not start. Install Google Chrome, or if you use Microsoft Edge set \"channel\": \"msedge\" for this site in browser.json (exactly \"msedge\", not \"edge\"; a standard Edge install needs no executablePath, and executablePath overrides channel when both are set). Close any other MaxRouter browser window for this site (another window may be using the same profile), then try Connect once more. On Linux, do not run the host as root: the browser sandbox cannot start as root and MaxRouter will not disable it; run as a normal user instead. Run maxrouter doctor to see which browser was found on this computer.",
+  INVALID_BROWSER_CHANNEL: "The configured browser channel is invalid and no browser was substituted. Use exactly \"chrome\" for Google Chrome, \"msedge\" for Microsoft Edge (not \"edge\"), or \"chromium\" for bundled Chromium, per site in browser.json; or remove the channel and set an absolute executablePath instead (executablePath overrides channel). The configured value is not shown. Run maxrouter doctor after fixing it.",
+  INVALID_BROWSER_EXECUTABLE: "The configured browser executablePath is invalid, missing or refused, and no browser was substituted. For a standard Microsoft Edge install remove executablePath and set \"channel\": \"msedge\" instead (\"chrome\" for Google Chrome); otherwise executablePath must be the absolute path to a trusted local browser binary (it overrides channel). The configured value is not shown. Run maxrouter doctor after fixing it.",
+  BROWSER_PROFILE_UNAVAILABLE: "The isolated browser profile could not be opened. Close any other MaxRouter browser window for this site, then try Connect once more. If it still fails, check that your user account can read and write the MaxRouter profile folder and that no other program is locking it; do not delete or share the profile to fix this.",
   BROWSER_LOGIN_REQUIRED: "Sign in manually in the isolated browser window (or paste your own site cookie), then reconnect.",
   BROWSER_MODEL_UNAVAILABLE: "That model is not selectable in the website UI right now; refresh models and pick a listed one.",
   BROWSER_CATALOGUE_UNAVAILABLE: "No selectable models were readable; check the browser window is on the chat page, then refresh models.",
@@ -102,6 +149,8 @@ const GUIDANCE = {
   BROWSER_CHAT_NOT_EMPTY: "The website tab is not on an empty chat; finish or clear it manually, then retry.",
   BROWSER_SITE_ERROR: "The website showed an error; inspect the browser window before sending again.",
   BROWSER_RESPONSE_TIMEOUT: "Completion was not confirmed; inspect the website tab. The turn may have been sent and will not be replayed.",
+  BROWSER_HOST_TURN_TIMEOUT: "The host turn exceeded its total active budget (queue, preparation, repair/chunk sends and generation share one deadline, plus one shared human-challenge pause). If it had already been dispatched it is uncertain and will not be resent; inspect the website tab and send the same turn again to reconcile from evidence. Raise turnTimeoutMs in browser.json if this site legitimately needs longer.",
+  BROWSER_QUEUE_TIMEOUT: "The turn waited in a local queue past its time cap and was removed; nothing was dispatched and it will not start later. Send again when the running turn finishes.",
   BROWSER_AMBIGUOUS_RESPONSE: "More than one answer was visible; inspect the website tab. Nothing was guessed.",
   BROWSER_SESSION_CAPACITY: "Restart the host/plugin to reset the local conversation-scope limit.",
   BROWSER_COMPOSER_MISMATCH: "The website composer altered the prompt; nothing was sent. Shorten the prompt and retry.",
@@ -143,6 +192,10 @@ const GUIDANCE = {
   BROWSER_CHECKPOINT_CAPACITY: "Too many durable checkpoints are stored for this site; finish or explicitly delete one before starting another long task.",
   BROWSER_CHECKPOINT_INVALID: "The checkpoint state was invalid and nothing was dispatched; start a new conversation explicitly.",
   BROWSER_CHECKPOINT_UNSAFE_DIRECTORY: "The checkpoint directory is unsafe (symlink or not a directory); fix local directory permissions. Nothing was dispatched.",
+  ONE_BROWSER_SWITCH_BLOCKED: "The open account window for this site has live work, so the account switch was refused; nothing was closed, resent or substituted. Finish or handle that work, then switch explicitly.",
+  ONE_BROWSER_WINDOW_BUDGET: "The maximum number of site windows is already open and every one is busy; nothing was closed and no work was moved. Finish work in an open site window, then retry.",
+  ONE_BROWSER_WINDOW_CLOSE_FAILED: "A site window could not be closed, so nothing else was opened and no work was moved. Close that window manually, then retry.",
+  ONE_BROWSER_TAB_BUDGET: "This site window (or the open site windows together) already holds the maximum number of tabs, so no new tab was opened and nothing was closed or adopted. Finish or close a tab, then retry.",
   BROWSER_DISCOVERY_WOULD_DISTURB: "Model list was not refreshed because the connected tab holds your conversation and no separate catalogue tab could be opened; finish or close it, then refresh. Nothing was sent, cleared or detached.",
   BROWSER_BOUNDS_EXCEEDED: "The presented history exceeds the bridge bounds and nothing was dispatched. Compact it with an explicit host summary (compaction_summary + compaction_explicit) or start a new conversation; exact continuations are bound-checked on the new tail only.",
   BROWSER_COMPACTION_SUMMARY_REQUIRED: "Compaction needs a host-provided summary; none is invented. Supply compaction_summary with compaction_explicit, or start a new conversation.",
@@ -154,8 +207,89 @@ const GUIDANCE = {
   BROWSER_TOOL_PROSE_ACTION_CLAIM: "The website model claimed an action in prose without a tool call; nothing was executed on that claim.",
   BROWSER_TOOL_MARKER_DRIFT: "The website model's tool marker drifted from the required format; no tool was executed.",
   BROWSER_CONFIG_UNTRUSTED: "The local browser config was refused as untrusted (symlink, another owner, or world-writable) and nothing from it was honored; no path or value is shown. Fix the config file/directory ownership and permissions (remove any symlink), then reconnect or refresh models.",
+  INVALID_BROWSER_ENV_PATH: "A MaxRouter environment directory (config, browser profile or home) is not an absolute path, so nothing was read or honored; relative paths would resolve against the host working directory. Set it to an absolute path locally; the value is not shown.",
+  BROWSER_CONNECTIONS_UNTRUSTED: "The saved connection references were refused as untrusted (symlink, another owner, or world-writable) and no profile was selected from them; no path or value is shown. Fix the connections file/directory ownership and permissions (remove any symlink), then reconnect.",
   BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED: "A host tool schema uses a keyword the bridge cannot prove (see guardEscalations: coded keyword/path only), so the tool call was refused and no local tool was executed. Simplify the tool schema to provable keywords (drop or inline constructs such as $ref/format) and send again; arguments are never reported valid unproven.",
-  BROWSER_AGENT_GUARD_INVALID_INPUT: "The agent guard refused malformed guard state or input and failed closed; no local tool was executed and nothing was guessed. Check the host tool definitions and tool-call history, or start a new conversation explicitly."
+  BROWSER_AGENT_GUARD_INVALID_INPUT: "The agent guard refused malformed guard state or input and failed closed; no local tool was executed and nothing was guessed. Check the host tool definitions and tool-call history, or start a new conversation explicitly.",
+  BROWSER_ACCOUNT_NOT_FOUND: "No such account on this site; pick a stable account ID from the accounts list in status. No account was substituted.",
+  BROWSER_ACCOUNT_DISABLED: "This account is disabled; enable it to use its models again (its sign-in is kept), or select another account explicitly. Nothing was dispatched.",
+  BROWSER_ACCOUNT_NOT_CONNECTED: "This account is not connected yet; connect it explicitly (Connect website, or Paste own-site cookies through the masked prompt), then refresh models. Other accounts are not affected.",
+  BROWSER_ACCOUNT_IDENTITY_REQUIRED: "Select the account-scoped ui3 model ID listed for this account; unscoped ui2 ids are migration data only and cannot select a model across accounts.",
+  BROWSER_ACCOUNT_PROFILE_NOT_FRESH: "This account already has a browser profile, so cookies cannot be imported into it (that would merge two sessions). Sign in via Connect website in that account's window instead.",
+  BROWSER_ACCOUNT_MODEL_MISMATCH: "This model identity belongs to a different account; it was not rerouted and the same-named model on this account was not substituted. Refresh models on the selected account and pick its listed ID.",
+}
+// Site-specific guidance: the bug monitor and the legitimate next
+// steps belong to THIS site, never Arena's. Alternatives are only
+// the legitimate routes that site actually offers (guest where a
+// guest chat was observed, manual Google only where offered or
+// visibly rendered, own-site cookie entry as observation step 1,
+// inspector/Observe) — never bypass, account creation, trial,
+// terms/payment acceptance, session rotation or resend. A signed-in
+// session in another browser/cloud never transfers into the
+// isolated profile and is never copied here.
+const MAPPING_ALTERNATIVES = {
+  g4f: "Legitimate next steps for G4F Chat: open the guest setup in the isolated browser and use Observe, or paste your own-site cookie as step 1 so the page can be observed; no Google route exists in the reviewed guest UI (signed-in surface unobserved). Chat and selectable models stay disabled until a reviewed map exists.",
+  askai: "Legitimate next steps for AskAI.free: sign in manually in the isolated browser, including Continue with Google only if the website offers it there, or paste your own-site cookie as step 1, then use Observe; the guest landing page is not a chat. Chat and selectable models stay disabled until a reviewed map exists.",
+  "t3-chat": "Legitimate next steps for T3 Chat: open the guest setup in the isolated browser and use Observe, or paste your own-site cookie as step 1; Google was not observed on the guest landing/after-send page (sign-in surface unobserved), so use it only if visibly rendered in the isolated browser. Chat and selectable models stay disabled until a reviewed map exists.",
+  infinall: "Legitimate next steps for Infinall: sign in manually in the isolated browser or paste your own-site cookie as step 1, then use Observe; use Google only if a visibly rendered button appears there (a GSI iframe or text alone is not a clickable route). Chat and selectable models stay disabled until a reviewed map exists.",
+  arena: "Legitimate next steps for Arena: signed-in mapping on the owner machine per docs/ARENA-RUNBOOK.md; chat and selectable models stay disabled until a reviewed map exists.",
+  deepseek: "Legitimate next steps for DeepSeek Chat: sign in manually in the isolated browser (email/phone flow, or Log in with Google / Login with Apple only if visibly offered there; solve any website check and enter any verification code yourself), or paste your own-site cookie, then confirm to list the DeepThink/Search modes per docs/DEEPSEEK-CHAT.md; there is no guest chat and signed-out listing fails closed with zero modes. DeepSeek Terms bar robot/automatic capture-copying and account sharing, free chat has an unpublished daily quota (never unlimited), and data is stored/processed in China — continuing is explicit opt-in at your own account risk."
+}
+export function siteGuidance(code, siteId, error = null) {
+  // Local-network classes carry fixed guidance from network-errors;
+  // strip the code prefix like every other GUIDANCE entry.
+  const network = networkFailureMessage(code)
+  if (network) return network.slice(code.length + 2)
+  let label = "this site"
+  try { label = siteById(siteId).label } catch { /* generic guidance */ }
+  if (code === "BROWSER_CAPTCHA_REQUIRED"
+    && error?.challengeKind === "invisible-token")
+    return `${label} is waiting on an invisible hCaptcha token: there is no checkbox or widget to solve. Let it run normally in the visible isolated browser; if the hCaptcha alert recurs, stop and report it. It is never solved, bypassed or resent around, and nothing was dispatched by this guidance.`
+  if (code === "BROWSER_SITE_ERROR" && error?.httpStatus === 418)
+    return `${label} refused the submitted chat request (HTTP 418) and no answer landed; the turn was not resent and will not be replayed. A common cause is bundled Chromium instead of Google Chrome/Microsoft Edge: run maxrouter doctor and check the effective browser class/channel for ${label}; if it says bundled Chromium, install Google Chrome or set "channel": "chrome" (or "msedge") in browser.json, reconnect explicitly, then send a new deliberate message. Do not rotate the session/profile or resend the refused turn.`
+  if (code === "BROWSER_SITE_ERROR"
+    && error?.diagnosis === "site-http-refusal") {
+    const status = Number.isInteger(error?.httpStatus)
+      ? error.httpStatus : null
+    const cause = status === 429
+      ? "That is a rate limit: wait before sending a new deliberate message; do not retry in a loop."
+      : status === 403
+        ? "That is an access refusal: check the signed-in session in the isolated browser manually; do not rotate profiles to evade it."
+        : status !== null && status >= 500
+          ? "That is a site/server error: wait and send a new deliberate message later."
+          : "Check the site in the isolated browser manually before a new deliberate message."
+    return `${label} refused the submitted chat request${status ? ` (HTTP ${status})` : ""} and no answer landed; the turn was not resent and will not be replayed. ${cause}`
+  }
+  if (code === "BROWSER_MAPPING_REQUIRED" && MAPPING_ALTERNATIVES[siteId])
+    return `This site's chat map is not reviewed yet for ${label}; browser setup observation and cookie sign-in can establish the session for mapping, but chat stays disabled until the map exists. ${MAPPING_ALTERNATIVES[siteId]} The stage was recorded in the local bug monitor (maxrouter-bugs.jsonl for ${label}).`
+  const base = GUIDANCE[code]
+  if (!base) return null
+  return base.replace("(maxrouter-bugs.jsonl for this site)",
+    `(maxrouter-bugs.jsonl for ${label})`)
+}
+// Sanitized precise-refusal forwarding: only the closed metadata a
+// proven submitted site refusal carries (HTTP status, diagnosis enum,
+// quota kind) plus truthful dispatch state crosses to a host face.
+// Anything malformed is dropped, never partially echoed.
+export function sanitizedRefusalState(error) {
+  const code = String(error?.message || "").split(":", 1)[0]
+  if (code !== "BROWSER_SITE_ERROR" || error?.notDispatched) return null
+  const httpStatus = Number.isInteger(error?.httpStatus)
+    && error.httpStatus >= 400 && error.httpStatus <= 599
+    ? error.httpStatus : null
+  const diagnosis = error?.diagnosis === "site-http-refusal"
+    ? error.diagnosis : null
+  const quotaGate = ["guest", "limit"].includes(error?.quotaGate)
+    ? error.quotaGate : null
+  if (httpStatus === null && !diagnosis && !quotaGate
+    && error?.guestQuotaGate !== true) return null
+  return {
+    ...(httpStatus !== null ? { httpStatus } : {}),
+    ...(diagnosis ? { diagnosis } : {}),
+    ...(quotaGate ? { quotaGate } : {}),
+    dispatchAttempted: error?.dispatchAttempted === true,
+    automaticRetry: false
+  }
 }
 export function safeFailure(error) {
   // A challenge waiting for the human is the precise state even when
@@ -284,7 +418,22 @@ const ARENA_ROUTING_CODES = new Set([
   "ARENA_ROUTING_HINT_CONFLICT", "INVALID_ARENA_ROUTING_HINT",
   "INVALID_ARENA_SECTION", "BROWSER_CAPTCHA_REQUIRED",
   "ARENA_LABEL_CATALOGUE_REQUIRED", "ARENA_LABEL_NOT_IN_SECTION",
-  "ARENA_LABEL_SECTION_AMBIGUOUS", "ARENA_SECTION_NOT_AGENT_CANDIDATE"
+  "ARENA_LABEL_SECTION_AMBIGUOUS", "ARENA_SECTION_NOT_AGENT_CANDIDATE",
+  "BROWSER_ARENA_SECTION_UNMAPPED", "BROWSER_ARENA_WRONG_SECTION",
+  "BROWSER_ARENA_SECTION_DRIFT", "BROWSER_ARENA_SECTION_AMBIGUOUS",
+  "BROWSER_ARENA_SECTION_LOCKED", "BROWSER_ARENA_IDENTITY_DRIFT",
+  "BROWSER_ARENA_IDENTITY_UNPROVEN", "BROWSER_ARENA_SWITCH_UNCERTAIN",
+  "BROWSER_ARENA_SWITCH_NOT_BETWEEN_TURNS",
+  "BROWSER_ARENA_SWITCH_UNCERTAIN_TURN", "BROWSER_ARENA_SWITCH_CONFLICT",
+  "BROWSER_MAPPING_REQUIRED", "BROWSER_ARENA_TERMS_REQUIRED",
+  "BROWSER_ARENA_COMPOSER_SIDE_BY_SIDE",
+  "BROWSER_ARENA_SNAPSHOT_REAUTHORIZATION_REQUIRED",
+  "BROWSER_ARENA_OBSERVATION_INVALID",
+  "ARENA_TERMS_HUMAN_CHOICE_REQUIRED", "ARENA_GENERATING_UNPROVEN",
+  "ARENA_COMPLETION_UNPROVEN", "BROWSER_TURN_UNCERTAIN",
+  "BROWSER_CONVERSATION_BUSY", "BROWSER_AMBIGUOUS_RESPONSE",
+  "BROWSER_SITE_ERROR", "BROWSER_LOGIN_REQUIRED",
+  "BROWSER_RATE_LIMITED", "BROWSER_ACCESS_DENIED"
 ])
 export function sanitizedArenaRouting(source) {
   const raw = source?.arenaRouting
@@ -303,11 +452,78 @@ export function sanitizedArenaRouting(source) {
     ? raw.announcement : null
   if (raw.announcement !== null && raw.announcement !== undefined
     && !announcement) return null
+  // Section-switch outcome: only the coded state, bounded section
+  // ids and booleans cross; identity scope keys and labels never do.
+  // A malformed sectionSwitch drops the whole routing record.
+  let sectionSwitch
+  if (raw.sectionSwitch !== undefined && raw.sectionSwitch !== null) {
+    const sw = raw.sectionSwitch
+    const states = ["not-required", "switched", "already-there", "refused"]
+    const sectionOrNull = (value) => value === null || value === undefined
+      || ARENA_ROUTING_SECTIONS.has(value)
+    if (!sw || typeof sw !== "object" || Array.isArray(sw)
+      || !states.includes(sw.state)
+      || !sectionOrNull(sw.from) || !sectionOrNull(sw.to)
+      || typeof sw.announced !== "boolean"
+      || typeof sw.fixture !== "boolean"
+      || (sw.guardVerified !== undefined
+        && typeof sw.guardVerified !== "boolean")
+      || (sw.state === "switched" && !announcement)
+      || (sw.fixture && raw.dispatchAllowed)) return null
+    sectionSwitch = { state: sw.state, from: sw.from ?? null,
+      to: sw.to ?? null, announced: sw.announced, fixture: sw.fixture,
+      ...(sw.guardVerified !== undefined
+        ? { guardVerified: sw.guardVerified } : {}) }
+  }
+  // Lifecycle summary: closed enums/counts only. A malformed or
+  // forged lifecycle (unknown state/code/phase, a resend or
+  // dispatch claim) drops the whole routing record.
+  let lifecycle
+  if (raw.lifecycle !== undefined && raw.lifecycle !== null) {
+    const lc = raw.lifecycle
+    const states = ["empty", "terms-gate", "generating",
+      "generating-unproven", "answer-landed-unstable", "done",
+      "error", "challenge", "login", "ambiguous"]
+    const codes = [null, "ARENA_TERMS_HUMAN_CHOICE_REQUIRED",
+      "ARENA_GENERATING_UNPROVEN", "ARENA_COMPLETION_UNPROVEN",
+      "BROWSER_SITE_ERROR", "BROWSER_CAPTCHA_REQUIRED",
+      "BROWSER_LOGIN_REQUIRED", "BROWSER_AMBIGUOUS_RESPONSE"]
+    const checkpointPhases = ["ready", "paused-terms",
+      "dispatched-uncertain", "completed", "failed-resumable",
+      "paused-challenge", "paused-login"]
+    const bugPhases = ["turn-prepare", "terms-gate-seen", "busy-seen",
+      "answer-landed", "completion", "follow-up-ready", "turn-error",
+      "challenge-seen", "checkpoint-resume"]
+    const resumeActions = ["none", "reconcile-only",
+      "wait-for-human-choice", "read-landed-answer",
+      "dispatch-once-after-human-choice"]
+    const driverActions = ["none", "wait", "read-answer"]
+    if (!lc || typeof lc !== "object" || Array.isArray(lc)
+      || !states.includes(lc.state)
+      || !codes.includes(lc.code ?? null)
+      || !checkpointPhases.includes(lc.checkpointPhase)
+      || !bugPhases.includes(lc.bugPhase)
+      || !resumeActions.includes(lc.resumeAction)
+      || !driverActions.includes(lc.driverAction)
+      || typeof lc.humanChoiceRequired !== "boolean"
+      || lc.resendAllowed !== false
+      || (lc.dispatchAllowed !== undefined && lc.dispatchAllowed !== false)
+      || (lc.state === "terms-gate"
+        && (lc.code !== "ARENA_TERMS_HUMAN_CHOICE_REQUIRED"
+          || lc.humanChoiceRequired !== true))
+      || (raw.dispatchAllowed && lc.state !== "empty")) return null
+    lifecycle = { state: lc.state, code: lc.code ?? null,
+      checkpointPhase: lc.checkpointPhase, bugPhase: lc.bugPhase,
+      resumeAction: lc.resumeAction, driverAction: lc.driverAction,
+      humanChoiceRequired: lc.humanChoiceRequired, resendAllowed: false }
+  }
   return { arenaRouting: {
     action: raw.action, code: raw.code ?? null,
     targetSection: raw.targetSection ?? null,
     dispatchAllowed: raw.dispatchAllowed, substitution: raw.substitution,
-    announcement
+    announcement,
+    ...(sectionSwitch ? { sectionSwitch } : {}),
+    ...(lifecycle ? { lifecycle } : {})
   } }
 }
 // Tested flags are forwarded only in the exact model-tests shape;
@@ -352,6 +568,21 @@ export function testedFlagsOf(model, now = Date.now()) {
   return Object.fromEntries([...TESTED_FLAG_KEYS.map((key) => [key, raw[key]]),
     ...(raw.failed === true ? [["failed", true]] : [])])
 }
+// Cap tested flags below the tool tier for an identity that may not
+// carry a tool claim (Arena non-candidate section / router label):
+// L4/L5 evidence there is inconsistent with the routing candidate
+// gate, so hosts see at most the contiguous L3 it would imply and
+// never a tool/coding claim. Eligible identities pass through.
+export function capToolClaimFlags(tested, eligible) {
+  if (eligible || !tested || tested.level <= 3) return tested
+  const level = 3
+  return {
+    level, listed: true, selectable: true, answers: true, continues: true,
+    toolMarker: false, codingLoop: false, toolCallClaim: false,
+    codingAgentClaim: false, repairAssisted: false,
+    expiresAt: tested.expiresAt
+  }
+}
 // Host projection of one live catalogue row. Identity scope
 // (site/mode/modality/provider/value), the pre-v2 legacyId and tested
 // flags ride along so OpenCode/DSH can advertise the scoped ui2- id,
@@ -360,13 +591,20 @@ export function testedFlagsOf(model, now = Date.now()) {
 // (or whose legacyId does not match its value) is dropped, never
 // advertised under a guessed identity. The catalogue name is never
 // mutated here; capability suffixes are projection-time only.
-export function modelRecords(models, siteId = null, now = Date.now(), toolOptIns = []) {
+//
+// With an accountId binding (lane B1) the advertised id is the
+// account-scoped ui3 identity and the ui2 base rides as baseModelId
+// (migration/diagnostic only); a row without a verifiable scope is
+// dropped rather than advertised unscoped on an account surface.
+export function modelRecords(models, siteId = null, now = Date.now(), toolOptIns = [], accountId = null) {
   const records = {}
+  const recordFingerprints = new Map()
+  const poisonedIds = new Set()
   for (const model of models.values()) {
     if (!model || typeof model.id !== "string" || typeof model.name !== "string") continue
     const rawScope = model.identity ?? model.scope ?? null
     const value = rawScope?.value ?? model.value
-    let identity = null, id = model.id
+    let identity = null, id = model.id, baseModelId = null, scopedKind = null
     if (rawScope || value !== undefined) {
       try {
         const scoped = createModelIdentity({
@@ -374,6 +612,7 @@ export function modelRecords(models, siteId = null, now = Date.now(), toolOptIns
           modality: rawScope?.modality, provider: rawScope?.provider,
           value, name: model.fullName ?? model.name, kind: model.kind
         })
+        scopedKind = scoped.kind
         identity = {
           site: scoped.site, mode: scoped.mode, modality: scoped.modality,
           provider: scoped.provider, value: scoped.value
@@ -382,12 +621,30 @@ export function modelRecords(models, siteId = null, now = Date.now(), toolOptIns
         if (classifyModelId(model.id) === "legacy-v1"
           && !matchesLegacyModelId(model.id, scoped.value)) continue
         id = scoped.id
+        if (accountId) {
+          const accountIdentity = createAccountModelIdentity({
+            accountSlot: accountId, site: scoped.site, mode: scoped.mode,
+            modality: scoped.modality, provider: scoped.provider,
+            value: scoped.value, name: model.fullName ?? model.name,
+            kind: model.kind
+          })
+          baseModelId = accountIdentity.baseModelId
+          id = accountIdentity.id
+          identity = { ...identity, accountId }
+        }
       } catch { continue }
     }
+    if (accountId && !baseModelId) continue
     const legacyId = identity ? legacyModelId(identity.value)
       : typeof model.legacyId === "string" ? model.legacyId : null
     if (legacyId && identity && !matchesLegacyModelId(legacyId, identity.value)) continue
-    const tested = testedFlagsOf(model, now)
+    // Arena tool claims need a named Chat+Text/Code identity; a
+    // scopeless Arena row cannot prove its section either.
+    const toolEligible = siteId !== "arena" && identity?.site !== "arena"
+      ? true
+      : identity !== null && arenaToolClaimEligible(
+          { ...identity, kind: scopedKind ?? model.kind })
+    const tested = capToolClaimFlags(testedFlagsOf(model, now), toolEligible)
     // Owner tool opt-in (WAVE8B-1, model-tests.mjs): tool_call is
     // true on exactly two bases — a validated, unexpired L4+
     // tool-marker proof, or a live owner opt-in for this exact
@@ -399,20 +656,35 @@ export function modelRecords(models, siteId = null, now = Date.now(), toolOptIns
     // boolean (OpenCode capabilities.tools) offer no tools — the
     // model chats but cannot read/build — while the harness/MCP
     // chat tools parameter can still attempt the bridge explicitly.
-    const optIn = tested.toolCallClaim === true || tested.failed === true
+    const optIn = !toolEligible || tested.toolCallClaim === true
+        || tested.failed === true
       ? null : activeToolOptIn(toolOptIns, id, now)
-    records[id] = {
+    const kind = model.kind ?? scopedKind
+    const record = {
       id, name: model.name,
       tool_call: tested.toolCallClaim === true || optIn !== null,
       ...(optIn ? { toolOptIn: { ...optIn } } : {}),
+      ...(baseModelId ? { baseModelId } : {}),
       attachment: false,
       // Unknown website limits are not represented as verified provider limits.
       modalities: { input: ["text"], output: ["text"] },
       ...(identity ? { identity } : {}),
       ...(legacyId ? { legacyId } : {}),
-      ...(model.kind ? { kind: model.kind, orchestratorChosen: model.orchestratorChosen === true } : {}),
+      ...(kind ? { kind, orchestratorChosen: kind === "router" || model.orchestratorChosen === true } : {}),
       tested, modelTestFlags: tested
     }
+    // One identity, two conflicting rows (label drift merged into one
+    // listing): last-wins would advertise whichever row came second.
+    // Exact duplicates dedupe; conflicting duplicates drop the id.
+    if (poisonedIds.has(id)) continue
+    const fingerprint = JSON.stringify(record)
+    if (recordFingerprints.has(id) && recordFingerprints.get(id) !== fingerprint) {
+      delete records[id]
+      poisonedIds.add(id)
+      continue
+    }
+    recordFingerprints.set(id, fingerprint)
+    records[id] = record
   }
   return records
 }
@@ -421,12 +693,13 @@ export function modelRecords(models, siteId = null, now = Date.now(), toolOptIns
 // refused with no browser launch at all. Row-level detail only (row
 // index + rule), never a cookie name, domain value, or value — the same
 // detail the helper page reports.
-function cookiePastePromptError(value, site) {
+export function cookiePastePromptError(value, site) {
   try { parseSiteCookies(value, site); return null }
   catch (error) {
     const rowDetail = typeof error?.rowIndex === "number" && typeof error?.rule === "string"
       ? ` Cookie row ${error.rowIndex + 1}: ${error.rule}. No cookie name or value is shown.`
       : ""
+    if (error?.rule === "empty-paste") return "The cookie paste is empty. Paste your own selected-site cookie as name=value, or paste its JSON export. Nothing was opened or applied, and Google was not reached."
     if (error?.message === "COOKIE_IMPORT_NAME_REQUIRED") return "The pasted value has no cookie name. Copy the selected site's cookie name too and use name=value, or paste its JSON export. Cookie names are not guessed for this site."
     if (error?.message === "COOKIE_IMPORT_GOOGLE_NOT_ALLOWED") return `Google cookies are never accepted.${rowDetail}`
     if (error?.message === "COOKIE_IMPORT_WRONG_SITE") return `Cookies must belong to this site.${rowDetail}`
@@ -435,7 +708,13 @@ function cookiePastePromptError(value, site) {
   }
 }
 export function responseFor(text, model, stream, conversationId, toolCall = null, extra = null) {
-  const headers = conversationId ? { [CONVERSATION_HEADER]: conversationId, "cache-control": "no-store" } : { "cache-control": "no-store" }
+  // Buffered honesty: the website boundary emits no token stream;
+  // a streamed response is one compatibility chunk after the proven
+  // final answer, never partial text. Say so on every response.
+  const headers = { ...(conversationId ? { [CONVERSATION_HEADER]: conversationId } : {}),
+    "cache-control": "no-store",
+    "x-maxrouter-streaming": "buffered",
+    "x-maxrouter-native-streaming": "false" }
   const conversation = conversationId ? { conversation_id: conversationId } : {}
   // Hash/count-only compaction record so the host can adopt the
   // compacted history explicitly; never summary text or transcripts.
@@ -461,13 +740,62 @@ export function responseFor(text, model, stream, conversationId, toolCall = null
     headers: { ...headers, "content-type": "text/event-stream" }
   })
 }
-export function defineBrowserProvider(siteId) {
+// One host provider entry. Without an account binding this is the
+// legacy per-site entry (provider id = site id, ui2 model ids).
+// With a binding {accountId, label, slot, active, profileId} it is
+// that account's entry (docs/ACCOUNTS.md): slot 1 keeps the
+// maxrouter-<site> route, later accounts are
+// maxrouter-<site>--<accountId>, the display name names the label,
+// only a credential for THIS account's isolated profile serves the
+// entry, and models/chat select by ui3 identity. Both authorize
+// methods connect THIS account: the runtime flow is bound to the
+// account's registered isolated profile (no fresh unregistered
+// profile, no copying from another account), and the minted
+// credential names the account so another account's credential
+// never serves this entry.
+export function defineBrowserProvider(siteId, accountBinding = null) {
   const site = siteById(siteId)
+  let binding = null
+  if (accountBinding !== null) {
+    const { accountId, label, slot, active, profileId } = accountBinding ?? {}
+    if (!validProfileId(accountId)
+      || !Number.isInteger(slot) || slot < 1 || slot > 5
+      || !validProfileId(profileId))
+      throw new Error("BROWSER_ACCOUNT_INVALID: account binding needs a stable account ID, slot 1-5 and its isolated profile reference")
+    let safeLabel
+    try { safeLabel = normalizeAccountLabel(label) }
+    catch { safeLabel = `Account ${slot}` }
+    binding = Object.freeze({
+      accountId, label: safeLabel, slot, active: active === true, profileId,
+      route: slot === 1 ? `maxrouter-${siteId}` : `maxrouter-${siteId}--${accountId}`,
+      displayName: `MaxRouter · ${site.label} · ${safeLabel}`
+    })
+  }
+  // Host provider id: DeepSeek Chat must not collide with hosts'
+  // built-in DeepSeek API vendor ("deepseek"), whose catalogue
+  // models would otherwise merge into this browser provider's list
+  // (observed live in Magpie: 2 API models shown signed-out).
+  const providerId = binding?.route
+    ?? (siteId === "deepseek" ? "deepseek-chat" : siteId)
+  const boundProfileOf = (auth) => {
+    if (!binding) return profileOf(auth, siteId)
+    // The credential must name this account (bound form) or be the
+    // legacy migrated form for exactly this account's profile.
+    const profile = profileOf(auth, siteId, binding.accountId)
+    return profile === binding.profileId ? profile : null
+  }
+  const boundTarget = binding
+    ? { accountId: binding.accountId, profileId: binding.profileId } : null
   return async function plugin(_input, options = {}) {
     const resolvedOptions = optionsForSite(siteId, options)
     const runtime = new BrowserRuntime(siteId, resolvedOptions)
-    let mappingRequired = false
-    try { requireChatMapping(runtime.selectors) } catch { mappingRequired = true }
+    // Mapping-required includes Arena with a custom selector map but
+    // no explicit catalogueScope (scope is wired through
+    // config/options into the runtime). Candidate Arena (no custom
+    // map) is not mapping-required: it connects only when structural
+    // discovery validates uniquely on the signed-in page, and fails
+    // closed with zero dispatch otherwise (runtime.mappingRequired).
+    const mappingRequired = runtime.mappingRequired()
     const refreshActions = [
       { id: "refresh-models", label: "Refresh models from connected session" },
       { id: "list-conversations", label: "List managed conversation IDs" },
@@ -478,13 +806,16 @@ export function defineBrowserProvider(siteId) {
       dispose: () => runtime.dispose(),
       async "chat.headers"(input, output) {
         const provider = input?.model?.providerID ?? input?.provider?.id
-        if (provider !== siteId || !output?.headers) return
+        if (!output?.headers) return
         // Fail closed: stale or spoofed scope headers (either the
         // x-maxrouter-* or legacy x-multiverse-* spelling, any casing)
-        // never survive this provider's hook, and an invalid agent
-        // identity never degrades into the shared unscoped namespace.
-        // Only the x-maxrouter-* spelling is emitted below.
+        // never survive this provider's hook — including on a foreign
+        // provider's request, where our conversation/agent scope must
+        // not leak — and an invalid agent identity never degrades
+        // into the shared unscoped namespace. Only the
+        // x-maxrouter-* spelling is emitted below.
         stripScopeHeaders(output.headers)
+        if (provider !== providerId) return
         const agent = input.agent
         const agentInvalid = agent !== undefined && agent !== null && agent !== ""
           && (typeof agent !== "string" || !agent.trim() || agent.length > 256)
@@ -508,20 +839,28 @@ export function defineBrowserProvider(siteId) {
       },
       async config(config) {
         config.provider ||= {}
-        config.provider[siteId] = {
-          name: site.label, npm: "@ai-sdk/openai-compatible", api: DUMMY_BASE,
+        config.provider[providerId] = {
+          name: binding?.displayName ?? site.label, npm: "@ai-sdk/openai-compatible", api: DUMMY_BASE,
           options: { baseURL: DUMMY_BASE, apiKey: "local-browser-only", maxRetries: 0 }, models: {}
         }
       },
       auth: {
         actions: refreshActions,
         async action(name, getAuth, payload = {}) {
-          const profile = profileOf(await getAuth?.(), siteId)
+          const profile = boundProfileOf(await getAuth?.())
           if (name === "discovery-status")
             return { ok: true, lastDiscoveryError: runtime.lastDiscoveryError(),
               message: runtime.lastDiscoveryError()
                 ? `Last model discovery failed: ${runtime.lastDiscoveryError().code}; no automatic retry was sent`
                 : "No model discovery error recorded" }
+          // No selectable models on any host while the chat map is
+          // missing: refresh refuses precisely before login/discovery,
+          // never a stale or catalogue-only list.
+          if (name === "refresh-models" && mappingRequired) {
+            runtime.noteDiscoveryError?.("BROWSER_MAPPING_REQUIRED")
+            return { ok: false, message: "BROWSER_MAPPING_REQUIRED",
+              lastDiscoveryError: runtime.lastDiscoveryError() }
+          }
           if (!profile) {
             runtime.noteDiscoveryError?.("BROWSER_LOGIN_REQUIRED")
             return { ok: false, message: "BROWSER_LOGIN_REQUIRED",
@@ -534,22 +873,25 @@ export function defineBrowserProvider(siteId) {
               return { ok: await runtime.closeConversation(profile, payload.conversationId, payload.agent || ""), message: runtime.reuseConnectedTab ? "Local conversation closed; the connected website tab stays open. Website history is not deleted" : "Only the local tab is closed; website history is not deleted" }
             }
             if (name !== "refresh-models") return { ok: false, message: "Unknown browser action" }
-            return { ok: true, models: modelRecords(await runtime.models(profile), siteId, Date.now(), resolvedOptions.toolOptIns ?? []),
+            return { ok: true, models: modelRecords(await runtime.models(profile, undefined, { forceRefresh: true }), siteId, Date.now(), resolvedOptions.toolOptIns ?? [], binding?.accountId ?? null),
               lastDiscoveryError: null, message: "Live browser model list refreshed" }
           } catch (error) {
             return { ok: false, message: safeFailure(error),
               lastDiscoveryError: runtime.lastDiscoveryError() }
           }
         },
-        provider: siteId,
+        provider: providerId,
         // 'oauth' is the HOST's asynchronous browser-flow type, not a claim
         // that the website gives this plugin a Google OAuth client.
         methods: [{
           type: "oauth",
-          label: `${mappingRequired ? "Open website setup (chat map missing)" : "Connect website"} · ${(site.id === "duckai" || site.id === "gemma") ? "Guest (no registration)" : "isolated browser"}`,
-          authorize: () => runtime.authorize("browser")
+          label: `${mappingRequired ? "Open website setup (chat map missing)" : runtime.arenaCandidate ? "Connect website (candidate driver, live proof pending)" : "Connect website"} · ${(site.id === "duckai" || site.id === "gemma") ? "Guest (no registration)" : "isolated browser"}${binding ? ` · ${binding.label}` : ""}`,
+          // Manual sign-in (including the website's own Google
+          // button where offered) happens in this account's
+          // isolated profile; nothing is automated or substituted.
+          authorize: () => runtime.authorize("browser", undefined, boundTarget)
         }, {
-          type: "oauth", label: `Paste own site cookies · empty local field${mappingRequired ? " · session first, chat map pending" : ""}`,
+          type: "oauth", label: `Paste own site cookies · empty local field${mappingRequired ? " · session first, chat map pending" : runtime.arenaCandidate ? " · candidate driver, live proof pending" : ""}${binding ? ` · ${binding.label}` : ""}`,
           // Inline paste (owner rule): a prompting host asks this
           // method's prompts one at a time and passes the answers to
           // authorize(); Magpie passes inputs only when prompts are
@@ -572,7 +914,7 @@ export function defineBrowserProvider(siteId) {
             placeholder: site.id === "infinall" ? "refresh_token=... (or its value alone)" : "session=...",
             validate: (value) => cookiePastePromptError(value, site)
           }],
-          authorize: (inputs) => runtime.authorize("cookie-paste", typeof inputs === "string" ? inputs : inputs?.cookies)
+          authorize: (inputs) => runtime.authorize("cookie-paste", typeof inputs === "string" ? inputs : inputs?.cookies, boundTarget)
         }],
         async loader(getAuth) {
           return {
@@ -587,7 +929,13 @@ export function defineBrowserProvider(siteId) {
               }
               try {
                 const liveAuth = await getAuth()
-                const profile = profileOf(liveAuth, siteId)
+                const profile = boundProfileOf(liveAuth)
+                // Mapping-required precedes login-required: signing
+                // in cannot repair a missing map/scope. A credential
+                // naming another account stays a login/identity
+                // failure first.
+                if (mappingRequired && !(binding && liveAuth?.access && !profile))
+                  throw new Error("BROWSER_MAPPING_REQUIRED")
                 if (!profile) throw new Error("BROWSER_LOGIN_REQUIRED")
                 const signal = init.signal ?? request?.signal
                 const raw = await readBridgeBody(request, init.body, signal)
@@ -596,7 +944,37 @@ export function defineBrowserProvider(siteId) {
                 if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("INVALID_MESSAGES")
                 const headers = new Headers(init.headers ?? request?.headers)
                 const scope = conversationScope(headers, body)
-                const result = await runtime.chatTurn(profile, body, signal, scope)
+                // Account-bound entry: verify the ui3 selection
+                // against this account's catalogue and translate to
+                // the runtime's ui2 base; the response still names
+                // the presented ui3 identity.
+                let dispatchBody = body
+                if (binding) {
+                  if (!parseAccountModelId(body.model))
+                    throw new Error("BROWSER_ACCOUNT_IDENTITY_REQUIRED: select the account-scoped ui3 model ID listed for this account")
+                  const findBase = (rows) => {
+                    for (const row of rows?.values() ?? []) {
+                      const scopeRow = row?.identity ?? row?.scope ?? null
+                      const value = scopeRow?.value ?? row?.value
+                      if (value === undefined) continue
+                      try {
+                        const identity = createAccountModelIdentity({
+                          accountSlot: binding.accountId,
+                          site: scopeRow?.site ?? siteId, mode: scopeRow?.mode,
+                          modality: scopeRow?.modality, provider: scopeRow?.provider,
+                          value, name: row.fullName ?? row.name, kind: row.kind
+                        })
+                        if (identity.id === body.model) return identity.baseModelId
+                      } catch {}
+                    }
+                    return null
+                  }
+                  const base = findBase(runtime.cachedCatalogue?.(profile))
+                    ?? findBase(await runtime.models(profile, signal))
+                  if (!base) throw new Error("BROWSER_MODEL_UNAVAILABLE")
+                  dispatchBody = { ...body, model: base }
+                }
+                const result = await runtime.chatTurn(profile, dispatchBody, signal, scope)
                 return responseFor(result.text, body.model, body.stream === true, result.conversationId, result.toolCall, result)
               } catch (error) {
                 const code = safeFailure(error)
@@ -612,7 +990,7 @@ export function defineBrowserProvider(siteId) {
                   && /^(?:(?:composer|send|new-chat|model-trigger)=\d+ ?)+$|^(?:(?:composer|send|new-chat|model-trigger)=\d+ )*viewport=\d+x\d+$/.test(error.layoutDetail)
                   ? error.layoutDetail : null
                 const snifferDetail = typeof error?.snifferDetail === "string"
-                  && /^(?:ans=\d+ )?(?:busy=\d+ )?(?:err=\d+ )?(?:btns=[A-Za-z0-9_.\-|]{1,140})?$/.test(error.snifferDetail)
+                  && /^(?:ans=\d+ )?(?:busy=\d+ )?(?:err=\d+ )?(?:btns=[A-Za-z0-9_.\-|]{1,140} )?(?:fp=[0-9a-f]{8})?$/.test(error.snifferDetail)
                   && error.snifferDetail.length <= 160
                   ? error.snifferDetail : null
                 const stateDetail = typeof error?.stateDetail === "string"
@@ -631,13 +1009,24 @@ export function defineBrowserProvider(siteId) {
                 const resumable = error?.resumable === true
                 const guard = sanitizedGuardState(error)
                 const arena = sanitizedArenaRouting(error)
+                const refusal = sanitizedRefusalState(error)
                 return Response.json({ error: {
                   code,
-                  message: `${code}${detail ? `: ${detail}` : ""}. Check the browser window and selector mapping; no automatic retry was sent.${GUIDANCE[code] ? ` ${GUIDANCE[code]}` : ""}`,
+                  message: `${code}${detail ? `: ${detail}` : ""}. Check the browser window and selector mapping; no automatic retry was sent.${siteGuidance(code, siteId, error) ? ` ${siteGuidance(code, siteId, error)}` : ""}`,
                   type: "browser_bridge_error",
                   ...(checkpointId ? { checkpoint_id: checkpointId } : {}),
                   ...(resumable ? { resumable: true } : {}),
                   ...(error?.challengeWaiting ? { challenge_waiting: true } : {}),
+                  ...(refusal ? {
+                    ...(refusal.httpStatus !== undefined
+                      ? { http_status: refusal.httpStatus } : {}),
+                    ...(refusal.diagnosis
+                      ? { diagnosis: refusal.diagnosis } : {}),
+                    ...(refusal.quotaGate
+                      ? { quota_gate: refusal.quotaGate } : {}),
+                    dispatch_attempted: refusal.dispatchAttempted,
+                    automatic_retry: false
+                  } : {}),
                   ...(guard ? { guardDecision: guard.guardDecision,
                     guardEscalations: guard.guardEscalations } : {}),
                   ...(arena ? { arenaRouting: arena.arenaRouting } : {})
@@ -648,7 +1037,7 @@ export function defineBrowserProvider(siteId) {
                   // Paused/conflict/switch/checkpoint states are 409:
                   // the request conflicts with durable task state and
                   // resumes after the owner action, not a server fault.
-                  status: code === "BROWSER_LOGIN_REQUIRED" || code === "BROWSER_SESSION_EXPIRED" ? 502 : code === "BROWSER_CANCELLED" ? 499 : code === "INVALID_MESSAGES" || code === "BROWSER_TEXT_ONLY" || code.startsWith("BROWSER_TOOL_") || code === "BROWSER_UNSUPPORTED_PARAMETER" || code === "BROWSER_INVALID_CONVERSATION" || code === "BROWSER_BOUNDS_EXCEEDED" || code.startsWith("BROWSER_COMPACTION_") || code.startsWith("BROWSER_AGENT_") ? 400 : code.startsWith("BROWSER_CONVERSATION_") || code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_CONTROL_OBSTRUCTED" || code.startsWith("BROWSER_STALL_") || code.startsWith("BROWSER_SWITCH_") || code === "BROWSER_HANDOFF_INVALID" || code.startsWith("BROWSER_CHECKPOINT_") || code === "BROWSER_PREFLIGHT_MODEL_MISMATCH" || code === "BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY" || code === "BROWSER_DISCOVERY_WOULD_DISTURB" ? 409 : 502
+                  status: code === "BROWSER_LOGIN_REQUIRED" || code === "BROWSER_SESSION_EXPIRED" ? 502 : code === "BROWSER_CANCELLED" ? 499 : code === "INVALID_MESSAGES" || code === "BROWSER_TEXT_ONLY" || code.startsWith("BROWSER_TOOL_") || code === "BROWSER_UNSUPPORTED_PARAMETER" || code === "BROWSER_INVALID_CONVERSATION" || code === "BROWSER_BOUNDS_EXCEEDED" || code.startsWith("BROWSER_COMPACTION_") || code.startsWith("BROWSER_AGENT_") || code === "BROWSER_ACCOUNT_IDENTITY_REQUIRED" || code === "BROWSER_ACCOUNT_INVALID" ? 400 : code.startsWith("BROWSER_CONVERSATION_") || code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_CONTROL_OBSTRUCTED" || code.startsWith("BROWSER_STALL_") || code.startsWith("BROWSER_SWITCH_") || code === "BROWSER_HANDOFF_INVALID" || code.startsWith("BROWSER_CHECKPOINT_") || code === "BROWSER_PREFLIGHT_MODEL_MISMATCH" || code === "BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY" || code === "BROWSER_DISCOVERY_WOULD_DISTURB" || code.startsWith("BROWSER_ACCOUNT_") || code === "ARENA_TERMS_HUMAN_CHOICE_REQUIRED" || code === "BROWSER_ARENA_TERMS_REQUIRED" ? 409 : 502
                 })
               }
             }
@@ -656,19 +1045,32 @@ export function defineBrowserProvider(siteId) {
         }
       },
       provider: {
-        id: siteId,
+        id: providerId,
         async models(_provider, { auth } = {}) {
-          const profile = profileOf(auth, siteId)
+          const profile = boundProfileOf(auth)
+          // A presented credential for ANOTHER account is a login
+          // failure first (identity binding); with no credential at
+          // all, the mapping gate precedes login on unmapped sites.
+          if (binding && auth?.access && !profile) {
+            runtime.noteDiscoveryError?.("BROWSER_LOGIN_REQUIRED")
+            throw new Error("BROWSER_LOGIN_REQUIRED")
+          }
+          if (mappingRequired) {
+            runtime.noteDiscoveryError?.("BROWSER_MAPPING_REQUIRED")
+            throw new Error("BROWSER_MAPPING_REQUIRED")
+          }
           if (!profile) {
             runtime.noteDiscoveryError?.("BROWSER_LOGIN_REQUIRED")
             throw new Error("BROWSER_LOGIN_REQUIRED")
           }
-          // No cross-account disk catalogue, hardcoded model names, or stale
-          // executable list if the live UI is no longer readable. A
-          // discovery failure is a coded throw recorded as
-          // lastDiscoveryError, never a silent empty list that hosts
-          // render as "site offers no models".
-          return modelRecords(await runtime.models(profile), siteId, Date.now(), resolvedOptions.toolOptIns ?? [])
+          // No cross-account disk catalogue or hardcoded model names.
+          // Enumeration may serve this profile's authorize-time live
+          // discovery within its TTL (runtime.models); the explicit
+          // refresh-models action always rediscovers. A discovery
+          // failure is a coded throw recorded as lastDiscoveryError,
+          // never a silent empty list that hosts render as "site
+          // offers no models".
+          return modelRecords(await runtime.models(profile), siteId, Date.now(), resolvedOptions.toolOptIns ?? [], binding?.accountId ?? null)
         }
       },
     }

@@ -1,12 +1,15 @@
 import { access, lstat, stat } from "node:fs/promises"
 import { constants } from "node:fs"
+import { posix, win32 } from "node:path"
 import { SITES, selectorMap, mappingReport } from "./browser/sites.mjs"
 import { readBrowserConfig, configTrustReport, executablePathIssues } from "./browser/config.mjs"
 import { profileRoot } from "./browser/profiles.mjs"
 import { validateOptions } from "./browser/runtime.mjs"
+import { effectiveBrowser } from "./browser/options.mjs"
 import { buildInfo } from "./core/version.mjs"
 import { MODEL_TEST_TIERS, activeToolOptIn, toolOptInGuidance } from "./browser/model-tests.mjs"
 import { testedFlagsOf } from "./browser/provider.mjs"
+import { bugMonitorSummary, siteBugMonitorSummary } from "./browser/bug-monitor.mjs"
 
 // Security warnings are checks with ok:true and warning:true: they
 // never fail the report by themselves, but they are always shown.
@@ -29,11 +32,22 @@ const ISSUE_PHRASES = {
   "dir-unreadable": "its directory cannot be inspected"
 }
 export function securityWarnings({
-  platform = process.platform, configMode = null, configDirMode = null,
+  platform = process.platform, uid = null, configMode = null, configDirMode = null,
   profileDirMode = null, executableSiteIds = [], selectorSiteIds = [],
   executablePermissionSiteIds = [], configSources = []
 } = {}) {
   const warnings = []
+  // Linux as root: Chromium's sandbox cannot start as root, so launch
+  // fails. Warn and guide only -- MaxRouter never adds --no-sandbox
+  // or otherwise weakens the sandbox on any platform (the Windows
+  // default is untouched); the fix is a non-root user (in a
+  // container, a non-root user with user namespaces available).
+  // Linux is a development/test environment here, not a supported
+  // install target (README); uid is injected so this stays pure.
+  if (platform === "linux" && uid === 0) warnings.push({
+    id: "linux-root-sandbox", ok: true, warning: true,
+    detail: "Doctor is running as root on Linux: Google Chrome/Microsoft Edge cannot start their sandbox as root, so Connect will fail with BROWSER_LAUNCH_FAILED. MaxRouter does not and will not add --no-sandbox or disable the browser sandbox to work around this. Run the host and doctor as a normal non-root user instead (in a container, use a non-root user with user namespaces enabled), then run doctor again."
+  })
   for (const siteId of executableSiteIds) warnings.push({
     id: `${siteId}-executable-path`, ok: true, warning: true,
     detail: "executablePath is set: it is trusted local code-adjacent configuration and that binary will be run as you. "
@@ -158,10 +172,17 @@ export function modelReadiness({
     && /^[A-Z][A-Z0-9_]+$/.test(mapping.error) ? mapping.error : null
   const chatReady = mapping?.chatReady === true
   const pickerReady = mapping?.pickerReady === true
+  // Candidate structural driver (Arena, no custom map): not a
+  // reviewed map and never chatReady, but discovery/chat may be
+  // attempted and fail closed on structural validation. Only when
+  // no map error is recorded; a custom incomplete map stays missing.
+  const candidate = Boolean(mapping?.candidateDriver) && !mapError && !chatReady
   const mapState = !mapping ? "unknown"
     : mapError && mapError !== "BROWSER_MAPPING_REQUIRED" ? "invalid"
+    : candidate ? "candidate"
     : !chatReady ? "missing" : !pickerReady ? "picker-missing" : "ready"
-  const map = { state: mapState, chatReady, pickerReady, missing, error: mapError }
+  const map = { state: mapState, chatReady, pickerReady, missing, error: mapError,
+    ...(candidate ? { candidateDriver: "candidate-structural" } : {}) }
   // Owner opt-in (untested): only a live entry for this exact scoped
   // identity counts, and a recorded marker failure outranks it.
   const activeOptIn = identityExact && flags.failed !== true
@@ -215,7 +236,10 @@ export function modelReadiness({
         "Run: maxrouter doctor --json and confirm pickerReady is true"] }
   } else if (!identityExact) {
     toolCall = { advertised: false, reason: "identity-required",
-      detail: "map is ready but no exact model identity (model + guest/signed-in) was supplied and no claim is read here, so no tier or tool_call claim is made; a host may still hold an L4 claim this view cannot see" }
+      detail: (mapState === "candidate"
+        ? "candidate structural driver only (not a reviewed map, liveChatVerified=false, live plugin proof pending owner sign-in) and no exact model identity (model + guest/signed-in) was supplied"
+        : "map is ready but no exact model identity (model + guest/signed-in) was supplied")
+        + " and no claim is read here, so no tier or tool_call claim is made; a host may still hold an L4 claim this view cannot see" }
     nextAction = { id: "discover-exact-model",
       summary: `Discover the exact selectable model ID for ${siteId}, then check its readiness with that identity`,
       command: `maxrouter_models ${JSON.stringify({ site: siteId,
@@ -312,10 +336,10 @@ function accountIndex(value) {
 }
 export function sanitizeAccountLabel(label, index = 1) {
   const fallback = `Account ${accountIndex(index)}`
-  if (typeof label !== "string" || /[\u0000-\u001f\u007f]/.test(label)) return fallback
+  if (typeof label !== "string" || /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(label)) return fallback
   const cleaned = label.trim().replace(/\s+/g, " ")
   if (!cleaned || cleaned.length > 40
-    || /[@=;<>\\/"'`\u0000-\u001f\u007f]/.test(cleaned)
+    || /[@=;<>\\/"'`\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(cleaned)
     || cleaned.includes("://")) return fallback
   return cleaned
 }
@@ -425,7 +449,9 @@ export function hostAccountNaming({ site, siteLabel, account = {} } = {}) {
   // The legacy route stays with slot 1 (the migrated connection);
   // the omitted MCP selector follows the active account instead.
   return projected.index === 1
-    ? { providerRoute: `maxrouter-${siteId}`, legacyRoute: `multiverse-${siteId}`,
+    ? { providerRoute: `maxrouter-${siteId}`,
+        // DeepSeek Chat postdates the rename: no legacy alias.
+        legacyRoute: siteId === "deepseek" ? null : `multiverse-${siteId}`,
         displayName: `MaxRouter · ${name} · ${projected.label}`,
         mcpAccount: projected.active ? null : projected.accountId,
         isDefault: projected.active }
@@ -494,10 +520,176 @@ function unusableMapping(site, code) {
   return { ...mappingReport(site, site.selectors),
     chatReady: false, pickerReady: false, missing: [code], error: code }
 }
-export async function runDoctor() {
+// ---- Browser presence (unconfigured installs) ---------------------------
+// A site with neither channel nor executablePath launches Google
+// Chrome by default (runtime channel fallback), so an Edge-only or
+// browser-less machine used to pass doctor and fail only at Connect
+// with BROWSER_LAUNCH_FAILED. Doctor probes Chrome/Edge presence for
+// exactly those unconfigured sites and warns naming the browser found
+// (or not found) with the plain next step. Presence only: candidate
+// paths are never shown, and nothing is launched.
+function browserCandidates(platform, env) {
+  const pathApi = platform === "win32" ? win32 : posix
+  const pathDirs = String(env.PATH || "")
+    .split(platform === "win32" ? ";" : ":")
+    .filter((dir) => dir && pathApi.isAbsolute(dir)).slice(0, 64)
+  const onPath = (names) => pathDirs.flatMap((dir) =>
+    names.map((name) => pathApi.join(dir, name)))
+  let chrome = [], msedge = []
+  if (platform === "win32") {
+    const roots = [env.ProgramFiles, env.ProgramW6432,
+      env["ProgramFiles(x86)"], env.LOCALAPPDATA]
+      .filter((root) => typeof root === "string" && win32.isAbsolute(root))
+    if (!roots.length) roots.push("C:\\Program Files", "C:\\Program Files (x86)")
+    chrome = roots.map((root) => win32.join(root, "Google", "Chrome", "Application", "chrome.exe"))
+    msedge = roots.map((root) => win32.join(root, "Microsoft", "Edge", "Application", "msedge.exe"))
+    chrome.push(...onPath(["chrome.exe"]))
+    msedge.push(...onPath(["msedge.exe"]))
+  } else if (platform === "darwin") {
+    const roots = ["/Applications",
+      ...(typeof env.HOME === "string" && posix.isAbsolute(env.HOME)
+        ? [posix.join(env.HOME, "Applications")] : [])]
+    chrome = roots.map((root) => posix.join(root, "Google Chrome.app", "Contents", "MacOS", "Google Chrome"))
+    msedge = roots.map((root) => posix.join(root, "Microsoft Edge.app", "Contents", "MacOS", "Microsoft Edge"))
+    chrome.push(...onPath(["google-chrome", "google-chrome-stable"]))
+    msedge.push(...onPath(["microsoft-edge", "microsoft-edge-stable"]))
+  } else {
+    chrome = ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable",
+      "/opt/google/chrome/chrome",
+      ...onPath(["google-chrome", "google-chrome-stable"])]
+    msedge = ["/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable",
+      "/opt/microsoft/msedge/msedge",
+      ...onPath(["microsoft-edge", "microsoft-edge-stable"])]
+  }
+  return { chrome: [...new Set(chrome)], msedge: [...new Set(msedge)] }
+}
+async function executableFile(path, platform) {
+  try {
+    if (!(await stat(path)).isFile()) return false
+    if (platform !== "win32") await access(path, constants.X_OK)
+    return true
+  } catch { return false }
+}
+/** Presence booleans only; fixture-injectable like securityWarnings. */
+export async function probeBrowserPresence({
+  platform = process.platform, env = process.env, fileExists = null
+} = {}) {
+  const candidates = browserCandidates(platform, env ?? {})
+  const check = typeof fileExists === "function"
+    ? fileExists : (path) => executableFile(path, platform)
+  const found = async (paths) => (await Promise.all(paths.map(async (path) => {
+    try { return (await check(path)) === true } catch { return false }
+  }))).some(Boolean)
+  const [chrome, msedge] = await Promise.all([
+    found(candidates.chrome), found(candidates.msedge)])
+  return { chrome, msedge }
+}
+/**
+ * One browser check for the unconfigured sites, or null when every
+ * site configures a browser (channel/executablePath). Missing Chrome
+ * is a warning (ok:true), never a silent pass: Edge-only machines get
+ * the explicit msedge step, browser-less machines get the install
+ * step. A null presence means the probe itself failed.
+ */
+export function browserPresenceCheck({
+  chrome = null, msedge = null, unconfiguredSiteIds = []
+} = {}) {
+  const siteIds = [...new Set((Array.isArray(unconfiguredSiteIds)
+    ? unconfiguredSiteIds : [])
+    .filter((id) => typeof id === "string" && /^[a-z0-9-]{1,64}$/.test(id)))]
+  if (!siteIds.length) return null
+  const sites = siteIds.join(", ")
+  if (chrome === true) return { id: "browser", ok: true,
+    detail: `No browser is configured for site(s) ${sites}, so Google Chrome will be used by default, `
+      + "and Google Chrome was found on this computer. To use Microsoft Edge instead, "
+      + 'set "channel": "msedge" for the site in browser.json.' }
+  if (chrome === false && msedge === true) return {
+    id: "browser", ok: true, warning: true,
+    detail: `No browser is configured for site(s) ${sites} and Google Chrome was not found on this computer, `
+      + "but Microsoft Edge was found. Either install Google Chrome, or "
+      + 'set "channel": "msedge" for the site in browser.json so Microsoft Edge is used explicitly, '
+      + "then run doctor again." }
+  if (chrome === false && msedge === false) return {
+    id: "browser", ok: true, warning: true,
+    detail: `No browser is configured for site(s) ${sites}, and neither Google Chrome nor Microsoft Edge `
+      + "was found on this computer. Connect will fail with BROWSER_LAUNCH_FAILED until you "
+      + "install Google Chrome or Microsoft Edge (or, if one is installed somewhere unusual, "
+      + 'set "channel": "msedge" or an absolute executablePath for the site in browser.json), '
+      + "then run doctor again." }
+  return { id: "browser", ok: true, warning: true,
+    detail: `No browser is configured for site(s) ${sites}, and Google Chrome / Microsoft Edge presence `
+      + "could not be checked on this computer. Install Google Chrome, or "
+      + 'set "channel": "msedge" for the site in browser.json if you use Microsoft Edge, '
+      + "then run doctor again." }
+}
+/**
+ * Checks for sites that explicitly configure "channel": "chrome" or
+ * "channel": "msedge" (and no executablePath, which would override
+ * the channel). An explicit channel is never silently substituted:
+ * if that browser is missing, Connect fails, so doctor names the
+ * missing browser and the exact alternatives. Presence booleans
+ * only; candidate paths are never shown and nothing is launched.
+ */
+export function browserChannelChecks({
+  chrome = null, msedge = null, chromeSiteIds = [], msedgeSiteIds = []
+} = {}) {
+  const clean = (ids) => [...new Set((Array.isArray(ids) ? ids : [])
+    .filter((id) => typeof id === "string" && /^[a-z0-9-]{1,64}$/.test(id)))]
   const checks = []
-  const trust = configTrustReport()
-  const profileDirMode = await modeOf(profileRoot(), "directory")
+  const edgeSites = clean(msedgeSiteIds)
+  if (edgeSites.length) {
+    const sites = edgeSites.join(", ")
+    if (msedge === true) checks.push({ id: "browser-msedge", ok: true,
+      detail: `Site(s) ${sites} explicitly use "channel": "msedge", and Microsoft Edge was found on this computer. No executablePath is needed for a standard Edge install; if you set one it overrides the channel.` })
+    else if (msedge === false) checks.push({ id: "browser-msedge", ok: true, warning: true,
+      detail: `Site(s) ${sites} explicitly use "channel": "msedge", but Microsoft Edge was not found on this computer, and an explicit channel is never silently substituted, so Connect will fail with BROWSER_LAUNCH_FAILED. Install Microsoft Edge, or change the site to "channel": "chrome" if you use Google Chrome, or set an absolute executablePath to your Edge binary (executablePath overrides channel), then run doctor again.` })
+    else checks.push({ id: "browser-msedge", ok: true, warning: true,
+      detail: `Site(s) ${sites} explicitly use "channel": "msedge", but Microsoft Edge presence could not be checked on this computer. Confirm Microsoft Edge is installed (a standard install needs no executablePath), or set "channel": "chrome" for Google Chrome, then run doctor again.` })
+  }
+  const chromeSites = clean(chromeSiteIds)
+  if (chromeSites.length) {
+    const sites = chromeSites.join(", ")
+    if (chrome === true) checks.push({ id: "browser-chrome", ok: true,
+      detail: `Site(s) ${sites} explicitly use "channel": "chrome", and Google Chrome was found on this computer.` })
+    else if (chrome === false) checks.push({ id: "browser-chrome", ok: true, warning: true,
+      detail: `Site(s) ${sites} explicitly use "channel": "chrome", but Google Chrome was not found on this computer, and an explicit channel is never silently substituted, so Connect will fail with BROWSER_LAUNCH_FAILED. Install Google Chrome, or change the site to "channel": "msedge" if you use Microsoft Edge, or set an absolute executablePath to your Chrome binary (executablePath overrides channel), then run doctor again.` })
+    else checks.push({ id: "browser-chrome", ok: true, warning: true,
+      detail: `Site(s) ${sites} explicitly use "channel": "chrome", but Google Chrome presence could not be checked on this computer. Confirm Google Chrome is installed, or set "channel": "msedge" for Microsoft Edge, then run doctor again.` })
+  }
+  return checks
+}
+async function bugMonitorReport() {
+  try { return await bugMonitorSummary() }
+  catch (error) {
+    return { schemaVersion: 1, version: buildInfo().version, paths: null,
+      error: errorCode(error, "BROWSER_BUG_MONITOR_UNSAFE"),
+      totals: { events: 0, failures: 0, successes: 0 },
+      bySite: {}, byOperation: {}, byOutcome: {}, byStage: {}, byErrorCode: {},
+      byErrorClass: {}, bySection: {}, byToolLoopStage: {}, byDiagnosis: {},
+      byRetrySafety: {}, byGuardReason: {}, byRoute: {}, byPhase: {}, byGate: {},
+      integrity: { droppedLines: 0, oversized: false }, latestBySite: {},
+      latest: [], latestFailures: [] }
+  }
+}
+export async function runDoctor({
+  browserProbe = null, platform = process.platform,
+  uid = typeof process.getuid === "function" ? process.getuid() : null
+} = {}) {
+  const checks = []
+  // A relative/control-char env directory is refused before any file
+  // is named: report it as the config check (code only, value never
+  // echoed) instead of crashing doctor or probing the cwd.
+  let trust, profileDirMode = null
+  try {
+    trust = configTrustReport()
+    profileDirMode = await modeOf(profileRoot(), "directory")
+  } catch (error) {
+    const code = errorCode(error, "INVALID_BROWSER_ENV_PATH")
+    return { ok: false, version: buildInfo().version, transport: "browser-ui-only",
+      bugMonitor: await bugMonitorReport(),
+      sites: [], checks: [{ id: "config", ok: false,
+        detail: `${code}: a MaxRouter environment directory (config, browser profile or home) is not an absolute path, so nothing was read or honored. Set it to an absolute path locally; the value is not shown.` }] }
+  }
   let config
   try { config = readBrowserConfig(); checks.push({ id: "config", ok: true }) }
   catch (error) {
@@ -516,17 +708,22 @@ export async function runDoctor() {
       : `${code}: invalid browser.json; see docs/BROWSER-MAPPING.md`
     const union = (key) => [...new Set(trust.sources.flatMap((source) => source[key]))]
     return { ok: false, version: buildInfo().version, transport: "browser-ui-only", sites: [],
+      bugMonitor: await bugMonitorReport(),
       checks: [{ id: "config", ok: false, detail },
-        ...securityWarnings({ profileDirMode, configSources: trust.sources,
+        ...securityWarnings({ platform, uid, profileDirMode, configSources: trust.sources,
           executableSiteIds: union("executableSiteIds"),
           selectorSiteIds: union("selectorSiteIds") })] }
   }
+  const bugSummary = await bugMonitorReport()
   const nodeOk = Number(process.versions.node.split(".")[0]) >= 20
   checks.push({ id: "node", ok: nodeOk, ...(nodeOk ? {} : { detail: `Node ${process.versions.node} found; Node >= 20 is required` }) })
   const sites = []
   const executableSiteIds = []
   const selectorSiteIds = []
   const executablePermissionSiteIds = []
+  const unconfiguredSiteIds = []
+  const chromeSiteIds = []
+  const msedgeSiteIds = []
   for (const site of SITES) {
     let optionsValid = false, optionsError = null, mapping
     const options = Object.hasOwn(config.sites, site.id) ? config.sites[site.id] : {}
@@ -550,6 +747,16 @@ export async function runDoctor() {
     } catch (error) { optionsError = errorCode(error, "INVALID_BROWSER_OPTIONS") }
     if (executableIssues.some((issue) => issue !== "relative"))
       executablePermissionSiteIds.push(site.id)
+    // Unconfigured = valid options with no browser choice at all;
+    // an invalid channel/executablePath already fails by name above.
+    if (optionsValid && !hasExecutable && !options.channel)
+      unconfiguredSiteIds.push(site.id)
+    // Explicit channel (no executablePath overriding it): presence of
+    // exactly that browser is checked; it is never substituted.
+    if (optionsValid && !hasExecutable && options.channel === "chrome")
+      chromeSiteIds.push(site.id)
+    if (optionsValid && !hasExecutable && options.channel === "msedge")
+      msedgeSiteIds.push(site.id)
     if (!optionsValid) mapping = unusableMapping(site, optionsError)
     else try {
       const report = mappingReport(site, selectorMap(site, options.selectors))
@@ -557,7 +764,8 @@ export async function runDoctor() {
       // every site's mapping has identical keys. A lone named code
       // in missing (mappingReport's invalid-map fallback) keeps
       // its own name instead of being relabelled mapping-required.
-      const error = report.chatReady ? null
+      const candidateArena = site.id === "arena" && !hasSelectors
+      const error = report.chatReady || candidateArena ? null
         : report.missing.length === 1 && /^[A-Z][A-Z0-9_]+$/.test(report.missing[0])
           ? report.missing[0] : "BROWSER_MAPPING_REQUIRED"
       mapping = { ...report, error }
@@ -580,7 +788,25 @@ export async function runDoctor() {
     // Doctor is offline and reads no connections, so it names only the
     // migrated default account (Account 1) with state "unknown"; the
     // host/status projection lists every account with its real state.
-    sites.push({ id: site.id, url: site.url, readiness: accountReadiness({ site: site.id, account: { label: "Account 1", index: 1, enabled: true, state: "unknown" }, mapping, toolOptIns: optionsValid ? options.toolOptIns ?? [] : [] }), authModes: [...mapping.authModes], manualGoogleStatus: mapping.manualGoogleStatus, guestEligible: mapping.guestEligible, maxConversations: optionsValid ? options.maxConversations ?? 8 : 8, conversationIdleMs: optionsValid ? options.conversationIdleMs ?? 1200000 : 1200000, optionsValid, mappingReady, mapping, executableFound, channel: optionsValid ? options.channel ?? null : null, liveChatVerified: false })
+    // Bug monitor summary for EVERY site: basename/count/exact last
+    // stage+code+diagnosis+retry only — never the path, event
+    // contents, or any credential. Offline, from the one summary.
+    const bugMonitor = siteBugMonitorSummary(bugSummary, site.id)
+    // Effective browser class/channel per site (closed enums only;
+    // the executable path is never shown). Bundled Chromium and a
+    // channel silently overridden by executablePath warn: pages can
+    // load while Duck.ai refuses chat POSTs with HTTP 418.
+    const browser = optionsValid ? effectiveBrowser(options) : null
+    if (browser?.bundledChromium) checks.push({
+      id: `${site.id}-browser-class`, ok: true, warning: true,
+      detail: `${site.id} uses bundled Chromium (effective channel: ${browser.effectiveChannel ?? "custom executable"}), not Google Chrome/Microsoft Edge: sites such as Duck.ai may load and list models yet refuse chat requests (HTTP 418). Install Google Chrome or set "channel": "chrome" (or "msedge" for Edge) for ${site.id} in browser.json, then reconnect. The executable path is not shown.` })
+    if (browser?.channelOverridden) checks.push({
+      id: `${site.id}-browser-override`, ok: true, warning: true,
+      detail: `${site.id}: executablePath overrides the configured channel "${browser.configuredChannel}", so that channel is not used; the effective browser class is ${browser.browserClass}. Remove executablePath to use the channel, or remove the channel to keep the custom executable. The path is not shown.` })
+    if (site.id === "deepseek" && mappingReady) checks.push({
+      id: "deepseek-login-gated", ok: true, warning: true,
+      detail: "deepseek: structural driver ready (DeepThink/Search toggle modes; no model selector), but login-gated with no guest chat and plugin live proof pending owner manual sign-in in the isolated profile. Terms bar robot/automatic capture-copying and account sharing, free chat has an unpublished daily quota (never unlimited), data is stored/processed in China: explicit opt-in at owner account risk. Signed-out listing fails closed with zero modes." })
+    sites.push({ id: site.id, url: site.url, bugMonitor, browser, readiness: accountReadiness({ site: site.id, account: { label: "Account 1", index: 1, enabled: true, state: "unknown" }, mapping, toolOptIns: optionsValid ? options.toolOptIns ?? [] : [] }), authModes: [...mapping.authModes], manualGoogleStatus: mapping.manualGoogleStatus, manualGoogleEvidence: mapping.manualGoogleEvidence, guestEligible: mapping.guestEligible, maxConversations: optionsValid ? options.maxConversations ?? 8 : 8, conversationIdleMs: optionsValid ? options.conversationIdleMs ?? 1200000 : 1200000, optionsValid, mappingReady, mapping, executableFound, channel: optionsValid ? options.channel ?? null : null, liveChatVerified: false })
     // Every failure is named in detail; no priority order may hide
     // a mapping failure behind an executable/picker failure.
     // pickerReady blocks ok separately from mappingReady: without
@@ -590,29 +816,69 @@ export async function runDoctor() {
     // was actually determined (valid options and selectors); a
     // broken selector map already names its own error.
     const failures = []
-    if (!optionsValid) failures.push(`${optionsError}: Invalid site options; check browser.json locally. No raw option value is shown.`)
+    if (!optionsValid) failures.push(optionsError === "INVALID_BROWSER_CHANNEL"
+      ? 'INVALID_BROWSER_CHANNEL: channel must be exactly "chrome" (Google Chrome), "msedge" (Microsoft Edge, not "edge") or "chromium" (bundled Chromium); or remove channel and set an absolute executablePath instead (executablePath overrides channel). Check browser.json locally; no raw option value is shown.'
+      : optionsError === "INVALID_BROWSER_EXECUTABLE"
+        ? 'INVALID_BROWSER_EXECUTABLE: executablePath must be a non-empty absolute path to a trusted local browser binary (it overrides channel); for a standard Microsoft Edge install remove executablePath and set "channel": "msedge" instead ("chrome" for Google Chrome). Check browser.json locally; no raw option value is shown.'
+        : `${optionsError}: Invalid site options; check browser.json locally. No raw option value is shown.`)
     else if (mapping.error === "BROWSER_MAPPING_REQUIRED")
       failures.push(`BROWSER_MAPPING_REQUIRED: configure ${mapping.missing.join(", ")}; follow docs/BROWSER-MAPPING.md`)
     else if (mapping.error)
       failures.push(`${mapping.error}: custom selectors are invalid; fix browser.json locally. Site defaults are not substituted.`)
     if (optionsValid && !mapping.pickerReady
       && (!mapping.error || mapping.error === "BROWSER_MAPPING_REQUIRED"))
-      failures.push("BROWSER_CATALOGUE_UNAVAILABLE: model picker is not ready (pickerReady is false); configure a reviewed model picker (modelSelect or the complete modelTrigger/modelOptions/modelIdAttribute triple).")
+      failures.push(site.id === "arena" && !hasSelectors
+        ? "ARENA_CANDIDATE_STRUCTURAL: no CSS selector map is pinned (chatReady/pickerReady stay false, liveChatVerified=false); the candidate driver lists/dispatches only when every role/accessible-name locator validates uniquely on the current signed-in page, otherwise it fails closed with zero dispatch. Do not configure guessed selectors; live plugin proof is pending owner sign-in in the isolated browser."
+        : "BROWSER_CATALOGUE_UNAVAILABLE: model picker is not ready (pickerReady is false); configure a reviewed model picker (modelSelect or the complete modelTrigger/modelOptions/modelIdAttribute triple).")
     if (executableIssues.some((issue) => issue === "owner" || issue === "writable"))
       failures.push("INVALID_BROWSER_EXECUTABLE: executablePath target is owned by another user or world-writable; it will be refused instead of run. The path is not shown.")
     if (executableFound === false && !executableIssues.includes("relative"))
-      failures.push("Configured browser executable was not found or is not an executable file.")
+      failures.push('INVALID_BROWSER_EXECUTABLE: the configured executablePath was not found or is not an executable file, and no browser was substituted. Fix the absolute path locally (the value is not shown), or remove executablePath and set "channel": "msedge" for Microsoft Edge ("chrome" for Google Chrome) so the standard install is used; executablePath overrides channel when both are set.')
     checks.push({ id: site.id, ok: failures.length === 0,
       detail: failures.length ? failures.join(" | ")
         : "Mapping and model picker present, not live-verified. Browser/site access must be checked locally." })
   }
-  checks.push(...securityWarnings({ profileDirMode, executableSiteIds, selectorSiteIds,
+  if (unconfiguredSiteIds.length || chromeSiteIds.length || msedgeSiteIds.length) {
+    // A failed probe warns as unknown; it never crashes doctor or
+    // silently claims a browser is present.
+    let presence = { chrome: null, msedge: null }
+    try {
+      const probed = typeof browserProbe === "function"
+        ? await browserProbe() : await probeBrowserPresence()
+      presence = {
+        chrome: probed?.chrome === true ? true : probed?.chrome === false ? false : null,
+        msedge: probed?.msedge === true ? true : probed?.msedge === false ? false : null
+      }
+    } catch { /* keep unknown presence */ }
+    const browserCheck = browserPresenceCheck({ ...presence, unconfiguredSiteIds })
+    if (browserCheck) checks.push(browserCheck)
+    checks.push(...browserChannelChecks({ ...presence, chromeSiteIds, msedgeSiteIds }))
+  }
+  checks.push(...securityWarnings({ platform, uid, profileDirMode, executableSiteIds, selectorSiteIds,
     executablePermissionSiteIds, configSources: trust.sources }))
-  return { ok: checks.every((check) => check.ok), version: buildInfo().version, transport: "browser-ui-only", sites, checks }
+  return { ok: checks.every((check) => check.ok), version: buildInfo().version, transport: "browser-ui-only", sites, checks,
+    bugMonitor: bugSummary }
 }
 export function formatReport(report) {
+  const bug = report.bugMonitor
+  const bugLine = bug ? [bug.paths
+    ? `${bug.totals?.failures || bug.integrity?.droppedLines || bug.integrity?.oversized ? "WARN" : "OK"} bug-monitor: ${bug.paths.events} events=${bug.totals?.events ?? 0} failures=${bug.totals?.failures ?? 0}${bug.integrity?.droppedLines ? ` droppedLines=${bug.integrity.droppedLines}` : ""}${bug.integrity?.oversized ? " oversized=true" : ""} summary=${bug.paths.summary} export: maxrouter bugs export`
+    : `WARN bug-monitor: ${bug.error || "BROWSER_BUG_MONITOR_UNSAFE"} (file was not read)`] : []
+  const bugSiteLines = (report.sites ?? [])
+    .filter((site) => site.bugMonitor?.lastCode)
+    .map((site) => { const b = site.bugMonitor
+      return `WARN bug-monitor ${site.id}: last=${b.lastStep} code=${b.lastCode}`
+        + `${b.lastDiagnosis ? ` diagnosis=${b.lastDiagnosis}` : ""}`
+        + `${b.lastHttpStatus ? ` http=${b.lastHttpStatus}` : ""}`
+        + `${b.lastRoute ? ` route=${b.lastRoute}` : ""}`
+        + `${b.lastTermsGate ? " termsGate=true" : ""}`
+        + `${b.lastGate ? ` gate=${b.lastGate}` : ""}`
+        + `${b.lastGateSignal ? ` signal=${b.lastGateSignal}` : ""}`
+        + ` retry=${b.lastRetrySafety ?? "unknown"}` })
   return [`MaxRouter doctor: ${report.ok ? "configuration ready (not a live test)" : "setup required"}`,
     ...report.checks.map((check) => `${check.warning ? "WARN" : check.ok ? "OK" : "FAIL"} ${check.id}${check.detail ? `: ${check.detail}` : ""}`),
+    ...bugLine,
+    ...bugSiteLines,
     ...(report.sites ?? []).filter((site) => site.readiness)
       .map((site) => formatReadiness(site.readiness))].join("\n")
 }

@@ -54,11 +54,12 @@ test("harness is lazy, routes fixed profiles and hashes stable agent scopes with
     }
   } })
   expect(created).toEqual([])
-  expect(harness.listSites()).toHaveLength(7)
+  expect(harness.listSites()).toHaveLength(8)
   expect(harness.listSites().every((site) => site.liveChatVerified === false)).toBe(true)
   const controller = new AbortController()
   const models = await harness.models({ site: "gemma" }, controller.signal)
-  expect(models.models).toEqual([{ id: "ui-real", name: "Observed UI choice", tested: UNTESTED, modelTestFlags: UNTESTED }])
+  expect(models.models).toEqual([{ id: "ui-real", name: "Observed UI choice", tool_call: false, tested: UNTESTED, modelTestFlags: UNTESTED,
+    identity: { site: "gemma", mode: null, modality: null, provider: null, kind: "named" } }])
   expect(JSON.stringify(models)).not.toContain("private-ui-value")
   const input = { site: "gemma", model: "ui-real", messages: message, conversationId: "agent-session", agent: "planner" }
   await harness.chat(input, controller.signal)
@@ -140,15 +141,27 @@ test("a concurrent connection writer is rejected without overwriting another con
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
-test("all seven harness site identities route only to their configured profile", async () => {
-  const sites = ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena"]
+test("all eight harness site identities route only to their configured profile", async () => {
+  const sites = ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
   const connections = Object.fromEntries(sites.map((site) => [site, newProfileId()]))
   const seen = []
   const harness = new BrowserHarness({ connections, runtimeFactory: (site) => ({ models: async (profile) => { seen.push([site, profile]); return new Map() }, dispose: async () => {} }) })
   try {
-    for (const site of sites) await harness.models({ site })
-    expect(seen).toEqual(sites.map((site) => [site, connections[site]]))
-    expect(new Set(seen.map(([, profile]) => profile)).size).toBe(7)
+    // Mapped sites route to exactly their configured profile
+    // (DeepSeek via its structural driver; signed-out listing still
+    // fails closed inside the runtime; Arena candidate routes for
+    // structural discovery only and advertises zero models until
+    // locators validate); the four unmapped sites refuse before any
+    // runtime is created.
+    for (const site of sites) {
+      if (["duckai", "gemma", "arena", "deepseek"].includes(site)) {
+        const models = await harness.models({ site })
+        if (site === "arena") expect(models.models ?? models).toEqual([])
+      } else await expect(harness.models({ site }))
+        .rejects.toThrow("BROWSER_MAPPING_REQUIRED")
+    }
+    expect(seen).toEqual(["duckai", "gemma", "arena", "deepseek"].map((site) => [site, connections[site]]))
+    expect(new Set(seen.map(([, profile]) => profile)).size).toBe(4)
   } finally { await harness.dispose() }
 })
 
@@ -238,7 +251,7 @@ test("capability flags are structured and honest: tested baseline, text-marker-s
     expect(listed.lastDiscoveryError).toBeNull()
     expect(listed.capabilities.nativeTools).toBe(false)
     expect(listed.capabilities.tested).toEqual(UNTESTED)
-    expect(listed.models).toEqual([{ id: "ui-real", name: "Observed", tested: UNTESTED, modelTestFlags: UNTESTED }])
+    expect(listed.models).toEqual([{ id: "ui-real", name: "Observed", tool_call: false, tested: UNTESTED, modelTestFlags: UNTESTED }])
     const chat = await harness.chat({ site: "gemma", model: "ui-real", messages: message, conversationId: "s1", agent: "planner" })
     expect(chat.capabilities).toMatchObject({ nativeTools: false, nativeStreaming: false, tested: UNTESTED })
     expect(chat.toolBridge.type).toBe("text-marker-sequential")

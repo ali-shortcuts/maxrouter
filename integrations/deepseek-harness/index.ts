@@ -2,10 +2,10 @@ import type { Context } from "@deepseek-ai/cordis"
 import Schema from "@deepseek-ai/schemastery"
 import { LlmAdapter, LlmError, resolveRetryPolicy } from "@deepseek-ai/dsh-llm"
 import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, ResolvedRetryPolicy, StreamChunk } from "@deepseek-ai/dsh-llm"
-import { BrowserHarness } from "maxrouter/harness"
-import type { HarnessChat, HarnessResult } from "maxrouter/harness"
-import { browserChatRequest, createDiscoveryCoalescer, failureDescriptor, listedModelInfos, modelGateError, providerName, resultChunks, resolvedModelFromCatalog, sanitizedAbortReason, sanitizedFailureCause, siteForProvider, unsupportedControls, unsupportedControlsMessage, validateProviderRoutes } from "./bridge.ts"
-import type { MaxRouterSite } from "./bridge.ts"
+import { createAccountBrowserHarness } from "maxrouter/harness"
+import type { BrowserHarness, HarnessChat, HarnessResult } from "maxrouter/harness"
+import { accountForProvider, browserChatRequest, createDiscoveryCoalescer, failureDescriptor, listedModelInfos, modelGateError, providerName, providerRoute, resultChunks, resolvedModelFromCatalog, sanitizedAbortReason, sanitizedFailureCause, toolUseDecision, unsupportedControls, unsupportedControlsMessage, validateProviderRoutes } from "./bridge.ts"
+import type { CatalogEntry, MaxRouterSite, ToolUseDecision } from "./bridge.ts"
 
 export interface Config { providers: string[] }
 
@@ -18,6 +18,7 @@ export const Config: Schema<Config> = Schema.object({
     "maxrouter-gemma",
     "maxrouter-infinall",
     "maxrouter-arena",
+    "maxrouter-deepseek",
   ]),
 })
 
@@ -35,38 +36,192 @@ function failureOf(error: unknown, lastDiscoveryError?: unknown): LlmError {
   return LlmError.fromFailure({ code, message }, { cause: sanitizedFailureCause(error, lastDiscoveryError) })
 }
 
+interface AccountEntry {
+  accountId: string
+  label?: string
+  enabled?: boolean
+  active?: boolean
+  state?: string
+  displayName?: string
+}
+
+interface RouteContext {
+  site: MaxRouterSite
+  /** Explicit route account, or the resolved active account in registry mode. */
+  accountId: string | null
+  account: AccountEntry | null
+  /** Coded gate refusal, or null when discovery/chat may proceed. */
+  gate: string | null
+}
+
+// Positive tool evidence is cached only briefly (catalogue TTL) and
+// never past the evidence expiry, so tool turns do not rediscover
+// between steps (one-window: no catalogue-tab churn mid-task), while
+// a denial is never cached: after the owner adds an opt-in or earns
+// L4, the next explicit message re-checks immediately.
+const TOOL_EVIDENCE_CACHE_MS = 10 * 60_000
+
+type HarnessLike = Pick<BrowserHarness,
+  "listSites" | "models" | "chat" | "lastDiscoveryError" | "dispose"> & {
+  recordDiscovery?: (site: string, error: unknown, accountId?: string | null) => unknown
+}
+
 export class MaxRouterBrowserAdapter extends LlmAdapter {
-  // Concurrent list/resolve for one site shares a single browser
-  // discovery; a failure is shared once, never retried or cached.
+  // Concurrent list/resolve for one site+account shares a single
+  // browser discovery; a failure is shared once, never retried/cached.
   private readonly coalesceDiscovery = createDiscoveryCoalescer()
   // Gate diagnostics already logged, per provider+code: enumerating
-  // the seven routes must not log-storm the five gated sites.
+  // the eight routes must not log-storm the six gated sites.
   private readonly gateDiagnostics = new Set<string>()
+  private readonly toolEvidence = new Map<string, { decision: ToolUseDecision; until: number }>()
+  private resolvedHarness: HarnessLike | null = null
+  private harnessPromise: Promise<HarnessLike> | null = null
 
-  constructor(private readonly harness = new BrowserHarness()) { super() }
+  constructor(
+    // Lazy by default: constructing the adapter must not start (or
+    // reject) registry loading before any route is actually used.
+    private readonly harnessSource:
+      HarnessLike | Promise<HarnessLike> | null = null,
+  ) { super() }
 
-  private lastDiscoveryError(site: MaxRouterSite): unknown {
-    try { return this.harness.lastDiscoveryError(site) } catch { return null }
+  private async harness(): Promise<HarnessLike> {
+    if (this.resolvedHarness) return this.resolvedHarness
+    this.harnessPromise ??= Promise.resolve(
+      this.harnessSource ?? createAccountBrowserHarness())
+      .then((harness) => { this.resolvedHarness = harness; return harness })
+    return this.harnessPromise
+  }
+
+  private lastDiscoveryError(
+    harness: HarnessLike, site: MaxRouterSite, accountId: string | null,
+  ): unknown {
+    try { return harness.lastDiscoveryError(site, accountId) } catch { return null }
   }
 
   // Record a discovery failure the harness did not record itself (gate
   // refusal, empty catalogue) so lastDiscoveryError is shown in site
   // status too, not only in this call's error/log line. Best-effort:
   // recording must never mask the precise coded failure.
-  private noteDiscoveryError(site: MaxRouterSite, error: unknown): void {
-    try {
-      const record = (this.harness as { recordDiscovery?: unknown }).recordDiscovery
-      if (typeof record === "function") record.call(this.harness, site, error)
-    } catch {}
+  private noteDiscoveryError(
+    harness: HarnessLike, site: MaxRouterSite, error: unknown,
+    accountId: string | null,
+  ): void {
+    try { harness.recordDiscovery?.(site, error, accountId) } catch {}
   }
 
-  private async catalogue(site: MaxRouterSite) {
-    const listed = await this.coalesceDiscovery(site, () => this.harness.models({ site }))
-    return listed.models
+  /**
+   * Resolve a provider route against the harness account registry:
+   * an explicit per-account route selects exactly that account
+   * (unknown/disabled/not-connected fail precisely, never substituted);
+   * a default route in registry mode selects the active account
+   * explicitly, so conversation identity and ui3 models are bound to
+   * it; a legacy harness without a registry keeps the shipped
+   * single-connection behaviour and identity.
+   */
+  private routeContext(harness: HarnessLike, provider: string): RouteContext {
+    const route = providerRoute(provider)
+    const status = harness.listSites().find((item) => item.id === route.site) as
+      { mappingReady: boolean; candidateDriver?: string | null; connectionConfigured: boolean; accounts?: AccountEntry[] } | undefined
+    const accounts = Array.isArray(status?.accounts) ? status.accounts : null
+    if (route.accountId && !accounts)
+      return { site: route.site, accountId: route.accountId, account: null,
+        gate: "BROWSER_ACCOUNT_NOT_FOUND" }
+    const account = accounts
+      ? route.accountId
+        ? accounts.find((entry) => entry.accountId === route.accountId) ?? null
+        : accounts.find((entry) => entry.active && entry.enabled !== false) ?? null
+      : null
+    if (accounts && route.accountId && !account)
+      return { site: route.site, accountId: route.accountId, account: null,
+        gate: "BROWSER_ACCOUNT_NOT_FOUND" }
+    if (account && account.enabled === false)
+      return { site: route.site, accountId: account.accountId, account,
+        gate: "BROWSER_ACCOUNT_DISABLED" }
+    const gate = modelGateError(status && {
+      mappingReady: status.mappingReady,
+      candidateDriver: status.candidateDriver ?? null,
+      connectionConfigured: account
+        ? account.state === "connected"
+        : accounts ? false : status.connectionConfigured,
+    })
+    return {
+      site: route.site,
+      accountId: account?.accountId ?? route.accountId,
+      account,
+      gate,
+    }
+  }
+
+  private async catalogue(
+    harness: HarnessLike, context: RouteContext,
+  ): Promise<CatalogEntry[]> {
+    const listed = await this.coalesceDiscovery(
+      `${context.site}\0${context.accountId ?? ""}`,
+      () => harness.models({
+        site: context.site,
+        ...(context.accountId ? { account: context.accountId } : {}),
+      }))
+    const models = listed.models as CatalogEntry[]
+    this.cacheToolEvidence(context, models)
+    return models
+  }
+
+  private evidenceKey(context: RouteContext, model: string): string {
+    return `${context.site}\0${context.accountId ?? ""}\0${model}`
+  }
+
+  private cacheToolEvidence(context: RouteContext, catalog: CatalogEntry[]): void {
+    const now = Date.now()
+    for (const entry of catalog) {
+      if (!entry?.id) continue
+      const decision = toolUseDecision(catalog, entry.id, now, context.site)
+      if (!decision.allowed) continue
+      const until = Math.min(
+        now + TOOL_EVIDENCE_CACHE_MS, decision.expiresAt ?? now + TOOL_EVIDENCE_CACHE_MS)
+      if (until > now)
+        this.toolEvidence.set(this.evidenceKey(context, decision.modelId),
+          { decision, until })
+    }
+  }
+
+  /**
+   * Tool-schema gate: DSH offers its active schemas on every agent
+   * turn, so schemas reach the website only for an exact identity
+   * with validated L4+ proof or a live owner opt-in. Discovery for
+   * the gate is the same coalesced catalogue read list/resolve use;
+   * a denial spends no website turn and is never cached.
+   */
+  private async ensureToolUseAllowed(
+    harness: HarnessLike, context: RouteContext, model: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const cached = this.toolEvidence.get(this.evidenceKey(context, model))
+    if (cached && cached.until > Date.now()) return
+    if (cached) this.toolEvidence.delete(this.evidenceKey(context, model))
+    let catalog: CatalogEntry[]
+    try {
+      catalog = await this.catalogue(harness, context)
+    } catch (error) {
+      if (signal?.aborted) throw sanitizedAbortReason()
+      throw failureOf(error, this.lastDiscoveryError(harness, context.site, context.accountId))
+    }
+    if (signal?.aborted) throw sanitizedAbortReason()
+    const decision = toolUseDecision(catalog, model, Date.now(), context.site)
+    if (!decision.allowed) throw failureOf(new Error(decision.code ?? "BROWSER_TOOL_OPT_IN_REQUIRED"))
   }
 
   providerInfo(provider: string) {
-    // providerName also validates the exact allowlisted route.
+    // providerName also validates the exact allowlisted route. Once
+    // the registry harness is loaded, a per-account route shows its
+    // account label; before that, the short account ID suffix.
+    const accountId = accountForProvider(provider)
+    if (accountId && this.resolvedHarness) {
+      try {
+        const context = this.routeContext(this.resolvedHarness, provider)
+        if (context.account?.displayName)
+          return { id: provider, name: context.account.displayName }
+      } catch {}
+    }
     return { id: provider, name: providerName(provider) }
   }
 
@@ -81,26 +236,38 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
   }
 
   async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
-    const site = siteForProvider(provider)
-    // Same fail-closed gate as listModels: an unmapped or unconnected
-    // site never reaches catalogue discovery (or a browser launch).
-    // Resolution is an explicit selection, so the gate is a precise
-    // coded throw carrying lastDiscoveryError, never a silent miss.
-    const gate = modelGateError(this.harness.listSites().find((item) => item.id === site))
-    if (gate) {
-      const error = new Error(gate)
-      this.noteDiscoveryError(site, error)
-      throw failureOf(error, this.lastDiscoveryError(site))
+    const harness = await this.harness().catch((error) => { throw failureOf(error) })
+    const context = this.routeContext(harness, provider)
+    // Same fail-closed gate as listModels: an unmapped, unconnected
+    // or unknown/disabled account never reaches catalogue discovery
+    // (or a browser launch). Resolution is an explicit selection, so
+    // the gate is a precise coded throw carrying lastDiscoveryError,
+    // never a silent miss.
+    if (context.gate) {
+      const error = new Error(context.gate)
+      this.noteDiscoveryError(harness, context.site, error, context.accountId)
+      throw failureOf(error, this.lastDiscoveryError(harness, context.site, context.accountId))
     }
-    let models
+    let models: CatalogEntry[]
     try {
-      // Coalesced with any concurrent list/resolve for this site; one
-      // caller's abort does not cancel another caller's discovery
-      // (discovery sends no chat and is runtime-bounded).
-      models = await this.catalogue(site)
+      // Coalesced with any concurrent list/resolve for this
+      // site+account; one caller's abort does not cancel another
+      // caller's discovery (discovery sends no chat and is
+      // runtime-bounded), but the aborting caller stops waiting
+      // promptly instead of riding the full discovery to completion.
+      models = signal
+        ? await Promise.race([
+            this.catalogue(harness, context),
+            new Promise<never>((_resolve, reject) => {
+              if (signal.aborted) reject(sanitizedAbortReason())
+              else signal.addEventListener("abort",
+                () => reject(sanitizedAbortReason()), { once: true })
+            })
+          ])
+        : await this.catalogue(harness, context)
     } catch (error) {
       if (signal?.aborted) throw sanitizedAbortReason()
-      throw failureOf(error, this.lastDiscoveryError(site))
+      throw failureOf(error, this.lastDiscoveryError(harness, context.site, context.accountId))
     }
     if (signal?.aborted) throw sanitizedAbortReason()
     try {
@@ -109,19 +276,19 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
   }
 
   async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
-    const site = siteForProvider(provider)
-    const gate = modelGateError(this.harness.listSites().find((item) => item.id === site))
-    if (gate) {
-      // Enumerating all seven routes must not fail on the gated sites,
-      // so listing still returns no selectable models — but never
+    const harness = await this.harness().catch((error) => { throw failureOf(error) })
+    const context = this.routeContext(harness, provider)
+    if (context.gate) {
+      // Enumerating all routes must not fail on the gated sites, so
+      // listing still returns no selectable models — but never
       // silently: the coded gate is recorded as lastDiscoveryError
       // and logged once per provider+code until the gate clears.
-      const error = new Error(gate)
-      this.noteDiscoveryError(site, error)
-      const key = `${provider}:${gate}`
+      const error = new Error(context.gate)
+      this.noteDiscoveryError(harness, context.site, error, context.accountId)
+      const key = `${provider}:${context.gate}`
       if (!this.gateDiagnostics.has(key)) {
         this.gateDiagnostics.add(key)
-        console.error(`maxrouter: model discovery unavailable for ${provider} (${site}): ${gate}; lastDiscoveryError=${JSON.stringify(this.lastDiscoveryError(site))}; returning no selectable models; no automatic retry was sent`)
+        console.error(`maxrouter: model discovery unavailable for ${provider} (${context.site}): ${context.gate}; lastDiscoveryError=${JSON.stringify(this.lastDiscoveryError(harness, context.site, context.accountId))}; returning no selectable models; no automatic retry was sent`)
       }
       return []
     }
@@ -131,10 +298,11 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
       // A coded discovery throw surfaces precisely with the recorded
       // lastDiscoveryError; the host's previous inventory is not
       // replaced by a silent empty list, and nothing is retried.
-      return listedModelInfos(provider, await this.catalogue(site))
+      return listedModelInfos(provider, await this.catalogue(harness, context))
     } catch (error) {
-      if (!this.lastDiscoveryError(site)) this.noteDiscoveryError(site, error)
-      throw failureOf(error, this.lastDiscoveryError(site))
+      if (!this.lastDiscoveryError(harness, context.site, context.accountId))
+        this.noteDiscoveryError(harness, context.site, error, context.accountId)
+      throw failureOf(error, this.lastDiscoveryError(harness, context.site, context.accountId))
     }
   }
 
@@ -146,18 +314,40 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
         message: unsupportedControlsMessage(options),
       })
     }
+    // Validate the route/session/history shape before any harness or
+    // browser work; the account-bound request is rebuilt below once
+    // the route's account is resolved.
+    try { browserChatRequest(options) }
+    catch (error) { throw failureOf(error) }
+
+    const harness = await this.harness().catch((error) => { throw failureOf(error) })
+    const context = this.routeContext(harness, options.provider)
+    if (context.gate) {
+      const error = new Error(context.gate)
+      this.noteDiscoveryError(harness, context.site, error, context.accountId)
+      throw failureOf(error, this.lastDiscoveryError(harness, context.site, context.accountId))
+    }
+    // Tool schemas are gated on exact-identity L4 proof or a live
+    // owner opt-in; plain chat (and a tool-result continuation with
+    // no schemas re-offered) is not gated here.
+    if (options.tools?.length)
+      await this.ensureToolUseAllowed(harness, context, options.model, options.signal)
 
     let request: HarnessChat
-    try { request = browserChatRequest(options) }
+    try { request = browserChatRequest(options, context.accountId) }
     catch (error) { throw failureOf(error) }
 
     let result: HarnessResult
-    try { result = await this.harness.chat(request, options.signal) }
+    try { result = await harness.chat(request, options.signal) }
     catch (error) {
       if (options.signal?.aborted) throw sanitizedAbortReason()
       throw failureOf(error)
     }
 
+    // Aborted while the website turn completed: emit nothing. The
+    // landed answer stays recorded host-side by the runtime cache;
+    // a cancelled step must not receive chunks as if it finished.
+    if (options.signal?.aborted) throw sanitizedAbortReason()
     let chunks: StreamChunk[]
     try { chunks = resultChunks(result, options.tools) }
     catch (error) {
@@ -168,7 +358,10 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
     yield* chunks
   }
 
-  async dispose(): Promise<void> { await this.harness.dispose() }
+  async dispose(): Promise<void> {
+    const harness = await this.harness().catch(() => null)
+    await harness?.dispose()
+  }
 }
 
 export function apply(ctx: Context, config: Config): void {

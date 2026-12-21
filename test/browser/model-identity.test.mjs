@@ -27,10 +27,17 @@ test("scoped identity differs across site, mode, modality and provider for the s
     modelIdFor(arenaChat), modelIdFor(arenaCode),
     modelIdFor({ site: "arena", mode: "Side-by-Side", modality: "Text", value: "model-x" }),
     modelIdFor({ ...arenaChat, site: "duckai" }),
-    modelIdFor(g4fA), modelIdFor(g4fB),
-    modelIdFor({ ...g4fA, provider: null })
+    modelIdFor(g4fA), modelIdFor(g4fB)
   ])
-  expect(ids.size).toBe(7)
+  expect(ids.size).toBe(6)
+  // Provider dimension is site-closed: provider-less G4F and
+  // invented providers elsewhere never mint an identity.
+  expect(() => modelIdFor({ ...g4fA, provider: null }))
+    .toThrow(/INVALID_MODEL_IDENTITY/)
+  expect(modelIdFor({ site: "arena", mode: "Side-by-Side",
+    modality: "Text", provider: "slot-a", value: "model-x" }))
+    .not.toBe(modelIdFor({ site: "arena", mode: "Side-by-Side",
+      modality: "Text", provider: "slot-b", value: "model-x" }))
 })
 
 test("scoped identity is stable within scope and carries a versioned prefix", () => {
@@ -93,9 +100,9 @@ test("scope key groups one catalogue without the model value", () => {
 
 test("identity creation fails closed on unknown sites and invalid values", () => {
   expect([...KNOWN_SITE_IDS].sort()).toEqual(
-    ["arena", "askai", "duckai", "g4f", "gemma", "infinall", "t3-chat"])
+    ["arena", "askai", "deepseek", "duckai", "g4f", "gemma", "infinall", "t3-chat"])
   for (const bad of [
-    { site: "eighth-site", value: "v" }, { site: "", value: "v" },
+    { site: "ninth-site", value: "v" }, { site: "", value: "v" },
     { value: "v" }, { site: "duckai" }, { site: "duckai", value: "" },
     { site: "duckai", value: "   " }, { site: "duckai", value: 42 },
     { site: "duckai", value: "x".repeat(257) },

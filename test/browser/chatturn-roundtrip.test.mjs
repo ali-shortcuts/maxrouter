@@ -18,7 +18,7 @@
 // WAVE5-17: the former test.failing "BUG R<n>:" cases are promoted
 // to regular tests now that R1-R5 are fixed in runtime.mjs.
 import { test as bunTest, expect } from "bun:test"
-const test = (name, fn) => bunTest(name, fn, 25_000)
+const test = (name, fn, opts) => typeof fn === "object" ? bunTest(name, opts, fn.timeout ?? 25_000) : bunTest(name, fn, 25_000)
 test.failing = (name, fn) => bunTest.failing(name, fn, 25_000)
 import { mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -322,6 +322,26 @@ test("R1: keyed first-turn uncertain landed retry reconciles instead of CONFLICT
     const landed = await f.turn(messages)
     expect(landed.text).toBe("late landed keyed answer")
     expect(landed.dispatchCount).toBe(0)
+    expect(f.sends).toHaveLength(1)
+    f.expectNoClaimLeak()
+  } finally { await f.runtime.dispose() }
+})
+
+test("R1: keyed uncertain retry with closed tab stays TURN_UNCERTAIN, never CONFLICT", async () => {
+  // Live Duck.ai/Magpie evidence (2026-12-21): one dispatch, busy
+  // seen, no answer landed, turn uncertain; the host's identical
+  // retry surfaced BROWSER_CONVERSATION_CONFLICT because find()'s
+  // live-entry guard fired and the tab was already closed, so
+  // reconciliation could not run. The true state is uncertain.
+  const f = await fixture()
+  try {
+    f.scriptSend(async () => { throw new Error("BROWSER_RESPONSE_TIMEOUT") })
+    const messages = [{ role: "user", content: "keyed uncertain closed tab q" }]
+    await expect(f.turn(messages)).rejects.toThrow("BROWSER_TURN_UNCERTAIN")
+    expect(f.sends).toHaveLength(1)
+    await f.entries()[0].page.close()
+    f.scriptSend(async () => "MUST NOT DISPATCH")
+    await expect(f.turn(messages)).rejects.toThrow("BROWSER_TURN_UNCERTAIN")
     expect(f.sends).toHaveLength(1)
     f.expectNoClaimLeak()
   } finally { await f.runtime.dispose() }

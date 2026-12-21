@@ -16,7 +16,14 @@ export const ACTION_LABELS = Object.freeze({
   newChat: ["new chat", "start new chat", "start a new chat", "new conversation", "\u06af\u0641\u062a\u06af\u0648\u06cc \u062c\u062f\u06cc\u062f", "\u06af\u0641\u062a\u200c\u0648\u06af\u0648\u06cc \u062c\u062f\u06cc\u062f"],
   model: ["model", "models", "select model", "select a model", "choose model", "choose a model", "change model", "\u0627\u0646\u062a\u062e\u0627\u0628 \u0645\u062f\u0644"],
   stop: ["stop", "stop generating", "stop generation", "stop response", "\u062a\u0648\u0642\u0641", "\u062a\u0648\u0642\u0641 \u062a\u0648\u0644\u06cc\u062f"],
-  copy: ["copy", "copy response", "copy message", "\u06a9\u067e\u06cc", "\u06a9\u067e\u06cc \u067e\u0627\u0633\u062e"]
+  copy: ["copy", "copy response", "copy message", "\u06a9\u067e\u06cc", "\u06a9\u067e\u06cc \u067e\u0627\u0633\u062e"],
+  // DeepSeek Chat reviewed labels (2026-12-21): toggles are styling-only,
+  // done row carries Read aloud + Usage cost; hints only, never raw text.
+  deepThinkToggle: ["deepthink"],
+  searchToggle: ["search"],
+  readAloud: ["read aloud"],
+  usageCost: ["usage cost"],
+  messageDeepSeek: ["message deepseek"]
 })
 export const CONTROL_SELECTOR = 'input[type="radio"], label, [tabindex], textarea, [contenteditable="true"], button, select, [role="button"], [role="option"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="listbox"], [role="menu"], [role="radio"], [role="combobox"]'
 

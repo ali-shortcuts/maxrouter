@@ -127,7 +127,7 @@ test("Arena menu inspector captures only visible Mode, Modality and Model labels
     getClientRects: () => [{}],
     matches: () => false,
     querySelectorAll: (selector) => {
-      if (selector === '[role="option"], [role="menuitem"], [role="menuitemradio"], [role="radio"], button, option') return children
+      if (selector.includes("button") && selector.includes('role="option"')) return children
       if (selector.includes('role="option"')) return children.filter((x) => x.getAttribute("role") === "option" || x.getAttribute("role") === "menuitem")
       return children
     }
@@ -143,7 +143,10 @@ test("Arena menu inspector captures only visible Mode, Modality and Model labels
   const result = arenaMenuMetadata([mode, model, modality, ignored])
   expect(result.map((x) => x.kind)).toEqual(["mode", "model", "modality"])
   expect(result[0].options.map((x) => x.label)).toEqual(["ChatCompare and test latest models", "AgentLet agents do work"])
-  expect(result[1].options).toEqual([{ label: "MaxRouter", role: "option", disabled: false, selected: true, locked: false, upgrade: false }])
+  expect(result[1].options).toHaveLength(1)
+  expect(result[1].options[0]).toMatchObject({ label: "MaxRouter", role: "option", disabled: false, selected: true, locked: false, upgrade: false })
+  expect(result[1].options[0].attributes).toMatchObject({ "data-model-id": true, "aria-selected": true })
+  expect(result[1].options[0].state).toMatchObject({ ariaSelected: "true", ariaChecked: null })
   expect(result[2].options[0].label).toBe("ImageGenerate and edit images")
   expect(JSON.stringify(result)).not.toContain("private-backend-id")
   expect(JSON.stringify(result)).not.toContain("Private conversation title")
@@ -166,7 +169,7 @@ test("Arena inspector commands allow only fixed first-party views and read-only 
   for (const command of ["view https://evil.test", "view arbitrary", "send", "click model", "31", "-1"]) {
     expect(arenaInspectionCommand(command)).toBeNull()
   }
-  expect(ARENA_VIEWS).toMatchObject({ direct: "/direct", text: "/text/direct", side: "/side-by-side", agent: "/agent", code: "/code" })
+  expect(ARENA_VIEWS).toMatchObject({ direct: "/direct", text: "/text", side: "/side-by-side", agent: "/agent", code: "/code" })
 })
 
 test("Arena local inspector is manual-only and does not automate login, selection or submission", async () => {
@@ -231,7 +234,21 @@ test("Arena summary codes Text/Code/Side-by-Side completeness and merges latest 
     completeArenaSnap("side", "2026-12-19T11:02:00Z")
   ])
   expect(done.completeness).toMatchObject({ code: "ARENA_CAPTURE_COMPLETE", complete: true, completeSurfaceCount: 3 })
-  expect(done.guidance).toEqual([expect.objectContaining({ code: "ARENA_GUIDE_SUMMARY_READY", command: "summary" })])
+  // Anonymous/undeclared captures are catalogue evidence only: the
+  // owner must declare signed-in before summary is mapping-ready.
+  expect(done.ownerMappingReady).toBe(false)
+  expect(done.guidance).toEqual([expect.objectContaining({ code: "ARENA_GUIDE_DECLARE_AUTH_STATE", command: "signed-in" })])
+  const signedDone = arenaModelInventory([
+    completeArenaSnap("text", "2026-12-19T11:00:00Z"),
+    completeArenaSnap("code", "2026-12-19T11:01:00Z"),
+    completeArenaSnap("side", "2026-12-19T11:02:00Z")
+  ], { authState: "signed-in" })
+  // Menu completeness alone is no longer mapping-ready: trigger/
+  // attribute/phase/scope evidence is also required (fail-closed).
+  expect(signedDone.ownerMappingReady).toBe(false)
+  expect(signedDone.scopeEvidence.complete).toBe(false)
+  expect(signedDone.guidance.map((step) => step.code))
+    .toContain("ARENA_GUIDE_CAPTURE_SCOPE_EVIDENCE")
 
   const empty = arenaModelInventory([])
   expect(empty.completeness.code).toBe("ARENA_CAPTURE_NOT_STARTED")
@@ -376,9 +393,11 @@ test("Arena menu metadata flags locked/upgrade rows and drops identity-shaped pi
   const [result] = arenaMenuMetadata([menu])
   expect(result.kind).toBe("model")
   expect(result.label).toBeNull()
-  expect(result.options[0]).toEqual({
+  expect(result.options[0]).toMatchObject({
     label: "MaxRouter", role: "option", disabled: false, selected: true, locked: false, upgrade: false
   })
+  expect(result.options[0].attributes).toMatchObject({ "data-model-id": true })
+  expect(result.options[0].state).toMatchObject({ ariaSelected: "true" })
   expect(result.options[1]).toMatchObject({ label: "locked-model-max", locked: true, upgrade: true })
   expect(result.options[2]).toMatchObject({ label: "kimi-k3.1-pro-max", locked: false, upgrade: false })
   expect(JSON.stringify(result)).not.toContain("Private Owner Name")
@@ -480,8 +499,17 @@ test("Arena inspector: virtualized windows union, declared totals and picker cap
     : makeNode("button", {}, `btn-${i}`))
   const [fullMenu] = arenaMenuMetadata([
     makeNode("div", { role: "listbox", "aria-label": "Model" }, "", manyControls)])
-  expect(fullMenu.truncated).toBe(false)
-  expect(fullMenu.options).toHaveLength(10)
+  // Plain-button rows inside a proven model picker are model rows
+  // (unified search+filter picker), so 250 rows cap at 120 truncated;
+  // exactly 120 rows is not truncation.
+  expect(fullMenu.truncated).toBe(true)
+  expect(fullMenu.options).toHaveLength(120)
+  const exactRows = Array.from({ length: 120 }, (_, i) =>
+    makeNode("button", {}, `model-${i}`))
+  const [exactMenu] = arenaMenuMetadata([
+    makeNode("div", { role: "dialog", "aria-label": "Text Models" }, "", exactRows)])
+  expect(exactMenu.truncated).toBe(false)
+  expect(exactMenu.options).toHaveLength(120)
   for (const wrap of [
     makeNode("div", { "aria-hidden": "true" }),
     makeNode("div", {}, "", [], { style: { visibility: "hidden" } }),
@@ -493,4 +521,95 @@ test("Arena inspector: virtualized windows union, declared totals and picker cap
     container.querySelectorAll = () => [option]
     expect(JSON.stringify(arenaMenuMetadata([container]))).not.toContain("HiddenModel")
   }
+})
+
+test("Arena inspector records picker search/filter facts and identity attribute names only", async () => {
+  const { arenaMenuMetadata, arenaModelInventory, safeArenaLabel } =
+    await import("../../bin/inspect-arena-menus.mjs")
+  // Bidi/ZW decoration never exports raw; the exact label survives.
+  expect(safeArenaLabel("Max\u202eRouter")).toBe("MaxRouter")
+  expect(safeArenaLabel("Max\u200b Router")).toBe("Max Router")
+  const makeNode = (tagName, attrs = {}, textContent = "", children = [], extra = {}) => {
+    const element = {
+      tagName: tagName.toUpperCase(), textContent, disabled: false, children,
+      parentElement: null,
+      attributes: Object.entries(attrs).map(([name, value]) => ({ name, value: String(value) })),
+      getAttribute: (name) => attrs[name] ?? null,
+      getClientRects: () => [{}], matches: () => false,
+      querySelectorAll: (selector) => {
+        if (selector.includes('role="heading"')) return []
+        if (selector.includes("searchbox")) return children.filter((x) => x.tagName === "INPUT")
+        // The unified option selector also names tab/treeitem/button;
+        // route it before the chip selector so rows and chips both show.
+        if (selector.includes('role="option"'))
+          return children.filter((x) => x.getAttribute("role") === "option" || x.tagName === "BUTTON")
+        if (selector.includes('role="tab"')) return children.filter((x) => x.tagName === "BUTTON")
+        return children.filter((x) => x.getAttribute("role") === "option")
+      },
+      ...extra
+    }
+    children.forEach((child) => { child.parentElement = element })
+    return element
+  }
+  const search = makeNode("input", { type: "search", role: "searchbox", placeholder: "Search models" }, "", [], { value: "private query text" })
+  const chips = ["Text", "Code", "Image", "Search"].map((label) =>
+    makeNode("button", { "aria-pressed": label === "Code" ? "true" : "false" }, label))
+  const rows = [
+    makeNode("div", { role: "option", "data-model-id": "private-backend-1", "data-testid": "private-1", "aria-checked": "true", class: "hashed-class" }, "Max Router"),
+    makeNode("div", { role: "option", "data-model-id": "private-backend-2", "aria-checked": "false" }, "model-a")
+  ]
+  const menu = makeNode("div", { role: "dialog", "aria-label": "Text Models" }, "", [search, ...chips, ...rows])
+  const [result] = arenaMenuMetadata([menu])
+  expect(result.kind).toBe("model")
+  expect(result.search).toEqual({ present: true, prefilled: true })
+  // Unified shape: rich chip array plus the label/active summary.
+  expect(result.filterSummary).toEqual({ labels: ["Text", "Code", "Image", "Search"], activeLabels: ["Code"] })
+  expect(result.filters).toEqual([
+    expect.objectContaining({ label: "Text", selected: false }),
+    expect.objectContaining({ label: "Code", selected: true }),
+    expect.objectContaining({ label: "Image", selected: false }),
+    expect.objectContaining({ label: "Search", selected: false })
+  ])
+  expect(result.identityAttributeNames).toContainEqual({ name: "data-model-id", rowCount: 2 })
+  expect(result.identityAttributeNames).toContainEqual({ name: "data-testid", rowCount: 1 })
+  expect(result.identityAttributeNames).toContainEqual({ name: "aria-checked", rowCount: 2 })
+  expect(result.identityAttributeNames.map((x) => x.name)).not.toContain("class")
+  const json = JSON.stringify(result)
+  for (const secret of ["private-backend", "private-1", "private query", "hashed-class"])
+    expect(json).not.toContain(secret)
+
+  // Inventory: a prefilled search or a filter that does not match the
+  // surface modality is a filtered subset, never a complete capture.
+  const filteredSnap = (pickerFacts) => arenaSnap("text", [
+    arenaMenu("mode", [{ label: "Chat", selected: true }, "Agent"]),
+    arenaMenu("modality", [{ label: "Text", selected: true }, "Code"]),
+    { ...arenaMenu("model", [{ label: "Max Router", selected: true }, "model-a"]), ...pickerFacts }
+  ])
+  const prefilled = arenaModelInventory([filteredSnap({ search: { present: true, prefilled: true } })])
+  expect(prefilled.completeness.surfaces.text).toMatchObject({
+    code: "ARENA_SURFACE_PARTIAL_FILTERED_MODEL_MENU", complete: false, filtered: true })
+  expect(prefilled.guidance).toContainEqual(expect.objectContaining({
+    code: "ARENA_GUIDE_CLEAR_PICKER_FILTER", view: "text", menu: "model" }))
+  const codeFiltered = arenaModelInventory([filteredSnap({
+    search: { present: true, prefilled: false },
+    filters: { labels: ["Text", "Code"], activeLabels: ["Code"] } })])
+  expect(codeFiltered.completeness.surfaces.text.code).toBe("ARENA_SURFACE_PARTIAL_FILTERED_MODEL_MENU")
+  const matching = arenaModelInventory([filteredSnap({
+    search: { present: true, prefilled: false },
+    filters: { labels: ["Text", "Code", "Image", "Search"], activeLabels: ["Text"] },
+    identityAttributeNames: [{ name: "data-model-id", rowCount: 2 },
+      { name: "owner@example.test", rowCount: 1 }, { name: "data-x", rowCount: 99999 }]
+  })])
+  expect(matching.completeness.surfaces.text.code).toBe("ARENA_SURFACE_COMPLETE")
+  expect(matching.byView.text.modelPickers[0].identityAttributeNames)
+    .toEqual([{ name: "data-model-id", rowCount: 2 }, { name: "data-x", rowCount: 2 }])
+  expect(JSON.stringify(matching)).not.toContain("owner@example.test")
+  // Duplicate spelling variants of the router label are ambiguous.
+  const dupRouter = arenaModelInventory([arenaSnap("text", [
+    arenaMenu("mode", [{ label: "Chat", selected: true }]),
+    arenaMenu("modality", [{ label: "Text", selected: true }]),
+    arenaMenu("model", [{ label: "Max Router", selected: true }, "MaxRouter", "model-a"])
+  ])])
+  expect(dupRouter.byView.text.counts.duplicateWithinPickerLabelCount).toBe(1)
+  expect(dupRouter.completeness.surfaces.text.code).toBe("ARENA_SURFACE_PARTIAL_AMBIGUOUS_MODEL_ROWS")
 })

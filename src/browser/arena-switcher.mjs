@@ -10,13 +10,16 @@
 // only way in, and the synthetic fixture DOM at the bottom exists so
 // the logic can be proven offline. Fixture mode can never dispatch.
 //
-// Sections are the five owner-facing surfaces: Text, Code,
-// Side-by-Side, Search (the "Web Search" modality) and Auto. They are
-// not five equivalent agent routes: only Text/Code are agent
-// candidates (see sites.mjs taxonomy); Side-by-Side is a comparison
-// surface whose answers are never merged, Search is an unmapped
-// modality, and Auto is orchestrator-chosen. Switching section never
-// by itself makes a section dispatch-eligible.
+// Scope axes (signed-in structural evidence, 2026-12-20; labels and
+// states only, no selectors): Mode is Chat or Agent; Modality is
+// Text, Code, Web Search, Image, Video or Auto. A switchable section
+// is one Chat modality. They are not equivalent agent routes: only
+// Chat+Text / Chat+Code are agent candidates; Web Search/Image/Video
+// are outside the agent bridge and Auto is orchestrator-chosen.
+// Side-by-side is NOT a section: it is composer state entered via
+// "@" adding up to 2 models inside an underlying modality, and its
+// answers are never merged. Switching section never by itself makes
+// a section dispatch-eligible.
 //
 // Abstract driver interface (implemented later from reviewed
 // signed-in evidence; observations are normalized data, never DOM):
@@ -32,18 +35,30 @@
 //        unproven = fail closed.
 //
 //   observation = {
-//     section,            // active section id/name, or null
-//     candidates,         // [{ section, label, active, disabled, locked }]
+//     mode,               // page Mode: "Chat" | "Agent" | null
+//     modeCandidates,     // [{ mode, label, active, disabled, locked }]
+//     modality,           // page Modality name, or null
+//     section,            // active Chat-modality section id/name, or null
+//     candidates,         // modality controls:
+//                         // [{ section, label, active, disabled, locked }]
 //     turnState,          // see ARENA_TURN_STATES
 //     busy, draftPresent, // booleans; a draft blocks switching
 //     challenge, rateLimited, httpStatus, locked, loginRequired,
+//     termsRequired,      // first-send Terms dialog: owner stop only,
+//                         // the driver has no accept path at all
 //     accountState,       // "signed-in" | "guest" | "unknown"
+//     accountFingerprint, // opaque "arena-account-<sha256>" or null;
+//                         // never a raw account ID/email
 //     selectedLabel,      // picker trigger label, or null
-//     slots,              // Side-by-Side: [{ slot, label }] or null
+//     composer,           // { sideBySideActive, mentionEntry: "@"|null,
+//                         //   mentionModels: [label, label?] }
 //     picker              // { open, virtualized, complete, totalCount,
+//                         //   filter, searchQuery,
 //                         //   rows: [{ label, rowKey, selected,
 //                         //            disabled, locked }] } or null
 //   }
+// Missing Mode/Modality/composer evidence is unproven scope, never a
+// default: a driver that cannot report it fails closed.
 //
 // Rules enforced here:
 // - Transitions only between turns: any other turn state, a busy
@@ -54,46 +69,98 @@
 // - Wrong-section detection: the observed active section must match
 //   the expected source before activation and the target after it.
 //   A third section is drift: stop, never corrective-click in a loop.
-// - Locked / 429 / challenge / login are coded stops, in that
-//   precedence challenge first (a 429 carrying a visible challenge
-//   waits for the human). Nothing retries, rotates or bypasses.
-// - Identity is scoped per section: the same visible label in Text
-//   and Code is two identities (model-identity.mjs ui2 ids), a
-//   MaxRouter/-max label stays an orchestrator-chosen router label,
-//   Auto has no named model, and Side-by-Side identity is the pair
-//   of slot labels, never a merged single label.
+// - Locked / 429 / challenge / login / Terms are coded stops,
+//   challenge first (a 429 carrying a visible challenge waits for
+//   the human). Nothing retries, rotates, bypasses or auto-accepts
+//   Terms: acceptance is the owner's visible choice only.
+// - Identity is scoped per (Mode, Modality, picker filter, account
+//   state): the same visible label in Text and Code is two
+//   identities (model-identity.mjs ui2 ids). A picker read under a
+//   different filter (Text/Code/Image/Search) or a non-empty picker
+//   search query is a narrowed catalogue and proves no identity for
+//   this section. Video/Auto have no observed picker filter, so a
+//   picker never proves their identity.
+// - "Max Router" (exact spaced spelling; MaxRouter/-max likewise)
+//   and Auto are explicit-owner-choice only, enforced here at the
+//   driver boundary, not just in routing/wiring: landing on a
+//   router label without an explicit exact-label choice stalls.
+// - "@" composer side-by-side blocks switching and single-model
+//   dispatch while active; its identity is the mentioned pair under
+//   the underlying modality, never a merged single label.
 // - Mid-switch stalls checkpoint their phase (snapshot()/restore())
 //   so resume re-verifies or re-announces without re-clicking. If
 //   activation was attempted and its outcome is unknown, resume
 //   refuses to click again unless the owner explicitly retries.
+//   Snapshot integrity is an UNKEYED hash (corruption detection,
+//   not authentication): a restored snapshot is untrusted, so
+//   resume requires explicit owner re-authorization in the live
+//   call before it may click, announce or become dispatch-
+//   eligible, and snapshot-carried explicit-choice/retry claims
+//   authorize nothing after restore.
+// - Account identity is bound by an opaque hashed fingerprint
+//   (accountFingerprint: "arena-account-<sha256>", produced by the
+//   driver from the isolated profile/account; a raw account ID or
+//   email is never accepted, stored or echoed). Identity scope,
+//   the switch checkpoint and dispatch guard all bind its hash;
+//   an unknown or changed fingerprint fails closed.
 // - A completed switch is announced exactly once via onEvent, even
 //   across a stall/resume or a throwing announcer.
 import { createHash, randomUUID } from "node:crypto"
 import { classifyArenaPickerLabel } from "./sites.mjs"
-import { createModelIdentity, modelScopeKey } from "./model-identity.mjs"
+import { canonicalModelLabelKey, createModelIdentity, isPlaceholderModelLabel, modelScopeKey } from "./model-identity.mjs"
+import { ARENA_EVIDENCE_MODES, ARENA_EVIDENCE_MODALITIES, validateArenaSideBySideMentions } from "./arena-evidence.mjs"
 
 const digest = (text) => createHash("sha256").update(text).digest("hex")
 const freeze = (value) => Object.freeze(value)
+// Opaque account/profile fingerprint: the driver hashes the
+// isolated profile/account identity itself; only this hashed form
+// may cross into observations, identity scope or checkpoints. A
+// raw ID/email never matches, so it can never be stored or echoed.
+export const ARENA_ACCOUNT_FINGERPRINT = /^arena-account-[a-f0-9]{64}$/
+export function arenaAccountFingerprintHash(value) {
+  if (value === undefined || value === null) return null
+  if (typeof value !== "string" || !ARENA_ACCOUNT_FINGERPRINT.test(value))
+    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      "account fingerprint must be the opaque hashed form; raw account identifiers are never accepted")
+  return digest(value)
+}
 
+export const ARENA_MODES = freeze(["Chat", "Agent"])
+// Picker search filters observed signed-in; note "Search" here is
+// the filter spelling of the "Web Search" modality. No Video or
+// Auto filter was observed, so those sections carry pickerFilter
+// null and a picker read can never prove their identity.
+export const ARENA_PICKER_FILTERS = freeze(["Text", "Code", "Image", "Search"])
+export const ARENA_COMPOSER_SIDE_BY_SIDE = freeze({
+  entry: "@", maxModels: 2, kind: "composer-state",
+  section: false, agentCandidate: false
+})
+const sectionDef = (entry) => freeze({ mode: "Chat", kind: "modality",
+  agentCandidate: false, orchestratorChosen: false,
+  requiresExplicitOwnerChoice: false, ...entry })
 export const ARENA_SECTIONS = freeze([
-  freeze({ id: "text", name: "Text", mode: "Chat", modality: "Text",
-    kind: "modality", agentCandidate: true, orchestratorChosen: false }),
-  freeze({ id: "code", name: "Code", mode: "Chat", modality: "Code",
-    kind: "modality", agentCandidate: true, orchestratorChosen: false }),
-  freeze({ id: "side-by-side", name: "Side-by-Side", mode: "Side-by-Side",
-    modality: "Text", kind: "comparison-surface",
-    agentCandidate: false, orchestratorChosen: false }),
-  freeze({ id: "search", name: "Search", mode: "Chat", modality: "Web Search",
-    kind: "modality", agentCandidate: false, orchestratorChosen: false }),
-  freeze({ id: "auto", name: "Auto", mode: "Chat", modality: "Auto",
-    kind: "orchestrator", agentCandidate: false, orchestratorChosen: true })
+  sectionDef({ id: "text", name: "Text", modality: "Text",
+    pickerFilter: "Text", agentCandidate: true }),
+  sectionDef({ id: "code", name: "Code", modality: "Code",
+    pickerFilter: "Code", agentCandidate: true }),
+  sectionDef({ id: "search", name: "Web Search", modality: "Web Search",
+    pickerFilter: "Search" }),
+  sectionDef({ id: "image", name: "Image", modality: "Image",
+    pickerFilter: "Image" }),
+  sectionDef({ id: "video", name: "Video", modality: "Video",
+    pickerFilter: null }),
+  sectionDef({ id: "auto", name: "Auto", modality: "Auto",
+    pickerFilter: null, kind: "orchestrator", orchestratorChosen: true,
+    requiresExplicitOwnerChoice: true })
 ])
 const SECTION_BY_ID = new Map(ARENA_SECTIONS.map((s) => [s.id, s]))
-// Exact names and ids only; "Web Search" is the modality spelling of
-// the Search section. "Battle" is never an alias for Side-by-Side.
+// Exact names and ids only; "Search" is the picker-filter spelling
+// of the Web Search section. Agent/Chat are Modes, "@" side-by-side
+// is composer state, "Max Router" is a picker label and "Battle" is
+// nothing: none of them is a section alias.
 const SECTION_ALIASES = new Map([
   ...ARENA_SECTIONS.flatMap((s) => [[s.id, s], [s.name, s]]),
-  ["Web Search", SECTION_BY_ID.get("search")]
+  ["Search", SECTION_BY_ID.get("search")]
 ])
 export function arenaSection(value) {
   const section = typeof value === "string" ? SECTION_ALIASES.get(value) : undefined
@@ -124,7 +191,15 @@ export const ARENA_SWITCH_CODES = freeze([
   "BROWSER_ARENA_IDENTITY_UNPROVEN", "BROWSER_ARENA_IDENTITY_DRIFT",
   "BROWSER_ARENA_OBSERVATION_INVALID", "BROWSER_ARENA_DRIVER_INVALID",
   "BROWSER_ARENA_SNAPSHOT_INVALID", "BROWSER_CAPTCHA_REQUIRED",
-  "BROWSER_RATE_LIMITED", "BROWSER_LOGIN_REQUIRED"
+  "BROWSER_ARENA_TERMS_GATE",
+  "BROWSER_RATE_LIMITED", "BROWSER_LOGIN_REQUIRED",
+  "BROWSER_ACCESS_DENIED", "BROWSER_SITE_ERROR",
+  "BROWSER_ARENA_TERMS_REQUIRED", "BROWSER_ARENA_COMPOSER_SIDE_BY_SIDE",
+  "ARENA_ROUTER_REQUIRES_OWNER_CHOICE",
+  "BROWSER_ARENA_SNAPSHOT_REAUTHORIZATION_REQUIRED",
+  // Production driver absent (arena-production.mjs): exact coded
+  // mapping-required, never a guessed-selector fallback.
+  "BROWSER_MAPPING_REQUIRED"
 ])
 
 export function switchError(code, detail, extra = {}) {
@@ -148,12 +223,21 @@ export function switchError(code, detail, extra = {}) {
 const OBSERVATION_KEYS = new Set([
   "section", "candidates", "turnState", "busy", "draftPresent",
   "challenge", "rateLimited", "httpStatus", "locked", "loginRequired",
-  "accountState", "selectedLabel", "slots", "picker"
+  "accountState", "accountFingerprint", "selectedLabel", "slots", "picker",
+  // Signed-in evidence axes: Mode and Modality are separate axes,
+  // @ mentions remodel Side-by-Side as composer state, and a
+  // first-send Terms dialog is a human gate. All optional.
+  "mode", "modeCandidates", "modality", "mentions", "termsGate",
+  "termsRequired", "composer"
 ])
 const CANDIDATE_KEYS = new Set(["section", "label", "active", "disabled", "locked"])
+const MODE_CANDIDATE_KEYS = new Set(["mode", "label", "active", "disabled", "locked"])
 const ROW_KEYS = new Set(["label", "rowKey", "selected", "disabled", "locked"])
-const PICKER_KEYS = new Set(["open", "virtualized", "complete", "totalCount", "rows"])
+const PICKER_KEYS = new Set(["open", "virtualized", "complete", "totalCount",
+  "filter", "searchQuery", "rows"])
 const SLOT_KEYS = new Set(["slot", "label"])
+const MENTION_KEYS = new Set(["label"])
+const COMPOSER_KEYS = new Set(["sideBySideActive", "mentionEntry", "mentionModels"])
 const ACCOUNT_STATES = new Set(["signed-in", "guest", "unknown"])
 const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v)
 const invalidObs = (detail) => switchError("BROWSER_ARENA_OBSERVATION_INVALID", detail)
@@ -172,14 +256,71 @@ function labelField(value, label, { nullable = true } = {}) {
     if (nullable) return null
     throw invalidObs(`${label} is required`)
   }
-  if (typeof value !== "string" || !value.trim() || value.trim().length > 256)
-    throw invalidObs(`${label} must be a bounded non-empty label`)
+  if (typeof value !== "string" || !value.trim() || value.trim().length > 256
+      || /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(value))
+    throw invalidObs(`${label} must be a bounded non-empty label without control or bidi-spoof characters`)
   return value.trim()
+}
+
+// Composer "@" side-by-side state. Active requires the "@" entry
+// and 1..2 mentioned models (up to 2 observed); inactive requires
+// no entry and no mentions. Anything between is malformed evidence,
+// never a section. Absent composer evidence stays null = unproven.
+export function validateArenaComposer(raw) {
+  if (raw === undefined || raw === null) return null
+  if (!isObject(raw)) throw invalidObs("composer must be an object or null")
+  exactKeys(raw, COMPOSER_KEYS, "composer")
+  const active = boolField(raw, "sideBySideActive", "composer")
+  const entry = raw.mentionEntry === undefined ? null : raw.mentionEntry
+  if (entry !== null && entry !== ARENA_COMPOSER_SIDE_BY_SIDE.entry)
+    throw invalidObs("composer.mentionEntry must be \"@\" or null")
+  if (!Array.isArray(raw.mentionModels)
+      || raw.mentionModels.length > ARENA_COMPOSER_SIDE_BY_SIDE.maxModels)
+    throw invalidObs("composer.mentionModels must list at most 2 models")
+  const mentionModels = freeze(raw.mentionModels.map((label, index) =>
+    labelField(label, `composer.mentionModels[${index}]`,
+      { nullable: false })))
+  if (active !== (entry === "@" && mentionModels.length >= 1))
+    throw invalidObs("composer side-by-side state disagrees with its "
+      + "\"@\" entry / mentioned models")
+  if (!active && mentionModels.length !== 0)
+    throw invalidObs("inactive composer side-by-side lists no models")
+  return freeze({ sideBySideActive: active, mentionEntry: entry,
+    mentionModels })
 }
 
 export function validateArenaObservation(raw) {
   if (!isObject(raw)) throw invalidObs("observation must be an object")
   exactKeys(raw, OBSERVATION_KEYS, "observation")
+  const mode = raw.mode === undefined ? null : raw.mode
+  if (mode !== null && !ARENA_MODES.includes(mode))
+    throw invalidObs("observation.mode must be Chat, Agent or null")
+  const modalitySection = raw.modality === undefined || raw.modality === null
+    ? null : trySection(raw.modality)
+  // Modality is the exact page label ("Web Search", not its filter
+  // spelling "Search" and not a section id): scope evidence is exact.
+  if (raw.modality !== undefined && raw.modality !== null
+      && (!modalitySection || modalitySection.modality !== raw.modality))
+    throw invalidObs("observation.modality is not an exact Arena modality")
+  if (raw.modeCandidates !== undefined
+      && (!Array.isArray(raw.modeCandidates) || raw.modeCandidates.length > 8))
+    throw invalidObs("observation.modeCandidates must be a bounded array")
+  const modeCandidates = freeze((raw.modeCandidates ?? []).map(
+    (candidate, index) => {
+      if (!isObject(candidate))
+        throw invalidObs(`modeCandidates[${index}] must be an object`)
+      exactKeys(candidate, MODE_CANDIDATE_KEYS, `modeCandidates[${index}]`)
+      if (!ARENA_MODES.includes(candidate.mode))
+        throw invalidObs(`modeCandidates[${index}].mode is unknown`)
+      return freeze({
+        mode: candidate.mode,
+        label: labelField(candidate.label,
+          `modeCandidates[${index}].label`, { nullable: false }),
+        active: boolField(candidate, "active", `modeCandidates[${index}]`),
+        disabled: boolField(candidate, "disabled", `modeCandidates[${index}]`),
+        locked: boolField(candidate, "locked", `modeCandidates[${index}]`)
+      })
+    }))
   const section = raw.section === undefined || raw.section === null
     ? null : trySection(raw.section)
   if (raw.section !== undefined && raw.section !== null && !section)
@@ -205,13 +346,24 @@ export function validateArenaObservation(raw) {
   const accountState = raw.accountState === undefined ? "unknown" : raw.accountState
   if (!ACCOUNT_STATES.has(accountState))
     throw invalidObs("observation.accountState is unknown")
+  const accountFingerprint = raw.accountFingerprint === undefined
+    ? null : raw.accountFingerprint
+  if (accountFingerprint !== null
+      && (typeof accountFingerprint !== "string"
+        || !ARENA_ACCOUNT_FINGERPRINT.test(accountFingerprint)))
+    throw invalidObs("observation.accountFingerprint must be the "
+      + "opaque hashed form or null; raw account identifiers are "
+      + "never accepted")
+  if (accountFingerprint !== null && accountState !== "signed-in")
+    throw invalidObs("observation.accountFingerprint claimed while "
+      + "not signed-in; account identity is contradictory")
   const httpStatus = raw.httpStatus === undefined ? null : raw.httpStatus
   if (httpStatus !== null
     && (!Number.isInteger(httpStatus) || httpStatus < 100 || httpStatus > 599))
     throw invalidObs("observation.httpStatus must be an HTTP status or null")
   let slots = null
   if (raw.slots !== undefined && raw.slots !== null) {
-    if (!Array.isArray(raw.slots) || raw.slots.length > 4)
+    if (!Array.isArray(raw.slots) || raw.slots.length === 0 || raw.slots.length > 4)
       throw invalidObs("observation.slots must be a bounded array or null")
     slots = freeze(raw.slots.map((slot, index) => {
       if (!isObject(slot)) throw invalidObs(`slots[${index}] must be an object`)
@@ -226,18 +378,38 @@ export function validateArenaObservation(raw) {
   if (raw.picker !== undefined && raw.picker !== null) {
     picker = validateArenaPicker(raw.picker)
   }
+  let mentions = null
+  if (raw.mentions !== undefined && raw.mentions !== null) {
+    if (!Array.isArray(raw.mentions) || raw.mentions.length > 2)
+      throw invalidObs("observation.mentions holds at most 2 @ mentions")
+    mentions = freeze(raw.mentions.map((mention, index) => {
+      if (!isObject(mention)) throw invalidObs(`mentions[${index}] must be an object`)
+      exactKeys(mention, MENTION_KEYS, `mentions[${index}]`)
+      return freeze({ label: labelField(mention.label,
+        `mentions[${index}].label`, { nullable: false }) })
+    }))
+    if (mentions.length === 2
+        && !validateArenaSideBySideMentions(
+          mentions.map((mention) => mention.label)).ok)
+      throw invalidObs("observation.mentions is not a valid ordered @ pair")
+  }
   return freeze({
+    mode, modeCandidates,
+    modality: modalitySection?.modality ?? null,
     section: section?.id ?? null,
     candidates: freeze(candidates),
-    turnState, accountState, httpStatus,
+    turnState, accountState, accountFingerprint, httpStatus,
     busy: boolField(raw, "busy", "observation"),
     draftPresent: boolField(raw, "draftPresent", "observation"),
     challenge: boolField(raw, "challenge", "observation"),
     rateLimited: boolField(raw, "rateLimited", "observation"),
     locked: boolField(raw, "locked", "observation"),
     loginRequired: boolField(raw, "loginRequired", "observation"),
+    termsRequired: boolField(raw, "termsRequired", "observation"),
     selectedLabel: labelField(raw.selectedLabel, "observation.selectedLabel"),
-    slots, picker
+    slots, mentions, composer: validateArenaComposer(raw.composer),
+    termsGate: boolField(raw, "termsGate", "observation"),
+    picker
   })
 }
 
@@ -249,10 +421,26 @@ export function validateArenaPicker(raw) {
   const totalCount = raw.totalCount === undefined ? null : raw.totalCount
   if (totalCount !== null && (!Number.isInteger(totalCount) || totalCount < 0))
     throw invalidObs("picker.totalCount must be a non-negative integer or null")
+  const virtualized = boolField(raw, "virtualized", "picker")
+  const filter = raw.filter === undefined ? null : raw.filter
+  if (filter !== null && !ARENA_PICKER_FILTERS.includes(filter))
+    throw invalidObs("picker.filter must be Text, Code, Image, Search or null")
+  let searchQuery = raw.searchQuery === undefined ? null : raw.searchQuery
+  if (searchQuery !== null) {
+    if (typeof searchQuery !== "string" || searchQuery.length > 128
+        || /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/
+          .test(searchQuery))
+      throw invalidObs("picker.searchQuery must be a bounded string or null")
+    searchQuery = searchQuery.trim() || null
+  }
   return freeze({
     open: boolField(raw, "open", "picker"),
-    virtualized: boolField(raw, "virtualized", "picker"),
-    complete: boolField(raw, "complete", "picker"),
+    virtualized, filter, searchQuery,
+    // A non-virtualized menu read is the whole menu unless the
+    // driver explicitly reports it incomplete; a virtualized
+    // window is complete only when the driver proves it.
+    complete: raw.complete === undefined ? !virtualized
+      : boolField(raw, "complete", "picker"),
     totalCount,
     rows: freeze(raw.rows.map((row, index) => {
       if (!isObject(row)) throw invalidObs(`picker.rows[${index}] must be an object`)
@@ -273,7 +461,9 @@ export function validateArenaPicker(raw) {
 }
 
 // Coded stops, challenge first: a 429/403 carrying a visible
-// challenge is human-actionable; a bare 429 is a pacing stop; locked
+// challenge is human-actionable; a first-send Terms dialog is the
+// owner's visible choice and is never auto-accepted (the driver
+// interface has no accept path); a bare 429 is a pacing stop; locked
 // and login never get clicked through. Returns null when clear.
 export function classifyArenaStop(observation) {
   const obs = observation?.candidates ? observation
@@ -281,44 +471,133 @@ export function classifyArenaStop(observation) {
   if (obs.challenge)
     return freeze({ kind: "challenge", code: "BROWSER_CAPTCHA_REQUIRED",
       action: "solve-in-browser" })
+  // Terms is the owner's visible choice: never auto-accepted,
+  // clicked through or resent around, whatever else is showing.
+  if (obs.termsGate)
+    return freeze({ kind: "terms-gate", code: "BROWSER_ARENA_TERMS_GATE",
+      action: "owner-terms-choice" })
+  if (obs.termsRequired)
+    return freeze({ kind: "terms-required",
+      code: "BROWSER_ARENA_TERMS_REQUIRED",
+      action: "owner-accept-in-browser" })
   if (obs.rateLimited || obs.httpStatus === 429)
     return freeze({ kind: "rate-limited", code: "BROWSER_RATE_LIMITED",
       action: "stop" })
-  if (obs.loginRequired || obs.accountState === "guest")
+  if (obs.loginRequired || obs.accountState === "guest"
+      || obs.httpStatus === 401)
     return freeze({ kind: "login-required", code: "BROWSER_LOGIN_REQUIRED",
       action: "manual-relogin" })
+  if (obs.httpStatus === 403)
+    return freeze({ kind: "access-denied", code: "BROWSER_ACCESS_DENIED",
+      action: "stop" })
+  if (obs.httpStatus !== null && obs.httpStatus >= 400)
+    return freeze({ kind: "site-error", code: "BROWSER_SITE_ERROR",
+      action: "stop" })
   if (obs.locked)
     return freeze({ kind: "locked", code: "BROWSER_ARENA_SECTION_LOCKED",
       action: "stop" })
   return null
 }
 
-// Wrong-section detection as a pure verdict. `ok` requires the
-// observed active section to be exactly the expected one, proven by
-// exactly one active candidate agreeing with it, with no stop
-// present. Duplicate active candidates or duplicate controls for the
-// expected section are ambiguity, never a coin flip.
+// Wrong-section detection as a pure scope verdict. `ok` requires
+// page Mode Chat and the exact expected Modality, each proven by
+// exactly one agreeing active control with its exact visible label,
+// the observed section matching, no stop present, and no "@"
+// composer side-by-side state (composer state is not a section and
+// never proves single-model scope). Duplicate controls anywhere on
+// either axis are ambiguity, never a coin flip.
 export function evaluateArenaSection(expectedValue, rawObservation) {
   const expected = arenaSection(expectedValue)
   const obs = validateArenaObservation(rawObservation)
   const reasons = []
   const stop = classifyArenaStop(obs)
   if (stop) reasons.push(`stop:${stop.kind}`)
+  // Mode axis: Chat only. Agent is orchestrator-chosen with no
+  // proven individual picker/modality scope for this bridge.
+  if (!obs.mode) reasons.push("mode unproven: page Mode not reported")
+  else if (obs.mode !== expected.mode)
+    reasons.push(`wrong mode: observed ${obs.mode}, expected ${expected.mode}`)
+  const activeModes = obs.modeCandidates.filter((c) => c.active)
+  if (activeModes.length > 1)
+    reasons.push("multiple active mode controls")
+  if (activeModes.length === 0)
+    reasons.push("no active mode control proves the observed mode")
+  if (activeModes.length === 1 && obs.mode
+      && activeModes[0].mode !== obs.mode)
+    reasons.push("active mode control disagrees with observed mode")
+  if (activeModes.length === 1 && activeModes[0].locked)
+    reasons.push("active mode control is locked")
+  const perMode = new Map()
+  for (const candidate of obs.modeCandidates) {
+    perMode.set(candidate.mode, (perMode.get(candidate.mode) ?? 0) + 1)
+    if (candidate.label !== candidate.mode)
+      reasons.push(`duplicate or mislabelled mode control: label `
+        + `${JSON.stringify(candidate.label)} does not name ${candidate.mode}`)
+  }
+  for (const [modeName, count] of perMode)
+    if (count > 1) reasons.push(`duplicate controls for mode ${modeName}`)
+  // Modality axis.
+  if (!obs.modality)
+    reasons.push("modality unproven: page Modality not reported")
+  else if (obs.modality !== expected.modality)
+    reasons.push(`wrong modality: observed ${obs.modality}, `
+      + `expected ${expected.modality}`)
+  if (!obs.composer)
+    reasons.push("composer state unproven: \"@\" side-by-side not reported")
+  else if (obs.composer.sideBySideActive)
+    reasons.push("composer-side-by-side: \"@\" mentioned models are "
+      + "composer state inside the underlying modality, not a section "
+      + "or single-model scope")
   const active = obs.candidates.filter((c) => c.active)
   if (active.length > 1) reasons.push("multiple active section controls")
+  if (active.length === 0)
+    reasons.push("no active section control proves the observed section")
   if (active.length === 1 && obs.section && active[0].section !== obs.section)
     reasons.push("active control disagrees with observed section")
+  if (active.length === 1 && active[0].locked)
+    reasons.push("active section control is locked")
+  // Mode/Modality axes, when observed, must agree with the section:
+  // a Code section under Text modality (or Agent mode) is drift.
+  if (obs.mode && obs.mode !== expected.mode
+      && expected.id !== "side-by-side")
+    reasons.push(`mode mismatch: observed ${obs.mode}, expected ${expected.mode}`)
+  if (obs.modality && obs.modality !== expected.modality)
+    reasons.push(`modality mismatch: observed ${obs.modality}, expected ${expected.modality}`)
   if (!obs.section) reasons.push("active section unproven")
   else if (obs.section !== expected.id)
     reasons.push(`wrong section: observed ${obs.section}, expected ${expected.id}`)
-  const controls = obs.candidates.filter((c) => c.section === expected.id)
-  if (controls.length > 1)
-    reasons.push(`duplicate controls for section ${expected.id}`)
+  // Duplicate controls anywhere in the modality menu are layout
+  // drift, and a control whose visible label is not exactly its
+  // modality name (or the "Search" filter spelling of Web Search)
+  // contradicts its claimed section: both are ambiguity, never a
+  // coin flip. A merely similar label ("Coding", "text") proves
+  // nothing about which control the driver would click.
+  const perSection = new Map()
+  for (const candidate of obs.candidates) {
+    perSection.set(candidate.section,
+      (perSection.get(candidate.section) ?? 0) + 1)
+    const claimed = SECTION_BY_ID.get(candidate.section)
+    const exactLabels = claimed.id === "search"
+      ? [claimed.name, "Search"] : [claimed.name]
+    if (!exactLabels.includes(candidate.label))
+      reasons.push(`duplicate or mislabelled control: label `
+        + `${JSON.stringify(candidate.label)} does not exactly name `
+        + `${candidate.section}`)
+  }
+  for (const [sectionId, count] of perSection)
+    if (count > 1)
+      reasons.push(`duplicate controls for section ${sectionId}`)
+  const composerSideBySide = obs.composer?.sideBySideActive === true
   return freeze({
     ok: reasons.length === 0,
     expected: expected.id,
     observed: obs.section,
-    wrongSection: !!obs.section && obs.section !== expected.id,
+    mode: obs.mode, modality: obs.modality,
+    pickerFilter: expected.pickerFilter,
+    composerSideBySide,
+    wrongSection: (!!obs.section && obs.section !== expected.id)
+      || (!!obs.mode && obs.mode !== expected.mode)
+      || (!!obs.modality && obs.modality !== expected.modality),
     ambiguous: reasons.some((r) => r.includes("multiple") || r.includes("duplicate")),
     stop, reasons: freeze(reasons), observation: obs
   })
@@ -329,29 +608,154 @@ export function evaluateArenaSection(expectedValue, rawObservation) {
 // model identity already scopes by mode/modality; account state is
 // folded into scopeKey so a guest observation can never alias a
 // signed-in one. Labels stay in memory only; snapshots carry hashes.
+function cleanIdentityLabel(value, { nullable = false } = {}) {
+  let clean
+  try { clean = labelField(value, "identity.label", { nullable }) }
+  catch {
+    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      "selected model label is malformed; attribution unproven")
+  }
+  if (clean !== null && isPlaceholderModelLabel(clean))
+    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      "selected model attribution is a placeholder, not a picker label")
+  return clean
+}
+// Model identities mint only for taxonomy scopes with an observed
+// picker label (Chat+Text/Code/Web Search). Image/Video labels are
+// scoped observations, never minted model identities (outside this
+// text bridge); their scopeKey still binds mode/modality/filter.
+const MINTABLE_SECTIONS = new Set(["text", "code", "search"])
+function mintModelIdentityId(section, provider, label) {
+  if (!MINTABLE_SECTIONS.has(section.id)) return null
+  return createModelIdentity({ site: "arena", mode: section.mode,
+    modality: section.modality, provider, value: label,
+    name: label }).id
+}
 export function arenaSectionIdentity(sectionValue, {
-  label = null, slots = null, accountState = "unknown"
+  label = null, slots = null, mentions = null, composer = null,
+  pickerFilter = undefined, accountState = "unknown",
+  accountFingerprint = null
 } = {}) {
-  const section = arenaSection(sectionValue)
+  // "@" side-by-side is composer state, not a section (arenaSection
+  // rejects it); the legacy identity entry keeps working as a
+  // comparison-surface identity over the ordered @ mentions/slots.
+  // A bare Side-by-Side label (no @ mentions/slots/composer state)
+  // is not a section identity at all: unknown section, fail closed.
+  const section = (sectionValue === "side-by-side" || sectionValue === "Side-by-Side")
+      && (mentions != null || slots != null || composer != null)
+    ? freeze({ id: "side-by-side", name: "Side-by-Side", mode: "Chat",
+        modality: "Text", pickerFilter: null, agentCandidate: false,
+        orchestratorChosen: false })
+    : arenaSection(sectionValue)
   if (!ACCOUNT_STATES.has(accountState))
     throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
       "accountState must be signed-in, guest or unknown")
+  // Signed-in identity binds WHICH account, not just that one is
+  // signed in: unknown fingerprint = unproven identity. A
+  // fingerprint claimed for guest/unknown is contradictory.
+  const accountFingerprintHash =
+    arenaAccountFingerprintHash(accountFingerprint)
+  if (accountState === "signed-in" && accountFingerprintHash === null)
+    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      "signed-in identity requires the opaque account fingerprint; "
+      + "unknown account identity fails closed")
+  if (accountState !== "signed-in" && accountFingerprintHash !== null)
+    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      "account fingerprint claimed while not signed-in; account "
+      + "identity is contradictory")
+  let composerState = null
+  try { composerState = validateArenaComposer(composer) }
+  catch {
+    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      "composer side-by-side state is malformed; attribution unproven")
+  }
   const base = {
     section: section.id, sectionName: section.name, mode: section.mode,
-    modality: section.modality, accountState,
+    modality: section.modality, pickerFilter: section.pickerFilter,
+    accountState, accountFingerprintHash,
     agentCandidate: section.agentCandidate,
+    composerSideBySide: composerState?.sideBySideActive === true,
     backendModelClaim: false
+  }
+  if (pickerFilter !== undefined && pickerFilter !== section.pickerFilter)
+    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      `picker filter ${JSON.stringify(pickerFilter)} does not prove `
+      + `${section.name} catalogue scope (expected `
+      + `${JSON.stringify(section.pickerFilter)})`)
+  if (composerState?.sideBySideActive) {
+    // "@" pair under the underlying modality: exactly two mentioned
+    // models, per-slot identities, never merged, never an agent
+    // candidate whatever the modality. One mention is incomplete.
+    if (composerState.mentionModels.length !== 2)
+      throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+        "composer side-by-side identity requires exactly two "
+        + "\"@\" mentioned models; a single or merged label is never "
+        + "an identity")
+    const slotIdentities = freeze(composerState.mentionModels.map(
+      (mention, index) => {
+        const slot = index === 0 ? "slot-a" : "slot-b"
+        const slotLabel = cleanIdentityLabel(mention)
+        const classified = classifyArenaPickerLabel(slotLabel)
+        return freeze({ slot, label: slotLabel,
+          kind: classified.kind,
+          orchestratorChosen: classified.orchestratorChosen,
+          modelIdentityId: mintModelIdentityId(section, slot, slotLabel) })
+      }))
+    return freeze({ ...base, kind: "composer-side-by-side",
+      agentCandidate: false,
+      orchestratorChosen: slotIdentities.some(
+        (slot) => slot.orchestratorChosen),
+      label: null, modelIdentityId: null, slots: slotIdentities,
+      scopeKey: `arena-scope-${digest(JSON.stringify(
+        ["arena", section.mode, section.id, section.pickerFilter,
+          accountState, accountFingerprintHash, "composer-side-by-side",
+          slotIdentities.map((slot) => slot.modelIdentityId
+            ?? digest(slot.label))]))
+        .slice(0, 32)}` })
   }
   if (section.id === "auto") {
     // Orchestrator-chosen: a visible label, if any, is never a named
     // backend model and never becomes a model identity.
     return freeze({ ...base, kind: "orchestrator", orchestratorChosen: true,
-      label: label ? labelField(label, "identity.label") : null,
+      label: label ? cleanIdentityLabel(label) : null,
       modelIdentityId: null, slots: null,
       scopeKey: `arena-scope-${digest(JSON.stringify(
-        ["arena", section.id, accountState, "orchestrator"])).slice(0, 32)}` })
+        ["arena", section.mode, section.id, accountState,
+          accountFingerprintHash, "orchestrator"])).slice(0, 32)}` })
   }
   if (section.id === "side-by-side") {
+    // Signed-in remodel: @ mentions (ordered, up to 2) are the
+    // primary identity; legacy slot-a/slot-b stays accepted for
+    // older fixture drivers. Both present must agree in order.
+    if (mentions !== null && mentions !== undefined) {
+      const verdict = validateArenaSideBySideMentions(mentions)
+      if (!verdict.ok)
+        throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN", verdict.reason)
+      const mentionIdentities = freeze(verdict.mentions.map((mention) => {
+        const slot = mention.position === 1 ? "slot-a" : "slot-b"
+        const identity = createModelIdentity({ site: "arena",
+          mode: section.mode, modality: section.modality,
+          provider: slot, value: mention.label, name: mention.label })
+        return freeze({ slot, position: mention.position,
+          label: mention.label, kind: mention.kind,
+          orchestratorChosen: mention.orchestratorChosen,
+          modelIdentityId: identity.id })
+      }))
+      if (slots !== null && slots !== undefined
+          && JSON.stringify([...slots].sort((a, b) =>
+              String(a?.slot).localeCompare(String(b?.slot)))
+              .map((slot) => slot?.label))
+            !== JSON.stringify(mentionIdentities.map((m) => m.label)))
+        throw switchError("BROWSER_ARENA_IDENTITY_DRIFT",
+          "@ mentions disagree with slot labels; refusing to guess")
+      return freeze({ ...base, kind: "side-by-side", entry: "@",
+        orchestratorChosen: false, label: null, modelIdentityId: null,
+        slots: mentionIdentities, mentions: mentionIdentities,
+        attributionMapped: false, voteRequirement: "unknown",
+        scopeKey: `arena-scope-${digest(JSON.stringify(
+          ["arena", section.id, accountState, "@",
+            mentionIdentities.map((m) => m.modelIdentityId)])).slice(0, 32)}` })
+    }
     if (!Array.isArray(slots) || slots.length !== 2
       || new Set(slots.map((s) => s?.slot)).size !== 2
       || slots.some((s) => !["slot-a", "slot-b"].includes(s?.slot)))
@@ -360,11 +764,7 @@ export function arenaSectionIdentity(sectionValue, {
     const slotIdentities = freeze([...slots]
       .sort((a, b) => a.slot.localeCompare(b.slot))
       .map((slot) => {
-        const slotLabel = labelField(slot.label, "identity.slot.label",
-          { nullable: false })
-        if (slotLabel.toLowerCase() === "unknown")
-          throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
-            `${slot.slot} model attribution is unknown`)
+        const slotLabel = cleanIdentityLabel(slot.label)
         const classified = classifyArenaPickerLabel(slotLabel)
         const identity = createModelIdentity({ site: "arena",
           mode: section.mode, modality: section.modality,
@@ -379,47 +779,73 @@ export function arenaSectionIdentity(sectionValue, {
         ["arena", section.id, accountState,
           slotIdentities.map((s) => s.modelIdentityId)])).slice(0, 32)}` })
   }
-  const cleanLabel = labelField(label, "identity.label", { nullable: false })
-  if (cleanLabel.toLowerCase() === "unknown")
-    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
-      "selected model attribution is unknown")
+  const cleanLabel = cleanIdentityLabel(label)
   const classified = classifyArenaPickerLabel(cleanLabel)
-  const identity = createModelIdentity({ site: "arena", mode: section.mode,
-    modality: section.modality, provider: "", value: cleanLabel,
-    name: cleanLabel })
+  const modelIdentityId = mintModelIdentityId(section, "", cleanLabel)
   return freeze({ ...base, kind: classified.kind,
     orchestratorChosen: classified.orchestratorChosen,
-    label: cleanLabel, modelIdentityId: identity.id, slots: null,
-    catalogueScopeKey: modelScopeKey({ site: "arena", mode: section.mode,
-      modality: section.modality, provider: "" }),
+    label: cleanLabel, modelIdentityId, slots: null,
+    catalogueScopeKey: modelIdentityId === null ? null
+      : modelScopeKey({ site: "arena", mode: section.mode,
+        modality: section.modality, provider: "" }),
     scopeKey: `arena-scope-${digest(JSON.stringify(
-      ["arena", section.id, accountState, identity.id])).slice(0, 32)}` })
+      ["arena", section.mode, section.id, section.pickerFilter,
+        accountState, accountFingerprintHash,
+        modelIdentityId ?? digest(cleanLabel)]))
+      .slice(0, 32)}` })
 }
 
 // Picker identity proof. Duplicate visible labels are ambiguous even
 // when only one is selected: a label that names two rows names
 // neither. A virtualized picker that has not been collected to
-// completeness proves nothing about the selected row.
+// completeness proves nothing about the selected row. Catalogue
+// scope is part of the proof: the picker filter must be exactly
+// this section's observed filter and the picker search query must
+// be empty, or the rows are a narrowed/wrong-scope catalogue.
 export function resolveArenaPickerIdentity(sectionValue, rawPicker, {
-  selectedLabel = null, accountState = "unknown"
+  selectedLabel = null, accountState = "unknown", composer = null,
+  accountFingerprint = null
 } = {}) {
   const section = arenaSection(sectionValue)
-  if (section.id === "auto" || section.id === "side-by-side")
+  if (section.pickerFilter === null)
     throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
-      `${section.name} identity does not come from a single picker`)
+      `${section.name} has no observed picker filter; a picker read `
+      + "proves no identity for it")
   const picker = validateArenaPicker(rawPicker)
-  if (picker.virtualized && !picker.complete)
+  if (picker.filter !== section.pickerFilter)
     throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
-      "virtualized picker not collected to completeness; selected identity unproven")
-  if (picker.totalCount !== null && picker.rows.length < picker.totalCount)
+      `picker filter ${JSON.stringify(picker.filter)} does not prove `
+      + `${section.name} catalogue scope (expected `
+      + `${JSON.stringify(section.pickerFilter)})`)
+  if (picker.searchQuery !== null)
     throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
-      "picker rows are fewer than the proven total; identity unproven")
-  const byLabel = new Map()
+      "picker search query narrows the catalogue; selected identity "
+      + "scope unproven")
+  if (!picker.open)
+    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      "picker is not open; stale rows prove no selected identity")
+  if (!picker.complete)
+    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      "picker not collected to completeness; selected identity unproven")
+  if (picker.totalCount !== null && picker.rows.length !== picker.totalCount)
+    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      "picker rows do not match the proven total; identity unproven")
+  if (picker.rows.some((row) => isPlaceholderModelLabel(row.label)))
+    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      "picker carries placeholder rows; catalogue evidence is malformed")
+  const byLabel = new Map(), byKey = new Map()
   for (const row of picker.rows) {
-    if (byLabel.has(row.label))
+    const key = canonicalModelLabelKey(row.label)
+    if (byLabel.has(key))
       throw switchError("BROWSER_ARENA_SECTION_AMBIGUOUS",
         `duplicate picker label ${JSON.stringify(row.label)}; identity ambiguous`)
-    byLabel.set(row.label, row)
+    byLabel.set(key, row)
+    if (row.rowKey !== null) {
+      if (byKey.has(row.rowKey))
+        throw switchError("BROWSER_ARENA_SECTION_AMBIGUOUS",
+          "duplicate picker row key; identity ambiguous")
+      byKey.set(row.rowKey, row)
+    }
   }
   const selected = picker.rows.filter((row) => row.selected)
   if (selected.length !== 1)
@@ -432,7 +858,9 @@ export function resolveArenaPickerIdentity(sectionValue, rawPicker, {
   if (row.locked || row.disabled)
     throw switchError("BROWSER_ARENA_SECTION_LOCKED",
       "the selected picker row is locked or disabled", { stopKind: "locked" })
-  return arenaSectionIdentity(section.id, { label: row.label, accountState })
+  return arenaSectionIdentity(section.id,
+    { label: row.label, accountState, composer, accountFingerprint,
+      pickerFilter: picker.filter })
 }
 
 // Collect a virtualized picker through the driver's scroll windows.
@@ -444,35 +872,69 @@ export async function collectArenaPicker(driver, initialPicker, {
   maxWindows = 16
 } = {}) {
   let picker = validateArenaPicker(initialPicker)
+  if (!picker.open)
+    throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      "picker is not open; stale rows prove no selected identity")
   if (!picker.virtualized || picker.complete) return picker
   if (!driver || typeof driver.scrollPicker !== "function")
     throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
       "virtualized picker but the driver cannot scroll it; identity unproven")
-  const bound = Math.min(Math.max(1, maxWindows), 64)
+  const bound = Number.isFinite(maxWindows)
+    ? Math.min(Math.max(1, Math.floor(maxWindows)), 64) : 1
   const byKey = new Map(), byLabel = new Map(), seenWindows = new Set()
+  let provenTotal = picker.totalCount
+  const scopeFilter = picker.filter, scopeSearch = picker.searchQuery
   const absorb = (window) => {
+    if (!window.open)
+      throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+        "picker closed during collection; identity unproven")
+    if (!window.virtualized)
+      throw switchError("BROWSER_ARENA_IDENTITY_DRIFT",
+        "picker stopped reporting virtualization during collection")
+    if (window.filter !== scopeFilter
+        || window.searchQuery !== scopeSearch)
+      throw switchError("BROWSER_ARENA_IDENTITY_DRIFT",
+        "picker filter/search scope changed during collection; "
+        + "catalogue scope drifted")
+    if (window.totalCount !== null) {
+      if (provenTotal !== null && window.totalCount !== provenTotal)
+        throw switchError("BROWSER_ARENA_IDENTITY_DRIFT",
+          "picker total changed during collection; catalogue scope drifted")
+      provenTotal = window.totalCount
+    }
     const signature = digest(JSON.stringify(window.rows.map(
       (r) => [r.rowKey, r.label, r.selected, r.disabled, r.locked])))
     if (seenWindows.has(signature)) return false
     seenWindows.add(signature)
+    const windowKeys = new Set(), windowLabels = new Set()
     for (const row of window.rows) {
-      const key = row.rowKey ?? `label:${row.label}`
+      if (isPlaceholderModelLabel(row.label))
+        throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
+          "picker carries placeholder rows; catalogue evidence is malformed")
+      const key = row.rowKey ?? `label:${canonicalModelLabelKey(row.label)}`
+      const labelKey = canonicalModelLabelKey(row.label)
+      if (windowKeys.has(key) || windowLabels.has(labelKey))
+        throw switchError("BROWSER_ARENA_SECTION_AMBIGUOUS",
+          `duplicate picker label ${JSON.stringify(row.label)} within one window`)
+      windowKeys.add(key); windowLabels.add(labelKey)
       const prior = byKey.get(key)
       if (prior && JSON.stringify(prior) !== JSON.stringify(row))
         throw switchError("BROWSER_ARENA_IDENTITY_DRIFT",
           "a picker row changed identity or state between windows")
-      const labelOwner = byLabel.get(row.label)
+      const labelOwner = byLabel.get(labelKey)
       if (labelOwner && labelOwner !== key)
         throw switchError("BROWSER_ARENA_SECTION_AMBIGUOUS",
           `duplicate picker label ${JSON.stringify(row.label)} across windows`)
-      byKey.set(key, row); byLabel.set(row.label, key)
+      byKey.set(key, row); byLabel.set(labelKey, key)
     }
+    if (provenTotal !== null && byKey.size > provenTotal)
+      throw switchError("BROWSER_ARENA_IDENTITY_DRIFT",
+        "picker rows exceed the proven total; catalogue scope drifted")
     return true
   }
   absorb(picker)
   for (let window = 0; window < bound; window++) {
-    const total = picker.totalCount
-    if (total !== null && byKey.size >= total) break
+    if (provenTotal !== null && byKey.size >= provenTotal) break
     const next = await driver.scrollPicker()
     if (next === null || next === undefined) break
     picker = validateArenaPicker(next)
@@ -482,12 +944,123 @@ export async function collectArenaPicker(driver, initialPicker, {
   }
   const rows = [...byKey.values()]
   const complete = picker.complete
-    || (picker.totalCount !== null && rows.length >= picker.totalCount)
-  if (!complete)
+    || (provenTotal !== null && rows.length === provenTotal)
+  if (!complete || (provenTotal !== null && rows.length !== provenTotal))
     throw switchError("BROWSER_ARENA_IDENTITY_UNPROVEN",
       "virtualized picker could not be collected to completeness within the window bound")
-  return freeze({ open: picker.open, virtualized: true, complete: true,
-    totalCount: picker.totalCount ?? rows.length, rows: freeze(rows) })
+  return freeze({ open: true, virtualized: true, complete: true,
+    totalCount: provenTotal ?? rows.length,
+    filter: scopeFilter, searchQuery: scopeSearch, rows: freeze(rows) })
+}
+
+// Pure driver decision: given a target and one page observation,
+// may the driver click, is it already there, or must it refuse
+// (coded, nothing clicked)? This is the pre-activation scope gate
+// switchTo() runs; it never touches a driver itself. Explicit
+// owner choice is required for Auto here, and for a router label
+// at identity verification after landing (the landed label is not
+// known before the click, so it cannot be pre-authorized blindly).
+export function decideArenaSectionSwitch({
+  target: targetValue, observation, expectedFrom = null,
+  explicitOwnerChoice = false, explicitModelLabel = null
+} = {}) {
+  let target
+  try { target = arenaSection(targetValue) }
+  catch (error) {
+    return freeze({ action: "refuse", code: error.code,
+      from: null, to: null, mode: null, modality: null,
+      pickerFilter: null, composerSideBySide: false,
+      reasons: freeze([error.message]) })
+  }
+  const base = { from: null, to: target.id, mode: null, modality: null,
+    pickerFilter: target.pickerFilter, composerSideBySide: false }
+  const refuse = (code, reasons, extra = {}) => freeze({
+    ...base, ...extra, action: "refuse", code,
+    reasons: freeze(reasons) })
+  if (target.requiresExplicitOwnerChoice && explicitOwnerChoice !== true)
+    return refuse("ARENA_ROUTER_REQUIRES_OWNER_CHOICE",
+      [`${target.name} is orchestrator-chosen; only an explicit `
+        + "owner choice may select it, never inference"])
+  let obs
+  try { obs = validateArenaObservation(observation) }
+  catch (error) { return refuse(error.code, [error.message]) }
+  const scope = { from: obs.section, mode: obs.mode,
+    modality: obs.modality,
+    composerSideBySide: obs.composer?.sideBySideActive === true }
+  const stop = classifyArenaStop(obs)
+  if (stop) return refuse(stop.code, [`stop:${stop.kind}`], scope)
+  if (obs.accountState === "signed-in" && !obs.accountFingerprint)
+    return refuse("BROWSER_ARENA_IDENTITY_UNPROVEN",
+      ["signed-in account identity is unknown (no opaque account "
+        + "fingerprint); refusing to switch under an unbound account"],
+      scope)
+  if (obs.composer?.sideBySideActive)
+    return refuse("BROWSER_ARENA_COMPOSER_SIDE_BY_SIDE",
+      ["\"@\" composer side-by-side is active inside "
+        + `${obs.modality ?? "an unproven modality"}; clear it `
+        + "between turns before switching section"], scope)
+  if (!obs.section)
+    return refuse("BROWSER_ARENA_WRONG_SECTION",
+      ["active section unproven; refusing to switch from an "
+        + "unknown section"], scope)
+  const source = SECTION_BY_ID.get(obs.section)
+  if (expectedFrom !== null) {
+    let expected
+    try { expected = arenaSection(expectedFrom) }
+    catch (error) { return refuse(error.code, [error.message], scope) }
+    if (expected.id !== source.id)
+      return refuse("BROWSER_ARENA_SECTION_DRIFT",
+        [`expected to switch from ${expected.id} but observed `
+          + `${source.id}; nothing was clicked`], scope)
+  }
+  if (obs.turnState === "dispatched-uncertain")
+    return refuse("BROWSER_ARENA_SWITCH_UNCERTAIN_TURN",
+      ["an uncertain dispatched turn blocks switching and is "
+        + "never resent"], scope)
+  if (obs.turnState !== "between-turns" || obs.busy || obs.draftPresent)
+    return refuse("BROWSER_ARENA_SWITCH_NOT_BETWEEN_TURNS",
+      [`section transitions happen only between turns (observed `
+        + `${obs.turnState}${obs.busy ? ", busy" : ""}`
+        + `${obs.draftPresent ? ", unsent draft present" : ""})`], scope)
+  const verdict = evaluateArenaSection(source.id, obs)
+  if (!verdict.ok)
+    return refuse(verdict.ambiguous
+      ? "BROWSER_ARENA_SECTION_AMBIGUOUS"
+      : "BROWSER_ARENA_WRONG_SECTION", verdict.reasons, scope)
+  if (source.id === target.id) {
+    // Already-there router label is known before any click, so the
+    // explicit exact-label gate applies in the decision itself.
+    if (obs.selectedLabel
+        && classifyArenaPickerLabel(obs.selectedLabel).orchestratorChosen
+        && !(explicitOwnerChoice === true
+          && explicitModelLabel === obs.selectedLabel))
+      return refuse("ARENA_ROUTER_REQUIRES_OWNER_CHOICE",
+        ["router label is orchestrator-chosen; only an explicit "
+          + "owner choice of that exact label may select it, "
+          + "never inference"], scope)
+    return freeze({ ...base, ...scope, action: "already-there",
+      code: null, reasons: freeze([]) })
+  }
+  const controls = obs.candidates.filter((c) => c.section === target.id)
+  if (controls.length === 0)
+    return refuse("BROWSER_ARENA_SECTION_UNMAPPED",
+      [`no ${target.name} modality control is proven in the `
+        + "observation; failing closed"], scope)
+  if (controls.length > 1)
+    return refuse("BROWSER_ARENA_SECTION_AMBIGUOUS",
+      [`duplicate ${target.name} modality controls; refusing to `
+        + "guess which to click"], scope)
+  if (controls[0].locked || controls[0].disabled)
+    return refuse("BROWSER_ARENA_SECTION_LOCKED",
+      [`the ${target.name} modality control is locked or disabled`],
+      scope)
+  if (controls[0].label !== target.name
+      && !(target.id === "search" && controls[0].label === "Search"))
+    return refuse("BROWSER_ARENA_SECTION_AMBIGUOUS",
+      [`target control label ${JSON.stringify(controls[0].label)} `
+        + `does not exactly name ${target.name}`], scope)
+  return freeze({ ...base, ...scope, action: "switch", code: null,
+    reasons: freeze([]) })
 }
 
 // ---- switcher ---------------------------------------------------------
@@ -495,18 +1068,36 @@ const SNAPSHOT_KEYS = new Set([
   "version", "kind", "switchId", "phase", "from", "to", "turnSequence",
   "dispatchState", "activationAttempted", "announced", "stopKind",
   "accountState", "identityScopeHash", "fixture", "updatedAt",
-  "checkpointPhase", "integrity"
+  "checkpointPhase", "integrity",
+  // v2: explicit owner choice is a flag plus a hash of the exact
+  // router label; the label itself never rides in a snapshot.
+  "explicitOwnerChoice", "explicitModelLabelHash",
+  // v3: hash of the opaque account fingerprint binding the switch
+  // to one account/profile; never the fingerprint or a raw ID.
+  "accountFingerprintHash"
 ])
 const DISPATCH_STATES = new Set(["not-dispatched", "dispatched", "uncertain"])
-const STOP_KINDS = new Set(["challenge", "rate-limited", "locked",
-  "login-required", "identity-unproven", "announce-failed", "unknown"])
+const STOP_KINDS = new Set(["challenge", "terms-gate", "rate-limited", "locked",
+  "login-required", "identity-unproven", "announce-failed", "unknown",
+  "access-denied", "site-error", "terms-required"])
 const CHECKPOINT_PHASE_BY_STOP = {
-  challenge: "paused-challenge", "login-required": "paused-login"
+  challenge: "paused-challenge", "login-required": "paused-login",
+  // Terms stops pause for a human choice exactly like lifecycle
+  // and checkpoint.mjs; never failed-resumable (which would invite
+  // an automatic retry past a Terms gate).
+  "terms-gate": "paused-terms", "terms-required": "paused-terms"
 }
 
 export class ArenaSectionSwitcher {
   #driver; #mapped; #fixture; #onEvent; #clock; #idgen; #maxVerifyReads
+  #driverAbsent = false
   #phase = "idle"; #current = null; #pending = null; #lastIdentity = null
+  #inFlight = false; #verified = false
+  // Restored snapshots are untrusted (unkeyed integrity): resume
+  // needs explicit owner re-authorization in the live call, and
+  // snapshot-carried explicit-choice claims are cleared on restore.
+  #restoredUntrusted = false
+  #boundAccountFingerprintHash = null
 
   // sections: { [sectionId]: { mapped, evidenceSource } }. A section
   // is switchable only when mapped with signed-in owner-machine
@@ -514,44 +1105,106 @@ export class ArenaSectionSwitcher {
   // mode. Anything else is unmapped and fails closed; fixture mode
   // can never dispatch even for Text/Code.
   constructor({ driver, sections = {}, fixture = false, onEvent = null,
-    clock = Date.now, idgen = randomUUID, maxVerifyReads = 3 } = {}) {
+    clock = Date.now, idgen = randomUUID, maxVerifyReads = 3,
+    driverAbsent = false } = {}) {
+    if (typeof driverAbsent !== "boolean")
+      throw switchError("BROWSER_ARENA_DRIVER_INVALID",
+        "driverAbsent must be boolean")
     if (!driver || typeof driver.observe !== "function"
       || typeof driver.activateSection !== "function")
       throw switchError("BROWSER_ARENA_DRIVER_INVALID",
         "driver must implement observe() and activateSection(sectionId); no selector fallback exists")
     if (onEvent !== null && typeof onEvent !== "function")
       throw switchError("BROWSER_ARENA_DRIVER_INVALID", "onEvent must be a function")
+    if (typeof clock !== "function" || typeof idgen !== "function"
+        || !Number.isFinite(maxVerifyReads))
+      throw switchError("BROWSER_ARENA_DRIVER_INVALID",
+        "clock and idgen must be functions and maxVerifyReads finite")
+    if (!isObject(sections))
+      throw switchError("BROWSER_ARENA_DRIVER_INVALID",
+        "sections evidence must be an object keyed by section")
     this.#driver = driver
-    this.#fixture = fixture === true
+    this.#driverAbsent = driverAbsent
+    // An absent driver verifies nothing: claimed section evidence
+    // without a driver is not a map, and fixture claims do not
+    // turn absence into a fixture.
+    this.#fixture = !driverAbsent && fixture === true
     this.#onEvent = onEvent
     this.#clock = clock
     this.#idgen = idgen
-    this.#maxVerifyReads = Math.min(Math.max(1, maxVerifyReads), 10)
+    this.#maxVerifyReads = Math.min(Math.max(1, Math.floor(maxVerifyReads)), 10)
+    const knownKeys = new Set([...SECTION_ALIASES.keys()])
+    for (const key of Object.keys(sections))
+      if (!knownKeys.has(key))
+        throw switchError("BROWSER_ARENA_DRIVER_INVALID",
+          `unknown Arena section evidence key ${JSON.stringify(key)}`)
     this.#mapped = new Map(ARENA_SECTIONS.map((section) => {
-      const config = sections?.[section.id] ?? sections?.[section.name] ?? null
+      const spellings = [section.id, section.name,
+        ...(section.id === "search" ? ["Search"] : [])]
+        .map((key) => sections[key]).filter((v) => v !== undefined)
+      // Dual spellings must agree exactly; neither silently wins.
+      if (spellings.some((v) => JSON.stringify(v)
+          !== JSON.stringify(spellings[0])))
+        throw switchError("BROWSER_ARENA_DRIVER_INVALID",
+          `conflicting section evidence for ${section.id}`)
+      const config = spellings[0] ?? null
+      if (config !== null && (!isObject(config)
+          || Object.keys(config).some((key) =>
+            !["mapped", "evidenceSource"].includes(key))
+          || (config.mapped !== undefined
+            && typeof config.mapped !== "boolean")
+          || (config.evidenceSource !== undefined
+            && typeof config.evidenceSource !== "string")))
+        throw switchError("BROWSER_ARENA_DRIVER_INVALID",
+          `section evidence for ${section.id} is malformed`)
+      // Candidate structural driver (arena-driver.mjs): role/name
+      // locators from signed-in structural evidence, enabled per
+      // page only when every locator validates uniquely. It maps
+      // ONLY the Chat+Text/Code agent candidates; Web Search/Image/
+      // Video/Auto stay explicit-only/unmapped here, fixture mode
+      // can never use it, and liveChatVerified stays false.
       const evidenceOk = config?.evidenceSource === "signed-in-owner-machine"
         || (this.#fixture && config?.evidenceSource === "synthetic-fixture")
-      return [section.id, config?.mapped === true && evidenceOk]
+        || (!this.#fixture
+          && config?.evidenceSource === "candidate-structural"
+          && section.agentCandidate)
+      return [section.id, !this.#driverAbsent
+        && config?.mapped === true && evidenceOk]
     }))
   }
 
   get phase() { return this.#phase }
   get currentSection() { return this.#current }
   get fixture() { return this.#fixture }
+  get driverAbsent() { return this.#driverAbsent }
+  // Exact production refusal: no reviewed signed-in section driver
+  // exists, so switch/guard/assert/resume refuse before any driver
+  // touch, click or dispatch, with no guessed selectors.
+  #requireDriver() {
+    if (this.#driverAbsent)
+      throw switchError("BROWSER_MAPPING_REQUIRED",
+        "Arena has no reviewed signed-in section/lifecycle driver or map; "
+        + "failing closed without guessed selectors, nothing was dispatched",
+        { snapshot: this.snapshot() })
+  }
   isMapped(sectionValue) { return this.#mapped.get(arenaSection(sectionValue).id) }
   // Dispatch eligibility is narrower than switchability: mapped,
-  // non-fixture, agent candidate, currently verified in that section.
+  // non-fixture, agent candidate, currently verified in that section
+  // under a completed verification/switch naming that section.
+  // guardDispatch success establishes exactly this state, so the
+  // two can never disagree about a guarded section.
   dispatchEligible(sectionValue) {
     const section = arenaSection(sectionValue)
-    return !this.#fixture && section.agentCandidate
+    return !this.#driverAbsent && !this.#fixture && section.agentCandidate
       && this.#mapped.get(section.id) && this.#current === section.id
-      && this.#phase === "completed"
+      && this.#phase === "completed" && this.#verified
+      && this.#pending?.to === section.id
   }
 
   snapshot() {
     const pending = this.#pending
     const body = {
-      version: 1, kind: "arena-section-switch",
+      version: 3, kind: "arena-section-switch",
       switchId: pending?.switchId ?? null,
       phase: this.#phase,
       from: pending?.from ?? this.#current,
@@ -564,6 +1217,17 @@ export class ArenaSectionSwitcher {
       accountState: pending?.accountState ?? null,
       identityScopeHash: this.#lastIdentity
         ? digest(this.#lastIdentity.scopeKey) : null,
+      explicitOwnerChoice: pending?.explicitOwnerChoice ?? false,
+      // Coherence: a label hash may ride only under an explicit
+      // owner choice; restore rejects the combination otherwise,
+      // so never emit it (explicit-false clears the label).
+      explicitModelLabelHash: pending?.explicitOwnerChoice === true
+        ? (pending.explicitModelLabel
+          ? digest(pending.explicitModelLabel)
+          : pending.explicitModelLabelHash ?? null)
+        : null,
+      accountFingerprintHash: pending?.accountFingerprintHash
+        ?? this.#boundAccountFingerprintHash,
       fixture: this.#fixture,
       updatedAt: this.#clock(),
       // Mapping onto checkpoint.mjs phases for the integrating lane:
@@ -594,13 +1258,44 @@ export class ArenaSectionSwitcher {
     if (typeof integrity !== "string"
       || digest(JSON.stringify(body)) !== integrity)
       throw bad("snapshot integrity mismatch; never silently repaired")
-    if (body.version !== 1 || body.kind !== "arena-section-switch")
+    // v1 snapshots restore with no explicit choice recorded (router/
+    // Auto resume then needs a fresh explicit choice); v2 carries
+    // the flag + label hash; v3 adds the account fingerprint hash.
+    // A body smuggling another version's fields, or missing its
+    // own, is malformed. Pre-v3 snapshots carry no account
+    // binding: they restore for inspection/abandonment but resume
+    // fails closed (unknown account), never clicks or verifies.
+    if (![1, 2, 3].includes(body.version)
+        || body.kind !== "arena-section-switch")
       throw bad("unsupported snapshot version or kind")
+    if (body.version === 1 && ("explicitOwnerChoice" in body
+        || "explicitModelLabelHash" in body
+        || "accountFingerprintHash" in body))
+      throw bad("v1 snapshot carries v2/v3 fields")
+    if (body.version === 2 && "accountFingerprintHash" in body)
+      throw bad("v2 snapshot carries the v3 account-binding field")
+    if (body.version === 3 && body.accountFingerprintHash !== null
+        && !/^[a-f0-9]{64}$/.test(body.accountFingerprintHash ?? ""))
+      throw bad("accountFingerprintHash must be a SHA-256 hash or null")
+    if (body.version >= 2 && (typeof body.explicitOwnerChoice !== "boolean"
+        || (body.explicitModelLabelHash !== null
+          && !/^[a-f0-9]{64}$/.test(body.explicitModelLabelHash ?? ""))
+        || (body.explicitModelLabelHash !== null
+          && body.explicitOwnerChoice !== true)))
+      throw bad("explicit-choice snapshot fields are malformed")
     if (!ARENA_SWITCH_PHASES.includes(body.phase)) throw bad("unknown phase")
     if (body.fixture !== (deps.fixture === true))
       throw bad("fixture snapshots never restore into production, or vice versa")
-    if (body.from !== null && !trySection(body.from)) throw bad("unknown from section")
-    if (body.to !== null && !trySection(body.to)) throw bad("unknown to section")
+    if (body.from !== null && !SECTION_BY_ID.has(body.from))
+      throw bad("from must be a canonical section id or null")
+    if (body.to !== null && !SECTION_BY_ID.has(body.to))
+      throw bad("to must be a canonical section id or null")
+    if (body.switchId !== null && (typeof body.switchId !== "string"
+        || !body.switchId || body.switchId.length > 128))
+      throw bad("switchId must be a bounded string or null")
+    if (!Number.isFinite(body.updatedAt) || body.updatedAt < 0)
+      throw bad("updatedAt must be a finite timestamp")
+    if (typeof body.fixture !== "boolean") throw bad("fixture must be boolean")
     if (body.turnSequence !== null
       && (!Number.isInteger(body.turnSequence) || body.turnSequence < 0))
       throw bad("turnSequence must be a non-negative integer or null")
@@ -614,12 +1309,58 @@ export class ArenaSectionSwitcher {
       throw bad("identityScopeHash must be a SHA-256 hash or null")
     for (const flag of ["activationAttempted", "announced"])
       if (typeof body[flag] !== "boolean") throw bad(`${flag} must be boolean`)
-    if (body.phase !== "idle" && body.phase !== "completed"
-      && (!body.switchId || !body.from || !body.to || body.from === body.to))
+    const derivedCheckpoint = body.dispatchState === "uncertain"
+      ? "dispatched-uncertain"
+      : body.phase === "stalled"
+        ? CHECKPOINT_PHASE_BY_STOP[body.stopKind] ?? "failed-resumable"
+        : ["failed", "drifted"].includes(body.phase)
+          ? "failed-resumable" : "ready"
+    if (body.checkpointPhase !== derivedCheckpoint)
+      throw bad("checkpointPhase disagrees with the snapshot phase")
+    if (body.announced && !body.activationAttempted)
+      throw bad("a switch cannot be announced before activation")
+    if (body.activationAttempted && body.from !== null
+        && body.from === body.to)
+      throw bad("an already-there verification never activates a control")
+    if (body.phase === "idle" && (body.switchId !== null
+        || body.turnSequence !== null || body.activationAttempted
+        || body.announced || body.stopKind !== null
+        || body.dispatchState !== "not-dispatched" || body.from !== body.to))
+      throw bad("an idle snapshot carries no switch identity")
+    if (body.phase === "completed" && (!body.switchId || !body.from
+        || !body.to || body.stopKind !== null
+        || body.dispatchState !== "not-dispatched"
+        || (body.from === body.to
+          ? body.activationAttempted || body.announced
+          : !body.activationAttempted || !body.announced)))
+      throw bad("a completed snapshot must be an announced switch or an unannounced already-there verification")
+    if (["requested", "source-verified", "activating",
+        "target-verifying", "announcing"].includes(body.phase)
+        && (!body.switchId || !body.from || !body.to
+          || body.from === body.to))
       throw bad("a mid-switch snapshot needs switchId and distinct from/to")
+    if (["requested", "source-verified"].includes(body.phase)
+        && (body.activationAttempted || body.announced))
+      throw bad("a pre-activation snapshot cannot claim activation or announcement")
+    if (["activating", "target-verifying", "announcing"].includes(body.phase)
+        && !body.activationAttempted)
+      throw bad("a post-activation snapshot must record the attempt")
+    if (["activating", "target-verifying"].includes(body.phase)
+        && body.announced)
+      throw bad("announcement happens only in the announcing phase")
+    if (body.phase === "stalled" && (!body.switchId || !body.from
+        || !body.to || body.stopKind === null))
+      throw bad("a stalled snapshot needs switch identity and a stop kind")
     const switcher = new ArenaSectionSwitcher(deps)
+    switcher.#restoredUntrusted = true
+    switcher.#boundAccountFingerprintHash =
+      body.accountFingerprintHash ?? null
     switcher.#phase = body.phase
     switcher.#current = body.phase === "completed" ? body.to : body.from
+    // A restored snapshot proves nothing about the live page: the
+    // section may have drifted while the process was down, so
+    // dispatch eligibility stays off until resume/guard re-verifies.
+    switcher.#verified = false
     if (body.phase !== "idle") {
       switcher.#pending = {
         switchId: body.switchId, from: body.from, to: body.to,
@@ -627,7 +1368,14 @@ export class ArenaSectionSwitcher {
         dispatchState: body.dispatchState,
         activationAttempted: body.activationAttempted,
         announced: body.announced, stopKind: body.stopKind,
-        accountState: body.accountState
+        accountState: body.accountState,
+        accountFingerprintHash: body.accountFingerprintHash ?? null,
+        // Snapshot-carried explicit choice is forgeable (unkeyed
+        // integrity): cleared, so router/Auto resume needs a fresh
+        // explicit owner choice in the live call.
+        explicitOwnerChoice: false,
+        explicitModelLabel: null,
+        explicitModelLabelHash: null
       }
     }
     return switcher
@@ -649,7 +1397,10 @@ export class ArenaSectionSwitcher {
     const stopKind = code === "BROWSER_CAPTCHA_REQUIRED" ? "challenge"
       : code === "BROWSER_RATE_LIMITED" ? "rate-limited"
       : code === "BROWSER_LOGIN_REQUIRED" ? "login-required"
-      : code === "BROWSER_ARENA_SECTION_LOCKED" ? "locked" : "unknown"
+      : code === "BROWSER_ARENA_SECTION_LOCKED" ? "locked"
+      : code === "BROWSER_ACCESS_DENIED" ? "access-denied"
+      : code === "BROWSER_ARENA_TERMS_REQUIRED" ? "terms-required"
+      : code === "BROWSER_SITE_ERROR" ? "site-error" : "unknown"
     return switchError(code,
       "the section driver stopped; nothing was resent or retried",
       { stopKind, snapshot: this.snapshot() })
@@ -658,6 +1409,7 @@ export class ArenaSectionSwitcher {
     fixture: this.#fixture })) }
   #stall(stopKind, code, detail) {
     this.#phase = "stalled"
+    this.#verified = false
     if (this.#pending) this.#pending.stopKind = stopKind
     const snapshot = this.snapshot()
     this.#emit({ type: "arena-section-switch-stalled",
@@ -690,73 +1442,345 @@ export class ArenaSectionSwitcher {
     if (stop) this.#stall(stop.kind, stop.code,
       `section switch stopped: ${stop.kind}; owner action ${stop.action}, no automatic retry`)
   }
+  // "@" composer side-by-side blocks switching/dispatch while
+  // active: it is composer state inside the underlying modality,
+  // and carrying it across a modality click (or dispatching it as
+  // a single model) would mis-scope the turn. Clear it between
+  // turns in the visible UI first; the driver never clears it.
+  #requireComposerClear(obs) {
+    if (obs.composer?.sideBySideActive)
+      throw switchError("BROWSER_ARENA_COMPOSER_SIDE_BY_SIDE",
+        "\"@\" composer side-by-side is active inside "
+        + `${obs.modality ?? "an unproven modality"}; it is composer `
+        + "state, not a section, and blocks section switching and "
+        + "single-model dispatch until cleared between turns",
+        { snapshot: this.snapshot() })
+  }
+  // Account binding: the observed fingerprint hash must match the
+  // hash bound at switch start / in the checkpoint. Unknown
+  // (signed-in without fingerprint, or an unbound restored
+  // snapshot) and changed accounts fail closed; a binding is
+  // established only from a live observation in this process,
+  // never from restored snapshot state.
+  #requireAccountBinding(obs) {
+    const hash = arenaAccountFingerprintHash(obs.accountFingerprint)
+    const bound = this.#pending?.accountFingerprintHash
+      ?? this.#boundAccountFingerprintHash
+    const fail = (code, detail) => {
+      this.#verified = false
+      if (this.#pending) this.#stall("identity-unproven", code, detail)
+      throw switchError(code, detail, { snapshot: this.snapshot() })
+    }
+    if (hash === null)
+      fail("BROWSER_ARENA_IDENTITY_UNPROVEN",
+        "signed-in account identity is unknown (no opaque account "
+        + "fingerprint); failing closed without clicking or dispatching")
+    if (bound !== null && hash !== bound)
+      fail("BROWSER_ARENA_IDENTITY_DRIFT",
+        "account identity changed; the checkpoint/identity scope "
+        + "cannot carry across accounts")
+    if (bound === null && this.#restoredUntrusted)
+      fail("BROWSER_ARENA_IDENTITY_UNPROVEN",
+        "restored snapshot carries no account binding; unknown "
+        + "account identity fails closed and cannot be established "
+        + "from untrusted snapshot state")
+    if (this.#pending && !this.#pending.accountFingerprintHash)
+      this.#pending.accountFingerprintHash = hash
+    this.#boundAccountFingerprintHash = hash
+    return hash
+  }
+  #verdictCode(verdict) {
+    return verdict.composerSideBySide
+      ? "BROWSER_ARENA_COMPOSER_SIDE_BY_SIDE"
+      : verdict.ambiguous
+        ? "BROWSER_ARENA_SECTION_AMBIGUOUS"
+        : "BROWSER_ARENA_WRONG_SECTION"
+  }
+  // Normalize an explicit owner choice from call options, falling
+  // back to the checkpointed pending choice. A label without the
+  // explicit flag authorizes nothing.
+  #explicitChoice({ explicitOwnerChoice, explicitModelLabel } = {}) {
+    if (explicitOwnerChoice !== undefined
+        && typeof explicitOwnerChoice !== "boolean")
+      throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
+        "explicitOwnerChoice must be boolean")
+    let label = null
+    if (explicitModelLabel !== undefined && explicitModelLabel !== null) {
+      try { label = labelField(explicitModelLabel, "explicitModelLabel",
+        { nullable: false }) }
+      catch {
+        throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
+          "explicitModelLabel must be a bounded non-empty label")
+      }
+      if (isPlaceholderModelLabel(label))
+        throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
+          "explicitModelLabel is placeholder text, not a picker label")
+    }
+    const pending = this.#pending
+    return freeze({
+      ownerChoice: explicitOwnerChoice === true
+        || (explicitOwnerChoice === undefined
+          && pending?.explicitOwnerChoice === true),
+      modelLabel: explicitOwnerChoice === true ? label
+        : explicitOwnerChoice === false ? null
+        : pending?.explicitModelLabel ?? null,
+      modelLabelHash: explicitOwnerChoice === true && label
+        ? digest(label)
+        : explicitOwnerChoice === false ? null
+        : pending?.explicitModelLabelHash ?? null
+    })
+  }
+  #recordExplicitChoice(explicit) {
+    if (!this.#pending) return
+    this.#pending.explicitOwnerChoice = explicit.ownerChoice
+    this.#pending.explicitModelLabel = explicit.modelLabel
+    this.#pending.explicitModelLabelHash = explicit.modelLabelHash
+  }
+  // Explicit Max Router / Auto gate at identity verification: an
+  // orchestrator-chosen identity is usable only under an explicit
+  // owner choice, and a router label only under that exact label.
+  #requireExplicitIdentity(section, identity, explicit) {
+    if (!identity.orchestratorChosen) return
+    const authorized = explicit.ownerChoice && (section.id === "auto"
+      || (identity.label !== null
+        && (explicit.modelLabel === identity.label
+          || explicit.modelLabelHash === digest(identity.label))))
+    if (authorized) return
+    const detail = section.id === "auto"
+      ? "Auto is orchestrator-chosen; only an explicit owner choice "
+        + "may select it, never inference"
+      : "router label is orchestrator-chosen; only an explicit owner "
+        + "choice of that exact label may select it, never inference"
+    if (this.#pending && ["requested", "source-verified", "activating",
+      "target-verifying", "announcing", "stalled"].includes(this.#phase))
+      this.#stall("identity-unproven",
+        "ARENA_ROUTER_REQUIRES_OWNER_CHOICE", detail)
+    throw switchError("ARENA_ROUTER_REQUIRES_OWNER_CHOICE", detail,
+      { snapshot: this.snapshot() })
+  }
+
+  // One operation at a time: a concurrent switch/resume/assert/
+  // guard would observe and mutate the same pending state mid-flight
+  // and corrupt the checkpoint (a second same-target call used to
+  // stall the switch the first call then completed).
+  async #exclusive(operation) {
+    if (this.#inFlight)
+      throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
+        "another Arena section operation is already in flight; nothing was clicked or dispatched",
+        { snapshot: this.snapshot() })
+    this.#inFlight = true
+    try { return await operation() }
+    finally { this.#inFlight = false }
+  }
 
   // Read-only current-section proof for callers (wrong-section and
   // drift detection without switching). Never activates anything.
   async assertSection(expectedValue) {
+    return this.#exclusive(() => this.#assertSection(expectedValue))
+  }
+  async #assertSection(expectedValue) {
+    this.#requireDriver()
+    this.#verified = false
     const expected = arenaSection(expectedValue)
     this.#requireMapped(expected)
     const obs = await this.#observe()
     const verdict = evaluateArenaSection(expected.id, obs)
+    // Observational only: a stop/drift verdict throws coded but
+    // never stalls, drifts or rewrites a healthy pending/completed
+    // record (that used to brick idle/completed state into an
+    // identity-less stalled snapshot). #verified stays false, so
+    // dispatch eligibility is off until guard/resume re-verifies.
     if (!verdict.ok) {
-      if (verdict.stop) this.#stall(verdict.stop.kind, verdict.stop.code,
-        `section assertion stopped: ${verdict.stop.kind}`)
-      if (verdict.wrongSection && this.#current === expected.id) {
-        this.#phase = "drifted"
+      if (verdict.stop)
+        throw switchError(verdict.stop.code,
+          `section assertion stopped: ${verdict.stop.kind}; owner action ${verdict.stop.action}, no automatic retry`,
+          { stopKind: verdict.stop.kind, snapshot: this.snapshot() })
+      if (verdict.wrongSection && this.#current === expected.id)
         throw switchError("BROWSER_ARENA_SECTION_DRIFT",
           `section drifted from ${expected.id} to ${verdict.observed}; dispatch blocked, no corrective click attempted`,
           { snapshot: this.snapshot() })
-      }
-      throw switchError(verdict.ambiguous
-        ? "BROWSER_ARENA_SECTION_AMBIGUOUS" : "BROWSER_ARENA_WRONG_SECTION",
+      throw switchError(this.#verdictCode(verdict),
         verdict.reasons.join("; "), { snapshot: this.snapshot() })
     }
-    this.#current = expected.id
+    if (this.#boundAccountFingerprintHash !== null
+        || this.#pending?.accountFingerprintHash)
+      this.#requireAccountBinding(obs)
+    // Never overwrite current under a pending record naming a
+    // different section: the snapshot would describe the old
+    // section while current claimed the new one.
+    if (!this.#pending || this.#pending.to === expected.id)
+      this.#current = expected.id
     return verdict
   }
 
   // Pre-dispatch guard: section, mapping, stops, between-turns and
   // identity must all hold for THIS section. Returns the scoped
   // identity; throws coded otherwise. This never sends anything.
-  async guardDispatch(expectedValue) {
+  async guardDispatch(expectedValue, options = {}) {
+    return this.#exclusive(() => this.#guardDispatch(expectedValue, options))
+  }
+  async #guardDispatch(expectedValue, options = {}) {
+    this.#requireDriver()
+    const explicit = this.#explicitChoice(options)
+    this.#verified = false
+    // A restored snapshot is untrusted (unkeyed integrity): the
+    // guard may verify dispatch only under explicit owner
+    // re-authorization in THIS live call, exactly like resume.
+    // Without it a forged completed snapshot with a matching
+    // fingerprint could launder itself into dispatch eligibility.
+    if (options.explicitOwnerReauthorization !== undefined
+        && typeof options.explicitOwnerReauthorization !== "boolean")
+      throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
+        "explicitOwnerReauthorization must be boolean")
+    if (this.#restoredUntrusted
+        && options.explicitOwnerReauthorization !== true)
+      throw switchError(
+        "BROWSER_ARENA_SNAPSHOT_REAUTHORIZATION_REQUIRED",
+        "restored Arena switch snapshot is untrusted (unkeyed "
+        + "integrity); explicit owner re-authorization is required "
+        + "before the guard may verify dispatch",
+        { snapshot: this.snapshot() })
     const expected = arenaSection(expectedValue)
     this.#requireMapped(expected)
     if (this.#fixture || !expected.agentCandidate)
       throw switchError("BROWSER_ARENA_SECTION_UNMAPPED",
         `${expected.name} is not dispatch-eligible${this.#fixture ? " in fixture mode" : ""}; switching there never enables dispatch`,
         { snapshot: this.snapshot() })
-    const obs = await this.#observe()
-    this.#stopIfPresent(obs)
-    const verdict = evaluateArenaSection(expected.id, obs)
-    if (!verdict.ok)
-      throw switchError(verdict.ambiguous
-        ? "BROWSER_ARENA_SECTION_AMBIGUOUS" : "BROWSER_ARENA_WRONG_SECTION",
-        verdict.reasons.join("; "), { snapshot: this.snapshot() })
-    this.#requireBetweenTurns(obs)
-    const identity = await this.#identityFromObservation(expected, obs)
-    this.#current = expected.id
-    this.#lastIdentity = identity
-    return freeze({ section: expected.id, identity, dispatchEligible: true })
+    // A guard is a stay verification, never a resume bypass: an
+    // unresolved switch (mid-switch, stalled, failed, drifted) or a
+    // checkpointed uncertain turn refuses here and must be resumed,
+    // abandoned or reconciled first. The stalled states a guard
+    // may retry are its own already-there verification stall and
+    // an identity-unproven stall naming this section: guarding
+    // never clicks, it only re-observes section/identity live, so
+    // a changed/unknown account keeps reporting its identity code
+    // (never a generic conflict) and a restored account re-proves.
+    if (this.#pending?.dispatchState === "uncertain")
+      throw switchError("BROWSER_ARENA_SWITCH_UNCERTAIN_TURN",
+        "the checkpointed turn is uncertain; it is reconciled from evidence, never resent, and blocks dispatch",
+        { snapshot: this.snapshot() })
+    // An identity-unproven stall may be re-observed by the guard
+    // only when completing it stays coherent: an already-there
+    // verification (from === to) or an announced switch. An
+    // unannounced from !== to switch must resume/announce first;
+    // the guard never completes (and persists) an unannounced
+    // switch that restore would reject.
+    const verificationStall = this.#phase === "stalled"
+      && (!this.#pending || (this.#pending.from === expected.id
+        && this.#pending.to === expected.id)
+        || (this.#pending.stopKind === "identity-unproven"
+          && this.#pending.to === expected.id
+          && (this.#pending.from === expected.id
+            || this.#pending.announced === true)))
+    // Narrow exception: a pre-activation switch request (nothing
+    // clicked yet) may be superseded by explicitly guarding its
+    // source section as a stay; success replaces the request with
+    // the live verification, failure leaves it resumable.
+    const unclickedSource = ["requested", "source-verified"]
+        .includes(this.#phase)
+      && this.#pending?.activationAttempted === false
+      && this.#pending?.from === expected.id
+    if (!["idle", "completed"].includes(this.#phase)
+        && !verificationStall && !unclickedSource)
+      throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
+        `a section switch is ${this.#phase}; resume or abandon it explicitly before guarding dispatch`,
+        { snapshot: this.snapshot() })
+    // Checkpoint an idle guard as an already-there verification so
+    // a stop/uncertain stall snapshots resumably (like switchTo's
+    // already-there path); a plain refusal removes it again, so a
+    // wrong-section guard never blocks a later real switch.
+    const createdPending = this.#phase === "idle" && !this.#pending
+    if (createdPending) this.#pending = {
+      switchId: this.#idgen(), from: expected.id, to: expected.id,
+      turnSequence: null, dispatchState: "not-dispatched",
+      activationAttempted: false, announced: false, stopKind: null,
+      accountState: "unknown",
+      explicitOwnerChoice: explicit.ownerChoice,
+      explicitModelLabel: explicit.ownerChoice
+        ? explicit.modelLabel : null,
+      explicitModelLabelHash: explicit.ownerChoice
+        ? explicit.modelLabelHash : null }
+    try {
+      const obs = await this.#observe()
+      if (createdPending) this.#pending.accountState = obs.accountState
+      this.#stopIfPresent(obs)
+      const verdict = evaluateArenaSection(expected.id, obs)
+      if (!verdict.ok)
+        throw switchError(this.#verdictCode(verdict),
+          verdict.reasons.join("; "), { snapshot: this.snapshot() })
+      this.#requireBetweenTurns(obs)
+      const identity = await this.#identityFromObservation(
+        expected, obs, explicit)
+      // Success establishes the completed state dispatchEligible
+      // reads: keep a matching completed/verification pending (its
+      // announced-switch history included), replace a stale pending
+      // naming another section with this live verification.
+      if (!this.#pending || this.#pending.to !== expected.id)
+        this.#pending = {
+          switchId: this.#idgen(), from: expected.id, to: expected.id,
+          turnSequence: null, dispatchState: "not-dispatched",
+          activationAttempted: false, announced: false, stopKind: null,
+          accountState: obs.accountState,
+          explicitOwnerChoice: explicit.ownerChoice,
+          explicitModelLabel: explicit.ownerChoice
+            ? explicit.modelLabel : null,
+          explicitModelLabelHash: explicit.ownerChoice
+            ? explicit.modelLabelHash : null }
+      else if (explicit.ownerChoice) this.#recordExplicitChoice(explicit)
+      this.#pending.stopKind = null
+      this.#pending.accountState = obs.accountState
+      this.#current = expected.id
+      this.#lastIdentity = identity
+      this.#phase = "completed"
+      this.#verified = true
+      return freeze({ section: expected.id, identity,
+        dispatchEligible: this.dispatchEligible(expected.id) })
+    } catch (error) {
+      if (createdPending && this.#pending?.dispatchState === "uncertain") {
+        this.#phase = "stalled"
+        this.#pending.stopKind ??= "unknown"
+      } else if (createdPending && this.#phase !== "stalled") {
+        this.#pending = null
+        this.#phase = "idle"
+      } else throw error
+      // The error snapshot was taken before this cleanup/checkpoint
+      // transition; refresh it so it always round-trips restore().
+      if (error && typeof error === "object" && "snapshot" in error)
+        Object.defineProperty(error, "snapshot",
+          { value: this.snapshot(), configurable: true })
+      throw error
+    }
   }
 
-  async #identityFromObservation(section, obs) {
+  async #identityFromObservation(section, obs, explicit) {
     if (obs.accountState !== "signed-in")
       this.#stall("login-required", "BROWSER_LOGIN_REQUIRED",
         "Arena identity requires a proven signed-in account state")
+    this.#requireAccountBinding(obs)
+    this.#requireComposerClear(obs)
+    let identity
     try {
       if (section.id === "auto")
-        return arenaSectionIdentity("auto",
-          { label: obs.selectedLabel, accountState: obs.accountState })
-      if (section.id === "side-by-side")
-        return arenaSectionIdentity("side-by-side",
-          { slots: obs.slots, accountState: obs.accountState })
-      if (obs.picker) {
+        identity = arenaSectionIdentity("auto",
+          { label: obs.selectedLabel, accountState: obs.accountState,
+            accountFingerprint: obs.accountFingerprint,
+            composer: obs.composer })
+      else if (section.id === "side-by-side")
+        identity = arenaSectionIdentity("side-by-side",
+          { slots: obs.slots, mentions: obs.mentions,
+            composer: obs.composer, accountState: obs.accountState })
+      else if (obs.picker) {
         const picker = await collectArenaPicker(this.#driver, obs.picker)
-        return resolveArenaPickerIdentity(section.id, picker,
-          { selectedLabel: obs.selectedLabel, accountState: obs.accountState })
-      }
-      return arenaSectionIdentity(section.id,
-        { label: obs.selectedLabel, accountState: obs.accountState })
+        identity = resolveArenaPickerIdentity(section.id, picker,
+          { selectedLabel: obs.selectedLabel,
+            accountState: obs.accountState,
+            accountFingerprint: obs.accountFingerprint,
+            composer: obs.composer })
+      } else
+        identity = arenaSectionIdentity(section.id,
+          { label: obs.selectedLabel, accountState: obs.accountState,
+            accountFingerprint: obs.accountFingerprint,
+            composer: obs.composer })
     } catch (error) {
       if (error?.code === "BROWSER_ARENA_SECTION_LOCKED")
         this.#stall("locked", error.code, error.message)
@@ -768,80 +1792,207 @@ export class ArenaSectionSwitcher {
         error?.code ?? "BROWSER_ARENA_IDENTITY_UNPROVEN",
         error?.message ?? "section identity unproven")
     }
+    this.#requireExplicitIdentity(section, identity,
+      explicit ?? this.#explicitChoice())
+    return identity
   }
 
-  async switchTo(targetValue, { expectedFrom = null, turnSequence = null } = {}) {
+  async switchTo(targetValue, options = {}) {
+    return this.#exclusive(() => this.#switchTo(targetValue, options))
+  }
+  async #switchTo(targetValue, options = {}) {
+    this.#requireDriver()
+    const { expectedFrom = null, turnSequence = null } = options
+    this.#verified = false
     const target = arenaSection(targetValue)
     this.#requireMapped(target)
     if (turnSequence !== null
       && (!Number.isInteger(turnSequence) || turnSequence < 0))
       throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
         "turnSequence must be a non-negative integer or null")
+    const explicit = this.#explicitChoice(options)
+    if (options.explicitOwnerReauthorization !== undefined
+        && typeof options.explicitOwnerReauthorization !== "boolean")
+      throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
+        "explicitOwnerReauthorization must be boolean")
     if (this.#pending && ["requested", "source-verified", "activating",
       "target-verifying", "announcing", "stalled"].includes(this.#phase)) {
-      if (this.#pending.to === target.id) return this.resume({ turnSequence })
+      if (this.#pending.to === target.id) return this.#resume(options)
       throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
         `a switch to ${this.#pending.to} is already ${this.#phase}; finish or abandon it explicitly first`,
         { snapshot: this.snapshot() })
     }
+    // A restored snapshot is untrusted (unkeyed integrity) in every
+    // phase, completed included: a fresh switchTo is routed work,
+    // not owner re-authorization, so it must not launder restored
+    // state (bound or unbound) into a trusted switch/guard sequence.
+    // Refused before the driver is touched, exactly like resume
+    // and guardDispatch.
+    if (this.#restoredUntrusted
+        && options.explicitOwnerReauthorization !== true)
+      throw switchError(
+        "BROWSER_ARENA_SNAPSHOT_REAUTHORIZATION_REQUIRED",
+        "restored Arena switch snapshot is untrusted (unkeyed "
+        + "integrity); explicit owner re-authorization is required "
+        + "before a new switch may observe, click or verify dispatch",
+        { snapshot: this.snapshot() })
+    // Auto is explicit-owner-choice only, refused before the driver
+    // is touched at all (no observe, no click).
+    if (target.requiresExplicitOwnerChoice && !explicit.ownerChoice)
+      throw switchError("ARENA_ROUTER_REQUIRES_OWNER_CHOICE",
+        `${target.name} is orchestrator-chosen; only an explicit `
+        + "owner choice may select it, never inference",
+        { snapshot: this.snapshot() })
     const obs = await this.#observe()
-    this.#stopIfPresent(obs)
-    if (!obs.section)
+    // Restored-snapshot distrust was cleared only by the explicit
+    // owner re-authorization checked above; the account binding
+    // from the snapshot still applies either way.
+    if (this.#boundAccountFingerprintHash !== null
+        && obs.accountState === "signed-in"
+        && !classifyArenaStop(obs))
+      this.#requireAccountBinding(obs)
+    this.#restoredUntrusted = false
+    if (!obs.section) {
+      this.#stopIfPresent(obs)
       throw switchError("BROWSER_ARENA_WRONG_SECTION",
         "active section unproven; refusing to switch from an unknown section",
         { snapshot: this.snapshot() })
+    }
     const source = arenaSection(obs.section)
     if (expectedFrom !== null && arenaSection(expectedFrom).id !== source.id) {
       this.#phase = "drifted"
+      this.#verified = false
       throw switchError("BROWSER_ARENA_SECTION_DRIFT",
         `expected to switch from ${arenaSection(expectedFrom).id} but observed ${source.id}; nothing was clicked`,
         { snapshot: this.snapshot() })
     }
-    if (obs.turnState === "dispatched-uncertain" && source.id !== target.id) {
-      // Checkpoint the blocked switch as uncertain so a restart
-      // cannot launder it into a fresh, resendable state.
-      this.#pending = { switchId: this.#idgen(), from: source.id,
-        to: target.id, turnSequence, dispatchState: "uncertain",
-        activationAttempted: false, announced: false,
-        stopKind: "unknown", accountState: obs.accountState }
-      this.#phase = "stalled"
-    }
-    this.#requireBetweenTurns(obs)
+    const pendingFor = (from, to) => ({
+      switchId: this.#idgen(), from, to, turnSequence,
+      dispatchState: "not-dispatched", activationAttempted: false,
+      announced: false, stopKind: null, accountState: obs.accountState,
+      accountFingerprintHash:
+        arenaAccountFingerprintHash(obs.accountFingerprint)
+        ?? this.#boundAccountFingerprintHash,
+      explicitOwnerChoice: explicit.ownerChoice,
+      explicitModelLabel: explicit.modelLabel,
+      explicitModelLabelHash: explicit.modelLabelHash })
     if (source.id === target.id) {
+      // Already-there verification: checkpoint first so a stop or
+      // identity stall resumes as verification only (never a click,
+      // never an announcement). Scope verdicts refuse before that.
       const verdict = evaluateArenaSection(target.id, obs)
-      if (!verdict.ok)
-        throw switchError(verdict.ambiguous
-          ? "BROWSER_ARENA_SECTION_AMBIGUOUS" : "BROWSER_ARENA_WRONG_SECTION",
+      if (!verdict.ok && !verdict.stop)
+        throw switchError(this.#verdictCode(verdict),
           verdict.reasons.join("; "), { snapshot: this.snapshot() })
-      const identity = await this.#identityFromObservation(target, obs)
+      this.#pending = pendingFor(target.id, target.id)
+      this.#phase = "stalled"
+      this.#stopIfPresent(obs)
+      this.#requireBetweenTurns(obs)
+      const identity = await this.#identityFromObservation(
+        target, obs, explicit)
       this.#current = target.id
       this.#lastIdentity = identity
+      this.#verified = true
       this.#phase = "completed"
-      this.#pending = { switchId: this.#idgen(), from: target.id,
-        to: target.id, turnSequence, dispatchState: "not-dispatched",
-        activationAttempted: false, announced: false, stopKind: null,
-        accountState: obs.accountState }
+      this.#pending.stopKind = null
       // No transition happened, so no switch event is announced.
       return freeze({ switched: false, alreadyThere: true,
         section: target.id, identity, snapshot: this.snapshot() })
     }
     this.#requireMapped(source)
-    this.#pending = { switchId: this.#idgen(), from: source.id,
-      to: target.id, turnSequence, dispatchState: "not-dispatched",
-      activationAttempted: false, announced: false, stopKind: null,
-      accountState: obs.accountState }
+    // Checkpoint the intended switch before the decision gate so
+    // stops (challenge/Terms/429/locked/login) stall resumably and
+    // an uncertain turn can never be laundered into a fresh state.
+    this.#pending = pendingFor(source.id, target.id)
     this.#phase = "requested"
+    const decision = decideArenaSectionSwitch({
+      target: target.id, observation: obs, expectedFrom,
+      explicitOwnerChoice: explicit.ownerChoice,
+      explicitModelLabel: explicit.modelLabel })
+    if (decision.action === "refuse") {
+      if (decision.code === "BROWSER_ARENA_SWITCH_UNCERTAIN_TURN") {
+        this.#pending.dispatchState = "uncertain"
+        this.#phase = "stalled"
+        this.#pending.stopKind = "unknown"
+      }
+      const stop = classifyArenaStop(obs)
+      if (stop && decision.code === stop.code)
+        this.#stall(stop.kind, stop.code,
+          `section switch stopped: ${stop.kind}; owner action `
+          + `${stop.action}, no automatic retry`)
+      if (decision.code === "BROWSER_ARENA_SECTION_LOCKED")
+        this.#stall("locked", decision.code, decision.reasons.join("; "))
+      throw switchError(decision.code, decision.reasons.join("; "),
+        { snapshot: this.snapshot() })
+    }
     this.#emit({ type: "arena-section-switch-started",
       switchId: this.#pending.switchId, from: source.id, to: target.id })
     return this.#drive(obs)
   }
 
-  async resume({ turnSequence = null, explicitRetryActivation = false } = {}) {
-    if (this.#phase === "completed")
+  async resume(options = {}) {
+    return this.#exclusive(() => this.#resume(options))
+  }
+  async #resume(options = {}) {
+    this.#requireDriver()
+    const { turnSequence = null, explicitRetryActivation = false,
+      explicitOwnerReauthorization = false } = options
+    if (typeof explicitOwnerReauthorization !== "boolean")
+      throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
+        "explicitOwnerReauthorization must be boolean")
+    const explicit = this.#explicitChoice(options)
+    // Restored state is untrusted (unkeyed snapshot integrity):
+    // resume may click, announce or become dispatch-eligible only
+    // under explicit owner re-authorization in THIS live call. A
+    // flag inside the snapshot itself authorizes nothing. Checked
+    // after conflict/uncertainty refusals below for those phases,
+    // and before any driver touch otherwise.
+    const requireReauthorization = () => {
+      if (this.#restoredUntrusted && !explicitOwnerReauthorization)
+        throw switchError(
+          "BROWSER_ARENA_SNAPSHOT_REAUTHORIZATION_REQUIRED",
+          "restored Arena switch snapshot is untrusted (unkeyed "
+          + "integrity); explicit owner re-authorization is required "
+          + "before resume may click, announce or verify dispatch",
+          { snapshot: this.snapshot() })
+    }
+    if (this.#phase === "completed") {
+      requireReauthorization()
+      // Completed is a claim about a past observation, not the live
+      // page: re-verify section and identity before reporting the
+      // switch as current (a restored snapshot, or a page that
+      // drifted after completion, must not dispatch on stale proof).
+      // Verification only: never a click, never a re-announce.
+      this.#verified = false
+      const target = arenaSection(this.#pending?.to ?? this.#current)
+      this.#requireMapped(target)
+      const obs = await this.#observe()
+      this.#stopIfPresent(obs)
+      const verdict = evaluateArenaSection(target.id, obs)
+      if (!verdict.ok) {
+        if (verdict.wrongSection) {
+          this.#phase = "drifted"
+          this.#verified = false
+          throw switchError("BROWSER_ARENA_SECTION_DRIFT",
+            `section drifted from ${target.id} to ${verdict.observed}; dispatch blocked, no corrective click attempted`,
+            { snapshot: this.snapshot() })
+        }
+        throw switchError(this.#verdictCode(verdict),
+          verdict.reasons.join("; "), { snapshot: this.snapshot() })
+      }
+      this.#requireBetweenTurns(obs)
+      this.#recordExplicitChoice(explicit)
+      const identity = await this.#identityFromObservation(
+        target, obs, explicit)
+      this.#current = target.id
+      this.#lastIdentity = identity
+      this.#verified = true
       return freeze({ switched: this.#pending?.from !== this.#pending?.to,
         alreadyThere: this.#pending?.from === this.#pending?.to,
-        section: this.#current, identity: this.#lastIdentity,
+        section: this.#current, identity,
         snapshot: this.snapshot() })
+    }
+    this.#verified = false
     if (!this.#pending || this.#phase === "idle")
       throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
         "no mid-switch state to resume", { snapshot: this.snapshot() })
@@ -858,11 +2009,23 @@ export class ArenaSectionSwitcher {
       throw switchError("BROWSER_ARENA_SWITCH_UNCERTAIN_TURN",
         "the checkpointed turn is uncertain; it is reconciled from evidence, never resent, and blocks section switching",
         { snapshot: this.snapshot() })
+    requireReauthorization()
     const target = arenaSection(this.#pending.to)
     this.#requireMapped(target)
+    if (target.requiresExplicitOwnerChoice && !explicit.ownerChoice)
+      throw switchError("ARENA_ROUTER_REQUIRES_OWNER_CHOICE",
+        `${target.name} is orchestrator-chosen; only an explicit `
+        + "owner choice may select it, never inference",
+        { snapshot: this.snapshot() })
+    this.#recordExplicitChoice(explicit)
     const obs = await this.#observe()
     this.#stopIfPresent(obs)
+    this.#requireComposerClear(obs)
     this.#requireBetweenTurns(obs)
+    if (obs.accountState !== "signed-in")
+      this.#stall("login-required", "BROWSER_LOGIN_REQUIRED",
+        "Arena resume requires a proven signed-in account state")
+    this.#requireAccountBinding(obs)
     if (this.#pending.activationAttempted && obs.section === this.#pending.from
       && !explicitRetryActivation)
       this.#stall("unknown", "BROWSER_ARENA_SWITCH_UNCERTAIN",
@@ -877,9 +2040,17 @@ export class ArenaSectionSwitcher {
   // Explicit abandonment of a stalled/failed switch. Clears pending
   // state only; it clicks nothing and resends nothing.
   abandon() {
+    if (this.#inFlight)
+      throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
+        "a section operation is in flight; abandonment cannot race it",
+        { snapshot: this.snapshot() })
     if (this.#phase === "completed") return this.snapshot()
     this.#pending = null
     this.#phase = "idle"
+    this.#verified = false
+    this.#restoredUntrusted = false
+    this.#boundAccountFingerprintHash =
+      this.#lastIdentity?.accountFingerprintHash ?? null
     return this.snapshot()
   }
 
@@ -887,18 +2058,46 @@ export class ArenaSectionSwitcher {
     const pending = this.#pending
     const target = arenaSection(pending.to)
     let obs = firstObservation
+    if (pending.from === pending.to) {
+      // Verification-only pending (an already-there check that
+      // stalled): prove the section and identity, but never click
+      // the active control and never announce a switch that did
+      // not happen.
+      const verdict = evaluateArenaSection(target.id, obs)
+      if (!verdict.ok) {
+        if (verdict.wrongSection) {
+          this.#phase = "drifted"
+          this.#verified = false
+          this.#verified = false
+          throw switchError("BROWSER_ARENA_SECTION_DRIFT",
+            `section drifted from ${target.id} to ${verdict.observed}; dispatch blocked, no corrective click attempted`,
+            { snapshot: this.snapshot() })
+        }
+        throw switchError(this.#verdictCode(verdict),
+          verdict.reasons.join("; "), { snapshot: this.snapshot() })
+      }
+      this.#requireBetweenTurns(obs)
+      const identity = await this.#identityFromObservation(target, obs)
+      this.#current = target.id
+      this.#lastIdentity = identity
+      this.#verified = true
+      this.#phase = "completed"
+      pending.stopKind = null
+      return freeze({ switched: false, alreadyThere: true,
+        section: target.id, identity, snapshot: this.snapshot() })
+    }
     if (!pending.activationAttempted) {
       // Source proof immediately before the one activation click.
       const verdict = evaluateArenaSection(pending.from, obs)
       if (!verdict.ok) {
         if (verdict.wrongSection) {
           this.#phase = "drifted"
+          this.#verified = false
           throw switchError("BROWSER_ARENA_SECTION_DRIFT",
             `section drifted to ${verdict.observed} before activation; nothing was clicked`,
             { snapshot: this.snapshot() })
         }
-        throw switchError(verdict.ambiguous
-          ? "BROWSER_ARENA_SECTION_AMBIGUOUS" : "BROWSER_ARENA_WRONG_SECTION",
+        throw switchError(this.#verdictCode(verdict),
           verdict.reasons.join("; "), { snapshot: this.snapshot() })
       }
       const controls = obs.candidates.filter((c) => c.section === target.id)
@@ -913,6 +2112,10 @@ export class ArenaSectionSwitcher {
       if (controls[0].locked || controls[0].disabled)
         this.#stall("locked", "BROWSER_ARENA_SECTION_LOCKED",
           `the ${target.name} section control is locked or disabled`)
+      if (obs.accountState !== "signed-in")
+        this.#stall("login-required", "BROWSER_LOGIN_REQUIRED",
+          "Arena switch requires a proven signed-in account state")
+      this.#requireAccountBinding(obs)
       this.#phase = "source-verified"
       this.#phase = "activating"
       // Checkpoint BEFORE the click: a crash or challenge from here
@@ -930,14 +2133,31 @@ export class ArenaSectionSwitcher {
       obs = await this.#observe()
       this.#stopIfPresent(obs)
       if (obs.section === target.id) break
+      // Mode/Modality scope drift mid-switch is drift even when the
+      // section id still reads as the source: Agent mode or a third
+      // modality is never corrected with another click.
+      const fromModality = SECTION_BY_ID.get(pending.from)?.modality
+      if ((obs.mode && obs.mode !== "Chat")
+          || (obs.modality && obs.modality !== fromModality
+            && obs.modality !== target.modality)) {
+        this.#phase = "drifted"
+        this.#verified = false
+        throw switchError("BROWSER_ARENA_SECTION_DRIFT",
+          `switch scope drifted to mode ${obs.mode ?? "unproven"} / `
+          + `modality ${obs.modality ?? "unproven"}, not Chat + `
+          + `${target.modality}; no corrective click attempted`,
+          { snapshot: this.snapshot() })
+      }
       if (obs.section && obs.section !== pending.from) {
         this.#phase = "drifted"
+        this.#verified = false
         throw switchError("BROWSER_ARENA_SECTION_DRIFT",
           `switch landed in ${obs.section}, not ${target.id}; no corrective click attempted`,
           { snapshot: this.snapshot() })
       }
       if (read === this.#maxVerifyReads - 1) {
         this.#phase = "failed"
+        this.#verified = false
         throw switchError("BROWSER_ARENA_WRONG_SECTION",
           `activation did not take: still in ${pending.from} after ${this.#maxVerifyReads} reads; not re-clicked automatically`,
           { snapshot: this.snapshot() })
@@ -945,13 +2165,14 @@ export class ArenaSectionSwitcher {
     }
     const verdict = evaluateArenaSection(target.id, obs)
     if (!verdict.ok)
-      throw switchError(verdict.ambiguous
-        ? "BROWSER_ARENA_SECTION_AMBIGUOUS" : "BROWSER_ARENA_WRONG_SECTION",
+      throw switchError(this.#verdictCode(verdict),
         verdict.reasons.join("; "), { snapshot: this.snapshot() })
     if (pending.accountState && pending.accountState !== "unknown"
       && obs.accountState !== pending.accountState)
       this.#stall("identity-unproven", "BROWSER_ARENA_IDENTITY_DRIFT",
         "account state changed mid-switch; identity scope cannot carry across")
+    if (obs.accountState === "signed-in")
+      this.#requireAccountBinding(obs)
     this.#requireBetweenTurns(obs)
     const identity = await this.#identityFromObservation(target, obs)
     this.#current = target.id
@@ -965,6 +2186,8 @@ export class ArenaSectionSwitcher {
       try {
         this.#emit({ type: "arena-section-switched",
           switchId: pending.switchId, from: pending.from, to: target.id,
+          mode: target.mode, modality: target.modality,
+          pickerFilter: target.pickerFilter,
           identityScopeKey: identity.scopeKey,
           modelIdentityId: identity.modelIdentityId,
           orchestratorChosen: identity.orchestratorChosen,
@@ -978,6 +2201,7 @@ export class ArenaSectionSwitcher {
       }
     }
     this.#phase = "completed"
+    this.#verified = true
     pending.stopKind = null
     return freeze({ switched: true, alreadyThere: false,
       section: target.id, identity, snapshot: this.snapshot() })
@@ -991,22 +2215,32 @@ export class ArenaSectionSwitcher {
 // traversal, not by any selector that could be mistaken for a live
 // one. Counters let tests prove exactly what was clicked.
 export function createArenaSwitcherFixtureDom({
-  section = "text", labels = {}, slots = null, candidates = null,
+  section = "text", labels = {}, candidates = null,
+  mode = "Chat", modality = null, composerMentionModels = [],
+  termsRequired = false, pickerFilter = undefined,
+  pickerSearchQuery = null,
   turnState = "between-turns", accountState = "signed-in",
+  accountFingerprint = `arena-account-${digest("arena-fixture-account")}`,
   pickerRows = null, pickerWindowSize = null, onActivate = null
 } = {}) {
   const state = {
-    section: arenaSection(section).id, turnState, accountState,
+    section: arenaSection(section).id, mode, modality,
+    turnState, accountState, accountFingerprint,
     challenge: false, rateLimited: false, locked: false,
-    loginRequired: false, busy: false, draftPresent: false,
+    loginRequired: false, termsRequired: !!termsRequired,
+    busy: false, draftPresent: false,
     labels: { text: "fixture-model-a", code: "fixture-model-a",
-      search: "fixture-search-model", auto: null, ...labels },
-    slots: slots ?? [{ slot: "slot-a", label: "fixture-model-a" },
-      { slot: "slot-b", label: "fixture-model-b" }],
+      search: "fixture-search-model", image: "fixture-image-model",
+      video: "fixture-video-model", auto: null, ...labels },
+    composerMentionModels: [...composerMentionModels],
+    pickerFilter, pickerSearchQuery,
     pickerRows, pickerWindowSize, pickerOffset: 0,
     onActivate, candidateOverrides: candidates
   }
-  const counters = { observes: 0, activations: [], scrolls: 0 }
+  // termsAcceptances exists only to prove it stays zero: the
+  // fixture driver deliberately has no acceptTerms path.
+  const counters = { observes: 0, activations: [], scrolls: 0,
+    termsAcceptances: 0 }
   const element = (dataset, textContent, children = []) => ({
     tagName: "DIV", dataset, textContent, children, disabled: false,
     click() { this.dataset.fixtureClicked = "true" }
@@ -1017,6 +2251,12 @@ export function createArenaSwitcherFixtureDom({
       disabled: false, locked: false
     }))
     const root = element({ fixtureRoot: "arena-switcher" }, "", [
+      element({ fixtureActiveMode: state.mode ?? "" }, state.mode ?? ""),
+      ...ARENA_MODES.map((name) => element({
+        fixtureModeControl: name,
+        fixtureActive: String(name === state.mode),
+        fixtureLocked: "false"
+      }, name)),
       element({ fixtureActiveSection: state.section }, state.section),
       ...candidateList.map((c) => element({
         fixtureSectionControl: c.section,
@@ -1027,8 +2267,11 @@ export function createArenaSwitcherFixtureDom({
       element({ fixtureSelectedLabel: state.labels[state.section] ?? "" },
         state.labels[state.section] ?? "")
     ])
-    for (const [index, child] of root.children.entries())
-      if (candidateList[index - 1]?.disabled) child.disabled = true
+    for (const child of root.children) {
+      const index = candidateList.findIndex(
+        (c) => c.section === child.dataset.fixtureSectionControl)
+      if (index >= 0 && candidateList[index].disabled) child.disabled = true
+    }
     return root
   }
   let dom = buildDom()
@@ -1036,21 +2279,40 @@ export function createArenaSwitcherFixtureDom({
   const pickerObservation = () => {
     if (!state.pickerRows) return null
     const rows = state.pickerRows
+    const scope = {
+      filter: state.pickerFilter === undefined
+        ? SECTION_BY_ID.get(state.section).pickerFilter
+        : state.pickerFilter,
+      searchQuery: state.pickerSearchQuery
+    }
     if (!state.pickerWindowSize)
       return { open: true, virtualized: false, complete: true,
-        totalCount: rows.length, rows }
+        totalCount: rows.length, ...scope, rows }
     const window = rows.slice(state.pickerOffset,
       state.pickerOffset + state.pickerWindowSize)
     return { open: true, virtualized: true,
       complete: state.pickerOffset + state.pickerWindowSize >= rows.length,
-      totalCount: rows.length, rows: window }
+      totalCount: rows.length, ...scope, rows: window }
   }
   const driver = {
     async observe() {
       counters.observes++
       const controls = dom.children.filter(
         (child) => child.dataset.fixtureSectionControl)
+      const modeControls = dom.children.filter(
+        (child) => child.dataset.fixtureModeControl)
+      const mentionModels = [...state.composerMentionModels]
       return {
+        mode: state.mode,
+        modeCandidates: modeControls.map((control) => ({
+          mode: control.dataset.fixtureModeControl,
+          label: control.textContent,
+          active: control.dataset.fixtureActive === "true",
+          disabled: control.disabled,
+          locked: control.dataset.fixtureLocked === "true"
+        })),
+        modality: state.modality
+          ?? SECTION_BY_ID.get(state.section).modality,
         section: state.section,
         candidates: controls.map((control) => ({
           section: control.dataset.fixtureSectionControl,
@@ -1064,9 +2326,16 @@ export function createArenaSwitcherFixtureDom({
         rateLimited: state.rateLimited,
         httpStatus: state.rateLimited ? 429 : null,
         locked: state.locked, loginRequired: state.loginRequired,
+        termsRequired: state.termsRequired,
         accountState: state.accountState,
+        accountFingerprint: state.accountState === "signed-in"
+          ? state.accountFingerprint : null,
         selectedLabel: state.labels[state.section] ?? null,
-        slots: state.section === "side-by-side" ? state.slots : null,
+        composer: {
+          sideBySideActive: mentionModels.length >= 1,
+          mentionEntry: mentionModels.length >= 1 ? "@" : null,
+          mentionModels
+        },
         picker: pickerObservation()
       }
     },
@@ -1079,8 +2348,10 @@ export function createArenaSwitcherFixtureDom({
       counters.activations.push(sectionId)
       controls[0].click()
       if (state.onActivate) await state.onActivate(sectionId, api)
-      if (!state.challenge && !state.rateLimited)
+      if (!state.challenge && !state.rateLimited) {
         state.section = sectionId
+        state.modality = null
+      }
       state.pickerOffset = 0
       rebuild()
     },
@@ -1097,9 +2368,20 @@ export function createArenaSwitcherFixtureDom({
     driver, counters,
     get dom() { return dom },
     get section() { return state.section },
-    setSection(next) { state.section = arenaSection(next).id; rebuild() },
+    setSection(next) {
+      state.section = arenaSection(next).id; state.modality = null; rebuild()
+    },
+    setMode(next) { state.mode = next; rebuild() },
+    setModality(next) { state.modality = next },
+    setComposerMentionModels(next) {
+      state.composerMentionModels = [...next]
+    },
+    setTermsRequired(value) { state.termsRequired = !!value },
+    setPickerFilter(value) { state.pickerFilter = value },
+    setPickerSearchQuery(value) { state.pickerSearchQuery = value },
     setTurnState(next) { state.turnState = next; rebuild() },
     setAccountState(next) { state.accountState = next },
+    setAccountFingerprint(next) { state.accountFingerprint = next },
     setChallenge(value) { state.challenge = !!value },
     setRateLimited(value) { state.rateLimited = !!value },
     setLocked(value) { state.locked = !!value },
@@ -1107,7 +2389,6 @@ export function createArenaSwitcherFixtureDom({
     setBusy(value) { state.busy = !!value },
     setDraftPresent(value) { state.draftPresent = !!value },
     setLabel(sectionId, label) { state.labels[sectionId] = label; rebuild() },
-    setSlots(next) { state.slots = next },
     setCandidates(next) { state.candidateOverrides = next; rebuild() },
     setPickerRows(rows, windowSize = null) {
       state.pickerRows = rows; state.pickerWindowSize = windowSize

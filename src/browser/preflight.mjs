@@ -38,9 +38,11 @@
 // the value is read and only the boolean travels; draft text never
 // enters the observation, verdict or diagnostics.
 
-import { siteById, isSitePage, requireChatMapping } from "./sites.mjs"
-import { hasVisibleChallenge, hasActiveGeneration, composerDraftMatchesExpected, usableVisible } from "./ui.mjs"
+import { siteById, isSitePage, siteChatMapped } from "./sites.mjs"
+import { observeDeepSeekSurface } from "./deepseek-driver.mjs"
+import { hasVisibleChallenge, hasActiveGeneration, composerDraftMatchesExpected, usableVisible, hasGemmaGuestQuotaGate } from "./ui.mjs"
 import { recordedNavigationFailure } from "./navigation.mjs"
+import { NETWORK_FAILURE_CODES, networkFailureMessage } from "./network-errors.mjs"
 
 export const PREFLIGHT_CODES = Object.freeze([
   "BROWSER_PREFLIGHT_TAB_CLOSED",
@@ -62,7 +64,9 @@ export const PREFLIGHT_CODES = Object.freeze([
   "BROWSER_RATE_LIMITED",
   "BROWSER_SITE_UNAVAILABLE",
   "BROWSER_NAVIGATION_TIMEOUT",
-  "BROWSER_NAVIGATION_FAILED"
+  "BROWSER_NAVIGATION_FAILED",
+  // Precise local-network navigation classes surface as themselves.
+  ...NETWORK_FAILURE_CODES
 ])
 // The only navigationFailure values assessPreflight may pass through.
 // Anything else is untrusted text and fails closed as unknown; it is
@@ -70,7 +74,7 @@ export const PREFLIGHT_CODES = Object.freeze([
 const NAVIGATION_FAILURE_CODES = new Set([
   "BROWSER_ACCESS_DENIED", "BROWSER_RATE_LIMITED", "BROWSER_LOGIN_REQUIRED",
   "BROWSER_SITE_UNAVAILABLE", "BROWSER_NAVIGATION_TIMEOUT",
-  "BROWSER_NAVIGATION_FAILED"
+  "BROWSER_NAVIGATION_FAILED", ...NETWORK_FAILURE_CODES
 ])
 // Owner-facing next step per code. Fixed local strings only; never
 // page text, URLs or selectors.
@@ -91,7 +95,11 @@ export const PREFLIGHT_GUIDANCE = Object.freeze({
   BROWSER_RATE_LIMITED: "The website returned HTTP 429 for its document. Stop until normal access is restored; no automatic retry or session rotation was attempted. Nothing was dispatched.",
   BROWSER_SITE_UNAVAILABLE: "The website document returned an HTTP error. This does not establish a plugin installation or Google login failure. Nothing was dispatched.",
   BROWSER_NAVIGATION_TIMEOUT: "Website browser navigation timed out. No automatic reload or retry was attempted. Nothing was dispatched.",
-  BROWSER_NAVIGATION_FAILED: "Website browser navigation did not provide a usable document response. No raw browser error or private URL is shown. Nothing was dispatched."
+  BROWSER_NAVIGATION_FAILED: "Website browser navigation did not provide a usable document response. No raw browser error or private URL is shown. Nothing was dispatched.",
+  // Fixed local-network guidance, code prefix stripped, plus the
+  // preflight dispatch fact every entry here carries.
+  ...Object.fromEntries(NETWORK_FAILURE_CODES.map((code) => [code,
+    `${networkFailureMessage(code).slice(code.length + 2)} Nothing was dispatched.`]))
 })
 
 const LOGIN_STATES = new Set(["authenticated", "guest", "login-required", "expired", "unknown"])
@@ -254,13 +262,34 @@ export function preflightError(verdict) {
 
 // Run preflight through an injected read-only probe. A probe that
 // throws (wedged page, detached frame) is unknown health and fails
-// closed; only a host abort propagates as an abort.
-export async function runPreflight({ probe, expectation, signal } = {}) {
+// closed; only a host abort propagates as an abort. The probe wait
+// itself is bounded and abort-interruptible: a page evaluate that
+// never settles must not stall the turn (and every queued turn
+// behind it) forever — expiry is the same unknown-health verdict,
+// dispatched nothing, resumable by an explicit retry.
+export const PREFLIGHT_PROBE_TIMEOUT_MS = 30_000
+export async function runPreflight({ probe, expectation, signal, timeoutMs = PREFLIGHT_PROBE_TIMEOUT_MS } = {}) {
   if (typeof probe !== "function") throw new Error("BROWSER_PREFLIGHT_INVALID: a read-only probe function is required")
   signal?.throwIfAborted()
+  const boundMs = Number.isFinite(timeoutMs)
+    ? Math.min(120_000, Math.max(1, timeoutMs)) : PREFLIGHT_PROBE_TIMEOUT_MS
   let observation
-  try { observation = await probe() }
-  catch (error) {
+  try {
+    observation = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("preflight probe bound expired")), boundMs)
+      timer.unref?.()
+      const onAbort = () => {
+        clearTimeout(timer)
+        reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+      }
+      signal?.addEventListener?.("abort", onAbort, { once: true })
+      // Abandoned probe promises keep handlers: a late settle after
+      // the bound/abort is never an unhandled rejection.
+      Promise.resolve().then(probe).then(
+        (value) => { clearTimeout(timer); signal?.removeEventListener?.("abort", onAbort); resolve(value) },
+        (error) => { clearTimeout(timer); signal?.removeEventListener?.("abort", onAbort); reject(error) })
+    })
+  } catch (error) {
     if (signal?.aborted) throw signal.reason ?? error
     return assessPreflight({}, expectation)
   }
@@ -289,11 +318,23 @@ export async function pageObservation(page, site, selectors, {
   // mapping-required, never throw a raw TypeError at the caller.
   const map = selectors && typeof selectors === "object" && !Array.isArray(selectors)
     ? selectors : {}
-  let mappingReady = true
-  try { requireChatMapping(map) } catch { mappingReady = false }
+  const mappingReady = siteChatMapped(site, map)
   const navigationFailure = recordedNavigationFailure(page)
   let composer = {}
-  if (mappingReady && map.composer) {
+  let deepSeekScan = null
+  if (mappingReady && site.id === "deepseek") {
+    // Structural driver surface: composer/busy/login/challenge from
+    // the same scan the send path verifies; draft text never leaves.
+    deepSeekScan = await observeDeepSeekSurface(page).catch(() => null)
+    if (deepSeekScan) composer = {
+      count: deepSeekScan.composerCount,
+      editable: deepSeekScan.composerEditable,
+      empty: typeof deepSeekScan.composerValue === "string"
+        ? !deepSeekScan.composerValue.trim() : null,
+      draftMatchesExpected: typeof deepSeekScan.composerValue === "string"
+        ? composerDraftMatchesExpected(deepSeekScan.composerValue, expectedDrafts)
+        : null }
+  } else if (mappingReady && map.composer) {
     try {
       // Resolve the composer exactly as the send path does
       // (usableVisible): narrow/responsive layouts render an
@@ -304,7 +345,7 @@ export async function pageObservation(page, site, selectors, {
       // though sendChat dispatches fine. Equally usable duplicates
       // still fail closed here as composer-not-ready.
       const input = await usableVisible(page, map.composer,
-        { stage: "composer", editable: true, nearSelector: map.send })
+        { stage: "composer", editable: true, nearSelector: map.send, requireNear: true })
       const editable = await input.isEditable().catch(() => false)
       const value = await input
         .evaluate((node) => node.isContentEditable ? node.innerText : node.value)
@@ -331,7 +372,8 @@ export async function pageObservation(page, site, selectors, {
     tabOpen: true,
     onSite,
     mappingReady,
-    challenge: await hasVisibleChallenge(page).catch(() => null),
+    challenge: deepSeekScan ? deepSeekScan.challenge
+      : await hasVisibleChallenge(page).catch(() => null),
     // Functional session proof only: on-site with an editable
     // composer means the session can chat (guest or authenticated);
     // off-site, or a uniquely resolved but locked composer, reads
@@ -340,10 +382,18 @@ export async function pageObservation(page, site, selectors, {
     // composer-not-ready check names it. A site-specific probe may
     // pass a sharper loginState (including "expired") when its
     // reviewed map can prove one.
+    // Gemma guest-quota banner is a login gate even though the
+    // composer stays editable: preflight must name it before the
+    // first dispatch instead of letting the turn burn the bound.
     loginState: loginState ?? (!onSite
+      || deepSeekScan?.loginWall === true
+      || deepSeekScan?.errorKind === "login"
+      || deepSeekScan?.errorKind === "verification"
       || (composer.count === 1 && composer.editable === false)
+      || await hasGemmaGuestQuotaGate(page, site, map)
       ? "login-required" : "unknown"),
-    busy: map.busy
+    busy: deepSeekScan ? deepSeekScan.busy
+      : map.busy
       ? await hasActiveGeneration(page, map.busy).catch(() => null)
       : map.done ? false : null,
     composer,

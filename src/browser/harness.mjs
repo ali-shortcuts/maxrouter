@@ -7,17 +7,38 @@
 // model-tests identity key (site/mode/modality/provider/model/auth).
 // Discovery alone proves no tier: without an exact identity, tested
 // flags are the all-false baseline.
+//
+// Multi-account (lane B1): when an accountRegistry is supplied, every
+// call resolves its account explicitly first (omitted `account` =
+// the site's active account; an explicit selector must be the stable
+// account ID), routes to that account's isolated profile under a
+// lease, and advertises/selects only account-scoped ui3 model ids
+// (the ui2 base is translated back for the runtime and is never a
+// selection). Claims, catalogues, discovery errors and conversations
+// are per account because the profile is. Without a registry the
+// legacy single-connection behaviour is unchanged, and an `account`
+// selector is refused precisely instead of being ignored.
+import { existsSync } from "node:fs"
 import { join } from "node:path"
 import { configDir, legacyConfigDir, optionsForSite } from "./config.mjs"
 import { persistConnections } from "./connection-store.mjs"
-import { validProfileId } from "./profiles.mjs"
+import { validProfileId, profileRoot } from "./profiles.mjs"
+import {
+  parseAccountRegistry, profileIdForAccount, AccountLeases
+} from "./accounts.mjs"
+import {
+  resolveHostAccount, accountsProjection, accountModelIdentity,
+  isAccountModelId, loadAccountRegistry
+} from "./host-accounts.mjs"
+import { AccountManagement, ACCOUNT_CONNECT_METHODS } from "./account-management.mjs"
 import { readBoundedLocalText } from "./local-text.mjs"
 import { BrowserRuntime } from "./runtime.mjs"
 import { SITES, siteById, selectorMap, mappingReport } from "./sites.mjs"
-import { modelReadiness } from "../doctor.mjs"
+import { modelReadiness, accountReadiness } from "../doctor.mjs"
 import { digest, validConversationKey } from "./conversations.mjs"
 import { CheckpointStore, CHECKPOINT_PHASES } from "./checkpoint.mjs"
-import { testedFlagsOf, sanitizedArenaRouting } from "./provider.mjs"
+import { testedFlagsOf, sanitizedArenaRouting, capToolClaimFlags } from "./provider.mjs"
+import { createModelIdentity, arenaToolClaimEligible, classifyModelId } from "./model-identity.mjs"
 import {
   MODEL_TEST_TIERS, normalizeClaimKey, createClaim, createClaimStore,
   canRunTier, claimSummary, modelTestCapabilityFlags,
@@ -36,6 +57,12 @@ const UNTESTED = Object.freeze(modelTestCapabilityFlags(
 function capabilities(tested = UNTESTED) {
   return {
     textOnly: true, nativeTools: false, nativeStreaming: false,
+    // Explicit, never omitted: a host/gateway that defaults a
+    // missing tool_call to true must not advertise tools for an
+    // untested model. True only on validated L4+ tested flags;
+    // a per-model owner opt-in is labelled on the model row
+    // itself (toolOptIn), not upgraded here.
+    tool_call: tested?.toolCallClaim === true,
     toolBridge: { ...TOOL_BRIDGE }, tested: { ...tested }
   }
 }
@@ -158,7 +185,11 @@ function checkedConnections(connections) {
   return Object.freeze(result)
 }
 function readConnectionsFile(file) {
-  const text = readBoundedLocalText(file, 32_768, { unreadable: "BROWSER_CONNECTIONS_UNREADABLE", tooLarge: "BROWSER_CONNECTIONS_INVALID" })
+  // Profile references select which signed-in session a site uses,
+  // so connections.json gets the same trust refusal as browser.json:
+  // a symlinked, foreign-owned or world-writable file (or directory)
+  // is never honored, on either the current or the legacy path.
+  const text = readBoundedLocalText(file, 32_768, { unreadable: "BROWSER_CONNECTIONS_UNREADABLE", tooLarge: "BROWSER_CONNECTIONS_INVALID", untrusted: "BROWSER_CONNECTIONS_UNTRUSTED" })
   if (text === null) return {}
   let data
   try { data = JSON.parse(text) } catch { throw new Error("BROWSER_CONNECTIONS_INVALID") }
@@ -178,6 +209,24 @@ export function readHarnessConnections(file) {
     ...(legacy ? readConnectionsFile(legacy) : {}),
     ...readConnectionsFile(connectionsFile())
   })
+}
+/**
+ * Forget one legacy connection pointer (account removal): the map
+ * is rewritten without that site, but only when it still points at
+ * exactly this profile — another account's pointer is never
+ * cleared. The profile directory itself is untouched here.
+ */
+export async function forgetConnection(site, profile, file) {
+  checkedConnections({ [site]: profile })
+  const write = (current) => {
+    if (current[site] !== profile) return current
+    const next = { ...current }
+    delete next[site]
+    return next
+  }
+  if (file !== undefined)
+    return persistConnections(file, () => write(readHarnessConnections(file)))
+  return persistConnections(connectionsFile(), () => write(readHarnessConnections()))
 }
 /** Writes always land in the new directory, carrying legacy entries over. */
 export async function rememberConnection(site, profile, file) {
@@ -214,10 +263,49 @@ export class BrowserHarness {
     connections = readHarnessConnections(),
     runtimeFactory = (site) => new BrowserRuntime(site, optionsForSite(site)),
     modelTestClaims = [], modelTestProbeFactory = null,
-    checkpointStore = null, now = Date.now
+    checkpointStore = null, now = Date.now,
+    accountRegistry = null, accountLeases = null, accountConnected = null,
+    accountStore = null
   } = {}) {
     this.connections = checkedConnections(connections)
     this.runtimeFactory = runtimeFactory
+    // Strict parse: a malformed registry fails construction closed
+    // instead of routing turns to a guessed account.
+    this.accountRegistry = accountRegistry === null
+      ? null : parseAccountRegistry(accountRegistry)
+    if (accountLeases !== null
+      && (typeof accountLeases?.acquire !== "function"
+        || typeof accountLeases?.isInUse !== "function"))
+      throw new Error("BROWSER_ACCOUNT_INVALID: accountLeases must provide acquire/isInUse")
+    this.accountLeases = accountLeases
+      ?? (this.accountRegistry ? new AccountLeases() : null)
+    if (accountConnected !== null && typeof accountConnected !== "function")
+      throw new Error("BROWSER_ACCOUNT_INVALID: accountConnected must be a function")
+    this.accountConnected = accountConnected
+    // Durable registry store for account management actions
+    // (maxrouter_accounts). Without it management refuses precisely
+    // instead of mutating a snapshot that would vanish on restart.
+    if (accountStore !== null
+      && (typeof accountStore?.load !== "function"
+        || typeof accountStore?.initializeFromLegacy !== "function"))
+      throw new Error("BROWSER_ACCOUNT_INVALID: accountStore must be an AccountRegistryStore")
+    this.accountStore = accountStore
+    this.accountManagement = accountStore ? new AccountManagement({
+      store: accountStore,
+      connections: () => this.connections,
+      connectedFor: accountConnected
+        ? (siteId, account) => accountConnected(siteId, account) : null,
+      forgetConnection: async (siteId, profileId) => {
+        if (this.connections[siteId] !== profileId) return
+        const next = { ...this.connections }
+        delete next[siteId]
+        this.connections = Object.freeze(next)
+        await forgetConnection(siteId, profileId)
+      }
+    }) : null
+    // Per-account catalogue identity cache: site\0accountId ->
+    // Map(ui3 -> baseModelId), from this account's own discovery.
+    this.accountCatalogues = new Map()
     if (modelTestProbeFactory !== null && typeof modelTestProbeFactory !== "function")
       throw new Error("MODEL_TEST_OPTION_INVALID: modelTestProbeFactory must be a function")
     if (checkpointStore !== null
@@ -243,12 +331,27 @@ export class BrowserHarness {
    * is only read, sanitized, before the harness has attempted
    * discovery itself. Reading this never creates a runtime/browser.
    */
-  lastDiscoveryError(site) {
+  // Discovery errors are per account in registry mode: one account's
+  // failed discovery never labels another account (or the site).
+  discoveryKey(site, accountId = null) {
+    return accountId ? `${site}\0${accountId}` : site
+  }
+  lastDiscoveryError(site, selector = null) {
     siteById(site)
-    if (this.discoveryErrors.has(site)) {
-      const recorded = this.discoveryErrors.get(site)
+    let accountId = null
+    if (this.accountRegistry) {
+      try {
+        accountId = resolveHostAccount(
+          this.accountRegistry, site, selector ?? undefined,
+          { requireEnabled: false }).id
+      } catch { return null }
+    }
+    const key = this.discoveryKey(site, accountId)
+    if (this.discoveryErrors.has(key)) {
+      const recorded = this.discoveryErrors.get(key)
       return recorded ? { ...recorded } : null
     }
+    if (accountId) return null // runtime record is site-wide; never attribute it to an account
     const runtime = this.runtimes.get(site)
     if (!runtime) return null
     try {
@@ -257,9 +360,90 @@ export class BrowserHarness {
       return discoveryErrorShape(raw, site, this.now())
     } catch { return null }
   }
-  recordDiscovery(site, error) {
-    this.discoveryErrors.set(site, error === null ? null
+  recordDiscovery(site, error, accountId = null) {
+    this.discoveryErrors.set(this.discoveryKey(site, accountId), error === null ? null
       : discoveryErrorShape({ code: errorCode(error), at: this.now() }, site, this.now()))
+  }
+  // Connection state for one account. "connected" means this
+  // account's isolated profile exists locally (the migrated legacy
+  // connection, or a profile directory a connect flow created); it
+  // does not prove the website session is still signed in — that
+  // surfaces precisely at discovery/dispatch. The profile reference
+  // itself never leaves this layer.
+  accountState(siteId, account) {
+    if (!account.enabled) return "disabled"
+    if (this.accountConnected)
+      return this.accountConnected(siteId, account) ? "connected" : "not-connected"
+    const profile = profileIdForAccount(this.accountRegistry, siteId, account.id)
+    if (this.connections[siteId] === profile) return "connected"
+    try {
+      return existsSync(join(profileRoot(), siteId, profile))
+        ? "connected" : "not-connected"
+    } catch { return "not-connected" }
+  }
+  accountView(account) {
+    return account ? {
+      accountId: account.id, label: account.label,
+      slot: account.slot, active: account.isActive
+    } : undefined
+  }
+  // Explicit account resolution before any routing. Returns null in
+  // legacy mode (where a selector is refused, never ignored).
+  resolveAccount(siteId, selector, { requireEnabled = true, requireConnected = true } = {}) {
+    if (!this.accountRegistry) {
+      if (selector !== undefined && selector !== null)
+        throw new Error("BROWSER_ACCOUNT_NOT_FOUND: no account registry is configured; the account selector cannot be resolved")
+      return null
+    }
+    const account = resolveHostAccount(
+      this.accountRegistry, siteId, selector, { requireEnabled })
+    const state = this.accountState(siteId, account)
+    if (requireConnected && state !== "connected")
+      throw new Error(`BROWSER_ACCOUNT_NOT_CONNECTED: account ${account.label} is not connected on ${siteId}; connect this account first, then retry`)
+    return { ...account, state }
+  }
+  // Remember one account's discovered ui3 -> ui2 mapping. Bounded by
+  // the catalogue row cap the runtime already enforces.
+  rememberAccountCatalogue(siteId, accountId, rows) {
+    const map = new Map()
+    for (const row of rows.values()) {
+      const identity = accountModelIdentity(accountId, row, siteId)
+      if (identity && map.size < 2000) map.set(identity.id, identity.baseModelId)
+    }
+    this.accountCatalogues.set(`${siteId}\0${accountId}`, map)
+    return map
+  }
+  /**
+   * Translate a presented ui3 selection to the runtime's ui2 base
+   * id, verifying it belongs to THIS account's catalogue. A ui2/ui-
+   * id is never a selection in account mode; another account's ui3
+   * is a mismatch, never a reroute or substitution. An unknown ui3
+   * is verified against one fresh discovery on this account's
+   * profile (the same discovery a chat turn would need), then
+   * refused precisely if absent.
+   */
+  async resolveBaseModel(siteId, account, modelId, runtime, profile, signal) {
+    if (!isAccountModelId(modelId))
+      throw new Error("BROWSER_ACCOUNT_IDENTITY_REQUIRED: select the account-scoped ui3 model ID from maxrouter_models for this account; unscoped ui2 ids are migration data only")
+    const key = `${siteId}\0${account.id}`
+    const cached = this.accountCatalogues.get(key)?.get(modelId)
+    if (cached) return cached
+    for (const [otherKey, map] of this.accountCatalogues)
+      if (otherKey !== key && otherKey.startsWith(`${siteId}\0`) && map.has(modelId))
+        throw new Error("BROWSER_ACCOUNT_MODEL_MISMATCH: this model identity belongs to a different account; it is not rerouted and the same-named model here is not substituted")
+    if (typeof runtime.models !== "function")
+      throw new Error("BROWSER_CATALOGUE_UNAVAILABLE")
+    let rows
+    try {
+      rows = await runtime.models(profile, signal)
+    } catch (error) {
+      this.recordDiscovery(siteId, error, account.id)
+      throw error
+    }
+    this.recordDiscovery(siteId, null, account.id)
+    const base = this.rememberAccountCatalogue(siteId, account.id, rows).get(modelId)
+    if (!base) throw new Error("BROWSER_MODEL_UNAVAILABLE")
+    return base
   }
   testedFor(key) {
     if (!key) return { ...UNTESTED }
@@ -273,7 +457,26 @@ export class BrowserHarness {
   // configError and as the mapping error, defaults never substituted.
   siteMapping(site) {
     try {
-      const mapping = mappingReport(site, selectorMap(site, optionsForSite(site.id).selectors))
+      const options = optionsForSite(site.id)
+      const mapping = mappingReport(site, selectorMap(site, options.selectors))
+      // Candidate Arena (no custom selector map): no reviewed map
+      // exists (chatReady stays false, liveChatVerified false), but
+      // the structural driver may attempt discovery/chat and fails
+      // closed with zero dispatch unless every locator validates
+      // uniquely on the current signed-in page. Gates allow the
+      // attempt; the runtime validation decides.
+      if (site.id === "arena"
+        && !(options.selectors && Object.keys(options.selectors).length))
+        return { mappingReady: false, candidateDriver: true,
+          mapping: { ...mapping, error: null } }
+      // Arena catalogueScope is wired through config/options; a
+      // complete map without an explicit scope still cannot mint
+      // scoped identities, so readiness stays mapping-required.
+      if (site.id === "arena" && mapping.chatReady && !options.catalogueScope)
+        return { mappingReady: false,
+          mapping: { ...mapping, chatReady: false,
+            missing: [...mapping.missing, "catalogueScope"],
+            error: "BROWSER_MAPPING_REQUIRED" } }
       const error = mapping.chatReady ? null
         : mapping.missing.length === 1 && /^[A-Z][A-Z0-9_]+$/.test(mapping.missing[0])
           ? mapping.missing[0] : "BROWSER_MAPPING_REQUIRED"
@@ -293,14 +496,39 @@ export class BrowserHarness {
   }
   listSites() {
     return SITES.map((site) => {
-      const { mappingReady, configError, mapping } = this.siteMapping(site)
+      const { mappingReady, candidateDriver, configError, mapping } = this.siteMapping(site)
+      const toolOptIns = this.toolOptInsFor(site.id)
+      if (this.accountRegistry) {
+        const accounts = accountsProjection(this.accountRegistry, site.id, {
+          stateFor: (account) => this.accountState(site.id, account),
+          mapping, toolOptIns, now: this.now(),
+          lastDiscoveryErrorFor: (account) => this.lastDiscoveryError(site.id, account.id)
+        })
+        const active = accounts.find((account) => account.active) ?? accounts[0] ?? null
+        return {
+          id: site.id, name: site.label,
+          connectionConfigured: accounts.some(
+            (account) => account.enabled && account.state === "connected"),
+          mappingReady, candidateDriver: candidateDriver ? "candidate-structural" : null,
+          ...(configError ? { configError } : {}),
+          // Site readiness is the active account's readiness; every
+          // account's own readiness rides in `accounts`.
+          readiness: active?.readiness ?? modelReadiness({
+            site: site.id, mapping, now: this.now(), toolOptIns }),
+          accounts,
+          liveChatVerified: false,
+          capabilities: capabilities(),
+          lastDiscoveryError: active?.lastDiscoveryError ?? null
+        }
+      }
       return {
         id: site.id, name: site.label,
         connectionConfigured: Object.hasOwn(this.connections, site.id),
-        mappingReady, ...(configError ? { configError } : {}),
+        mappingReady, candidateDriver: candidateDriver ? "candidate-structural" : null,
+          ...(configError ? { configError } : {}),
         // Per-site readiness (no exact model identity here): tier
         // untested, tool_call reason, map state, one next action.
-        readiness: modelReadiness({ site: site.id, mapping, now: this.now(), toolOptIns: this.toolOptInsFor(site.id) }),
+        readiness: modelReadiness({ site: site.id, mapping, now: this.now(), toolOptIns }),
         liveChatVerified: false,
         // Site-level capability baseline: no exact model identity, so
         // no tested tier is claimed here.
@@ -309,13 +537,39 @@ export class BrowserHarness {
       }
     })
   }
-  connection(site) {
+  // Resolve the account (registry mode) or legacy connection for one
+  // call. Account mode holds a lease for the whole operation; the
+  // caller releases it. Resolution happens before any runtime is
+  // created, so a refused selector touches no browser.
+  connection(site, selector) {
     if (this.closed) throw new Error("BROWSER_RUNTIME_CLOSED")
     siteById(site)
-    const profile = this.connections[site]
+    const account = this.resolveAccount(site, selector)
+    const profile = account
+      ? profileIdForAccount(this.accountRegistry, site, account.id)
+      : this.connections[site]
     if (!profile) throw new Error("BROWSER_LOGIN_REQUIRED")
     if (!this.runtimes.has(site)) this.runtimes.set(site, this.runtimeFactory(site))
-    return { runtime: this.runtimes.get(site), profile }
+    const runtime = this.runtimes.get(site)
+    // The runtime work lease makes this call live work for the
+    // one-browser gate from resolution until release — including
+    // pre-queue account/catalogue resolution — so an account
+    // switch, window eviction or idle close cannot close the
+    // window under it. The account lease alone was invisible to
+    // the runtime gate.
+    const workLease = typeof runtime.acquireProfileWork === "function"
+      ? runtime.acquireProfileWork(profile) : null
+    let accountLease = null
+    try {
+      accountLease = account ? this.accountLeases.acquire(site, account.id) : null
+    } catch (error) {
+      workLease?.release()
+      throw error
+    }
+    const lease = (workLease || accountLease) ? Object.freeze({
+      release: () => { workLease?.release(); accountLease?.release() }
+    }) : null
+    return { runtime, profile, account, lease }
   }
   async run(operation) {
     if (this.closed) throw new Error("BROWSER_RUNTIME_CLOSED")
@@ -324,28 +578,80 @@ export class BrowserHarness {
     try { return await operation() } finally { this.pending-- }
   }
   async models(input, signal) {
-    fields(input, ["site", ...IDENTITY_FIELDS])
+    fields(input, ["site", "account", ...IDENTITY_FIELDS])
     const keyFor = identityKeyFactory(input)
     signal?.throwIfAborted()
+    // No selectable models on any host while the chat map is
+    // missing: refuse precisely before a runtime/browser exists,
+    // whatever a catalogue-only picker (G4F modelSelect) could read.
+    const gate = this.siteMapping(siteById(input.site))
+    if (!gate.mappingReady && !gate.candidateDriver) {
+      const code = gate.mapping.error || "BROWSER_MAPPING_REQUIRED"
+      this.recordDiscovery(input.site, new Error(code))
+      throw new Error(code)
+    }
     return this.run(async () => {
-      const { runtime, profile } = this.connection(input.site)
+      const { runtime, profile, account, lease } =
+        this.connection(input.site, input.account)
+      try {
       let models
       try {
         models = await runtime.models(profile, signal)
       } catch (error) {
-        this.recordDiscovery(input.site, error)
+        this.recordDiscovery(input.site, error, account?.id ?? null)
         throw error
       }
       signal?.throwIfAborted()
-      this.recordDiscovery(input.site, null)
+      this.recordDiscovery(input.site, null, account?.id ?? null)
+      if (account) this.rememberAccountCatalogue(input.site, account.id, models)
       const toolOptIns = this.toolOptInsFor(input.site)
       return {
         site: input.site,
-        // Only id/name leave the harness, plus validated tested flags
-        // and a live config owner tool opt-in (below). Runtime-supplied
-        // capability/tested/opt-in claims are never passed through.
-        models: [...models.values()].map((entry) => {
-          const { id, name } = entry ?? {}
+        ...(account ? { account: this.accountView(account) } : {}),
+        // Only id/name leave the harness, plus the verified scoped
+        // identity (below), validated tested flags and a live config
+        // owner tool opt-in. Runtime-supplied capability/tested/
+        // opt-in claims are never passed through.
+        models: [...models.values()].flatMap((entry) => {
+          // Website-controlled display name: one bounded line, no
+          // control/bidi forgery; a nameless row is dropped, never
+          // listed with an invented or non-string name.
+          const name = typeof entry?.name === "string"
+            ? entry.name
+              .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ")
+              .replace(/\s+/g, " ").trim().slice(0, 200).trim()
+            : ""
+          if (!name) return []
+          // Account mode advertises only ui3 identities minted from
+          // this account's own catalogue rows; a row without a
+          // verifiable scope is dropped, never listed unscoped.
+          let id = entry?.id, baseModelId = null, identity = null
+          if (account) {
+            identity = accountModelIdentity(account.id, entry, input.site)
+            if (!identity) return []
+            id = identity.id
+            baseModelId = identity.baseModelId
+          } else {
+            // Verified scoped identity propagation (Arena section/
+            // model kind for DSH/MCP labels): recompute from the
+            // row scope and require the advertised id to match.
+            // A scopeless/mismatched row keeps listing by id/name
+            // only, with no identity and no Arena tool claim.
+            const scope = entry?.identity ?? entry?.scope ?? null
+            const value = scope?.value ?? entry?.value
+            if (value !== undefined) {
+              try {
+                const scoped = createModelIdentity({
+                  site: scope?.site ?? input.site, mode: scope?.mode,
+                  modality: scope?.modality, provider: scope?.provider,
+                  value, name: entry?.fullName ?? entry?.name, kind: entry?.kind
+                })
+                if (scoped.site === input.site
+                    && (classifyModelId(id) !== "scoped-v2" || id === scoped.id))
+                  identity = scoped
+              } catch { identity = null }
+            }
+          }
           // Forward the catalogue row's legacyId + modelTestFlags
           // (DSH bridge migration/labels). Row flags pass the one
           // strict validator shared with the provider
@@ -357,26 +663,51 @@ export class BrowserHarness {
           const legacyId = typeof entry?.legacyId === "string"
             && /^ui-[0-9a-f]{32}$/.test(entry.legacyId) ? entry.legacyId : null
           const flags = testedFlagsOf(entry, this.now())
-          const tested = keyFor ? this.testedFor(keyFor(id)) : flags
+          // Arena tool claims need a named Chat+Text/Code identity;
+          // other sections/router labels (or no verified identity)
+          // are capped below L4 and get no owner opt-in.
+          const toolEligible = input.site !== "arena"
+            || (identity !== null && arenaToolClaimEligible(identity))
+          const tested = capToolClaimFlags(
+            keyFor ? this.testedFor(keyFor(id)) : flags, toolEligible)
           // Owner tool opt-in (model-tests.mjs): forwarded only from
           // this site's validated config for this exact scoped
           // identity, never from the catalogue row, and never over
           // L4 proof or a recorded marker failure — mirroring
           // provider.modelRecords so DSH labels it exactly like the
           // OpenCode faces ("tools untested, owner enabled").
-          const optIn = tested.toolCallClaim === true || tested.failed === true
+          // Owner opt-in names one exact identity; in account mode
+          // that is the ui3 id, so a legacy ui2 opt-in never carries
+          // across accounts and a ui3 opt-in never enables another
+          // account (or the unscoped entry).
+          const optIn = !toolEligible || tested.toolCallClaim === true
+              || tested.failed === true
             ? null : activeToolOptIn(toolOptIns, id, this.now())
-          return { id, name, tested, modelTestFlags: tested,
+          return [{ id, name,
+            // Explicit on every row (never omitted for a host to
+            // default true): false unless validated L4+ flags or
+            // the labelled live owner opt-in below. A runtime row
+            // claiming tool_call:true proves nothing here.
+            tool_call: tested.toolCallClaim === true || optIn !== null,
+            tested, modelTestFlags: tested,
+            ...(identity ? { identity: {
+              site: identity.site, mode: identity.mode,
+              modality: identity.modality, provider: identity.provider,
+              kind: identity.kind,
+              ...(account ? { accountId: account.id } : {})
+            } } : {}),
+            ...(baseModelId ? { baseModelId } : {}),
             ...(legacyId ? { legacyId } : {}),
-            ...(optIn ? { toolOptIn: { ...optIn } } : {}) }
+            ...(optIn ? { toolOptIn: { ...optIn } } : {}) }]
         }),
         capabilities: capabilities(),
         lastDiscoveryError: null
       }
+      } finally { lease?.release() }
     })
   }
   async chat(input, signal) {
-    fields(input, ["site", "model", "messages", "conversationId", "agent", "tools", "toolChoice", "parallelToolCalls", "metadata"])
+    fields(input, ["site", "account", "model", "messages", "conversationId", "agent", "tools", "toolChoice", "parallelToolCalls", "metadata"])
     // Host metadata carries routing hints only (Arena section/intent/
     // explicit owner choice); the runtime validates every hint value
     // and fails closed on unknown ones. Shape is bounded here so a
@@ -388,14 +719,28 @@ export class BrowserHarness {
     if (!validConversationKey(input.conversationId)) throw new Error("BROWSER_INVALID_CONVERSATION")
     const agent = agentScope(input.agent)
     signal?.throwIfAborted()
+    // Mapping-required precedes login-required on chat too.
+    const gate = this.siteMapping(siteById(input.site))
+    if (!gate.mappingReady && !gate.candidateDriver)
+      throw new Error(gate.mapping.error || "BROWSER_MAPPING_REQUIRED")
     return this.run(async () => {
-      const { runtime, profile } = this.connection(input.site)
+      const { runtime, profile, account, lease } =
+        this.connection(input.site, input.account)
+      try {
+      // Account mode: the presented ui3 selection is verified
+      // against this account's catalogue and translated to the
+      // runtime's ui2 base before dispatch; conversation identity
+      // stays inside this account's profile pool/checkpoints.
+      const model = account
+        ? await this.resolveBaseModel(
+            input.site, account, input.model, runtime, profile, signal)
+        : input.model
       // Tool schemas/choice are validated by the shared bridge layer in the
       // runtime (normalizeToolRequest); the harness only forwards them under
       // the host contract names. Calls stay sequential regardless of
       // parallelToolCalls: one marker envelope per turn, host executes.
       const result = await runtime.chatTurn(profile, {
-        model: input.model, messages: input.messages,
+        model, messages: input.messages,
         ...(input.tools === undefined ? {} : { tools: input.tools }),
         ...(input.toolChoice === undefined ? {} : { tool_choice: input.toolChoice }),
         ...(input.parallelToolCalls === undefined ? {} : { parallel_tool_calls: input.parallelToolCalls }),
@@ -408,20 +753,69 @@ export class BrowserHarness {
       // Arena routing crosses only in its sanitized coded shape.
       const { arenaRouting: _rawRouting, ...rest } = result
       const arena = sanitizedArenaRouting(result)
+      // A tool call whose own routing record says dispatch was not
+      // allowed (or only a fixture switch landed) is a forged live
+      // claim: fail closed with the routing code, never hand the
+      // host a call to execute.
+      if (result.toolCall && arena?.arenaRouting
+          && (arena.arenaRouting.dispatchAllowed !== true
+            || arena.arenaRouting.sectionSwitch?.fixture === true)) {
+        const error = new Error(arena.arenaRouting.code
+          || "ARENA_SECTION_UNMAPPED")
+        error.arenaRouting = arena.arenaRouting
+        throw error
+      }
       return { ...rest, ...(arena ?? {}),
+        ...(account ? { account: this.accountView(account) } : {}),
         toolBridge: { ...TOOL_BRIDGE }, capabilities: capabilities() }
+      } finally { lease?.release() }
     })
   }
-  modelTestResult({ key, claim, status, code, dispatched, results, extra = {} }) {
+  modelTestResult({ key, claim, status, code, dispatched, results, extra = {}, account = null }) {
     const tested = modelTestCapabilityFlags(claim, { now: this.now() })
     return {
       site: key.site, key: { ...key }, keyId: claim.keyId,
+      ...(account ? { account: this.accountView(account) } : {}),
       status, code, dispatched, results,
       claim: claimSummary(claim, { now: this.now() }),
       tested, capabilities: capabilities(tested),
-      lastDiscoveryError: this.lastDiscoveryError(key.site),
+      lastDiscoveryError: this.lastDiscoveryError(key.site, account?.id ?? null),
       ...extra
     }
+  }
+  // Probe wrapper for account mode: the claim key carries the ui3
+  // identity (per-account claim), while the probe/runtime select by
+  // the ui2 base. Listed/selected base ids translate back to ui3 so
+  // tier evidence compares against the exact presented identity.
+  accountProbe(probe, siteId, account, ui3, base) {
+    if (!probe || typeof probe !== "object") return probe
+    const reverse = new Map([[base, ui3]])
+    for (const [id, baseId] of this.accountCatalogues.get(`${siteId}\0${account.id}`) ?? [])
+      reverse.set(baseId, id)
+    const key = (value) => ({ ...value, model: base })
+    const wrapped = { ...probe }
+    if (typeof probe.listModels === "function")
+      wrapped.listModels = async (value) => {
+        const listing = await probe.listModels(key(value))
+        if (plainObject(listing) && Array.isArray(listing.models))
+          return { ...listing, models: listing.models.map((row) =>
+            plainObject(row) && reverse.has(row.model)
+              ? { ...row, model: reverse.get(row.model) } : row) }
+        return listing
+      }
+    if (typeof probe.selectModel === "function")
+      wrapped.selectModel = async (value) => {
+        const selection = await probe.selectModel(key(value))
+        return plainObject(selection) && reverse.has(selection.selectedModel)
+          ? { ...selection, selectedModel: reverse.get(selection.selectedModel) }
+          : selection
+      }
+    for (const method of ["sendTurn", "sendToolResult", "runCodingLoop"])
+      if (typeof probe[method] === "function")
+        wrapped[method] = (request) => probe[method](
+          plainObject(request) && plainObject(request.key)
+            ? { ...request, key: key(request.key) } : request)
+    return wrapped
   }
   /**
    * Run the tiered model-test protocol (L0 Listed .. L5 Coding loop)
@@ -443,7 +837,11 @@ export class BrowserHarness {
    * no claim is created, downgraded or advanced.
    */
   async modelTest(input, signal) {
-    fields(input, ["site", "model", ...IDENTITY_FIELDS, "upTo", "level"])
+    fields(input, ["site", "account", "model", ...IDENTITY_FIELDS, "upTo", "level"])
+    // Account mode claims bind to the ui3 identity; a ui2 selection
+    // is refused before any claim is read or created.
+    if (this.accountRegistry && !isAccountModelId(input.model))
+      throw new Error("BROWSER_ACCOUNT_IDENTITY_REQUIRED: select the account-scoped ui3 model ID from maxrouter_models for this account; unscoped ui2 ids are migration data only")
     if (input.upTo !== undefined && input.level !== undefined)
       throw new Error("MODEL_TEST_OPTION_INVALID: pass upTo or level, not both")
     const level = input.level
@@ -457,6 +855,18 @@ export class BrowserHarness {
     signal?.throwIfAborted()
     const claim = this.claimStore.get(key)
       ?? createClaim(key, { now: this.now() })
+    // L0/L1 must never claim listed/selectable while the chat map is
+    // missing, even if a picker could be read catalogue-only.
+    const gate = this.siteMapping(siteById(input.site))
+    if (!gate.mappingReady && !gate.candidateDriver) {
+      const code = gate.mapping.error || "BROWSER_MAPPING_REQUIRED"
+      this.recordDiscovery(input.site, new Error(code))
+      return this.modelTestResult({
+        key, claim, status: "blocked", code, dispatched: false,
+        results: [{ level: 0, tierId: MODEL_TEST_TIERS[0].id,
+          status: "blocked", code, dispatched: false, evidence: null }]
+      })
+    }
     if (level !== undefined) {
       const gate = canRunTier(claim, level, this.now())
       if (!gate.ok) return this.modelTestResult({
@@ -472,7 +882,9 @@ export class BrowserHarness {
     this.modelTestsInFlight.add(claim.keyId)
     try {
       return await this.run(async () => {
-        const { runtime, profile } = this.connection(input.site)
+        const { runtime, profile, account, lease } =
+          this.connection(input.site, input.account)
+        try {
         const tiers = level === undefined
           ? Array.from({ length: upTo + 1 }, (_, tier) => tier) : [level]
         const required = [...new Set(tiers.flatMap((tier) => TIER_PROBE_METHODS[tier]))]
@@ -491,17 +903,24 @@ export class BrowserHarness {
           .filter((method) => typeof probe?.[method] !== "function")
         if (missingProbeMethods.length) return this.modelTestResult({
           key, claim, status: "blocked", code: "MODEL_TEST_PROBE_UNAVAILABLE",
-          dispatched: false, results: [],
+          dispatched: false, results: [], account,
           extra: {
             missingProbeMethods,
             ...(causeCode ? { causeCode } : {})
           }
         })
+        // Verify/translate the ui3 selection only once a probe can
+        // actually run, so a blocked test opens no browser.
+        const effectiveProbe = account
+          ? this.accountProbe(probe, input.site, account, key.model,
+              await this.resolveBaseModel(
+                input.site, account, key.model, runtime, profile, signal))
+          : probe
         const outcome = level === undefined
-          ? await runModelTestProtocol({ claim, probe, upTo, now: this.now() })
+          ? await runModelTestProtocol({ claim, probe: effectiveProbe, upTo, now: this.now() })
           : await (async () => {
               const result = await runModelTestTier({
-                claim, level, probe, now: this.now()
+                claim, level, probe: effectiveProbe, now: this.now()
               })
               return { claim: result.claim, results: [result] }
             })()
@@ -509,9 +928,10 @@ export class BrowserHarness {
         // L0 is a discovery read: its outcome updates lastDiscoveryError.
         const listed = outcome.results.find((result) => result.level === 0)
         if (listed) {
-          if (listed.status === "pass") this.recordDiscovery(input.site, null)
+          if (listed.status === "pass")
+            this.recordDiscovery(input.site, null, account?.id ?? null)
           else if (listed.code)
-            this.recordDiscovery(input.site, new Error(listed.code))
+            this.recordDiscovery(input.site, new Error(listed.code), account?.id ?? null)
         }
         signal?.throwIfAborted()
         const results = outcome.results.map((result) => ({
@@ -521,11 +941,12 @@ export class BrowserHarness {
         }))
         const last = results.at(-1)
         return this.modelTestResult({
-          key, claim: outcome.claim,
+          key, claim: outcome.claim, account,
           status: last?.status ?? "blocked", code: last?.code ?? null,
           dispatched: results.some((result) => result.dispatched),
           results
         })
+        } finally { lease?.release() }
       })
     } finally { this.modelTestsInFlight.delete(claim.keyId) }
   }
@@ -544,11 +965,19 @@ export class BrowserHarness {
    * checkpoints are counted, never trusted or attributed.
    */
   async status(input, signal) {
-    fields(input, ["site", "conversationId", "agent", "model", ...IDENTITY_FIELDS])
+    fields(input, ["site", "account", "conversationId", "agent", "model", ...IDENTITY_FIELDS])
     siteById(input.site)
     if (this.closed) throw new Error("BROWSER_RUNTIME_CLOSED")
-    const profile = this.connections[input.site]
+    // Status is a read view: a disabled/not-connected account still
+    // reports its readiness and exact next step instead of throwing.
+    const account = this.resolveAccount(input.site, input.account,
+      { requireEnabled: false, requireConnected: false })
+    const profile = account
+      ? profileIdForAccount(this.accountRegistry, input.site, account.id)
+      : this.connections[input.site]
     if (!profile) throw new Error("BROWSER_LOGIN_REQUIRED")
+    if (account && input.model !== undefined && !isAccountModelId(input.model))
+      throw new Error("BROWSER_ACCOUNT_IDENTITY_REQUIRED: select the account-scoped ui3 model ID from maxrouter_models for this account; unscoped ui2 ids are migration data only")
     const attributed = input.conversationId !== undefined || input.agent !== undefined
     let agent = null
     if (attributed) {
@@ -620,7 +1049,8 @@ export class BrowserHarness {
             ...checkpoint.stall,
             challengeWaiting: checkpoint.stall.kind === "challenge",
             paused: checkpoint.phase === "paused-challenge"
-              || checkpoint.phase === "paused-login",
+              || checkpoint.phase === "paused-login"
+              || checkpoint.phase === "paused-terms",
             resumable: checkpoint.resumable,
             checkpointId: checkpoint.checkpointId,
             phase: checkpoint.phase
@@ -628,36 +1058,135 @@ export class BrowserHarness {
         : null
       const site = this.listSites().find((entry) => entry.id === input.site)
       const { mapping } = this.siteMapping(siteById(input.site))
+      const identity = identityKey ? { model: identityKey.model, auth: identityKey.auth,
+        mode: identityKey.mode, modality: identityKey.modality,
+        provider: identityKey.provider } : {}
       return {
-        site: input.site, connectionConfigured: true, attributed,
+        site: input.site,
+        connectionConfigured: account ? account.state === "connected" : true,
+        attributed,
+        ...(account ? { account: this.accountView(account),
+          accounts: site.accounts } : {}),
         mappingReady: site.mappingReady,
+        candidateDriver: site.candidateDriver ?? null,
         ...(site.configError ? { configError: site.configError } : {}),
         // Per-model readiness: exact tier/tool_call reason/next action
         // when model+auth identity was supplied, identity-required
-        // (no claim made) otherwise. Map state always named.
-        readiness: modelReadiness({
-          site: input.site, mapping, tested, now: this.now(),
-          toolOptIns: this.toolOptInsFor(input.site),
-          ...(identityKey ? { model: identityKey.model, auth: identityKey.auth,
-            mode: identityKey.mode, modality: identityKey.modality,
-            provider: identityKey.provider } : {})
-        }),
+        // (no claim made) otherwise. Map state always named. In
+        // account mode the selected account's state/label/next step
+        // outrank tier and map state (doctor.accountReadiness).
+        readiness: account
+          ? accountReadiness({
+              site: input.site, account: { ...account, state: account.state },
+              mapping, tested, now: this.now(),
+              toolOptIns: this.toolOptInsFor(input.site), ...identity
+            })
+          : modelReadiness({
+              site: input.site, mapping, tested, now: this.now(),
+              toolOptIns: this.toolOptInsFor(input.site), ...identity
+            }),
         liveChatVerified: false,
         capabilities: capabilities(tested), tested,
         toolBridge: { ...TOOL_BRIDGE },
-        lastDiscoveryError: this.lastDiscoveryError(input.site),
+        lastDiscoveryError: this.lastDiscoveryError(input.site, account?.id ?? null),
         checkpoint, stall, checkpoints
       }
     })
   }
   async closeConversation(input, signal) {
-    fields(input, ["site", "conversationId", "agent"])
+    fields(input, ["site", "account", "conversationId", "agent"])
     if (!validConversationKey(input.conversationId)) throw new Error("BROWSER_INVALID_CONVERSATION")
     const agent = agentScope(input.agent)
     signal?.throwIfAborted()
     return this.run(async () => {
-      const { runtime, profile } = this.connection(input.site)
-      return { closed: await runtime.closeConversation(profile, input.conversationId, agent, signal), message: runtime.reuseConnectedTab ? "Local conversation closed; the connected website tab stays open. Website history is not deleted." : "Only the local tab is closed; website history is not deleted." }
+      const { runtime, profile, account, lease } =
+        this.connection(input.site, input.account)
+      try {
+        return { closed: await runtime.closeConversation(profile, input.conversationId, agent, signal),
+          ...(account ? { account: this.accountView(account) } : {}),
+          message: runtime.reuseConnectedTab ? "Local conversation closed; the connected website tab stays open. Website history is not deleted." : "Only the local tab is closed; website history is not deleted." }
+      } finally { lease?.release() }
+    })
+  }
+  /**
+   * Account management (MCP maxrouter_accounts): list/add/rename/
+   * enable/disable/set-active/remove/connect over the durable
+   * registry, with strict per-action fields. Mutations update this
+   * harness's registry snapshot immediately, so the running host
+   * routes the new account without a restart; connect returns the
+   * exact CLI/host next step instead of launching an interactive
+   * sign-in (or accepting a cookie) through MCP.
+   */
+  async accounts(input, signal) {
+    fields(input, ["action", "site", "account", "label", "enabled",
+      "confirm", "profileDisposition", "method"])
+    signal?.throwIfAborted()
+    if (!this.accountManagement)
+      throw new Error("ACCOUNT_REGISTRY_UNAVAILABLE: account management needs the durable registry store; use the maxrouter accounts CLI or restart through the MCP entry")
+    const action = input.action
+    const actions = ["list", "add", "rename", "enable", "disable",
+      "set-active", "remove", "connect"]
+    if (!actions.includes(action)) throw new Error("INVALID_MESSAGES")
+    const allowed = {
+      list: ["action", "site"],
+      add: ["action", "site", "label", "enabled"],
+      rename: ["action", "site", "account", "label"],
+      enable: ["action", "site", "account"],
+      disable: ["action", "site", "account"],
+      "set-active": ["action", "site", "account"],
+      remove: ["action", "site", "account", "confirm", "profileDisposition"],
+      connect: ["action", "site", "account", "method"]
+    }[action]
+    if (Object.keys(input).some((key) => !allowed.includes(key)))
+      throw new Error("INVALID_MESSAGES")
+    if (action !== "list" && input.site === undefined)
+      throw new Error("INVALID_MESSAGES")
+    if (input.site !== undefined) siteById(input.site)
+    const needsAccount = !["list", "add"].includes(action)
+    if (needsAccount && (typeof input.account !== "string"
+      || !validProfileId(input.account)))
+      throw new Error("BROWSER_ACCOUNT_INVALID: account must be the stable account ID from maxrouter_accounts list, never a label, slot, email or profile reference")
+    if (action === "add" && input.enabled !== undefined
+      && typeof input.enabled !== "boolean")
+      throw new Error("INVALID_MESSAGES")
+    if (action === "rename" && typeof input.label !== "string")
+      throw new Error("INVALID_MESSAGES")
+    if (action === "connect" && input.method !== undefined
+      && !ACCOUNT_CONNECT_METHODS.includes(input.method))
+      throw new Error("INVALID_MESSAGES")
+    return this.run(async () => {
+      const management = this.accountManagement
+      let result
+      switch (action) {
+        case "list": result = await management.list(input.site ?? null); break
+        case "add": result = await management.add(input.site, {
+          ...(input.label === undefined ? {} : { label: input.label }),
+          ...(input.enabled === undefined ? {} : { enabled: input.enabled })
+        }); break
+        case "rename":
+          result = await management.rename(input.site, input.account, input.label); break
+        case "enable":
+          result = await management.setEnabled(input.site, input.account, true); break
+        case "disable":
+          result = await management.setEnabled(input.site, input.account, false); break
+        case "set-active":
+          result = await management.setActive(input.site, input.account); break
+        case "remove": {
+          result = await management.remove(input.site, input.account, {
+            confirm: input.confirm,
+            profileDisposition: input.profileDisposition
+          })
+          this.accountCatalogues.delete(`${input.site}\0${input.account}`)
+          this.discoveryErrors.delete(this.discoveryKey(input.site, input.account))
+          break
+        }
+        case "connect":
+          result = await management.connectNextStep(
+            input.site, input.account, input.method ?? "browser"); break
+      }
+      if (result?.registry) this.accountRegistry = result.registry
+      const { registry: _registry, ...publicResult } = result
+      return { action, ...publicResult }
     })
   }
   dispose() {
@@ -669,4 +1198,30 @@ export class BrowserHarness {
     })()
     return this.disposing
   }
+}
+
+/**
+ * Production harness with the multi-account registry wired in: the
+ * legacy connections map migrates into the durable registry in place
+ * (Account 1, same isolated profile), every call resolves its account
+ * explicitly (omitted = active), and model IDs are account-scoped
+ * ui3-. Shared by the MCP entry and the DSH adapter so both hosts see
+ * the same accounts, routes and identities. A corrupt registry
+ * refuses precisely and is never overwritten. Account management
+ * (maxrouter_accounts / CLI) mutates the durable registry; changes
+ * made through this harness apply immediately, changes made by
+ * another process are picked up on host restart/reload.
+ */
+export async function createAccountBrowserHarness(options = {}) {
+  const connections = options.connections ?? readHarnessConnections()
+  const { registry, leases, store } = await loadAccountRegistry({
+    connections,
+    ...(options.accountRegistryStore
+      ? { store: options.accountRegistryStore } : {})
+  })
+  const { accountRegistryStore: _store, ...rest } = options
+  return new BrowserHarness({
+    ...rest, connections, accountRegistry: registry, accountLeases: leases,
+    accountStore: store
+  })
 }

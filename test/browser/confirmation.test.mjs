@@ -140,7 +140,7 @@ test("failed confirmation keeps a safe Back link and cancellation instead of a d
   } finally { helper.cancel() }
 })
 
-test("direct unmapped confirmation and missing cookie import remain recoverable but never connect", async () => {
+test("direct unmapped confirmation settles promptly; missing cookie import remains recoverable but never connects", async () => {
   for (const options of [{ mappingRequired: true }, { importCookies: async () => {} }]) {
     let calls = 0
     const helper = await confirmationPage({ label: "Fixture site", ...options, validate: async () => { calls++ } })
@@ -149,8 +149,14 @@ test("direct unmapped confirmation and missing cookie import remain recoverable 
       expect(response.status).toBe(409)
       expect(response.headers.get("content-type")).toContain("text/html")
       const html = await response.text()
-      expect(html).toContain("Back to connection")
-      expect(html).toContain("Cancel connection")
+      if (options.mappingRequired) {
+        // Known missing map: settle now, not after 30 minutes.
+        expect(html).toContain("This attempt has finished")
+        await expect(helper.completion).rejects.toThrow("BROWSER_MAPPING_REQUIRED")
+      } else {
+        expect(html).toContain("Back to connection")
+        expect(html).toContain("Cancel connection")
+      }
       expect(calls).toBe(0)
     } finally { helper.cancel() }
   }
@@ -201,18 +207,16 @@ test("cookie-first entry for a missing map accepts the paste, then reports the o
     expect(observed.status).toBe(409)
     const text = await observed.text()
     expect(text).toContain("BROWSER_MAPPING_REQUIRED")
-    expect(text).toContain("Observed in the authenticated page: composer yes, send yes, new chat no, model picker no")
+    expect(text).toContain("Observed on the website page (sign-in state not proven): composer yes, send yes, new chat no, model picker no")
     expect(text).toContain("need a completed chat")
     expect(text).toContain("No chat was sent")
-    // The helper is still pending: no connection was finished.
-    let settled = false
-    helper.completion.then(() => { settled = true }, () => { settled = true })
-    await new Promise((resolve) => setTimeout(resolve, 25))
-    expect(settled).toBe(false)
+    // Observe settles promptly as mapping-required: never a
+    // connection, never 30 minutes of host "connecting".
+    await expect(helper.completion).rejects.toThrow("BROWSER_MAPPING_REQUIRED")
   } finally { helper.cancel() }
 })
 
-test("cookie-first confirmation never finishes as a connection, even if validation returns a count", async () => {
+test("cookie-first confirmation settles as mapping-required, never as a connection, even if validation returns a count", async () => {
   const helper = await confirmationPage({ label: "AskAI.free", mappingRequired: true, pasteCookies: true, cookieFirst: true,
     importCookies: async () => {}, validate: async () => 3 })
   const origin = new URL(helper.url).origin
@@ -221,7 +225,7 @@ test("cookie-first confirmation never finishes as a connection, even if validati
     const response = await fetch(helper.url, { method: "POST", headers: { origin } })
     expect(response.status).toBe(409)
     expect(await response.text()).toContain("BROWSER_MAPPING_REQUIRED")
-    await expect(Promise.race([helper.completion.then(() => "settled", () => "settled"), new Promise((resolve) => setTimeout(() => resolve("pending"), 25))])).resolves.toBe("pending")
+    await expect(helper.completion).rejects.toThrow("BROWSER_MAPPING_REQUIRED")
   } finally { helper.cancel() }
 })
 

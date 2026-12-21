@@ -52,6 +52,7 @@
           - maxrouter-gemma
           - maxrouter-infinall
           - maxrouter-arena
+          - maxrouter-deepseek
 
 # ── Host plane: sandbox + approval boundary ───────────────────────────────
 # Whole-config replacement: restate mode and root together. Never widen to

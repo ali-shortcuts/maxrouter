@@ -4,8 +4,8 @@ This integration supports two separate DSH paths: an experimental native `LlmAda
 
 There are two distinct ways to use a website model with an agent:
 
-- **MCP companion mode:** DSH's selected primary model stays in charge and calls MaxRouter browser tools as separate text-advice tools; it then continues with its own filesystem, shell and other DSH tools.
-- **Also available experimentally: website model as DSH's primary LLM provider.** This repository includes a DSH `LlmAdapter` plugin with seven registered routes (Duck.ai, G4F, AskAI, T3, Gemma, Infinall and Arena). Only connected sites with complete reviewed chat maps expose models; at this revision Duck.ai and Gemma pass that gate. This is a browser text bridge, not native website function calling, and still needs acceptance in an installed DSH session.
+- **MCP companion mode:** DSH's selected primary model stays in charge and calls MaxRouter browser tools as separate text-advice tools — or, when it explicitly passes its tool schemas to `maxrouter_chat`, as a host-executed tool loop whose one returned `toolCall` DSH executes under its own permissions; it then continues with its own filesystem, shell and other DSH tools. The MCP server itself executes no local tool.
+- **Also available experimentally: website model as DSH's primary LLM provider.** This repository includes a DSH `LlmAdapter` plugin with eight registered routes (Duck.ai, G4F, AskAI, T3, Gemma, Infinall and Arena). Only connected sites with complete reviewed chat maps expose models; at this revision Duck.ai and Gemma pass that gate. This is a browser text bridge, not native website function calling, and still needs acceptance in an installed DSH session.
 
 The configuration below follows DSH's official [`dsh-mcp-client` package guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md), which documents stdio servers, the `serverName` namespace and the `mcp__<serverName>__<tool>` model-facing tool names.
 
@@ -50,7 +50,7 @@ Complete the website flow in the visible isolated browser and confirm the sessio
 
 A successful connection saves a local profile reference in `connections.json` beside `browser.json`. The reference is not an API key. Keep the directory private; it controls access to local browser profiles. Do not place cookies, passwords or tokens in `cordis.yml`. The native provider plugin reads this file in the DSH process itself: its environment must contain the same `MAXROUTER_CONFIG_DIR`. Setting the variable only for the one-time connection command is not enough when DSH is launched by another process. After connecting, launch DSH from that same PowerShell session so it inherits the variable; for a desktop-launched DSH, configure the same variable in that application's environment.
 
-All seven provider route names are registered in the native adapter. Only Duck.ai and Gemma currently pass the offline chat-map check and can expose selectable models; G4F, AskAI, T3, Infinall and Arena remain registered but return no model options and refuse chat until each map is reviewed. Authorization cannot create missing selectors or bypass CAPTCHA/rate-limit gates. See [READINESS](READINESS.md).
+All eight provider route names are registered in the native adapter. Only Duck.ai and Gemma currently pass the offline chat-map check and can expose selectable models; G4F, AskAI, T3, Infinall and Arena remain registered but return no model options and refuse chat until each map is reviewed. Authorization cannot create missing selectors or bypass CAPTCHA/rate-limit gates. See [READINESS](READINESS.md).
 
 ## 3. Add the MCP client row to the active DSH profile patch
 
@@ -63,7 +63,7 @@ DSH profiles are layered: bundle layers (including the official `dsh-base` codin
       config:
         serverName: maxrouter
         transport: stdio
-        toolCallTimeoutMs: 360000
+        toolCallTimeoutMs: 480000
         reconnect:
           enabled: false
         command: node
@@ -73,7 +73,7 @@ DSH profiles are layered: bundle layers (including the official `dsh-base` codin
           MAXROUTER_CONFIG_DIR: 'C:/Users/<you>/AppData/Local/maxrouter-config'
 ```
 
-`reconnect.enabled: false` is deliberate: a lost MCP connection must never silently resend a website chat turn. After a disconnect, inspect the browser state and reload the profile to reconnect. The `serverName` must be unique among live MCP client instances in the same registration scope. Set `toolCallTimeoutMs: 360000` (six minutes). DSH's default is 60 seconds, but MaxRouter may wait up to 120 seconds for a normal site response and up to 300 seconds for a person to clear a CAPTCHA. The six-minute MCP bound leaves room for that documented human pause plus cleanup; it does not extend the browser's own limit or bypass a challenge.
+`reconnect.enabled: false` is deliberate: a lost MCP connection must never silently resend a website chat turn. After a disconnect, inspect the browser state and reload the profile to reconnect. The `serverName` must be unique among live MCP client instances in the same registration scope. Set `toolCallTimeoutMs: 480000` (eight minutes). DSH's default is 60 seconds, but one MaxRouter host turn may use up to 120 seconds of total active time (queue, preparation, repair/chunk sends and generation share one deadline) plus up to 300 seconds of shared human CAPTCHA pause. The eight-minute MCP bound leaves room for that documented bound plus cleanup; it does not extend the browser's own limit or bypass a challenge.
 
 A matching starting example is [`examples/deepseek-harness-mcp.cordis.yml`](../examples/deepseek-harness-mcp.cordis.yml).
 
@@ -83,7 +83,7 @@ After restarting/reloading the DSH composition, inspect the model's tool list. W
 
 | DSH tool name | Purpose |
 |---|---|
-| `mcp__maxrouter__maxrouter_sites` | Offline status for the seven fixed sites and their mappings |
+| `mcp__maxrouter__maxrouter_sites` | Offline status for the eight fixed sites and their mappings |
 | `mcp__maxrouter__maxrouter_models` | Read the currently selectable UI model IDs/names for one connected site; sends no chat |
 | `mcp__maxrouter__maxrouter_chat` | Send one text turn through the site's browser UI |
 | `mcp__maxrouter__maxrouter_close_conversation` | Close the local managed conversation tab |
@@ -148,11 +148,11 @@ Important security limit: DSH's filesystem sandbox constrains mutations, while i
 The example intentionally does not enable image reads for the website route: the MaxRouter site bridge is text-only. DSH's own file tools may read files, but image reading also requires attachment storage and an image-capable selected DSH route.
 ## Provider adapter status
 
-The experimental DSH-native provider adapter is included in this package at `integrations/deepseek-harness/index.ts`. It implements the official `LlmAdapter.stream()` / `GenerateOptions` / `StreamChunk` contract and registers all seven allowlisted routes with `ctx.llm.registerAdapter()`: `maxrouter-duckai`, `maxrouter-g4f`, `maxrouter-askai`, `maxrouter-t3-chat`, `maxrouter-gemma`, `maxrouter-infinall` and `maxrouter-arena`. A route being registered does not mean it has selectable models or a complete chat map. See the native provider section below and DSH's official [LLM adapter guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/practice/llm-adapter.md).
+The experimental DSH-native provider adapter is included in this package at `integrations/deepseek-harness/index.ts`. It implements the official `LlmAdapter.stream()` / `GenerateOptions` / `StreamChunk` contract and registers all eight allowlisted routes with `ctx.llm.registerAdapter()`: `maxrouter-duckai`, `maxrouter-g4f`, `maxrouter-askai`, `maxrouter-t3-chat`, `maxrouter-gemma`, `maxrouter-infinall`, `maxrouter-arena` and `maxrouter-deepseek`. A route being registered does not mean it has selectable models or a complete chat map. See the native provider section below and DSH's official [LLM adapter guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/develop/practice/llm-adapter.md).
 
 ## Native provider mode (experimental)
 
-This mode makes a connected website model the DSH agent's selected LLM provider. The adapter registers seven stable routes, but only a site with both a saved connection and a reviewed chat map exposes model IDs. It discovers exact enabled IDs from the website UI, converts DSH messages and active tool schemas to the existing browser bridge, and maps one returned website tool marker into the DSH-native tool-call block. DSH's own agent loop executes the local tools and sends the correlated result on the next model turn.
+This mode makes a connected website model the DSH agent's selected LLM provider. The adapter registers eight stable default routes, plus any per-account routes you add to `config.providers` as `maxrouter-<site>--<accountId>` (the stable account ID from `maxrouter_sites`/`maxrouter_status`, never a label or email; see [ACCOUNTS.md](ACCOUNTS.md)). The adapter runs the shared multi-account harness: a default route selects the site's active account explicitly and lists that account's `ui3-…` identities, a per-account route selects exactly that account (unknown/disabled/not-connected accounts fail with precise `MAXROUTER_BROWSER_ACCOUNT_*` codes and are never substituted), and conversation/checkpoint identity is bound to site+account+Session so two accounts never share a tab. Registry changes are picked up on DSH restart. Only a site with both a saved connection and a reviewed chat map exposes model IDs. It discovers exact enabled IDs from the website UI, converts DSH messages and active tool schemas to the existing browser bridge, and maps one returned website tool marker into the DSH-native tool-call block. DSH's own agent loop executes the local tools and sends the correlated result on the next model turn.
 
 ### 1. Add the provider adapter plugin
 
@@ -171,13 +171,14 @@ The adapter is shipped at integrations/deepseek-harness/index.ts. DSH's local Ty
           - maxrouter-gemma
           - maxrouter-infinall
           - maxrouter-arena
+          - maxrouter-deepseek
 ~~~
 
 The adapter imports the DSH LLM, brand, Cordis and Schemastery packages from the active DSH installation, plus `maxrouter/harness` from the installed MaxRouter package. The plugin path must be absolute (the DSH loader does not resolve it relative to `cordis.yml`). Ensure the DSH process inherits the same `MAXROUTER_CONFIG_DIR` used when authorizing the site. It is not a stand-alone LLM API server and creates no HTTP listener.
 
 ### 2. Authorize and discover
 
-Use the same private MAXROUTER_CONFIG_DIR and visible browser connection procedure documented above. All seven routes are present, but only Duck.ai and Gemma currently pass the offline chat-map check. Restart DSH after connecting. The adapter's listModels(provider) reads the current enabled UI catalogue and never invents model IDs. If the site is not connected or the map is incomplete, it returns no selectable models with a coded gate diagnostic (`BROWSER_MAPPING_REQUIRED` / `BROWSER_LOGIN_REQUIRED`) recorded as `lastDiscoveryError` and logged once per provider until the gate clears. A coded discovery failure throws precisely as `MAXROUTER_<code>` with the sanitized `lastDiscoveryError` in the message instead of silently emptying the list, concurrent list/resolve calls for one site share one coalesced discovery, and discovery is never retried automatically.
+Use the same private MAXROUTER_CONFIG_DIR and visible browser connection procedure documented above. All eight routes are present, but only Duck.ai and Gemma currently pass the offline chat-map check. Restart DSH after connecting. The adapter's listModels(provider) reads the current enabled UI catalogue and never invents model IDs. If the site is not connected or the map is incomplete, it returns no selectable models with a coded gate diagnostic (`BROWSER_MAPPING_REQUIRED` / `BROWSER_LOGIN_REQUIRED`) recorded as `lastDiscoveryError` and logged once per provider until the gate clears. A coded discovery failure throws precisely as `MAXROUTER_<code>` with the sanitized `lastDiscoveryError` in the message instead of silently emptying the list, concurrent list/resolve calls for one site share one coalesced discovery, and discovery is never retried automatically.
 
 Select the live maxrouter-gemma or maxrouter-duckai provider route and an exact model ID discovered from that UI. A programmatic agent may use ctx.llm.listModels('maxrouter-gemma') and then create an agent with that provider and model: models[0].id. The application that creates the Agent supplies a stable DSH `SessionId` in `ctx.agents.create({ sessionId, agentOptions: { provider, model } })`; the adapter hashes it into a stable, scoped local conversation identity.
 
@@ -185,7 +186,7 @@ Select the live maxrouter-gemma or maxrouter-duckai provider route and an exact 
 
 The adapter exposes the DSH request's active ToolSchema[] to the site as OpenAI-compatible function schemas. A site model may request one tool by emitting the exact MaxRouter marker; the adapter returns one DSH tool-call block, then DSH's agent loop executes the tool and sends its result back. This is not a native tool API from Duck.ai/Gemma: the model can ignore or malformedly emit the marker, in which case the bridge fails closed. Parallel/multiple calls and token streaming from the site are unsupported.
 
-Model names carry the honest capability suffix (`(untested)`, `(L4 tool proven)`, `(tool test failed)`, …). DSH sends its active tool schemas regardless, so a live owner tool opt-in for the exact `ui2-…` identity (the per-site `toolOptIns` config entry documented in [INSTALL-OPENCODE.md](INSTALL-OPENCODE.md)) changes only the label — to `(tools untested, owner enabled)` — recording that you accepted untested tool use; it is never a tier claim, expires on its own, and is outranked by L4 proof or a recorded marker failure.
+Model names carry the honest capability suffix (`(untested)`, `(L4 tool proven)`, `(tool test failed)`, …). DSH sends its active tool schemas on every agent turn and its model contract has no tool-capability field the adapter can gate on, so **the adapter gates the schemas itself**: they reach the website only for an exact identity with validated unexpired L4+ proof or a live owner tool opt-in for that exact `ui2-…`/`ui3-…` identity (the per-site `toolOptIns` config entry documented in [INSTALL-OPENCODE.md](INSTALL-OPENCODE.md), labelled `(tools untested, owner enabled)` — risk acceptance, never a tier claim, expiring on its own and outranked by L4 proof or a recorded marker failure). An untested identity is refused before any schema or website turn is sent with `MAXROUTER_BROWSER_TOOL_OPT_IN_REQUIRED` (a recorded marker failure: `MAXROUTER_BROWSER_TOOL_TEST_FAILED`); plain chat without schemas is not gated. Positive evidence is cached for at most ten minutes and never past its expiry, so tool turns do not rediscover between steps; a denial is never cached, so after adding the opt-in or earning L4 an explicit new message re-checks immediately.
 
 The provider retry policy is set to zero because a timeout can leave a website turn uncertain; do not replay an uncertain request. Tool calls are always sequential (one per turn); DSH's `GenerateOptions` has no tool-choice field at this snapshot, so no forced-tool mode is promised. Tool results are forwarded with their exact text and an `is_error` flag; the runtime frames error results itself. The adapter validates a returned tool call against the request's active schemas before emitting it, and the conversation identity is a provider-scoped hash of the DSH `SessionId`, so switching sites inside one Session never reuses another site's website conversation, while the same provider+Session pair continues the same conversation across turns and host restarts.
 
@@ -195,7 +196,7 @@ If a CAPTCHA or access gate appears, the turn pauses with a `MAXROUTER_BROWSER_C
 
 ### Stall resilience: timeouts, coded pauses and explicit resume
 
-Facts from the pinned DSH 0.3.0-rc.4 contract: `GenerateOptions.signal` is the cancellation channel and the adapter must honour it; the agent loop cancels a step through that signal (`agent.cancel()` clears queued work and aborts the in-flight step). No model-call deadline was found in the pinned `dsh-llm` contract or the official adapter guide — the per-tool `timeoutMs` deadline policy governs tool execution, not LLM calls. The website side is the bound: a normal turn waits up to about 120 seconds for a site response and up to about 300 seconds for a person to clear a CAPTCHA. The adapter is buffered, so DSH sees no chunks until the website response completes; a slow generation looks like a silent step, not token streaming. Whether a given DSH surface adds its own UI watchdog on top is unverified — see the acceptance checklist.
+Facts from the pinned DSH 0.3.0-rc.4 contract: `GenerateOptions.signal` is the cancellation channel and the adapter must honour it; the agent loop cancels a step through that signal (`agent.cancel()` clears queued work and aborts the in-flight step). No model-call deadline was found in the pinned `dsh-llm` contract or the official adapter guide — the per-tool `timeoutMs` deadline policy governs tool execution, not LLM calls. The website side is the bound: one host turn uses up to about 120 seconds of total active time (queue/prep/repair/chunk/generation share one deadline) plus up to about 300 seconds of shared human CAPTCHA pause, then fails precisely as `BROWSER_HOST_TURN_TIMEOUT` (uncertain and never resent if already dispatched). The adapter is buffered, so DSH sees no chunks until the website response completes; a slow generation looks like a silent step, not token streaming. Whether a given DSH surface adds its own UI watchdog on top is unverified — see the acceptance checklist.
 
 The provider retry policy is zero retries with a never-emitted sentinel retryable code (DSH rejects an empty list, and its default list would include `EMPTY_RESPONSE`/`TIMEOUT`). The host retry plugin therefore cannot replay an uncertain website turn, and the adapter never retries, resends, fails over or substitutes a model on its own.
 
@@ -211,7 +212,7 @@ Fixture tests prove the adapter/bridge contract with a site-model double; they d
 
 1. **Install/version:** `dsh --version` reports the pinned `0.3.0-rc.4` (or record the exact newer version as unverified) and `node --version` satisfies `^24.22.3 || >=26.13.1`.
 2. **Composition loads:** with the coding overlay in the profile `cordis.patch.yml`, DSH starts with no patch warnings (a warning means an override named a row id that does not exist in your profile) and no duplicate-registration errors. `--dump-config` shows one `maxrouter-browser-provider` insert and the canonical overridden rows.
-3. **Provider discovery:** the model picker lists all seven `maxrouter-*` routes; only connected, mapped sites (Duck.ai/Gemma at this revision) list models, the other five list none. Model ids shown are exact UI ids, never invented.
+3. **Provider discovery:** the model picker lists all eight `maxrouter-*` routes; only connected, mapped sites list models (Duck.ai/Gemma, plus DeepSeek Chat's four toggle modes after owner sign-in), the other five list none. Model ids shown are exact UI ids, never invented.
 4. **Exact model + completed response:** select a listed model, send a plain question in a new Session whose working directory is a disposable test workspace; one completed text answer returns, with no token-usage figures fabricated in the UI.
 5. **Sequential host tool call:** ask the model to read a known file. Exactly one DSH tool-call block appears, the approval UI asks (for mutating tools), DSH executes `read`, and the correlated result returns to the model in the same Session.
 6. **Approved edit + command:** ask for a small edit plus a verification command. The edit is refused before a read (read-before-mutation), approved after, and the sandboxed PowerShell command runs inside the workspace; a command or write outside the workspace root is denied by the sandbox, not silently allowed.
@@ -224,4 +225,4 @@ Until every step passes on a real installation, describe this integration as exp
 
 ## MCP companion mode
 
-The separate @deepseek-ai/dsh-mcp-client integration remains available when a different primary DSH model should call MaxRouter site/model/chat tools for text advice. It does not make a website model the primary LLM provider.
+The separate @deepseek-ai/dsh-mcp-client integration remains available when a different primary DSH model should call MaxRouter site/model/chat tools for text advice, or drive the host-executed tool loop by explicitly passing schemas to `maxrouter_chat` (the server executes no local tool and refuses a returned call naming a tool the call did not offer). It does not make a website model the primary LLM provider.

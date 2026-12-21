@@ -2,7 +2,14 @@
 // Detect-pause-human-resume only: nothing here solves, bypasses or
 // evades a challenge, and an uncertain turn is never resent.
 // Synthetic DOM only; no website traffic.
-import { test, expect } from "bun:test"
+import { test as bunTest, expect } from "bun:test"
+// Completion stability windows (burst-pause proof) exceed bun's 5 s default.
+// Accept both test(name, fn) and test(name, { timeout }, fn): the
+// options form must not be passed to bunTest as the test function
+// (that made the whole file fail to register, running zero tests).
+const test = (name, fnOrOptions, maybeFn) => typeof fnOrOptions === "function"
+  ? bunTest(name, fnOrOptions, maybeFn?.timeout ?? 25_000)
+  : bunTest(name, maybeFn, fnOrOptions?.timeout ?? 25_000)
 import { sendChat, waitChallengeClear, inspectTurnState, preflightCheck, captchaError, hasVisibleChallenge } from "../../src/browser/ui.mjs"
 import { siteById, selectorMap } from "../../src/browser/sites.mjs"
 import { BrowserRuntime } from "../../src/browser/runtime.mjs"
@@ -10,13 +17,14 @@ import { BrowserRuntime } from "../../src/browser/runtime.mjs"
 const SELECTORS = { composer: "#c", send: "#s", newChat: "#n", assistant: ".a", busy: "#busy", error: ".err" }
 const site = siteById("gemma")
 
-function mockPage({ challengeUntilMs = 0, challengeAfterSendMs = 0, busyMs = 300,
+function mockPage({ challengeUntilMs = 0, challengeAfterSendMs = 0, challengePattern = null, busyMs = 300,
   composerEditable = true, url = "https://gemmaai.online/chat", answer = "OK",
   busyPattern = null, closed = false, challengeThrows = false } = {}) {
   const startedAt = Date.now()
   const state = { composerValue: "", answers: [], sent: 0, submitted: 0, sentAt: 0 }
   const challengeActive = () =>
-    challengeUntilMs && Date.now() - startedAt < challengeUntilMs
+    challengePattern ? challengePattern(state)
+    : challengeUntilMs && Date.now() - startedAt < challengeUntilMs
     || challengeAfterSendMs && state.sentAt && Date.now() - state.sentAt < challengeAfterSendMs
   const control = (extra = {}) => {
     const locator = {
@@ -37,6 +45,7 @@ function mockPage({ challengeUntilMs = 0, challengeAfterSendMs = 0, busyMs = 300
       if (challengeThrows && typeof arg === "string" && arg.includes("recaptcha"))
         throw new Error("Execution context was destroyed")
       return typeof arg === "string" && arg.includes("recaptcha") ? Boolean(challengeActive())
+        : arg && typeof arg === "object" && arg.gemmaQuotaGate ? null
         : arg && typeof arg === "object" && arg.token
           ? [{ index: 0, tier: 0, disabled: false, area: 1000 }]
           : { width: 1280, height: 800 }
@@ -120,7 +129,9 @@ test("waitChallengeClear auto-detects human clearance and notifies pause then re
   expect(events).toEqual([true, false])
 })
 
-test("challenge during generation pauses, human clears, same turn completes once", async () => {
+// No explicit done marker: completion now requires the long
+// false-final silence window, so the test bound exceeds 5s.
+test("challenge during generation pauses, human clears, same turn completes once", { timeout: 20_000 }, async () => {
   const { page, state } = mockPage({ challengeAfterSendMs: 1200, busyMs: 300 })
   const events = []
   const text = await sendChat(page, site, SELECTORS, {
@@ -131,6 +142,30 @@ test("challenge during generation pauses, human clears, same turn completes once
   expect(text).toBe("OK")
   expect(state.sent).toBe(1)
   expect(events).toEqual([true, false])
+})
+
+test("challenge flap cannot extend the deadline indefinitely", { timeout: 15_000 }, async () => {
+  // Widget remounts every 400ms for 8s. One shared pause credit +
+  // one active budget bound the turn at ~3.5s; each flap must not
+  // mint a fresh captchaWaitMs window.
+  const { page, state } = mockPage({
+    busyMs: 8500,
+    challengePattern: (s) => {
+      if (!s.sentAt) return false
+      const elapsed = Date.now() - s.sentAt
+      return elapsed < 8000 && Math.floor(elapsed / 400) % 2 === 0
+    }
+  })
+  const started = Date.now()
+  const error = await sendChat(page, site, SELECTORS, {
+    prompt: "hello", timeoutMs: 2500, captchaWaitMs: 1000,
+    onSubmit: () => { state.submitted++ }
+  }).then(() => null, (e) => e)
+  // Expiry may land in a flap-off gap: either precise code is honest,
+  // never a completion and never an indefinite extension.
+  expect(error.message).toMatch(/BROWSER_(CAPTCHA_REQUIRED|HOST_TURN_TIMEOUT)/)
+  expect(Date.now() - started).toBeLessThan(6000)
+  expect(state.sent).toBe(1)
 })
 
 test("preflight names login wall, challenge and busy precisely before dispatch", async () => {
@@ -165,7 +200,9 @@ test("closed tab inspects as null state, never as a landed answer", async () => 
   expect(await inspectTurnState(page, SELECTORS)).toBeNull()
 })
 
-test("stop detach/reattach race: completion waits for final detach + stability", async () => {
+// No explicit done marker: completion now requires the long
+// false-final silence window, so the test bound exceeds 5s.
+test("stop detach/reattach race: completion waits for final detach + stability", { timeout: 20_000 }, async () => {
   // Busy 0-300ms, detached 300-700ms (answer already landed), busy
   // again 700-1100ms, then detached for good.
   const { page, state } = mockPage({
@@ -180,7 +217,9 @@ test("stop detach/reattach race: completion waits for final detach + stability",
   expect(state.sent).toBe(1)
 })
 
-test("slow generation completes without resend", async () => {
+// No explicit done marker: completion now requires the long
+// false-final silence window, so the test bound exceeds 5s.
+test("slow generation completes without resend", { timeout: 20_000 }, async () => {
   const { page, state } = mockPage({ busyMs: 2500 })
   const text = await sendChat(page, site, SELECTORS, { prompt: "hello", timeoutMs: 15_000 })
   expect(text).toBe("OK")
@@ -265,7 +304,9 @@ test("two agents on the same site keep isolated entries and hashes", async () =>
   } finally { await runtime.dispose() }
 })
 
-test("re-render during read resets stability; final text wins, one send", async () => {
+// No explicit done marker: completion now requires the long
+// false-final silence window, so the test bound exceeds 5s.
+test("re-render during read resets stability; final text wins, one send", { timeout: 20_000 }, async () => {
   const { page, state } = mockPage({ busyMs: 200 })
   const base = page.locator
   page.locator = (selector) => {

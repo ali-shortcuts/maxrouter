@@ -1,6 +1,6 @@
 # Install MaxRouter (experimental build) in Magpie
 
-This is an experimental browser-only build, not seven accepted live integrations. The v0.1.15 GitHub release carries the exact tarball and SBOM; npm publication depends on the repository's release configuration. Verify the exact registry version before installing by package name. Current evidence is in [READINESS.md](READINESS.md) and the [seven-site audit](SEVEN-SITE-COMPLETION-AUDIT.md).
+This is an experimental browser-only build, not eight accepted live integrations. The v0.1 (patch 15) GitHub release carries the exact tarball and SBOM; npm publication depends on the repository's release configuration. Verify the exact registry version before installing by package name. Current evidence is in [READINESS.md](READINESS.md) and the [seven-site audit](SEVEN-SITE-COMPLETION-AUDIT.md).
 
 ## Requirements and backup
 
@@ -17,11 +17,12 @@ From the source checkout:
 npm ci
 npm run build
 npm run typecheck
-npm test
+npm run test:unit
 npm pack
+mv maxrouter-*.tgz maxrouter-0.3.tgz
 ```
 
-This package packs as `maxrouter-<version>.tgz` (for example `maxrouter-0.2.0.tgz` at the current version). Run tests before packing; `npm pack` alone is not a complete regression check. The archive contains compiled output and must be kept outside tracked source control.
+`npm pack` writes the archive under npm's internal three-part filename; rename it to the two-number display name `maxrouter-0.3.tgz` before installing or sharing it (the release workflow performs this rename before attaching the tarball to a GitHub release). Run tests before packing; `npm pack` alone is not a complete regression check. The archive contains compiled output and must be kept outside tracked source control.
 
 ## Remove the old host registration, not unrelated data
 
@@ -46,16 +47,16 @@ Choose only the command matching that installation; do not remove all plugins, u
 The following POSIX-shell commands use a permanent dedicated directory. Run from the source checkout after packing, or replace `TARBALL` with the absolute downloaded archive path:
 
 ```sh
-TARBALL="$PWD/maxrouter-0.2.0.tgz"
-INSTALL_ROOT="$HOME/.local/share/maxrouter-0.2"
+TARBALL="$PWD/maxrouter-0.3.tgz"
+INSTALL_ROOT="$HOME/.local/share/maxrouter-0.3"
 mkdir -p "$INSTALL_ROOT"
 npm install --prefix "$INSTALL_ROOT" --omit=dev --ignore-scripts --no-audit --no-fund "$TARBALL"
 magpie plugin add "$INSTALL_ROOT/node_modules/maxrouter"
 ```
 
-The release workflow installs the packed tarball in a separate empty consumer and checks public imports, seven two-method providers, stdio MCP handshake and strict TypeScript declarations. That does not certify Magpie loading or a live website session. Do not put the archive inside `INSTALL_ROOT/node_modules`; keep the installation directory in place. If upgrading an existing local path, unregister its stale entry first instead of loading two copies of the same provider.
+The release workflow installs the packed tarball in a separate empty consumer and checks public imports, eight two-method providers, stdio MCP handshake and strict TypeScript declarations. That does not certify Magpie loading or a live website session. Do not put the archive inside `INSTALL_ROOT/node_modules`; keep the installation directory in place. If upgrading an existing local path, unregister its stale entry first instead of loading two copies of the same provider.
 
-Dependency installation requires internet. `--ignore-scripts` is appropriate for this already compiled archive; the plugin uses `playwright-core` and does not download a browser at installation. A bare `magpie plugin add maxrouter` uses the registry package and is equivalent only if npm has the exact same version; this tarball pins the GitHub release. The pre-rename v0.1.15 release was published as `opencode-multiverse-auth`; do not mix the two registrations.
+Dependency installation requires internet. `--ignore-scripts` is appropriate for this already compiled archive; the plugin uses `playwright-core` and does not download a browser at installation. A bare `magpie plugin add maxrouter` uses the registry package and is equivalent only if npm has the exact same version; this tarball pins the GitHub release. The pre-rename v0.1 (patch 15) release was published as `opencode-multiverse-auth`; do not mix the two registrations.
 
 ## Restart
 
@@ -77,7 +78,7 @@ Run the installed CLI without a registry lookup:
 node "$INSTALL_ROOT/node_modules/maxrouter/bin/maxrouter.mjs" doctor --json
 ```
 
-- Exactly seven providers: `duckai`, `g4f`, `askai`, `t3-chat`, `gemma`, `infinall`, `arena`.
+- Exactly eight sites: `duckai`, `g4f`, `askai`, `t3-chat`, `gemma`, `infinall`, `arena`, `deepseek` — one legacy provider entry each (Account 1), plus a per-account entry for each enabled account in slots 2–5 (predeclared slot exports; absent/disabled slots register nothing). Add accounts with `maxrouter accounts add <site> --label <label>`, then restart Magpie so the new entry appears; connect it from its own entry or `maxrouter connect <site> --account <slot>`. See [ACCOUNTS.md](ACCOUNTS.md).
 - Two host entries each: browser/permitted guest and **Paste own site cookies**. Where the host supports prompts, option two requests one masked own-site cookie value (name=value or bounded JSON) and validates it before launching the isolated website browser. If the host supplies no prompt value, it falls back to a nonce-protected local helper with an empty field. No Google flow or file picker is involved. For missing maps, cookie entry remains enabled as step 1 so a valid paste can open the authenticated page for observation; the attempt still returns `BROWSER_MAPPING_REQUIRED` and never connects or sends chat. Browser-mode confirmation and the separate legacy CLI cookie-file import remain blocked without a reviewed map.
 - Five default maps are incomplete: G4F, AskAI, T3 Chat, Infinall and Arena. Duck.ai and Gemma pass the offline structural map check, but neither is thereby live-verified; Gemma has recorded initial and independent alternate-enabled-UI-model two-turn/cache guest evidence, not Google/cookie/installed-Magpie acceptance. See READINESS.md for Duck.ai's narrower selector evidence and remaining runtime gates.
 - Unmapped browser mode opens setup for inspection, but confirmation fails with `BROWSER_MAPPING_REQUIRED` until a reviewed chat map is configured and the connection restarted. The separate legacy CLI cookie compatibility mode navigates after import. Repeating login/import cannot supply a missing map.
@@ -103,4 +104,4 @@ its sampling controls explicitly with `UNSUPPORTED_OPTION`.)
 
 ## Acceptance after installation
 
-Verify actual host loading, model refresh, one complete final response, cancellation and exact same-account/model/tab/conversation follow-up/cache for each authorized site/mode. Do not count browser launch, a model menu, successful cookie parsing, package imports or synthetic tests as live acceptance. Do not replay uncertain turns or bypass access restrictions. Record only sanitized outcomes, never credentials or private transcripts. These live tasks remain open when no authorized account/client environment is available.
+After Connect website succeeds, run the provider's **Refresh models from connected session** action once before judging the gateway/model list: connect discovers and caches the catalogue in the plugin, enumeration serves that discovery within its TTL, and Refresh always rediscovers live — a gateway list read before any refresh, or from a host inventory cached before connect, can legitimately show zero and is not proof the site offered no models. This stale list is a host-side limitation, not a plugin cache miss: the host plugin API is pull-only (`provider.models` plus the Refresh models action) and offers the plugin no push/invalidation signal to make the gateway re-read after connect, while enumeration — including on a fresh plugin instance, since catalogues are shared per site in-process — serves the authorize-time discovery within its TTL whenever the host does pull. The workaround is exactly that one Refresh models action after connect (or a provider reload/host restart if the gateway still does not re-pull). Every listed model carries explicit `tool_call: false` unless validated L4+ proof or a labelled live owner opt-in for that exact identity; an untested model showing tools enabled in a host/gateway view is a host-side defaulting bug to report with the bug-monitor file, not a MaxRouter claim. Verify actual host loading, model refresh, one complete final response, cancellation and exact same-account/model/tab/conversation follow-up/cache for each authorized site/mode. Do not count browser launch, a model menu, successful cookie parsing, package imports or synthetic tests as live acceptance. Do not replay uncertain turns or bypass access restrictions. Record only sanitized outcomes, never credentials or private transcripts. These live tasks remain open when no authorized account/client environment is available.

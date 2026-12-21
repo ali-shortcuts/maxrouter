@@ -3,6 +3,7 @@ import {
   ARENA_ROUTING_SECTIONS, arenaRoutingSection, parseArenaRoutingHints,
   classifyArenaRequest, routeArenaRequest, arenaConversationScope
 } from "../../src/browser/arena-routing.mjs"
+const FP = `arena-account-${"a".repeat(64)}`
 
 // Lane A: Arena modality routing decision logic only. Synthetic inputs,
 // no website traffic, no dispatch. Production Arena is unmapped, so the
@@ -164,19 +165,21 @@ test("coding fallback Code->Text is announced, never silent; locked model never 
 })
 
 test("conversation/checkpoint identity is scoped per section", () => {
-  const a = arenaConversationScope("code", "conv-1")
-  const b = arenaConversationScope("text", "conv-1")
+  const a = arenaConversationScope("code", "conv-1", FP)
+  const b = arenaConversationScope("text", "conv-1", FP)
   expect(a.scopeKey).not.toBe(b.scopeKey)
   expect(a.scopeKey).not.toContain("conv-1") // hash-only
-  expect(arenaConversationScope("code", "conv-1").scopeKey).toBe(a.scopeKey)
+  expect(arenaConversationScope("code", "conv-1", FP).scopeKey).toBe(a.scopeKey)
   const switched = routeArenaRequest({ intent: "research", availability: MAPPED,
     current: { section: "code", turnState: "idle", conversationId: "conv-1",
-      checkpointSection: "code" } })
+      checkpointSection: "code", accountFingerprint: FP,
+      checkpointAccountFingerprint: FP } })
   expect(switched.identity.newScopeRequired).toBe(true)
   expect(switched.identity.checkpointReusable).toBe(false)
   const stayed = routeArenaRequest({ intent: "coding", availability: MAPPED,
     current: { section: "code", turnState: "idle", conversationId: "conv-1",
-      checkpointSection: "code" } })
+      checkpointSection: "code", accountFingerprint: FP,
+      checkpointAccountFingerprint: FP } })
   expect(stayed.identity.newScopeRequired).toBe(false)
   expect(stayed.identity.checkpointReusable).toBe(true)
   expect(stayed.identity.scopeKey).toBe(a.scopeKey)

@@ -260,7 +260,7 @@ test("arena router labels: MaxRouter and -max are orchestrator-chosen, never nam
   expect(() => classifyArenaPickerLabel(null)).toThrow("INVALID_ARENA_PICKER_LABEL")
   // Inventory carries both router forms as orchestrator-chosen.
   const routerLabels = SITE_SURFACES.arena.picker.routerLabels
-  expect(routerLabels.map((entry) => entry.label)).toEqual(["MaxRouter", "*-max"])
+  expect(routerLabels.map((entry) => entry.label)).toEqual(["Max Router", "*-max"])
   expect(routerLabels.every((entry) => entry.kind === "router"
     && entry.orchestratorChosen === true)).toBe(true)
   // A router-labelled slot keeps its router flag through attribution.

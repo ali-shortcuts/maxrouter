@@ -31,7 +31,7 @@
       config:
         serverName: maxrouter
         transport: stdio
-        toolCallTimeoutMs: 360000
+        toolCallTimeoutMs: 480000
         # Keep false: auto-reconnect could silently resend an uncertain
         # website turn. Inspect the tab, then reload the profile manually.
         reconnect:

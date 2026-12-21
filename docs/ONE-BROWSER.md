@@ -17,10 +17,38 @@ needed, each with a stated reason.
 > Status: the decision layer is implemented and tested
 > (`src/browser/one-browser.mjs`: `planOpenSiteWindow`,
 > `planAccountSwitch`, `planSiteTab`, `planIdleCleanup`,
-> `oneBrowserStatus`, `normalizeBudget`). Wiring it into the
-> runtime's context/tab management is integration work; until then
-> the current runtime still opens one persistent context per
-> profile it touches. Nothing here changes any site's map or
+> `oneBrowserStatus`, `normalizeBudget`), and context acquisition
+> in the runtime is planner-gated: one open profile per site
+> (an idle account switch closes the previous window first; live
+> work — including a held profile work lease, queued maintenance
+> and a window already closing — refuses precisely with
+> `ONE_BROWSER_SWITCH_BLOCKED`), at most three site windows open
+> at once by default with least-recently-used idle eviction or a
+> precise `ONE_BROWSER_WINDOW_BUDGET` refusal, and idle cleanup
+> closing the idle site context after the window idle bound.
+> Acquisition validates the profile before any planner action, so
+> an invalid/nonexistent profile closes and evicts nothing; work
+> arriving while a window is planner-closing waits for the close
+> and reacquires through the planner instead of using the dying
+> context; new managed tabs refuse precisely at the hard tab
+> ceilings (`ONE_BROWSER_TAB_BUDGET`), with the budget check and
+> the asynchronous tab open held as one reservation so concurrent
+> conversation/catalogue/probe opens cannot overshoot the cap;
+> the planner queue and
+> profile work leases are bounded; and a crashed/closed context
+> clears its anchor, catalogue and challenge state so it cannot
+> block or brick the next acquisition. A planner-initiated close
+> never deletes the profile/sign-in and reopens on next use.
+> Still integration work: the account-card tab, the default
+> (lower) tab budget and parallel-tab planning inside the window
+> (the parallel probe lane legitimately exceeds that default, so
+> only the hard ceilings are enforced), a confirmation surface
+> for completed conversation tabs, unsent-draft tracking, budget
+> options in config, doctor/MCP status wiring (the runtime
+> exposes a sanitised `oneBrowserWindows()` snapshot), and a
+> cross-process window cap (the gate is in-process; a second host
+> process is stopped only by the Chromium profile lock, precisely,
+> at launch). Nothing here changes any site's map or
 > `liveChatVerified` flag, and no account, model or sign-in is
 > created by this design.
 
@@ -49,12 +77,12 @@ pretend otherwise:
   MaxRouter forbids. Cookies are never copied, exported or moved
   between accounts.
 - **A window per account or per model is the sprawl being
-  removed:** up to 35 account windows (7 sites × 5 accounts),
+  removed:** up to 40 account windows (8 sites × 5 accounts),
   each a browser process with its own memory, before any model
   tabs.
 
 So "one browser, each site one window" is realised as **one
-window per site slot**: at most seven site windows exist, they
+window per site slot**: at most eight site windows exist, they
 open on demand, idle ones close, and the budget caps how many are
 open at once (three by default). Inside a site slot, account
 switching is serialised: the current account's window closes,

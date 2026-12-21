@@ -42,12 +42,12 @@ describe("t3-chat partial map: reviewed controls present, assistant still missin
     expect(() => requireChatMapping(siteById("t3-chat").selectors)).toThrow("BROWSER_MAPPING_REQUIRED")
     expect(() => requireChatMapping(siteById("t3-chat").selectors)).toThrow("BROWSER_MAPPING_REQUIRED: configure assistant; see docs/BROWSER-MAPPING.md")
   })
-  test("Google status not-offered: live DOM shows no Google option", () => {
-    // Live probe 2026-12-10: zero Google buttons/links on the landing
-    // AND after send, and the page body never mentions Google. No login
-    // dialog was opened in that probe, so this is landing + after-send
-    // evidence, not a claim about every dialog on the site.
-    expect(manualGoogleStatus("t3-chat")).toBe("not-offered")
+  test("Google status not-observed: guest scope shows no Google option", () => {
+    // Live probe 2026-12-10: zero Google buttons/links on the guest
+    // landing AND after send, and the page body never mentions
+    // Google. No sign-in surface was opened in that probe, so the
+    // scoped evidence cannot prove absence there: not-observed.
+    expect(manualGoogleStatus("t3-chat")).toBe("not-observed")
   })
 })
 
@@ -66,8 +66,9 @@ describe("t3-chat HTTP 429 is a bounded stop with no retry", () => {
 
 describe("t3-chat two-path auth stays setup-only while the map is missing", () => {
   test("google path: fails fast with BROWSER_GOOGLE_NOT_AVAILABLE before any launch", async () => {
-    // Live probe 2026-12-10: no Google option exists in the T3 DOM
-    // (landing and after send), so manualGoogleStatus is "not-offered"
+    // Live probe 2026-12-10: no Google option was observed in the
+    // T3 guest DOM (landing and after send), so manualGoogleStatus
+    // is "not-observed" scoped to that surface
     // and the Google check fails before the map check. No browser is
     // opened, no profile is created, and no Google error is invented.
     const runtime = new BrowserRuntime("t3-chat")
@@ -87,7 +88,7 @@ describe("t3-chat two-path auth stays setup-only while the map is missing", () =
       expect(runtime.catalogues.size).toBe(0)
     } finally { await runtime.dispose() }
   })
-  test("browser path: a 429 document stops authorization with BROWSER_RATE_LIMITED, no retry", async () => {
+  test("browser path: a 429 document keeps setup open naming BROWSER_RATE_LIMITED, no retry", async () => {
     // The browser/guest path keeps its setup-only launch for inspection,
     // so a live navigation failure still surfaces its real code instead
     // of being masked by the map check (which only the google/cookies
@@ -97,11 +98,14 @@ describe("t3-chat two-path auth stays setup-only while the map is missing", () =
     const page = { goto: async () => { calls++; return { status: () => 429 } }, url: () => "https://t3.chat/" }
     runtime.context = async () => ({ pages: () => [page], close: async () => {}, once: () => {}, off: () => {} })
     try {
-      await expect(runtime.authorize("browser")).rejects.toThrow("BROWSER_RATE_LIMITED")
+      const flow = await runtime.authorize("browser")
+      expect(flow.instructions).toContain("BROWSER_RATE_LIMITED")
       expect(calls).toBe(1)
+      for (const helper of runtime.helpers) helper.cancel()
+      await flow.callback().catch(() => {})
     } finally { await runtime.dispose() }
   })
-  test("cookie-paste path: valid paste opens the authenticated session, confirm reports the observation and never connects", async () => {
+  test("cookie-paste path: valid paste applies cookies (sign-in not proven), confirm reports the observation and never connects", async () => {
     const runtime = new BrowserRuntime("t3-chat")
     let opened = 0, closed = 0
     const added = [], navigations = []
@@ -136,11 +140,11 @@ describe("t3-chat two-path auth stays setup-only while the map is missing", () =
       expect(observed.status).toBe(409)
       const text = await observed.text()
       expect(text).toContain("BROWSER_MAPPING_REQUIRED")
-      expect(text).toContain("Observed in the authenticated page: composer yes, send yes, new chat yes, model picker yes")
+      expect(text).toContain("Observed on the website page (sign-in state not proven): composer yes, send yes, new chat yes, model picker yes")
       expect(text).toContain("No chat was sent")
       expect(runtime.catalogues.size).toBe(0)
       await runtime.dispose()
-      await expect(flow.callback()).rejects.toThrow("BROWSER_SIGN_IN_CANCELLED")
+      await expect(flow.callback()).rejects.toThrow("BROWSER_MAPPING_REQUIRED")
       expect(closed).toBe(1)
     } finally { await runtime.dispose() }
   })

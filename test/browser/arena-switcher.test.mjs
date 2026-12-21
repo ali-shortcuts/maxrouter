@@ -11,6 +11,8 @@ import {
   ARENA_SWITCHER_FIXTURE_SECTIONS
 } from "../../src/browser/arena-switcher.mjs"
 import { siteById } from "../../src/browser/sites.mjs"
+import { createArenaSimulator } from "../fixtures/arena-simulator.mjs"
+const FP = `arena-account-${"a".repeat(64)}`
 
 const SIGNED_IN_SECTIONS = Object.fromEntries(ARENA_SECTIONS.map((s) => [
   s.id, { mapped: true, evidenceSource: "signed-in-owner-machine" }]))
@@ -35,14 +37,15 @@ const rejectsWith = async (promise, code) => {
   return error
 }
 
-test("sections are the five owner surfaces; Battle and case drift rejected", () => {
+test("sections are the six Chat modalities; Battle and case drift rejected", () => {
   expect(ARENA_SECTIONS.map((s) => s.name))
-    .toEqual(["Text", "Code", "Side-by-Side", "Search", "Auto"])
+    .toEqual(["Text", "Code", "Web Search", "Image", "Video", "Auto"])
   expect(ARENA_SECTIONS.filter((s) => s.agentCandidate).map((s) => s.id))
     .toEqual(["text", "code"])
   expect(arenaSection("Web Search").id).toBe("search")
-  expect(arenaSection("side-by-side").name).toBe("Side-by-Side")
-  for (const bogus of ["Battle", "battle", "TEXT", "MaxRouter", "Agent", "", null])
+  expect(arenaSection("Search").name).toBe("Web Search")
+  for (const bogus of ["Battle", "battle", "TEXT", "MaxRouter",
+    "Max Router", "Agent", "Chat", "side-by-side", "@", "", null])
     expect(() => arenaSection(bogus)).toThrow("BROWSER_ARENA_SECTION_UNKNOWN")
   // Production Arena map untouched by this module.
   expect(siteById("arena").selectors).toEqual({})
@@ -108,7 +111,7 @@ test("switch Text->Code announces exactly once with scoped identity", async () =
 })
 
 test("every section is switchable in fixture; non-candidates never dispatch", async () => {
-  for (const target of ["side-by-side", "search", "auto"]) {
+  for (const target of ["search", "image", "video"]) {
     const { switcher, switched } = fixtureSwitcher()
     const result = await switcher.switchTo(target)
     expect(result.section).toBe(target)
@@ -116,14 +119,13 @@ test("every section is switchable in fixture; non-candidates never dispatch", as
     expect(switched()[0].dispatchEligible).toBe(false)
     expect(switcher.dispatchEligible(target)).toBe(false)
   }
-  const auto = await fixtureSwitcher().switcher.switchTo("auto")
+  const auto = await fixtureSwitcher().switcher.switchTo("auto",
+    { explicitOwnerChoice: true })
   expect(auto.identity).toMatchObject({ kind: "orchestrator",
     orchestratorChosen: true, modelIdentityId: null })
-  const sbs = await fixtureSwitcher().switcher.switchTo("side-by-side")
-  expect(sbs.identity.kind).toBe("side-by-side")
-  expect(sbs.identity.label).toBeNull()
-  expect(sbs.identity.slots.map((s) => [s.slot, s.label])).toEqual([
-    ["slot-a", "fixture-model-a"], ["slot-b", "fixture-model-b"]])
+  // "@" side-by-side is composer state, never a switch target.
+  await rejectsWith(fixtureSwitcher().switcher.switchTo("side-by-side"),
+    "BROWSER_ARENA_SECTION_UNKNOWN")
 })
 
 test("simulated signed-in mapping: only Text/Code become dispatch-eligible", async () => {
@@ -140,7 +142,7 @@ test("simulated signed-in mapping: only Text/Code become dispatch-eligible", asy
   expect(switcher.dispatchEligible("search")).toBe(false)
   await rejectsWith(switcher.guardDispatch("search"),
     "BROWSER_ARENA_SECTION_UNMAPPED")
-  await switcher.switchTo("auto")
+  await switcher.switchTo("auto", { explicitOwnerChoice: true })
   await rejectsWith(switcher.guardDispatch("auto"),
     "BROWSER_ARENA_SECTION_UNMAPPED")
 })
@@ -155,37 +157,37 @@ test("already in target section: verified, no click, no announcement", async () 
 
 test("identity is scoped per section and account state; router labels stay router", () => {
   const text = arenaSectionIdentity("text",
-    { label: "fixture-model-a", accountState: "signed-in" })
+    { label: "fixture-model-a", accountState: "signed-in", accountFingerprint: FP })
   const code = arenaSectionIdentity("code",
-    { label: "fixture-model-a", accountState: "signed-in" })
+    { label: "fixture-model-a", accountState: "signed-in", accountFingerprint: FP })
   const search = arenaSectionIdentity("search",
-    { label: "fixture-model-a", accountState: "signed-in" })
+    { label: "fixture-model-a", accountState: "signed-in", accountFingerprint: FP })
   const guest = arenaSectionIdentity("text",
     { label: "fixture-model-a", accountState: "guest" })
   const ids = [text, code, search].map((i) => i.modelIdentityId)
   expect(new Set(ids).size).toBe(3)
   expect(new Set([text, code, search, guest].map((i) => i.scopeKey)).size)
     .toBe(4)
-  for (const label of ["MaxRouter", "fixture-model-max"]) {
+  for (const label of ["Max Router", "MaxRouter", "fixture-model-max"]) {
     const router = arenaSectionIdentity("text",
-      { label, accountState: "signed-in" })
+      { label, accountState: "signed-in", accountFingerprint: FP })
     expect(router).toMatchObject({ kind: "router",
       orchestratorChosen: true, backendModelClaim: false })
   }
   expect(() => arenaSectionIdentity("text",
-    { label: "unknown", accountState: "signed-in" }))
+    { label: "unknown", accountState: "signed-in", accountFingerprint: FP }))
     .toThrow("BROWSER_ARENA_IDENTITY_UNPROVEN")
   expect(() => arenaSectionIdentity("side-by-side",
-    { label: "fixture-model-a", accountState: "signed-in" }))
+    { label: "fixture-model-a", accountState: "signed-in", accountFingerprint: FP }))
+    .toThrow("BROWSER_ARENA_SECTION_UNKNOWN")
+  const composer = (mentionModels) => ({ sideBySideActive: true,
+    mentionEntry: "@", mentionModels })
+  expect(() => arenaSectionIdentity("text", { accountState: "signed-in", accountFingerprint: FP,
+    composer: composer(["fixture-model-a"]) }))
     .toThrow("BROWSER_ARENA_IDENTITY_UNPROVEN")
-  expect(() => arenaSectionIdentity("side-by-side", { accountState: "signed-in",
-    slots: [{ slot: "slot-a", label: "fixture-model-a" },
-      { slot: "slot-a", label: "fixture-model-b" }] }))
-    .toThrow("BROWSER_ARENA_IDENTITY_UNPROVEN")
-  const routerSlot = arenaSectionIdentity("side-by-side",
-    { accountState: "signed-in", slots: [
-      { slot: "slot-b", label: "fixture-model-b" },
-      { slot: "slot-a", label: "MaxRouter" }] })
+  const routerSlot = arenaSectionIdentity("text",
+    { accountState: "signed-in", accountFingerprint: FP,
+      composer: composer(["Max Router", "fixture-model-b"]) })
   expect(routerSlot.slots[0]).toMatchObject({ slot: "slot-a", kind: "router",
     orchestratorChosen: true })
 })
@@ -398,7 +400,7 @@ test("snapshot/restore mid-switch survives restart; tampering refused", async ()
   expect(restored.phase).toBe("stalled")
   await rejectsWith(restored.resume({ turnSequence: 10 }),
     "BROWSER_ARENA_SWITCH_CONFLICT")
-  const result = await restored.resume({ turnSequence: 9 })
+  const result = await restored.resume({ turnSequence: 9, explicitOwnerReauthorization: true })
   expect(result.section).toBe("code")
   expect(fixture.counters.activations).toEqual(["code"])
   expect(events.filter((e) => e.type === "arena-section-switched"))
@@ -481,21 +483,21 @@ test("duplicate picker labels, duplicate selection, trigger mismatch fail closed
     { label: "fixture-model-b", selected: false }
   ]
   expect(() => resolveArenaPickerIdentity("code",
-    { open: true, rows }, { selectedLabel: "fixture-model-a",
-      accountState: "signed-in" }))
+    { open: true, filter: "Code", rows }, { selectedLabel: "fixture-model-a",
+      accountState: "signed-in", accountFingerprint: FP }))
     .toThrow("BROWSER_ARENA_SECTION_AMBIGUOUS")
-  expect(() => resolveArenaPickerIdentity("code", { open: true, rows: [
+  expect(() => resolveArenaPickerIdentity("code", { open: true, filter: "Code", rows: [
     { label: "fixture-model-a", selected: true },
     { label: "fixture-model-b", selected: true }] },
-    { accountState: "signed-in" }))
+    { accountState: "signed-in", accountFingerprint: FP }))
     .toThrow("BROWSER_ARENA_IDENTITY_UNPROVEN")
-  expect(() => resolveArenaPickerIdentity("code", { open: true, rows: [
+  expect(() => resolveArenaPickerIdentity("code", { open: true, filter: "Code", rows: [
     { label: "fixture-model-a", selected: true }] },
-    { selectedLabel: "fixture-model-b", accountState: "signed-in" }))
+    { selectedLabel: "fixture-model-b", accountState: "signed-in", accountFingerprint: FP }))
     .toThrow("BROWSER_ARENA_IDENTITY_DRIFT")
-  expect(() => resolveArenaPickerIdentity("code", { open: true, rows: [
+  expect(() => resolveArenaPickerIdentity("code", { open: true, filter: "Code", rows: [
     { label: "fixture-model-a", selected: true, locked: true }] },
-    { accountState: "signed-in" }))
+    { accountState: "signed-in", accountFingerprint: FP }))
     .toThrow("BROWSER_ARENA_SECTION_LOCKED")
   // Through the switcher: identity ambiguity after landing keeps the
   // pending switch resumable without a second click.
@@ -571,8 +573,9 @@ test("virtualized picker: collected windows prove identity, gaps fail closed", a
   // Fewer rows than the proven total never proves identity.
   expect(() => resolveArenaPickerIdentity("code",
     { open: true, virtualized: false, complete: true, totalCount: 5,
+      filter: "Code",
       rows: [{ label: "fixture-model-a", selected: true }] },
-    { accountState: "signed-in" }))
+    { accountState: "signed-in", accountFingerprint: FP }))
     .toThrow("BROWSER_ARENA_IDENTITY_UNPROVEN")
 })
 
@@ -597,17 +600,16 @@ test("account state changing mid-switch is identity drift", async () => {
   expect(fixture.counters.activations).toEqual(["code"])
 })
 
-test("side-by-side with unknown slot attribution fails closed", async () => {
-  const { fixture, switcher } = fixtureSwitcher({ slots: [
-    { slot: "slot-a", label: "fixture-model-a" },
-    { slot: "slot-b", label: "unknown" }] })
-  await rejectsWith(switcher.switchTo("side-by-side"),
-    "BROWSER_ARENA_IDENTITY_UNPROVEN")
-  fixture.setSlots([{ slot: "slot-a", label: "fixture-model-a" },
-    { slot: "slot-b", label: "fixture-model-b" }])
-  const result = await switcher.resume()
-  expect(result.identity.slots).toHaveLength(2)
-  expect(fixture.counters.activations).toEqual(["side-by-side"])
+test("@ composer side-by-side blocks switching until cleared", async () => {
+  const { fixture, switcher } = fixtureSwitcher(
+    { composerMentionModels: ["fixture-model-a", "unknown"] })
+  await rejectsWith(switcher.switchTo("code"),
+    "BROWSER_ARENA_COMPOSER_SIDE_BY_SIDE")
+  expect(fixture.counters.activations).toEqual([])
+  fixture.setComposerMentionModels([])
+  const result = await switcher.switchTo("code")
+  expect(result.section).toBe("code")
+  expect(fixture.counters.activations).toEqual(["code"])
 })
 
 test("source section unmapped refuses even when target is mapped", async () => {
@@ -706,7 +708,7 @@ test("requested and announcing phase snapshots restore without re-click or re-an
     snapshots["arena-section-switched"], { driver: fixture.driver,
       sections: ARENA_SWITCHER_FIXTURE_SECTIONS, fixture: true,
       onEvent: (e) => events.push(e) })
-  const result = await restored.resume()
+  const result = await restored.resume({ explicitOwnerReauthorization: true })
   expect(result.section).toBe("code")
   expect(events).toEqual([])
   expect(fixture.counters.activations).toEqual(["code"])
@@ -715,7 +717,7 @@ test("requested and announcing phase snapshots restore without re-click or re-an
   const restoredEarly = ArenaSectionSwitcher.restore(
     snapshots["arena-section-switch-started"], { driver: fresh.driver,
       sections: ARENA_SWITCHER_FIXTURE_SECTIONS, fixture: true })
-  const early = await restoredEarly.resume()
+  const early = await restoredEarly.resume({ explicitOwnerReauthorization: true })
   expect(early.section).toBe("code")
   expect(fresh.counters.activations).toEqual(["code"])
 })
@@ -744,4 +746,55 @@ test("guardDispatch refuses wrong section and mid-turn surfaces", async () => {
   await rejectsWith(switcher.guardDispatch("text"),
     "BROWSER_ARENA_SWITCH_UNCERTAIN_TURN")
   expect(fixture.counters.activations).toEqual([])
+})
+
+// Shared simulator lane: the same deterministic surface the
+// lifecycle/picker/host tests use, driven through the real switcher.
+// Synthetic fixture only; fixture mode never dispatches.
+test("simulator surface switches Text->Code with a virtualized picker open", async () => {
+  const sim = createArenaSimulator()
+  sim.openPicker({ windowSize: 5 })
+  expect(sim.grade().grade).toBe("unproven") // window incomplete
+  const events = []
+  const switcher = new ArenaSectionSwitcher({
+    driver: sim.driver, sections: ARENA_SWITCHER_FIXTURE_SECTIONS,
+    fixture: true, clock: sim.clock, idgen: sim.idgen,
+    onEvent: (event) => events.push(event)
+  })
+  const result = await switcher.switchTo("Code", { expectedFrom: "Text" })
+  expect(result).toMatchObject({ switched: true, section: "code" })
+  expect(result.identity).toMatchObject({ section: "code",
+    label: "fixture-code-a", kind: "named-label" })
+  expect(sim.counters.activations).toEqual(["code"])
+  expect(sim.counters.pickerScrolls).toBeGreaterThan(0)
+  expect(events.filter((e) => e.type === "arena-section-switched"))
+    .toHaveLength(1)
+  expect(switcher.dispatchEligible("code")).toBe(false)
+  expect(sim.grade({ section: "code" }).liveEvidence).toBe(false)
+})
+
+test("simulator stops and composer/Agent state refuse switching, grade agrees", async () => {
+  const cases = [
+    [(s) => s.setChallenge(true), "BROWSER_CAPTCHA_REQUIRED", "challenge"],
+    [(s) => s.setHttpStatus(403), "BROWSER_ACCESS_DENIED", "access-denied"],
+    [(s) => s.setHttpStatus(429), "BROWSER_RATE_LIMITED", "rate-limited"],
+    [(s) => s.setTermsRequired(true), "BROWSER_ARENA_TERMS_REQUIRED", "terms-required"],
+    [(s) => s.mention(["fixture-text-a", "fixture-text-b"]),
+      "BROWSER_ARENA_COMPOSER_SIDE_BY_SIDE", null],
+    [(s) => s.setMode("Agent"), "BROWSER_ARENA_WRONG_SECTION", null]
+  ]
+  for (const [inject, code, stopKind] of cases) {
+    const sim = createArenaSimulator()
+    inject(sim)
+    const switcher = new ArenaSectionSwitcher({
+      driver: sim.driver, sections: ARENA_SWITCHER_FIXTURE_SECTIONS,
+      fixture: true, clock: sim.clock, idgen: sim.idgen
+    })
+    await rejectsWith(switcher.switchTo("code"), code)
+    expect(sim.counters.activations).toEqual([])
+    expect(sim.section).toBe("text")
+    expect(sim.grade()).toMatchObject({ grade: "blocked", stopKind,
+      dispatchAllowed: false })
+  }
+  expect(createArenaSimulator().counters.termsAcceptancesByDriver).toBe(0)
 })

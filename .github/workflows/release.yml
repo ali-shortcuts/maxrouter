@@ -34,7 +34,7 @@ jobs:
           const p = require('./package.json');
           const tag = process.env.GITHUB_REF_NAME;
           // Owner display version is two numbers (v0.2); package.json
-          // keeps internal semver (0.2.0) for npm tooling only.
+          // keeps the internal three-part semver form for npm tooling only.
           const display = 'v' + p.version.replace(/\.0$/, '');
           if (display !== tag && 'v' + p.version !== tag) {
             console.error('tag ' + tag + ' does not match package version ' + p.version);
@@ -53,7 +53,16 @@ jobs:
           npm run test:browser
 
       - name: pack
-        run: npm pack --silent
+        run: |
+          npm pack --silent
+          # Owner display version is two numbers: rename npm's internal
+          # three-part pack filename to the display name (for example
+          # maxrouter-0.2.tgz) before smoke test, release attach and
+          # any npm publish, so no three-number filename is presented.
+          packed=$(ls maxrouter-*.tgz | head -1)
+          display="maxrouter-${GITHUB_REF_NAME#v}.tgz"
+          if [ "$packed" != "$display" ]; then mv "$packed" "$display"; fi
+          ls -l "$display"
 
       - name: package exports and doctor smoke test from the tarball
         run: |

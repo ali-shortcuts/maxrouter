@@ -1,5 +1,5 @@
 /** Browser-only public configuration. No endpoint, credential or solver options. */
-export type SiteId = "duckai" | "g4f" | "askai" | "t3-chat" | "gemma" | "infinall" | "arena";
+export type SiteId = "duckai" | "g4f" | "askai" | "t3-chat" | "gemma" | "infinall" | "arena" | "deepseek";
 export interface BrowserSelectors {
   composer?: string;
   send?: string;
@@ -10,6 +10,8 @@ export interface BrowserSelectors {
   done?: string;
   error?: string;
   modelSelect?: string;
+  /** Reviewed provider select scoping the model catalogue (G4F); its options are providers, never models. */
+  providerSelect?: string;
   modelTrigger?: string;
   modelOptions?: string;
   modelIdAttribute?: string;
@@ -23,25 +25,57 @@ export interface BrowserSelectors {
 }
 export interface BrowserSiteOptions {
   selectors?: BrowserSelectors;
+  /**
+   * Browser channel: "chrome" (Google Chrome), "msedge" (Microsoft
+   * Edge; exactly this spelling, not "edge") or "chromium" (bundled
+   * Chromium). An explicit channel is never silently substituted:
+   * doctor warns when that browser is not found. A standard Edge
+   * install needs only "msedge", no executablePath.
+   */
   channel?: "chrome" | "msedge" | "chromium";
   /**
-   * Absolute path to a trusted local browser binary. Relative paths
-   * and targets owned by another user or world-writable are
-   * refused (INVALID_BROWSER_EXECUTABLE) where POSIX checks apply.
+   * Absolute path to a trusted local browser binary; overrides
+   * `channel` when both are set. Relative paths and targets owned
+   * by another user or world-writable are refused
+   * (INVALID_BROWSER_EXECUTABLE) where POSIX checks apply.
    */
   executablePath?: string;
+  /**
+   * Per-send observation budget; also the default total active
+   * host-turn budget (queue + prep + repair/chunk + generation)
+   * when turnTimeoutMs is not set.
+   */
   timeoutMs?: number;
+  /**
+   * Total active host-turn budget in ms, covering queueing,
+   * preparation and every internal repair/chunk send together.
+   * Human CAPTCHA pause time is credited separately, up to
+   * captchaWaitMs in total per turn. Expiry before dispatch is a
+   * precise BROWSER_HOST_TURN_TIMEOUT; expiry during generation
+   * observation is the precise BROWSER_RESPONSE_TIMEOUT stall
+   * diagnostic with the expired budget noted. A dispatched turn
+   * is never resent.
+   */
+  turnTimeoutMs?: number;
   maxConversations?: number;
   conversationIdleMs?: number;
   /** How long a probe pauses for a human to solve a site CAPTCHA. */
   captchaWaitMs?: number;
   /**
    * Owner tool opt-ins: offer host tools to an exact scoped model
-   * identity (ui2-…) that has no L4 tool-marker proof. Risk
+   * identity (ui2-…, or ui3-… on an account-bound entry) that has no L4 tool-marker proof. Risk
    * acceptance only — the model is labelled "tools untested (owner
    * enabled)", no tier is claimed, and expiry/revoke turn it off.
    * `acknowledged` must be exactly "enable tools (untested)".
    */
+  /**
+   * Arena-only reviewed catalogue scope: model identity is scoped
+   * by mode/modality, never guessed from page text. Only the exact
+   * Chat/Text and Chat/Code shapes are accepted; any other site or
+   * shape fails closed. Scope alone never enables Arena chat — a
+   * reviewed selector map is still required.
+   */
+  catalogueScope?: { mode: "Chat"; modality: "Text" | "Code" };
   toolOptIns?: Array<{
     modelId: string;
     acknowledged: "enable tools (untested)";

@@ -3,11 +3,14 @@
 // catalogue shape (22 Text / 19 Code labels, MaxRouter first) plus
 // adversarial virtualization, locking, filtering and scoping.
 import { test, expect } from "bun:test"
-import { siteById } from "../../src/browser/sites.mjs"
+import { siteById, selectorMap, mergeSelectorMaps, mappingReport, classifyArenaPickerLabel, evaluateArenaCandidateMapping, ARENA_CANDIDATE_EVIDENCE } from "../../src/browser/sites.mjs"
+import { assessCatalogueCompleteness } from "../../src/browser/model-identity.mjs"
 import {
   discoverUIModels, selectModel, probePickerWindow, collectPickerRows,
   clampPickerCollectBounds, PICKER_COLLECT_BOUNDS
 } from "../../src/browser/ui.mjs"
+import { createArenaSimulator } from "../fixtures/arena-simulator.mjs"
+import { collectArenaPicker, resolveArenaPickerIdentity } from "../../src/browser/arena-switcher.mjs"
 
 const arena = siteById("arena")
 const FAST = { pickerCollect: { settleMs: 2, stabilityMs: 2, maxSteps: 64, maxMs: 10_000 } }
@@ -22,6 +25,7 @@ class FakeNode {
     this.ownText = text
     this.children = []
     this.parentElement = null
+    this.__explicitStyle = { ...style }
     this.__style = { overflowY: "visible", display: "block", visibility: "visible", opacity: "1", pointerEvents: "auto", ...style }
     this.__rect = rect || { width: 200, height: 32, top: 0, bottom: 32, left: 0, right: 200 }
     this.scrollHeight = 0
@@ -77,7 +81,7 @@ const ROW_H = 32
 function pickerFixture({
   rows, attribute = "data-testid", windowSize = null, clientRows = null,
   startRow = 0, snapRows = 0, spacer = false, stuckRow = null,
-  filter = null, composerValue = "", triggerLabel = "", open = true
+  filter = null, filterChips = null, composerValue = "", triggerLabel = "", open = true
 } = {}) {
   const state = {
     open, checked: new Set(rows.filter((r) => r.checked).map((r) => r.value)),
@@ -138,21 +142,21 @@ function pickerFixture({
     if (row.locked) attrs["data-locked"] = "true"
     if (row.ariaLabel) attrs["aria-label"] = row.ariaLabel
     if (row.className) attrs.class = row.className
-    const rect = { width: 200, height: ROW_H, top: index * ROW_H, bottom: (index + 1) * ROW_H, left: 0, right: 200 }
+    const rect = row.rect || { width: 200, height: ROW_H, top: index * ROW_H, bottom: (index + 1) * ROW_H, left: 0, right: 200 }
     const badgeNodes = (row.badges || []).map((badge) => new FakeNode("span", { text: badge }))
     const extras = [...badgeNodes]
     if (row.iconLabel) extras.push(new FakeNode("span", { attrs: { "aria-label": row.iconLabel } }))
     if (row.desc) extras.push(new FakeNode("span", { text: row.desc }))
     let node
     if (row.badgeFirst) {
-      node = new FakeNode("button", { attrs, rect })
+      node = new FakeNode("button", { attrs, rect, style: row.style || {} })
       node.append(...extras, new FakeNode("span", { text: row.name }))
     } else {
-      node = new FakeNode("button", { attrs, text: row.name, rect })
+      node = new FakeNode("button", { attrs, text: row.name, rect, style: row.style || {} })
       node.append(...extras)
     }
-    if (row.wrapperAttrs || row.siblingBadge) {
-      const wrap = new FakeNode("div", { attrs: row.wrapperAttrs || {} })
+    if (row.wrapperAttrs || row.siblingBadge || row.wrapperStyle) {
+      const wrap = new FakeNode("div", { attrs: row.wrapperAttrs || {}, style: row.wrapperStyle || {} })
       wrap.append(node)
       if (row.siblingBadge) wrap.append(new FakeNode("span", { text: row.siblingBadge }))
       return wrap
@@ -164,6 +168,14 @@ function pickerFixture({
       ? rows.slice(state.windowStart, state.windowStart + windowSize) : rows
     const children = []
     if (filterNode && !filterOutside) children.push(filterNode)
+    for (const chip of filterChips || []) {
+      const attrs = {}
+      if (chip.role) attrs.role = chip.role
+      if (chip.active) attrs[chip.role === "tab" ? "aria-selected" : "aria-pressed"] = "true"
+      else if (chip.role === "tab") attrs["aria-selected"] = "false"
+      else attrs["aria-pressed"] = "false"
+      children.push(new FakeNode("button", { attrs, text: chip.label }))
+    }
     if (spacer) children.push(new FakeNode("div", {
       rect: { width: 200, height: rows.length * ROW_H, top: 0, bottom: rows.length * ROW_H, left: 0, right: 200 }
     }))
@@ -207,7 +219,17 @@ function pickerFixture({
       },
       querySelector: (selector) => globalThis.document.querySelectorAll(selector)[0] || null
     }
-    globalThis.getComputedStyle = (node) => node.__style
+    // Computed style resolves inherited visibility/pointer-events.
+    globalThis.getComputedStyle = (node) => {
+      const inherited = (key, fallback) => {
+        for (let n = node; n; n = n.parentElement)
+          if (n.__explicitStyle && key in n.__explicitStyle) return n.__explicitStyle[key]
+        return fallback
+      }
+      return { ...node.__style,
+        visibility: inherited("visibility", "visible"),
+        pointerEvents: inherited("pointerEvents", "auto") }
+    }
     try { return fn(arg) } finally {
       globalThis.document = prevDoc; globalThis.getComputedStyle = prevStyle
     }
@@ -618,4 +640,232 @@ test("text-identity fast path refuses a locked/disabled selected row in an open 
   await selectModel(fixture.page, fixture.selectors,
     { value: "Foo Model", name: "Foo Model", fullName: "Foo Model" }, FAST)
   expect(fixture.state.clicks).toEqual([])
+})
+
+// --- Picker-search fact: production plumbing --------------------------------
+// The reviewed fact must survive config -> selectorMap -> discovery.
+// Passing pickerSearch as a call option in tests alone proved nothing
+// about production, where the fact rides the selector map.
+
+test("pickerSearchFact survives selectorMap and drives discovery with an empty search", async () => {
+  const triple = { modelTrigger: "#trigger", modelOptions: '[role="menuitemradio"]', modelIdAttribute: "data-testid" }
+  const mapped = selectorMap(arena, { ...triple, pickerSearchFact: "present-empty-is-complete" })
+  expect(mapped.pickerSearchFact).toBe("present-empty-is-complete")
+  expect(mappingReport(arena, mapped).pickerSearchFact).toBe("present-empty-is-complete")
+  expect(mappingReport(arena, selectorMap(arena, triple)).pickerSearchFact).toBeNull()
+  const fixture = pickerFixture({ rows: arenaRows(22), filter: { kind: "input", value: "" } })
+  const models = await discoverUIModels(fixture.page, arena,
+    { ...fixture.selectors, pickerSearchFact: mapped.pickerSearchFact }, { ...FAST, ...TEXT })
+  expect(models.size).toBe(22)
+  expect(models.catalogue.filterPresent).toBe(true)
+  expect(models.catalogue.pickerSearchFact).toBe("present-empty-is-complete")
+})
+
+test("pickerSearchFact is a closed enum bound to the custom picker triple", () => {
+  const triple = { modelTrigger: "#t", modelOptions: '[role="option"]', modelIdAttribute: "data-testid" }
+  expect(() => selectorMap(arena, { ...triple, pickerSearchFact: "empty-is-complete" }))
+    .toThrow("INVALID_PICKER_SEARCH_FACT")
+  expect(() => selectorMap(arena, { ...triple, pickerSearchFact: true }))
+    .toThrow("INVALID_PICKER_SEARCH_FACT")
+  // A fact with no picker, or beside a native select, claims a
+  // completeness proof for a picker that does not exist.
+  expect(() => selectorMap(arena, { pickerSearchFact: "present-empty-is-complete" }))
+    .toThrow("INVALID_PICKER_SEARCH_FACT")
+  expect(() => selectorMap(arena, { modelSelect: "#model", pickerSearchFact: "present-empty-is-complete" }))
+    .toThrow("INVALID_PICKER_SEARCH_FACT")
+  // Switching mechanism or picker identity drops the inherited fact:
+  // it was reviewed for the old picker, not the new one.
+  const saved = { ...triple, pickerSearchFact: "present-empty-is-complete" }
+  expect(mergeSelectorMaps(saved, { modelSelect: "#model" }).pickerSearchFact).toBeUndefined()
+  expect(mergeSelectorMaps(saved, { modelOptions: '[role="menuitem"]' }).pickerSearchFact).toBeUndefined()
+  expect(mergeSelectorMaps(saved, { composer: "#c" }).pickerSearchFact)
+    .toBe("present-empty-is-complete")
+  expect(mergeSelectorMaps(saved, { modelOptions: '[role="menuitem"]',
+    pickerSearchFact: "present-empty-is-complete" }).pickerSearchFact)
+    .toBe("present-empty-is-complete")
+})
+
+// --- Filter chips (Arena Text/Code/Image/Search) ------------------------------
+
+const ARENA_CHIPS = (active) => ["Text", "Code", "Image", "Search"]
+  .map((label) => ({ label, active: label === active }))
+
+test("active filter chip matching the catalogue scope lists; mismatched/unknown active is incomplete", async () => {
+  const matching = pickerFixture({ rows: arenaRows(22), filterChips: ARENA_CHIPS("Text") })
+  const probe = await probePickerWindow(matching.page, matching.selectors)
+  expect(probe.filter.chips).toEqual({ present: true, labels: ["Text", "Code", "Image", "Search"], activeLabels: ["Text"] })
+  expect((await discover(matching)).size).toBe(22)
+  // Code-filtered rows are not a Text catalogue, however complete.
+  const mismatched = pickerFixture({ rows: arenaRows(22), filterChips: ARENA_CHIPS("Code") })
+  await expect(discover(mismatched)).rejects.toThrow("BROWSER_CATALOGUE_INCOMPLETE")
+  // Chips with no provably active one: the subset state is unknown.
+  const noneActive = pickerFixture({ rows: arenaRows(22), filterChips: ARENA_CHIPS(null) })
+  await expect(discover(noneActive)).rejects.toThrow("BROWSER_CATALOGUE_INCOMPLETE")
+  const twoActive = pickerFixture({ rows: arenaRows(22),
+    filterChips: [{ label: "Text", active: true }, { label: "Code", active: true }] })
+  await expect(discover(twoActive)).rejects.toThrow("BROWSER_CATALOGUE_INCOMPLETE")
+  // An explicit All filter is the whole catalogue.
+  const all = pickerFixture({ rows: arenaRows(22),
+    filterChips: [{ label: "All", active: true }, { label: "Text" }, { label: "Code" }] })
+  expect((await discover(all)).size).toBe(22)
+  // Mode tabs are not model filters: Chat/Agent tabs never block.
+  const modeTabs = pickerFixture({ rows: arenaRows(22),
+    filterChips: [{ label: "Chat", role: "tab", active: true }, { label: "Agent", role: "tab" }] })
+  expect((await discover(modeTabs)).size).toBe(22)
+  // Tab-role filter chips count too, and scope is exact: a Search
+  // chip never proves a Web Search catalogue by aliasing.
+  const tabChips = pickerFixture({ rows: arenaRows(22),
+    filterChips: [{ label: "Text", role: "tab" }, { label: "Code", role: "tab", active: true }] })
+  expect((await discover(tabChips, CODE)).size).toBe(22)
+  await expect(discover(pickerFixture({ rows: arenaRows(22), filterChips: ARENA_CHIPS("Search") }),
+    { scope: { mode: "Chat", modality: "Web Search" } })).rejects.toThrow("BROWSER_CATALOGUE_INCOMPLETE")
+})
+
+test("selection under a mismatched filter: rendered target selects, absent target is incomplete not unavailable", async () => {
+  const rendered = pickerFixture({ rows: arenaRows(22), filterChips: ARENA_CHIPS("Code") })
+  await selectModel(rendered.page, rendered.selectors,
+    { value: "model-1", name: "Model 1", fullName: "Model 1", scope: { modality: "text" } }, FAST)
+  expect(rendered.state.clicks).toEqual(["model-1"])
+  const absent = pickerFixture({ rows: arenaRows(22), filterChips: ARENA_CHIPS("Code") })
+  await expect(selectModel(absent.page, absent.selectors,
+    { value: "missing", name: "Missing", fullName: "Missing", scope: { modality: "text" } }, FAST))
+    .rejects.toThrow("BROWSER_CATALOGUE_INCOMPLETE")
+  expect(absent.state.clicks).toEqual([])
+})
+
+// --- Exact Max Router, duplicates, bidi ---------------------------------------
+
+test("exact spaced Max Router is the listed router row; spelling variants together are ambiguous", async () => {
+  const exact = pickerFixture({ rows: [
+    row("max-router", "Max Router", { checked: true }),
+    row("a", "Model A"), row("b", "Model B")] })
+  const models = await discover(exact)
+  const router = [...models.values()].find((m) => m.kind === "router")
+  expect(router.name).toBe("Max Router")
+  expect(router.selected).toBe(true)
+  // A dynamic rename must not list both spellings as two routers.
+  const both = pickerFixture({ rows: [
+    row("max-router", "Max Router", { checked: true }),
+    row("maxrouter", "MaxRouter"), row("a", "Model A")] })
+  await expect(discover(both)).rejects.toThrow("BROWSER_CATALOGUE_AMBIGUOUS")
+  // Duplicate visible names in Arena are ambiguous even with
+  // attribute identity: hosts cannot tell the rows apart.
+  const dupNames = pickerFixture({ rows: [
+    row("max-router", "Max Router", { checked: true }),
+    row("a", "Same Model"), row("b", "Same Model")] })
+  await expect(discover(dupNames)).rejects.toThrow("BROWSER_CATALOGUE_AMBIGUOUS")
+  const assessment = assessCatalogueCompleteness({ site: "arena",
+    rawRows: [{ value: "1", name: "Max Router" }, { value: "2", name: "Max\u00a0Router" }],
+    parsedRows: [{ value: "1", name: "Max Router" }, { value: "2", name: "Max\u00a0Router" }],
+    secondReadRows: [{ value: "1", name: "Max Router" }, { value: "2", name: "Max\u00a0Router" }] })
+  expect(assessment.complete).toBe(false)
+  expect(assessment.reasons.map((r) => r.code)).toContain("duplicate-visible-names")
+})
+
+test("bidi-spoofed picker labels fail closed; zero-width decoration is stripped, NBSP is exact", async () => {
+  expect(classifyArenaPickerLabel("Max\u00a0 Router")).toMatchObject({ label: "Max Router", kind: "router" })
+  expect(() => classifyArenaPickerLabel("Max\u202eRouter")).toThrow("INVALID_ARENA_PICKER_LABEL")
+  expect(() => classifyArenaPickerLabel("Model\u2066A")).toThrow("INVALID_ARENA_PICKER_LABEL")
+  const spoofed = pickerFixture({ rows: [
+    row("max-router", "Max\u202eRouter", { checked: true }), row("a", "Model A")] })
+  await expect(discover(spoofed)).rejects.toThrow("BROWSER_CATALOGUE_INCOMPLETE")
+  const decorated = pickerFixture({ rows: [
+    row("max-router", "Max\u200b Router", { checked: true }), row("a", "Model A")] })
+  const models = await discover(decorated)
+  expect([...models.values()].find((m) => m.kind === "router").name).toBe("Max Router")
+})
+
+// --- Invisible rows -------------------------------------------------------------
+
+test("invisible rows (opacity/visibility/display/pointer-events/zero-rect, own or ancestor) are never listed", async () => {
+  const rows = [
+    row("max-router", "Max Router", { wrapperStyle: { opacity: "0" } }),
+    row("free", "Free Model", { checked: true }),
+    row("ghost-opacity", "Ghost Opacity", { style: { opacity: "0" } }),
+    row("ghost-vis", "Ghost Visibility", { wrapperStyle: { visibility: "hidden" } }),
+    row("ghost-display", "Ghost Display", { style: { display: "none" } }),
+    row("ghost-pointer", "Ghost Pointer", { wrapperStyle: { pointerEvents: "none" } }),
+    row("ghost-rect", "Ghost Rect", { rect: { width: 0, height: 0, top: 0, bottom: 0, left: 0, right: 0 } }),
+    row("aria-hidden", "Aria Hidden", { wrapperAttrs: { "aria-hidden": "true" } })
+  ]
+  const models = await discover(pickerFixture({ rows }))
+  expect(values(models)).toEqual(["free"])
+  expect(models.catalogue.counts.disabled).toBe(7)
+  expect(models.catalogue.counts.routers).toBe(0)
+})
+
+test("candidate mapping accepts the optional pickerSearchFact slot, still fail-closed", () => {
+  const selectors = { composer: "#c", send: "#s", newChat: "#n", assistant: ".a",
+    busy: ".b", modelTrigger: "#t", modelOptions: '[role="option"]',
+    modelIdAttribute: "data-testid", pickerSearchFact: "present-empty-is-complete" }
+  const evidence = Object.fromEntries(ARENA_CANDIDATE_EVIDENCE.map((k) => [k, true]))
+  const ready = evaluateArenaCandidateMapping("Chat+Text",
+    { evidenceSource: "signed-in-owner-machine", evidence, selectors })
+  expect(ready.readyForReviewedMapChange).toBe(true)
+  expect(ready.dispatch).toBe("fail-closed")
+  const bogus = evaluateArenaCandidateMapping("Chat+Text",
+    { evidenceSource: "signed-in-owner-machine", evidence,
+      selectors: { ...selectors, pickerSearchFact: "trust-me" } })
+  expect(bogus.readyForReviewedMapChange).toBe(false)
+  expect(bogus.rejected.join("\n")).toContain("INVALID_PICKER_SEARCH_FACT")
+})
+
+// --- Shared simulator catalogue -------------------------------------------
+// The simulator's deterministic picker feeds both the DOM discovery
+// lane and the switcher identity lane, so search/filter/virtualization
+// state cannot drift between them. Synthetic fixture only.
+test("simulator catalogue discovers through the DOM picker lane, scoped per modality", async () => {
+  const sim = createArenaSimulator()
+  sim.openPicker()
+  const picker = sim.pickerObservation()
+  expect(picker.rows[0].label).toBe("Max Router")
+  const fixture = pickerFixture({
+    rows: picker.rows.map((r) => row(r.rowKey, r.label,
+      { checked: r.selected })),
+    triggerLabel: "fixture-text-a"
+  })
+  const models = await discover(fixture)
+  expect(models.size).toBe(picker.rows.length)
+  expect([...models.values()].find((m) => m.name === "Max Router").kind)
+    .toBe("router")
+  // The shared label is a different identity in Text and Code scope.
+  const textShared = [...models.values()]
+    .find((m) => m.name === "fixture-shared")
+  const codeSim = createArenaSimulator({ section: "code" })
+  codeSim.openPicker()
+  const codeFixture = pickerFixture({
+    rows: codeSim.pickerObservation().rows.map((r) => row(r.rowKey, r.label,
+      { checked: r.selected })),
+    triggerLabel: "fixture-code-a"
+  })
+  const codeModels = await discover(codeFixture, CODE)
+  const codeShared = [...codeModels.values()]
+    .find((m) => m.name === "fixture-shared")
+  expect(textShared.id).not.toBe(codeShared.id)
+})
+
+test("simulator picker search/filter/virtualization agree across grade and identity", async () => {
+  const sim = createArenaSimulator()
+  sim.openPicker({ windowSize: 4 })
+  expect(sim.grade().grade).toBe("unproven")
+  const collected = await collectArenaPicker(sim.driver,
+    sim.pickerObservation())
+  expect(collected.rows).toHaveLength(12)
+  expect(resolveArenaPickerIdentity("text", collected, {
+    selectedLabel: sim.selectedLabel, accountState: "signed-in",
+    accountFingerprint: sim.switcherObservation().accountFingerprint
+  }).label).toBe("fixture-text-a")
+  // A search-narrowed or wrong-filter read proves no identity, and
+  // the grade says the same thing in the same words.
+  sim.setPickerSearch("fixture-text")
+  expect(() => resolveArenaPickerIdentity("text", sim.pickerObservation(), {
+    accountState: "signed-in",
+    accountFingerprint: sim.switcherObservation().accountFingerprint
+  })).toThrow("narrows the catalogue")
+  expect(sim.grade().blockers.join("\n")).toContain("narrows the catalogue")
+  sim.setPickerSearch(null)
+  sim.setPickerFilter("Image")
+  expect(sim.grade().grade).toBe("unproven")
+  expect(sim.grade().blockers.join("\n")).toContain("does not prove Text scope")
+  expect(sim.grade().liveEvidence).toBe(false)
 })

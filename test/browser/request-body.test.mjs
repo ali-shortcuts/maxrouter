@@ -89,3 +89,34 @@ test("provider errors carry precise next-step guidance per code", async () => {
     await hooks.dispose()
   }
 })
+
+test("launch/profile failures carry plain next-step guidance and leak no raw detail", async () => {
+  const cases = [
+    ["BROWSER_LAUNCH_FAILED", [
+      "install Google Chrome", '"channel": "msedge"',
+      "close any other MaxRouter browser window", "doctor"]],
+    ["BROWSER_PROFILE_UNAVAILABLE", [
+      "close any other MaxRouter browser window", "profile",
+      "read and write"]]
+  ]
+  const original = BrowserRuntime.prototype.chatTurn
+  const hooks = await defineBrowserProvider("duckai")({})
+  try {
+    const loader = await hooks.auth.loader(async () => ({ type: "oauth", access: newProfileId(), refresh: "browser:duckai" }))
+    for (const [code, phrases] of cases) {
+      BrowserRuntime.prototype.chatTurn = async () => {
+        throw new Error(`${code}: /private/path secret`)
+      }
+      const response = await loader.fetch(url, { method: "POST", body: JSON.stringify({ model: "current", messages: [{ role: "user", content: "hi" }] }) })
+      const payload = await response.json()
+      expect(payload.error.code).toBe(code)
+      for (const phrase of phrases)
+        expect(payload.error.message.toLowerCase()).toContain(phrase.toLowerCase())
+      expect(payload.error.message).not.toContain("/private/path")
+      expect(payload.error.message).not.toContain("secret")
+    }
+  } finally {
+    BrowserRuntime.prototype.chatTurn = original
+    await hooks.dispose()
+  }
+})

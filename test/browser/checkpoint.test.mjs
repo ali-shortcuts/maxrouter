@@ -453,3 +453,20 @@ test("prune never deletes expired uncertain evidence", async () => {
   const loaded = await store.load("duckai", created.checkpointId, { allowExpired: true })
   expect(loaded.phase).toBe("dispatched-uncertain")
 })
+
+test("recordBoundary never clears reconciliation evidence without an observed outcome", async () => {
+  const { store } = await tempStore()
+  const created = await store.create(baseInput())
+  await store.transition("duckai", created.checkpointId, "dispatch-pending")
+  // Crash/restart shape: no caller observed the outcome, so the
+  // boundary must not erase the dispatch proof.
+  await expect(store.recordBoundary("duckai", created.checkpointId,
+    { messageKeys: [] })).rejects.toThrow("BROWSER_CHECKPOINT_CONFLICT")
+  expect((await store.load("duckai", created.checkpointId)).phase)
+    .toBe("dispatch-pending")
+  // The in-process landed-answer path asserts the observation.
+  const boundary = await store.recordBoundary("duckai",
+    created.checkpointId, { messageKeys: [], outcomeObserved: true })
+  expect(boundary.phase).toBe("ready")
+  expect(boundary.stall).toBeNull()
+})

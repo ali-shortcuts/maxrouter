@@ -9,7 +9,7 @@
 //   continuations and uncertain reconciliation in the history the
 //   host actually presents keep working.
 import { test as bunTest, expect } from "bun:test"
-const test = (name, fn) => bunTest(name, fn, 25_000)
+const test = (name, fn, opts) => typeof fn === "object" ? bunTest(name, opts, fn.timeout ?? 25_000) : bunTest(name, fn, 25_000)
 import { mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"

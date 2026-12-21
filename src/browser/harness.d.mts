@@ -6,10 +6,29 @@ export type HarnessMessage =
   | { role: "assistant"; content: string | null; tool_calls?: HarnessToolCall[] }
   | { role: "tool"; content: string; tool_call_id: string; name?: string; is_error?: boolean }
 export interface HarnessIdentity { site: SiteId; agent: string; conversationId: string }
+/**
+ * Multi-account selector (docs/ACCOUNTS.md): the stable account ID
+ * from the accounts list; omit to select the site's active account.
+ * Only meaningful when the harness was constructed with an
+ * accountRegistry; model IDs are then account-scoped ui3- ids.
+ */
+export type HarnessAccountSelector = string;
+export interface HarnessAccount {
+  accountId: string; label: string; slot: number; active: boolean;
+}
+export interface HarnessAccountEntry extends HarnessAccount {
+  enabled: boolean;
+  state: "connected" | "not-connected" | "needs-sign-in" | "disabled" | "unknown";
+  providerRoute: string; legacyRoute: string | null;
+  displayName: string; mcpAccount: string | null;
+  readiness: HarnessReadiness & { account: Record<string, unknown> };
+  lastDiscoveryError: HarnessDiscoveryError | null;
+}
 export type HarnessToolChoice = "auto" | "none" | "required"
   | { type: "function"; function: { name: string } }
   | { type: "function"; name: string };
 export interface HarnessChat extends HarnessIdentity {
+  account?: HarnessAccountSelector;
   model: string; messages: HarnessMessage[]; tools?: HarnessTool[];
   toolChoice?: HarnessToolChoice;
   /** Accepted for host compatibility; calls are always sequential, one per turn. */
@@ -27,6 +46,19 @@ export interface HarnessArenaRouting {
   code: string | null; targetSection: string | null;
   dispatchAllowed: boolean; substitution: string;
   announcement: string | null;
+  sectionSwitch?: {
+    state: string; from: string | null; to: string | null;
+    announced: boolean; fixture: boolean;
+  };
+}
+/** Verified scoped catalogue identity (recomputed from the row scope;
+ * absent when the row proves none). Arena tool claims require a
+ * named Chat+Text/Code identity; other sections/router labels are
+ * capped below L4 with no owner opt-in. */
+export interface HarnessCatalogueIdentity {
+  site: SiteId; mode: string | null; modality: string | null;
+  provider: string | null; kind: "named" | "router";
+  accountId?: string;
 }
 /**
  * The one tool bridge offered: sequential text markers, host executes.
@@ -65,6 +97,7 @@ export interface HarnessDiscoveryError {
 }
 export interface HarnessResult {
   text: string; conversationId: string; cached: boolean;
+  account?: HarnessAccount;
   toolCall?: HarnessToolCall;
   arenaRouting?: HarnessArenaRouting;
   toolBridge: HarnessToolBridge; capabilities: HarnessCapabilities;
@@ -81,6 +114,7 @@ export interface HarnessModelIdentity {
   mode?: string; modality?: string; provider?: string | null;
 }
 export interface HarnessModelTestInput extends HarnessModelIdentity {
+  account?: HarnessAccountSelector;
   /** Highest tier to prove (default 1, dispatch-free). */
   upTo?: number;
   /** Run one tier instead; cannot skip ahead of the proven claim. */
@@ -93,6 +127,7 @@ export interface HarnessModelTestTierResult {
 }
 export interface HarnessModelTestResult {
   site: SiteId;
+  account?: HarnessAccount;
   key: { site: SiteId; mode: string; modality: string;
     provider: string | null; model: string; auth: "guest" | "signed-in" };
   keyId: string;
@@ -145,9 +180,9 @@ export interface HarnessReadiness {
   tier: { level: number; id: string; label: string; display: string;
     expiresAt: number | null };
   toolCall: { advertised: boolean; reason: string; detail: string };
-  map: { state: "ready" | "picker-missing" | "missing" | "invalid" | "unknown";
+  map: { state: "ready" | "picker-missing" | "missing" | "invalid" | "unknown" | "candidate";
     chatReady: boolean; pickerReady: boolean; missing: string[];
-    error: string | null };
+    error: string | null; candidateDriver?: string };
   nextAction: { id: string; summary: string; command?: string;
     steps: string[];
     configExample?: { sites: Record<string, { toolOptIns: Array<{
@@ -155,8 +190,10 @@ export interface HarnessReadiness {
       issuedAt: number; expiresAt: number }> }> } };
 }
 export interface HarnessStatus {
-  site: SiteId; connectionConfigured: true; attributed: boolean;
-  mappingReady: boolean; configError?: string; liveChatVerified: false;
+  site: SiteId; connectionConfigured: boolean; attributed: boolean;
+  account?: HarnessAccount;
+  accounts?: HarnessAccountEntry[];
+  mappingReady: boolean; candidateDriver: string | null; configError?: string; liveChatVerified: false;
   readiness: HarnessReadiness;
   capabilities: HarnessCapabilities; tested: HarnessTested;
   toolBridge: HarnessToolBridge;
@@ -170,13 +207,16 @@ export interface HarnessStatus {
     byPhase: Record<string, number> };
 }
 export interface HarnessStatusInput {
-  site: SiteId; conversationId?: string; agent?: string;
+  site: SiteId; account?: HarnessAccountSelector;
+  conversationId?: string; agent?: string;
   model?: string; auth?: "guest" | "signed-in";
   mode?: string; modality?: string; provider?: string | null;
 }
 export interface HarnessSite {
   id: SiteId; name: string; connectionConfigured: boolean;
-  mappingReady: boolean; configError?: string; liveChatVerified: false;
+  /** Present in account-registry mode: every account of this site. */
+  accounts?: HarnessAccountEntry[];
+  mappingReady: boolean; candidateDriver: string | null; configError?: string; liveChatVerified: false;
   /** Per-site readiness; no exact model identity, so no tier claim. */
   readiness: HarnessReadiness;
   capabilities: HarnessCapabilities;
@@ -187,6 +227,40 @@ export function legacyConnectionsFile(): string | null;
 export function readHarnessConnections(file?: string): Readonly<HarnessConnections>;
 export interface ConnectionSaveResult { cleanupPending: boolean }
 export function rememberConnection(site: SiteId, profile: string, file?: string): Promise<ConnectionSaveResult>;
+export function forgetConnection(site: SiteId, profile: string, file?: string): Promise<ConnectionSaveResult>;
+/** One managed account view (never a profile reference/path). */
+export interface HarnessManagedAccount {
+  accountId: string; label: string; slot: number;
+  enabled: boolean; active: boolean;
+  state: "connected" | "not-connected" | "disabled";
+  providerRoute: string; displayName: string;
+}
+export interface HarnessAccountsInput {
+  action: "list" | "add" | "rename" | "enable" | "disable"
+    | "set-active" | "remove" | "connect";
+  site?: SiteId;
+  /** Stable account ID (never a label, slot, email or profile). */
+  account?: string;
+  label?: string; enabled?: boolean;
+  /** Required true for remove. */
+  confirm?: boolean;
+  /** Required for remove: keep or delete the isolated profile. */
+  profileDisposition?: "retain" | "delete";
+  method?: "browser" | "google" | "cookies" | "cookie-paste";
+}
+export interface HarnessAccountsResult {
+  action: HarnessAccountsInput["action"];
+  sites?: Array<{ siteId: SiteId; siteLabel: string;
+    accounts: HarnessManagedAccount[] }>;
+  account?: HarnessManagedAccount;
+  removed?: HarnessManagedAccount;
+  profileDisposition?: "retain" | "delete";
+  profileDeleted?: boolean; profileRetained?: boolean;
+  profileDeletionFailed?: boolean; connectionForgotten?: boolean;
+  /** connect: interactive next step; nothing was launched. */
+  interactive?: boolean; method?: string;
+  cliCommand?: string; hostNextStep?: string; nextStep?: string;
+}
 export class BrowserHarness {
   constructor(options?: {
     connections?: HarnessConnections;
@@ -203,15 +277,38 @@ export class BrowserHarness {
       load: (site: SiteId, checkpointId: string,
         options?: { allowExpired?: boolean }) => Promise<unknown>;
     };
+    /**
+     * Parsed multi-account registry (src/browser/accounts.mjs).
+     * When supplied, calls resolve `account` explicitly (omitted =
+     * active), route to that account's isolated profile, and
+     * advertise/select only ui3 model ids. Without it the legacy
+     * single-connection behaviour is unchanged.
+     */
+    accountRegistry?: unknown;
+    accountLeases?: {
+      acquire: (site: SiteId, accountId: string) => { release: () => void };
+      isInUse: (site: SiteId, accountId: string) => boolean;
+    };
+    /** Connection-state seam; default: legacy connection or profile dir exists. */
+    accountConnected?: (site: SiteId, account: HarnessAccount & {
+      id: string; enabled: boolean; isActive: boolean;
+    }) => boolean;
+    /** Durable registry store enabling accounts() management. */
+    accountStore?: unknown;
   });
   listSites(): HarnessSite[];
-  lastDiscoveryError(site: SiteId): HarnessDiscoveryError | null;
-  models(input: { site: SiteId; auth?: "guest" | "signed-in";
+  lastDiscoveryError(site: SiteId, account?: HarnessAccountSelector | null): HarnessDiscoveryError | null;
+  models(input: { site: SiteId; account?: HarnessAccountSelector;
+    auth?: "guest" | "signed-in";
     mode?: string; modality?: string; provider?: string | null },
     signal?: AbortSignal): Promise<{
       site: SiteId;
+      account?: HarnessAccount;
       models: Array<{ id: string; name: string; tested: HarnessTested;
+        identity?: HarnessCatalogueIdentity;
         modelTestFlags: HarnessTested; legacyId?: string;
+        /** ui2 base of a ui3 id; migration/diagnostic only. */
+        baseModelId?: string;
         /** Live config owner tool opt-in for this exact identity
          *  (risk acceptance, labelled untested; never row-supplied,
          *  never over L4 proof or a recorded marker failure). */
@@ -226,6 +323,21 @@ export class BrowserHarness {
     signal?: AbortSignal): Promise<HarnessModelTestResult>;
   exportModelTestClaims(): unknown[];
   status(input: HarnessStatusInput, signal?: AbortSignal): Promise<HarnessStatus>;
-  closeConversation(input: HarnessIdentity, signal?: AbortSignal): Promise<{ closed: boolean; message: string }>;
+  closeConversation(input: HarnessIdentity & { account?: HarnessAccountSelector },
+    signal?: AbortSignal): Promise<{ closed: boolean; message: string; account?: HarnessAccount }>;
+  /** Account management (maxrouter_accounts); strict per-action fields. */
+  accounts(input: HarnessAccountsInput,
+    signal?: AbortSignal): Promise<HarnessAccountsResult>;
   dispose(): Promise<void>;
 }
+/**
+ * Production harness with the multi-account registry wired in
+ * (legacy connections migrate to Account 1 in place; omitted account
+ * = active; ui3 model ids). Shared by MCP and the DSH adapter.
+ */
+export function createAccountBrowserHarness(options?: {
+  connections?: HarnessConnections;
+  runtimeFactory?: (site: SiteId) => unknown;
+  modelTestClaims?: unknown[];
+  accountRegistryStore?: unknown;
+}): Promise<BrowserHarness>;

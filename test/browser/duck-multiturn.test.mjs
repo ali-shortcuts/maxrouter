@@ -3,7 +3,9 @@
 // unverified live (one turn observed); both shapes are fixture-proven
 // here and the "moves" shape must fail precisely, never as a bare
 // timeout and never by accepting changed text. Synthetic DOM only.
-import { test, expect } from "bun:test"
+import { test as bunTest, expect } from "bun:test"
+// Completion stability windows (burst-pause proof) exceed bun's 5 s default.
+const test = (name, fn, opts) => typeof fn === "object" ? bunTest(name, opts, fn.timeout ?? 25_000) : bunTest(name, fn, 25_000)
 import { createHash } from "node:crypto"
 import { sendChat } from "../../src/browser/ui.mjs"
 import { siteById, selectorMap } from "../../src/browser/sites.mjs"

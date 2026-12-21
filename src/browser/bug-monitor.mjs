@@ -1,0 +1,1414 @@
+import { link, lstat, mkdir, open, rename, unlink } from "node:fs/promises"
+import { constants as fsConstants } from "node:fs"
+import { createHash, randomUUID } from "node:crypto"
+import { dirname, join } from "node:path"
+import { profileRoot } from "./profiles.mjs"
+import { validFingerprint } from "./hardening.mjs"
+import { sanitizedStateCounts } from "./diagnostics.mjs"
+import { localFileTrustIssues, trustIssueRefuses } from "./local-text.mjs"
+import { buildInfo } from "../core/version.mjs"
+import { NETWORK_FAILURE_CODES } from "./network-errors.mjs"
+
+const NETWORK_CODES = new Set(NETWORK_FAILURE_CODES)
+
+// MaxRouter bug monitor: the OMNIX-style flight recorder for the
+// browser bridge. One bounded JSONL file records connect, discovery,
+// chat, tool-loop and Arena-section outcomes with enough structure to
+// locate the failing stage, plus a derived summary JSON for doctor /
+// export. It is an allowlist serializer, never a redactor over free
+// text: prompt/reply content, credentials, cookies, tokens, profile
+// IDs, conversation IDs, URLs and error messages have no field to
+// land in. Model identity is the canonical scoped ID (or a short hash
+// of a safe label), page state is the structural fingerprint/counts
+// only, and retry safety is explicit so an uncertain submitted turn
+// is never described as resendable.
+export const BUG_MONITOR_SCHEMA_VERSION = 1
+export const BUG_MONITOR_MAX_ENTRIES = 300
+export const BUG_MONITOR_MAX_BYTES = 262_144
+const MAX_LINE_BYTES = 8_192
+const SITES = new Set(["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek", "unknown"])
+const OPERATIONS = new Set(["connect", "discovery", "chat", "tool-loop", "arena-section", "runtime", "doctor", "test"])
+const OUTCOMES = new Set(["started", "succeeded", "failed", "blocked", "cancelled", "uncertain"])
+const HOST_KINDS = new Set(["magpie", "opencode", "deepseek-harness", "cli", "test", "unknown"])
+const SECTIONS = new Set(["text", "code", "side-by-side", "search", "auto", "agent", "maxrouter-label", "image", "video"])
+const RETRY_SAFETY = new Set(["safe", "manual", "unsafe", "unknown", "not-applicable"])
+const PAGE_COUNT_KEYS = ["composer", "send", "newChat", "modelTrigger", "modelOptions", "modelSelect", "assistant", "turn", "busy", "done", "error", "responseHeading", "messageActions", "stop", "termsDialog", "followUp", "dialog", "toast"]
+const COUNT_KEYS = ["models", "tools", "dispatchCount", "repairCount", "answerCount", "messageCount", "attempts", "ans", "busyCount", "err", "expected", "heading", "actions", "ansTextLen", "chatRequests", "chatPosts", "chatRefusals", "chatFailed", "sends", "guardRepairs", "markerRepairs", "ackRepairs", "answersBefore", "answersObserved", "expectedAnswers", "modelOptions", "termsDialog", "followUp", "stopCount",
+  // Arena inspector capture counts (structure only, never labels/ids).
+  "menus", "modeOptions", "modalityOptions", "modelPickers",
+  "triggers", "filters", "composerControls", "sendControls", "stopControls",
+  "newChatControls", "answerActions", "generatingMarkers", "termsDialogs",
+  "selectedModels", "captures"]
+const STAGE = /^[a-z][a-z0-9-]{0,63}$/
+const CODE = /^[A-Z][A-Z0-9_]{2,63}$/
+// Error names are an allowlist, not a shape: an arbitrary
+// alphanumeric name (a person, project or workspace concatenated
+// into a custom error class) has no field to leak through in a
+// support export. Standard JS/DOM/Playwright names plus the two
+// internal names callers actually raise survive; the rest is Error.
+const ERROR_NAMES = new Set(["Error", "EvalError", "RangeError",
+  "ReferenceError", "SyntaxError", "TypeError", "URIError",
+  "AggregateError", "AbortError", "TimeoutError", "DOMException",
+  "NotAllowedError", "NotFoundError", "InvalidStateError",
+  "SecurityError", "NetworkError", "AccountError", "LayoutError",
+  // Exact site-raised challenge error name (T3 hCaptcha render
+  // timeout); a closed enum entry, never free text.
+  "HcaptchaRenderTimeoutError"])
+// Mode/modality are taxonomy values, not free text: only the known
+// surfaces survive, canonicalized. Provider/model label stay
+// picker names by design (safeBugModelLabel/safeToken bounds).
+const MODEL_MODES = new Map([["chat", "Chat"], ["agent", "Agent"],
+  ["side by side", "Side-by-Side"], ["search", "Search"],
+  // Legacy callers recorded the Arena section as "mode" (Web Search
+  // etc.); keep those exact taxonomy values instead of dropping.
+  ["web search", "Web Search"], ["text", "Text"], ["code", "Code"],
+  ["image", "Image"], ["video", "Video"], ["auto", "Auto"],
+  ["fast", "Fast"], ["reasoning", "Reasoning"], ["thinking", "Thinking"]])
+const MODEL_MODALITIES = new Map([["text", "Text"], ["code", "Code"],
+  ["web search", "Web Search"], ["search", "Search"],
+  ["image", "Image"], ["video", "Video"], ["auto", "Auto"],
+  ["side by side", "Side-by-Side"]])
+const taxonomyValue = (value, allowed) => typeof value === "string"
+  && value.length <= 32
+  ? allowed.get(value.trim().toLowerCase().replace(/[-_]+/g, " ")
+      .replace(/\s+/g, " ")) ?? null : null
+const VERSION = /^\d+\.\d+$/
+const RUNTIME_VERSION = /^\d+(?:\.\d+){0,3}(?:[-+][A-Za-z0-9.-]{1,24})?$/
+const MODEL_ID = /^ui[23]-[0-9a-f]{32}$|^ui-[0-9a-f]{16,64}$/
+const SECRETISH = /(?:bearer|cookie|token|password|passwd|secret|api[-_ ]?key|authorization|credential|session|prompt|reply|https?:|www\.|@|\bsk-[A-Za-z0-9]|\bghp_[A-Za-z0-9]|\bgithub_pat_|\bglpat-|\bAIza[0-9A-Za-z_-]{10,}|\bxai-[A-Za-z0-9]{8,}|\bhf_[A-Za-z0-9]{8,}|\b(?:AKIA|ASIA)[A-Z0-9]{12,}|\bxox[baprs]-|\beyJ[A-Za-z0-9_-]{8,})/i
+const plain = (value) => value !== null && typeof value === "object" && !Array.isArray(value)
+const boundedInt = (value, max) => Number.isFinite(value)
+  ? Math.min(max, Math.max(0, Math.round(value))) : null
+
+function safeToken(value, max = 64) {
+  if (typeof value !== "string" || value.length > 256) return null
+  const trimmed = value.trim().replace(/\s+/g, " ")
+  if (!trimmed || trimmed.length > max || SECRETISH.test(trimmed)) return null
+  if (!/^[\p{L}\p{N}][\p{L}\p{N} ._+\-/()]*$/u.test(trimmed)) return null
+  // Long opaque strings are identifiers/secrets, not labels. The
+  // strict label rules apply to EVERY free-text field (model label,
+  // provider, mode, modality, button labels): a phone/card digit
+  // run, a domain/path shape, a JWT shape, a long hex run or a long
+  // mixed alphanumeric run is never a UI label, whichever field a
+  // caller (or a planted line) tries to ride it in through.
+  if (/^[A-Za-z0-9_-]{40,}$/.test(trimmed)) return null
+  if (/(?<![\p{L}\p{N}_-])\+?\d(?:[ ().-]*\d){6,}(?![\p{L}\p{N}_-])/u.test(trimmed)) return null
+  if (/^[^\s]+\.[a-z]{2,}(?:\/|$)/i.test(trimmed)) return null
+  for (const part of trimmed.split(/[\s/]+/)) {
+    const core = part.replace(/^[^A-Za-z0-9]+/, "").replace(/[^A-Za-z0-9._-]+$/, "")
+    if (/^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/.test(core)) return null
+    const hex = core.replaceAll("-", "")
+    if (hex.length >= 24 && /^[0-9a-fA-F]+$/.test(hex)) return null
+    if (core.length >= 20 && /^[A-Za-z0-9_]+$/.test(core)
+      && /[A-Za-z]/.test(core) && /[0-9]/.test(core)) return null
+  }
+  return trimmed
+}
+function enumValue(value, allowed, fallback = null) {
+  return typeof value === "string" && allowed.has(value) ? value : fallback
+}
+function timestampOf(value) {
+  const time = typeof value === "string" ? Date.parse(value) : NaN
+  return Number.isNaN(time) ? new Date().toISOString() : new Date(time).toISOString()
+}
+function versionOf(value) {
+  if (typeof value === "string" && VERSION.test(value)) return value
+  const current = buildInfo().version
+  return VERSION.test(current) ? current : "0.0"
+}
+function hostOf(value) {
+  const source = plain(value) ? value : {}
+  const info = buildInfo()
+  const envKind = process.env.MAXROUTER_HOST_KIND
+  return {
+    kind: enumValue(source.kind, HOST_KINDS, enumValue(envKind, HOST_KINDS, "unknown")),
+    runtime: ["node", "bun"].includes(source.runtime) ? source.runtime : info.runtime,
+    runtimeVersion: typeof source.runtimeVersion === "string" && RUNTIME_VERSION.test(source.runtimeVersion)
+      ? source.runtimeVersion : (RUNTIME_VERSION.test(info.runtimeVersion) ? info.runtimeVersion : null),
+    platform: ["linux", "darwin", "win32", "freebsd", "openbsd", "aix", "sunos", "android"].includes(source.platform)
+      ? source.platform : process.platform,
+    arch: ["x64", "arm64", "arm", "ia32", "ppc64", "s390x", "riscv64", "loong64"].includes(source.arch)
+      ? source.arch : process.arch
+  }
+}
+function modelOf(value) {
+  const source = plain(value) ? value : {}
+  const id = typeof source.id === "string" && MODEL_ID.test(source.id) && !SECRETISH.test(source.id)
+    ? source.id : null
+  const label = safeBugModelLabel(source.label)
+  const identityText = id || label
+  return {
+    id,
+    key: identityText
+      ? createHash("sha256").update(identityText).digest("hex").slice(0, 16) : null,
+    label,
+    auth: ["guest", "signed-in", "unknown"].includes(source.auth) ? source.auth : null,
+    mode: taxonomyValue(source.mode, MODEL_MODES),
+    modality: taxonomyValue(source.modality, MODEL_MODALITIES),
+    provider: safeToken(source.provider, 64),
+    section: enumValue(source.section, SECTIONS)
+  }
+}
+export function httpStatusOfCode(code) {
+  if (typeof code !== "string") return null
+  const match = code.match(/HTTP_(\d{3})(?:_|$)/)
+  if (match) {
+    const status = Number(match[1])
+    return status >= 100 && status <= 599 ? status : null
+  }
+  if (/(?:ACCESS_DENIED|HTTP_403)/.test(code)) return 403
+  if (/(?:RATE_LIMITED|HTTP_429)/.test(code)) return 429
+  if (/^BROWSER_LOGIN_REQUIRED$/.test(code)) return 401
+  return null
+}
+export function classifyBugError(error) {
+  if (!error) return null
+  const source = plain(error) || error instanceof Error ? error : {}
+  const codeAllowed = (value) => typeof value === "string" && CODE.test(value)
+    && /^(?:BROWSER|ARENA|INVALID|MODEL|COOKIE|ONE|MAXROUTER|MULTIVERSE)_/.test(value)
+  let code = codeAllowed(source.code) ? source.code : null
+  if (!code && typeof source.message === "string") {
+    const head = source.message.split(":", 1)[0].trim()
+    if (codeAllowed(head)) code = head
+  }
+  const name = ERROR_NAMES.has(source.name) ? source.name : "Error"
+  if (!code && (name === "AbortError" || name === "TimeoutError")) code = "BROWSER_CANCELLED"
+  code ??= "BROWSER_OPERATION_FAILED"
+  // Exact diagnosis, one taxonomy for all eight sites: quota, Terms,
+  // challenge, HTTP status and guard refusals are named precisely
+  // instead of collapsing into runtime/arena-section/tool. Order is
+  // load-bearing (ARENA_STOP_HTTP_403 is access-denied, not a section
+  // failure; a quota gate outranks the login code it rides with).
+  const http = httpStatusOfCode(code)
+  let errorClass = "runtime", retrySafety = "unknown"
+  if (source.guestQuotaGate === true || source.quotaGate === "guest"
+    || source.class === "quota-login" || /QUOTA/.test(code)) {
+    errorClass = "quota-login"; retrySafety = "manual"
+  } else if (source.quotaGate === "limit") {
+    // Gemma signed-in limit kind rides guestQuotaGate=false; the
+    // false must not hide the quota diagnosis as a generic site error.
+    errorClass = "rate-limit"; retrySafety = "manual"
+  } else if (/TERMS/.test(code) && code !== "ARENA_TERMS_HUMAN_CHOICE_REQUIRED") {
+    errorClass = "terms-required"; retrySafety = "manual"
+  } else if (code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_AMBIGUOUS_RESPONSE"
+    || (/_UNCERTAIN(?:_|$)/.test(code) && /TURN|SWITCH/.test(code))) {
+    errorClass = "uncertain"; retrySafety = "unsafe"
+  } else if (/CAPTCHA|CHALLENGE/.test(code)
+    || code === "ARENA_TERMS_HUMAN_CHOICE_REQUIRED"
+    || source.challengeWaiting === true) {
+    errorClass = "human-required"; retrySafety = "manual"
+  } else if (code.startsWith("COOKIE_")) {
+    // Includes COOKIE_IMPORT_GOOGLE_NOT_ALLOWED: a cookie refusal,
+    // never a Google-availability claim.
+    errorClass = "cookie-import"; retrySafety = "manual"
+  } else if (code.includes("GOOGLE_NOT_AVAILABLE")) {
+    errorClass = "google-not-available"; retrySafety = "manual"
+  } else if (code === "BROWSER_RATE_LIMITED" || code === "ARENA_RATE_LIMITED") {
+    errorClass = "rate-limit"; retrySafety = "manual"
+  } else if (code === "BROWSER_SITE_ERROR"
+    && (source.diagnosis === "site-http-refusal"
+      || (Number.isInteger(source.httpStatus)
+        && source.httpStatus >= 400 && source.httpStatus <= 599))) {
+    // Precise terminal chat-POST refusal proven by sendChat (Duck
+    // 418 shape): site-refused, not a generic site error. 403/429
+    // keep their more precise classes.
+    errorClass = source.httpStatus === 403 ? "access-denied"
+      : source.httpStatus === 429 ? "rate-limit" : "site-refused"
+    retrySafety = "manual"
+  } else if (http === 401 || /LOGIN_REQUIRED|SESSION_EXPIRED|ORIGIN_REQUIRED/.test(code)) {
+    errorClass = "login-required"; retrySafety = "manual"
+  } else if (http === 403 || code === "BROWSER_ACCESS_DENIED" || code === "ARENA_ACCESS_DENIED") {
+    errorClass = "access-denied"; retrySafety = "manual"
+  } else if (http === 429 || /RATE_LIMITED/.test(code)) {
+    errorClass = "rate-limit"; retrySafety = "manual"
+  } else if ((http !== null && http >= 400 && http < 500) || /HTTP_4XX/.test(code)) {
+    errorClass = "site-refused"; retrySafety = "manual"
+  } else if ((http !== null && http >= 500) || /HTTP_5XX|SITE_ERROR|SITE_UNAVAILABLE/.test(code)) {
+    errorClass = "site-error"; retrySafety = "unknown"
+  } else if (/PROSE_ACTION_CLAIM|MARKER_DRIFT|AGENT_LOOP|AGENT_GUARD|AGENT_STEP/.test(code)) {
+    errorClass = "guard"; retrySafety = "unknown"
+  } else if (code.startsWith("MODEL_TEST_")) {
+    errorClass = "model-test"; retrySafety = "unknown"
+  } else if (code === "BROWSER_LAYOUT_CHANGED" || code.includes("MAPPING") || code.includes("CATALOGUE")) {
+    errorClass = code === "BROWSER_LAYOUT_CHANGED" ? "layout" : "discovery"; retrySafety = "manual"
+  } else if (code.includes("TOOL")) {
+    errorClass = "tool"; retrySafety = "unknown"
+  } else if (/GOOGLE_NOT_AVAILABLE/.test(code)) {
+    errorClass = "google-not-available"; retrySafety = "manual"
+  } else if (code.startsWith("COOKIE_")) {
+    errorClass = "cookie-import"; retrySafety = "manual"
+  } else if (code.includes("ARENA") || code.includes("SECTION")) {
+    errorClass = "arena-section"; retrySafety = "manual"
+  } else if (/CANCELLED/.test(code)) {
+    errorClass = "cancelled"; retrySafety = "unknown"
+  } else if (NETWORK_CODES.has(code)) {
+    // Precise local-network class (proxy/TLS/DNS/refused/reset/…):
+    // a manual local-network fix, never an automatic retry. Before
+    // the TIMEOUT branch so the network-timeout code stays network.
+    errorClass = "network"; retrySafety = "manual"
+  } else if (/NAVIGATION/.test(code)) {
+    errorClass = "navigation"; retrySafety = "unknown"
+  } else if (code.includes("TIMEOUT") || code.includes("BUSY") || code.includes("CAPACITY")) {
+    errorClass = "transient"; retrySafety = "unknown"
+  } else if (/LAUNCH|PROFILE/.test(code)) {
+    errorClass = "launch"; retrySafety = "manual"
+  } else if (code.startsWith("INVALID_") || code.includes("UNSUPPORTED")) {
+    errorClass = "invalid-request"; retrySafety = "manual"
+  }
+  return { class: errorClass, code, name, retrySafety }
+}
+function pageOf(value, error) {
+  const snapshot = plain(error?.snifferSnapshot) ? error.snifferSnapshot : {}
+  const source = plain(value) ? value : {}
+  const countsSource = plain(source.counts) ? source.counts : snapshot.counts
+  const counts = {}
+  if (plain(countsSource)) for (const key of PAGE_COUNT_KEYS) {
+    const count = boundedInt(countsSource[key], 100_000)
+    if (count !== null && Number.isInteger(countsSource[key])) counts[key] = count
+  }
+  const viewportSource = plain(source.viewport) ? source.viewport : snapshot.viewport
+  const viewport = plain(viewportSource)
+    && Number.isInteger(viewportSource.width) && Number.isInteger(viewportSource.height)
+    && viewportSource.width >= 0 && viewportSource.height >= 0
+    && viewportSource.width <= 100_000 && viewportSource.height <= 100_000
+    ? { width: viewportSource.width, height: viewportSource.height } : null
+  const fingerprint = validFingerprint(source.fingerprint) ? source.fingerprint
+    : validFingerprint(snapshot.fingerprint) ? snapshot.fingerprint : null
+  return {
+    fingerprint,
+    challenge: typeof source.challenge === "boolean" ? source.challenge
+      : typeof snapshot.challenge === "boolean" ? snapshot.challenge
+        : error?.challengeWaiting === true ? true : null,
+    viewport,
+    counts,
+    state: sanitizedStateCounts(source.state ?? error?.snifferState)
+  }
+}
+function countsOf(value) {
+  const source = plain(value) ? value : {}
+  const counts = {}
+  for (const key of COUNT_KEYS) {
+    if (!Number.isInteger(source[key])) continue
+    const count = boundedInt(source[key], 100_000)
+    if (count !== null) counts[key] = count
+  }
+  return counts
+}
+
+// Integrated detail (Duck timeline / Gemma quota+tool-loop / Arena
+// stages): still one canonical file, still allowlist-only. Every
+// field is a closed enum, bounded int, bool, validated fingerprint/
+// hash, or a short secret-rejecting label; free text has no field.
+export const TURN_EVENT_STEPS = Object.freeze([
+  "model-selected", "send-stage-start", "turn-prepare", "composer-filled",
+  "send-resolved", "dispatch", "dispatch-evidence", "dispatch-uncertain",
+  "busy-seen", "busy-detached", "answer-landed", "wait-heartbeat",
+  "challenge-seen", "challenge-cleared", "terms-seen", "terms-cleared",
+  "completion", "stall-timeout",
+  "turn-error", "turn-outcome",
+  // Arena lifecycle stages (arena-lifecycle.mjs): a Terms human-choice
+  // stop is its own phase, never filed as a challenge; follow-up
+  // completion and checkpoint resume are distinct from first-turn
+  // completion and from any resend (which never happens).
+  "terms-gate-seen", "follow-up-ready", "checkpoint-resume"
+])
+export const BUG_STEPS = Object.freeze([
+  "connect-open", "connect-navigation", "connect-clearance",
+  "connect-confirm", "google-path",
+  "cookie-paste", "cookie-import", "inspector-open", "inspector-view",
+  "inspector-capture", "inspector-summary", "chat-routing",
+  "section-switch", "model-discovery", "chat-dispatch", "terms-gate", "unknown"
+])
+export const BUG_SECTIONS = Object.freeze([...SECTIONS])
+export const BUG_OUTCOMES = Object.freeze([
+  "blocked", "fail-closed", "not-reached", "observed", "stopped",
+  "cancelled", "timeout", "succeeded", "failed"
+])
+const DETAIL_OUTCOMES = new Set([...BUG_OUTCOMES,
+  "ok", "error", "uncertain", "dispatched", "busy", "landed", "complete",
+  "refused", "challenge", "site-refused", "login-required",
+  "human-choice-required",
+  "repair-dispatched", "completed", "unknown"])
+const STALL_SHAPES = new Set(["busy-no-answer", "ended-no-answer",
+  "no-generation-no-answer", "answer-landed-busy", "answer-landed-unstable"])
+// Turn diagnosis (Duck live stall 2026-12-20): DOM counts alone could
+// not separate a site HTTP refusal of the chat POST from a 200 stream
+// that never yields a token or from no chat request at all. Closed
+// enum + status/counts only; no URL, query, header or body field.
+const DIAGNOSES = new Set(["site-http-refusal", "stream-no-token",
+  "chat-request-failed", "no-chat-request", "heading-only",
+  "answer-partial", "terms-gate", "quota-login", "challenge",
+  "marker-drift", "fake-completion", "unknown"])
+// Arena signed-in evidence (2026-12-20) exposed monitor gaps: the
+// route actually observed (/text vs the anonymous /text/direct
+// alias), the lifecycle phase, section-switch from/to, and the
+// first-send Terms gate had no field, so a Terms stop or a switch
+// refusal read as a generic failure. Closed enums only: a raw path
+// or query can never land here.
+const ROUTES = new Set(["home", "direct", "text", "text-direct",
+  "side-by-side", "agent", "code", "search", "auto", "image", "video",
+  "chat", "catalogue", "other", "unknown"])
+const PHASES = new Set(["connect", "discovery", "pre-dispatch",
+  "dispatch", "generating", "completion", "tool-loop",
+  "section-switch", "terms-gate", "challenge", "quota-gate",
+  "inspector", "unknown"])
+const TERMS_OUTCOMES = new Set(["seen", "accepted-by-owner",
+  "declined", "blocked", "not-seen", "unknown"])
+// Site gates observed in live evidence, as closed enums only (no
+// page text, email, trial/terms content or challenge payload):
+// AskAI trial/email offer, Infinall Terms + Cloudflare, G4F
+// first-visit dialog, T3 signed-in picker + hCaptcha challenge,
+// Arena Terms/Cloudflare, Gemma guest quota. A gate is always a
+// human stop: never bypassed, automated or resent around.
+const GATES = new Set(["askai-trial", "infinall-terms",
+  "infinall-cloudflare", "g4f-dialog", "t3-picker", "t3-challenge",
+  "arena-terms", "arena-cloudflare", "gemma-quota", "duck-challenge", "deepseek-login",
+  "google-sign-in", "cookie-entry", "mapping", "unknown"])
+const GATE_SIGNALS = new Set(["trial-offer", "email-offer",
+  "terms-dialog", "cloudflare-challenge", "consent-dialog",
+  "language-dialog", "panel-dialog", "picker-trigger",
+  "picker-options", "hcaptcha-render-timeout", "failed-toast",
+  "busy-then-failed", "no-reply", "quota-banner", "unknown"])
+const GATE_OUTCOMES = new Set(["observed", "blocked", "stopped",
+  "cleared-by-owner", "not-reached", "unknown"])
+const GUARD_REASONS = new Set(["prose-action-claim", "marker-drift",
+  "prose-instead-of-call", "multiple-calls", "malformed-envelope",
+  "truncated-envelope", "loop-guidance", "loop-detected",
+  "schema-escalated", "schema-invalid", "guard-error",
+  "tool-definition-missing", "step-budget", "unknown"])
+const DRIFT_KINDS = new Set(["fullwidth-brackets", "smart-brackets",
+  "html-escaped-brackets", "zero-width-inside-marker",
+  "fullwidth-underscore", "lowercase-marker", "hyphenated-marker",
+  "spaced-marker", "padded-marker", "single-brackets",
+  "fenced-envelope", "inline-code-envelope", "missing-close-slash",
+  "prose-around-envelope", "marker-typo", "fullwidth-letters",
+  "fullwidth-slash", "mixed-brackets", "near-marker",
+  "indented-envelope", "dotted-marker", "missing-open-marker",
+  "confusable-marker", "wrong-brackets", "truncated-marker",
+  "swapped-marker", "slash-separated-marker"])
+function guardOf(source, error) {
+  const raw = plain(source.guard) ? source.guard
+    : plain(error?.guardDecision) ? error.guardDecision : null
+  if (!raw) return null
+  const claims = Array.isArray(raw.claims) ? raw.claims : []
+  const languages = [...new Set(claims.map((c) => c?.language)
+    .filter((l) => l === "en" || l === "fa"))]
+  const categories = claims.map((c) => c?.category)
+  const driftKinds = [...new Set(
+    (Array.isArray(raw.drift?.kinds) ? raw.drift.kinds
+      : Array.isArray(raw.driftKinds) ? raw.driftKinds : [])
+      .filter((kind) => DRIFT_KINDS.has(kind)))].slice(0, 8)
+  const guard = {
+    reason: GUARD_REASONS.has(raw.reason) ? raw.reason : null,
+    action: ["accept", "allow", "repair", "stop", "warn"].includes(raw.action)
+      ? raw.action : null,
+    // Fake-completion language/category only; the claim text itself
+    // has no field.
+    language: languages.length > 1 ? "mixed" : languages[0] ?? null,
+    claimCategory: ["completion", "test-result", "action"]
+      .find((category) => categories.includes(category)) ?? null,
+    driftKinds,
+    attempt: intOrNull(raw.attempt, 1000)
+  }
+  for (const key of Object.keys(guard))
+    if (guard[key] === null || (Array.isArray(guard[key]) && !guard[key].length))
+      delete guard[key]
+  return Object.keys(guard).length ? guard : null
+}
+const TURN_MODES = new Set(["fast", "reasoning", "thinking", "other"])
+const TOOL_STAGES = new Set(["host", "tool-result", "final-confirmation",
+  "guard-repair", "marker-repair", "ack-repair", "chunk-part", "chunk-final",
+  "chunk-completion", "probe", "unknown"])
+const AUTH_PATHS = new Set(["browser", "google", "cookies", "cookie-paste", "inspector"])
+// Closed enums for mapping/challenge diagnosis: control names and
+// challenge shapes only, never selector or page text. An invisible
+// token challenge (T3 hCaptcha) has no widget a human can solve, so
+// it must never be recorded or guided as a visible CAPTCHA.
+export const BUG_MISSING_CONTROLS = Object.freeze(["composer", "send", "newChat",
+  "assistant", "turn", "turnAnswer", "busy", "done", "busy or done", "error",
+  "modelSelect", "modelTrigger", "modelOptions", "modelIdAttribute"])
+export const BUG_CHALLENGE_KINDS = Object.freeze([
+  "visible-interactive", "invisible-token", "unknown"])
+const MISSING_CONTROLS = new Set(BUG_MISSING_CONTROLS)
+const CHALLENGE_KINDS = new Set(BUG_CHALLENGE_KINDS)
+// Arena inspector context: route/phase are closed enums (never a
+// URL or free text) and counts are bounded allowlisted integers.
+const ARENA_ROUTES = new Set(["home", "direct", "text", "code", "side",
+  "side-by-side", "agent", "search", "auto", "image", "video", "other"])
+const ARENA_PHASES = new Set(["menu-open", "picker-open", "terms-gate",
+  "generating", "done", "followup-ready", "between-tool-turns",
+  "awaiting-tool-result", "marker-repair", "guard-repair", "ack-repair",
+  "dispatched-uncertain", "unknown"])
+const ARENA_COUNT_KEYS = ["menuCount", "optionCount", "selectedCount",
+  "triggerCount", "mentionCount", "pickerCount", "filterCount",
+  "unknownMenuCount"]
+// Inspector evidence enums: route *templates* (conversation ids are
+// already replaced by the inspector; a raw route never matches) and
+// lifecycle phases. Closed sets only — free text has no field here.
+const ROUTE_TEMPLATES = new Set([
+  "/", "/direct", "/text", "/text/direct", "/side-by-side", "/agent", "/code",
+  "/image/direct", "/video", "/search/direct",
+  "/c/:id", "/chat/:id", "/conversation/:id", "/direct/:id", "/text/:id",
+  "/code/:id", "/side-by-side/:id", "/other"
+])
+const INSPECTOR_PHASES = new Set([
+  "terms-gate", "generating", "menu-open", "completed", "idle", "unknown"
+])
+const WINDOW_STATES = new Set(["not-opened", "open-preserved", "closed", "unknown"])
+const PROFILE_STATES = new Set(["not-created", "preserved", "removed", "unknown"])
+const SEVERITIES = new Set(["info", "warning", "error"])
+const BUTTON_TOKEN = /^[\p{L}\p{N}][\p{L}\p{N} ._+/-]{0,39}$/u
+const boolOrNull = (value) => typeof value === "boolean" ? value : null
+const intOrNull = (value, max) => Number.isInteger(value) && value >= 0 && value <= max ? value : null
+export function safeBugModelLabel(value) {
+  return safeToken(value, 64)
+}
+export function classifyBugCode(code) {
+  if (typeof code !== "string" || !CODE.test(code))
+    return { errorClass: code == null ? "none" : "unknown", httpStatus: null }
+  const http = httpStatusOfCode(code)
+  if (/QUOTA/.test(code)) return { errorClass: "quota-login", httpStatus: http }
+  if (code === "ARENA_TERMS_HUMAN_CHOICE_REQUIRED")
+    return { errorClass: "terms-human-choice", httpStatus: null }
+  if (/TERMS_GATE/.test(code)) return { errorClass: "terms-gate", httpStatus: null }
+  if (/TERMS/.test(code)) return { errorClass: "terms-required", httpStatus: http }
+  if (/(ACCESS_DENIED|HTTP_403)/.test(code)) return { errorClass: "access-denied", httpStatus: 403 }
+  if (/(RATE_LIMITED|HTTP_429)/.test(code)) return { errorClass: "rate-limited", httpStatus: 429 }
+  if (http !== null && http >= 400 && http < 500 && http !== 401)
+    return { errorClass: "site-refused", httpStatus: http }
+  if ((http !== null && http >= 500) || /HTTP_5XX|SITE_ERROR|SITE_UNAVAILABLE/.test(code))
+    return { errorClass: "site-error", httpStatus: http }
+  if (/HTTP_4XX/.test(code)) return { errorClass: "site-refused", httpStatus: null }
+  if (/PROSE_ACTION_CLAIM|MARKER_DRIFT|AGENT_LOOP|AGENT_GUARD|AGENT_STEP/.test(code))
+    return { errorClass: "guard", httpStatus: http }
+  if (code.startsWith("MODEL_TEST_")) return { errorClass: "model-test", httpStatus: http }
+  if (/(LOGIN_REQUIRED|HTTP_401|ARENA_ORIGIN_REQUIRED|SESSION_EXPIRED)/.test(code))
+    return { errorClass: "login-required", httpStatus: /(HTTP_401|^BROWSER_LOGIN_REQUIRED$)/.test(code) ? 401 : null }
+  if (/TERMS_GATE/.test(code)) return { errorClass: "terms-gate", httpStatus: null }
+  if (/(CAPTCHA|CHALLENGE)/.test(code)) return { errorClass: "challenge", httpStatus: null }
+  if (/TERMS.*HUMAN_CHOICE|HUMAN_CHOICE.*TERMS/.test(code))
+    return { errorClass: "terms-human-choice", httpStatus: null }
+  if (/MAPPING_REQUIRED/.test(code)) return { errorClass: "mapping-required", httpStatus: null }
+  if (/^COOKIE_/.test(code)) return { errorClass: "cookie-import", httpStatus: null }
+  if (/GOOGLE_NOT_AVAILABLE/.test(code)) return { errorClass: "google-not-available", httpStatus: null }
+  if (/IDENTITY/.test(code)) return { errorClass: "identity", httpStatus: null }
+  if (/(SECTION|ROUTER|SWITCH|ROUTING)/.test(code)) return { errorClass: "section", httpStatus: null }
+  if (NETWORK_CODES.has(code)) return { errorClass: "network", httpStatus: null }
+  if (/NAVIGATION|SITE_UNAVAILABLE|HTTP_4XX|HTTP_5XX/.test(code)) return { errorClass: "navigation", httpStatus: null }
+  if (/LAYOUT/.test(code)) return { errorClass: "layout", httpStatus: null }
+  if (/(CATALOGUE|MODEL_)/.test(code)) return { errorClass: "catalogue", httpStatus: null }
+  if (/CANCELLED/.test(code)) return { errorClass: "cancelled", httpStatus: null }
+  if (/TIMEOUT/.test(code)) return { errorClass: "timeout", httpStatus: null }
+  if (/(LAUNCH|PROFILE)/.test(code)) return { errorClass: "launch", httpStatus: null }
+  return { errorClass: "unknown", httpStatus: null }
+}
+function detailOf(value, error, errorCode = null, context = {}) {
+  const source = plain(value) ? value : {}
+  const loop = plain(source.toolLoop) ? source.toolLoop : {}
+  const observedSource = plain(source.observed) ? source.observed : null
+  const observed = observedSource ? {
+    composer: boolOrNull(observedSource.composer), send: boolOrNull(observedSource.send),
+    newChat: boolOrNull(observedSource.newChat), picker: boolOrNull(observedSource.picker),
+    modelSelect: boolOrNull(observedSource.modelSelect),
+    assistant: boolOrNull(observedSource.assistant),
+    done: boolOrNull(observedSource.done), error: boolOrNull(observedSource.error)
+  } : null
+  const buttons = []
+  if (Array.isArray(source.buttons)) for (const label of source.buttons) {
+    if (typeof label !== "string") continue
+    const token = label.trim().replace(/\s+/g, " ")
+    const safe = safeToken(token, 40)
+    if (safe && BUTTON_TOKEN.test(safe) && !buttons.includes(safe)) buttons.push(safe)
+    if (buttons.length >= 12) break
+  }
+  const turnKey = typeof source.turnKey === "string" && /^[0-9a-f]{16}$/.test(source.turnKey)
+    ? source.turnKey
+    : typeof source.turn === "string" && /^[0-9a-f-]{36}$/.test(source.turn)
+      ? createHash("sha256").update(source.turn).digest("hex").slice(0, 16) : null
+  const code = typeof source.code === "string" && CODE.test(source.code) ? source.code : null
+  // The real error code outranks a caller-claimed detail code/status:
+  // a rate-limit failure can never be relabelled 403 by its detail.
+  const classified = classifyBugCode(errorCode ?? code)
+  const full = {
+    seq: intOrNull(source.seq, 100_000),
+    turnKey,
+    stepOutcome: DETAIL_OUTCOMES.has(source.stepOutcome) ? source.stepOutcome
+      : DETAIL_OUTCOMES.has(source.outcome) ? source.outcome : null,
+    stallShape: STALL_SHAPES.has(source.stallShape) ? source.stallShape : null,
+    diagnosis: DIAGNOSES.has(source.diagnosis) ? source.diagnosis
+      : DIAGNOSES.has(error?.diagnosis) ? error.diagnosis : null,
+    mode: TURN_MODES.has(source.mode) ? source.mode : null,
+    busy: boolOrNull(source.busy),
+    sawBusy: boolOrNull(source.sawBusy),
+    composerCleared: boolOrNull(source.composerCleared),
+    timeoutMs: intOrNull(source.timeoutMs, 86_400_000),
+    buttons,
+    // Only a true guest gate is recorded: every chat error used to
+    // carry guestQuotaGate=false, which read as a checked-and-clear
+    // claim on sites/turns that never checked Gemma quota at all.
+    guestQuotaGate: source.guestQuotaGate === true || error?.guestQuotaGate === true
+      ? true : null,
+    browserClass: ["chrome", "msedge", "bundled-chromium", "custom-executable"]
+      .includes(source.browserClass) ? source.browserClass : null,
+    effectiveChannel: ["chrome", "msedge", "chromium"]
+      .includes(source.effectiveChannel) ? source.effectiveChannel : null,
+    quotaGate: ["guest", "limit"].includes(source.quotaGate) ? source.quotaGate
+      : ["guest", "limit"].includes(error?.quotaGate) ? error.quotaGate : null,
+    toolLoop: {
+      stage: TOOL_STAGES.has(loop.stage) ? loop.stage : null,
+      outcome: DETAIL_OUTCOMES.has(loop.outcome) ? loop.outcome : null
+    },
+    authPath: AUTH_PATHS.has(source.authPath) ? source.authPath : null,
+    // One route/phase field, union of the monitor, Arena inspector
+    // and lifecycle closed enums (duplicate keys silently dropped
+    // picker-open/menu-open phases in integration).
+    route: ROUTES.has(source.route) || ARENA_ROUTES.has(source.route) ? source.route : null,
+    routeTemplate: ROUTE_TEMPLATES.has(source.routeTemplate) ? source.routeTemplate : null,
+    phase: PHASES.has(source.phase) || ARENA_PHASES.has(source.phase)
+      || INSPECTOR_PHASES.has(source.phase) ? source.phase : null,
+    arenaCounts: (() => {
+      if (!plain(source.arenaCounts) && !plain(source.counts)) return null
+      const counts = {}
+      for (const key of ARENA_COUNT_KEYS) {
+        const value = source.arenaCounts?.[key] ?? source.counts?.[key]
+        if (Number.isInteger(value) && value >= 0 && value <= 100_000)
+          counts[key] = value
+      }
+      return Object.keys(counts).length ? counts : null
+    })(),
+    googleReached: boolOrNull(source.googleReached),
+    windowState: WINDOW_STATES.has(source.windowState) ? source.windowState : null,
+    profileState: PROFILE_STATES.has(source.profileState) ? source.profileState : null,
+    severity: SEVERITIES.has(source.severity) ? source.severity : null,
+    httpStatus: classified.httpStatus
+      ?? (Number.isInteger(error?.httpStatus) && error.httpStatus >= 100 && error.httpStatus <= 599
+        ? error.httpStatus
+        : Number.isInteger(source.httpStatus) && source.httpStatus >= 100 && source.httpStatus <= 599
+          ? source.httpStatus : null),
+    detailRule: typeof source.detailRule === "string" && STAGE.test(source.detailRule)
+      && !SECRETISH.test(source.detailRule) ? source.detailRule : null,
+    observed: observed && Object.values(observed).some((entry) => entry !== null) ? observed : null,
+    missingControls: Array.isArray(source.missingControls)
+      ? [...new Set(source.missingControls.filter((entry) => MISSING_CONTROLS.has(entry)))]
+        .slice(0, BUG_MISSING_CONTROLS.length) : null,
+    challengeKind: CHALLENGE_KINDS.has(source.challengeKind) ? source.challengeKind
+      : CHALLENGE_KINDS.has(error?.challengeKind) ? error.challengeKind : null,
+    breadcrumbs: Array.isArray(source.breadcrumbs)
+      ? source.breadcrumbs.filter((entry) => BUG_STEPS.includes(entry)).slice(-5) : [],
+    dedupe: source.dedupe === true,
+    repeatCount: intOrNull(source.repeatCount, 100_000) || 1,
+    fingerprint: validFingerprint(source.fingerprint) ? source.fingerprint : null,
+    fromSection: enumValue(source.fromSection, SECTIONS),
+    toSection: enumValue(source.toSection, SECTIONS),
+    termsGate: boolOrNull(source.termsGate),
+    termsOutcome: TERMS_OUTCOMES.has(source.termsOutcome) ? source.termsOutcome : null,
+    // DeepSeek has no guest chat: a login-required connect/discovery
+    // stop IS the deepseek-login gate, even when the caller recorded
+    // only the code (connect-confirm/discovery paths). Derived from
+    // closed enums only; an explicit caller gate always wins, and
+    // chat/other sites never gain this gate by derivation.
+    gate: GATES.has(source.gate) ? source.gate
+      : context.site === "deepseek"
+        && ["connect", "discovery"].includes(context.operation)
+        && (errorCode ?? code) === "BROWSER_LOGIN_REQUIRED"
+        ? "deepseek-login" : null,
+    gateSignal: GATE_SIGNALS.has(source.gateSignal) ? source.gateSignal : null,
+    gateOutcome: GATE_OUTCOMES.has(source.gateOutcome) ? source.gateOutcome
+      : context.site === "deepseek"
+        && ["connect", "discovery"].includes(context.operation)
+        && (errorCode ?? code) === "BROWSER_LOGIN_REQUIRED"
+        && !GATES.has(source.gate) ? "blocked" : null,
+    guard: guardOf(source, error)
+  }
+  const detail = {}
+  for (const [key, value] of Object.entries(full)) {
+    if (value === null || (key === "dedupe" && value === false)) continue
+    if (key === "repeatCount" && value === 1) continue
+    if (Array.isArray(value) && value.length === 0) continue
+    if (key === "toolLoop" && !value.stage && !value.outcome) continue
+    detail[key] = value
+  }
+  return detail
+}
+
+export function sanitizeBugEvent(input = {}) {
+  const source = plain(input) ? input : {}
+  const error = source.error ? classifyBugError(source.error) : null
+  const stageCandidate = source.stage ?? source.error?.browserStage
+    ?? source.error?.innerStage ?? source.error?.snifferSnapshot?.stage
+  const retrySource = plain(source.retry) ? source.retry : {}
+  const dispatched = typeof retrySource.dispatched === "boolean" ? retrySource.dispatched
+    : typeof source.error?.dispatchAttempted === "boolean" ? source.error.dispatchAttempted
+      : source.error?.notDispatched === true ? false : null
+  // Outcome coherence: an event carrying an error is never recorded
+  // as started/succeeded, whatever the caller claimed; the class
+  // names blocked vs uncertain vs cancelled precisely.
+  let outcome = enumValue(source.outcome, OUTCOMES, error ? "failed" : "succeeded")
+  if (error && (outcome === "succeeded" || outcome === "started"))
+    outcome = error.class === "cancelled" ? "cancelled"
+      : error.class === "uncertain" ? "uncertain"
+        : ["human-required", "rate-limit", "access-denied", "login-required",
+          "quota-login", "terms-required", "site-refused", "network"].includes(error.class)
+          ? "blocked" : "failed"
+  // Retry safety coherence: a dispatched turn that did not succeed
+  // is never resendable ("manual" included — a human resend would
+  // duplicate it); "safe" requires proof nothing was dispatched and
+  // no manual step (login/mapping/Terms) in the way; a succeeded or
+  // merely-started event has nothing to retry.
+  let safety = enumValue(retrySource.safety, RETRY_SAFETY)
+  if (!safety) safety = error ? error.retrySafety : "not-applicable"
+  if (outcome === "succeeded" || outcome === "started") safety = "not-applicable"
+  else if (outcome === "uncertain" || error?.class === "uncertain") safety = "unsafe"
+  else if (dispatched === true) safety = "unsafe"
+  else if (safety === "safe" && dispatched !== false) safety = "unknown"
+  else if (safety === "safe" && error && error.retrySafety !== "safe")
+    safety = error.retrySafety
+  return {
+    schemaVersion: BUG_MONITOR_SCHEMA_VERSION,
+    timestamp: timestampOf(source.timestamp),
+    version: versionOf(source.version),
+    site: enumValue(source.site, SITES, "unknown"),
+    operation: enumValue(source.operation, OPERATIONS, "runtime"),
+    stage: typeof stageCandidate === "string" && STAGE.test(stageCandidate)
+      && (!SECRETISH.test(stageCandidate)
+        || BUG_STEPS.includes(stageCandidate) || TURN_EVENT_STEPS.includes(stageCandidate))
+      ? stageCandidate : "unknown",
+    outcome,
+    durationMs: boundedInt(source.durationMs, 7 * 24 * 3600_000) ?? 0,
+    host: hostOf(source.host),
+    model: modelOf(source.model),
+    error: error ? { class: error.class, code: error.code, name: error.name } : null,
+    page: pageOf(source.page, source.error),
+    retry: {
+      safety,
+      dispatched,
+      // Hard invariant: MaxRouter never auto-resends a website turn.
+      automaticRetry: false,
+      attempt: Number.isInteger(retrySource.attempt)
+        ? boundedInt(retrySource.attempt, 100) : null
+    },
+    counts: countsOf(source.counts),
+    detail: detailOf(source.detail, source.error, error?.code ?? null,
+      { site: source.site, operation: source.operation })
+  }
+}
+
+export function bugMonitorPaths({ root = profileRoot() } = {}) {
+  const dir = join(root, "diagnostics")
+  return {
+    events: join(dir, "maxrouter-bugs.jsonl"),
+    summary: join(dir, "maxrouter-bugs-summary.json")
+  }
+}
+const unsafe = () => new Error("BROWSER_BUG_MONITOR_UNSAFE: bug monitor directory or file is a symlink, not owned by this user, or world-writable; it was not read or written")
+async function privateDir(path) {
+  await mkdir(path, { recursive: true, mode: 0o700 })
+  const stat = await lstat(path)
+  if (!stat.isDirectory() || stat.isSymbolicLink()
+    || localFileTrustIssues({ dir: stat }).some(trustIssueRefuses)) throw unsafe()
+  if (process.platform !== "win32" && (stat.mode & 0o7777) !== 0o700) {
+    let handle
+    try {
+      handle = await open(path, fsConstants.O_RDONLY
+        | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_DIRECTORY || 0))
+      const opened = await handle.stat()
+      if (!opened.isDirectory()
+        || localFileTrustIssues({ dir: opened }).some(trustIssueRefuses))
+        throw unsafe()
+      await handle.chmod(0o700)
+      const tightened = await handle.stat()
+      if (!tightened.isDirectory() || (tightened.mode & 0o7777) !== 0o700)
+        throw unsafe()
+    } catch (error) {
+      throw error?.message?.startsWith("BROWSER_BUG_MONITOR_UNSAFE")
+        ? error : unsafe()
+    } finally { await handle?.close().catch(() => {}) }
+  }
+}
+async function checkedFile(path, { required = false } = {}) {
+  let stat
+  try { stat = await lstat(path) }
+  catch (error) {
+    if (error?.code === "ENOENT" && !required) return null
+    throw unsafe()
+  }
+  // A hardlink is a symlink by another name: appending through it
+  // would write the linked victim file. Refuse multi-linked files.
+  if (!stat.isFile() || stat.isSymbolicLink()
+    || (process.platform !== "win32" && stat.nlink > 1)
+    || localFileTrustIssues({ file: stat }).some(trustIssueRefuses)) throw unsafe()
+  return stat
+}
+async function atomicWrite(path, text) {
+  const temporary = join(dirname(path), `.${randomUUID()}.tmp`)
+  try {
+    const handle = await open(temporary, "wx", 0o600)
+    try {
+      await handle.writeFile(text)
+    } finally { await handle.close() }
+    await rename(temporary, path)
+  } catch (error) {
+    try { await unlink(temporary) } catch { /* already gone */ }
+    throw error?.message?.startsWith("BROWSER_BUG_MONITOR_UNSAFE") ? error : unsafe()
+  }
+}
+const queues = new Map()
+function serialized(path, operation) {
+  const previous = queues.get(path) || Promise.resolve()
+  const current = previous.catch(() => {}).then(operation)
+  queues.set(path, current)
+  current.then(() => { if (queues.get(path) === current) queues.delete(path) },
+    () => { if (queues.get(path) === current) queues.delete(path) })
+  return current
+}
+// Remove the lock only if it is still the exact file the caller
+// verified. Rename-to-quarantine is atomic (one remover wins), the
+// quarantined inode/token is re-verified before unlink, and a lock
+// that turned out to be someone else's fresh lock is restored with
+// link(), which never overwrites a newer lock. The old
+// lstat-then-unlink(lockPath) could delete a fresh lock created in
+// the gap and let two writers into the critical section.
+async function removeLockIf(dir, lockPath, accept) {
+  const quarantine = join(dir, `.maxrouter-bugs.lock.${randomUUID()}.stale`)
+  try { await rename(lockPath, quarantine) } catch { return false }
+  let verified = false
+  try {
+    const stat = await lstat(quarantine)
+    verified = stat.isFile() && !stat.isSymbolicLink()
+      && await accept(quarantine, stat)
+  } catch { verified = false }
+  if (verified) {
+    try { await unlink(quarantine) } catch { /* already gone */ }
+    return true
+  }
+  try {
+    await link(quarantine, lockPath)
+    await unlink(quarantine)
+  } catch { /* displaced lock left quarantined, never deleted */ }
+  return false
+}
+async function withFileLock(dir, operation) {
+  const lockPath = join(dir, ".maxrouter-bugs.lock")
+  const token = randomUUID()
+  const deadline = Date.now() + 5_000
+  let handle = null
+  for (;;) {
+    try {
+      handle = await open(lockPath, "wx", 0o600)
+      try { await handle.writeFile(`${token}\n${Date.now()}\n`) }
+      catch (error) {
+        await handle.close().catch(() => {})
+        handle = null
+        throw error
+      }
+      break
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw unsafe()
+      let observed = null
+      try {
+        observed = await lstat(lockPath)
+        if (observed.isSymbolicLink() || !observed.isFile()
+          || localFileTrustIssues({ file: observed })
+            .some(trustIssueRefuses)) throw unsafe()
+      } catch (lockError) {
+        if (lockError?.message?.startsWith("BROWSER_BUG_MONITOR_UNSAFE"))
+          throw lockError
+        observed = null
+      }
+      if (observed && Date.now() - observed.mtimeMs > 30_000) {
+        await removeLockIf(dir, lockPath, async (_path, stat) =>
+          stat.dev === observed.dev && stat.ino === observed.ino
+          && Date.now() - stat.mtimeMs > 30_000)
+        continue
+      }
+      if (Date.now() >= deadline) throw unsafe()
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+  }
+  // Heartbeat: a live holder refreshes the lock mtime so the stale
+  // breaker above can never break a lock whose operation merely
+  // ran long (or the machine stalled) past the stale window.
+  const heartbeat = setInterval(() => {
+    const now = new Date()
+    handle?.utimes(now, now).catch(() => {})
+  }, 10_000)
+  heartbeat.unref?.()
+  try { return await operation() }
+  finally {
+    clearInterval(heartbeat)
+    await handle?.close().catch(() => {})
+    await removeLockIf(dir, lockPath, async (path) => {
+      try {
+        return (await readBoundedNoFollow(path, 256))
+          .startsWith(`${token}\n`)
+      } catch { return false }
+    }).catch(() => {})
+  }
+}
+async function readBoundedNoFollow(path, maxBytes) {
+  const handle = await open(path,
+    fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0)).catch(() => { throw unsafe() })
+  try {
+    const stat = await handle.stat()
+    if (!stat.isFile() || stat.size > maxBytes
+      || (process.platform !== "win32" && stat.nlink > 1)
+      || localFileTrustIssues({ file: stat }).some(trustIssueRefuses)) throw unsafe()
+    const buffer = Buffer.alloc(maxBytes + 1)
+    let bytes = 0
+    while (bytes < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, bytes, buffer.length - bytes, bytes)
+      if (!bytesRead) break
+      bytes += bytesRead
+    }
+    if (bytes > maxBytes) throw unsafe()
+    return buffer.toString("utf8", 0, bytes)
+  } finally { await handle.close().catch(() => {}) }
+}
+async function readEvents(paths) {
+  const stat = await checkedFile(paths.events)
+  if (!stat) return { events: [], droppedLines: 0, oversized: false, lineCount: 0 }
+  if (stat.size > BUG_MONITOR_MAX_BYTES)
+    return { events: [], droppedLines: 0, oversized: true, lineCount: 0 }
+  const text = await readBoundedNoFollow(paths.events, BUG_MONITOR_MAX_BYTES)
+  const events = []
+  let droppedLines = 0
+  for (const line of text.split("\n")) {
+    if (!line) continue
+    if (Buffer.byteLength(line) > MAX_LINE_BYTES) { droppedLines++; continue }
+    let parsed
+    try { parsed = JSON.parse(line) } catch { droppedLines++; continue }
+    if (!plain(parsed)) { droppedLines++; continue }
+    const sanitized = sanitizeBugEvent(parsed)
+    // Retain only lines already in exact sanitized form. A planted,
+    // legacy or hand-edited line is dropped, never carried into a
+    // support export — and counted, so doctor/summary can say the
+    // file was corrupt instead of silently reporting zero events.
+    if (JSON.stringify(sanitized) === line) events.push(sanitized)
+    else droppedLines++
+  }
+  return { events: events.slice(-BUG_MONITOR_MAX_ENTRIES),
+    droppedLines, oversized: false, lineCount: events.length + droppedLines }
+}
+function tally(events, pick) {
+  const counts = {}
+  for (const event of events) {
+    const key = pick(event)
+    if (typeof key === "string" && key) counts[key] = (counts[key] || 0) + 1
+  }
+  return Object.fromEntries(Object.entries(counts).sort(([a], [b]) => a.localeCompare(b)))
+}
+function summaryOf(events, paths, integrity = { droppedLines: 0, oversized: false }) {
+  // Summary JSON is a support file: it names the files relative to
+  // the profile root, never an absolute home path (username). The
+  // local CLI/doctor export surface prints the absolute path.
+  const displayPaths = { events: "diagnostics/maxrouter-bugs.jsonl",
+    summary: "diagnostics/maxrouter-bugs-summary.json" }
+  const failures = events.filter((event) => event.outcome !== "succeeded" && event.outcome !== "started")
+  return {
+    schemaVersion: BUG_MONITOR_SCHEMA_VERSION,
+    generatedAt: new Date().toISOString(),
+    version: versionOf(),
+    paths: displayPaths,
+    totals: {
+      events: events.length,
+      failures: failures.length,
+      successes: events.filter((event) => event.outcome === "succeeded").length
+    },
+    firstAt: events[0]?.timestamp ?? null,
+    lastAt: events.at(-1)?.timestamp ?? null,
+    bySite: tally(events, (event) => event.site),
+    byOperation: tally(events, (event) => event.operation),
+    byOutcome: tally(events, (event) => event.outcome),
+    byStage: tally(events, (event) => event.stage),
+    byErrorCode: tally(events, (event) => event.error?.code),
+    byErrorClass: tally(events, (event) => event.error?.class),
+    bySection: tally(events, (event) => event.model?.section),
+    byRoute: tally(events, (event) => event.detail?.route),
+    byRouteTemplate: tally(events, (event) => event.detail?.routeTemplate),
+    byPhase: tally(events, (event) => event.detail?.phase),
+    byToolLoopStage: tally(events, (event) => event.detail?.toolLoop?.stage),
+    byDiagnosis: tally(events, (event) => event.detail?.diagnosis),
+    byRetrySafety: tally(events, (event) => event.retry?.safety),
+    byGuardReason: tally(events, (event) => event.detail?.guard?.reason),
+    byGate: tally(events, (event) => event.detail?.gate),
+    integrity: { droppedLines: integrity.droppedLines ?? 0,
+      oversized: integrity.oversized === true },
+    // Latest diagnosis per site, computed over ALL retained events:
+    // filtering the global latest-10 made a site vanish from doctor
+    // as soon as another site recorded ten newer events.
+    latestBySite: Object.fromEntries(
+      [...SITES].filter((site) => events.some((event) => event.site === site))
+        .map((site) => {
+          const event = events.filter((entry) => entry.site === site).at(-1)
+          return [site, {
+            site, timestamp: event.timestamp, operation: event.operation,
+            stage: event.stage, outcome: event.outcome,
+            stepOutcome: event.detail?.stepOutcome ?? null,
+            errorCode: event.error?.code ?? null,
+            errorClass: event.error?.class ?? null,
+            diagnosis: event.detail?.diagnosis ?? null,
+            httpStatus: event.detail?.httpStatus ?? null,
+            retrySafety: event.retry?.safety ?? null,
+            dispatched: event.retry?.dispatched ?? null,
+            challengeKind: event.detail?.challengeKind ?? null,
+            quotaGate: event.detail?.quotaGate ?? null,
+            guestQuotaGate: event.detail?.guestQuotaGate ?? null,
+            section: event.model?.section ?? null,
+            route: event.detail?.route ?? null,
+            phase: event.detail?.phase ?? null,
+            termsGate: event.detail?.termsGate ?? null,
+            guardReason: event.detail?.guard?.reason ?? null,
+            gate: event.detail?.gate ?? null,
+            gateSignal: event.detail?.gateSignal ?? null,
+            gateOutcome: event.detail?.gateOutcome ?? null
+          }]
+        })),
+    latest: events.slice(-10),
+    latestFailures: failures.slice(-10),
+    privacy: "Allowlisted structure only: no prompt/reply content, credentials, cookies, tokens, profile/conversation IDs, URLs or error messages."
+  }
+}
+export async function bugMonitorSummary({ root } = {}) {
+  const paths = bugMonitorPaths(root ? { root } : {})
+  // Appends already initiated (but not yet awaited) belong before
+  // this read; flushing first keeps call order observable.
+  await flushAppendBatch(paths)
+  // Read-only: doctor must not create profile/diagnostic directories.
+  // An absent directory is an empty monitor; an unsafe one is named
+  // by the caller through the thrown code, never silently trusted.
+  try {
+    const dirStat = await lstat(dirname(paths.events))
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()
+      || localFileTrustIssues({ dir: dirStat }).some(trustIssueRefuses)) throw unsafe()
+  } catch (error) {
+    if (error?.code === "ENOENT") return summaryOf([], paths)
+    throw error?.message?.startsWith("BROWSER_BUG_MONITOR_UNSAFE") ? error : unsafe()
+  }
+  const read = await readEvents(paths)
+  return summaryOf(read.events, paths, read)
+}
+// Concurrent appends to the same monitor are coalesced into one
+// batch: one directory check, one file lock, one read of the prior
+// events, one write and one summary write for the whole burst.
+// Timeline recording fires many events at once; doing the full
+// locked read-modify-write per event made a 325-event burst exceed
+// five seconds (and slowed real chat turns on slower disks).
+// Semantics per event are unchanged: dedupe, amortized rotation,
+// byte bound and the returned summary are applied sequentially in
+// memory, in call order, exactly as one-at-a-time appends would.
+const appendBatches = new Map()
+function flushAppendBatch(paths) {
+  const batch = appendBatches.get(paths.events)
+  if (!batch) return Promise.resolve()
+  appendBatches.delete(paths.events)
+  const items = batch.items
+  return serialized(paths.events, () => appendBatchLocked(paths, items))
+    .then((results) => items.forEach((item, index) => item.resolve(results[index])),
+      (error) => items.forEach((item) => item.reject(error)))
+}
+async function appendBatchLocked(paths, items) {
+  await privateDir(dirname(dirname(paths.events)))
+  await privateDir(dirname(paths.events))
+  return withFileLock(dirname(paths.events), async () => {
+    await checkedFile(paths.events)
+    await checkedFile(paths.summary)
+    const priorRead = await readEvents(paths)
+    const prior = priorRead.events
+    let events = [...prior]
+    let bytes = events.reduce(
+      (total, entry) => total + Buffer.byteLength(JSON.stringify(entry)) + 1, 0)
+    // A plain append of the new lines is only exact when the file on
+    // disk already holds precisely the retained prior events: no
+    // dropped/planted lines, no oversized file, no slice truncation.
+    let plainAppend = !priorRead.oversized && priorRead.droppedLines === 0
+      && priorRead.lineCount === prior.length
+    const appendedLines = []
+    const results = []
+    for (const item of items) {
+      let stored = item.event
+      if (stored.detail.dedupe && stored.detail.fingerprint
+        && events.at(-1)?.detail?.fingerprint === stored.detail.fingerprint
+        && events.at(-1)?.site === stored.site) {
+        const previous = events.at(-1)
+        stored = { ...stored, detail: { ...stored.detail,
+          repeatCount: Math.min(100_000, (previous.detail.repeatCount || 1) + 1) } }
+        events = events.slice(0, -1)
+        bytes -= Buffer.byteLength(JSON.stringify(previous)) + 1
+        plainAppend = false
+      }
+      // Amortized rotation: at the bound, rewrite once to limit-100
+      // so steady-state appends stay O(1) instead of rewriting the
+      // whole file for every timeline event.
+      if (events.length >= item.limit) {
+        const keep = item.limit > 100 ? item.limit - 100 : item.limit
+        const dropped = events.length + 1 - keep
+        if (dropped > 0) {
+          for (const entry of events.slice(0, dropped))
+            bytes -= Buffer.byteLength(JSON.stringify(entry)) + 1
+          events = events.slice(dropped)
+          plainAppend = false
+        }
+      }
+      const storedLine = stored === item.event
+        ? item.line : JSON.stringify(stored)
+      events.push(stored)
+      bytes += Buffer.byteLength(storedLine) + 1
+      while (bytes > BUG_MONITOR_MAX_BYTES && events.length > 1) {
+        bytes -= Buffer.byteLength(JSON.stringify(events[0])) + 1
+        events = events.slice(1)
+        plainAppend = false
+      }
+      if (plainAppend) appendedLines.push(storedLine)
+      results.push({ path: paths.events, summaryPath: paths.summary,
+        event: stored, summary: summaryOf(events, paths, priorRead) })
+    }
+    const stat = await checkedFile(paths.events)
+    const priorBytes = prior.reduce(
+      (total, entry) => total + Buffer.byteLength(JSON.stringify(entry)) + 1, 0)
+    if (plainAppend && (stat?.size ?? 0) === priorBytes
+      && bytes <= BUG_MONITOR_MAX_BYTES) {
+      // O_NOFOLLOW + inode/nlink re-verification on the opened
+      // handle: a symlink/hardlink swapped in after checkedFile
+      // must not redirect the append, a size change since the
+      // prior read means a concurrent writer, and a pre-existing
+      // world-readable file is tightened to 0600, not kept.
+      const handle = await open(paths.events,
+        fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT
+          | (fsConstants.O_NOFOLLOW || 0), 0o600).catch(() => { throw unsafe() })
+      try {
+        const opened = await handle.stat()
+        if (!opened.isFile()
+          || opened.size !== priorBytes
+          || (process.platform !== "win32" && opened.nlink > 1)
+          || (stat && (opened.dev !== stat.dev || opened.ino !== stat.ino))
+          || localFileTrustIssues({ file: opened }).some(trustIssueRefuses))
+          throw unsafe()
+        if (process.platform !== "win32" && (opened.mode & 0o7777) !== 0o600)
+          await handle.chmod(0o600)
+        await handle.writeFile(`${appendedLines.join("\n")}\n`)
+      } finally { await handle.close() }
+    } else {
+      await atomicWrite(paths.events,
+        `${events.map((entry) => JSON.stringify(entry)).join("\n")}\n`)
+    }
+    const summary = results.at(-1).summary
+    await atomicWrite(paths.summary, `${JSON.stringify(summary, null, 2)}\n`)
+    return results
+  })
+}
+export async function appendBugEvent(input, { root, maxEntries = BUG_MONITOR_MAX_ENTRIES } = {}) {
+  const paths = bugMonitorPaths(root ? { root } : {})
+  const limit = Number.isInteger(maxEntries)
+    ? Math.min(BUG_MONITOR_MAX_ENTRIES, Math.max(1, maxEntries))
+    : BUG_MONITOR_MAX_ENTRIES
+  const event = sanitizeBugEvent(input)
+  const line = JSON.stringify(event)
+  if (Buffer.byteLength(line) > MAX_LINE_BYTES) throw unsafe()
+  return new Promise((resolve, reject) => {
+    let batch = appendBatches.get(paths.events)
+    if (!batch) {
+      batch = { items: [] }
+      appendBatches.set(paths.events, batch)
+      queueMicrotask(() => { flushAppendBatch(paths) })
+    }
+    batch.items.push({ limit, event, line, resolve, reject })
+  })
+}
+export async function exportBugMonitor({ root } = {}) {
+  const paths = bugMonitorPaths(root ? { root } : {})
+  await flushAppendBatch(paths)
+  return serialized(paths.events, async () => {
+    await privateDir(dirname(dirname(paths.events)))
+    await privateDir(dirname(paths.events))
+    return withFileLock(dirname(paths.events), async () => {
+      await checkedFile(paths.events)
+      await checkedFile(paths.summary)
+      const read = await readEvents(paths)
+      const events = read.events
+      // Compact on export too, so the JSONL the owner sends contains
+      // only exact sanitized lines even if it was planted/corrupted.
+      await atomicWrite(paths.events,
+        events.length ? `${events.map((entry) => JSON.stringify(entry)).join("\n")}\n` : "")
+      const summary = summaryOf(events, paths, read)
+      await atomicWrite(paths.summary, `${JSON.stringify(summary, null, 2)}\n`)
+      return { path: paths.summary, eventsPath: paths.events, summary }
+    })
+  })
+}
+export function bugMonitorEnabled(env = process.env) {
+  return !["0", "off", "false", "no"].includes(String(env.MAXROUTER_BUG_MONITOR || "").toLowerCase())
+}
+export async function recordBugEvent(input, options = {}) {
+  if (!bugMonitorEnabled()) return null
+  return appendBugEvent(input, options)
+}
+function outcomeForError(error) {
+  const classified = classifyBugError(error)
+  if (classified?.class === "cancelled") return "cancelled"
+  if (classified?.class === "uncertain") return "uncertain"
+  if (["human-required", "rate-limit", "access-denied", "login-required",
+    "quota-login", "terms-required", "site-refused", "network"].includes(classified?.class)) return "blocked"
+  return "failed"
+}
+export async function recordBugOperation(record, base, operation, {
+  resultCounts = null, resultModel = null, resultStage = null
+} = {}) {
+  const started = performance.now()
+  const emit = async (event) => {
+    try { await record(event) } catch { /* monitor never replaces work */ }
+  }
+  try {
+    const result = await operation()
+    await emit({
+      ...base,
+      stage: resultStage?.(result) ?? base.stage,
+      model: resultModel?.(result) ?? base.model,
+      outcome: "succeeded",
+      durationMs: performance.now() - started,
+      counts: { ...(base.counts || {}), ...(resultCounts?.(result) || {}) },
+      retry: { ...(base.retry || {}), safety: base.retry?.safety ?? "not-applicable" }
+    })
+    return result
+  } catch (error) {
+    await emit({
+      ...base,
+      outcome: outcomeForError(error),
+      durationMs: performance.now() - started,
+      error,
+      retry: {
+        ...(base.retry || {}),
+        dispatched: typeof error?.dispatchAttempted === "boolean"
+          ? error.dispatchAttempted : base.retry?.dispatched ?? null
+      }
+    })
+    throw error
+  }
+}
+
+
+// Duck per-turn timeline, adapted into the canonical event shape:
+// stage = turn step, operation = chat, detail carries seq/turnKey/
+// stall shape/busy flags/buttons. Returns null without valid
+// site/step identity, exactly like the original whitelist.
+export const TURN_EVENT_MAX_PER_TURN = 64
+const TURN_OUTCOME_MAP = { ok: "succeeded", landed: "succeeded", complete: "succeeded",
+  dispatched: "started", busy: "started", challenge: "blocked", refused: "blocked",
+  "human-choice-required": "blocked", "login-required": "blocked",
+  uncertain: "uncertain", cancelled: "cancelled", error: "failed" }
+export function sanitizeTurnEvent(input) {
+  if (!plain(input)) return null
+  if (!SITES.has(input.site) || input.site === "unknown"
+    || !TURN_EVENT_STEPS.includes(input.step)) return null
+  const counts = {}
+  if (plain(input.counts)) {
+    const rename = { busy: "busyCount" }
+    for (const [key, value] of Object.entries(input.counts)) {
+      const target = rename[key] || key
+      if (COUNT_KEYS.includes(target) && Number.isInteger(value)) counts[target] = value
+    }
+  }
+  if (Number.isInteger(input.dispatchCount)) counts.dispatchCount = input.dispatchCount
+  const error = typeof input.errorClass === "string" && CODE.test(input.errorClass)
+    ? Object.assign(new Error(input.errorClass), {
+        name: ["HcaptchaRenderTimeoutError", "TimeoutError", "AbortError", "Error"]
+          .includes(input.errorName) ? input.errorName : "Error",
+        ...(Number.isInteger(input.httpStatus) ? { httpStatus: input.httpStatus } : {}),
+        ...(typeof input.diagnosis === "string" ? { diagnosis: input.diagnosis } : {}),
+        ...(["guest", "limit"].includes(input.quotaGate)
+          ? { quotaGate: input.quotaGate } : {}),
+        ...(input.guestQuotaGate === true ? { guestQuotaGate: true } : {}) }) : null
+  return sanitizeBugEvent({
+    timestamp: input.at, site: input.site, operation: "chat", stage: input.step,
+    outcome: TURN_OUTCOME_MAP[input.outcome] ?? "started",
+    durationMs: Number.isInteger(input.elapsedMs) ? input.elapsedMs : 0,
+    model: { id: typeof input.modelId === "string" ? input.modelId : null,
+      label: input.modelLabel ?? null, section: input.section ?? null,
+      mode: input.modelMode ?? null, modality: input.modality ?? null,
+      provider: input.provider ?? null, auth: input.auth ?? null },
+    error,
+    page: { fingerprint: input.fingerprint ?? null,
+      counts: plain(input.pageCounts) ? input.pageCounts : undefined,
+      challenge: typeof input.challenge === "boolean" ? input.challenge : undefined },
+    retry: { dispatched: ["dispatch", "dispatch-evidence", "dispatch-uncertain"].includes(input.step)
+      ? true : typeof input.dispatched === "boolean" ? input.dispatched : null },
+    counts,
+    detail: { seq: input.seq, turn: input.turn, turnKey: input.turnKey,
+      stepOutcome: input.outcome, stallShape: input.stallShape,
+      diagnosis: input.diagnosis, mode: input.mode,
+      httpStatus: input.httpStatus,
+      quotaGate: input.quotaGate, guestQuotaGate: input.guestQuotaGate,
+      busy: input.busy, sawBusy: input.sawBusy,
+      composerCleared: input.composerCleared, timeoutMs: input.timeoutMs,
+      buttons: input.buttons, route: input.route, phase: input.phase,
+      fromSection: input.fromSection, toSection: input.toSection,
+      termsGate: input.termsGate, termsOutcome: input.termsOutcome,
+      gate: input.gate, gateSignal: input.gateSignal,
+      gateOutcome: input.gateOutcome, guard: input.guard,
+      challengeKind: input.challengeKind }
+  })
+}
+export function createTurnEventRecorder({ site, modelId = null, sink, now = Date.now } = {}) {
+  const turn = randomUUID()
+  const startedAt = now()
+  let seq = 0
+  let recorded = 0
+  let chain = Promise.resolve()
+  const terminal = new Set(["completion", "stall-timeout", "turn-error", "turn-outcome"])
+  const record = (step, fields = {}) => {
+    try {
+      if (!TURN_EVENT_STEPS.includes(step)) return null
+      if (recorded >= TURN_EVENT_MAX_PER_TURN - 2 && !terminal.has(step)) return null
+      if (recorded >= TURN_EVENT_MAX_PER_TURN) return null
+      const event = sanitizeTurnEvent({
+        ...fields, site, step, seq, turn,
+        at: new Date(now()).toISOString(),
+        elapsedMs: Math.max(0, Math.round(now() - startedAt)),
+        modelId
+      })
+      if (!event) return null
+      seq++
+      recorded++
+      if (typeof sink === "function")
+        chain = chain.then(() => sink(event)).catch(() => {})
+      return event
+    } catch { return null }
+  }
+  return Object.freeze({ record, turn, flush: () => chain })
+}
+
+// Arena stage records, adapted into the canonical file (no separate
+// maxrouter-bugs.jsonl): operation from the step family, stage = Arena
+// step, detail carries auth/window/profile/http/breadcrumbs, and
+// consecutive repeats dedupe with a repeat count like the original.
+export const BUG_MONITOR_MAX_EVENTS = BUG_MONITOR_MAX_ENTRIES
+export function bugMonitorPath(siteId, { root } = {}) {
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(String(siteId || ""))) throw new Error("INVALID_DIAGNOSTICS_SITE")
+  return bugMonitorPaths(root ? { root } : {}).events
+}
+export function sanitizedBugRecord(siteId, record, at) {
+  const source = plain(record) ? record : {}
+  const step = BUG_STEPS.includes(source.step) ? source.step : "unknown"
+  // Stage records are per-site: only Arena stages are arena-section.
+  // Another site's chat-routing is chat, never Arena's section work.
+  const operation = step.startsWith("connect") || ["google-path", "cookie-paste", "cookie-import"].includes(step)
+    ? "connect"
+    : step.startsWith("inspector") ? "runtime"
+    : step === "model-discovery" ? "discovery"
+    : step === "chat-dispatch" || step === "terms-gate"
+      || (step === "chat-routing" && siteId !== "arena") ? "chat"
+    : siteId === "arena" ? "arena-section" : "runtime"
+  const outcome = { succeeded: "succeeded", observed: "succeeded", blocked: "blocked",
+    "fail-closed": "blocked", "not-reached": "blocked", stopped: "blocked",
+    cancelled: "cancelled", timeout: "failed", failed: "failed" }[source.outcome] ?? "failed"
+  const code = typeof source.code === "string" && CODE.test(source.code) ? source.code : null
+  const section = BUG_SECTIONS.includes(source.section) ? source.section : null
+  const modelLabel = safeBugModelLabel(source.modelLabel)
+  const pageFingerprint = validFingerprint(source.pageFingerprint) ? source.pageFingerprint
+    : validFingerprint(source.fingerprint) && source.step === undefined ? source.fingerprint
+    : createHash("sha256").update(JSON.stringify(
+        { counts: source.counts ?? {}, viewport: source.viewport ?? null,
+          challenge: source.challenge ?? null, observed: source.observed ?? null,
+          routeTemplate: ROUTE_TEMPLATES.has(source.routeTemplate) ? source.routeTemplate : null,
+          phase: INSPECTOR_PHASES.has(source.phase) || ARENA_PHASES.has(source.phase) ? source.phase : null })).digest("hex")
+  const fingerprint = createHash("sha256").update(JSON.stringify([
+    siteId, step, section, modelLabel, source.authPath ?? null,
+    source.outcome ?? null, code, pageFingerprint,
+    source.route ?? null, source.phase ?? null,
+    source.fromSection ?? null, source.toSection ?? null,
+    source.termsGate ?? null, source.termsOutcome ?? null,
+    ROUTE_TEMPLATES.has(source.routeTemplate) ? source.routeTemplate : null,
+    plain(source.counts) ? source.counts : null])).digest("hex")
+  const counts = {}
+  if (plain(source.counts)) for (const key of PAGE_COUNT_KEYS)
+    if (Number.isInteger(source.counts[key])) counts[key] = source.counts[key]
+  // Top-level counts: allowlisted inspector/turn counts plus the
+  // dispatch count, bounded by countsOf in sanitizeBugEvent.
+  const eventCounts = {}
+  if (plain(source.counts)) for (const key of COUNT_KEYS)
+    if (Number.isInteger(source.counts[key])) eventCounts[key] = source.counts[key]
+  if (Number.isFinite(source.dispatchCount))
+    eventCounts.dispatchCount = Math.round(source.dispatchCount)
+  return sanitizeBugEvent({
+    timestamp: at ?? source.at, site: SITES.has(siteId) ? siteId : "unknown",
+    operation, stage: step, outcome,
+    durationMs: Number.isFinite(source.durationMs) ? source.durationMs : 0,
+    model: { id: typeof source.modelId === "string" ? source.modelId : null,
+      label: modelLabel, section, mode: source.modelMode ?? null,
+      modality: source.modality ?? null, provider: source.provider ?? null,
+      auth: source.auth ?? null },
+    error: code ? Object.assign(new Error(code), {
+      ...(Number.isInteger(source.httpStatus) ? { httpStatus: source.httpStatus } : {}),
+      ...(typeof source.diagnosis === "string" ? { diagnosis: source.diagnosis } : {}),
+      ...(["guest", "limit"].includes(source.quotaGate)
+        ? { quotaGate: source.quotaGate } : {}),
+      ...(source.guestQuotaGate === true ? { guestQuotaGate: true } : {})
+    }) : null,
+    page: { fingerprint: pageFingerprint, challenge: source.challenge,
+      viewport: source.viewport, counts },
+    // Never invent dispatch: a fail-closed chat-dispatch stage with
+    // dispatchCount 0 dispatched nothing; without a count or an
+    // explicit flag the honest value is unknown (null), not true.
+    retry: { dispatched: typeof source.dispatched === "boolean"
+      ? source.dispatched
+      : Number.isFinite(source.dispatchCount)
+        ? source.dispatchCount > 0 : null },
+    counts: eventCounts,
+    detail: { stepOutcome: source.outcome, authPath: source.authPath,
+      routeTemplate: source.routeTemplate, phase: source.phase,
+      googleReached: source.googleReached, windowState: source.windowState,
+      profileState: source.profileState, severity: source.severity
+        ?? (["succeeded", "observed"].includes(source.outcome) ? "info"
+          : ["cancelled", "timeout", "not-reached"].includes(source.outcome) ? "warning" : "error"),
+      httpStatus: source.httpStatus, code, detailRule: source.detailRule,
+      observed: source.observed, missingControls: source.missingControls,
+      challengeKind: source.challengeKind, breadcrumbs: source.breadcrumbs,
+      route: source.route, phase: source.phase,
+      arenaCounts: source.arenaCounts ?? source.counts,
+      fromSection: source.fromSection, toSection: source.toSection,
+      termsGate: source.termsGate, termsOutcome: source.termsOutcome,
+      diagnosis: source.diagnosis
+        ?? (step === "terms-gate" || source.termsGate === true ? "terms-gate" : null),
+      quotaGate: source.quotaGate, guestQuotaGate: source.guestQuotaGate,
+      guard: source.guard, gate: source.gate,
+      gateSignal: source.gateSignal, gateOutcome: source.gateOutcome,
+      dedupe: true, repeatCount: source.repeatCount, fingerprint }
+  })
+}
+export async function appendBugRecord(siteId, record, { root, maxEvents } = {}) {
+  const event = sanitizedBugRecord(siteId, record)
+  const result = await appendBugEvent(event,
+    { ...(root ? { root } : {}), maxEntries: maxEvents })
+  return { path: result.path, event: result.event }
+}
+export function siteBugMonitorSummary(summary, siteId) {
+  const last = summary?.latestBySite?.[siteId] ?? null
+  const eventCount = summary?.bySite?.[siteId] ?? 0
+  return { file: "maxrouter-bugs.jsonl",
+    exists: eventCount > 0,
+    fileExists: (summary?.totals?.events ?? 0) > 0,
+    corrupt: (summary?.integrity?.droppedLines ?? 0) > 0
+      || summary?.integrity?.oversized === true,
+    droppedLines: summary?.integrity?.droppedLines ?? 0,
+    oversized: summary?.integrity?.oversized === true,
+    eventCount,
+    lastStep: last?.stage ?? null, lastCode: last?.errorCode ?? null,
+    lastErrorClass: last?.errorClass ?? null,
+    lastOutcome: last?.stepOutcome ?? last?.outcome ?? null,
+    lastStepOutcome: last?.stepOutcome ?? null,
+    lastHttpStatus: last?.httpStatus ?? null,
+    lastDiagnosis: last?.diagnosis ?? null,
+    lastRetrySafety: last?.retrySafety ?? null,
+    lastSection: last?.section ?? null,
+    lastRoute: last?.route ?? null,
+    lastPhase: last?.phase ?? null,
+    lastTermsGate: last?.termsGate ?? null,
+    lastGuardReason: last?.guardReason ?? null,
+    lastGate: last?.gate ?? null,
+    lastGateSignal: last?.gateSignal ?? null,
+    lastGateOutcome: last?.gateOutcome ?? null,
+    lastAt: last?.timestamp ?? null }
+}
+export async function readBugMonitorSummary(siteId, { root } = {}) {
+  const summary = await bugMonitorSummary(root ? { root } : {})
+  return siteBugMonitorSummary(summary, siteId)
+}

@@ -44,10 +44,10 @@ async function withDir(run) {
   try { await run(root) } finally { await fs.rm(root, { recursive: true, force: true }) }
 }
 
-test("constants bound accounts to five per site across exactly seven sites", () => {
+test("constants bound accounts to five per site across exactly eight sites", () => {
   expect(MAX_ACCOUNTS_PER_SITE).toBe(5)
   expect(ACCOUNT_REGISTRY_VERSION).toBe(1)
-  expect(SITES).toHaveLength(7)
+  expect(SITES).toHaveLength(8)
   const registry = createAccountRegistry()
   expect(Object.keys(registry.sites).sort()).toEqual(SITES.map((s) => s.id).sort())
   for (const site of SITES) {
@@ -85,11 +85,11 @@ test("five accounts per site maximum, independently for every site", () => {
     expect(listAccounts(registry, site.id)).toHaveLength(5)
     expect(codeOf(() => add(registry, site.id))).toBe("ACCOUNT_LIMIT_REACHED")
   }
-  // 35 total, all profile ids and account ids unique
+  // 40 total, all profile ids and account ids unique
   const all = SITES.flatMap((s) => registry.sites[s.id].accounts)
-  expect(all).toHaveLength(35)
-  expect(new Set(all.map((a) => a.id)).size).toBe(35)
-  expect(new Set(all.map((a) => a.profileId)).size).toBe(35)
+  expect(all).toHaveLength(40)
+  expect(new Set(all.map((a) => a.id)).size).toBe(40)
+  expect(new Set(all.map((a) => a.profileId)).size).toBe(40)
 })
 
 test("a profile id can never be shared between accounts or sites (no cookie sharing)", () => {
@@ -352,7 +352,7 @@ test("profile directories are distinct per account and per site", () => {
       const account = registry.sites[site.id].accounts.at(-1)
       dirs.add(accountProfileDir("/root", site.id, account))
     }
-  expect(dirs.size).toBe(35)
+  expect(dirs.size).toBe(40)
   expect(codeOf(() => accountProfileDir("/root", "arena", { profileId: "../escape" })))
     .toBe("ACCOUNT_INVALID_REGISTRY")
   expect(codeOf(() => accountProfileDir("/root", "../arena", { profileId: uuid(1) })))
@@ -440,7 +440,7 @@ test("strict parsing rejects unknown fields, email storage and broken invariants
   expect(accounts).toHaveLength(2)
   // Missing sites are filled; a __proto__ site key is an unknown site, not pollution.
   const sparse = parseAccountRegistry({ version: 1, sites: {} })
-  expect(Object.keys(sparse.sites)).toHaveLength(7)
+  expect(Object.keys(sparse.sites)).toHaveLength(8)
   expect(codeOf(() => parseAccountRegistry(
     '{"version":1,"sites":{"__proto__":{"activeAccountId":null,"accounts":[]}}}')))
     .toBe("ACCOUNT_INVALID_REGISTRY")

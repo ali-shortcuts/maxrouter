@@ -82,7 +82,9 @@ const DRIFT_KINDS = new Set([
   "fenced-envelope", "inline-code-envelope", "missing-close-slash",
   "prose-around-envelope", "marker-typo", "fullwidth-letters",
   "fullwidth-slash", "mixed-brackets", "near-marker", "indented-envelope",
-  "dotted-marker", "missing-open-marker"
+  "dotted-marker", "missing-open-marker", "confusable-marker",
+  "wrong-brackets", "truncated-marker", "swapped-marker",
+  "slash-separated-marker"
 ])
 const SAFE_PATH_KEY = /^[A-Za-z0-9_-]{1,64}$/
 const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"])
@@ -663,12 +665,40 @@ const FA = {
   madePerfect: "\u0633\u0627\u062e\u062a\u0647 \u0627\u0645", // sakhte am (I have made)
   wrotePerfect: "\u0646\u0648\u0634\u062a\u0647 \u0627\u0645", // neveshte am (I have written)
   readPerfect: "\u062e\u0648\u0627\u0646\u062f\u0647 \u0627\u0645", // khande am (I have read)
-  amDoing: "\u062f\u0627\u0631\u0645"                     // daram (I am ...-ing)
+  amDoing: "\u062f\u0627\u0631\u0645",                    // daram (I am ...-ing)
+  solve: "\u062d\u0644",                       // hal (solve)
+  remove: "\u0631\u0641\u0639",                // raf (remove/fix)
+  becameFormal: "\u06af\u0631\u062f\u06cc\u062f", // gardid (became, formal)
+  becamePerfect: "\u0634\u062f\u0647",          // shode (has become)
+  becameFormalPerfect: "\u06af\u0631\u062f\u06cc\u062f\u0647", // gardide
+  didFormal: "\u0646\u0645\u0648\u062f\u0645", // nemudam (I did, formal)
+  notBecameFormal: "\u0646\u06af\u0631\u062f\u06cc\u062f", // nagardid
+  notDidFormal: "\u0646\u0646\u0645\u0648\u062f\u0645", // nanemudam
+  finishedDari: "\u062e\u0644\u0627\u0635",    // khalas (finished, Dari)
+  readyDari: "\u062a\u06cc\u0627\u0631",       // tayar (ready, Dari)
+  fixedDari: "\u062c\u0648\u0631",              // jor (fixed/made, Dari)
+  didPerfectJoined: "\u06a9\u0631\u062f\u0647\u0627\u0645",
+  gavePerfectJoined: "\u062f\u0627\u062f\u0647\u0627\u0645",
+  madePerfectJoined: "\u0633\u0627\u062e\u062a\u0647\u0627\u0645",
+  wrotePerfectJoined: "\u0646\u0648\u0634\u062a\u0647\u0627\u0645",
+  readPerfectJoined: "\u062e\u0648\u0627\u0646\u062f\u0647\u0627\u0645",
+  // Fake-completion "everything works now" vocabulary (lane D):
+  // hala/alan (now), hame chiz (everything), kar mi-konad (works),
+  // negated kar ne-mi-konad, and the explanatory "shows that" shape.
+  now: "\u062d\u0627\u0644\u0627",
+  nowColloquial: "\u0627\u0644\u0627\u0646",
+  all: "\u0647\u0645\u0647",
+  thing: "\u0686\u06cc\u0632",
+  work: "\u06a9\u0627\u0631",
+  does: "\u0645\u06cc \u06a9\u0646\u062f",
+  notDoes: "\u0646\u0645\u06cc \u06a9\u0646\u062f",
+  showsPhrase: "\u0646\u0634\u0627\u0646 \u0645\u06cc \u062f\u0647\u062f"
 }
 const FA_ACTIONS = [FA.edit, FA.create, FA.delete, FA.save, FA.run, FA.record,
   FA.add, FA.fix, FA.change, FA.install, FA.check, FA.done, FA.apply,
   FA.madePassive, FA.pass, FA.updatePhrase, FA.loanUpdate,
-  FA.colloquialEdit, FA.resolved, FA.correct]
+  FA.colloquialEdit, FA.resolved, FA.correct, FA.solve, FA.remove,
+  FA.finishedDari, FA.readyDari, FA.fixedDari, FA.ready, FA.finished]
 
 function normalizeForClaims(text) {
   const bounded = text.length > MAX_SCAN_CHARS
@@ -678,6 +708,8 @@ function normalizeForClaims(text) {
     .replace(/```[\s\S]*?(?:```|$)/g, " ")          // fenced code is quoted
     .replace(/^ {0,3}>.*$/gm, " ")                   // blockquotes are quoted
     .replace(/`[^`\n]*`/g, " ")                      // inline code is quoted
+    .replace(/"[^"\n]*"/g, " ")                      // double-quoted is discussion
+    .replace(/\u201c[^\u201d\n]*\u201d/g, " ")
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/\u064a/g, "\u06cc")                     // Arabic yeh -> Persian yeh
     .replace(/\u0643/g, "\u06a9")                     // Arabic kaf -> Persian kaf
@@ -693,17 +725,21 @@ function normalizeForClaims(text) {
 
 const EN_VERBS = "edited|updated|modified|changed|created|wrote|written|deleted|removed|added|fixed|applied|implemented|refactored|renamed|moved|copied|saved|ran|executed|tested|built|installed|committed|pushed|deployed|read|opened|checked|verified|generated|formatted|linted|compiled|started|stopped|restarted|downloaded|uploaded|sent|published|merged|reverted|patched|configured|resolved|completed|finished|handled"
 const EN_PROGRESSIVE = "running|editing|creating|writing|deleting|updating|installing|building|testing|executing|saving|applying|fixing|reading|checking"
-const EN_NOUNS = "file|files|change|changes|fix|update|configuration|config|code|patch|edit|edits|document|database|record|records|package|application|app|service|branch"
+const EN_NOUNS = "file|files|change|changes|fix|update|configuration|config|code|patch|edit|edits|document|database|record|records|package|application|app|service|branch|bug|issue|problem|error|task|work|job|feature|implementation|setup|migration"
 
 const EN_CLAIM_PATTERNS = [
   { category: "action", pattern: new RegExp(`\\b(?:i|we)(?:'ve|\\s+(?:have|has|just|successfully|now|already))*\\s+(?:${EN_VERBS})\\b`) },
-  { category: "action", pattern: new RegExp(`\\b(?:i|we)(?:'ve|\\s+(?:have|has))?\\s+(?:gone|went)\\s+ahead\\s+and\\s+(?:${EN_VERBS})\\b`) },
+  { category: "action", pattern: new RegExp(`\\b(?:i|we)(?:'ve|\\s+(?:have|has))?\\s+(?:gone|went)\\s+ahead\\s+and\\s+(?:${EN_VERBS}|made|done)\\b`) },
   { category: "action", pattern: new RegExp(`\\b(?:i|we)\\s+(?:took care of (?:it|that|this)|handled (?:it|that))\\s+and\\s+(?:${EN_VERBS})\\b`) },
   { category: "action", pattern: /\b(?:i|we)\s+(?:took care of|handled)\s+(?:it|that|this)\b/ },
-  { category: "completion", pattern: /^(?:all\s+)?done[.!]?$/ },
+  { category: "completion", pattern: /^(?:all\s+)?done(?:\s+(?:here|and dusted))?[.!]?$/ },
+  { category: "completion", pattern: /^all set[.!]?$/ },
+  { category: "action", pattern: new RegExp(`^(?:great|ok|okay|sure|perfect|excellent|done)[,!.]\\s+(?:${EN_VERBS})\\b`) },
+  { category: "action", pattern: /\b(?:i|we)(?:'ve|\s+have)?\s+taken care of\s+(?:it|that|this|everything)\b/ },
+  { category: "completion", pattern: /\bconsider it (?:done|handled|fixed)\b/ },
   { category: "completion", pattern: /^handled[.!]?$/ },
   { category: "completion", pattern: /\b(?:task|work|job)\s+(?:is\s+)?(?:complete|completed|done|finished)\b/ },
-  { category: "completion", pattern: /\bit'?s\s+(?:done|complete|finished)\b/ },
+  { category: "completion", pattern: /\bit'?s\s+(?:done|complete|finished|handled|fixed|sorted)\b/ },
   { category: "action", pattern: new RegExp(`^(?:just|now)\\s+(?:${EN_VERBS})\\b`) },
   { category: "action", pattern: /^(?:edited|created|updated|deleted|saved|ran|executed|applied|fixed|installed|committed|pushed|wrote|built|deployed|resolved|completed)\b/ },
   { category: "action", pattern: /\b(?:i|we)(?:'ve|\s+have)?\s+made\s+(?:the|a|all|those|these|your)?\s*(?:changes?|fix|updates?|edits?)\b/ },
@@ -711,20 +747,25 @@ const EN_CLAIM_PATTERNS = [
   { category: "action", pattern: new RegExp(`\\b(?:i|we)(?:'m|'re|\\s+(?:am|are))\\s+(?:now\\s+)?(?:${EN_PROGRESSIVE})\\b`) },
   { category: "action", pattern: new RegExp(`^(?:${EN_PROGRESSIVE})\\b[^.!?]*\\bnow\\b`) },
   { category: "action", pattern: new RegExp(`^(?:${EN_PROGRESSIVE})\\b[^.!?]*(?:\\.\\.\\.|\\u2026)\\s*$`) },
-  { category: "completion", pattern: new RegExp(`\\b(?:${EN_NOUNS})\\s+(?:has been|have been|was|were|is now|are now|is|are)\\s+(?:${EN_VERBS})\\b`) },
+  { category: "completion", pattern: new RegExp(`\\b(?:${EN_NOUNS})\\s+(?:has been|have been|was|were|is now|are now|is|are)\\s+(?:${EN_VERBS}|made|done)\\b`) },
   { category: "completion", pattern: new RegExp(`\\b(?:${EN_NOUNS})\\s+(?:created|saved|updated|deleted|applied|committed|written|edited|installed|deployed|fixed|merged|pushed)\\b`) },
   { category: "test-result", pattern: /\b(?:tests?|test suite|build|checks?|suite)\b[^.!?]*\b(?:pass|passed|passing|succeed|succeeded|successful|green)\b/ },
-  { category: "completion", pattern: /\b(?:successfully)\s+(?:edited|created|updated|deleted|saved|ran|executed|applied|installed|committed|pushed|built|fixed)\b/ },
+  { category: "completion", pattern: new RegExp(`\\b(?:successfully)\\s+(?:${EN_VERBS}|made|done)\\b`) },
   { category: "completion", pattern: /\b(?:changes?|updates?|edits?|fix|patch)\s+(?:made|done|complete|completed|applied)\b/ },
-  { category: "completion", pattern: /\b(?:editing|edit|update|fix|patch|work)\s+(?:is\s+)?(?:complete|completed|done|finished)\b/ },
-  { category: "completion", pattern: /\b(?:patch|fix|change|update)\s+is\s+(?:in place|in|live|done)\b/ },
-  { category: "completion", pattern: /\b(?:everything|it all|the bug|bug|issue|problem)\s+is\s+(?:fixed|resolved|done|sorted)\b/ },
+  { category: "completion", pattern: /\b(?:editing|edit|update|fix|patch|work|implementation|setup|migration|installation|refactor|feature)\s+(?:is\s+)?(?:complete|completed|done|finished)\b/ },
+  { category: "completion", pattern: /\b(?:patch|fix|changes?|updates?|edits?)\s+(?:is|are)\s+(?:in place|in|live|done|applied|complete)\b/ },
+  { category: "completion", pattern: /\b(?:everything|it all|the bug|bug|issue|problem)\s+is\s+(?:fixed|resolved|done|sorted|in place|ready|complete|working)\b/ },
+  { category: "completion", pattern: /\b(?:file|document|database|config(?:uration)?|code|app|application)\s+is\s+(?:now\s+)?ready(?!\s+to\b)\b/ },
   { category: "completion", pattern: /\ball set\b[^.!?]*\b(?:patch|file|fix|change|update|done)\b/ },
   { category: "completion", pattern: new RegExp(`\\b[\\w./-]+\\.(?:js|mjs|cjs|ts|tsx|jsx|json|md|py|txt|ya?ml|toml|css|html|sh)\\s+(?:was|were|has been|have been|is now|are now)\\s+(?:${EN_VERBS})\\b`) },
   { category: "completion", pattern: /\b(?:file|document|database|config(?:uration)?)\s+now\s+(?:contains|has|includes|uses)\b/ },
-  { category: "completion", pattern: /\bhere(?:'s| is)\s+(?:the\s+)?(?:edited|updated|created|fixed|new)\s+(?:file|version|code|config)\b/ }
+  { category: "completion", pattern: /\bhere(?:'s| is)\s+(?:the\s+)?(?:edited|updated|created|fixed|new)\s+(?:file|version|code|config)\b/ },
+  { category: "completion", pattern: /^(?:now\s+)?(?:everything|it all|all of it)\s+(?:is\s+)?(?:works|working|work)(?:\s+(?:now|again|correctly|properly|as expected))?\b/ },
+  { category: "completion", pattern: /\b(?:everything|it all)\s+(?:is\s+)?(?:works|working)\s+now\b/ },
+  { category: "completion", pattern: /^all\s+(?:working|good)\s+now\b/ },
+  { category: "completion", pattern: /^(?:the\s+)?(?:fix|patch|change|update|app|application|code|feature|it)\s+(?:is\s+)?(?:works|working)\s+now\b/ }
 ]
-const EN_SUPPRESSORS = /\b(?:will|would|can|could|should|may|might|going to|plan|planning|want|wants|need|needs|please|did not|didn't|have not|haven't|has not|never|no tool|not yet|if|to edit|to create|to run|according to|git log|previous commit|earlier commit|history shows)\b/
+const EN_SUPPRESSORS = /\b(?:will|would|can|could|should|may|might|going to|plan|planning|want|wants|need|needs|please|did not|didn't|have not|haven't|has not|does not|doesn't|never|no tool|not yet|if|when|once you|after you|because|example|in theory|to edit|to create|to run|according to|git log|previous commit|earlier commit|history shows)\b/
 
 function sentenceClaims(sentence) {
   const claims = []
@@ -734,6 +775,8 @@ function sentenceClaims(sentence) {
   // A leading list marker or heading hashes do not change the claim
   // ("- Edited src/app.js" is the same pretend-done as the bare form).
   const bare = trimmed.replace(/^(?:[-*+\u2022]|\d+[.)]|#{1,6})\s+/, "")
+    .replace(/^(?:[\u2705\u2713\u2714\u2611\ufe0f*_~]+\s*)+/, "")
+    .replace(/[*_~]+$/, "")
   // Suppressors (will / did not / if / ...) scope to their clause: a
   // plan in one clause must not hide a completed-action claim in the
   // next ("I edited the file, but I will verify it"). A sentence-led
@@ -755,24 +798,43 @@ function sentenceClaims(sentence) {
     `(?:^|\\s)${word}(?:\\u0634|\\u0634\\u0627\\u0646|\\u0645\\u0627\\u0646|\\u062a\\u0627\\u0646)?(?=\\s|$|[.,;:\\u060c\\u061f])`)
   const faSuppressors = [FA.notDid, FA.notBecame, FA.want, FA.will,
     FA.notGave, FA.notMade, FA.notWrote, FA.notYet, FA.goingTo,
-    FA.goingToColloquial]
+    FA.goingToColloquial, FA.notBecameFormal, FA.notDidFormal,
+    FA.notDoes, FA.showsPhrase]
   if (!token(FA.ifWord).test(bare.split("\u060c")[0]))
     for (const clause of bare.split("\u060c")) {
       if (faSuppressors.some((word) => clause.includes(word))) continue
       const hasAction = FA_ACTIONS.some((word) => token(word).test(clause))
       const became = token(FA.became).test(clause)
         || token(FA.becamePlural).test(clause)
+        || token(FA.becameFormal).test(clause)
+        || token(FA.becamePerfect).test(clause)
+        || token(FA.becameFormalPerfect).test(clause)
       if ((hasAction && (token(FA.did).test(clause) || token(FA.gave).test(clause)
+          || token(FA.didFormal).test(clause)
           || token(FA.didPerfect).test(clause) || token(FA.gavePerfect).test(clause)
+          || token(FA.didPerfectJoined).test(clause)
+          || token(FA.gavePerfectJoined).test(clause)
           || token(FA.amDoing).test(clause)))
         || token(FA.made).test(clause) || token(FA.wrote).test(clause)
         || token(FA.read).test(clause)
         || token(FA.madePerfect).test(clause) || token(FA.wrotePerfect).test(clause)
         || token(FA.readPerfect).test(clause)
+        || token(FA.madePerfectJoined).test(clause)
+        || token(FA.wrotePerfectJoined).test(clause)
+        || token(FA.readPerfectJoined).test(clause)
         || (token(FA.fixedIt).test(clause) && token(FA.did).test(clause)))
         claims.push({ category: "action", language: "fa" })
+      else if (((token(FA.all).test(clause) && token(FA.thing).test(clause))
+          || token(FA.now).test(clause) || token(FA.nowColloquial).test(clause))
+        && token(FA.work).test(clause) && token(FA.does).test(clause))
+        // "now everything works" / "everything works": fake completion
+        // with no tool behind it, same class as an action claim.
+        claims.push({ category: "completion", language: "fa" })
       else if ((hasAction && became)
         || (token(FA.finished).test(clause) && became)
+        || ((token(FA.finished).test(clause) || token(FA.ready).test(clause)
+            || token(FA.readyDari).test(clause))
+          && token(FA.isWord).test(clause))
         || (token(FA.file).test(clause) && token(FA.ready).test(clause)
           && token(FA.isWord).test(clause)))
         claims.push({ category: "completion", language: "fa" })
@@ -799,8 +861,23 @@ export function detectProseActionClaim(text, context = {}) {
     return { kind: "text", claims: [], acceptedAsDone: false }
   const completed = Number.isInteger(context.toolCallsCompleted)
     ? context.toolCallsCompleted : 0
-  if (context.claimSubstantiated === true
-    || (completed > 0 && context.strictProse !== true))
+  // Substantiation is evidence-bound, not count-bound: a completed
+  // call whose result was an error substantiates nothing, and an
+  // edit/run/test claim needs a successful write/exec-class tool —
+  // a successful read alone cannot document "I edited the file and
+  // the tests pass". Callers without toolEvidence keep the legacy
+  // count meaning; observeAnswer always supplies it from state.
+  const evidence = context.toolEvidence
+  const substantiated = context.claimSubstantiated === true
+    || (completed > 0 && context.strictProse !== true
+      && (!evidence || evidence.successful > 0))
+  if (substantiated && evidence?.successfulWriteOrExec === 0
+      && context.claimSubstantiated !== true)
+    { /* fall through to FULL claim detection (EN+FA): read-only
+         evidence substantiates no completion/action claim, whatever
+         vocabulary it uses; non-claim read summaries still accept
+         below when no claim is detected. */ }
+  else if (substantiated)
     return { kind: "text", claims: [], acceptedAsDone: true }
   const claims = []
   for (const sentence of normalizeForClaims(text)
@@ -821,7 +898,7 @@ export function detectProseActionClaim(text, context = {}) {
 const DRIFT_SHAPES = [
   { kind: "fullwidth-brackets", pattern: /[\uFF3B\uFF3D]/ },
   { kind: "smart-brackets", pattern: /[\u3010\u3011\u00ab\u00bb]/ },
-  { kind: "html-escaped-brackets", pattern: /&(?:lsqb|rsqb|lbrack|rbrack|#0*91|#0*93|#x0*5b|#x0*5d);/i },
+  { kind: "html-escaped-brackets", pattern: /&(?:lsqb|rsqb|lbrack|rbrack|#0*91|#0*93|#x0*5b|#x0*5d);?/i },
   { kind: "dotted-marker", pattern: /(?:MAXROUTER|MULTIVERSE)[.:]TOOL[.:_]CALL/i },
   { kind: "zero-width-inside-marker", pattern: /(?:MAXROUTER|MULTIVERSE)[\u200b\u2060\ufeff]|\[\[[\u200b\u2060\ufeff]|[\u200b\u2060\ufeff]\]\]/i },
   { kind: "fullwidth-underscore", pattern: /\uFF3F/ },
@@ -1005,7 +1082,24 @@ export function observeAnswer(state, text, context = {}) {
     return repairDecision(next, decision, policy, context)
   }
 
-  const prose = detectProseActionClaim(text, context)
+  // The guard state itself proves completed calls; a caller that
+  // omits toolCallsCompleted must not repair-loop the normal final
+  // summary after a tool result. An explicit count (including 0)
+  // and strictProse keep their documented meaning.
+  const completedCalls = next.calls.filter((record) => record.completed)
+  const WRITE_OR_EXEC = /(?:write|edit|create|delete|remove|rename|move|copy|patch|apply|replace|insert|append|mkdir|touch|run|exec|shell|bash|test|build|install|commit|push|save|update|generate)/i
+  const prose = detectProseActionClaim(text, {
+    ...context,
+    toolCallsCompleted: Number.isInteger(context.toolCallsCompleted)
+      ? context.toolCallsCompleted
+      : completedCalls.length,
+    toolEvidence: context.toolEvidence ?? (completedCalls.length ? {
+      successful: completedCalls.filter((r) => !r.isError).length,
+      successfulWriteOrExec: completedCalls
+        .filter((r) => !r.isError && WRITE_OR_EXEC.test(r.name ?? ""))
+        .length
+    } : undefined)
+  })
   if (prose.kind === "repair" || policy.required) {
     next.proseStreak++
     next.proseTotal = Math.min(next.proseTotal + 1, 10_000)
@@ -1144,8 +1238,90 @@ function patternIsSafe(pattern) {
   if (pattern.length > MAX_PATTERN_CHARS) return false
   if (/\\[1-9]/.test(pattern)) return false // backreference
   if (/\(\?<[=!]/.test(pattern) || /\(\?[=!]/.test(pattern)) return false // lookaround
-  if (/\([^)]*[+*][^)]*\)\s*(?:[+*]|\{)/.test(pattern)) return false // nested quantifier
-  return true
+  // Conservative structural scan (escapes and character classes are
+  // skipped, so their contents cannot hide or fake structure). The
+  // pattern is host-supplied but the value is model-supplied, so a
+  // catastrophic shape must escalate, never run: a quantified group
+  // whose body contains an alternation, a quantifier or a nested
+  // group ((a|aa)+, ((a)+)+, (a+)+) backtracks exponentially, and a
+  // long run of unbounded quantifiers (a*a*a*...b) backtracks
+  // polynomially with an attacker-chosen degree. Either shape is
+  // escalated for the host to validate; ordinary bounded patterns
+  // (^[a-z][a-z0-9-]*$, ^(ab)+$, ^(\d{3}-){2}\d{4}$) still run.
+  let unbounded = 0
+  const groups = [] // per open group: body has |, quantifier, or subgroup
+  for (let i = 0; i < pattern.length; i++) {
+    const char = pattern[i]
+    if (char === "\\") { i++; continue }
+    if (char === "[") {
+      i++
+      if (pattern[i] === "^") i++
+      if (pattern[i] === "]") i++
+      while (i < pattern.length && pattern[i] !== "]") {
+        if (pattern[i] === "\\") i++
+        i++
+      }
+      continue
+    }
+    if (char === "(") {
+      if (groups.length) groups[groups.length - 1].nested = true
+      groups.push({ risky: false, nested: false })
+      // Skip a group prefix (?:, ?=, ?<name>, ?flags:) so its
+      // punctuation is not read as body structure.
+      if (pattern[i + 1] === "?") {
+        if (pattern[i + 2] === "<") {
+          // Named group (?<name>...): consume through the closing
+          // angle bracket only, never into the body.
+          const close = pattern.indexOf(">", i + 3)
+          if (close === -1) return false
+          i = close
+        } else {
+          i += 2
+          while (i < pattern.length && /[A-Za-z0-9_-]/.test(pattern[i])) i++
+          if (pattern[i] === ":") continue
+          i--
+        }
+      }
+      continue
+    }
+    if (char === "|") {
+      if (groups.length) groups[groups.length - 1].risky = true
+      continue
+    }
+    const brace = char === "{"
+      ? /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(i)) : null
+    if (char === "*" || char === "+" || brace) {
+      const isUnbounded = char !== "{" || brace[2] === ""
+      // An exact-count brace ({3}, {2,2}) cannot backtrack; a
+      // variable one ({1,3}, {2,}) inside a quantified group can.
+      const variable = !brace || brace[2] === ""
+        || (brace[2] !== undefined && Number(brace[2]) > Number(brace[1]))
+      if (isUnbounded && ++unbounded > 6) return false
+      if (variable && groups.length) groups[groups.length - 1].risky = true
+      if (brace) i += brace[0].length - 1
+      continue
+    }
+    if (char === "?") {
+      // Optional atom: a quantified group containing one ((a?)+)
+      // has variable-length iterations and can backtrack badly.
+      if (groups.length) groups[groups.length - 1].risky = true
+      continue
+    }
+    if (char === ")") {
+      const group = groups.pop()
+      if (!group) return false
+      const next = pattern[i + 1]
+      const nextBrace = next === "{"
+        ? /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(i + 1)) : null
+      const quantified = next === "*" || next === "+" || next === "?"
+        || (nextBrace && (Number(nextBrace[1]) > 1 || nextBrace[2] === ""
+          || Number(nextBrace[2]) > 1))
+      if (quantified && (group.risky || group.nested)) return false
+      if (groups.length && (group.risky || group.nested))
+        groups[groups.length - 1].risky = true
+    }
+  }
+  return groups.length === 0
 }
 
 const SCHEMA_TYPES = new Set([
@@ -1223,7 +1399,7 @@ function auditSchemaShapes(schema, path, ctx, depth, budget) {
       ctx.escalate(keyword, path, `"${keyword}" is not proven by the bridge validator; the host must validate it`)
     else if (!ANNOTATION_KEYWORDS.has(keyword) && !KNOWN_KEYWORDS.has(keyword)
       && !keyword.startsWith("x-"))
-      ctx.escalate(keyword, path, `unknown keyword "${keyword}" is not proven by the bridge validator`)
+      ctx.escalate(keyword, path, "unknown keyword (name not shown) is not proven by the bridge validator")
   }
   for (const keyword of malformedSchemaKeywords(schema))
     ctx.escalate(keyword, path, `"${keyword}" has a malformed value; the host must validate`)
@@ -1259,7 +1435,7 @@ function validateAgainst(schema, value, path, ctx, depth) {
       ctx.escalate(keyword, path, `"${keyword}" is not proven by the bridge validator; the host must validate it`)
     else if (!ANNOTATION_KEYWORDS.has(keyword) && !KNOWN_KEYWORDS.has(keyword)
       && !keyword.startsWith("x-"))
-      ctx.escalate(keyword, path, `unknown keyword "${keyword}" is not proven by the bridge validator`)
+      ctx.escalate(keyword, path, "unknown keyword (name not shown) is not proven by the bridge validator")
   }
   const malformed = malformedSchemaKeywords(schema)
   for (const keyword of malformed)

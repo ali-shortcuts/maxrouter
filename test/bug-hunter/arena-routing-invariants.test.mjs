@@ -38,6 +38,7 @@ import {
   ARENA_ROUTING_SECTIONS, routeArenaRequest, classifyArenaRequest,
   arenaConversationScope
 } from "../../src/browser/arena-routing.mjs"
+const FP = `arena-account-${"a".repeat(64)}`
 
 // --- Fixtures: anonymous snapshot labels, per section ---------------------
 const TEXT_LABELS = [
@@ -253,7 +254,7 @@ test("arena taxonomy drift guard: axes, matrix and picker facts stay evidence-bo
   expect(siteById("arena").selectors).toEqual({})
   expect(() => requireChatMapping(selectorMap(siteById("arena"))))
     .toThrow("BROWSER_MAPPING_REQUIRED")
-  expect(SITE_SURFACES.arena.picker.mechanism).toContain("unmapped")
+  expect(SITE_SURFACES.arena.picker.mechanism).toContain("candidate structural picker")
   // Case/whitespace/alias drift in axis names fails closed, never
   // silently normalizes into a section (router must map explicitly).
   for (const [mode, modality] of [["chat", "Text"], [" Chat", "Text"],
@@ -674,9 +675,9 @@ test("arena routing module: router/orchestrator/comparison guards hold", () => {
     current: { section: "text", turnState: "generating" },
     availability: mapped }))
     .toMatchObject({ action: "fail-closed", code: "ARENA_SWITCH_MID_TURN" })
-  expect(arenaConversationScope("text", "conv-1").scopeKey)
-    .not.toBe(arenaConversationScope("code", "conv-1").scopeKey)
-  expect(arenaConversationScope("text", "conv-1").scopeKey)
+  expect(arenaConversationScope("text", "conv-1", FP).scopeKey)
+    .not.toBe(arenaConversationScope("code", "conv-1", FP).scopeKey)
+  expect(arenaConversationScope("text", "conv-1", FP).scopeKey)
     .not.toContain("conv-1")
 })
 
@@ -771,7 +772,8 @@ test("GAP fixed G12: checkpointReusable requires current section and conversatio
   expect(result.identity.checkpointReusable).toBe(false)
   expect(routeArenaRequest({ intent: "general",
     current: { section: "text", turnState: "idle",
-      conversationId: "conv-1", checkpointSection: "text" },
+      conversationId: "conv-1", checkpointSection: "text",
+      accountFingerprint: FP, checkpointAccountFingerprint: FP },
     availability: { mappedSections: ["text"] } })
     .identity.checkpointReusable).toBe(true)
   expect(routeArenaRequest({ intent: "general",

@@ -425,8 +425,12 @@ test("a valid call after repairs resets the shared repair bound", () => {
     { policy: p, definition: tools[1] })
   expect(allowed.decision.action).toBe("allow")
   state = observeToolResult(allowed.state, { content: "ok" }).state
-  const again = observeAnswer(state, "Changes made to src/app.js.", { policy: p })
+  // Strict prose: a completed call substantiates a normal summary,
+  // so the bound-reset proof uses the strict claim path.
+  const again = observeAnswer(state, "Changes made to src/app.js.",
+    { policy: p, strictProse: true })
   expect(again.decision.action).toBe("repair")
+  expect(again.decision.attempt).toBe(1)
 })
 
 // --- lane 4 review: drift shapes that must not pass as plain text ----------

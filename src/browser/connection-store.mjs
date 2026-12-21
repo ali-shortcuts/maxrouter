@@ -4,6 +4,7 @@
 import * as fs from "node:fs/promises"
 import { dirname } from "node:path"
 import { randomUUID } from "node:crypto"
+import { localFileTrustIssues, trustIssueRefuses } from "./local-text.mjs"
 
 const STALE_LOCK_MS = 10 * 60_000
 async function acquireLock(file, io) {
@@ -18,8 +19,14 @@ async function acquireLock(file, io) {
     // Recover only a provably stale lock: old mtime AND a dead owner PID.
     // Anything else (fresh, live owner, unreadable) stays busy fail-closed.
     try {
-      const [stat, text] = await Promise.all([io.stat(`${file}.lock`), io.readFile(`${file}.lock`, "utf8")])
-      const owner = JSON.parse(text)
+      // A planted lock must not be followed or read unbounded: only a
+      // small regular non-symlink lock file can prove staleness.
+      const stat = await io.lstat(`${file}.lock`)
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096)
+        throw new Error("BROWSER_CONNECTIONS_BUSY")
+      const owner = JSON.parse(await io.readFile(`${file}.lock`, "utf8"))
+      if (!Number.isInteger(owner?.pid) || owner.pid <= 1 || owner.pid > 2_147_483_647)
+        throw new Error("BROWSER_CONNECTIONS_BUSY")
       let alive = true
       try { process.kill(owner.pid, 0) } catch (killError) { alive = killError?.code === "EPERM" }
       if (!alive && Date.now() - stat.mtimeMs > STALE_LOCK_MS) {
@@ -31,7 +38,16 @@ async function acquireLock(file, io) {
   }
 }
 export async function persistConnections(file, update, io = fs) {
-  await io.mkdir(dirname(file), { recursive: true, mode: 0o700 })
+  const dir = dirname(file)
+  try { await io.mkdir(dir, { recursive: true, mode: 0o700 }) }
+  catch { throw new Error("BROWSER_CONNECTIONS_UNAVAILABLE: check local directory permissions and disk space") }
+  // Never write through a symlinked, foreign-owned or world-writable
+  // directory: the rename would land wherever the link points, in a
+  // directory another local user can swap entries in.
+  const dirStat = await io.lstat(dir).catch(() => null)
+  if (!dirStat?.isDirectory() || dirStat.isSymbolicLink()
+    || localFileTrustIssues({ dir: dirStat }).some(trustIssueRefuses))
+    throw new Error("BROWSER_CONNECTIONS_UNTRUSTED: connections directory is a symlink, owned by another user, or world-writable; nothing was written")
   const temporary = `${file}.${randomUUID()}.tmp`
   const lock = await acquireLock(file, io)
   let cleanupPending = false

@@ -55,7 +55,7 @@ import {
 import {
   planToolResultDelivery, chunkToolResult, verifyChunkManifest,
   verifyChunkReassembly, parseToolResultChunkAck, toolResultChunkAckLine,
-  buildSpillToolResultPrompt, utf8ByteLength
+  buildSpillToolResultPrompt, utf8ByteLength, renderInlineToolResultPrompt
 } from "../../src/browser/tool-result-chunking.mjs"
 import {
   createAgentGuardState, snapshotGuardState, restoreGuardState,
@@ -226,10 +226,14 @@ test("wave2 checkpoint: full phase-transition matrix; uncertain never returns to
       await store.remove("duckai", created.checkpointId)
     }
   }
-  expect(cases).toBe(100)
-  // The load-bearing edge, named explicitly:
+  expect(cases).toBe(121) // 11 phases incl. paused-terms, full matrix
+  // The load-bearing edges, named explicitly:
   expect(CHECKPOINT_TRANSITIONS["dispatched-uncertain"]).not.toContain("dispatch-pending")
-})
+  expect(CHECKPOINT_TRANSITIONS["paused-terms"]).not.toContain("dispatch-pending")
+  // 100 create/transition/remove cycles, each an atomic private-file
+  // write: ~3 s unloaded, past Bun's 5 s default on a loaded CI box.
+  // The bound is IO patience, not a weaker assertion.
+}, 30_000)
 
 test("wave2 checkpoint: verifyResume accepts only exact identity+history (fuzz)", () => {
   const rand = rng(0xc4ee)
@@ -552,7 +556,7 @@ test("wave2 stall: reconcileAfterStall never resends; outcomes need evidence (fu
     await store.remove("duckai", checkpoint.checkpointId)
   }
   expect(cases).toBe(60)
-})
+}, 30000) // 60 checkpoint fsync cycles; slow disks exceed the 5s default
 
 test("wave2 stall: pauseForChallenge persists first, notifies once sanitized, needs 2 clear reads", async () => {
   const rand = rng(0x57a3)
@@ -735,11 +739,12 @@ test("wave2 identity: every scope dimension separates ids; labels normalize (fuz
   let cases = 0
   for (let i = 0; i < 500; i++) {
     const scope = {
-      site: pick(rand, KNOWN_SITE_IDS.filter((s) => s !== "arena")),
+      site: pick(rand, KNOWN_SITE_IDS.filter((s) => s !== "arena" && s !== "deepseek")), // deepseek identity is toggle-only, fuzzed separately
       mode: pick(rand, modes), modality: pick(rand, ["Text", "text", "Image", null]),
       provider: pick(rand, providers), value: pick(rand, values),
       name: pick(rand, ["Model X", "Other Name", null])
     }
+    if (scope.site === "g4f" && !scope.provider) scope.provider = "Provider A"
     cases++
     const identity = createModelIdentity(scope)
     expect(identity.id).toMatch(/^ui2-[0-9a-f]{32}$/)
@@ -1483,11 +1488,15 @@ test("wave2 chunking: reassembly is byte-exact and prompts fit the bound (fuzz)"
       throwsCoded(() => verifyChunkReassembly(manifest, parts.slice(1).map((p) => p.payload)),
         /^BROWSER_TOOL_RESULT_REASSEMBLY_MISMATCH/)
     }
-    // Delivery plan agrees with the chunker.
+    // Delivery plan agrees with the chunker. Inline is charged the
+    // rendered prompt (framing included) against the prompt bound,
+    // so a result near the cap chunks instead of overflowing it.
     const plan = planToolResultDelivery(content, {
       ...CHUNK_IDENTITY, maxPromptBytes, maxParts: 64
     })
-    if (manifest.totalBytes <= maxPromptBytes) expect(plan.kind).toBe("inline")
+    const inlineBytes = utf8ByteLength(renderInlineToolResultPrompt({
+      content, ...CHUNK_IDENTITY }))
+    if (inlineBytes <= maxPromptBytes) expect(plan.kind).toBe("inline")
     else {
       expect(plan.kind).toBe("chunked")
       expect(plan.partCount).toBe(manifest.partCount)

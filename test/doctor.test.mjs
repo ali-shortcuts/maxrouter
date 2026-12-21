@@ -2,7 +2,7 @@ import { test, expect } from "bun:test"
 import { mkdtemp, writeFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { runDoctor, formatReport } from "../src/doctor.mjs"
+import { runDoctor, formatReport, probeBrowserPresence, browserPresenceCheck } from "../src/doctor.mjs"
 import { readBrowserConfig, optionsForSite } from "../src/browser/config.mjs"
 
 test("offline doctor reports unmapped sites honestly and never claims live success", async () => {
@@ -12,14 +12,19 @@ test("offline doctor reports unmapped sites honestly and never claims live succe
   try {
     const report = await runDoctor()
     expect(report.ok).toBe(false)
-    expect(report.sites).toHaveLength(7)
+    expect(report.sites).toHaveLength(8)
     expect(report.sites.every((site) => site.liveChatVerified === false)).toBe(true)
     expect(report.sites.every((site) => JSON.stringify(site.authModes) === JSON.stringify(["browser-or-guest", "paste-own-site-cookies"]))).toBe(true)
     expect(report.sites.find((site) => site.id === "duckai").manualGoogleStatus).toBe("not-offered")
     expect(report.sites.find((site) => site.id === "infinall").manualGoogleStatus).toBe("not-observed")
     expect(report.sites.find((site) => site.id === "g4f").mappingReady).toBe(false)
     expect(report.sites.find((site) => site.id === "gemma").mappingReady).toBe(true)
-    expect(report.sites.filter((site) => site.mappingReady)).toHaveLength(2)
+    expect(report.sites.filter((site) => site.mappingReady)).toHaveLength(3)
+    // DeepSeek mappingReady is the structural driver only: login-gated,
+    // zero modes signed-out, plugin live proof pending owner sign-in.
+    expect(report.sites.find((site) => site.id === "deepseek").mappingReady).toBe(true)
+    expect(report.checks.some((check) => check.id === "deepseek-login-gated"
+      && check.warning)).toBe(true)
     expect(report.sites.find((site) => site.id === "duckai").mappingReady).toBe(true)
     expect(formatReport(report)).toContain("setup required")
     expect(JSON.stringify(report)).not.toContain("access_token")
@@ -121,13 +126,13 @@ test("one unknown site id does not break other providers; doctor names the code"
 // WAVE2-11: doctor wiring must read mappingReport facts, never mask a
 // broken custom map with site defaults, keep one mapping shape, let
 // picker readiness block ok, and name every failure in check detail.
-async function doctorWithSites(sites) {
+async function doctorWithSites(sites, options) {
   const previous = process.env.MULTIVERSE_CONFIG_DIR
   const root = await mkdtemp(join(tmpdir(), "multiverse-doctor-wiring-"))
   process.env.MULTIVERSE_CONFIG_DIR = root
   try {
     await writeFile(join(root, "browser.json"), JSON.stringify({ sites }))
-    return await runDoctor()
+    return await runDoctor(options)
   } finally {
     if (previous === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
     else process.env.MULTIVERSE_CONFIG_DIR = previous
@@ -210,7 +215,8 @@ test("pickerReady blocks ok: chat-ready without a picker is not configuration-re
     askai: { selectors: chat },
     "t3-chat": { selectors: { assistant: ".answer", modelSelect: "#model" } },
     infinall: { selectors: complete },
-    arena: { selectors: complete }
+    arena: { selectors: complete },
+    deepseek: { selectors: complete }
   }
   const report = await doctorWithSites(sites)
   const askai = siteOf(report, "askai")
@@ -490,4 +496,101 @@ test("readiness: a recorded marker failure outranks even a precomputed opt-in bo
     toolOptIn: true, now })
   expect(r.toolCall.advertised).toBe(false)
   expect(r.toolCall.reason).not.toBe("opt-in-enabled")
+})
+
+// Connect-fix lane: an unconfigured install defaults to Chrome, so
+// doctor must probe Chrome/Edge presence and warn naming the browser
+// instead of reporting ready on an Edge-only (or browser-less) machine.
+test("doctor warns naming Edge when unconfigured and only Microsoft Edge is found", async () => {
+  const report = await doctorWithSites({}, {
+    browserProbe: async () => ({ chrome: false, msedge: true })
+  })
+  const browser = checkOf(report, "browser")
+  expect(browser).toBeDefined()
+  expect(browser.ok).toBe(true)
+  expect(browser.warning).toBe(true)
+  expect(browser.detail).toContain("Google Chrome was not found")
+  expect(browser.detail).toContain("Microsoft Edge was found")
+  expect(browser.detail).toContain("install Google Chrome")
+  expect(browser.detail).toContain('"channel": "msedge"')
+  expect(formatReport(report)).toContain("WARN browser:")
+})
+
+test("doctor warns naming both browsers when unconfigured and neither is found", async () => {
+  const report = await doctorWithSites({}, {
+    browserProbe: async () => ({ chrome: false, msedge: false })
+  })
+  const browser = checkOf(report, "browser")
+  expect(browser).toBeDefined()
+  expect(browser.ok).toBe(true)
+  expect(browser.warning).toBe(true)
+  expect(browser.detail).toContain("neither Google Chrome nor Microsoft Edge was found")
+  expect(browser.detail).toContain("install Google Chrome or Microsoft Edge")
+  expect(browser.detail).toContain("BROWSER_LAUNCH_FAILED")
+})
+
+test("doctor names Google Chrome when unconfigured and Chrome is found", async () => {
+  const report = await doctorWithSites({}, {
+    browserProbe: async () => ({ chrome: true, msedge: false })
+  })
+  const browser = checkOf(report, "browser")
+  expect(browser).toBeDefined()
+  expect(browser.ok).toBe(true)
+  expect(browser.warning).toBeFalsy()
+  expect(browser.detail).toContain("Google Chrome was found")
+  expect(browser.detail).toContain("used by default")
+})
+
+test("doctor probes an explicit msedge channel instead of assuming Edge exists", async () => {
+  let probes = 0
+  const sites = Object.fromEntries(
+    ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
+      .map((id) => [id, { channel: "msedge" }]))
+  const report = await doctorWithSites(sites, {
+    browserProbe: async () => { probes++; return { chrome: false, msedge: false } }
+  })
+  // An explicit channel is never substituted, so its presence is
+  // probed once and a missing Edge warns by name.
+  expect(probes).toBe(1)
+  expect(checkOf(report, "browser")).toBeUndefined()
+  const edge = checkOf(report, "browser-msedge")
+  expect(edge).toBeDefined()
+  expect(edge.warning).toBe(true)
+  expect(edge.detail).toContain('"channel": "msedge"')
+})
+
+test("doctor browser warning names only the unconfigured sites", async () => {
+  const report = await doctorWithSites({ gemma: { channel: "msedge" } }, {
+    browserProbe: async () => ({ chrome: false, msedge: true })
+  })
+  const browser = checkOf(report, "browser")
+  expect(browser.warning).toBe(true)
+  expect(browser.detail).toContain("duckai")
+  expect(browser.detail).not.toContain("gemma")
+})
+
+test("browser presence probe checks Windows install locations and Linux PATH without leaking paths", async () => {
+  const win = await probeBrowserPresence({
+    platform: "win32",
+    env: {
+      ProgramFiles: "C:\\Program Files",
+      "ProgramFiles(x86)": "C:\\Program Files (x86)",
+      LOCALAPPDATA: "C:\\Users\\fixture\\AppData\\Local",
+      PATH: ""
+    },
+    fileExists: async (path) =>
+      path.endsWith("Microsoft\\Edge\\Application\\msedge.exe")
+  })
+  expect(win).toEqual({ chrome: false, msedge: true })
+  const linux = await probeBrowserPresence({
+    platform: "linux",
+    env: { PATH: "/opt/fixture-bin:/usr/bin" },
+    fileExists: async (path) => path === "/usr/bin/google-chrome"
+  })
+  expect(linux).toEqual({ chrome: true, msedge: false })
+  const check = browserPresenceCheck({
+    chrome: false, msedge: true, unconfiguredSiteIds: ["duckai"] })
+  expect(check.detail).not.toContain("C:\\")
+  expect(browserPresenceCheck({
+    chrome: false, msedge: false, unconfiguredSiteIds: [] })).toBeNull()
 })

@@ -97,8 +97,11 @@ test("public access-gate review cannot launch accidentally, sign in or submit an
   await expect(inspectAccessGate({ url: () => "https://evil.test/" }, "arena")).rejects.toThrow("BROWSER_LOGIN_REQUIRED")
   const source = readFileSync(new URL("../../scripts/review-access-gates.mjs", import.meta.url), "utf8")
   expect(source).not.toMatch(/\.(?:addCookies|cookies|storageState|screenshot|request|fetch)\s*\(/)
-  expect(source).toContain('getByRole("button", { name: "Ask AI", exact: true })')
-  expect(source).toContain('report.dispatchCount = 1')
+  // The AskAI hero form is a landing form, never a chat composer:
+  // the research script observes it and must not fill or submit it.
+  expect(source).toContain("askai-hero-form-observed-not-submitted")
+  expect(source).not.toContain('getByRole("button", { name: "Ask AI"')
+  expect(source).not.toMatch(/#heroTextarea"[\s\S]{0,200}\.fill\(/)
 })
 
 test("Gemma guest-validated production map is the same one exercised by research", async () => {

@@ -28,7 +28,7 @@
 //   separate headed windows, and could only be seeded per account
 //   by copying cookies/storage state — which MaxRouter forbids.
 // So "one browser, one window per site" is realised as one window
-// per site slot (at most seven, opened on demand, idle-closed, and
+// per site slot (at most eight, opened on demand, idle-closed, and
 // capped concurrently by the budget), with account switching
 // serialised inside the site slot: close the site's current account
 // window, then open the target account's profile window. It is one
@@ -46,7 +46,7 @@
 // estimate band or a caller-measured byte count passed through.
 
 export const ONE_BROWSER_MODE = "one-window-per-site"
-export const MAX_SITES = 7
+export const MAX_SITES = 8
 export const MAX_ACCOUNTS_PER_SITE = 5
 // Budget defaults: light first. At most three site windows open at
 // once by default (the other sites stay closed until used, and an
@@ -131,7 +131,7 @@ export const WINDOW_MODEL_OPTIONS = Object.freeze([
     parallelSites: true,
     persistentProfiles: true,
     cookieCopying: false,
-    verdict: "rejected by the owner window model: up to 35 account windows (and a tab per model) is exactly the sprawl and memory cost this design removes"
+    verdict: "rejected by the owner window model: up to 40 account windows (and a tab per model) is exactly the sprawl and memory cost this design removes"
   })
 ])
 
@@ -366,7 +366,7 @@ export function planSiteTab({ need, tabs = [], budget: budgetInput,
 // --- Opening a site window under the concurrent-window budget -----------------
 
 const LIVE_FLAGS = ["busy", "awaitingTool", "uncertain", "challenge",
-  "queued", "draftUnsent"]
+  "paused", "queued", "draftUnsent"]
 export function liveBlockers(activity = {}) {
   return LIVE_FLAGS.filter((flag) => activity?.[flag] === true
     || (typeof activity?.[flag] === "number" && activity[flag] > 0))
@@ -421,7 +421,7 @@ export function planAccountSwitch({ current = null, target, activity = {},
   const to = normalizeWindowAccount(target)
   if (!["chat", "discover-models", "connect", "sign-in"].includes(purpose))
     throw fail("ONE_BROWSER_SWITCH_INVALID", "unknown switch purpose")
-  if (!to.enabled && purpose !== "connect")
+  if (!to.enabled && purpose !== "connect" && purpose !== "sign-in")
     return Object.freeze({ action: "refuse", code: "ONE_BROWSER_ACCOUNT_DISABLED",
       detail: `${to.label} is disabled on ${to.siteLabel}; enable it before switching to it`,
       from: null, to })

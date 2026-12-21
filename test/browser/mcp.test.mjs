@@ -12,17 +12,17 @@ async function connect(harness) {
   await client.connect(b)
   return { client, server }
 }
-test("MCP initializes through the standard SDK and advertises six maxrouter tools plus multiverse aliases", async () => {
+test("MCP initializes through the standard SDK and advertises seven maxrouter tools plus multiverse aliases", async () => {
   const harness = new BrowserHarness({ connections: {} })
   const { client, server } = await connect(harness)
   try {
     const { tools } = await client.listTools()
-    expect(tools.map((tool) => tool.name)).toEqual(["maxrouter_sites", "maxrouter_models", "maxrouter_chat", "maxrouter_close_conversation", "maxrouter_model_test", "maxrouter_status", "multiverse_sites", "multiverse_models", "multiverse_chat", "multiverse_close_conversation", "multiverse_model_test", "multiverse_status"])
+    expect(tools.map((tool) => tool.name)).toEqual(["maxrouter_sites", "maxrouter_models", "maxrouter_chat", "maxrouter_close_conversation", "maxrouter_model_test", "maxrouter_accounts", "maxrouter_status", "multiverse_sites", "multiverse_models", "multiverse_chat", "multiverse_close_conversation", "multiverse_model_test", "multiverse_accounts", "multiverse_status"])
     const sites = await client.callTool({ name: "maxrouter_sites", arguments: {} })
     const aliasSites = await client.callTool({ name: "multiverse_sites", arguments: {} })
-    expect(JSON.parse(aliasSites.content[0].text).sites).toHaveLength(7)
+    expect(JSON.parse(aliasSites.content[0].text).sites).toHaveLength(8)
     const parsed = JSON.parse(sites.content[0].text)
-    expect(parsed.sites).toHaveLength(7)
+    expect(parsed.sites).toHaveLength(8)
     expect(parsed.sites.every((site) => !site.connectionConfigured && !site.liveChatVerified)).toBe(true)
     expect(tools.find((tool) => tool.name === "maxrouter_chat").annotations.idempotentHint).toBe(false)
     const missing = await client.callTool({ name: "multiverse_models", arguments: { site: "gemma" } })
@@ -70,7 +70,10 @@ test("MCP cancellation notification aborts the in-flight browser operation", asy
   }, dispose: async () => {} })
   try {
     const controller = new AbortController()
-    const result = client.callTool({ name: "multiverse_chat", arguments: { site: "gemma" } }, undefined, { signal: controller.signal })
+    const result = client.callTool({ name: "multiverse_chat", arguments: {
+      site: "gemma", model: "ui-choice", conversationId: "host-session",
+      agent: "planner", messages: [{ role: "user", content: "fixture" }] } },
+    undefined, { signal: controller.signal })
     await entered
     controller.abort()
     await expect(result).rejects.toThrow()
@@ -196,5 +199,20 @@ test("MCP errors preserve model-test codes and surface sanitized discovery and s
     })
     expect(result.content[0].text).not.toContain("secret")
     expect(result.content[0].text).not.toContain("private.test")
+  } finally { await client.close(); await server.close() }
+})
+
+test("MCP nested message fields are schema-bound; spill never reaches harness", async () => {
+  let seen = 0
+  const harness = { chat: async () => { seen++; return { text: "x" } },
+    dispose: async () => {} }
+  const { client, server } = await connect(harness)
+  try {
+    const result = await client.callTool({ name: "maxrouter_chat", arguments: {
+      site: "gemma", model: "ui-choice", conversationId: "s", agent: "a",
+      messages: [{ role: "tool", content: "x", tool_call_id: "c1",
+        spill: { locator: "fixture" } }] } })
+    expect(result.isError).toBe(true)
+    expect(seen).toBe(0)
   } finally { await client.close(); await server.close() }
 })

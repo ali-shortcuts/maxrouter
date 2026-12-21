@@ -126,19 +126,20 @@ test("one tab per site: every model switches inside the site tab, never a tab pe
   await second.release()
 })
 
-test("all seven sites live as seven labeled tabs in the one window", async () => {
+test("all eight sites live as eight labeled tabs in the one window", async () => {
   const host = fakeHost()
   const wm = manager(host)
-  const sites = ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena"]
+  const sites = ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
   const leases = []
   for (const siteId of sites)
     leases.push(await wm.acquire({ siteId, accountSlot: "guest", modelLabel: "M" }))
   expect(host.liveWindows()).toBe(1)
-  expect(host.liveTabs()).toBe(7)
+  expect(host.liveTabs()).toBe(8)
   const labels = wm.snapshot().tabs.map((t) => t.label)
   expect(labels).toContain("Duck.ai · guest · M")
   expect(labels).toContain("Arena · guest · M")
-  expect(new Set(labels).size).toBe(7)
+  expect(labels).toContain("DeepSeek Chat · guest · M")
+  expect(new Set(labels).size).toBe(8)
   for (const lease of leases) await lease.release()
 })
 

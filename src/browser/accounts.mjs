@@ -1,5 +1,5 @@
 // Multi-account core (owner-approved): up to five account slots per
-// site, for all seven sites, generic over the site allowlist.
+// site, for all eight sites, generic over the site allowlist.
 //
 // Design invariants:
 // - Each account owns exactly one isolated browser profile directory,
@@ -28,7 +28,7 @@
 //   activates the enabled account.
 // - Public account views omit profileId so UIs/logs cannot leak it;
 //   internal callers use profileIdForAccount / includeProfileId.
-// - Bounds: 5 accounts/site (35 total), 40-codepoint labels, 64 KiB
+// - Bounds: 5 accounts/site (40 total), 40-codepoint labels, 64 KiB
 //   registry file, bounded leases. All mutations are pure functions
 //   over a strictly validated, frozen registry; the store adds an
 //   atomic, locked, owner-only file (accounts.json in the MaxRouter
@@ -45,7 +45,7 @@ import { randomUUID } from "node:crypto"
 import { SITES, siteById } from "./sites.mjs"
 import { newProfileId, profilePath, profileRoot, removeProfile, validProfileId } from "./profiles.mjs"
 import { configDir } from "./config.mjs"
-import { readBoundedLocalText } from "./local-text.mjs"
+import { readBoundedLocalText, localFileTrustIssues, trustIssueRefuses } from "./local-text.mjs"
 
 export const ACCOUNT_REGISTRY_VERSION = 1
 export const MAX_ACCOUNTS_PER_SITE = 5
@@ -91,6 +91,11 @@ export function normalizeAccountLabel(label) {
   // collapsed into spaces; a tab is the only tolerated separator.
   if (/[\u0000-\u0008\u000a-\u001f\u007f]/u.test(label))
     fail("ACCOUNT_LABEL_INVALID", "label contains control characters")
+  // Bidi overrides/isolates and zero-width space/BOM can make one
+  // account label render as another; ZWNJ/ZWJ stay allowed (real
+  // Persian/Arabic-script labels need them).
+  if (/[\u200b\u202a-\u202e\u2066-\u2069\ufeff]/u.test(label))
+    fail("ACCOUNT_LABEL_INVALID", "label contains invisible formatting characters")
   const normalized = label.normalize("NFC").trim().replace(/\s+/gu, " ")
   if (!normalized || [...normalized].length > MAX_ACCOUNT_LABEL_LENGTH
     || new TextEncoder().encode(normalized).length > MAX_ACCOUNT_LABEL_BYTES
@@ -134,7 +139,7 @@ function validateAccount(raw, siteId) {
 
 /**
  * Strictly parse a registry object or JSON text into the canonical
- * frozen form (all seven sites present, accounts sorted by slot).
+ * frozen form (all eight sites present, accounts sorted by slot).
  * Unknown fields, duplicate ids/profiles/labels/slots, more than five
  * accounts per site and broken active-account invariants all fail
  * closed; nothing is repaired silently.
@@ -444,7 +449,7 @@ export function mergeLegacyConnections(registry, connections, options = {}) {
   const current = parseAccountRegistry(registry)
   const entries = []
   for (const [siteId, profileId] of Object.entries(connections)) {
-    siteById(siteId) // UNKNOWN_SITE for anything outside the seven
+    siteById(siteId) // UNKNOWN_SITE for anything outside the eight
     if (!validProfileId(profileId)) invalidRegistry("legacy profile reference is invalid")
     entries.push({ siteId, profileId })
   }
@@ -578,9 +583,14 @@ async function acquireRegistryLock(file) {
     if (error?.code !== "EEXIST")
       fail("ACCOUNT_REGISTRY_UNAVAILABLE", "check local directory permissions and disk space")
     try {
-      const [stat, text] = await Promise.all([
-        fs.stat(`${file}.lock`), fs.readFile(`${file}.lock`, "utf8")])
-      const owner = JSON.parse(text)
+      // A planted lock must not be followed or read unbounded: only
+      // a small regular non-symlink lock file can prove staleness.
+      const stat = await fs.lstat(`${file}.lock`)
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096)
+        fail("ACCOUNT_REGISTRY_BUSY", "another MaxRouter process is updating accounts; retry")
+      const owner = JSON.parse(await fs.readFile(`${file}.lock`, "utf8"))
+      if (!Number.isInteger(owner?.pid) || owner.pid <= 1 || owner.pid > 2_147_483_647)
+        fail("ACCOUNT_REGISTRY_BUSY", "another MaxRouter process is updating accounts; retry")
       let alive = true
       try { process.kill(owner.pid, 0) }
       catch (killError) { alive = killError?.code === "EPERM" }
@@ -648,8 +658,9 @@ export class AccountRegistryStore {
     try { await fs.mkdir(dir, { recursive: true, mode: 0o700 }) }
     catch { fail("ACCOUNT_REGISTRY_UNAVAILABLE", "check local directory permissions and disk space") }
     const dirStat = await fs.lstat(dir).catch(() => null)
-    if (!dirStat?.isDirectory() || dirStat.isSymbolicLink())
-      fail("ACCOUNT_REGISTRY_UNTRUSTED", "account registry directory is not trusted")
+    if (!dirStat?.isDirectory() || dirStat.isSymbolicLink()
+      || localFileTrustIssues({ dir: dirStat }).some(trustIssueRefuses))
+      fail("ACCOUNT_REGISTRY_UNTRUSTED", "account registry directory is a symlink, owned by another user, or world-writable; nothing was written")
     const lock = await acquireRegistryLock(this.file)
     const temporary = `${this.file}.${randomUUID()}.tmp`
     let result, persisted = false, cleanupPending = false, committed = false

@@ -50,6 +50,11 @@ function parsePlainCookies(text, host, now) {
     // extra cookies named Secure/HttpOnly/Priority/... sent to the site.
     if (current && ["secure", "httponly", "priority", "partitioned", "sameparty", "samesite"].includes(lower) && lower !== "samesite")
       throw cookieError("COOKIE_IMPORT_INVALID", "unknown-attribute", rows.length - 1)
+    // An attribute before any cookie (Domain=x; a=1) is likewise not
+    // a cookie: it would mint a site cookie literally named Domain.
+    if (!current && (PLAIN_ATTRIBUTES.has(lower)
+      || ["secure", "httponly", "priority", "partitioned", "sameparty"].includes(lower)))
+      throw cookieError("COOKIE_IMPORT_INVALID", "unknown-attribute", 0)
     if (current && PLAIN_ATTRIBUTES.has(lower)) {
       // A repeated attribute is ambiguous (Set-Cookie vs Cookie-header
       // paste); never let the later value silently overwrite the first.

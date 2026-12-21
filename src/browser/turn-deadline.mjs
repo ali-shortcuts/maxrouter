@@ -1,0 +1,242 @@
+// Global host-turn deadline + timing thresholds (lane D).
+//
+// One host turn gets ONE active-time budget (turnTimeoutMs, defaulting
+// to timeoutMs) that covers queueing, preparation, catalogue/model
+// selection, every internal repair/chunk send and generation
+// observation together. Previously timeoutMs bounded only the
+// observation after each individual dispatch, so queue + prep +
+// challenge + repair + chunk each minted a fresh budget and the host
+// spinner could run many multiples of the documented bound.
+//
+// A visible human challenge earns wall-clock credit on top of the
+// active budget, but the credit is a single shared pool
+// (captchaWaitMs total per host turn): a challenge that clears and
+// flaps back, a second pre-submit pause, or a repair send hitting a
+// new challenge all draw from the same pool and can never extend the
+// deadline indefinitely. When the pool is exhausted the remaining
+// active budget keeps burning, and expiry is a precise
+// BROWSER_HOST_TURN_TIMEOUT: pre-dispatch it proves nothing was sent,
+// post-dispatch it is uncertain and the turn is reconciled from tab
+// evidence, never resent.
+//
+// Streaming honesty: the website boundary is buffered. No partial
+// text is ever emitted as a host chunk, so a slow generation is
+// silence until the proven final answer (or this deadline). The
+// silence thresholds below are the false-final guard for that model:
+// without an explicit terminal marker, a short burst pause must not
+// be read as completion.
+
+export const DEFAULT_TURN_TIMEOUT_MS = 120_000
+export const DEFAULT_CAPTCHA_WAIT_MS = 300_000
+// Absolute cap for any single queue wait that is not already bounded
+// by a host-turn deadline (serial profile queue, probe lane, pool
+// claim waiters, window gate, window-manager tab queue). A queued
+// waiter that expires is removed and its work never starts later.
+export const DEFAULT_QUEUE_WAIT_MS = 300_000
+export const MAX_QUEUE_WAIT_MS = 3_600_000
+
+const finiteOr = (value, fallback) =>
+  Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback
+
+export function queueTimeoutError(stage, capMs) {
+  const safeStage = typeof stage === "string"
+    && /^[a-z][a-z0-9-]{0,63}$/.test(stage) ? stage : "queued"
+  const error = new Error(
+    `BROWSER_QUEUE_TIMEOUT: waited in the ${safeStage} queue past its `
+    + `${Math.round(finiteOr(capMs, DEFAULT_QUEUE_WAIT_MS) / 1000)}s cap; `
+    + "nothing was dispatched and the queued work will not start later")
+  Object.defineProperties(error, {
+    queueTimeout: { value: true, configurable: true },
+    browserStage: { value: safeStage, configurable: true },
+    notDispatched: { value: true, configurable: true },
+    dispatchAttempted: { value: false, configurable: true },
+    automaticRetry: { value: false, configurable: true }
+  })
+  return error
+}
+
+// Resolve a caller queue cap: an explicit finite cap wins, a
+// host-turn deadline's remaining active budget bounds it further,
+// and the absolute default applies when neither is given. The result
+// is always finite and positive: no queue waits forever.
+export function resolveQueueWaitMs({ queueTimeoutMs = null, deadline = null } = {}) {
+  let cap = Number.isFinite(queueTimeoutMs)
+    ? Math.min(Math.max(1, Math.floor(queueTimeoutMs)), MAX_QUEUE_WAIT_MS)
+    : DEFAULT_QUEUE_WAIT_MS
+  if (deadline && typeof deadline.remainingMs === "function")
+    cap = Math.min(cap, Math.max(1, deadline.remainingMs()))
+  return cap
+}
+
+// Silence required before stable text may be read as the final
+// answer. An explicit done marker is terminal proof, so a short
+// stability window only guards the final render. Busy-detach alone
+// (the Duck.ai/Gemma shape, no done selector) can be a burst pause
+// between reasoning/answer phases, so the text must hold through a
+// long silence. Never seeing busy at all is the weakest evidence
+// (fast generation, or a missed busy marker over a partial), so it
+// needs the longest silence.
+export function completionStableMs({ explicitDone = false, sawBusy = false } = {}) {
+  if (explicitDone) return 1000
+  return sawBusy ? 5000 : 8000
+}
+
+// Stop/busy marker stuck visible while text sits stable: completion
+// on stability alone is a guess against the site's own busy signal,
+// so it needs a silence far beyond streaming chunk cadence and
+// burst pauses, whether or not the text was seen to change.
+export function busyStuckStableMs({ textChanged = false } = {}) {
+  return textChanged ? 30_000 : 30_000
+}
+
+// Reconciliation landed/draft proof: at least three reads spanning
+// this silence, all agreeing. Two reads 400ms apart can both land
+// inside one burst pause and record a partial as the answer, or
+// declare an exact draft undispatched moments before a delayed
+// submit lands (duplicate dispatch on resume).
+export function reconcileStableMs({ explicitDone = false } = {}) {
+  return explicitDone ? 1500 : 3000
+}
+export const RECONCILE_MIN_READS = 3
+
+export function createHostTurnDeadline({
+  timeoutMs = DEFAULT_TURN_TIMEOUT_MS,
+  turnTimeoutMs = null,
+  captchaWaitMs = DEFAULT_CAPTCHA_WAIT_MS,
+  now = Date.now
+} = {}) {
+  const activeBudgetMs = finiteOr(turnTimeoutMs, finiteOr(timeoutMs, DEFAULT_TURN_TIMEOUT_MS))
+  const challengeBudgetMs = Number.isFinite(captchaWaitMs)
+    ? Math.min(Math.max(0, Math.floor(captchaWaitMs)), 900_000)
+    : DEFAULT_CAPTCHA_WAIT_MS
+  const clock = () => {
+    const value = now()
+    return Number.isFinite(value) ? value : Date.now()
+  }
+  const startedAt = clock()
+  let challengeUsedMs = 0
+  let challengeDepth = 0
+  let challengeSince = null
+  // Plugin-imposed pacing (probe dispatch stagger, probe-lane queue)
+  // is not site generation: a queued probe must not burn its active
+  // budget before dispatch, or healthy models late in a parallel
+  // round time out on queueing alone. Bounded shared pool, separate
+  // from the human-challenge credit.
+  const pacingBudgetMs = 60_000
+  let pacingUsedMs = 0
+  let pacingDepth = 0
+  let pacingSince = null
+
+  const challengeCreditMs = () => {
+    const inProgress = challengeSince === null
+      ? 0 : Math.max(0, clock() - challengeSince)
+    return Math.min(challengeBudgetMs, challengeUsedMs + inProgress)
+  }
+  const pacingCreditMs = () => {
+    const inProgress = pacingSince === null
+      ? 0 : Math.max(0, clock() - pacingSince)
+    return Math.min(pacingBudgetMs, pacingUsedMs + inProgress)
+  }
+  const deadlineAt = () =>
+    startedAt + activeBudgetMs + challengeCreditMs() + pacingCreditMs()
+  const remainingMs = () => Math.max(0, deadlineAt() - clock())
+  const challengeRemainingMs = () =>
+    Math.max(0, challengeBudgetMs - challengeCreditMs())
+  const expired = () => remainingMs() <= 0
+
+  const timeoutError = (stage, { dispatched = false } = {}) => {
+    const safeStage = typeof stage === "string"
+      && /^[a-z][a-z0-9-]{0,63}$/.test(stage) ? stage : "host-turn"
+    const error = new Error(
+      `BROWSER_HOST_TURN_TIMEOUT: the host turn exceeded its total `
+      + `${Math.round(activeBudgetMs / 1000)}s active budget`
+      + (challengeBudgetMs
+        ? ` plus up to ${Math.round(challengeBudgetMs / 1000)}s of shared human-challenge pause`
+        : "")
+      + ` at stage ${safeStage}; `
+      + (dispatched === true
+        ? "the turn may already have been sent, so it is uncertain, will not be resent, and must be reconciled from tab evidence"
+        : dispatched === false
+          ? "nothing was dispatched for this stage and it will not start later"
+          : "the recorded dispatch state stands, nothing will be resent, and an uncertain turn must be reconciled from tab evidence"))
+    Object.defineProperties(error, {
+      hostTurnTimeout: { value: true, configurable: true },
+      browserStage: { value: safeStage, configurable: true },
+      ...(dispatched === null || dispatched === undefined
+        ? {}
+        : { dispatchAttempted: { value: dispatched === true, configurable: true } }),
+      ...(dispatched === false
+        ? { notDispatched: { value: true, configurable: true } }
+        : { resumable: { value: true, configurable: true } }),
+      automaticRetry: { value: false, configurable: true },
+      turnTimeoutMs: { value: activeBudgetMs, configurable: true }
+    })
+    return error
+  }
+
+  return Object.freeze({
+    startedAt,
+    activeBudgetMs,
+    challengeBudgetMs,
+    deadlineAt,
+    remainingMs,
+    challengeRemainingMs,
+    expired,
+    timeoutError,
+    assert(stage, options = {}) {
+      if (expired()) throw timeoutError(stage, options)
+    },
+    // Mark a human-challenge pause. Nested/overlapping marks (the
+    // runtime pause and the sendChat observation can both see the
+    // same challenge) share one credit interval; the returned end
+    // function is idempotent. Credit stops accruing at the shared
+    // cap, so flapping can never extend the deadline indefinitely.
+    beginChallenge() {
+      if (challengeDepth === 0) challengeSince = clock()
+      challengeDepth++
+      let ended = false
+      return () => {
+        if (ended) return
+        ended = true
+        challengeDepth = Math.max(0, challengeDepth - 1)
+        if (challengeDepth === 0 && challengeSince !== null) {
+          challengeUsedMs = Math.min(challengeBudgetMs,
+            challengeUsedMs + Math.max(0, clock() - challengeSince))
+          challengeSince = null
+        }
+      }
+    },
+    challengeActive: () => challengeDepth > 0,
+    beginPacing() {
+      if (pacingDepth === 0) pacingSince = clock()
+      pacingDepth++
+      let ended = false
+      return () => {
+        if (ended) return
+        ended = true
+        pacingDepth = Math.max(0, pacingDepth - 1)
+        if (pacingDepth === 0 && pacingSince !== null) {
+          pacingUsedMs = Math.min(pacingBudgetMs,
+            pacingUsedMs + Math.max(0, clock() - pacingSince))
+          pacingSince = null
+        }
+      }
+    },
+    // Resolve/reject helper for caller-visible racing: rejects with
+    // the precise timeout error once the deadline truly expires
+    // (challenge credit keeps pushing it out only up to the cap).
+    // The underlying work is not cancelled here; dispatch gates
+    // assert the deadline so expired work never sends later.
+    expiryPromise(stage, options = {}) {
+      return new Promise((_, reject) => {
+        const check = () => {
+          if (expired()) { reject(timeoutError(stage, options)); return }
+          const wait = Math.min(Math.max(10, remainingMs()), 250)
+          const timer = setTimeout(check, wait)
+          timer.unref?.()
+        }
+        check()
+      })
+    }
+  })
+}

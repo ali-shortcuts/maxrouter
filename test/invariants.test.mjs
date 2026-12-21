@@ -16,11 +16,23 @@ const shipped = [...shippedSources("src/"), read("index.mjs"), read("opencode.mj
 
 test("browser transport cannot call remote APIs or extract session secrets", () => {
   // Host fetch is only a local SDK-shaped function. It never calls global fetch.
-  for (const banned of [/\bfetch\s*\(/, /\b(?:context|page)\.request\b/, /\.cookies\s*\(/, /\.storageState\s*\(/, /localStorage/, /sessionStorage/, /\.route\s*\(/, /\.on\(["'](?:request|response)["']/, /grant_type=/, /\/nextjs-api\//, /\/auth\/refresh/]) {
+  for (const banned of [/\bfetch\s*\(/, /\b(?:context|page)\.request\b/, /\.cookies\s*\(/, /\.storageState\s*\(/, /localStorage/, /sessionStorage/, /\.route\s*\(/, /\.on\(["']request["']/, /grant_type=/, /\/nextjs-api\//, /\/auth\/refresh/]) {
     // provider.mjs defines the host's fetch method, not a network call.
     const source = runtime.replace("async fetch(input, init = {})", "async hostTransport(input, init = {})")
     expect(banned.test(source)).toBe(false)
   }
+  // The one response listener allowed anywhere is navigation.mjs
+  // observing only the main-frame document status (403 interstitials
+  // that never reach DOMContentLoaded); it must never read headers,
+  // body or text, and no other module may listen to responses.
+  const navigation = read("src/browser/navigation.mjs")
+  const elsewhere = readdirSync(new URL("src/browser/", root))
+    .filter((file) => file.endsWith(".mjs") && file !== "navigation.mjs")
+    .map((file) => read(`src/browser/${file}`)).join("\n")
+  expect(/\.on\(["']response["']/.test(elsewhere)).toBe(false)
+  expect(navigation).toContain('page.on("response", onResponse)')
+  for (const banned of [/\.headers\s*\(/, /\.text\s*\(/, /\.body\s*\(/, /\.allHeaders\s*\(/, /\.headerValue\s*\(/])
+    expect(banned.test(navigation)).toBe(false)
   expect(runtime).toContain("launchPersistentContext")
   expect(runtime).toContain("headless: false")
 })

@@ -191,7 +191,9 @@ describe("cookie entry cannot repair a missing map, even when the page cannot be
       expect(text).toContain("No chat was sent")
       expect(text).not.toContain("fixture-only")
       for (const helper of runtime.helpers) helper.cancel()
-      await expect(flow.callback()).rejects.toThrow("BROWSER_SIGN_IN_CANCELLED")
+      // The confirm already settled the attempt with the precise
+      // missing-map code; a later cancel cannot rewrite it.
+      await expect(flow.callback()).rejects.toThrow("BROWSER_MAPPING_REQUIRED")
     } finally { await runtime.dispose() }
   })
 })
@@ -226,7 +228,7 @@ describe("manual Google diagnostics name the actual evidence per site", () => {
     const { runtime, seen } = untouchedRuntime("t3-chat")
     try {
       await expect(runtime.authorize("google")).rejects.toThrow(
-        "BROWSER_GOOGLE_NOT_AVAILABLE: T3 Chat does not offer Continue with Google; use guest access or paste own site cookies instead")
+        "BROWSER_GOOGLE_NOT_AVAILABLE: no Continue with Google was observed on the T3 Chat guest landing or after-send page")
       expect(seen.opened).toBe(0)
     } finally { await runtime.dispose() }
   })

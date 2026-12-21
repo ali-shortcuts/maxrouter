@@ -1,11 +1,17 @@
 // Installed-OpenCode host-contract acceptance for MaxRouter (Mode A).
 //
 // What this proves, against a real installed OpenCode 2.x binary:
-//   version -> plugin load (./server entrypoint) -> all seven site
-//   providers connect and list scoped ui2- models -> capability name
-//   suffixes -> a full host tool loop (model requests read, then edit,
-//   OpenCode executes both in a temporary workspace, correlated results
-//   return, the file actually changes) -> a malformed-marker refusal
+//   version -> plugin load (./server entrypoint) -> all eight site
+//   providers connect; only the four driver sites (Duck.ai, Gemma,
+//   Arena candidate, DeepSeek Chat as deepseek-chat) list scoped
+//   ui2- models, while the four mapping-required sites
+//   list zero models and dispatch zero turns (fail-closed, never a
+//   fake catalogue) -> capability name
+//   suffixes -> full host agent loops on the Duck.ai and Gemma
+//   identities in varied order (read/search/edit/shell; OpenCode
+//   executes every tool in a temporary workspace, correlated results
+//   return, the file actually changes and the shell verification
+//   prints its marker) -> a malformed-marker refusal
 //   surfaces its precise code instead of executing anything.
 //
 // What it never proves: a live website. No live login, no browser, no
@@ -23,7 +29,7 @@
 //   --opencode   Path to the installed opencode binary
 //                (default: "opencode" from PATH).
 //   --load-only  Load the unmodified shipped copy only: version, plugin
-//                activation and the seven providers listed, but no
+//                activation and the eight providers listed, but no
 //                connect attempt (connecting for real would open a
 //                browser), so model/tool checks report SKIP, not PASS.
 //
@@ -46,7 +52,17 @@ import { tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
-const SITE_IDS = ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena"]
+const SITE_IDS = ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
+// Host provider IDs differ from site IDs only for DeepSeek Chat
+// (deepseek-chat, avoiding Magpie/OpenCode's built-in DeepSeek API
+// catalogue). Duck.ai/Gemma/DeepSeek have reviewed drivers and Arena
+// lists through its candidate structural driver; the other four must
+// stay mapping-required with zero listed models and zero dispatch.
+const PROVIDER_ID = { deepseek: "deepseek-chat" }
+const providerIdOf = (siteId) => PROVIDER_ID[siteId] ?? siteId
+const PROVIDER_IDS = SITE_IDS.map(providerIdOf)
+const MAPPED_SITE_IDS = ["duckai", "gemma", "arena", "deepseek"]
+const UNMAPPED_SITE_IDS = SITE_IDS.filter((id) => !MAPPED_SITE_IDS.includes(id))
 const DOUBLE_MARKER = "MAXROUTER_ACCEPTANCE_DOUBLE_TEMP_COPY_ONLY"
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 
@@ -137,8 +153,16 @@ BrowserRuntime.prototype.authorize = async function (mode) {
 BrowserRuntime.prototype.models = async function () {
   log("models", this.site.id)
   const rows = ["a", "b"].map((suffix) => {
-    const value = "acceptance-fixture-" + this.site.id + "-" + suffix
-    const identity = createModelIdentity({ site: this.site.id, value, name: "Acceptance Fixture Model" })
+    // Site-valid scoped identities: DeepSeek toggle combinations and
+    // Arena named Chat+Text only; generic values elsewhere.
+    const value = this.site.id === "deepseek"
+      ? (suffix === "a" ? "deepseek-chat:search-on+deepthink-off" : "deepseek-chat:search-on+deepthink-on")
+      : "acceptance-fixture-" + this.site.id + "-" + suffix
+    const identity = createModelIdentity(this.site.id === "deepseek"
+      ? { site: "deepseek", mode: "chat", value, name: "Acceptance Fixture Model", kind: "router" }
+      : this.site.id === "arena"
+        ? { site: "arena", mode: "Chat", modality: "Text", value, name: "Acceptance Fixture Model", kind: "named" }
+        : { site: this.site.id, value, name: "Acceptance Fixture Model" })
     return [identity.id, { id: identity.id, name: "Acceptance Fixture Model", value,
       identity: { site: identity.site, mode: identity.mode, modality: identity.modality,
         provider: identity.provider, value: identity.value } }]
@@ -153,22 +177,80 @@ BrowserRuntime.prototype.chatTurn = async function (profile, request, signal, sc
     .map((m) => typeof m.content === "string" ? m.content : JSON.stringify(m.content)).join("\\n")
   const toolMsgs = msgs.filter((m) => m.role === "tool")
   const scenario = userText.includes("ACCEPTANCE:malformed") ? "malformed"
-    : userText.includes("ACCEPTANCE:read-edit") ? "read-edit" : "other"
-  // Counts/presence only: system/tool content never enters the log.
+    : userText.includes("ACCEPTANCE:agent-loop") ? "agent-loop" : "other"
+  const offered = (request.tools ?? []).map((tool) => ({
+    name: tool?.function?.name,
+    props: Object.keys(tool?.function?.parameters?.properties ?? {})
+  })).filter((tool) => typeof tool.name === "string")
+  // Counts/names only: system/tool content never enters the log.
   log("chatTurn", this.site.id, scenario, "toolMsgs=" + toolMsgs.length,
-    "tools=" + (request.tools ?? []).length,
+    "tools=" + offered.length,
+    "toolNames=" + offered.map((tool) => tool.name).join(","),
     "system=" + msgs.filter((m) => m.role === "system" || m.role === "developer").length)
   const done = (text, toolCall = null) =>
     ({ text, toolCall, conversationId: scope?.key ?? "acceptance-conv", cached: false })
   if (scenario === "malformed") throw new Error("BROWSER_TOOL_CALL_INVALID")
-  if (scenario === "read-edit") {
-    if (toolMsgs.length === 0)
-      return done("", call("call_accept_read", "read", { path: WORK + "/hello.txt" }))
-    if (toolMsgs.length === 1)
-      return done("", call("call_accept_edit", "edit",
-        { path: WORK + "/hello.txt", oldString: "acceptance-marker", newString: "acceptance-edited" }))
-    return done("ACCEPTANCE_DONE tool result seen: " +
-      JSON.stringify(toolMsgs.at(-1).content).slice(0, 160))
+  if (scenario === "agent-loop") {
+    // Varied order per identity: Duck read->search->edit->shell,
+    // Arena search->read->shell->edit->shell. The double adapts to
+    // the host's actual tool names/schema properties (grep vs glob,
+    // bash vs shell) and fails precisely when a kind is not offered,
+    // instead of assuming one host version's vocabulary.
+    const file = WORK + "/hello-" + this.site.id + ".txt"
+    const find = (...names) => offered.find((tool) => names.includes(tool.name))
+    const pick = (tool, candidates, value, args) => {
+      const key = candidates.find((candidate) => tool.props.includes(candidate))
+        ?? candidates[0]
+      args[key] = value
+      return args
+    }
+    const builders = {
+      read: () => {
+        const tool = find("read")
+        return tool && call("call_accept_read", tool.name,
+          pick(tool, ["path", "filePath", "file"], file, {}))
+      },
+      grep: () => {
+        const tool = find("grep", "search", "glob")
+        if (!tool) return null
+        const args = tool.name === "glob"
+          ? pick(tool, ["pattern"], "**/hello-" + this.site.id + ".txt", {})
+          : pick(tool, ["pattern", "query"], "acceptance-marker", {})
+        if (tool.props.includes("path")) args.path = WORK
+        return call("call_accept_search", tool.name, args)
+      },
+      edit: () => {
+        const tool = find("edit")
+        if (!tool) return null
+        const args = pick(tool, ["path", "filePath", "file"], file, {})
+        pick(tool, ["oldString", "old_string", "old"], "acceptance-marker", args)
+        pick(tool, ["newString", "new_string", "new"], "acceptance-edited", args)
+        return call("call_accept_edit", tool.name, args)
+      },
+      bash: () => {
+        const tool = find("bash", "shell", "pwsh")
+        if (!tool) return null
+        const command = "node -e \\"const t=require('fs').readFileSync('"
+          + file + "','utf8');console.log(t.includes('acceptance-edited')"
+          + "?'ACCEPTANCE_SHELL_OK':'ACCEPTANCE_SHELL_NOT_EDITED')\\""
+        const args = pick(tool, ["command"], command, {})
+        if (tool.props.includes("description"))
+          args.description = "Verify the acceptance file edit"
+        return call("call_accept_shell_" + toolMsgs.length, tool.name, args)
+      }
+    }
+    const plan = this.site.id === "gemma"
+      ? ["grep", "read", "bash", "edit", "bash"]
+      : ["read", "grep", "edit", "bash"]
+    const step = plan[toolMsgs.length]
+    if (!step)
+      return done("ACCEPTANCE_DONE tool result seen: " +
+        JSON.stringify(toolMsgs.at(-1).content).slice(0, 200))
+    const toolCall = builders[step]()
+    if (!toolCall)
+      return done("ACCEPTANCE_MISSING_TOOL:" + step + ":" +
+        offered.map((tool) => tool.name).join(","))
+    return done("", toolCall)
   }
   return done("acceptance double: no scenario matched")
 }
@@ -230,8 +312,8 @@ async function main() {
   }
   if (!opt.loadOnly) {
     await writeFile(join(pkg, "acceptance-double.mjs"), doubleSource(work, logPath))
-    const entry = await readFile(join(pkg, "opencode.mjs"), "utf8")
-    await writeFile(join(pkg, "opencode.mjs"),
+    const entry = await readFile(join(pkg, "opencode2.mjs"), "utf8")
+    await writeFile(join(pkg, "opencode2.mjs"),
       `import "./acceptance-double.mjs" // ${DOUBLE_MARKER}\n${entry}`)
   }
   pass("package-copy", "PACKAGE_COPY_OK",
@@ -244,7 +326,8 @@ async function main() {
   await writeFile(join(work, "opencode.json"), JSON.stringify({
     $schema: "https://opencode.ai/config.json", plugins: [pkg]
   }, null, 2))
-  await writeFile(join(work, "hello.txt"), "hello acceptance-marker world\n")
+  await writeFile(join(work, "hello-duckai.txt"), "hello acceptance-marker world\n")
+  await writeFile(join(work, "hello-gemma.txt"), "hello acceptance-marker world\n")
 
   // Sanitized environment: no inherited credentials, provider keys or
   // NODE_OPTIONS; every state directory is temporary. Only the user's
@@ -305,18 +388,18 @@ async function main() {
     { cwd: work, env: { ...env, OPENCODE_PASSWORD: serverPassword }, timeoutMs })
 
   // --- plugin load + providers listed ----------------------------------
-  // Poll until setup has registered all seven providers; this is the
+  // Poll until setup has registered all eight providers; this is the
   // activation barrier one-shot commands do not provide.
   let providers = null
   while (Date.now() < deadline) {
     providers = await api("/api/provider")
-    if (providers && SITE_IDS.every((id) => providers.some((p) => p?.id === id))) break
+    if (providers && PROVIDER_IDS.every((id) => providers.some((p) => p?.id === id))) break
     providers = null
     await new Promise((r) => setTimeout(r, 1_000))
   }
   if (!providers) {
     fail("plugin-load", "PLUGIN_ACTIVATION_TIMEOUT",
-      `seven site providers not registered within ${opt.timeoutMs}ms; check the OpenCode log under the temp HOME`)
+      `eight site providers not registered within ${opt.timeoutMs}ms; check the OpenCode log under the temp HOME`)
     return 1
   }
   if (!opt.loadOnly && !(await doubleLog()).includes("double-installed")) {
@@ -328,11 +411,11 @@ async function main() {
     opt.loadOnly ? "shipped copy activated; ./server entrypoint registered the providers"
       : "./server entrypoint loaded from the temp copy and setup completed")
   pass("providers", "PROVIDERS_LISTED_OK",
-    `all seven listed before connect (${SITE_IDS.join(", ")})`)
+    `all eight listed before connect (${SITE_IDS.join(", ")})`)
 
   if (opt.loadOnly) {
     const models = await api("/api/model")
-    const leaked = (models ?? []).filter((m) => SITE_IDS.includes(m?.providerID))
+    const leaked = (models ?? []).filter((m) => PROVIDER_IDS.includes(m?.providerID))
     if (leaked.length) {
       fail("models", "MODELS_LISTED_BEFORE_CONNECT",
         `${leaked.length} site model(s) listed with no connection`)
@@ -345,10 +428,10 @@ async function main() {
     return checks.some((c) => c.status === "FAIL") ? 1 : 0
   }
 
-  // --- connect all seven (double authorize; no browser, no login) -----
+  // --- connect all eight (double authorize; no browser, no login) -----
   const connectFailures = []
   for (const site of SITE_IDS) {
-    const login = await oc(["auth", "login", site, "--method", "v1-0"])
+    const login = await oc(["auth", "login", providerIdOf(site), "--method", "v1-0"])
     if (login.code !== 0 || login.timedOut) connectFailures.push(site)
   }
   if (connectFailures.length) {
@@ -357,7 +440,7 @@ async function main() {
     return 1
   }
   pass("connect", "PROVIDERS_CONNECTED_OK",
-    "all seven connected through the double authorize flow (no browser, no live login)")
+    "all eight connected through the double authorize flow (no browser, no live login)")
 
   // Models as the host lists them: scoped ui2- ids and the capability
   // suffix in the name. The double has no tested evidence, so the
@@ -368,22 +451,23 @@ async function main() {
   const modelDeadline = Date.now() + opt.timeoutMs
   while (Date.now() < modelDeadline) {
     const models = await api("/api/model")
-    siteModels = (models ?? []).filter((m) => SITE_IDS.includes(m?.providerID))
-    if (SITE_IDS.every((id) => siteModels.some((m) => m.providerID === id))) break
+    siteModels = (models ?? []).filter((m) => PROVIDER_IDS.includes(m?.providerID))
+    if (MAPPED_SITE_IDS.every((id) => siteModels.some((m) => m.providerID === providerIdOf(id)))) break
     await new Promise((r) => setTimeout(r, 1_000))
   }
-  const missing = SITE_IDS.filter((id) => !siteModels.some((m) => m.providerID === id))
+  const missing = MAPPED_SITE_IDS.filter((id) => !siteModels.some((m) => m.providerID === providerIdOf(id)))
+  const leakedUnmapped = siteModels.filter((m) => UNMAPPED_SITE_IDS.map(providerIdOf).includes(m.providerID))
   const malformedModels = siteModels.filter((m) =>
     !/^ui2-[0-9a-f]{32}$/.test(m.id ?? "") || m.name !== "Acceptance Fixture Model \u00b7 untested"
     || m.capabilities?.tools !== false)
-  if (missing.length || malformedModels.length) {
+  if (missing.length || malformedModels.length || leakedUnmapped.length) {
     fail("models", "MODELS_NOT_LISTED",
-      `missing=${missing.join(",") || "none"} malformed=${malformedModels.length}` +
+      `missing=${missing.join(",") || "none"} malformed=${malformedModels.length} unmappedListed=${leakedUnmapped.length}` +
       (malformedModels[0] ? ` sample=${JSON.stringify({ id: malformedModels[0].id, name: malformedModels[0].name, capabilities: malformedModels[0].capabilities }).slice(0, 240)}` : ""))
     return 1
   }
   pass("models", "MODELS_LISTED_OK",
-    `${siteModels.length} scoped ui2- models across seven providers, each named "... \u00b7 untested" with no tool-call claim`)
+    `${siteModels.length} scoped ui2- models across the four driver providers (duckai, gemma, arena candidate, deepseek-chat), each named "... \u00b7 untested" with no tool-call claim; four mapping-required providers listed zero`)
 
   // --- capability suffixes ---------------------------------------------
   // The untested suffix was verified above in the host's own model
@@ -426,36 +510,55 @@ async function main() {
     return 1
   }
 
-  // --- host tool loop ----------------------------------------------------
+  // --- host agent loops (Duck + Arena identities, varied order) -------
   const duckModel = siteModels.find((m) => m.providerID === "duckai")?.id
-  const loop = await oc(["run", "--auto", "--format", "json", "-m", `duckai/${duckModel}`,
-    "ACCEPTANCE:read-edit read hello.txt, then edit the marker"])
-  const helloAfter = await readFile(join(work, "hello.txt"), "utf8").catch(() => "")
-  const logAfterLoop = await doubleLog()
-  const turnRows = [...logAfterLoop.matchAll(
-    /^chatTurn duckai read-edit toolMsgs=(\d+) tools=(\d+) system=(\d+)$/gm)]
-    .map((m) => ({ toolMsgs: Number(m[1]), tools: Number(m[2]), system: Number(m[3]) }))
-  const turns = turnRows.map((row) => row.toolMsgs)
-  // The host must actually offer tools (>=1 schema) and a system
-  // message on every loop turn; a loop that "works" because the
-  // double answers regardless proves nothing about tool passing.
-  const toolsOffered = turnRows.length === 3
-    && turnRows.every((row) => row.tools >= 1 && row.system >= 1)
-  if (loop.code !== 0 || loop.timedOut || !helloAfter.includes("acceptance-edited")
-      || !(loop.out + loop.err).includes("ACCEPTANCE_DONE")
-      || JSON.stringify(turns) !== JSON.stringify([0, 1, 2]) || !toolsOffered) {
-    fail("tool-loop", "TOOL_LOOP_FAILED",
-      `exit=${loop.code} timedOut=${loop.timedOut} fileEdited=${helloAfter.includes("acceptance-edited")} turns=${turns.join(",") || "none"} ` +
-      `tools=${turnRows.map((row) => row.tools).join(",") || "none"} system=${turnRows.map((row) => row.system).join(",") || "none"}`)
-    return 1
+  let helloAfter = ""
+  for (const [site, expectedTurns] of [
+    ["duckai", [0, 1, 2, 3, 4]],
+    ["gemma", [0, 1, 2, 3, 4, 5]]
+  ]) {
+    const model = siteModels.find((m) => m.providerID === site)?.id
+    const loop = await oc(["run", "--auto", "--format", "json", "-m", `${site}/${model}`,
+      `ACCEPTANCE:agent-loop read, search, edit and shell-verify hello-${site}.txt`])
+    const fileAfter = await readFile(join(work, `hello-${site}.txt`), "utf8").catch(() => "")
+    if (site === "duckai") helloAfter = fileAfter
+    const logAfterLoop = await doubleLog()
+    const turnRows = [...logAfterLoop.matchAll(
+      new RegExp(`^chatTurn ${site} agent-loop toolMsgs=(\\d+) tools=(\\d+) toolNames=([^ ]*) system=(\\d+)$`, "gm"))]
+      .map((m) => ({
+        toolMsgs: Number(m[1]), tools: Number(m[2]),
+        toolNames: m[3] ? m[3].split(",") : [], system: Number(m[4])
+      }))
+    const turns = turnRows.map((row) => row.toolMsgs)
+    // The host must actually offer read/edit plus a search and a
+    // shell tool, and a system message on every loop turn; a loop
+    // that "works" because the double answers regardless proves
+    // nothing about tool passing.
+    const toolsOffered = turnRows.length === expectedTurns.length
+      && turnRows.every((row) => row.tools >= 4 && row.system >= 1
+        && row.toolNames.includes("read") && row.toolNames.includes("edit")
+        && row.toolNames.some((name) => ["grep", "search", "glob"].includes(name))
+        && row.toolNames.some((name) => ["bash", "shell", "pwsh"].includes(name)))
+    const output = loop.out + loop.err
+    if (loop.code !== 0 || loop.timedOut || !fileAfter.includes("acceptance-edited")
+        || !output.includes("ACCEPTANCE_DONE")
+        || !output.includes("ACCEPTANCE_SHELL_OK")
+        || output.includes("ACCEPTANCE_MISSING_TOOL")
+        || JSON.stringify(turns) !== JSON.stringify(expectedTurns) || !toolsOffered) {
+      fail(`tool-loop-${site}`, "TOOL_LOOP_FAILED",
+        `exit=${loop.code} timedOut=${loop.timedOut} fileEdited=${fileAfter.includes("acceptance-edited")} turns=${turns.join(",") || "none"} ` +
+        `tools=${turnRows.map((row) => row.tools).join(",") || "none"} toolNames=${turnRows[0]?.toolNames.join(",") || "none"} ` +
+        `system=${turnRows.map((row) => row.system).join(",") || "none"} shellOk=${output.includes("ACCEPTANCE_SHELL_OK")}`)
+      return 1
+    }
+    pass(`tool-loop-${site}`, "TOOL_LOOP_OK",
+      `OpenCode offered read/search/edit/shell schemas + system message every turn for ${site}, executed the varied agent loop in the temp workspace; correlated results returned; file changed and shell verification printed ACCEPTANCE_SHELL_OK`)
   }
-  pass("tool-loop", "TOOL_LOOP_OK",
-    "OpenCode offered >=1 tool schema + system message every turn, executed read then edit in the temp workspace; correlated results returned; file changed")
 
   // --- malformed marker refusal ------------------------------------------
   const malformed = await oc(["run", "--auto", "--format", "json", "-m", `duckai/${duckModel}`,
     "ACCEPTANCE:malformed produce a bad marker"])
-  const helloFinal = await readFile(join(work, "hello.txt"), "utf8").catch(() => "")
+  const helloFinal = await readFile(join(work, "hello-duckai.txt"), "utf8").catch(() => "")
   if (!(malformed.out + malformed.err).includes("BROWSER_TOOL_CALL_INVALID")
       || helloFinal !== helloAfter) {
     fail("malformed-refusal", "MALFORMED_REFUSAL_MISSING",
@@ -464,6 +567,22 @@ async function main() {
   }
   pass("malformed-refusal", "MALFORMED_REFUSAL_OK",
     "BROWSER_TOOL_CALL_INVALID surfaced; nothing executed")
+
+  // Four mapping-required sites: zero listed models (above), and
+  // the double log proves zero model discovery and zero chat
+  // dispatch reached their runtimes — the mapping gate refused
+  // before either, so no fake model or turn exists for them.
+  const finalLog = await doubleLog()
+  const unmappedDispatch = UNMAPPED_SITE_IDS.filter((site) =>
+    new RegExp(`^(models|chatTurn) ${site} `, "m").test(finalLog)
+    || new RegExp(`^(models|chatTurn) ${site}$`, "m").test(finalLog))
+  if (unmappedDispatch.length) {
+    fail("fail-closed", "UNMAPPED_DISPATCHED",
+      `mapping-required site(s) reached discovery/dispatch: ${unmappedDispatch.join(",")}`)
+    return 1
+  }
+  pass("fail-closed", "MAPPING_REQUIRED_ZERO_DISPATCH",
+    `four mapping-required providers (${UNMAPPED_SITE_IDS.join(", ")}) listed zero models and dispatched zero turns`)
 
   pass("boundary", "HOST_CONTRACT_ONLY",
     "scripted double in a temp copy; no live website, login or browser was used")

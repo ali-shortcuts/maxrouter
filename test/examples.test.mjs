@@ -36,7 +36,7 @@ test("OpenCode provider plugin example uses the V2 plugin directory contract", (
   expect(guide).toContain("OpenCode executes the actual tool")
 })
 
-test("OpenCode MCP example stays a separate local text-advice mode", () => {
+test("OpenCode MCP example stays a separate local companion mode", () => {
   const config = JSON.parse(read("examples/opencode-mcp.json"))
   expect(config.$schema).toBe("https://opencode.ai/config.json")
   expect(Object.keys(config.mcp)).toEqual(["servers"])
@@ -52,7 +52,9 @@ test("OpenCode MCP example stays a separate local text-advice mode", () => {
   expect(JSON.parse(jsonConfig[1])).toEqual(config)
   expect(guide).toContain("OpenCode's primary model performs coding")
   expect(guide).toContain("it does not expose site models as OpenCode providers")
-  expect(guide).toContain("All seven `liveChatVerified` flags remain false")
+  expect(guide).toContain("host-executed agent loop")
+  expect(guide).toContain("BROWSER_TOOL_CALL_NOT_ALLOWED")
+  expect(guide).toContain("All eight `liveChatVerified` flags remain false")
 })
 test("Arena public review covers each verified first-party UI surface without sending or selecting", () => {
   const source = read("scripts/review-public-ui.mjs")
@@ -107,19 +109,20 @@ test("OpenCode cookie guide documents only parser-supported local formats and li
   expect(guide).not.toContain("export your personal Chrome cookies")
 })
 
-test("offline smoke script registers exactly the seven providers with valid methods", () => {
+test("offline smoke script registers the eight legacy providers with valid methods (absent slots register nothing)", () => {
   const run = Bun.spawnSync(["node", "examples/smoke.mjs"], { cwd: fileURLToPath(root) })
   expect(run.exitCode).toBe(0)
   const lines = run.stdout.toString().trim().split("\n")
-  expect(lines).toHaveLength(7)
+  expect(lines).toHaveLength(8)
   expect(lines.every((line) => line.includes("auth=oauth") && line.includes("methods=2") && line.includes("initial-models=0"))).toBe(true)
   expect(lines.some((line) => line.includes("GemmaPlugin: id=gemma"))).toBe(true)
-})
+}, 30000)
 test("documentation distinguishes mapping, fixture tests, live verification and migration", () => {
   const readme = read("README.md")
-  for (const text of ["magpie plugin add", "examples/", "BROWSER_MAPPING_REQUIRED", "not seven live-verified", "token streaming", "Remove those connections", "Google may refuse"]) expect(readme).toContain(text)
+  for (const text of ["magpie plugin add", "examples/", "BROWSER_MAPPING_REQUIRED", "not eight live-verified", "token streaming", "Remove those connections", "Google may refuse"]) expect(readme).toContain(text)
   expect(readme).toContain("live reply/continuation/cache acceptance still pending")
   expect(readme).toContain("two-turn guest runtime flows verified")
+  expect(readme).toContain("live chat/agent reply is **not proven**")
   expect(readme).not.toContain("multi-model test sequence verified live as guest")
 })
 
@@ -128,7 +131,7 @@ test("DeepSeek Harness example uses the official stdio MCP client without claimi
   expect(example).toContain("name: '@deepseek-ai/dsh-mcp-client'")
   expect(example).toContain("serverName: maxrouter")
   expect(example).toContain("transport: stdio")
-  expect(example).toContain("toolCallTimeoutMs: 360000")
+  expect(example).toContain("toolCallTimeoutMs: 480000")
   expect(example).toContain("command: node")
   expect(example).toContain("bin/maxrouter-mcp.mjs")
   expect(example).toContain("MAXROUTER_CONFIG_DIR")
@@ -138,7 +141,21 @@ test("DeepSeek Harness example uses the official stdio MCP client without claimi
   expect(guide).toContain("mcp__maxrouter__maxrouter_chat")
   expect(guide).toContain("official [\`dsh-mcp-client\` package guide]")
   const hostMatrix = read("docs/HOSTS-AND-AGENTS.md")
-  expect(hostMatrix).toContain("Experimental native `LlmAdapter` routes")
+  // Host truth: Magpie = named exports, OpenCode 2.x = ./server,
+  // OpenCode 1.x (installed 1.19.6) registers no named exports and
+  // no 1.x shim is shipped; docs must never conflate Magpie/1.x.
+  for (const doc of [hostMatrix, read("README.md"),
+    read("docs/INSTALL-OPENCODE.md"), read("docs/ACCOUNTS.md")]) {
+    expect(doc).toContain("1.19.6")
+    expect(doc).toMatch(/shim[\s\S]{0,80}not shipped/)
+    expect(doc).not.toContain("Magpie/OpenCode 1.x")
+    expect(doc).not.toContain("Magpie / OpenCode 1.x")
+  }
+  expect(hostMatrix).toContain("Eight named plugin exports")
+  expect(hostMatrix).not.toContain("Seven named plugin exports")
+  expect(hostMatrix).toContain("`./server` entrypoint")
+  expect(read("README.md")).toContain("OpenCode 1.x is not supported")
+  expect(hostMatrix).toContain("Experimental native `LlmAdapter`: eight default routes plus per-account")
   expect(hostMatrix).toContain("installed DSH session tested")
 })
 
@@ -153,7 +170,7 @@ test("DeepSeek Harness native provider example ships the experimental DSH adapte
     "maxrouter-gemma", "maxrouter-infinall", "maxrouter-arena",
   ]) expect(example).toContain(route)
   const guide = read("docs/INSTALL-DEEPSEEK-HARNESS.md")
-  expect(guide).toContain("seven registered routes")
+  expect(guide).toContain("eight registered routes")
   expect(guide).toContain("examples/deepseek-harness-coding.cordis.yml")
   expect(guide).toContain("workspace-write")
   expect(guide).toContain("background jobs/polling")
@@ -246,10 +263,11 @@ test("Arena public UI snapshot records the 2026-12-19 labels without promoting t
   expect(read("README.md")).toContain("docs/ARENA-PUBLIC-CATALOGUE.md")
 })
 
-test("DSH readiness describes the seven routes, local coding boundary and unsupported controls accurately", () => {
+test("DSH readiness describes the eight routes, local coding boundary and unsupported controls accurately", () => {
   const readiness = read("docs/READINESS.md")
-  expect(readiness).toContain("registers seven allowlisted routes")
-  expect(readiness).toContain("Only Duck.ai and Gemma currently pass the offline chat-map gate")
+  expect(readiness).toContain("registers eight allowlisted routes")
+  expect(readiness).toContain("DeepSeek Chat was added as the eighth site")
+  expect(readiness).toContain("Only Duck.ai, Gemma and DeepSeek Chat currently pass the offline chat-map/driver gate")
   expect(readiness).toContain("examples/deepseek-harness-coding.cordis.yml")
   expect(readiness).toContain("No installed DSH process has yet loaded or exercised the plugin")
   expect(readiness).toContain("projects files to read-only path-handle text")
@@ -281,10 +299,10 @@ test("DSH adapter explicitly overrides exact model resolution for text-only capa
   // Abort surfaces a coded AbortError stub, never the raw signal.reason.
   expect(adapter).toContain("if (signal?.aborted) throw sanitizedAbortReason()")
   expect(adapter).not.toContain("throw signal.reason")
-  expect(adapter).toContain("throw failureOf(error, this.lastDiscoveryError(site))")
+  expect(adapter).toContain("throw failureOf(error, this.lastDiscoveryError(harness, context.site, context.accountId))")
   // Discovery is coalesced per site; one caller's abort must not
   // cancel another caller's shared discovery.
-  expect(adapter).toContain("this.coalesceDiscovery(site, () => this.harness.models({ site }))")
+  expect(adapter).toContain("`${context.site}\\0${context.accountId ?? \"\"}`")
   const bridge = read("integrations/deepseek-harness/bridge.ts")
   expect(bridge).toContain('inputModalities: ["text"] as const')
   expect(bridge).toContain("BROWSER_MODEL_UNAVAILABLE")
@@ -299,14 +317,14 @@ test("DSH adapter validates its provider list before constructing browser resour
 })
 
 
-test("v0.2 release metadata is aligned and latest G4F evidence stays fail-closed", () => {
+test("v0.3 release metadata is aligned and latest G4F evidence stays fail-closed", () => {
   const pkg = JSON.parse(read("package.json"))
   const lock = JSON.parse(read("package-lock.json"))
-  expect(pkg.version).toBe("0.2.0")
+  expect(pkg.version).toBe("0.3.0")
   expect(lock.version).toBe(pkg.version)
   expect(lock.packages[""].version).toBe(pkg.version)
-  expect(read("README.md")).toContain("Current version: 0.2**")
-  expect(read("CHANGELOG.md")).toContain("## [0.2] - 2026-12-20")
+  expect(read("README.md")).toContain("Current version: 0.3**")
+  expect(read("CHANGELOG.md")).toContain("## [0.3] - 2026-12-20")
 
   const readiness = read("docs/READINESS.md")
   expect(readiness).toContain("50481173035")

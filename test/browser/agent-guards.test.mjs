@@ -618,3 +618,42 @@ test("observeAnswer trims envelope boundary in linear time (CodeQL ReDoS regress
   expect(candidate.decision.action).toBe("accept")
   expect(candidate.decision.kind).toBe("tool-call-candidate")
 })
+
+test("done claim needs successful same-class tool evidence", () => {
+  const claim = "I edited the file and ran the tests; all tests pass."
+  // Errored read substantiates nothing.
+  let state = runCall(createAgentGuardState(), "read_file",
+    { path: "a.txt" }, "permission denied", true)
+  let verdict = observeAnswer(state, claim, { policy: policy() })
+  expect(verdict.decision.action).not.toBe("accept")
+  // Successful read alone cannot document edit/run claims.
+  state = runCall(createAgentGuardState(), "read_file",
+    { path: "a.txt" }, "contents")
+  verdict = observeAnswer(state, claim, { policy: policy() })
+  expect(verdict.decision.action).not.toBe("accept")
+  // Successful edit substantiates the final summary.
+  state = runCall(state, "edit_file",
+    { path: "a.txt", content: "x" }, "ok")
+  verdict = observeAnswer(state, claim, { policy: policy() })
+  expect(verdict.decision.action).toBe("accept")
+  expect(verdict.decision.acceptedAsDone).toBe(true)
+})
+
+test("read-only evidence substantiates no completion claim in any vocabulary", () => {
+  for (const claim of ["I updated the file.", "All done!", "Task complete.",
+    "Everything works now.", "The file has been updated.",
+    // Persian fake-completion claims stay escaped Unicode literals
+    // (project-language policy); detection is unchanged.
+    "\u0641\u0627\u06cc\u0644 \u0648\u06cc\u0631\u0627\u06cc\u0634 \u0634\u062f \u0648 \u062a\u0633\u062a\u200c\u0647\u0627 \u067e\u0627\u0633 \u0634\u062f\u0646\u062f.",
+    "\u0627\u0646\u062c\u0627\u0645 \u0634\u062f."]) {
+    const state = runCall(createAgentGuardState(), "read_file",
+      { path: "a.txt" }, "broken TODO")
+    const verdict = observeAnswer(state, claim, { policy: policy() })
+    expect(verdict.decision.action).not.toBe("accept")
+  }
+  // Non-claim read summary still accepts.
+  const state = runCall(createAgentGuardState(), "read_file",
+    { path: "a.txt" }, "contents")
+  expect(observeAnswer(state, "The file contains a TODO comment.",
+    { policy: policy() }).decision.action).toBe("accept")
+})
