@@ -25,9 +25,11 @@
 //   and a label present in both sections demands an explicit scope;
 // - section switches happen only between turns and are announced,
 //   including the announced Code->Text fallback;
-// - conversation/checkpoint identity is scoped per section (hash-only)
-//   and a checkpoint is reusable only under the same current section
-//   and conversation identity it was taken in;
+// - conversation/checkpoint identity is scoped per section and
+//   bound account (hash-only; the opaque hashed account/profile
+//   fingerprint, never a raw ID) and a checkpoint is reusable
+//   only under the same current section, conversation and account
+//   identity it was taken in; unknown/changed account fails closed;
 // - unmapped, locked, 403, 429 and challenge states fail closed with
 //   no silent model/section substitution and no evasion reroute.
 import { createHash } from "node:crypto"
@@ -88,8 +90,28 @@ export const ARENA_ROUTING_SECTIONS = Object.freeze([
 const BY_ID = new Map(ARENA_ROUTING_SECTIONS.map((entry) => [entry.id, entry]))
 const ALIASES = new Map([["web-search", "search"], ["websearch", "search"],
   ["sidebyside", "side-by-side"], ["compare", "side-by-side"], ["maxrouter", "maxrouter-label"]])
+// Input bounds (security round 2): labels/hints are caller- or
+// page-adjacent strings that land in decisions, announcements and
+// logs, so length and control/bidi-spoof characters are bounded
+// here, at the decision boundary, matching the wiring/identity
+// bounds downstream (128-char routed label, 256-char picker row,
+// 64-char section name). Availability arrays are evidence lists
+// over nine sections / one picker catalogue, never unbounded scans.
+const MAX_ROUTED_LABEL_LENGTH = 128
+const MAX_CATALOGUE_LABEL_LENGTH = 256
+const MAX_SECTION_NAME_LENGTH = 64
+const MAX_SECTION_LIST = 32
+const MAX_CATALOGUE_LABELS = 512
+const MAX_LOCKED_LABELS = 512
+const LABEL_CONTROL = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/
+const validLabel = (value, max) => typeof value === "string"
+  && !!value.trim() && value.trim().length <= max
+  && !LABEL_CONTROL.test(value)
+const boundedList = (value, max) => value === undefined
+  || (Array.isArray(value) && value.length <= max)
 const normalizeSectionId = (value) => {
-  if (typeof value !== "string") return null
+  if (typeof value !== "string" || value.length > MAX_SECTION_NAME_LENGTH)
+    return null
   const key = value.trim().toLowerCase().replace(/[\s_]+/g, "-")
   return BY_ID.has(key) ? key : ALIASES.get(key) ?? null
 }
@@ -100,11 +122,25 @@ export function arenaRoutingSection(id) {
   return found
 }
 
-export function arenaConversationScope(sectionId, conversationId) {
+// Opaque hashed account/profile fingerprint, mirroring
+// arena-switcher.mjs: only this form is accepted, so a raw
+// account ID/email can never enter scope keys or checkpoints.
+const ACCOUNT_FINGERPRINT = /^arena-account-[a-f0-9]{64}$/
+const accountFingerprintHash = (value) =>
+  typeof value === "string" && ACCOUNT_FINGERPRINT.test(value)
+    ? createHash("sha256").update(value).digest("hex") : null
+
+export function arenaConversationScope(sectionId, conversationId,
+  accountFingerprint = null) {
   const entry = arenaRoutingSection(sectionId)
+  const fingerprintHash = accountFingerprintHash(accountFingerprint)
   const hash = typeof conversationId === "string" && conversationId
-    ? createHash("sha256").update(conversationId).digest("hex").slice(0, 32) : null
+    && fingerprintHash
+    ? createHash("sha256")
+      .update(JSON.stringify([conversationId, fingerprintHash]))
+      .digest("hex").slice(0, 32) : null
   return Object.freeze({ section: entry.id,
+    accountFingerprintHash: fingerprintHash,
     scopeKey: hash ? `arena/${entry.id}/${hash}` : null })
 }
 
@@ -197,7 +233,7 @@ export function classifyArenaRequest(text) {
 }
 
 const isRouterLabel = (label) =>
-  typeof label === "string" && label.trim()
+  validLabel(label, MAX_CATALOGUE_LABEL_LENGTH)
     && !isPlaceholderModelLabel(label)
     ? classifyArenaPickerLabel(label).kind === "router" : false
 
@@ -210,33 +246,41 @@ export function routeArenaRequest(input = {}) {
     return malformed("routing input must be an object")
   const availability = input.availability ?? {}
   if (!isPlainObject(availability)
-      || (availability.mappedSections !== undefined
-        && !Array.isArray(availability.mappedSections))
-      || (availability.lockedSections !== undefined
-        && !Array.isArray(availability.lockedSections))
+      || !boundedList(availability.mappedSections, MAX_SECTION_LIST)
+      || !boundedList(availability.lockedSections, MAX_SECTION_LIST)
       || (availability.sectionLabels !== undefined
-        && !isPlainObject(availability.sectionLabels))
+        && (!isPlainObject(availability.sectionLabels)
+          || Object.keys(availability.sectionLabels).length > 16
+          || !boundedList(availability.sectionLabels.text,
+            MAX_CATALOGUE_LABELS)
+          || !boundedList(availability.sectionLabels.code,
+            MAX_CATALOGUE_LABELS)))
       || (availability.httpStatus !== undefined
         && availability.httpStatus !== null
         && (!Number.isInteger(availability.httpStatus)
           || availability.httpStatus < 100
           || availability.httpStatus > 599))
-      || ["challenge", "rateLimited", "loginRequired"].some((key) =>
+      || ["challenge", "rateLimited", "loginRequired", "termsGate"].some((key) =>
         availability[key] !== undefined
         && typeof availability[key] !== "boolean")
-      || (input.lockedModelLabels !== undefined
-        && !Array.isArray(input.lockedModelLabels))
+      || !boundedList(input.lockedModelLabels, MAX_LOCKED_LABELS)
+      || (input.lockedModelLabels ?? []).some((label) =>
+        !validLabel(label, MAX_CATALOGUE_LABEL_LENGTH))
       || (input.tools !== undefined && !Array.isArray(input.tools))
       || (input.current !== undefined && input.current !== null
-        && !isPlainObject(input.current))
+        && (!isPlainObject(input.current)
+          || (input.current.conversationId !== undefined
+            && input.current.conversationId !== null
+            && (typeof input.current.conversationId !== "string"
+              || input.current.conversationId.length > 512))))
       || (input.hints !== undefined && !isPlainObject(input.hints))
       || (input.ownerChoice !== undefined && input.ownerChoice !== null
         && !isPlainObject(input.ownerChoice))
       || (input.explicitSection !== undefined
         && typeof input.explicitSection !== "string")
       || (input.explicitModelLabel !== undefined
-        && (typeof input.explicitModelLabel !== "string"
-          || !input.explicitModelLabel.trim()))
+        && !validLabel(input.explicitModelLabel,
+          MAX_ROUTED_LABEL_LENGTH))
       || (input.text !== undefined && typeof input.text !== "string"))
     return malformed("routing input shape is malformed; refusing to guess")
   const ownerRaw = input.ownerChoice ?? null
@@ -244,8 +288,7 @@ export function routeArenaRequest(input = {}) {
       && ((ownerRaw.section !== undefined
           && typeof ownerRaw.section !== "string")
         || (ownerRaw.modelLabel !== undefined
-          && (typeof ownerRaw.modelLabel !== "string"
-            || !ownerRaw.modelLabel.trim()))
+          && !validLabel(ownerRaw.modelLabel, MAX_ROUTED_LABEL_LENGTH))
         || (ownerRaw.section === undefined
           && ownerRaw.modelLabel === undefined)))
     return malformed("owner choice shape is malformed; refusing to guess")
@@ -272,13 +315,16 @@ export function routeArenaRequest(input = {}) {
     && typeof availability.sectionLabels === "object"
     && !Array.isArray(availability.sectionLabels)
     ? availability.sectionLabels : {}
-  // A catalogue carrying non-string, empty or placeholder rows is
-  // malformed evidence, not a catalogue with rows to skip.
+  // A catalogue carrying non-string, empty, placeholder, over-long
+  // or control/bidi-spoof rows is malformed evidence, not a
+  // catalogue with rows to skip.
   const labelsFor = (sectionId) => {
     const labels = sectionLabels[sectionId]
-    if (!Array.isArray(labels)) return null
-    if (labels.some((label) => typeof label !== "string"
-        || !label.trim() || isPlaceholderModelLabel(label)))
+    if (!Array.isArray(labels) || labels.length > MAX_CATALOGUE_LABELS)
+      return null
+    if (labels.some((label) =>
+        !validLabel(label, MAX_CATALOGUE_LABEL_LENGTH)
+        || isPlaceholderModelLabel(label)))
       return null
     return labels.map((label) => label.trim())
   }
@@ -301,6 +347,8 @@ export function routeArenaRequest(input = {}) {
   let hints
   try {
     const direct = input.hints ?? {}
+    if (Object.keys(direct).length > 16)
+      throw invalidHint("too many routing hints; refusing to guess")
     for (const [key, value] of Object.entries(direct)) {
       if (key === "section" && !normalizeSectionId(value))
         throw invalidHint("unknown section (value not shown)")
@@ -311,7 +359,7 @@ export function routeArenaRequest(input = {}) {
         throw invalidHint(`${key} must be boolean`)
       if (!["section", "intent", "needsCurrentInfo", "compareModels",
           "coding"].includes(key))
-        throw invalidHint(`unknown hint ${key}`)
+        throw invalidHint("unknown hint (key not shown)")
     }
     const metadataHints = parseArenaRoutingHints(input.metadata)
     if (direct.section !== undefined && metadataHints.section !== undefined
@@ -437,6 +485,8 @@ export function routeArenaRequest(input = {}) {
   // Availability gates: hard stops, no evasion reroute.
   if (availability.challenge === true)
     return fail("BROWSER_CAPTCHA_REQUIRED", "challenge present; nothing dispatched, never bypassed")
+  if (availability.termsGate === true)
+    return fail("ARENA_TERMS_GATE", "first-send Terms dialog is the owner's visible choice; never auto-accepted, clicked through or resent around")
   if (availability.httpStatus === 401 || availability.loginRequired === true)
     return fail("ARENA_LOGIN_REQUIRED", "login/session gate; stop, no automated sign-in or cookie re-import loop")
   if (availability.rateLimited === true || availability.httpStatus === 429)
@@ -458,7 +508,7 @@ export function routeArenaRequest(input = {}) {
       if (currentSection !== null && currentSection !== "text"
           && !["idle", "between-turns"].includes(turnState))
         return fail("ARENA_SWITCH_MID_TURN",
-          `announced fallback switch ${currentSection} -> text refused while turn state is ${turnState}; switches happen only between turns`)
+          `announced fallback switch ${currentSection} -> text refused while a turn is in progress; switches happen only between turns`)
       const membership = membershipFailure("text")
       if (membership) return membership
       substitution = "announced-fallback"
@@ -487,7 +537,7 @@ export function routeArenaRequest(input = {}) {
   const turnState = input.current?.turnState ?? "idle"
   if (switching && !["idle", "between-turns"].includes(turnState))
     return fail("ARENA_SWITCH_MID_TURN",
-      `section switch ${currentSection} -> ${target} refused while turn state is ${turnState}; switches happen only between turns`)
+      `section switch ${currentSection} -> ${target} refused while a turn is in progress; switches happen only between turns`)
   return decision({ action: switching ? "switch" : "stay", code: null,
     targetSection: target, modelLabel, routerLabel, substitution, input,
     currentSection, dispatchAllowed: true, reason,
@@ -502,7 +552,12 @@ function decision({ action, code, targetSection, modelLabel = null, routerLabel 
   const switching = currentSection !== null && targetSection !== null
     && currentSection !== targetSection
   const scope = targetSection
-    ? arenaConversationScope(targetSection, input?.current?.conversationId) : null
+    ? arenaConversationScope(targetSection, input?.current?.conversationId,
+      input?.current?.accountFingerprint) : null
+  const accountHash = accountFingerprintHash(
+    input?.current?.accountFingerprint)
+  const checkpointAccountHash = accountFingerprintHash(
+    input?.current?.checkpointAccountFingerprint)
   return Object.freeze({
     action, code, targetSection,
     section: targetSection ? BY_ID.get(targetSection) : null,
@@ -513,14 +568,18 @@ function decision({ action, code, targetSection, modelLabel = null, routerLabel 
       section: targetSection, scopeKey: scope?.scopeKey ?? null,
       newScopeRequired: switching,
       // Reusable only under the exact identity it was taken in:
-      // same current section, same conversation, dispatch actually
-      // allowed. A checkpointSection claim alone proves nothing.
+      // same current section, same conversation, same bound
+      // account (unknown/changed account fails closed), dispatch
+      // actually allowed. A checkpointSection claim alone, or a
+      // raw account identifier, proves nothing.
       checkpointReusable: dispatchAllowed && !switching
         && targetSection !== null
         && currentSection === targetSection
         && normalizeSectionId(input?.current?.checkpointSection) === targetSection
         && typeof input?.current?.conversationId === "string"
         && input.current.conversationId.length > 0
+        && accountHash !== null
+        && accountHash === checkpointAccountHash
     })
   })
 }

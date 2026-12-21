@@ -48,7 +48,7 @@ export const MAX_CHECKPOINT_TTL_MS = 30 * 24 * 3600_000
 
 export const CHECKPOINT_PHASES = Object.freeze([
   "preflight", "ready", "dispatch-pending", "dispatched-uncertain",
-  "awaiting-tool-result", "paused-challenge", "paused-login",
+  "awaiting-tool-result", "paused-challenge", "paused-login", "paused-terms",
   "failed-resumable", "completed", "switched"
 ])
 // Legal phase transitions. The load-bearing rules:
@@ -61,20 +61,25 @@ export const CHECKPOINT_PHASES = Object.freeze([
 // - every stall phase can reach switched only through the explicit
 //   owner-choice path in stall.mjs, never automatically.
 export const CHECKPOINT_TRANSITIONS = Object.freeze({
-  "preflight": ["ready", "paused-challenge", "paused-login", "failed-resumable", "switched"],
-  "ready": ["dispatch-pending", "awaiting-tool-result", "paused-challenge", "paused-login", "failed-resumable", "completed", "switched"],
-  "dispatch-pending": ["dispatched-uncertain", "paused-challenge", "paused-login", "ready", "completed", "failed-resumable"],
-  "dispatched-uncertain": ["completed", "ready", "paused-challenge", "paused-login", "failed-resumable", "switched"],
-  "awaiting-tool-result": ["dispatch-pending", "paused-challenge", "paused-login", "failed-resumable", "completed", "switched"],
-  "paused-challenge": ["ready", "awaiting-tool-result", "dispatched-uncertain", "paused-login", "failed-resumable", "completed", "switched"],
-  "paused-login": ["preflight", "ready", "awaiting-tool-result", "failed-resumable", "switched"],
-  "failed-resumable": ["preflight", "ready", "awaiting-tool-result", "switched"],
+  "preflight": ["ready", "paused-challenge", "paused-login", "paused-terms", "failed-resumable", "switched"],
+  "ready": ["dispatch-pending", "awaiting-tool-result", "paused-challenge", "paused-login", "paused-terms", "failed-resumable", "completed", "switched"],
+  "dispatch-pending": ["dispatched-uncertain", "paused-challenge", "paused-login", "paused-terms", "ready", "completed", "failed-resumable"],
+  "dispatched-uncertain": ["completed", "ready", "paused-challenge", "paused-login", "paused-terms", "failed-resumable", "switched"],
+  "awaiting-tool-result": ["dispatch-pending", "paused-challenge", "paused-login", "paused-terms", "failed-resumable", "completed", "switched"],
+  "paused-challenge": ["ready", "awaiting-tool-result", "dispatched-uncertain", "paused-login", "paused-terms", "failed-resumable", "completed", "switched"],
+  "paused-login": ["preflight", "ready", "awaiting-tool-result", "paused-terms", "failed-resumable", "switched"],
+  // A Terms gate is a human-choice pause, never a challenge and never
+  // auto-accepted. It has no edge to dispatch-pending: resume first
+  // re-evaluates to ready (draft retained, nothing dispatched) or
+  // dispatched-uncertain (reconcile from evidence, never resend).
+  "paused-terms": ["ready", "dispatched-uncertain", "paused-challenge", "paused-login", "failed-resumable", "completed", "switched"],
+  "failed-resumable": ["preflight", "ready", "awaiting-tool-result", "paused-terms", "switched"],
   "completed": [],
   "switched": []
 })
 const TERMINAL = new Set(["completed", "switched"])
 const PLAN_STATUSES = new Set(["pending", "in-progress", "done", "blocked"])
-const STALL_KINDS = new Set(["challenge", "login-expired", "login-required", "session-tab-closed", "host-timeout", "site-error", "unknown"])
+const STALL_KINDS = new Set(["challenge", "login-expired", "login-required", "terms-gate", "session-tab-closed", "host-timeout", "site-error", "unknown"])
 const STALL_AT_PHASES = new Set(["before-send", "during-generation", "after-dispatch-uncertain", "between-turns"])
 const DISPATCH_STATES = new Set(["not-dispatched", "dispatched", "uncertain"])
 const WORKSPACE_GUIDANCE = new Set(["git-checkpoint-recommended", "git-checkpoint-taken", "diff-snapshot-taken", "none"])
@@ -211,6 +216,12 @@ export function checkpointIntegrity(checkpoint) {
   const { integrity, ...rest } = checkpoint
   return createHash("sha256").update(canonical(rest)).digest("hex")
 }
+// The one profile-binding hash: checkpoints store only this, and
+// the runtime's durable-activity merge matches an open profile to
+// its checkpoints through it without ever persisting the profile ID.
+export function profileHashOf(siteId, profileId) {
+  return digest(`profile\0${siteId}\0${profileId}`)
+}
 export function historyHashOf(messageKeys) {
   if (!Array.isArray(messageKeys)) throw invalid("messageKeys must be an array of hashes")
   return digest(JSON.stringify(messageKeys.map((key, i) => hashField(key, `messageKeys[${i}]`))))
@@ -237,7 +248,7 @@ export function validateCheckpoint(value) {
   if (value.version !== CHECKPOINT_VERSION) throw invalid("unsupported checkpoint version")
   if (typeof value.checkpointId !== "string" || !CHECKPOINT_ID.test(value.checkpointId))
     throw invalid("checkpointId must be a generated UUID")
-  siteById(value.siteId) // throws UNKNOWN_SITE outside the seven
+  siteById(value.siteId) // throws UNKNOWN_SITE outside the eight
   hashField(value.profileHash, "profileHash")
   hashField(value.conversationKeyHash, "conversationKeyHash")
   hashField(value.agentHash, "agentHash")
@@ -410,7 +421,7 @@ export function buildCheckpoint({
     version: CHECKPOINT_VERSION,
     checkpointId,
     siteId,
-    profileHash: digest(`profile\0${siteId}\0${profileId}`),
+    profileHash: profileHashOf(siteId, profileId),
     // identityHashes carries an existing checkpoint's identity into a
     // linked child (explicit switch / profile rebind) without ever
     // re-presenting the raw conversation key or agent label.
@@ -445,7 +456,7 @@ export function buildCheckpoint({
 // checkpoint reads, writes or deletes outside the profile root. On
 // Windows POSIX modes do not describe ACLs: nothing is set or
 // verified there; the owner must apply user-only ACLs (SECURITY.md).
-async function privateDirectory(path, { create = true } = {}) {
+export async function privateDirectory(path, { create = true } = {}) {
   if (create) await mkdir(path, { recursive: true, mode: 0o700 })
   const unsafe = (detail) => checkpointError("BROWSER_CHECKPOINT_UNSAFE_DIRECTORY", detail)
   let stat = await lstat(path)
@@ -513,7 +524,7 @@ export function requiresReconciliation(checkpoint) {
       && !["failed-resumable", "completed", "switched"].includes(checkpoint.phase))
     // A paused phase with no stall record has lost its dispatch
     // proof entirely; unknown outcome reconciles, never dispatches.
-    || (["paused-challenge", "paused-login"].includes(checkpoint.phase)
+    || (["paused-challenge", "paused-login", "paused-terms"].includes(checkpoint.phase)
       && !checkpoint.stall)
 }
 function sequenceConflict(detail) {
@@ -550,6 +561,8 @@ export class CheckpointStore {
     if (!Number.isInteger(lockWaitMs) || lockWaitMs < 0
       || !Number.isInteger(lockStaleMs) || lockStaleMs < 0)
       throw invalid("checkpoint lock bounds must be non-negative integers")
+    if (!Number.isInteger(maxPerSite) || maxPerSite < 1 || maxPerSite > 10_000)
+      throw invalid("maxPerSite must be a positive bounded integer")
     this.root = resolve(root)
     this.clock = clock
     this.maxPerSite = maxPerSite
@@ -749,6 +762,11 @@ export class CheckpointStore {
             "checkpoint file permissions are not 0600 after tightening; fix them locally")
       }
     }
+    // Size is refused from the stat before any bytes are buffered:
+    // a planted oversized file must not be read whole to learn it
+    // exceeds the bound. The post-read check below still applies.
+    if (fileStat.size > MAX_CHECKPOINT_BYTES)
+      throw checkpointError("BROWSER_CHECKPOINT_CORRUPT", "checkpoint file exceeds the size bound; it was not trusted")
     let text
     try { text = await readFile(path, "utf8") }
     catch (error) {
@@ -868,7 +886,7 @@ export class CheckpointStore {
   async recordBoundary(siteId, checkpointId, {
     messageKeys, expectedMessageKeys = null, answerHashes = [], answerCount = null,
     pendingToolCall = null, planItems = null, workspace = undefined,
-    internalPhase = null
+    internalPhase = null, outcomeObserved = false
   } = {}) {
     return this.update(siteId, checkpointId, (next) => {
       // Checked on the draft inside update so a concurrent move to
@@ -877,6 +895,15 @@ export class CheckpointStore {
       if (next.phase === "dispatched-uncertain")
         throw checkpointError("BROWSER_CHECKPOINT_CONFLICT",
           "an uncertain dispatched turn must be reconciled from tab evidence before a new boundary is recorded; it is never overwritten or resent")
+      // Any other reconciliation evidence (dispatch-pending, a
+      // dispatched/uncertain stall record, a paused phase) may only
+      // be cleared by a caller that observed the landed outcome in
+      // this process. Without that assertion — e.g. after a crash
+      // and restart — recording a boundary would erase the proof
+      // that a turn may have landed and allow a resend.
+      if (!outcomeObserved && requiresReconciliation(next))
+        throw checkpointError("BROWSER_CHECKPOINT_CONFLICT",
+          "this checkpoint still requires reconciliation from tab evidence; a new boundary was not recorded over it")
       next.history = historyFrom({ messageKeys, expectedMessageKeys, answerHashes, answerCount })
       next.pendingToolCall = pendingFrom(pendingToolCall)
       if (planItems !== null) next.plan = planFrom(planItems)
@@ -908,6 +935,11 @@ export class CheckpointStore {
     let names
     try { names = await readdir(directory) }
     catch (error) { if (error?.code === "ENOENT") return []; throw error }
+    // Bounded listing: a planted flood of files must not turn every
+    // list/create/prune into unbounded reads. Fail closed instead.
+    if (names.filter((name) => name.endsWith(".json")).length > 1024)
+      throw checkpointError("BROWSER_CHECKPOINT_CAPACITY",
+        "too many checkpoint files are stored for this site; nothing was read or deleted")
     const entries = []
     for (const name of names.sort()) {
       if (!name.endsWith(".json")) continue
@@ -923,12 +955,19 @@ export class CheckpointStore {
           sequence: checkpoint.sequence, updatedAt: checkpoint.updatedAt,
           expiresAt: checkpoint.expiresAt, expired: this.clock() >= checkpoint.expiresAt,
           parentCheckpointId: checkpoint.parentCheckpointId,
+          profileHash: checkpoint.profileHash,
+          hasPendingToolCall: !!checkpoint.pendingToolCall,
           internalKind: checkpoint.internalPhase?.kind ?? null,
           requiresReconciliation: requiresReconciliation(checkpoint),
           evictable: isEvictable(checkpoint)
         })
       } catch (error) {
-        if (error?.checkpointCode === "BROWSER_CHECKPOINT_CORRUPT")
+        // Deleted between readdir and load: simply absent.
+        if (error?.checkpointCode === "BROWSER_CHECKPOINT_NOT_FOUND") continue
+        // Corrupt or unsafe (symlink/non-regular) files are evidence:
+        // reported corrupt, never followed, never deleted here.
+        if (error?.checkpointCode === "BROWSER_CHECKPOINT_CORRUPT"
+          || error?.checkpointCode === "BROWSER_CHECKPOINT_UNSAFE_DIRECTORY")
           entries.push({ checkpointId, corrupt: true, phase: null })
         else throw error
       }
@@ -945,8 +984,28 @@ export class CheckpointStore {
     let removed = 0
     for (const entry of await this.list(siteId)) {
       if (entry.corrupt || !entry.expired || entry.requiresReconciliation) continue
-      await this.remove(siteId, entry.checkpointId)
-      removed++
+      // Re-prove under the per-checkpoint lock, like eviction: a
+      // checkpoint that moved since listing (e.g. an expired ready
+      // checkpoint a writer just took to dispatched-uncertain) is
+      // reconciliation evidence now and must not be deleted on the
+      // stale snapshot.
+      const deleted = await this.#withCheckpointLock(siteId,
+        entry.checkpointId, async () => {
+          let current
+          try { current = await this.load(siteId, entry.checkpointId, { allowExpired: true }) }
+          catch (error) {
+            if (error?.checkpointCode === "BROWSER_CHECKPOINT_NOT_FOUND") return false
+            if (error?.checkpointCode === "BROWSER_CHECKPOINT_CORRUPT"
+              || error?.checkpointCode === "BROWSER_CHECKPOINT_UNSAFE_DIRECTORY") return false
+            throw error
+          }
+          if (current.sequence !== entry.sequence
+            || this.clock() < current.expiresAt
+            || requiresReconciliation(current)) return false
+          await rm(this.pathFor(siteId, entry.checkpointId), { force: true })
+          return true
+        })
+      if (deleted) removed++
     }
     return removed
   }
@@ -965,7 +1024,7 @@ export function verifyResume(checkpoint, {
   const mismatches = []
   if (siteId !== checkpoint.siteId) mismatches.push("BROWSER_CHECKPOINT_SITE_MISMATCH")
   const profileMatches = typeof profileId === "string" && profileId
-    && digest(`profile\0${checkpoint.siteId}\0${profileId}`) === checkpoint.profileHash
+    && profileHashOf(checkpoint.siteId, profileId) === checkpoint.profileHash
   if (!profileMatches && !allowProfileRebind) mismatches.push("BROWSER_CHECKPOINT_PROFILE_MISMATCH")
   if (modelId !== checkpoint.modelId) mismatches.push("BROWSER_CHECKPOINT_MODEL_MISMATCH")
 

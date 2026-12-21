@@ -87,9 +87,11 @@ const BUG_OUTCOMES = new Set([
 const MODEL_ID = /^[a-z0-9][a-z0-9/_.-]{0,127}$/i
 export function bugErrorClass(code, error = null) {
   if (error?.guestQuotaGate === true) return "quota-login"
+  if (error?.quotaGate === "limit") return "rate-limited"
   const value = String(code || "")
   if (value === "BROWSER_TURN_UNCERTAIN") return "turn-uncertain"
-  if (value === "BROWSER_RESPONSE_TIMEOUT" || value === "BROWSER_UI_TIMEOUT")
+  if (value === "BROWSER_RESPONSE_TIMEOUT" || value === "BROWSER_UI_TIMEOUT"
+    || value === "BROWSER_HOST_TURN_TIMEOUT" || value === "BROWSER_QUEUE_TIMEOUT")
     return "response-timeout"
   if (value === "BROWSER_LOGIN_REQUIRED" || value === "BROWSER_SESSION_EXPIRED")
     return "login-required"

@@ -5,7 +5,7 @@
 // What this proves without an installed DSH (offline, no browser, no chat,
 // no network, no prompts):
 //   - the three shipped profile-patch overlays parse and carry the exact
-//     seven routes, canonical coding rows and MCP safety settings;
+//     eight routes, canonical coding rows and MCP safety settings;
 //   - bridge.ts route/gate logic, imported directly when this Node can
 //     strip TypeScript types (its DSH imports are type-only), rejects
 //     unknown/duplicate/alias-mixed routes and gates unmapped or
@@ -51,6 +51,7 @@ const ROUTES = Object.freeze({
   "maxrouter-gemma": "gemma",
   "maxrouter-infinall": "infinall",
   "maxrouter-arena": "arena",
+  "maxrouter-deepseek": "deepseek",
 })
 const CANONICAL_CODING_ROWS = Object.freeze([
   "sandbox-policy", "approval", "fs-sandbox", "fs-observation-policy",
@@ -283,20 +284,24 @@ function checkProviders(providers, label) {
     fail("BROWSER_PROVIDER_CONFIG_INVALID", `${label}: config.providers must be a list of route names`); return
   }
   const sites = []
+  const keys = []
   for (const provider of providers) {
-    const site = ROUTES[provider] || ROUTES[provider.replace(/^multiverse-/, "maxrouter-")]
-    if (!site) { fail("BROWSER_PROVIDER_UNSUPPORTED", `${label}: unknown route "${provider}" (only the seven allowlisted sites may register)`); continue }
+    const accountRoute = /^maxrouter-(duckai|g4f|askai|t3-chat|gemma|infinall|arena)--([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/.exec(provider)
+    const site = accountRoute?.[1]
+      || ROUTES[provider] || ROUTES[provider.replace(/^multiverse-/, "maxrouter-")]
+    if (!site) { fail("BROWSER_PROVIDER_UNSUPPORTED", `${label}: unknown route "${provider}" (only the eight allowlisted sites, plus per-account maxrouter-<site>--<accountId> routes, may register)`); continue }
     if (provider.startsWith("multiverse-"))
       warn("DSH_ROUTE_LEGACY_ALIAS", `${label}: "${provider}" is a kept compatibility alias; prefer "${provider.replace(/^multiverse-/, "maxrouter-")}"`)
     sites.push(site)
+    keys.push(`${site}\0${accountRoute?.[2] ?? ""}`)
   }
-  if (new Set(sites).size !== sites.length)
-    fail("BROWSER_PROVIDER_CONFIG_INVALID", `${label}: one route per site; a maxrouter-* route and its multiverse-* alias must not both register`)
+  if (new Set(keys).size !== keys.length)
+    fail("BROWSER_PROVIDER_CONFIG_INVALID", `${label}: one default route per site plus distinct per-account routes; a maxrouter-* route and its multiverse-* alias must not both register`)
   const missing = Object.entries(ROUTES).filter(([, site]) => !sites.includes(site)).map(([route]) => route)
   if (missing.length)
-    fail("DSH_OVERLAY_ROUTE_MISSING", `${label}: missing route(s) ${missing.join(", ")}; all seven routes register, gated sites simply list no models`)
-  else if (sites.length === 7)
-    pass("DSH_OVERLAY_ROUTES_OK", `${label}: exactly the seven allowlisted routes, one per site`)
+    fail("DSH_OVERLAY_ROUTE_MISSING", `${label}: missing route(s) ${missing.join(", ")}; all eight routes register, gated sites simply list no models`)
+  else
+    pass("DSH_OVERLAY_ROUTES_OK", `${label}: the eight allowlisted default routes${keys.length > 7 ? ` plus ${keys.length - 7} per-account route(s)` : ", one per site"}`)
 }
 function checkCodingRows(rows, label, explicit) {
   const byId = new Map(rows.filter((r) => r && typeof r === "object" && typeof r.id === "string").map((r) => [r.id, r]))
@@ -478,16 +483,16 @@ async function main(opts) {
   if (bridgeText) {
     const pairs = [...bridgeText.matchAll(/"(maxrouter-[a-z0-9-]+)":\s*"([a-z0-9-]+)"/g)].map((m) => [m[1], m[2]])
     const unique = [...new Map(pairs).entries()]
-    if (unique.length === 7 && unique.every(([route, site]) => ROUTES[route] === site))
-      pass("DSH_ROUTES_SOURCE_OK", "bridge.ts registers exactly the seven allowlisted maxrouter-* routes (multiverse-* kept as aliases)")
+    if (unique.length === 8 && unique.every(([route, site]) => ROUTES[route] === site))
+      pass("DSH_ROUTES_SOURCE_OK", "bridge.ts registers exactly the eight allowlisted maxrouter-* routes (multiverse-* kept as aliases)")
     else
-      fail("DSH_ROUTES_SOURCE_DRIFT", `bridge.ts route table does not match the seven allowlisted routes (found ${unique.length} maxrouter-* entries)`)
+      fail("DSH_ROUTES_SOURCE_DRIFT", `bridge.ts route table does not match the eight allowlisted routes (found ${unique.length} maxrouter-* entries)`)
     const configBlock = indexText.slice(0, indexText.indexOf("export const name"))
     const defaults = [...configBlock.matchAll(/"(maxrouter-[a-z0-9-]+)"/g)].map((m) => m[1])
-    if (new Set(defaults).size === 7 && defaults.every((route) => route in ROUTES))
-      pass("DSH_ROUTES_DEFAULT_OK", "index.ts Config defaults list the same seven routes")
+    if (new Set(defaults).size === 8 && defaults.every((route) => route in ROUTES))
+      pass("DSH_ROUTES_DEFAULT_OK", "index.ts Config defaults list the same eight routes")
     else
-      fail("DSH_ROUTES_DEFAULT_DRIFT", "index.ts Config defaults do not list exactly the seven routes")
+      fail("DSH_ROUTES_DEFAULT_DRIFT", "index.ts Config defaults do not list exactly the eight routes")
     const contract = [
       ['export const name = "maxrouter-browser-llm"', "plugin name"],
       ['export const inject = ["llm"]', "llm injection"],
@@ -517,7 +522,26 @@ async function main(opts) {
     if (!throwsCode(() => bridge.siteForProvider("deepseek"), "BROWSER_PROVIDER_UNSUPPORTED")) problems.push("unknown route not refused with BROWSER_PROVIDER_UNSUPPORTED")
     if (!throwsCode(() => bridge.validateProviderRoutes([]), "BROWSER_PROVIDER_CONFIG_INVALID")) problems.push("empty route list not refused")
     if (!throwsCode(() => bridge.validateProviderRoutes(["maxrouter-gemma", "multiverse-gemma"]), "BROWSER_PROVIDER_CONFIG_INVALID")) problems.push("alias-mixed duplicate site not refused")
-    try { bridge.validateProviderRoutes(Object.keys(ROUTES)) } catch { problems.push("the seven routes do not validate together") }
+    try { bridge.validateProviderRoutes(Object.keys(ROUTES)) } catch { problems.push("the eight routes do not validate together") }
+    const accountRoute = "maxrouter-arena--123e4567-e89b-42d3-a456-426614174000"
+    if (bridge.siteForProvider(accountRoute) !== "arena"
+      || bridge.accountForProvider?.(accountRoute) !== "123e4567-e89b-42d3-a456-426614174000")
+      problems.push("per-account route does not parse to its site+account")
+    try {
+      bridge.validateProviderRoutes([...Object.keys(ROUTES), accountRoute])
+    } catch { problems.push("per-account route does not validate beside the eight defaults") }
+    const gateId = `ui2-${"a".repeat(32)}`
+    const denied = bridge.toolUseDecision?.([{ id: gateId, name: "Fixture" }], gateId)
+    if (!denied || denied.allowed || denied.code !== "BROWSER_TOOL_OPT_IN_REQUIRED")
+      problems.push("untested identity is not denied tool schemas")
+    const now = Date.now()
+    const allowed = bridge.toolUseDecision?.([{
+      id: gateId, name: "Fixture",
+      toolOptIn: { modelId: gateId, acknowledged: "enable tools (untested)",
+        issuedAt: now - 1000, expiresAt: now + 3600000 }
+    }], gateId, now)
+    if (!allowed?.allowed || allowed.basis !== "owner-opt-in")
+      problems.push("live exact-identity owner opt-in does not admit tool schemas")
     if (bridge.modelGateError(undefined) !== "BROWSER_MAPPING_REQUIRED") problems.push("missing status does not gate as BROWSER_MAPPING_REQUIRED")
     if (bridge.modelGateError({ mappingReady: false, connectionConfigured: true }) !== "BROWSER_MAPPING_REQUIRED") problems.push("unmapped site does not gate as BROWSER_MAPPING_REQUIRED")
     if (bridge.modelGateError({ mappingReady: true, connectionConfigured: false }) !== "BROWSER_LOGIN_REQUIRED") problems.push("mapped-but-unconnected site does not gate as BROWSER_LOGIN_REQUIRED")
@@ -527,7 +551,7 @@ async function main(opts) {
     const descriptor = bridge.failureDescriptor(new Error("BROWSER_CAPTCHA_REQUIRED"))
     if (descriptor.code !== "MAXROUTER_BROWSER_CAPTCHA_REQUIRED") problems.push("CAPTCHA failure is not surfaced as MAXROUTER_BROWSER_CAPTCHA_REQUIRED")
     if (!problems.length)
-      pass("DSH_BRIDGE_DYNAMIC_OK", "bridge.ts imported with no DSH packages (type-only imports): routes, duplicate/alias refusal, mapping/login gate codes, unsupported controls and MAXROUTER_ failure codes all behave")
+      pass("DSH_BRIDGE_DYNAMIC_OK", "bridge.ts imported with no DSH packages (type-only imports): routes (incl. per-account), duplicate/alias refusal, mapping/login and tool-schema gate codes, unsupported controls and MAXROUTER_ failure codes all behave")
     else
       fail("DSH_BRIDGE_DYNAMIC_FAILED", problems.join("; "))
   }
@@ -539,8 +563,8 @@ async function main(opts) {
     const unconnected = new BrowserHarness({ connections: {}, runtimeFactory: noBrowser })
     const sites = unconnected.listSites()
     const expectedSites = Object.values(ROUTES)
-    if (sites.length !== 7 || sites.some((s) => !expectedSites.includes(s.id)))
-      fail("DSH_GATE_SITES_DRIFT", `harness lists ${sites.length} site(s), not the seven allowlisted`)
+    if (sites.length !== 8 || sites.some((s) => !expectedSites.includes(s.id)))
+      fail("DSH_GATE_SITES_DRIFT", `harness lists ${sites.length} site(s), not the eight allowlisted`)
     else if (bridge) {
       const synthetic = Object.fromEntries(expectedSites.map((site) => [site, "11111111-1111-4111-8111-111111111111"]))
       const connected = new BrowserHarness({ connections: synthetic, runtimeFactory: noBrowser })
@@ -640,8 +664,8 @@ const GUIDANCE = [
   "Installed-DSH steps this script cannot perform for you (docs/INSTALL-DEEPSEEK-HARNESS.md, acceptance checklist):",
   "  1. On the DSH machine, replace every placeholder path in your overlay copy, set MAXROUTER_CONFIG_DIR, connect Duck.ai/Gemma, then re-run: node scripts/dsh-acceptance.mjs --dsh <path-to-dsh> --overlay <your cordis.patch.yml> --strict",
   "  2. Start DSH with that profile patch (or the equivalent --patch overlay) plus --dump-config; confirm the exact flag placement with `dsh --help` for your build. There must be no patch warnings (a warning means an override named a row id your profile does not have) and no duplicate-registration errors.",
-  "  3. Save that dump and re-run with --dump-config-file <file>: exactly one maxrouter-browser-provider insert, the seven routes, and every canonical coding row must be present.",
-  "  4. In DSH, confirm the picker lists all seven maxrouter-* routes and only connected, mapped sites list exact UI model ids; then run the checklist's tool-call, edit/command, continuation, background-job, child-model and failure-honesty steps in a disposable workspace. Stop at the first failure and keep its diagnostic code; never retry an uncertain website turn.",
+  "  3. Save that dump and re-run with --dump-config-file <file>: exactly one maxrouter-browser-provider insert, the eight routes, and every canonical coding row must be present.",
+  "  4. In DSH, confirm the picker lists all eight maxrouter-* routes and only connected, mapped sites list exact UI model ids; then run the checklist's tool-call, edit/command, continuation, background-job, child-model and failure-honesty steps in a disposable workspace. Stop at the first failure and keep its diagnostic code; never retry an uncertain website turn.",
 ]
 
 let opts

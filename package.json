@@ -1,7 +1,7 @@
 {
   "name": "maxrouter",
   "version": "0.3.0",
-  "description": "MaxRouter — browser-only Magpie/OpenCode plugin for Duck.ai, G4F Chat, AskAI.free, T3 Chat, Gemma AI, Infinall and Arena. Local browser profiles; no upstream API adapters. (Formerly opencode-multiverse-auth.)",
+  "description": "MaxRouter — browser-only Magpie/OpenCode plugin for Duck.ai, G4F Chat, AskAI.free, T3 Chat, Gemma AI, Infinall, Arena and DeepSeek Chat. Local browser profiles; no upstream API adapters. (Formerly opencode-multiverse-auth.)",
   "type": "module",
   "main": "./opencode.mjs",
   "types": "./dist/plugin.d.ts",
@@ -52,6 +52,7 @@
     "magpie-plugin",
     "infinall",
     "arena",
+    "deepseek-chat",
     "g4f",
     "duckai",
     "lmarena",
@@ -71,13 +72,15 @@
     "prepack": "node scripts/build-version.mjs",
     "postpack": "node scripts/build-version.mjs --clean",
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && bun test --timeout 20000",
+    "test:unit": "npm run build && bun test",
+    "test": "npm run test:unit && npm run test:browser",
     "check": "npm run typecheck && npm test",
+    "test:browser": "node --test test/browser/*.node.mjs",
     "doctor": "node bin/maxrouter.mjs doctor",
     "acceptance:opencode": "node scripts/opencode-acceptance.mjs",
+    "acceptance:matrix": "node scripts/acceptance-matrix-report.mjs",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "npm run build",
-    "test:browser": "node --test test/browser/*.node.mjs",
     "typecheck:dsh": "tsc --noEmit -p tsconfig.dsh.json",
     "inspect:arena": "node bin/inspect-arena-menus.mjs"
   },
@@ -85,7 +88,7 @@
     "name": "MaxRouter · Browser only",
     "icon": "https://app.infinall.ai/favicon.ico",
     "summary": {
-      "en": "MaxRouter: seven browser-only website connections. Browser/guest or masked own-site cookie entry (local-helper fallback), lazy isolated profiles, live UI model discovery and bounded conversation-ID tab reuse. Selector setup required for five sites."
+      "en": "MaxRouter: eight browser-only website connections. Browser/guest or masked own-site cookie entry (local-helper fallback), lazy isolated profiles, live UI model discovery and bounded conversation-ID tab reuse. Selector setup required for five sites; DeepSeek Chat toggle modes list after owner sign-in."
     },
     "maxConcurrency": 1
   },

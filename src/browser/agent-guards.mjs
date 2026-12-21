@@ -681,7 +681,18 @@ const FA = {
   gavePerfectJoined: "\u062f\u0627\u062f\u0647\u0627\u0645",
   madePerfectJoined: "\u0633\u0627\u062e\u062a\u0647\u0627\u0645",
   wrotePerfectJoined: "\u0646\u0648\u0634\u062a\u0647\u0627\u0645",
-  readPerfectJoined: "\u062e\u0648\u0627\u0646\u062f\u0647\u0627\u0645"
+  readPerfectJoined: "\u062e\u0648\u0627\u0646\u062f\u0647\u0627\u0645",
+  // Fake-completion "everything works now" vocabulary (lane D):
+  // hala/alan (now), hame chiz (everything), kar mi-konad (works),
+  // negated kar ne-mi-konad, and the explanatory "shows that" shape.
+  now: "\u062d\u0627\u0644\u0627",
+  nowColloquial: "\u0627\u0644\u0627\u0646",
+  all: "\u0647\u0645\u0647",
+  thing: "\u0686\u06cc\u0632",
+  work: "\u06a9\u0627\u0631",
+  does: "\u0645\u06cc \u06a9\u0646\u062f",
+  notDoes: "\u0646\u0645\u06cc \u06a9\u0646\u062f",
+  showsPhrase: "\u0646\u0634\u0627\u0646 \u0645\u06cc \u062f\u0647\u062f"
 }
 const FA_ACTIONS = [FA.edit, FA.create, FA.delete, FA.save, FA.run, FA.record,
   FA.add, FA.fix, FA.change, FA.install, FA.check, FA.done, FA.apply,
@@ -697,6 +708,8 @@ function normalizeForClaims(text) {
     .replace(/```[\s\S]*?(?:```|$)/g, " ")          // fenced code is quoted
     .replace(/^ {0,3}>.*$/gm, " ")                   // blockquotes are quoted
     .replace(/`[^`\n]*`/g, " ")                      // inline code is quoted
+    .replace(/"[^"\n]*"/g, " ")                      // double-quoted is discussion
+    .replace(/\u201c[^\u201d\n]*\u201d/g, " ")
     .replace(/[\u2018\u2019]/g, "'")
     .replace(/\u064a/g, "\u06cc")                     // Arabic yeh -> Persian yeh
     .replace(/\u0643/g, "\u06a9")                     // Arabic kaf -> Persian kaf
@@ -746,9 +759,13 @@ const EN_CLAIM_PATTERNS = [
   { category: "completion", pattern: /\ball set\b[^.!?]*\b(?:patch|file|fix|change|update|done)\b/ },
   { category: "completion", pattern: new RegExp(`\\b[\\w./-]+\\.(?:js|mjs|cjs|ts|tsx|jsx|json|md|py|txt|ya?ml|toml|css|html|sh)\\s+(?:was|were|has been|have been|is now|are now)\\s+(?:${EN_VERBS})\\b`) },
   { category: "completion", pattern: /\b(?:file|document|database|config(?:uration)?)\s+now\s+(?:contains|has|includes|uses)\b/ },
-  { category: "completion", pattern: /\bhere(?:'s| is)\s+(?:the\s+)?(?:edited|updated|created|fixed|new)\s+(?:file|version|code|config)\b/ }
+  { category: "completion", pattern: /\bhere(?:'s| is)\s+(?:the\s+)?(?:edited|updated|created|fixed|new)\s+(?:file|version|code|config)\b/ },
+  { category: "completion", pattern: /^(?:now\s+)?(?:everything|it all|all of it)\s+(?:is\s+)?(?:works|working|work)(?:\s+(?:now|again|correctly|properly|as expected))?\b/ },
+  { category: "completion", pattern: /\b(?:everything|it all)\s+(?:is\s+)?(?:works|working)\s+now\b/ },
+  { category: "completion", pattern: /^all\s+(?:working|good)\s+now\b/ },
+  { category: "completion", pattern: /^(?:the\s+)?(?:fix|patch|change|update|app|application|code|feature|it)\s+(?:is\s+)?(?:works|working)\s+now\b/ }
 ]
-const EN_SUPPRESSORS = /\b(?:will|would|can|could|should|may|might|going to|plan|planning|want|wants|need|needs|please|did not|didn't|have not|haven't|has not|never|no tool|not yet|if|to edit|to create|to run|according to|git log|previous commit|earlier commit|history shows)\b/
+const EN_SUPPRESSORS = /\b(?:will|would|can|could|should|may|might|going to|plan|planning|want|wants|need|needs|please|did not|didn't|have not|haven't|has not|does not|doesn't|never|no tool|not yet|if|when|once you|after you|because|example|in theory|to edit|to create|to run|according to|git log|previous commit|earlier commit|history shows)\b/
 
 function sentenceClaims(sentence) {
   const claims = []
@@ -781,7 +798,8 @@ function sentenceClaims(sentence) {
     `(?:^|\\s)${word}(?:\\u0634|\\u0634\\u0627\\u0646|\\u0645\\u0627\\u0646|\\u062a\\u0627\\u0646)?(?=\\s|$|[.,;:\\u060c\\u061f])`)
   const faSuppressors = [FA.notDid, FA.notBecame, FA.want, FA.will,
     FA.notGave, FA.notMade, FA.notWrote, FA.notYet, FA.goingTo,
-    FA.goingToColloquial, FA.notBecameFormal, FA.notDidFormal]
+    FA.goingToColloquial, FA.notBecameFormal, FA.notDidFormal,
+    FA.notDoes, FA.showsPhrase]
   if (!token(FA.ifWord).test(bare.split("\u060c")[0]))
     for (const clause of bare.split("\u060c")) {
       if (faSuppressors.some((word) => clause.includes(word))) continue
@@ -806,6 +824,12 @@ function sentenceClaims(sentence) {
         || token(FA.readPerfectJoined).test(clause)
         || (token(FA.fixedIt).test(clause) && token(FA.did).test(clause)))
         claims.push({ category: "action", language: "fa" })
+      else if (((token(FA.all).test(clause) && token(FA.thing).test(clause))
+          || token(FA.now).test(clause) || token(FA.nowColloquial).test(clause))
+        && token(FA.work).test(clause) && token(FA.does).test(clause))
+        // "now everything works" / "everything works": fake completion
+        // with no tool behind it, same class as an action claim.
+        claims.push({ category: "completion", language: "fa" })
       else if ((hasAction && became)
         || (token(FA.finished).test(clause) && became)
         || ((token(FA.finished).test(clause) || token(FA.ready).test(clause)
@@ -837,8 +861,20 @@ export function detectProseActionClaim(text, context = {}) {
     return { kind: "text", claims: [], acceptedAsDone: false }
   const completed = Number.isInteger(context.toolCallsCompleted)
     ? context.toolCallsCompleted : 0
-  if (context.claimSubstantiated === true
-    || (completed > 0 && context.strictProse !== true))
+  // Substantiation is evidence-bound, not count-bound: a completed
+  // call whose result was an error substantiates nothing, and an
+  // edit/run/test claim needs a successful write/exec-class tool —
+  // a successful read alone cannot document "I edited the file and
+  // the tests pass". Callers without toolEvidence keep the legacy
+  // count meaning; observeAnswer always supplies it from state.
+  const evidence = context.toolEvidence
+  const substantiated = context.claimSubstantiated === true
+    || (completed > 0 && context.strictProse !== true
+      && (!evidence || evidence.successful > 0))
+  if (substantiated && evidence?.successfulWriteOrExec === 0
+      && /\b(?:edited|wrote|created|deleted|removed|renamed|moved|patched|fixed|implemented|ran|executed|tests? (?:pass|passed|passing)|build (?:succeed|passed))\b/i.test(text))
+    { /* fall through to claim detection: unsubstantiated edit/run claim */ }
+  else if (substantiated)
     return { kind: "text", claims: [], acceptedAsDone: true }
   const claims = []
   for (const sentence of normalizeForClaims(text)
@@ -1047,11 +1083,19 @@ export function observeAnswer(state, text, context = {}) {
   // omits toolCallsCompleted must not repair-loop the normal final
   // summary after a tool result. An explicit count (including 0)
   // and strictProse keep their documented meaning.
+  const completedCalls = next.calls.filter((record) => record.completed)
+  const WRITE_OR_EXEC = /(?:write|edit|create|delete|remove|rename|move|copy|patch|apply|replace|insert|append|mkdir|touch|run|exec|shell|bash|test|build|install|commit|push|save|update|generate)/i
   const prose = detectProseActionClaim(text, {
     ...context,
     toolCallsCompleted: Number.isInteger(context.toolCallsCompleted)
       ? context.toolCallsCompleted
-      : next.calls.filter((record) => record.completed).length
+      : completedCalls.length,
+    toolEvidence: context.toolEvidence ?? (completedCalls.length ? {
+      successful: completedCalls.filter((r) => !r.isError).length,
+      successfulWriteOrExec: completedCalls
+        .filter((r) => !r.isError && WRITE_OR_EXEC.test(r.name ?? ""))
+        .length
+    } : undefined)
   })
   if (prose.kind === "repair" || policy.required) {
     next.proseStreak++

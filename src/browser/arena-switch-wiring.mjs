@@ -3,7 +3,8 @@
 // state machine (arena-switcher.mjs) on the runtime/provider path.
 //
 // Production Arena has NO signed-in reviewed map and NO section
-// driver, so on the live path every dispatch-allowed Arena turn —
+// driver (arena-production.mjs installs an absent-driver switcher),
+// so on the live path every dispatch-allowed Arena turn —
 // switch, explicit section/router choice, or plain stay — fails
 // closed here until the visible UI section is verified,
 // before any tab, catalogue or submit work, with no guessed
@@ -19,7 +20,7 @@
 // - a switch is executed only between turns, is announced exactly
 //   once after it lands, and wrong-section / drift observations
 //   refuse dispatch instead of corrective-clicking;
-// - Auto and MaxRouter/-max router labels are explicit-owner-choice
+// - Auto and "Max Router"/MaxRouter/-max router labels are explicit-owner-choice
 //   only, never inferred, and Auto/Search/Side-by-Side switching
 //   never enables agent dispatch (only Chat+Text / Chat+Code are
 //   candidates);
@@ -32,13 +33,17 @@ import { ARENA_SECTIONS } from "./arena-switcher.mjs"
 const SECTION_IDS = new Set(ARENA_SECTIONS.map((s) => s.id))
 const CANDIDATES = new Set(
   ARENA_SECTIONS.filter((s) => s.agentCandidate).map((s) => s.id))
-// Routing sections that are not switcher surfaces: Agent mode, the
-// MaxRouter picker label, Image and Video can never be switched to
-// as a dispatch section.
-const NON_SWITCHABLE = new Set(["agent", "maxrouter-label", "image", "video"])
+// Routing sections that are not switcher dispatch surfaces: Agent
+// mode, the "Max Router" picker label, "@" composer side-by-side,
+// Image and Video can never be switched to as a dispatch section
+// (Image/Video are switchable modalities in the switcher, never
+// agent candidates; side-by-side is not a section at all).
+const NON_SWITCHABLE = new Set(["agent", "maxrouter-label",
+  "side-by-side", "image", "video"])
 const freeze = (value) => Object.freeze(value)
 
 export const ARENA_SWITCH_WIRING_CODES = freeze([
+  "BROWSER_ARENA_SECTION_UNKNOWN",
   "BROWSER_ARENA_SECTION_UNMAPPED", "BROWSER_ARENA_WRONG_SECTION",
   "BROWSER_ARENA_SECTION_DRIFT", "BROWSER_ARENA_SECTION_AMBIGUOUS",
   "BROWSER_ARENA_SECTION_LOCKED", "BROWSER_ARENA_IDENTITY_DRIFT",
@@ -48,7 +53,12 @@ export const ARENA_SWITCH_WIRING_CODES = freeze([
   "ARENA_ROUTER_REQUIRES_OWNER_CHOICE", "ARENA_SECTION_NOT_AGENT_CANDIDATE",
   "ARENA_ROUTING_HINT_CONFLICT", "ARENA_SWITCH_MID_TURN",
   "BROWSER_CAPTCHA_REQUIRED", "BROWSER_RATE_LIMITED", "BROWSER_LOGIN_REQUIRED",
-  "BROWSER_ACCESS_DENIED", "BROWSER_SITE_ERROR"
+  "BROWSER_ACCESS_DENIED", "BROWSER_SITE_ERROR",
+  "BROWSER_ARENA_TERMS_REQUIRED", "BROWSER_ARENA_COMPOSER_SIDE_BY_SIDE",
+  "BROWSER_ARENA_SNAPSHOT_REAUTHORIZATION_REQUIRED",
+  "BROWSER_ARENA_OBSERVATION_INVALID",
+  // Production driver absent (arena-production.mjs).
+  "BROWSER_MAPPING_REQUIRED"
 ])
 
 // Explicit section choice as carried on host metadata, in every
@@ -122,16 +132,24 @@ function parseNamespaceChoice(raw) {
 export function arenaExplicitSectionChoice(metadata) {
   if (metadata === null || metadata === undefined) return null
   if (!isPlainObject(metadata)) return invalidChoice("metadata")
-  const choices = ["maxrouter", "arena"]
+  // A top-level arenaOwnerChoice/arenaSection is an explicit owner
+  // choice too: it must never be silently ignored (dispatching in a
+  // section the owner did not choose). A bare top-level "section" is
+  // generic host metadata and is not read here.
+  const topLevel = ["arenaOwnerChoice", "arena_owner_choice",
+    "arenaSection", "arena_section"]
+    .some((key) => metadata[key] !== undefined)
+    ? [parseNamespaceChoice(metadata)] : []
+  const choices = [...topLevel, ...["maxrouter", "arena"]
     .filter((key) => metadata[key] !== undefined)
-    .map((key) => parseNamespaceChoice(metadata[key]))
+    .map((key) => parseNamespaceChoice(metadata[key]))]
   if (choices.some((choice) => choice?.invalid))
     return choices.find((choice) => choice?.invalid)
   const present = choices.filter(Boolean)
-  if (present.length === 2
-      && (present[0].section !== present[1].section
-        || present[0].modelLabel !== present[1].modelLabel
-        || present[0].ownerExplicit !== present[1].ownerExplicit))
+  if (present.length > 1
+      && present.some((choice) => choice.section !== present[0].section
+        || choice.modelLabel !== present[0].modelLabel
+        || choice.ownerExplicit !== present[0].ownerExplicit))
     return invalidChoice("metadata")
   return present[0] ?? null
 }
@@ -142,7 +160,8 @@ const SECTION_ALIASES = new Map([
   ["side-by-side", "side-by-side"], ["sidebyside", "side-by-side"],
   ["compare", "side-by-side"], ["auto", "auto"],
   ["agent", "agent"], ["maxrouter-label", "maxrouter-label"],
-  ["maxrouter", "maxrouter-label"], ["image", "image"], ["video", "video"]
+  ["maxrouter", "maxrouter-label"], ["max-router", "maxrouter-label"],
+  ["image", "image"], ["video", "video"]
 ])
 function normalizeSection(value) {
   if (typeof value !== "string") return null
@@ -251,6 +270,13 @@ export function planArenaSectionSwitch({
   if (explicitSection && explicitSection !== to && !announcedFallback)
     return fail("ARENA_ROUTING_HINT_CONFLICT",
       `explicit section choice ${explicitSection} contradicts routed target ${to}; nothing was substituted`)
+  // A remembered Side-by-Side/Agent/MaxRouter-label "section" is
+  // composer state / a mode / a picker label, not a switchable
+  // section: wrong-section dispatch refused, never switched from.
+  if (plan.from && ["agent", "side-by-side", "maxrouter-label"]
+      .includes(plan.from))
+    return fail("BROWSER_ARENA_WRONG_SECTION",
+      "current section is not a switchable Chat modality; wrong-section dispatch refused")
   if (plan.from && plan.from !== to && decision.action === "stay")
     return fail("BROWSER_ARENA_WRONG_SECTION",
       "routing claimed to stay while the conversation is in another section; wrong-section dispatch refused")
@@ -259,7 +285,13 @@ export function planArenaSectionSwitch({
     return fail("ARENA_ROUTING_HINT_CONFLICT",
       "routing claimed a switch into the current section; refusing to guess")
   const betweenTurns = ["between-turns", "idle"].includes(turnState)
-  if (!betweenTurns)
+  // Awaiting a host tool result: verifying the SAME section for the
+  // tool-result turn is required and allowed; switching sections
+  // mid-agent-loop is not (the result belongs to the issuing
+  // section/model).
+  const stayVerification = turnState === "awaiting-tool-result"
+    && decision.action === "stay" && plan.from !== null && plan.from === to
+  if (!betweenTurns && !stayVerification)
     return fail(turnState === "dispatched-uncertain"
       ? "BROWSER_ARENA_SWITCH_UNCERTAIN_TURN" : "ARENA_SWITCH_MID_TURN",
       "section switch/verification refused outside between-turns; switches happen only between turns")
@@ -296,7 +328,7 @@ function wiringError(code, reason, decision, sectionSwitch, extra = {}) {
 export async function applyArenaSectionSwitch({
   decision, explicitChoice = null, currentSection = null,
   turnState = "between-turns", switcher = null, announce = null,
-  turnSequence = null
+  turnSequence = null, explicitOwnerReauthorization = false
 } = {}) {
   const plan = planArenaSectionSwitch(
     { decision, explicitChoice, currentSection, turnState })
@@ -310,14 +342,25 @@ export async function applyArenaSectionSwitch({
   if (plan.code)
     throw wiringError(plan.code, plan.reason, decision, refused())
   if (!switcher || typeof switcher.switchTo !== "function"
-    || typeof switcher.dispatchEligible !== "function")
-    throw wiringError("BROWSER_ARENA_SECTION_UNMAPPED",
-      "target section has no reviewed signed-in section map or driver; "
+    || typeof switcher.dispatchEligible !== "function"
+    || switcher.driverAbsent === true)
+    throw wiringError("BROWSER_MAPPING_REQUIRED",
+      "Arena has no reviewed signed-in section/lifecycle driver or map; "
       + "failing closed without guessed selectors", decision, refused())
   let result
   try {
     result = await switcher.switchTo(plan.to, {
-      expectedFrom: plan.from, turnSequence })
+      expectedFrom: plan.from, turnSequence,
+      // Explicit choice crosses only from the owner choice, never
+      // from the routed decision label alone.
+      explicitOwnerChoice: explicitChoice?.ownerExplicit === true,
+      explicitModelLabel: explicitChoice?.ownerExplicit === true
+        ? explicitChoice?.modelLabel ?? null : null,
+      // Only an explicit owner re-authorization in this call may
+      // switch from a restored snapshot; routing metadata never
+      // carries it.
+      explicitOwnerReauthorization:
+        explicitOwnerReauthorization === true })
   } catch (error) {
     const code = ARENA_SWITCH_WIRING_CODES.includes(error?.code)
       ? error.code : "BROWSER_ARENA_SWITCH_UNCERTAIN"
@@ -336,7 +379,10 @@ export async function applyArenaSectionSwitch({
   if (identity && (typeof identity !== "object"
       || identity.backendModelClaim !== false
       || identity.accountState !== "signed-in"
+      || !/^[a-f0-9]{64}$/.test(identity.accountFingerprintHash ?? "")
       || identity.agentCandidate !== true
+      || identity.composerSideBySide === true
+      || identity.kind === "composer-side-by-side"
       || identity.mode !== "Chat" || identity.modality !== expectedModality
       || typeof identity.scopeKey !== "string"
       || !/^arena-scope-[0-9a-f]{32}$/.test(identity.scopeKey)
@@ -357,9 +403,15 @@ export async function applyArenaSectionSwitch({
         from: plan.from, to: plan.to, announced: false,
         fixture: switcher.fixture === true,
         identityScopeKey: null }))
+  // Observed source section from the switch snapshot when the
+  // remembered section was unknown (first turn): the announcement
+  // names the section actually switched from, never "unknown"
+  // when the switcher proved it.
+  const observedFrom = SECTION_IDS.has(result?.snapshot?.from)
+    && result.snapshot.from !== plan.to ? result.snapshot.from : null
   const landed = freeze({
     state: result?.switched ? "switched" : "already-there",
-    from: plan.from, to: plan.to, announced: false,
+    from: plan.from ?? observedFrom, to: plan.to, announced: false,
     fixture: switcher.fixture === true,
     identityScopeKey: identity?.scopeKey ?? null })
   if (!identity || identity.section !== plan.to)
@@ -382,8 +434,8 @@ export async function applyArenaSectionSwitch({
       decision, landed)
   const announcement = result.switched
     ? decision.substitution === "announced-fallback"
-      ? `Arena section switch: ${plan.from ?? "code"} -> ${plan.to} between turns (announced fallback, no silent substitution).`
-      : `Arena section switch: ${plan.from ?? "unknown"} -> ${plan.to} between turns.`
+      ? `Arena section switch: ${landed.from ?? "code"} -> ${plan.to} between turns (announced fallback, no silent substitution).`
+      : `Arena section switch: ${landed.from ?? "unknown"} -> ${plan.to} between turns.`
     : null
   let announced = false
   if (announcement && announce !== null) {

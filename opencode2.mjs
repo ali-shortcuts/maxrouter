@@ -6,7 +6,7 @@
 // - The host loads exports["./server"] (opencode.mjs), NOT exports["."],
 //   and requires a default { id, setup } there; without it the whole
 //   plugin fails to load. opencode.mjs therefore re-exports this default
-//   alongside the seven V1/Magpie provider functions.
+//   alongside the eight V1/Magpie provider functions.
 // - Plain { id, setup } is accepted; Plugin.define from @opencode/plugin
 //   is not required and local-path plugins do not get dependencies
 //   installed, so this file must not import it.
@@ -38,7 +38,7 @@
 //   shared unscoped namespace where agents would merge.
 // - Model identity is scoped (`ui2-…`, src/browser/model-identity.mjs;
 //   `ui3-…` on account-bound routes, src/browser/host-accounts.mjs):
-//   for the seven sites only scoped ids are advertised. A legacy `ui-…`
+//   for the eight sites only scoped ids are advertised. A legacy `ui-…`
 //   id migrates exactly once, and only when the record carries a
 //   verifiable scope (site/mode/modality/provider + UI value) whose
 //   legacy hash matches; anything else fails closed and is not listed.
@@ -51,7 +51,7 @@
 //   for that exact identity (risk acceptance, never a tier claim).
 //   The tools boolean follows the same validated bases (raw tool_call
 //   or legacy {tier,marker} evidence proves nothing), and a scoped
-//   ui2- id on a seven site is listed
+//   ui2- id on one of the eight sites is listed
 //   only with a scope that recomputes to it. Website limits are
 //   unknown: limit is always 0/0 and status/enabled are this face's
 //   own selectable-for-testing values, never forwarded row claims.
@@ -75,18 +75,20 @@
 import { readFileSync } from "node:fs"
 import {
   InfinallAuthPlugin, ArenaAuthPlugin, G4FPlugin, AskAIPlugin,
-  DuckAIPlugin, GemmaPlugin, T3ChatPlugin, projectModelRecords
+  DuckAIPlugin, GemmaPlugin, T3ChatPlugin, DeepSeekChatPlugin, projectModelRecords,
+  accountSitePlugins
 } from "./index.mjs"
+import { AccountRegistryStore } from "./src/browser/accounts.mjs"
 
-// Explicit seven, not the index namespace: index also exports helpers
+// Explicit eight, not the index namespace: index also exports helpers
 // (defineBrowserProvider, buildInfo, banner) that are not providers.
-const v1 = { InfinallAuthPlugin, ArenaAuthPlugin, G4FPlugin, AskAIPlugin, DuckAIPlugin, GemmaPlugin, T3ChatPlugin }
+const v1 = { InfinallAuthPlugin, ArenaAuthPlugin, G4FPlugin, AskAIPlugin, DuckAIPlugin, GemmaPlugin, T3ChatPlugin, DeepSeekChatPlugin }
 import { digest, validConversationKey, stripScopeHeaders, CONVERSATION_HEADER, AGENT_HEADER } from "./src/browser/conversations.mjs"
 
 const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
 
-// Closed allowlist (AGENTS.md): exactly these seven site providers.
-const SITE_IDS = ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena"]
+// Closed allowlist (AGENTS.md): exactly these eight site providers.
+const SITE_IDS = ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
 const NATIVE_PACKAGE = "@opencode/ai/providers/openai-compatible"
 // Bridge errors where a human step in the open browser window unblocks
 // the same session; these raise the non-blocking session form.
@@ -119,7 +121,7 @@ const json = (v) => {
 // Convert the live website model catalogue to OpenCode's provider model
 // contract, through the shared strict capability/identity projection
 // in index.mjs (projectModelRecords): scoped ui2- ids only for the
-// seven and only with a recomputing scope, legacy migrated once with
+// eight and only with a recomputing scope, legacy migrated once with
 // verifiable scope, capability-honest name suffix, tools only on
 // validated L4+ tested flags or a live exact-identity owner opt-in
 // (labelled untested). OpenCode itself remains the executor of
@@ -422,7 +424,7 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
 
   // Hooks are registered with a providerID filter; if a host event
   // nevertheless names another provider, it is not ours to answer,
-  // veto, title or scope — seven unfiltered hooks would otherwise
+  // veto, title or scope — eight unfiltered hooks would otherwise
   // overwrite each other (and foreign providers' retries/titles).
   const foreignEvent = (event) => {
     const named = [event?.providerID, event?.model?.providerID]
@@ -622,7 +624,7 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
     const a = await getAuth()
     if (!live.on || refreshPending) return
     if (!a) {
-      // Never connected at startup is a normal state for the seven
+      // Never connected at startup is a normal state for the eight
       // providers, not a discovery failure. Losing a connected
       // account empties its inventory (another account must never
       // see it) — with a precise diagnostic, never silently.
@@ -652,7 +654,17 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
       if (!current()) return
       inventory.lastDiscoveryError = await recordedDiscoveryError(error)
       if (!current()) return
-      console.error(`${pkg.name}: model discovery failed for ${authID}: ${inventory.lastDiscoveryError.code}; lastDiscoveryError=${JSON.stringify(inventory.lastDiscoveryError)}; previous model inventory kept (${inventory.models.length} model(s)); no automatic retry was sent`)
+      // A missing chat map is not a transient discovery failure:
+      // no selectable models may remain advertised on this host, so
+      // the stale inventory empties (with the coded diagnostic)
+      // instead of being kept like other failures.
+      if (inventory.lastDiscoveryError.code === "BROWSER_MAPPING_REQUIRED") {
+        inventory.models = []
+        inventory.sourceConnection = undefined
+        console.error(`${pkg.name}: model discovery failed for ${authID}: BROWSER_MAPPING_REQUIRED; lastDiscoveryError=${JSON.stringify(inventory.lastDiscoveryError)}; model inventory emptied because the chat map is missing; no automatic retry was sent`)
+      } else {
+        console.error(`${pkg.name}: model discovery failed for ${authID}: ${inventory.lastDiscoveryError.code}; lastDiscoveryError=${JSON.stringify(inventory.lastDiscoveryError)}; previous model inventory kept (${inventory.models.length} model(s)); no automatic retry was sent`)
+      }
       await reloadInventory()
       return
     }
@@ -716,14 +728,40 @@ const REQUIRED = [
   ["session.hook", (ctx) => ctx.session?.hook]
 ]
 
-export async function setup(ctx, mod = v1) {
+export async function setup(ctx, mod = v1, options = {}) {
   const missing = REQUIRED.filter(([, get]) => typeof get(ctx ?? {}) !== "function").map(([name]) => name)
   if (missing.length)
     throw new Error(`${pkg.name}: missing required host domain(s): ${missing.join(", ")}; plugin not registered`)
+  // Per-account entries (docs/ACCOUNTS.md): the production entry
+  // (default export below) reads the existing account registry
+  // read-only and registers one extra provider per enabled slot>=2
+  // account beside the slot-1 eight, bound to that account's
+  // isolated profile and ui3 identities. Slot 1 keeps its shipped
+  // site-id route/ui2 identities so existing selections keep
+  // working. A corrupt/unreadable registry registers no per-account
+  // entry (never a guessed account) and logs its precise code; the
+  // slot-1 eight still register. Direct setup() callers (tests,
+  // host doubles) opt in explicitly via options.accountRegistry or
+  // options.accountEntries === "auto", so a double never reads the
+  // owner's real registry by accident. Registry changes are picked
+  // up on host restart.
+  let accountPlugins = []
+  if (options.accountRegistry || options.accountEntries === "auto") {
+    try {
+      const registry = options.accountRegistry
+        ?? await new AccountRegistryStore().load()
+      accountPlugins = accountSitePlugins(registry)
+        .filter((fn) => fn.slot > 1)
+    } catch (error) {
+      const code = /^[A-Z][A-Z0-9_]{2,63}/.exec(String(error?.message || ""))?.[0]
+        ?? "ACCOUNT_REGISTRY_UNAVAILABLE"
+      console.error(`${pkg.name}: per-account providers not registered (${code}); slot-1 eight providers remain; fix the account registry and restart the host`)
+    }
+  }
   const live = { on: true }
   const hooks = []
   const failures = []
-  for (const fn of pluginsOf(mod)) {
+  for (const fn of [...pluginsOf(mod), ...accountPlugins]) {
     let created
     try {
       // Per-site option maps are narrowed by the provider's site id
@@ -755,11 +793,14 @@ export async function setup(ctx, mod = v1) {
 // Dual-entrypoint shape: V2 reads id/setup. The default must NOT carry
 // a `server` function: Magpie/OpenCode V1 loaders treat
 // `export default { id, server }` as the single V1 plugin and ignore
-// every named export, so a stub server() returning {} hid all seven
+// every named export, so a stub server() returning {} hid all eight
 // providers ("no plugin signs in to arena", live-reproduced in Magpie
 // 0.1.6914). Without `server`, V1 loaders call every named provider
 // function in opencode.mjs, which is the V1 surface.
-export default { id: pkg.name, setup: (ctx) => setup(ctx) }
+export default {
+  id: pkg.name,
+  setup: (ctx) => setup(ctx, v1, { accountEntries: "auto" })
+}
 // A 1.x sign-in result as a 2.x credential: OAuth for both kinds, the 1.x
 // auth kept whole in its metadata. No refresh is registered, so 2.x hands
 // the credential over as it is and the plugin's own loader renews it.

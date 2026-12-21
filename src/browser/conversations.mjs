@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto"
 import { recordedNavigationFailure } from "./navigation.mjs"
+import { queueTimeoutError, resolveQueueWaitMs } from "./turn-deadline.mjs"
 
 // Header alias migration (WAVE7-15): x-maxrouter-* is the only
 // emitted spelling; x-multiverse-* stays accepted on read so legacy
@@ -378,21 +379,36 @@ export class ConversationPool {
     return this.tabWaiters.length
       + [...this.entries.values()].reduce((total, entry) => total + (entry.claimWaiters?.length || 0), 0)
   }
-  _enqueueWaiter(queue, stage, { signal, onWait } = {}) {
+  _enqueueWaiter(queue, stage, { signal, onWait, queueTimeoutMs = null, deadline = null } = {}) {
     if (this._waiterTotal() >= this.queueMaximum) throw new Error("BROWSER_SESSION_CAPACITY")
-    const waiter = { stage, signal, ready: false, settled: false, resolve: null, reject: null, promise: null, onAbort: null }
+    const waiter = { stage, signal, ready: false, settled: false, resolve: null, reject: null, promise: null, onAbort: null, timer: null }
     waiter.promise = new Promise((resolve, reject) => { waiter.resolve = resolve; waiter.reject = reject })
+    // Queue time cap (lane D): every waiter expires precisely and is
+    // removed, so its turn can never claim/dispatch later. The cap
+    // covers the whole queue stay, including re-waits after a wake
+    // that did not claim. A host-turn deadline bounds it further.
+    const capMs = resolveQueueWaitMs({ queueTimeoutMs, deadline })
+    waiter.timer = setTimeout(() => {
+      const index = queue.indexOf(waiter)
+      if (index < 0 || waiter.settled) return
+      queue.splice(index, 1)
+      waiter.settled = true
+      waiter.reject(queueTimeoutError(stage, capMs))
+      this._wakeWaiter(queue)
+    }, capMs)
+    waiter.timer.unref?.()
     waiter.onAbort = () => {
       const index = queue.indexOf(waiter)
       if (index < 0 || waiter.settled) return
       queue.splice(index, 1)
       waiter.settled = true
+      clearTimeout(waiter.timer)
       waiter.reject(this._abortError(signal, stage))
       // Removing a head waiter may unblock the next in line.
-      if (queue === this.tabWaiters) this._wakeTabWaiter()
+      this._wakeWaiter(queue)
     }
     if (signal) {
-      if (signal.aborted) throw this._abortError(signal, stage)
+      if (signal.aborted) { clearTimeout(waiter.timer); throw this._abortError(signal, stage) }
       signal.addEventListener("abort", waiter.onAbort, { once: true })
     }
     queue.push(waiter)
@@ -404,6 +420,7 @@ export class ConversationPool {
     const index = queue.indexOf(waiter)
     if (index >= 0) queue.splice(index, 1)
     waiter.settled = true
+    if (waiter.timer) clearTimeout(waiter.timer)
     if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort)
   }
   _wakeWaiter(queue) {
@@ -594,7 +611,7 @@ export class ConversationPool {
   // the waiter so it never dispatches later. onWait(stage) observes
   // queueing for holder.stage diagnostics. Release/rollback on every
   // exit path.
-  async claim(identity, { signal, onWait } = {}) {
+  async claim(identity, { signal, onWait, queueTimeoutMs = null, deadline = null } = {}) {
     if (signal?.aborted) throw this._abortError(signal, "queued")
     let entryWaiter = null, entryWaiterEntry = null, tabWaiter = null
     const cleanupWaiters = () => {
@@ -613,7 +630,7 @@ export class ConversationPool {
           if (!entryWaiter || entryWaiterEntry !== entry) {
             if (entryWaiterEntry) this._removeWaiter(entryWaiterEntry.claimWaiters, entryWaiter)
             entry.claimWaiters ??= []
-            entryWaiter = this._enqueueWaiter(entry.claimWaiters, "entry-wait", { signal, onWait })
+            entryWaiter = this._enqueueWaiter(entry.claimWaiters, "entry-wait", { signal, onWait, queueTimeoutMs, deadline })
             entryWaiterEntry = entry
           } else {
             entryWaiter.ready = false
@@ -627,7 +644,7 @@ export class ConversationPool {
         }
         if (result.waitTab) {
           if (!tabWaiter) {
-            tabWaiter = this._enqueueWaiter(this.tabWaiters, "tab-wait", { signal, onWait })
+            tabWaiter = this._enqueueWaiter(this.tabWaiters, "tab-wait", { signal, onWait, queueTimeoutMs, deadline })
           } else {
             tabWaiter.ready = false
             tabWaiter.promise = new Promise((resolve, reject) => {
@@ -857,11 +874,11 @@ export class ConversationPool {
       return error
     }
     for (const waiter of this.tabWaiters.splice(0)) {
-      if (!waiter.settled) { waiter.settled = true; waiter.reject(closed()) }
+      if (!waiter.settled) { waiter.settled = true; if (waiter.timer) clearTimeout(waiter.timer); waiter.reject(closed()) }
     }
     for (const entry of [...this.entries.values()]) {
       for (const waiter of (entry.claimWaiters ?? []).splice(0)) {
-        if (!waiter.settled) { waiter.settled = true; waiter.reject(closed()) }
+        if (!waiter.settled) { waiter.settled = true; if (waiter.timer) clearTimeout(waiter.timer); waiter.reject(closed()) }
       }
     }
     await Promise.allSettled([...this.entries.values()].map((entry) => this.retire(entry, { force: true })))

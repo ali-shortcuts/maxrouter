@@ -172,6 +172,15 @@ export function optionsForSite(siteId, overrides = {}) {
   if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("BROWSER_CONFIG_INVALID_SITE")
   validateOptions(saved)
   validateOptions(overrides)
+  // catalogueScope is Arena-only reviewed context: carrying it for
+  // another site (saved or override) fails closed here, at config
+  // load, instead of silently scoping that site or surfacing only
+  // when its runtime happens to construct. For Arena it passes
+  // through to the runtime/discovery identity scope; scope alone
+  // never enables chat — the reviewed map gate still applies.
+  if (siteId !== "arena"
+    && (saved.catalogueScope !== undefined || overrides.catalogueScope !== undefined))
+    throw new Error('INVALID_BROWSER_OPTIONS: catalogueScope is only valid for Arena and must be exactly {mode:"Chat", modality:"Text"|"Code"}')
   // toolOptIns merges by replacement, never union: an explicit
   // override list (including []) is the owner's whole decision for
   // the site, so a saved opt-in cannot survive being overridden away.

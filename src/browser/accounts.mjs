@@ -1,5 +1,5 @@
 // Multi-account core (owner-approved): up to five account slots per
-// site, for all seven sites, generic over the site allowlist.
+// site, for all eight sites, generic over the site allowlist.
 //
 // Design invariants:
 // - Each account owns exactly one isolated browser profile directory,
@@ -91,6 +91,11 @@ export function normalizeAccountLabel(label) {
   // collapsed into spaces; a tab is the only tolerated separator.
   if (/[\u0000-\u0008\u000a-\u001f\u007f]/u.test(label))
     fail("ACCOUNT_LABEL_INVALID", "label contains control characters")
+  // Bidi overrides/isolates and zero-width space/BOM can make one
+  // account label render as another; ZWNJ/ZWJ stay allowed (real
+  // Persian/Arabic-script labels need them).
+  if (/[\u200b\u202a-\u202e\u2066-\u2069\ufeff]/u.test(label))
+    fail("ACCOUNT_LABEL_INVALID", "label contains invisible formatting characters")
   const normalized = label.normalize("NFC").trim().replace(/\s+/gu, " ")
   if (!normalized || [...normalized].length > MAX_ACCOUNT_LABEL_LENGTH
     || new TextEncoder().encode(normalized).length > MAX_ACCOUNT_LABEL_BYTES
@@ -134,7 +139,7 @@ function validateAccount(raw, siteId) {
 
 /**
  * Strictly parse a registry object or JSON text into the canonical
- * frozen form (all seven sites present, accounts sorted by slot).
+ * frozen form (all eight sites present, accounts sorted by slot).
  * Unknown fields, duplicate ids/profiles/labels/slots, more than five
  * accounts per site and broken active-account invariants all fail
  * closed; nothing is repaired silently.
@@ -444,7 +449,7 @@ export function mergeLegacyConnections(registry, connections, options = {}) {
   const current = parseAccountRegistry(registry)
   const entries = []
   for (const [siteId, profileId] of Object.entries(connections)) {
-    siteById(siteId) // UNKNOWN_SITE for anything outside the seven
+    siteById(siteId) // UNKNOWN_SITE for anything outside the eight
     if (!validProfileId(profileId)) invalidRegistry("legacy profile reference is invalid")
     entries.push({ siteId, profileId })
   }

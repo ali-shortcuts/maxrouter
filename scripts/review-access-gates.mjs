@@ -1,5 +1,7 @@
-// Inspect the remaining public access gates. One new AskAI form submission;
-// Arena compose-only; Infinall read-only; never sign in, accept terms or trial.
+// Inspect the remaining public access gates, read-only: the AskAI hero
+// form is observed, never filled or submitted (it is a landing form that
+// can trigger signup/trial, not a chat composer); Arena compose-only;
+// Infinall read-only; never sign in, accept terms or trial.
 import { chromium } from "playwright-core"
 import { setTimeout as delay } from "node:timers/promises"
 import { mkdir, writeFile } from "node:fs/promises"
@@ -15,16 +17,11 @@ export async function inspectAccessGate(page, id, report = { id, liveChatVerifie
   const site = siteById(id)
   if (!isSitePage(site, page.url())) throw new Error("BROWSER_LOGIN_REQUIRED")
   if (id === "askai") {
+    // Observation only: presence/editability of the hero form is
+    // recorded; it is never filled or submitted.
     const input = await uniqueVisible(page, "#heroTextarea")
-    if (!await input.isEditable() || await input.inputValue()) throw new Error("BROWSER_RESEARCH_NOT_EMPTY_IDLE")
-    await input.fill(ACCESS_GATE_PROMPT, { timeout: 5000 })
-    // Exact observed accessible name, never Start free trial / Send / sign-in.
-    const submit = page.getByRole("button", { name: "Ask AI", exact: true }).filter({ visible: true })
-    if (await submit.count() !== 1 || !await submit.isEnabled() || !isSitePage(site, page.url())) throw new Error("BROWSER_SEND_DISABLED")
-    report.dispatchCount = 1
-    try { await submit.click({ timeout: 5000 }); await delay(12000) }
-    catch { report.uncertainDispatch = true }
-    report.stage = "askai-single-form-attempt-no-retry"
+    report.heroFormEditable = await input.isEditable().catch(() => false)
+    report.stage = "askai-hero-form-observed-not-submitted"
   } else if (id === "arena") {
     const input = await uniqueVisible(page, '[role="textbox"][contenteditable="true"][aria-label="Ask anything…"]')
     if (!await input.isEditable() || (await input.innerText()).trim()) throw new Error("BROWSER_RESEARCH_NOT_EMPTY_IDLE")

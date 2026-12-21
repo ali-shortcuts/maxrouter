@@ -137,7 +137,10 @@ const TRANSIENT = new Set([
   "BROWSER_UI_TIMEOUT", "BROWSER_CONVERSATION_BUSY",
   "BROWSER_RATE_LIMITED", "BROWSER_SITE_ERROR",
   "BROWSER_SESSION_TAB_CLOSED", "BROWSER_PREFLIGHT_TAB_CLOSED",
-  "BROWSER_CANCELLED", "BROWSER_RESPONSE_TIMEOUT"
+  "BROWSER_CANCELLED", "BROWSER_RESPONSE_TIMEOUT",
+  // Only transient when the caller proves not-dispatched (queue
+  // expiry / pre-dispatch deadline); dispatched stays uncertain.
+  "BROWSER_HOST_TURN_TIMEOUT", "BROWSER_QUEUE_TIMEOUT"
 ])
 const DETERMINISTIC = new Set([
   "BROWSER_LAYOUT_CHANGED", "BROWSER_ACCESS_DENIED",
@@ -204,3 +207,83 @@ export function classifyFailure(errorOrCode, { dispatchState = "uncertain" } = {
 }
 
 export { DETERMINISTIC as DETERMINISTIC_FAILURE_CODES }
+
+// --- Locator-proposal quality gate (Arena mapping) --------------------
+// Playwright codegen prioritizes role/text/test-id locators and
+// Stagehand observe() returns a selector for review; MaxRouter adopts
+// only the reviewed-proposal half. A human (owner Pick Locator /
+// inspector capture) may PROPOSE selectors for an unmapped surface,
+// but a proposal is data, never an action: this gate judges locator
+// quality offline and clicks nothing. Fragile or leaking shapes are
+// rejected so the reviewed map cannot pin: universal/bare-tag
+// selectors (match anything), positional selectors (nth-*/first/last
+// child — order is not identity, Side-by-Side branches included),
+// XPath/text engines (chat text is not a control identity), opaque
+// model attributes (data-model-id/data-value are redacted evidence,
+// never identity), credential-shaped attribute names/values, and
+// build-hashed class names (redeploy drift). Issues carry only the
+// slot name and a closed code — the selector value is never echoed,
+// so a rejected proposal cannot leak page/account text into a report.
+export const LOCATOR_ISSUE_CODES = Object.freeze([
+  "locator-universal", "locator-bare-tag", "locator-positional",
+  "locator-xpath-or-text-engine", "locator-opaque-model-attribute",
+  "locator-credential-shaped", "locator-hashed-class",
+  "locator-ambiguous-union", "locator-too-long", "locator-not-a-string"
+])
+const HASHED_CLASS = /\.(-?[_a-zA-Z][_a-zA-Z0-9-]*)/g
+function looksHashedClass(name) {
+  // Tailwind-style utilities and semantic names carry hyphens or are
+  // dictionary-shaped; build hashes are long mixed-case alnum runs
+  // (optionally _/- prefixed) with digits and no hyphen segmentation.
+  if (name.length < 8 || name.includes("-")) return false
+  const core = name.replace(/^_+/, "")
+  return core.length >= 8 && /[a-z]/.test(core) && /[A-Z]/.test(core)
+    && /[0-9]/.test(core)
+}
+export function validateLocatorProposal(selectors, { uniqueSlots = [] } = {}) {
+  const issues = []
+  const unique = new Set(uniqueSlots)
+  if (!selectors || typeof selectors !== "object" || Array.isArray(selectors))
+    return Object.freeze({ ok: false, issues: Object.freeze([
+      Object.freeze({ slot: null, code: "locator-not-a-string" })]) })
+  for (const [slot, value] of Object.entries(selectors)) {
+    if (value === null || value === undefined) continue
+    const reject = (code) => issues.push(Object.freeze({ slot, code }))
+    if (typeof value !== "string" || !value.trim()) {
+      reject("locator-not-a-string"); continue
+    }
+    const rawSelector = value.trim()
+    if (rawSelector.length > 200) reject("locator-too-long")
+    // Judge the selector the browser would run: CSS escapes
+    // (\- , \74 , ...) decode before every shape check, so an
+    // escaped data-model\-id / nth\-child / data-\74 oken cannot
+    // slip a rejected shape past the gate in disguise.
+    const selector = rawSelector
+      .replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_match, hex) => {
+        const code = Number.parseInt(hex, 16)
+        return code > 0 && code <= 0x10ffff
+          ? String.fromCodePoint(code) : "\uFFFD"
+      })
+      .replace(/\\(.)/g, "$1")
+    if (/(^|[\s>+~,(])\*(?=$|[\s>+~,)])/.test(selector)) reject("locator-universal")
+    if (/^[a-z][a-z0-9]*$/i.test(selector)) reject("locator-bare-tag")
+    if (/:nth-(child|of-type|last-child|last-of-type)\b|:(first|last|only)-(child|of-type)\b|>>\s*nth=|:nth-match\b/i
+      .test(selector)) reject("locator-positional")
+    if (/^\s*(\/\/|xpath=|text=|css=|id=|data-testid=|role=|label=|placeholder=|alt=|title=)/i
+      .test(selector) || /:has-text\(|:text(-is)?\(/i.test(selector))
+      reject("locator-xpath-or-text-engine")
+    if (/data-(model-id|value)\b/i.test(selector))
+      reject("locator-opaque-model-attribute")
+    if (/\b(cookie|session|token|auth|password|secret|credential)\b/i.test(selector)
+      || /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(selector)
+      || /[A-Za-z0-9_-]{40,}/.test(selector.replace(/\[[^\]]*\]/g, "")))
+      reject("locator-credential-shaped")
+    for (const match of selector.matchAll(HASHED_CLASS))
+      if (looksHashedClass(match[1])) { reject("locator-hashed-class"); break }
+    // A comma union on an exactly-one control is two identities
+    // wearing one slot; counted slots (answers/options) may union.
+    if (unique.has(slot) && selector.includes(","))
+      reject("locator-ambiguous-union")
+  }
+  return Object.freeze({ ok: issues.length === 0, issues: Object.freeze(issues) })
+}

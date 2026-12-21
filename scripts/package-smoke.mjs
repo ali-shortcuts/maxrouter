@@ -23,9 +23,9 @@ const server = await import(pathToFileURL(require.resolve("maxrouter/server")).h
 assert.equal(server.default.id, "maxrouter")
 assert.equal(typeof server.default.setup, "function")
 const plugins = await import(pathToFileURL(require.resolve("maxrouter")).href)
-// Exactly seven V1 provider functions, no default (a default hides
+// Exactly eight V1 provider functions, no default (a default hides
 // them from Magpie/V1 loaders).
-assert.equal(Object.keys(plugins).length, 7)
+assert.equal(Object.keys(plugins).length, 8)
 assert.equal(plugins.default, undefined)
 for (const plugin of Object.entries(plugins).map(([, plugin]) => plugin)) {
   const hook = await plugin({})
@@ -57,9 +57,9 @@ try {
 }
 const report = JSON.parse(output)
 assert.equal(report.transport, "browser-ui-only")
-assert.equal(report.sites.length, 7)
+assert.equal(report.sites.length, 8)
 assert.ok(report.sites.every((site) => site.liveChatVerified === false))
-console.log("Installed tarball: seven browser providers, declarations and offline diagnostic OK")
+console.log("Installed tarball: eight browser providers, declarations and offline diagnostic OK")
 
 // Exercise the installed CLI using the actual MCP client/stdio protocol.
 const { Client } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/client/index.js")).href)
@@ -77,9 +77,9 @@ try {
   assert.equal(toolNames.filter((name) => name.startsWith("multiverse_")).length, 6)
   const response = await client.callTool({ name: "maxrouter_sites", arguments: {} })
   const sites = JSON.parse(response.content[0].text).sites
-  assert.equal(sites.length, 7)
+  assert.equal(sites.length, 8)
   assert.ok(sites.every((site) => site.connectionConfigured === false && site.liveChatVerified === false))
-  console.log("Installed MCP CLI: stdio initialization, six maxrouter tools plus six multiverse aliases and offline seven-site status OK")
+  console.log("Installed MCP CLI: stdio initialization, six maxrouter tools plus six multiverse aliases and offline eight-site status OK")
 } finally {
   await client.close()
   await transport.close()
@@ -95,7 +95,7 @@ const call: HarnessChat = { site: "gemma", model: "ui-observed", agent: "reviewe
 const bound: 32 = MAX_HARNESS_CALLS
 void harness.chat(call)
 void bound
-// @ts-expect-error Only the fixed seven sites are allowed.
+// @ts-expect-error Only the fixed eight sites are allowed.
 const bad: HarnessChat = { ...call, site: "openrouter" }
 void bad
 `)
