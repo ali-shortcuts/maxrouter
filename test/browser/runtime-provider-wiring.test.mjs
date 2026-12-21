@@ -209,13 +209,24 @@ test("F6 parent+child same site: concurrent own tabs, anchor untouched, cached b
   try {
     let releaseParent
     const parentGate = new Promise((resolve) => { releaseParent = resolve })
+    let parentDispatched
+    const parentDispatch = new Promise((resolve) => { parentDispatched = resolve })
     f.scriptSend(async (n, options) => {
-      if (options.prompt.includes("PARENT")) { await parentGate; return "parent answer" }
+      if (options.prompt.includes("PARENT")) {
+        parentDispatched()
+        await parentGate
+        return "parent answer"
+      }
       return "child answer"
     })
     const parent = f.turn([{ role: "user", content: "PARENT task" }])
-    // Let the parent claim + dispatch.
-    for (let i = 0; i < 50 && !f.sends.length; i++) await new Promise((r) => setTimeout(r, 10))
+    // Wait for the parent claim + dispatch signal, not a fixed poll:
+    // Windows prep (checkpoint fs + hashing) can exceed a 500ms poll
+    // window before dispatch, which flaked this assertion in CI.
+    await Promise.race([
+      parentDispatch,
+      new Promise((resolve) => setTimeout(resolve, 15_000))
+    ])
     expect(f.sends).toHaveLength(1)
     const child = await f.turn([{ role: "user", content: "child task" }], {},
       { key: "session-child", agent: CHILD })
