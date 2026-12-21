@@ -18,7 +18,7 @@
 // WAVE5-17: the former test.failing "BUG R<n>:" cases are promoted
 // to regular tests now that R1-R5 are fixed in runtime.mjs.
 import { test as bunTest, expect } from "bun:test"
-const test = (name, fn) => bunTest(name, fn, 25_000)
+const test = (name, fn, opts) => typeof fn === "object" ? bunTest(name, opts, fn.timeout ?? 25_000) : bunTest(name, fn, 25_000)
 test.failing = (name, fn) => bunTest.failing(name, fn, 25_000)
 import { mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"

@@ -3,7 +3,7 @@
 // boundary. Synthetic pages only; no website traffic, no live dispatch,
 // no uncertain resend.
 import { test as bunTest, expect } from "bun:test"
-const test = (name, fn) => bunTest(name, fn, 20_000)
+const test = (name, fn, opts) => typeof fn === "object" ? bunTest(name, opts, fn.timeout ?? 20_000) : bunTest(name, fn, 20_000)
 import { mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -350,8 +350,10 @@ test("mapped Arena fixture: locked model and challenge state fail closed", async
       scope: { site: "arena", mode: "chat", modality: "code", provider: null }
     }))
     for (const [metadata, code] of [
+      // Section hint contradicting the selected row's scoped section
+      // fails closed as a routing-hint conflict, never a substitution.
       [{ maxrouter: { arenaSection: "code" } },
-        "ARENA_LABEL_NOT_IN_SECTION"],
+        "ARENA_ROUTING_HINT_CONFLICT"],
       // Owner label contradicting the selected catalogue label is a
       // conflict, never a silent substitution either way.
       [{ maxrouter: { arenaOwnerChoice:
@@ -372,15 +374,16 @@ test("mapped Arena fixture: announced switch only between turns", async () => {
   const f = await fixture("arena", { selectors: ARENA_SELECTORS })
   try {
     f.scriptSend(async (n) => `arena answer ${n}`)
-    // Lane 4: even a plain stay needs visible-UI section
+    // Lane 4 + round 3: even a plain stay needs visible-UI section
     // verification; a complete chat map alone is not section
-    // evidence, so without a switcher the first turn fails closed.
+    // evidence, so the production absent-driver switcher refuses
+    // exact mapping-required on the first turn.
     const unverified = await f.turn(
       [{ role: "user", content: "summarize this" }],
       { metadata: { maxrouter: { arenaIntent: "general" } } })
       .catch((caught) => caught)
     expect(unverified.arenaRouting.code)
-      .toBe("BROWSER_ARENA_SECTION_UNMAPPED")
+      .toBe("BROWSER_MAPPING_REQUIRED")
     expect(f.sends).toHaveLength(0)
     // Simulated signed-in section evidence (fixture DOM only)
     // verifies the stay, then is removed for the switch attempt.
@@ -392,6 +395,15 @@ test("mapped Arena fixture: announced switch only between turns", async () => {
         section.id,
         { mapped: true, evidenceSource: "signed-in-owner-machine" }]))
     })
+    f.runtime.arenaLifecycleObserver = async (context) => ({
+      assistantBefore: context.assistantBefore,
+      assistantCount: context.assistantBefore,
+      dispatchState: "not-dispatched", termsDialog: false,
+      generatingText: false,
+      stopControl: { visible: false, enabled: false, opacityHidden: false },
+      answerActions: { like: false, dislike: false, copy: false },
+      followUpComposer: false, errorCount: 0, challenge: false,
+      login: false, draftRetained: true })
     const first = await f.turn(
       [{ role: "user", content: "summarize this" }],
       { metadata: { maxrouter: { arenaIntent: "general" } } })
@@ -410,7 +422,7 @@ test("mapped Arena fixture: announced switch only between turns", async () => {
     ], { metadata: { maxrouter: { arenaSection: "code" } } })
       .catch((caught) => caught)
     expect(unmappedSwitch.arenaRouting.code)
-      .toBe("BROWSER_ARENA_SECTION_UNMAPPED")
+      .toBe("BROWSER_MAPPING_REQUIRED")
     expect(unmappedSwitch.arenaRouting.announcement).toBeNull()
     expect(unmappedSwitch.arenaRouting.sectionSwitch.state).toBe("refused")
     expect(f.sends).toHaveLength(1)

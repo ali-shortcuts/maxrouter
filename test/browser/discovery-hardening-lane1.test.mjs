@@ -168,13 +168,25 @@ function nativeFixture(options, { busy = false, enabled = true, selectAttrs = {}
     getAttribute: async (name) =>
       name === "aria-busy" && busy ? "true" : selectAttrs[name] ?? null
   })
+  const providerOptions = [
+    nativeOption("provider-a", "Provider A", { selected: true }),
+    nativeOption("provider-b", "Provider B")
+  ]
+  const providerSelect = control({
+    locator: (selector) => {
+      queried.push(selector)
+      return control({ evaluateAll: async (fn, arg) => fn(providerOptions, arg) })
+    }
+  })
   const page = {
     url: () => "https://g4f.dev/chat/",
     isClosed: () => false,
     keyboard: { press: async () => {} },
     evaluate: async (_fn, arg) =>
       typeof arg === "string" && arg.includes("recaptcha") ? false : { width: 1, height: 1 },
-    locator: (selector) => { queried.push(selector); return selector === "#model" ? select : control() }
+    locator: (selector) => { queried.push(selector)
+      return selector === "#model" ? select
+        : selector === "#provider" ? providerSelect : control() }
   }
   return { page, queried }
 }
@@ -280,6 +292,8 @@ test("native: aria-disabled and aria-hidden options are not selectable models", 
     const { page } = nativeFixture([shadowed, nativeOption("b", "Model B")])
     const models = await discoverUIModels(page, g4f, selectorMap(g4f))
     expect([...models.values()].map((m) => m.value)).toEqual(["b"])
+    expect([...models.values()][0].scope.provider).toBe("provider-a")
+    expect(models.catalogue.scope.provider).toBe("provider-a")
   }
 })
 
@@ -292,7 +306,9 @@ test("native zero-enabled via aria-disabled is EMPTY, never a listed model", asy
     await expect(discoverUIModels(page, g4f, selectorMap(g4f)))
       .rejects.toThrow("BROWSER_CATALOGUE_EMPTY")
   })
-  expect(queried).not.toContain("#provider")
+  // Provider options are read only for the selected scope value,
+  // never listed as models.
+  expect(queried).toContain("#provider")
 })
 
 test("native: aria-disabled select is unavailable even when the disabled property is false", async () => {

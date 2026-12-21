@@ -172,10 +172,11 @@ test("unmapped cookie setup does not solicit a file or apply an upload before th
     expect(denied).toContain("Back to connection")
     expect(denied).not.toContain(cookie.value)
     expect(imported).toBe(0)
+    // Direct confirmation of a known missing map settles promptly
+    // with the precise code instead of sitting in "connecting".
     expect((await fetch(helper.url, { method: "POST", headers: { origin } })).status).toBe(409)
     expect(validated).toBe(0)
-    expect((await fetch(`${helper.url}/cancel`, { method: "POST", headers: { origin } })).status).toBe(200)
-    await expect(helper.completion).rejects.toThrow("BROWSER_SIGN_IN_CANCELLED")
+    await expect(helper.completion).rejects.toThrow("BROWSER_MAPPING_REQUIRED")
   } finally { helper.cancel() }
 })
 
@@ -260,4 +261,10 @@ test("host-only scope is never widened; attribute ambiguity never mints cookies"
   expect(() => parseSiteCookies("session=x; Expires=Wed, 01 Jan 2030 00:00:00 GMT; Max-Age=60", arena)).toThrow("COOKIE_IMPORT_INVALID")
   expect(() => parseSiteCookies(JSON.stringify([{ name: "s", value: "x", domain: "arena.ai", expires: 1e20 }]), arena)).toThrow("COOKIE_IMPORT_INVALID")
   expect(() => parseSiteCookies(JSON.stringify([{ name: "s", value: "x", domain: "arena.ai", expires: "2030-01-01" }]), arena)).toThrow("COOKIE_IMPORT_INVALID")
+})
+
+test("an attribute before any cookie never mints a cookie named after it", () => {
+  expect(() => plain("Domain=.duck.ai; session=x")).toThrow("COOKIE_IMPORT_INVALID")
+  expect(() => plain("Secure=1; session=x")).toThrow("COOKIE_IMPORT_INVALID")
+  expect(() => plain("Path=/; session=x")).toThrow("COOKIE_IMPORT_INVALID")
 })

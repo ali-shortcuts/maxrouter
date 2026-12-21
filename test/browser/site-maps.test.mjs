@@ -39,7 +39,7 @@ test("partial maps remain setup-only and are not counted as completed maps", () 
   // removed as disproven 2026-12-10, so it stays setup-only.
   expect(siteById("g4f").selectors).toEqual({
     composer: "#userInput", send: "#sendButton", newChat: 'button[aria-label="Start a new conversation"]',
-    busy: ".stop_generating:not(.stop_generating-hidden)", modelSelect: "#model"
+    busy: ".stop_generating:not(.stop_generating-hidden)", modelSelect: "#model", providerSelect: "#provider"
   })
   expect(() => requireChatMapping(siteById("g4f").selectors)).toThrow("BROWSER_MAPPING_REQUIRED: configure assistant; see docs/BROWSER-MAPPING.md")
   // T3 Chat is partial, not empty: composer/send/newChat/busy reviewed
@@ -268,12 +268,14 @@ test("g4f candidate completes exactly-one-assistant turn and returns content_inn
   const { page, state, selectors } = g4fMockPage({
     onSend: (s, prompt) => s.turns.push(g4fUserTurn(prompt), g4fAssistantTurn("OK"))
   })
+  // No busy/done marker in this fixture shape: completion requires
+  // the intentional 8s false-final silence, inside timeoutMs.
   const text = await sendChat(page, siteById("g4f"), selectors, {
-    prompt: "Reply with exactly: OK", timeoutMs: 10_000
+    prompt: "Reply with exactly: OK", timeoutMs: 15_000
   })
   expect(text).toBe("OK")
   expect(state.sent).toBe(1)
-})
+}, 20_000)
 
 test("g4f two-assistant provider fallback is refused ambiguous; error text never returned", async () => {
   // 2026-12-19 shape: one dispatch, default provider error, then a
@@ -346,7 +348,9 @@ test("g4f zero-enabled-model catalogue fails closed; provider choices are never 
       .rejects.toThrow("BROWSER_CATALOGUE_EMPTY")
   } finally { Date.now = realNow }
   expect(queried).toContain("#model")
-  expect(queried).not.toContain("#provider")
+  // Provider select is read for the selected scope value only;
+  // EMPTY proves its options were never listed as models.
+  expect(queried).toContain("#provider")
 })
 
 test("infinall GSI observation does not upgrade manual Google status or the empty map", () => {
@@ -392,7 +396,13 @@ test("controls inventory is complete and consistent with the production selector
     // Uniqueness must agree with the map: a present selector is never
     // "unmapped", and an absent selector is never claimed mapped.
     for (const entry of surface.controls) {
-      if (site.selectors[entry.name]) expect(entry.uniqueness).not.toBe("unmapped")
+      // DeepSeek's reviewed map is structural, not CSS: controls are
+      // mapped by the driver while selectors stay empty so generic
+      // CSS dispatch can never fire.
+      if (site.driver === "deepseek-structural") {
+        expect(site.selectors).toEqual({})
+        if (entry.name !== "error") expect(entry.uniqueness).not.toBe("unmapped")
+      } else if (site.selectors[entry.name]) expect(entry.uniqueness).not.toBe("unmapped")
       else expect(entry.uniqueness).toBe("unmapped")
     }
   }
@@ -425,13 +435,20 @@ test("picker facts are evidence-based where the probe observed them, unknown els
   // Observed-but-unmapped triggers must not read as a reviewed picker.
   expect(SITE_SURFACES["t3-chat"].picker.mechanism).toContain("unmapped")
   expect(SITE_SURFACES["t3-chat"].picker.mechanism).toContain("trigger observed")
-  expect(SITE_SURFACES.arena.picker.mechanism).toContain("unmapped")
+  expect(SITE_SURFACES.arena.picker.mechanism)
+    .toContain("candidate structural picker")
+  expect(SITE_SURFACES.arena.picker.mechanism)
+    .toContain("no CSS selectors are pinned")
   expect(SITE_SURFACES.askai.picker.mechanism).toContain("unmapped")
   expect(SITE_SURFACES.infinall.picker.mechanism).toContain("unmapped")
-  for (const id of ["askai", "infinall", "arena", "t3-chat"]) {
+  for (const id of ["askai", "infinall", "t3-chat"]) {
     expect(SITE_SURFACES[id].picker.checkedState).toBe("unknown")
     expect(SITE_SURFACES[id].picker.virtualized).toBe("unknown")
   }
+  // Arena candidate picker: signed-in role=option evidence, still
+  // no pinned CSS selectors and live plugin proof pending.
+  expect(SITE_SURFACES.arena.picker.checkedState).toContain("role=option")
+  expect(SITE_SURFACES.arena.picker.virtualized).toBe("unknown")
 })
 
 test("non-chat modes/modalities/tools are inventoried as unmapped, never as chat routes", () => {
@@ -442,7 +459,9 @@ test("non-chat modes/modalities/tools are inventoried as unmapped, never as chat
   expect(names("askai")).toEqual(expect.arrayContaining(["Chat", "AI Image", "AI Video"]))
   for (const site of SITES) {
     for (const mode of SITE_SURFACES[site.id].modes) {
-      if (mode.name !== "Chat") expect(mode.chatMapped).toBe(false)
+      // DeepSeek chat modes are the four toggle combinations.
+      if (mode.name !== "Chat" && !mode.name.startsWith("Chat ("))
+        expect(mode.chatMapped).toBe(false)
       expect(mode.reason.length).toBeGreaterThan(0)
     }
   }
@@ -523,7 +542,7 @@ test("guest/auth semantics distinguish anonymous landing from an observed guest 
   expect(SITE_SURFACES.g4f.auth.guestChat).toBe("observed-unmapped")
   expect(SITE_SURFACES["t3-chat"].auth.guestChat).toBe("observed-unmapped")
   expect(SITE_SURFACES.infinall.auth.guestChat).toBe("login-gated-unobserved")
-  expect(SITE_SURFACES.arena.auth.guestChat).toBe("anonymous-menus-only-unmapped")
+  expect(SITE_SURFACES.arena.auth.guestChat).toBe("signed-in-candidate-structural")
   for (const site of SITES) {
     expect(SITE_SURFACES[site.id].auth.manualGoogle).toBe(manualGoogleStatus(site.id))
     expect(SITE_SURFACES[site.id].auth.authModes).toEqual(["browser-or-guest", "paste-own-site-cookies"])
@@ -542,6 +561,6 @@ test("guest/auth semantics distinguish anonymous landing from an observed guest 
   const arenaReport = reportFor("arena")
   expect(arenaReport.stateEvidence.challenge).toBe("observed")
   expect(arenaReport.enablingEvidence.length).toBeGreaterThanOrEqual(3)
-  expect(arenaReport.auth.guestChat).toBe("anonymous-menus-only-unmapped")
+  expect(arenaReport.auth.guestChat).toBe("signed-in-candidate-structural")
   expect(reportFor("duckai").driverEdges.length).toBeGreaterThanOrEqual(5)
 })

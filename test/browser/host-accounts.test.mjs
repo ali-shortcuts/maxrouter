@@ -339,16 +339,21 @@ test("legacy harness without a registry is unchanged and refuses an account sele
 test("account mode does not bypass the reviewed-map gate on unmapped sites", async () => {
   const profile = randomUUID()
   const { registry } = mergeLegacyConnections(createAccountRegistry(),
-    { arena: profile }, { now: NOW })
+    { arena: profile, g4f: randomUUID() }, { now: NOW })
   const harness = new BrowserHarness({
     connections: { arena: profile }, accountRegistry: registry,
     accountConnected: () => true
     // default runtimeFactory: real BrowserRuntime, mapping gate first
   })
   try {
-    await expect(harness.models({ site: "arena" }))
+    // Truly unmapped site: account mode never bypasses the gate.
+    await expect(harness.models({ site: "g4f" }))
       .rejects.toThrow("BROWSER_MAPPING_REQUIRED")
+    // Candidate Arena: not mapping-ready, candidate driver named,
+    // no tool_call advertised, live proof still pending.
     const arena = harness.listSites().find((site) => site.id === "arena")
+    expect(arena.mappingReady).toBe(false)
+    expect(arena.candidateDriver).toBe("candidate-structural")
     expect(arena.liveChatVerified).toBe(false)
     expect(arena.accounts).toHaveLength(1)
     expect(arena.accounts[0].readiness.toolCall.advertised).toBe(false)
@@ -428,7 +433,7 @@ test("modelRecords mints ui3 only with an account binding; legacy records unchan
   expect(record.tool_call).toBe(false)
 })
 
-test("account-bound provider entry: route, display name, credential binding, fail-closed connect", async () => {
+test("account-bound provider entry: route, display name, credential binding, bound connect", async () => {
   const profile = randomUUID(), otherProfile = randomUUID()
   const { registry } = mergeLegacyConnections(createAccountRegistry(),
     { arena: profile }, { now: NOW })
@@ -450,14 +455,24 @@ test("account-bound provider entry: route, display name, credential binding, fai
     await expect(hooks.provider.models({}, { auth: {
       type: "oauth", access: profile, refresh: "browser:arena" } }))
       .rejects.toThrow("BROWSER_LOGIN_REQUIRED")
-    // Own credential on an unmapped site still fails closed on the map.
-    await expect(hooks.provider.models({}, { auth: {
-      type: "oauth", access: otherProfile, refresh: "browser:arena" } }))
-      .rejects.toThrow("BROWSER_MAPPING_REQUIRED")
-    // Connecting a bound account is not wired yet: precise refusal,
-    // never a fresh unregistered profile.
-    await expect(hooks.auth.methods[0].authorize())
-      .rejects.toThrow("BROWSER_ACCOUNT_CONNECT_UNSUPPORTED")
+    // Candidate Arena (no custom map) is not mapping-required: the
+    // connect method must not claim a missing chat map. Structural
+    // validation on the signed-in page decides, fail-closed.
+    expect(hooks.auth.methods[0].label).not.toContain("chat map missing")
+    // Own credential with a custom incomplete map (legacy path, no
+    // candidate driver) still fails closed on the map.
+    const legacy = await defineBrowserProvider("arena", {
+      accountId: work.id, label: "Work", slot: 2, active: false, profileId: otherProfile
+    })({}, { selectors: { composer: "textarea" } })
+    try {
+      await expect(legacy.provider.models({}, { auth: {
+        type: "oauth", access: otherProfile, refresh: "browser:arena" } }))
+        .rejects.toThrow("BROWSER_MAPPING_REQUIRED")
+    } finally { await legacy.dispose() }
+    // Bound authorize is wired (accounts-activation.test.mjs proves
+    // both methods on a fixture): the methods name the account.
+    expect(hooks.auth.methods[0].label).toContain("Work")
+    expect(hooks.auth.methods[1].label).toContain("Work")
     expect(safeFailure(new Error("BROWSER_ACCOUNT_DISABLED: x")))
       .toBe("BROWSER_ACCOUNT_DISABLED")
   } finally { await hooks.dispose() }

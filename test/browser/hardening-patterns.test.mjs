@@ -4,7 +4,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   structuralFingerprint, validFingerprint, diffStructuralSnapshots,
-  classifyFailure, FAILURE_CLASSES, RETRY_GUIDANCE
+  classifyFailure, FAILURE_CLASSES, RETRY_GUIDANCE,
+  validateLocatorProposal, LOCATOR_ISSUE_CODES
 } from "../../src/browser/hardening.mjs"
 import { compactSnifferDetail } from "../../src/browser/ui.mjs"
 import { appendDiagnosticsLog } from "../../src/browser/diagnostics.mjs"
@@ -127,4 +128,87 @@ test("classifyStall surfaces the taxonomy additively, classes stay closed", () =
     expect(RETRY_GUIDANCE).toContain(v.retryGuidance)
     expect(v.automaticRetry).toBe(false)
   }
+})
+
+test("locator proposal gate: semantic CSS passes, fragile/leaking shapes reject without echo", () => {
+  const good = validateLocatorProposal({
+    composer: 'textarea[aria-label="Message"]',
+    send: 'button[type="submit"]',
+    newChat: '[data-testid="new-chat"]',
+    assistant: ".fixture-answer",
+    modelTrigger: 'button[aria-haspopup="menu"]',
+    modelOptions: '[role="menuitemradio"]'
+  }, { uniqueSlots: ["composer", "send", "newChat", "modelTrigger"] })
+  expect(good).toEqual({ ok: true, issues: [] })
+
+  const bad = {
+    composer: "*", send: "button", newChat: "div > button:nth-child(2)",
+    assistant: '//div[contains(.,"SECRET ANSWER")]',
+    busy: '[data-model-id="opaque-123"]',
+    done: ".lowRs8AJr4CRGAgaWAlx",
+    error: '[data-session-token="SECRET"]',
+    modelTrigger: ".a, .b", modelOptions: "text=SECRET MODEL"
+  }
+  const verdict = validateLocatorProposal(bad,
+    { uniqueSlots: ["composer", "send", "newChat", "modelTrigger"] })
+  expect(verdict.ok).toBe(false)
+  const codesFor = (slot) =>
+    verdict.issues.filter((i) => i.slot === slot).map((i) => i.code)
+  expect(codesFor("composer")).toContain("locator-universal")
+  expect(codesFor("send")).toContain("locator-bare-tag")
+  expect(codesFor("newChat")).toContain("locator-positional")
+  expect(codesFor("assistant")).toContain("locator-xpath-or-text-engine")
+  expect(codesFor("busy")).toContain("locator-opaque-model-attribute")
+  expect(codesFor("done")).toContain("locator-hashed-class")
+  expect(codesFor("error")).toContain("locator-credential-shaped")
+  expect(codesFor("modelTrigger")).toContain("locator-ambiguous-union")
+  expect(codesFor("modelOptions")).toContain("locator-xpath-or-text-engine")
+  for (const issue of verdict.issues)
+    expect(LOCATOR_ISSUE_CODES).toContain(issue.code)
+  // Rejected values are never echoed into a report.
+  expect(JSON.stringify(verdict)).not.toContain("SECRET")
+  expect(JSON.stringify(verdict)).not.toContain("opaque-123")
+  // Counted slots may union; non-objects and non-strings fail closed.
+  expect(validateLocatorProposal({ assistant: ".a, .b" }).ok).toBe(true)
+  expect(validateLocatorProposal(null).ok).toBe(false)
+  expect(validateLocatorProposal({ send: 42 }).issues[0].code)
+    .toBe("locator-not-a-string")
+  expect(validateLocatorProposal({ send: null, composer: undefined }).ok).toBe(true)
+  // CSS escapes are judged decoded: an escaped opaque attribute,
+  // positional pseudo-class or credential name is the same locator
+  // the browser would run, not a clean proposal.
+  const escaped = validateLocatorProposal({
+    busy: "[data-model\\-id]",
+    send: "div:nth\\-child(2)",
+    error: "[data-\\74 oken]"
+  })
+  const escapedCodes = (slot) =>
+    escaped.issues.filter((i) => i.slot === slot).map((i) => i.code)
+  expect(escapedCodes("busy")).toContain("locator-opaque-model-attribute")
+  expect(escapedCodes("send")).toContain("locator-positional")
+  expect(escapedCodes("error")).toContain("locator-credential-shaped")
+})
+
+test("arena candidate gate: complete evidence cannot pin a fragile locator", async () => {
+  const { ARENA_CANDIDATE_EVIDENCE, evaluateArenaCandidateMapping, siteById } =
+    await import("../../src/browser/sites.mjs")
+  const bundle = {
+    evidenceSource: "signed-in-owner-machine",
+    evidence: Object.fromEntries(ARENA_CANDIDATE_EVIDENCE.map((n) => [n, true])),
+    selectors: {
+      composer: ".fixture-composer", send: "button:nth-child(3)",
+      newChat: ".fixture-new-chat", assistant: ".fixture-answer",
+      busy: ".fixture-busy", modelTrigger: ".fixture-trigger",
+      modelOptions: '[data-model-id="opaque-123"]', modelIdAttribute: "text"
+    }
+  }
+  const verdict = evaluateArenaCandidateMapping("Chat+Text", bundle)
+  expect(verdict.readyForReviewedMapChange).toBe(false)
+  expect(verdict.chatMapped).toBe(false)
+  expect(verdict.dispatch).toBe("fail-closed")
+  expect(verdict.rejected).toContain("locator:send:locator-positional")
+  expect(verdict.rejected)
+    .toContain("locator:modelOptions:locator-opaque-model-attribute")
+  expect(JSON.stringify(verdict)).not.toContain("opaque-123")
+  expect(siteById("arena").selectors).toEqual({})
 })

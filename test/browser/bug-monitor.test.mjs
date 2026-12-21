@@ -38,7 +38,7 @@ test("bug event schema is exact, timed, identified and deeply redacted", () => {
     durationMs: 123.6,
     host: { kind: "magpie", runtime: "bun", runtimeVersion: "1.4.4", platform: "linux", arch: "x64", hostname: SECRET },
     model: {
-      id: "ui2-arena-chat-text-0123456789abcdef",
+      id: "ui2-0123456789abcdef0123456789abcdef",
       label: "GPT Example",
       auth: "signed-in",
       mode: "Chat",
@@ -69,7 +69,7 @@ test("bug event schema is exact, timed, identified and deeply redacted", () => {
     durationMs: 124,
     host: { kind: "magpie", runtime: "bun", runtimeVersion: "1.4.4", platform: "linux", arch: "x64" },
     model: {
-      id: "ui2-arena-chat-text-0123456789abcdef",
+      id: "ui2-0123456789abcdef0123456789abcdef",
       label: "GPT Example",
       auth: "signed-in",
       mode: "Chat",
@@ -164,6 +164,22 @@ test("JSONL append is bounded, concurrent-safe, private and summary/export agree
   })
 })
 
+test("concurrent appends keep call order and per-event summaries", async () => {
+  await withRoot(async (root) => {
+    const results = await Promise.all([0, 1, 2].map((i) =>
+      appendBugEvent({ site: "arena", operation: "chat", stage: `burst-${i}`, outcome: "failed" }, { root })))
+    expect(results.map((result) => result.summary.totals.events)).toEqual([1, 2, 3])
+    const paths = bugMonitorPaths({ root })
+    const stages = (await readFile(paths.events, "utf8")).trim().split("\n")
+      .map((line) => JSON.parse(line).stage)
+    expect(stages).toEqual(["burst-0", "burst-1", "burst-2"])
+    // A summary read issued after un-awaited appends still sees them.
+    const pending = appendBugEvent({ site: "arena", operation: "chat", stage: "burst-3", outcome: "failed" }, { root })
+    expect((await bugMonitorSummary({ root })).totals.events).toBe(4)
+    await pending
+  })
+})
+
 test("planted, corrupt and oversized lines are dropped; symlinks are refused", async () => {
   await withRoot(async (root) => {
     const paths = bugMonitorPaths({ root })
@@ -203,8 +219,11 @@ test("runtime integration records connect/discovery/chat/tool/Arena boundaries v
   const events = []
   const runtime = new BrowserRuntime("arena", {})
   runtime.bugMonitor = async (event) => { events.push(sanitizeBugEvent(event)) }
+  // Candidate Arena google authorize would launch the isolated
+  // browser; stub the launch so no real browser/site is touched.
+  runtime.context = async () => { throw new Error("BROWSER_LAUNCH_FAILED") }
   try {
-    await expect(runtime.authorize("google")).rejects.toThrow(/BROWSER_MAPPING_REQUIRED|BROWSER_GOOGLE_NOT_AVAILABLE/)
+    await expect(runtime.authorize("google")).rejects.toThrow("BROWSER_LAUNCH_FAILED")
     await expect(runtime.models("not-a-profile")).rejects.toThrow()
     await expect(runtime.chatTurn("not-a-profile", {
       model: "ui2-arena-chat-text-0123456789abcdef",
@@ -219,7 +238,9 @@ test("runtime integration records connect/discovery/chat/tool/Arena boundaries v
   } finally { await runtime.dispose().catch(() => {}) }
   expect(events.map((event) => event.operation)).toContain("connect")
   expect(events.map((event) => event.operation)).toContain("discovery")
-  expect(events.map((event) => event.operation)).toContain("chat")
+  // The Arena chat refusal is recorded once (arena-section /
+  // chat-routing), not again as a duplicate chat operation event.
+  expect(events.filter((event) => event.stage === "chat-routing")).toHaveLength(1)
   expect(events.map((event) => event.operation)).toContain("tool-loop")
   expect(events.map((event) => event.operation)).toContain("arena-section")
   expect(events.every((event) => event.version === "0.3" && Number.isInteger(event.durationMs))).toBe(true)
@@ -253,7 +274,7 @@ test("doctor and CLI surface bug file path plus summary; export writes summary J
     expect(parsed.summary.totals.events).toBe(1)
     expect(await readFile(parsed.path, "utf8")).not.toContain(SECRET)
   })
-})
+}, 30000) // spawns CLI subprocesses; slow disks exceed the 5s default
 
 test("multi-process appends serialize through the lock without losing the bound", async () => {
   await withRoot(async (root) => {
@@ -269,7 +290,7 @@ test("multi-process appends serialize through the lock without losing the bound"
     expect(summary.totals.events).toBe(100)
     expect(summary.bySite).toEqual({ gemma: 100 })
   })
-})
+}, 30000) // four subprocesses x 25 locked appends; slow disks exceed 5s
 
 test("export with no prior events creates an empty summary; disabled env records nothing", async () => {
   await withRoot(async (root) => {

@@ -45,10 +45,10 @@ test("arena modes are evidence-named, chat unmapped for every mode", () => {
   expect(report.modes.every((mode) => !mode.chatMapped)).toBe(true)
 })
 
-test("mapping report names missing pieces per site, ready only for duck/gemma", () => {
+test("mapping report names missing pieces per site, ready only for duck/gemma/deepseek-driver", () => {
   const reports = SITES.map((site) => mappingReport(site, selectorMap(site)))
   expect(reports.filter((report) => report.chatReady).map((report) => report.site))
-    .toEqual(["duckai", "gemma"])
+    .toEqual(["duckai", "gemma", "deepseek"])
   const g4f = reports.find((report) => report.site === "g4f")
   expect(g4f.turnMode).toBe("assistant")
   expect(g4f.missing).toContain("assistant")

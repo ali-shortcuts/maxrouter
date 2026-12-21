@@ -45,12 +45,12 @@ test("budget defaults are light and hard ceilings fail closed", () => {
   expect(budget.maxTotalTabs).toBe(DEFAULT_MAX_TOTAL_TABS)
   expect(budget.maxParallelTabsPerSite).toBeLessThanOrEqual(budget.maxTabsPerSite - 2)
   for (const bad of [
-    { maxOpenSiteWindows: 0 }, { maxOpenSiteWindows: 8 },
+    { maxOpenSiteWindows: 0 }, { maxOpenSiteWindows: 9 },
     { maxTabsPerSite: 1 }, { maxTabsPerSite: 9 },
     { maxTotalTabs: 25 }, { maxTotalTabs: 3, maxTabsPerSite: 4 },
     { conversationIdleMs: 1 }, { siteWindowIdleMs: 1.5 }
   ]) expect(() => normalizeBudget(bad)).toThrow("ONE_BROWSER_BUDGET_INVALID")
-  expect(normalizeBudget({ maxOpenSiteWindows: 7 }).maxOpenSiteWindows).toBe(7)
+  expect(normalizeBudget({ maxOpenSiteWindows: 8 }).maxOpenSiteWindows).toBe(8)
   expect(normalizeBudget({ maxOpenSiteWindows: 1 }).maxOpenSiteWindows).toBe(1)
 })
 

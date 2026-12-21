@@ -2,7 +2,7 @@ import { describe, test, expect } from "bun:test"
 import { mkdtemp, rm, stat, symlink, realpath } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { SITES, siteById, isSitePage, selectorMap, requireChatMapping } from "../../src/browser/sites.mjs"
+import { SITES, siteById, isSitePage, selectorMap, requireChatMapping, siteChatMapped } from "../../src/browser/sites.mjs"
 import { validateOptions, profileOf, BrowserRuntime } from "../../src/browser/runtime.mjs"
 import { newProfileId, profilePath } from "../../src/browser/profiles.mjs"
 import { transcriptOf, hasActiveGeneration, discoverUIModels } from "../../src/browser/ui.mjs"
@@ -11,7 +11,7 @@ import { safeFailure, responseFor, defineBrowserProvider } from "../../src/brows
 const uuid = newProfileId()
 describe("closed browser-only policy", () => {
   test("exactly the requested sites; deeply immutable", () => {
-    expect(SITES.map((site) => site.id)).toEqual(["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena"])
+    expect(SITES.map((site) => site.id)).toEqual(["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"])
     expect(SITES.every((site) => Object.isFrozen(site) && Object.isFrozen(site.selectors))).toBe(true)
     expect(siteById("gemma").url).toBe("https://gemmaai.online/chat")
     expect(() => siteById("openrouter")).toThrow("UNKNOWN_SITE")
@@ -35,9 +35,13 @@ describe("closed browser-only policy", () => {
     expect(() => selectorMap(siteById("duckai"), { modelIdAttribute: "onclick" })).toThrow()
     expect(() => requireChatMapping({ composer: "textarea" })).toThrow("BROWSER_MAPPING_REQUIRED")
   })
-  for (const site of SITES.filter((site) => { try { requireChatMapping(site.selectors); return false } catch { return true } })) {
+  for (const site of SITES.filter((site) => site.id !== "arena" && !siteChatMapped(site, site.selectors))) {
     test(`${site.id} browser: opens setup without falsely connecting an unmapped site`, async () => {
       const runtime = new BrowserRuntime(site.id)
+      // Catalogues are shared per site across runtime instances in one
+      // process, so an absolute size is order-dependent: assert this
+      // authorize adds/removes none, whatever a prior instance cached.
+      const catalogueKeysBefore = [...runtime.catalogues.keys()]
       const navigations = []
       let opened = 0, closed = 0
       const page = { goto: async (url) => { navigations.push(url); return { status: () => 200 } } }
@@ -56,9 +60,9 @@ describe("closed browser-only policy", () => {
         const response = await fetch(flow.url, { method: "POST", headers: { origin: new URL(flow.url).origin } })
         expect(response.status).toBe(409)
         expect(await response.text()).toContain("BROWSER_MAPPING_REQUIRED")
-        expect(runtime.catalogues.size).toBe(0)
+        expect([...runtime.catalogues.keys()]).toEqual(catalogueKeysBefore)
         await runtime.dispose()
-        await expect(flow.callback()).rejects.toThrow("BROWSER_SIGN_IN_CANCELLED")
+        await expect(flow.callback()).rejects.toThrow("BROWSER_MAPPING_REQUIRED")
         expect(closed).toBe(1)
       } finally { await runtime.dispose() }
     })
@@ -68,6 +72,7 @@ describe("closed browser-only policy", () => {
       // browser path keeps its setup-only launch for inspection; the
       // cookies path refuses in authorize() itself, with no helper page.
       const runtime = new BrowserRuntime(site.id)
+      const catalogueKeysBefore = [...runtime.catalogues.keys()]
       const navigations = []
       let opened = 0
       const page = { goto: async (url) => { navigations.push(url); return { status: () => 200 } } }
@@ -82,10 +87,53 @@ describe("closed browser-only policy", () => {
         expect(navigations).toEqual([])
         expect(runtime.helpers.size).toBe(0)
         expect(runtime.authorization).toBeUndefined()
-        expect(runtime.catalogues.size).toBe(0)
+        expect([...runtime.catalogues.keys()]).toEqual(catalogueKeysBefore)
       } finally { await runtime.dispose() }
     })
   }
+  test("arena candidate: browser/cookies setup is labelled candidate, confirm fails closed without validated locators", async () => {
+    const runtime = new BrowserRuntime("arena")
+    expect(runtime.arenaCandidate).toBe(true)
+    expect(runtime.arenaCandidateStatus.liveChatVerified).toBe(false)
+    const catalogueKeysBefore = [...runtime.catalogues.keys()]
+    const navigations = []
+    let opened = 0, closed = 0
+    const page = { url: () => "https://arena.ai/",
+      goto: async (url) => { navigations.push(url); return { status: () => 200 } },
+      locator: () => { throw new Error("unobservable") }, isClosed: () => false }
+    runtime.context = async () => {
+      opened++
+      return { pages: () => [page], close: async () => { closed++ }, addCookies: async () => {} }
+    }
+    try {
+      const flow = await runtime.authorize("browser")
+      expect(opened).toBe(1)
+      expect(navigations).toEqual([siteById("arena").url])
+      expect(flow.instructions).toContain("Candidate driver")
+      expect(flow.instructions).toContain("liveChatVerified is false")
+      const html = await (await fetch(flow.url)).text()
+      expect(html).toContain("Candidate driver")
+      expect(html).toContain("liveChatVerified is false")
+      const response = await fetch(flow.url, { method: "POST", headers: { origin: new URL(flow.url).origin } })
+      expect(response.status).toBe(409)
+      expect([...runtime.catalogues.keys()]).toEqual(catalogueKeysBefore)
+      await runtime.dispose()
+      await expect(flow.callback()).rejects.toThrow()
+      expect(closed).toBe(1)
+    } finally { await runtime.dispose() }
+    // Cookie-file path for the candidate opens the helper without
+    // launching a browser before a valid import.
+    const cookiesRuntime = new BrowserRuntime("arena")
+    let cookieOpened = 0
+    cookiesRuntime.context = async () => { cookieOpened++; return { pages: () => [page], close: async () => {} } }
+    try {
+      const flow = await cookiesRuntime.authorize("cookies")
+      expect(flow.instructions).toContain("Candidate driver")
+      expect(cookieOpened).toBe(1) // fresh isolated window, blank until import
+      const html = await (await fetch(flow.url)).text()
+      expect(html).toContain("Candidate driver")
+    } finally { await cookiesRuntime.dispose() }
+  })
   test("credentials are local profile references, bound to a site", () => {
     const auth = { type: "oauth", access: uuid, refresh: "browser:duckai" }
     expect(profileOf(auth, "duckai")).toBe(uuid)
@@ -157,9 +205,14 @@ test("every website exposes exactly two browser methods without promising unavai
       if (site.id === "duckai" || site.id === "gemma") expect(plugin.auth.methods[0].label).toContain("Guest (no registration)")
       else expect(plugin.auth.methods[0].label).toContain("isolated browser")
       expect(plugin.auth.methods[0].label).not.toContain("Google")
-      let missing = false
-      try { requireChatMapping(site.selectors) } catch { missing = true }
-      expect(plugin.auth.methods[0].label.includes("chat map missing")).toBe(missing)
+      const missing = !siteChatMapped(site, site.selectors)
+      if (site.id === "arena") {
+        // Candidate structural driver: labelled candidate with live
+        // proof pending, never plain "Connect" and never Google.
+        expect(plugin.auth.methods[0].label).toContain("candidate driver, live proof pending")
+        expect(plugin.auth.methods[0].label).not.toContain("chat map missing")
+        expect(plugin.auth.methods[1].label).toContain("candidate driver, live proof pending")
+      } else expect(plugin.auth.methods[0].label.includes("chat map missing")).toBe(missing)
       expect(plugin.auth.methods[0].label).not.toContain("Continue with Google")
     } finally { await plugin.dispose() }
   }

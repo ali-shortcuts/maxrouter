@@ -485,7 +485,15 @@ function nativeFixture(options, { busy = false, enabled = true } = {}) {
     isClosed: () => false,
     keyboard: { press: async () => {} },
     evaluate: async (_fn, arg) => typeof arg === "string" && arg.includes("recaptcha") ? false : { width: 1, height: 1 },
-    locator: (selector) => { queried.push(selector); return selector === "#model" ? select : control() }
+    locator: (selector) => { queried.push(selector)
+      if (selector === "#model") return select
+      if (selector === "#provider") return control({
+        locator: (inner) => { queried.push(inner); return control({
+          evaluateAll: async (fn, arg) => fn([
+            { value: "provider-a", label: "Provider A", textContent: "Provider A",
+              disabled: false, hidden: false, selected: true,
+              getAttribute: () => null, closest: () => null }], arg) }) } })
+      return control() }
   }
   return { page, queried }
 }
@@ -494,7 +502,7 @@ const nativeOption = (value, label, extra = {}) => ({
   closest: () => null, ...extra
 })
 
-test("native zero-enabled settled catalogue is EMPTY and provider select is never read", async () => {
+test("native zero-enabled settled catalogue is EMPTY; provider read for scope only, never listed", async () => {
   const g4f = siteById("g4f")
   const { page, queried } = nativeFixture([
     nativeOption("", "Models 0"),
@@ -507,7 +515,7 @@ test("native zero-enabled settled catalogue is EMPTY and provider select is neve
     await expect(discoverUIModels(page, g4f, selectorMap(g4f)))
       .rejects.toThrow("BROWSER_CATALOGUE_EMPTY")
   } finally { Date.now = realNow }
-  expect(queried).not.toContain("#provider")
+  expect(queried).toContain("#provider")
 })
 
 test("native exact duplicates dedupe, conflicting labels ambiguous, raw disabled retained in counts", async () => {
@@ -546,6 +554,7 @@ function surplusPage(texts) {
     isClosed: () => false,
     keyboard: { press: async () => {} },
     evaluate: async (_fn, arg) => typeof arg === "string" && arg.includes("recaptcha") ? false
+      : arg && typeof arg === "object" && arg.gemmaQuotaGate ? null
       : arg && typeof arg === "object" && arg.token ? [{ index: 0, tier: 0, disabled: false, area: 1000 }]
       : { width: 1280, height: 800 },
     locator: (selector) => {

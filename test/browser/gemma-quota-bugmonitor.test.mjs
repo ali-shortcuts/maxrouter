@@ -2,7 +2,7 @@ import { test, expect } from "bun:test"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { sendChat, hasGemmaGuestQuotaGate, inspectTurnState } from "../../src/browser/ui.mjs"
+import { sendChat, hasGemmaGuestQuotaGate, hasGemmaQuotaGate, guestQuotaGateError, inspectTurnState } from "../../src/browser/ui.mjs"
 import { siteById } from "../../src/browser/sites.mjs"
 import { appendDiagnosticsLog } from "../../src/browser/diagnostics.mjs"
 import { BrowserRuntime } from "../../src/browser/runtime.mjs"
@@ -132,6 +132,15 @@ test("quota detector is gemma-only and fail-soft on unreadable pages", async () 
   expect(await hasGemmaGuestQuotaGate(page, siteById("duckai"), SELECTORS)).toBe(false)
   const broken = { evaluate: async () => { throw new Error("detached") } }
   expect(await hasGemmaGuestQuotaGate(broken, site, SELECTORS)).toBe(false)
+  // Unknown is not clear: unreadable detector reports unknown, and
+  // the pre-submit error is precise + notDispatched, never a guess.
+  expect(await hasGemmaQuotaGate(broken, site, SELECTORS))
+    .toEqual({ kind: "unknown" })
+  const unknown = guestQuotaGateError("pre-submit", { kind: "unknown" })
+  expect(unknown.notDispatched).toBe(true)
+  expect(unknown.quotaGateUnknown).toBe(true)
+  expect(unknown.guestQuotaGate).toBe(false)
+  expect(unknown.message).toContain("could not verify")
 })
 
 test("bug monitor record: final-confirmation uncertain is structured and secret-free", async () => {

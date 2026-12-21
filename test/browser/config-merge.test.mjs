@@ -21,7 +21,7 @@ async function configured(options, check) {
 const native = { modelSelect: "#reviewed-select" }
 const custom = { modelTrigger: "#reviewed-trigger", modelOptions: "[role=option]", modelIdAttribute: "data-model-id" }
 
-test("all seven sites can replace a saved native picker with a reviewed custom override", async () => {
+test("all eight sites can replace a saved native picker with a reviewed custom override", async () => {
   await configured({ channel: "msedge", selectors: { composer: "#reviewed-composer", ...native } }, async () => {
     for (const site of SITES) {
       const options = optionsForSite(site.id, { timeoutMs: 1000, selectors: custom })
@@ -33,7 +33,7 @@ test("all seven sites can replace a saved native picker with a reviewed custom o
   })
 })
 
-test("all seven sites can replace a saved custom picker with a reviewed native override", async () => {
+test("all eight sites can replace a saved custom picker with a reviewed native override", async () => {
   await configured({ selectors: { send: "#reviewed-send", ...custom } }, async () => {
     for (const site of SITES) {
       const selectors = optionsForSite(site.id, { selectors: native }).selectors

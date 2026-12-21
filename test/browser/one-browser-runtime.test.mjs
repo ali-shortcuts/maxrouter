@@ -5,11 +5,12 @@
 // site context. Fixture contexts only: no browser launch, no login,
 // no website. Five unmapped sites stay fail-closed.
 import { test, expect, beforeAll, afterAll, afterEach } from "bun:test"
-import { mkdtemp } from "node:fs/promises"
+import { mkdtemp, mkdir, writeFile } from "node:fs/promises"
 import { existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BrowserRuntime } from "../../src/browser/runtime.mjs"
+import { CheckpointStore } from "../../src/browser/checkpoint.mjs"
 import { safeFailure } from "../../src/browser/provider.mjs"
 import {
   DEFAULT_MAX_OPEN_SITE_WINDOWS, SITE_WINDOW_IDLE_MS
@@ -259,9 +260,78 @@ test("window snapshot is sanitised and refusal codes surface precisely to hosts"
     expect(safeFailure(new Error(`${code}: private detail`))).toBe(code)
 })
 
-test("five unmapped sites remain fail-closed; only Duck.ai and Gemma are mapped", () => {
-  for (const site of ["g4f", "askai", "t3-chat", "infinall", "arena"])
+test("four unmapped sites remain fail-closed; Duck.ai/Gemma mapped, Arena candidate only", () => {
+  for (const site of ["g4f", "askai", "t3-chat", "infinall"])
     expect(makeRuntime(site).mappingRequired()).toBe(true)
   for (const site of ["duckai", "gemma"])
     expect(makeRuntime(site).mappingRequired()).toBe(false)
+  const arena = makeRuntime("arena")
+  expect(arena.mappingRequired()).toBe(false)
+  expect(arena.arenaCandidate).toBe(true)
+  expect(arena.arenaCandidateStatus.liveChatVerified).toBe(false)
+})
+
+// L1 durable-activity merge: a checkpoint surviving a restart is
+// live work for its profile even with no in-memory tracker.
+test("durable paused/awaiting checkpoints block account switch and idle close; ready/expired do not", async () => {
+  const runtime = makeRuntime("duckai")
+  const active = profile()
+  const target = profile()
+  const base = Date.now()
+  const context = await runtime.context(active, { create: true })
+  const store = new CheckpointStore({ root })
+  runtime.checkpointStore = store
+  const paused = await store.create({
+    siteId: "duckai", profileId: active, modelId: "ui-abc123",
+    phase: "paused-terms", conversationKey: "k1", agent: "a1" })
+  const blocked = await runtime.context(target, { create: true })
+    .catch((caught) => caught)
+  expect(blocked.message).toContain("ONE_BROWSER_SWITCH_BLOCKED")
+  expect(blocked.message).toContain("paused")
+  expect(context.closed).toBe(false)
+  expect(runtime.oneBrowserWindows()[0].blockers).toContain("paused")
+  // Idle cleanup never closes under a durable pause either.
+  expect(await runtime.reapIdleSiteWindow(
+    base + SITE_WINDOW_IDLE_MS + 60_000)).toBe(false)
+  expect(context.closed).toBe(false)
+  await store.remove("duckai", paused.checkpointId)
+  // Awaiting-tool-result is durable live work too.
+  const awaiting = await store.create({
+    siteId: "duckai", profileId: active, modelId: "ui-abc123",
+    phase: "awaiting-tool-result", conversationKey: "k2", agent: "a1",
+    pendingToolCall: { id: "call-1", name: "edit_file",
+      argumentsText: "{}" } })
+  const blocked2 = await runtime.context(target, { create: true })
+    .catch((caught) => caught)
+  expect(blocked2.message).toContain("awaitingTool")
+  await store.remove("duckai", awaiting.checkpointId)
+  // Clean ready and expired awaiting checkpoints never block.
+  await store.create({
+    siteId: "duckai", profileId: active, modelId: "ui-abc123",
+    phase: "ready", conversationKey: "k3", agent: "a1" })
+  await store.create({
+    siteId: "duckai", profileId: active, modelId: "ui-abc123",
+    phase: "awaiting-tool-result", conversationKey: "k4", agent: "a1",
+    now: Date.now() - 120_000, ttlMs: 60_000,
+    pendingToolCall: { id: "call-2", name: "edit_file",
+      argumentsText: "{}" } })
+  const switched = await runtime.context(target, { create: true })
+  expect(context.closed).toBe(true)
+  expect(switched.closed).toBe(false)
+})
+
+test("corrupt checkpoint counts as site-wide busy instead of being ignored", async () => {
+  const runtime = makeRuntime("infinall")
+  const active = profile()
+  const context = await runtime.context(active, { create: true })
+  const directory = join(root, "checkpoints", "infinall")
+  await mkdir(directory, { recursive: true, mode: 0o700 })
+  await writeFile(join(directory,
+    "00000000-0000-4000-8000-0000000000ff.json"), "{not json",
+    { mode: 0o600 })
+  const blocked = await runtime.context(profile(), { create: true })
+    .catch((caught) => caught)
+  expect(blocked.message).toContain("ONE_BROWSER_SWITCH_BLOCKED")
+  expect(blocked.message).toContain("busy")
+  expect(context.closed).toBe(false)
 })

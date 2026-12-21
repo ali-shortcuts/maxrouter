@@ -166,6 +166,15 @@ test("bug monitor: sendChat stall emits precise busy/uncertain events, no prompt
   }).then(() => null, (caught) => caught)
   await recorder.flush()
   expect(error?.message).toContain("BROWSER_RESPONSE_TIMEOUT")
+  // The shared host-turn budget (default: timeoutMs) expired during
+  // generation observation; that fact rides on the precise stall
+  // error instead of masking its shape/diagnosis as a generic
+  // BROWSER_HOST_TURN_TIMEOUT.
+  expect(error?.hostTurnTimeout).toBe(true)
+  expect(error?.turnTimeoutMs).toBe(2_600)
+  expect(error?.dispatchAttempted).toBe(true)
+  expect(error?.automaticRetry).toBe(false)
+  expect(error?.diagnosis).toBe("no-chat-request")
   expect(state.sent).toBe(1)
   const steps = events.map((e) => e.stage)
   expect(steps).toContain("dispatch")
@@ -182,4 +191,40 @@ test("bug monitor: sendChat stall emits precise busy/uncertain events, no prompt
   expect(stall.detail.diagnosis).toBe("no-chat-request")
   expect(stall.durationMs).toBeGreaterThanOrEqual(2_500)
   expect(JSON.stringify(events)).not.toContain("SECRET-PROMPT-TEXT")
+})
+
+test("chat refusal terminal: parked Stop/partial never veto, silence always required", async () => {
+  const { chatRefusalTerminal } = await import("../../src/browser/ui.mjs")
+  const net = { refusals: 5, ok: 0, lastRefusalAt: 10_000 }
+  // Five refusals never skip the silence window. After it, a parked
+  // Stop (busy) does not veto repeated-refusal terminal: nothing is
+  // in flight and no success landed, so no answer can still come.
+  expect(chatRefusalTerminal(net, { busy: true, now: 11_999 })).toBe(false)
+  expect(chatRefusalTerminal(net, { busy: true, now: 99_000 })).toBe(true)
+  expect(chatRefusalTerminal(net, { busy: false, now: 11_999 })).toBe(false)
+  expect(chatRefusalTerminal(net, { busy: false, now: 12_000 })).toBe(true)
+  // Few refusals: terminal only idle after the longer silence (no
+  // token-refresh retry coming); while busy it may still recover.
+  expect(chatRefusalTerminal({ ...net, refusals: 1 },
+    { busy: false, now: 15_999 })).toBe(false)
+  expect(chatRefusalTerminal({ ...net, refusals: 1 },
+    { busy: false, now: 16_000 })).toBe(true)
+  expect(chatRefusalTerminal({ ...net, refusals: 1 },
+    { busy: true, now: 99_000 })).toBe(false)
+  expect(chatRefusalTerminal({ ...net, ok: 1 },
+    { busy: false, now: 99_000 })).toBe(false)
+  // A partial answer element beside refusals is not a final.
+  expect(chatRefusalTerminal(net,
+    { busy: false, answerCount: 1, expectedAnswers: 0, now: 99_000 })).toBe(true)
+  // A retry still in flight may yet land: never terminal over it.
+  expect(chatRefusalTerminal(
+    { ...net, requests: 4, posts: 3, failed: 0 },
+    { busy: false, now: 99_000 })).toBe(false)
+  expect(chatRefusalTerminal(
+    { ...net, requests: 4, posts: 3, failed: 1 },
+    { busy: false, now: 99_000 })).toBe(true)
+  // Silence runs from the last request too, not only last refusal.
+  expect(chatRefusalTerminal(
+    { ...net, requests: 3, posts: 3, failed: 0, lastRequestAt: 11_000 },
+    { busy: false, now: 12_999 })).toBe(false)
 })

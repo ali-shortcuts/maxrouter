@@ -1,7 +1,7 @@
 // WAVE3-1 runtime/provider mega-wiring + F6 claim/tab isolation.
 // Synthetic pages only; no website traffic, no uncertain resend.
 import { test as bunTest, expect } from "bun:test"
-const test = (name, fn) => bunTest(name, fn, 20_000)
+const test = (name, fn, opts) => typeof fn === "object" ? bunTest(name, opts, fn.timeout ?? 20_000) : bunTest(name, fn, 20_000)
 import { mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"

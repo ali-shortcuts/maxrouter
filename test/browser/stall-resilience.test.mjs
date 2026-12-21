@@ -147,7 +147,7 @@ test("uncertain dispatch reconciles from evidence and is never resent", async ()
   // Landed stable answer completes the turn; text returned, hash kept.
   const landedState = { answers: 2, lastAnswer: "done refactoring", busy: false, challenge: false, errors: 0, composerValue: "" }
   const reconciled = await reconcileAfterStall({
-    store, checkpoint: current, inspect: async () => landedState, expectedAnswers: 1, clock
+    store, checkpoint: current, inspect: async () => landedState, expectedAnswers: 1, clock, sleep
   })
   expect(reconciled.outcome).toBe("landed")
   expect(reconciled.text).toBe("done refactoring")
@@ -156,13 +156,13 @@ test("uncertain dispatch reconciles from evidence and is never resent", async ()
 })
 
 test("reconciliation: exact draft proves not-dispatched; ambiguity keeps the refusal", async () => {
-  const { store, checkpoint, clock } = await fixture()
+  const { store, checkpoint, clock, sleep } = await fixture()
   await store.transition("duckai", checkpoint.checkpointId, "dispatch-pending")
   await store.transition("duckai", checkpoint.checkpointId, "dispatched-uncertain")
   const current = await store.load("duckai", checkpoint.checkpointId)
   const draft = "tool result: tests pass"
   const ready = await reconcileAfterStall({
-    store, checkpoint: current, expectedAnswers: 1, draftHash: digest(draft), clock,
+    store, checkpoint: current, expectedAnswers: 1, draftHash: digest(draft), clock, sleep,
     inspect: async () => ({ answers: 1, lastAnswer: "tool call", busy: false, challenge: false, errors: 0, composerValue: draft })
   })
   expect(ready.outcome).toBe("not-dispatched")
@@ -180,7 +180,7 @@ test("reconciliation: exact draft proves not-dispatched; ambiguity keeps the ref
     .toBe("dispatched-uncertain")
   // Site refusal is terminal evidence: fail resumable, not uncertain forever.
   const refused = await reconcileAfterStall({
-    store: second.store, checkpoint: uncertain, expectedAnswers: 1, clock: second.clock,
+    store: second.store, checkpoint: uncertain, expectedAnswers: 1, clock: second.clock, sleep: second.sleep,
     inspect: async () => ({ answers: 1, lastAnswer: "tool call", busy: false, challenge: false, errors: 1, composerValue: "" })
   })
   expect(refused.outcome).toBe("site-refused")

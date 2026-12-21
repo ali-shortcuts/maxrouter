@@ -62,7 +62,14 @@ test("mapping-required setup profile is preserved on cancel for later mapping", 
     for (const helper of runtime.helpers) helper.cancel()
     await flow.callback().catch(() => {})
     const entries = await readdir(join(root, "arena")).catch(() => [])
-    expect(entries.length).toBe(1)
+    // One preserved profile + its reuse marker; the next Connect
+    // reuses that profile instead of orphaning it.
+    expect(entries.sort()).toEqual([entries.find((e) => e !== "mapping-profile.json"), "mapping-profile.json"].sort())
+    const flow2 = await runtime.authorize("browser")
+    for (const helper of runtime.helpers) helper.cancel()
+    await flow2.callback().catch(() => {})
+    const entries2 = await readdir(join(root, "arena")).catch(() => [])
+    expect(entries2.sort()).toEqual(entries.sort())
     await runtime.dispose()
   })
 })

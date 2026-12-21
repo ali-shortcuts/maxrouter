@@ -127,19 +127,31 @@ test("duck busy: plain-visible Stop stall records precise monitor events + finge
     assert.match(error.message, /^BROWSER_RESPONSE_TIMEOUT/)
     assert.equal(await page.evaluate(() => window.__sent), 1, "exactly one dispatch")
     assert.equal(await hasActiveGeneration(page, selectors.busy), true)
-    const steps = events.map((e) => e.step)
+    // Canonical bug-monitor shape (ec7f7d4): the turn step is the
+    // event stage, stall detail lives under detail.*, the busy count
+    // is counts.busyCount and the page fingerprint under page.* —
+    // the same shape duck-turn-events / duck-stall-diagnosis assert.
+    const steps = events.map((e) => e.stage)
     assert.ok(steps.includes("dispatch"), steps.join(","))
     assert.ok(steps.includes("busy-seen"), steps.join(","))
     assert.ok(steps.includes("wait-heartbeat"), steps.join(","))
     const stall = events.at(-1)
-    assert.equal(stall.step, "stall-timeout")
+    assert.equal(stall.stage, "stall-timeout")
     assert.equal(stall.outcome, "uncertain")
-    assert.equal(stall.stallShape, "busy-no-answer")
+    assert.equal(stall.error.code, "BROWSER_RESPONSE_TIMEOUT")
+    assert.equal(stall.detail.stallShape, "busy-no-answer")
+    // Heading + actions rendered, assistant never did, and no chat
+    // POST was observed: the pre-token placeholder diagnosis.
+    assert.equal(stall.detail.diagnosis, "heading-only")
+    assert.equal(stall.detail.busy, true)
+    assert.equal(stall.detail.sawBusy, true)
     assert.deepEqual(stall.counts,
-      { ans: 0, busy: 1, err: 0, expected: 0, heading: 1, actions: 1 })
-    assert.match(stall.fingerprint, /^[0-9a-f]{64}$/)
-    assert.ok(stall.buttons.includes("Submit"), stall.buttons.join("|"))
-    assert.ok(stall.buttons.includes("Stop generating"), stall.buttons.join("|"))
+      { ans: 0, busyCount: 1, err: 0, expected: 0, heading: 1, actions: 1,
+        chatRequests: 0, chatPosts: 0, chatRefusals: 0, chatFailed: 0,
+        ansTextLen: 0, dispatchCount: 1 })
+    assert.match(stall.page.fingerprint, /^[0-9a-f]{64}$/)
+    assert.ok(stall.detail.buttons.includes("Submit"), stall.detail.buttons.join("|"))
+    assert.ok(stall.detail.buttons.includes("Stop generating"), stall.detail.buttons.join("|"))
     assert.ok(!JSON.stringify(events).includes("SECRET-PROMPT-TEXT"))
   } finally { await context.close() }
 })
