@@ -13,6 +13,7 @@ concurrency:
 
 jobs:
   test:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     name: unit (${{ matrix.os }}, node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -49,6 +50,7 @@ jobs:
         run: node -e "const assert=require('node:assert/strict'); assert.deepEqual(Object.keys(require('./package.json').dependencies||{}).sort(), ['@modelcontextprotocol/sdk', 'playwright-core'])"
 
   dependency-audit:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     name: dependency audit (runtime, high+ fails)
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -68,6 +70,7 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
 
   dsh-adapter-types:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     name: DSH adapter types (0.3.0-rc.4)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -89,24 +92,66 @@ jobs:
       - run: npm run typecheck:dsh
 
   browser:
-    name: real Chromium, synthetic UI only
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    name: real Chromium ${{ matrix.label }}, synthetic UI only
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: ui-1/8, ui_shard: "1/8" }
+          - { label: ui-2/8, ui_shard: "2/8" }
+          - { label: ui-3/8, ui_shard: "3/8" }
+          - { label: ui-4/8, ui_shard: "4/8" }
+          - { label: ui-5/8, ui_shard: "5/8" }
+          - { label: ui-6/8, ui_shard: "6/8" }
+          - { label: ui-7/8, ui_shard: "7/8" }
+          - { label: ui-8/8, ui_shard: "8/8" }
+          - { label: files-1/8, file_shard: "1/8" }
+          - { label: files-2/8, file_shard: "2/8" }
+          - { label: files-3/8, file_shard: "3/8" }
+          - { label: files-4/8, file_shard: "4/8" }
+          - { label: files-5/8, file_shard: "5/8" }
+          - { label: files-6/8, file_shard: "6/8" }
+          - { label: files-7/8, file_shard: "7/8" }
+          - { label: files-8/8, file_shard: "8/8" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npx playwright-core install --with-deps chromium
-      # Cap file-level parallelism: default concurrency launches a
-      # Chromium per test file and the timing-bounded fixtures flake
-      # under runner contention (33-minute failing run on PR #67).
-      - run: node --test --test-concurrency=2 test/browser/*.node.mjs
+      # 16 parallel runners (free-plan ceiling is 20 concurrent
+      # jobs; unit/other jobs keep the remaining room), one file at
+      # a time per runner. ui.node.mjs is the long pole, so it is
+      # sharded by test registration; other files shard by file.
+      - if: matrix.ui_shard
+        env:
+          MAXROUTER_UI_SHARD: ${{ matrix.ui_shard }}
+        run: node --test --test-concurrency=1 test/browser/ui.node.mjs
+      - if: matrix.file_shard
+        run: >-
+          node --test --test-concurrency=1
+          --test-shard=${{ matrix.file_shard }}
+          test/browser/arena-driver.node.mjs
+          test/browser/deepseek-driver.node.mjs
+          test/browser/deepseek-login-wall.node.mjs
+          test/browser/duck-busy-monitor.node.mjs
+          test/browser/duck-gemma-reverify.node.mjs
+          test/browser/duck-send-stall.node.mjs
+          test/browser/duck-stall-diagnosis.node.mjs
+          test/browser/human-clearance.node.mjs
+          test/browser/one-browser-chromium.node.mjs
+          test/browser/simulator.node.mjs
       # Bun Chromium-fixture tests that skip in the unit matrix.
-      - run: ./node_modules/.bin/bun test test/browser/accounts-activation.test.mjs
+      - if: matrix.label == 'files-1/8'
+        run: ./node_modules/.bin/bun test test/browser/accounts-activation.test.mjs
 
   package:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     name: installed tarball smoke
     runs-on: ubuntu-latest
     timeout-minutes: 10
