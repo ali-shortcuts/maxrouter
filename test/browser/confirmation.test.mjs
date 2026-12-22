@@ -464,3 +464,81 @@ test("failed confirm 409 records a connect-confirm monitor event with the real c
     await rm(root, { recursive: true, force: true })
   }
 }, 20_000) // dynamic runtime import + authorize/dispose flow; load exceeds 5s
+
+test("drip-fed cookie upload hits the body deadline, frees the helper, and imports nothing", async () => {
+  // Audit F3: checking is set before the body is read, so an upload
+  // that never finishes must not wedge confirm/import until expiry.
+  const { connect } = await import("node:net")
+  const imported = []
+  const helper = await confirmationPage({ label: "Gemma AI", pasteCookies: true, bodyTimeoutMs: 200,
+    importCookies: async (text) => { imported.push(text) }, validate: async () => 1 })
+  const url = new URL(helper.url)
+  const origin = url.origin
+  try {
+    const responseText = await new Promise((resolve) => {
+      let data = ""
+      let done = false
+      const socket = connect(Number(url.port), "127.0.0.1", () => {
+        socket.write(`POST ${url.pathname}/cookies HTTP/1.1\r\nHost: ${url.host}\r\nOrigin: ${origin}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 1000\r\nConnection: close\r\n\r\ncookies=partial`)
+      })
+      const finish = () => { if (!done) { done = true; socket.destroy(); resolve(data) } }
+      socket.on("data", (chunk) => { data += chunk; if (data.includes(" 408 ")) setTimeout(finish, 50) })
+      socket.on("error", finish)
+      socket.on("close", finish)
+      setTimeout(finish, 3_000)
+    })
+    expect(responseText).toContain(" 408 ")
+    expect(imported).toEqual([])
+    // The wedge is freed: a real import still succeeds and, per the
+    // post-import auto-discovery rule, immediately validates and
+    // discovers models without a manual Confirm click.
+    const good = await fetch(`${helper.url}/cookies`, { method: "POST", headers: { origin },
+      body: new URLSearchParams({ cookies: "session=synthetic" }) })
+    expect(good.status).toBe(200)
+    expect(await good.text()).toContain("Discovered 1 enabled model")
+    expect(imported).toEqual(["session=synthetic"])
+    await helper.completion
+  } finally { helper.cancel() }
+}, 15_000)
+
+test("confirmation helper caps concurrent connections so local sockets cannot exhaust it", async () => {
+  // Audit F3: no maxConnections allowed local FD exhaustion of the
+  // plugin process. The cap matches the native host's 16.
+  const { connect } = await import("node:net")
+  const helper = await confirmationPage({ label: "Gemma AI", validate: async () => 1 })
+  const url = new URL(helper.url)
+  const held = []
+  try {
+    for (let i = 0; i < 16; i++) {
+      const socket = connect(Number(url.port), "127.0.0.1")
+      socket.on("error", () => {})
+      held.push(socket)
+      await new Promise((resolve, reject) => { socket.once("connect", resolve); socket.once("error", reject) })
+      // Incomplete headers hold each connection slot (headersTimeout
+      // is 5 s, well past this test's overflow probe).
+      socket.write(`GET ${url.pathname} HTTP/1.1\r\nHost: ${url.host}\r\n`)
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const overflow = await new Promise((resolve) => {
+      let data = ""
+      let done = false
+      const socket = connect(Number(url.port), "127.0.0.1", () => {
+        socket.write(`GET ${url.pathname} HTTP/1.1\r\nHost: ${url.host}\r\nConnection: close\r\n\r\n`)
+      })
+      const finish = () => { if (!done) { done = true; socket.destroy(); resolve(data) } }
+      socket.on("data", (chunk) => { data += chunk; if (data.includes("\r\n\r\n")) finish() })
+      socket.on("error", finish)
+      socket.on("close", finish)
+      setTimeout(finish, 1_000)
+    })
+    expect(overflow).not.toContain(" 200 ")
+    for (const socket of held) socket.destroy()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const after = await fetch(helper.url)
+    expect(after.status).toBe(200)
+    await after.text()
+    const mod = await import("../../src/browser/confirmation.mjs")
+    expect(mod.CONFIRMATION_MAX_CONNECTIONS).toBe(16)
+    expect(mod.CONFIRMATION_BODY_TIMEOUT_MS).toBe(30_000)
+  } finally { for (const socket of held) socket.destroy(); helper.cancel() }
+}, 15_000)
