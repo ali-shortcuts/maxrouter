@@ -28,7 +28,8 @@ Commands:
   accounts list|add|rename|enable|disable|set-active|remove ...  (up to five accounts per site; see below)
   inspect <site-id>  (local graphical desktop and interactive terminal)
   existing-browser setup [--extension-id <id>] [--browser chrome|edge]
-  existing-browser ping|open <site-id>|state <site-id>  (tab in already-open Chrome/Edge via extension; plain Persian/English next step printed after the JSON)  forget <site-id> <profile-uuid> --confirm
+  existing-browser ping|open <site-id>|state <site-id>  (tab in already-open Chrome/Edge via extension; plain Persian/English next step printed after the JSON)
+  forget <site-id> <profile-uuid> --confirm
   forget <site-id> --mapping-profile --confirm  (delete the preserved mapping profile reused by Connect while the chat map is missing)
 
 ${ACCOUNTS_CLI_USAGE}
@@ -121,7 +122,8 @@ if (bugsValid) {
       const setupRecord = existingBrowserCliBugRecord("setup",
         { result: { ok: true }, durationMs: Date.now() - setupStarted })
       await appendBugRecord(setupRecord.siteId, setupRecord.record).catch(() => {})
-      console.log(`Extension ID (pinned): ${result.extensionId}\nInstalled native host manifest for ${result.browser === "edge" ? "Microsoft Edge" : "Google Chrome"}: ${result.installedManifest ?? result.manifestPath}\n${result.nextStep}`)    } catch (error) {
+      console.log(`Installed native host manifest for ${result.browser === "edge" ? "Microsoft Edge" : "Google Chrome"} (extension ID pinned: ${result.extensionId}): ${result.installedManifest ?? result.manifestPath}\n${result.nextStep}`)
+    } catch (error) {
       const code = cliErrorCode(error, "EXISTING_BROWSER_FAILED")
       const setupRecord = existingBrowserCliBugRecord("setup",
         { errorCode: code, durationMs: Date.now() - setupStarted })
