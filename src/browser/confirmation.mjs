@@ -5,9 +5,18 @@ import { describeSessionObservation } from "./ui.mjs"
 import { navigationFailureMessage } from "./navigation.mjs"
 import { currentBugFlowKey, withBugFlow } from "./bug-monitor.mjs"
 
+// Audit F3 bounds: the upload itself (<=192 KiB) must finish quickly
+// even though validate/import handlers legitimately run long, and
+// concurrent loopback sockets are capped (matching the native host)
+// so a local process cannot exhaust the plugin's file descriptors.
+export const CONFIRMATION_BODY_TIMEOUT_MS = 30_000
+export const CONFIRMATION_MAX_CONNECTIONS = 16
+
 // Browser sign-in receives an empty confirmation only. The explicitly chosen
 // cookie-import flows accept bounded own-site text or a legacy file on loopback.
-export async function confirmationPage({ label, timeoutMs = 1_800_000, validate, importCookies, mappingRequired = false, guestOnly = false, manualGoogle = false, pasteCookies = false, cookieFirst = false, mappingObservation = null, accessNotice = null, candidateNotice = false }) {
+export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeoutMs = CONFIRMATION_BODY_TIMEOUT_MS, validate, importCookies, mappingRequired = false, guestOnly = false, manualGoogle = false, pasteCookies = false, cookieFirst = false, mappingObservation = null, accessNotice = null, candidateNotice = false }) {
+  const bodyDeadlineMs = Number.isFinite(bodyTimeoutMs) && bodyTimeoutMs > 0
+    ? bodyTimeoutMs : CONFIRMATION_BODY_TIMEOUT_MS
   if (manualGoogle && importCookies || pasteCookies && typeof importCookies !== "function") throw new Error("INVALID_BROWSER_AUTH_MODE")
   // Deferred helper callbacks fire from the HTTP handler, outside
   // the connect action's async context: re-enter its flowKey so
@@ -204,11 +213,36 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, validate,
         }
         const chunks = []
         let bytes = 0
-        for await (const chunk of req) {
-          bytes += chunk.length
-          if (bytes > limit) { recovery(res, 413, "Cookie import too large"); return }
-          chunks.push(chunk)
-        }
+        // Body deadline (audit F3): checking was set before this
+        // read, so a drip-fed upload must not wedge the helper
+        // until expiry. The deadline bounds only the upload; the
+        // import/validate handlers below may still run long.
+        const iterator = req[Symbol.asyncIterator]()
+        let bodyTimer
+        const deadline = new Promise((resolve) => {
+          bodyTimer = setTimeout(() => resolve("timeout"), bodyDeadlineMs)
+          bodyTimer.unref?.()
+        })
+        try {
+          while (true) {
+            const next = await Promise.race([iterator.next(), deadline])
+            if (next === "timeout") {
+              for (const chunk of chunks) chunk.fill(0)
+              res.setHeader("Connection", "close")
+              recovery(res, 408, "The cookie upload did not finish in time, so nothing was imported. Return to the connection page and apply the paste or file again; confirming or cancelling also still work.")
+              return
+            }
+            if (next.done) break
+            bytes += next.value.length
+            if (bytes > limit) {
+              for (const chunk of chunks) chunk.fill(0)
+              next.value.fill(0)
+              res.setHeader("Connection", "close")
+              recovery(res, 413, "Cookie import too large"); return
+            }
+            chunks.push(next.value)
+          }
+        } finally { clearTimeout(bodyTimer) }
         const buffer = Buffer.concat(chunks)
         try {
           if (pasteCookies) {
@@ -285,9 +319,11 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, validate,
   })
   server.headersTimeout = 5_000
   // Validation/import handlers legitimately run longer than 10 s
-  // (catalogue waits); the helper's own expiry timer bounds setup.
+  // (catalogue waits); the helper's own expiry timer bounds setup,
+  // and the per-request body deadline above bounds the upload.
   server.requestTimeout = 0
   server.maxHeadersCount = 32
+  server.maxConnections = CONFIRMATION_MAX_CONNECTIONS
   await new Promise((resolve, reject) => {
     server.once("error", reject)
     server.listen(0, "127.0.0.1", resolve)
