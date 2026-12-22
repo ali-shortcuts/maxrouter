@@ -1176,23 +1176,30 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
         async action(name, getAuth, payload = {}) {
           if (!refreshActions.some((entry) => entry.id === name))
             return { ok: false, message: "BROWSER_REQUEST_INVALID",
-              lastDiscoveryError: runtime.lastDiscoveryError() }
+              lastDiscoveryError:
+                runtime.lastDiscoveryError(binding?.profileId ?? null) }
           if (!payload || typeof payload !== "object" || Array.isArray(payload))
             return { ok: false, message: "BROWSER_REQUEST_INVALID",
-              lastDiscoveryError: runtime.lastDiscoveryError() }
+              lastDiscoveryError:
+                runtime.lastDiscoveryError(binding?.profileId ?? null) }
           const profile = profileOfAuth(await getAuth?.())
+          // Error face of this entry: the authenticated profile, or
+          // the bound account's profile when no credential is
+          // presented — never another account's recorded error.
+          const errorProfile = profile ?? binding?.profileId ?? null
           if (name === "discovery-status") {
             // Precise partial state: while discovery runs, a host
             // list missing this site is partial, not proof the
             // site offers no models.
             const discoveryState = typeof runtime.discoveryState === "function"
-              ? runtime.discoveryState(profile) : null
-            return { ok: true, lastDiscoveryError: runtime.lastDiscoveryError(),
+              ? runtime.discoveryState(errorProfile) : null
+            const boundError = runtime.lastDiscoveryError(errorProfile)
+            return { ok: true, lastDiscoveryError: boundError,
               discoveryState,
               message: discoveryState?.partial
                 ? `Model discovery is still running for ${site.label}; the current model list is partial and absence is not proof the site offers no models; no automatic retry was sent`
-                : runtime.lastDiscoveryError()
-                  ? `Last model discovery failed: ${runtime.lastDiscoveryError().code}; no automatic retry was sent`
+                : boundError
+                  ? `Last model discovery failed: ${boundError.code}; no automatic retry was sent`
                   : "No model discovery error recorded" }
           }
           if (name !== "discovery-status"
@@ -1200,22 +1207,24 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
             const code = existingAccountUnsupported
               ? "EXISTING_BROWSER_ACCOUNT_UNSUPPORTED"
               : "EXISTING_BROWSER_SITE_UNSUPPORTED"
-            runtime.noteDiscoveryError?.(code)
+            runtime.noteDiscoveryError?.(code, { profile: errorProfile })
             return { ok: false, message: code,
-              lastDiscoveryError: runtime.lastDiscoveryError() }
+              lastDiscoveryError: runtime.lastDiscoveryError(errorProfile) }
           }
           // No selectable models on any host while the chat map is
           // missing: refresh refuses precisely before login/discovery,
           // never a stale or catalogue-only list.
           if (name === "refresh-models" && mappingRequired) {
-            runtime.noteDiscoveryError?.("BROWSER_MAPPING_REQUIRED")
+            runtime.noteDiscoveryError?.("BROWSER_MAPPING_REQUIRED",
+              { profile: errorProfile })
             return { ok: false, message: "BROWSER_MAPPING_REQUIRED",
-              lastDiscoveryError: runtime.lastDiscoveryError() }
+              lastDiscoveryError: runtime.lastDiscoveryError(errorProfile) }
           }
           if (!profile) {
-            runtime.noteDiscoveryError?.("BROWSER_LOGIN_REQUIRED")
+            runtime.noteDiscoveryError?.("BROWSER_LOGIN_REQUIRED",
+              { profile: errorProfile })
             return { ok: false, message: "BROWSER_LOGIN_REQUIRED",
-              lastDiscoveryError: runtime.lastDiscoveryError() }
+              lastDiscoveryError: runtime.lastDiscoveryError(errorProfile) }
           }
           try {
             if (name === "list-conversations") return { ok: true, conversations: [...runtime.pool(profile).entries.values()].map(({ id, model, lastUsed, agent }) => ({ id, model, lastUsed, agent })) }
@@ -1228,7 +1237,7 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
               lastDiscoveryError: null, message: "Live browser model list refreshed" }
           } catch (error) {
             return { ok: false, message: safeFailure(error),
-              lastDiscoveryError: runtime.lastDiscoveryError() }
+              lastDiscoveryError: runtime.lastDiscoveryError(errorProfile) }
           }
         },
         provider: providerId,
@@ -1488,6 +1497,8 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
         async models(_provider, { auth } = {}) {
           try { assertExistingUsable() }
           catch (error) {
+            // Genuinely site-level (existing-browser usability), so
+            // this note stays unscoped and labels every profile.
             runtime.noteDiscoveryError?.(error)
             throw error
           }
@@ -1496,15 +1507,18 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
           // failure first (identity binding); with no credential at
           // all, the mapping gate precedes login on unmapped sites.
           if (!existingBrowser && binding && auth?.access && !profile) {
-            runtime.noteDiscoveryError?.("BROWSER_LOGIN_REQUIRED")
+            runtime.noteDiscoveryError?.("BROWSER_LOGIN_REQUIRED",
+              { profile: binding?.profileId ?? null })
             throw new Error("BROWSER_LOGIN_REQUIRED")
           }
           if (mappingRequired) {
-            runtime.noteDiscoveryError?.("BROWSER_MAPPING_REQUIRED")
+            runtime.noteDiscoveryError?.("BROWSER_MAPPING_REQUIRED",
+              { profile: profile ?? binding?.profileId ?? null })
             throw new Error("BROWSER_MAPPING_REQUIRED")
           }
           if (!profile) {
-            runtime.noteDiscoveryError?.("BROWSER_LOGIN_REQUIRED")
+            runtime.noteDiscoveryError?.("BROWSER_LOGIN_REQUIRED",
+              { profile: binding?.profileId ?? null })
             throw new Error("BROWSER_LOGIN_REQUIRED")
           }
           // No cross-account disk catalogue or hardcoded model names.

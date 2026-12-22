@@ -13,8 +13,13 @@ All notable changes to this project are documented here, following
   carries an explicit allowlist of user docs (install, existing
   browser, cookies, diagnostics and the other user guides). Links
   from shipped docs to the internal docs now point at GitHub.
-
-- CLI errors keep their precise guidance: `existing-browser ping`
+- Account isolation for discovery errors: one account's model
+  discovery failure no longer invalidates another account's fresh
+  cached catalogue, is no longer reported as another account's
+  `lastDiscoveryError`, and is no longer erased by another account's
+  successful discovery. The same account's later failure still
+  invalidates its own cache, and the legacy site-level read still
+  names the latest recorded failure.- CLI errors keep their precise guidance: `existing-browser ping`
   before setup now prints the setup step instead of a generic line,
   and setup/connect/inspect/forget/bugs/doctor failures surface the
   fixed local next step for their error code (browser.json, extension
