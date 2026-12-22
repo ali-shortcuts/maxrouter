@@ -3112,6 +3112,11 @@ export class BrowserRuntime {
         }
       }
       if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
+      // One importer for the whole setup: its attempted guard is the
+      // one-mutation boundary. Recreating it per POST let a failed
+      // navigation be followed by a second cookie application.
+      const cookieImporter = mode === "cookies"
+        ? createSiteCookieImporter(context, page, this.site) : null
       const helper = await confirmationPage({
         label: this.site.label, mappingRequired, candidateNotice: this.arenaCandidate, guestOnly: this.site.id === "duckai", manualGoogle: mode === "google",
         // Browser setup observation: while the map is missing the
@@ -3137,7 +3142,7 @@ export class BrowserRuntime {
             outcome: "succeeded", code: "COOKIE_VALIDATE_OK",
             counts: { cookieRows: rows.length, failures: rows.droppedCount || 0 },
             windowState: "open-preserved", profileState: "preserved", dispatchCount: 0 })
-          await createSiteCookieImporter(context, page, this.site)(text)
+          await cookieImporter(text)
           await this.recordBug({ step: "cookie-import", authPath: "cookies",
             outcome: "succeeded", code: "COOKIE_IMPORT_OK",
             counts: { cookieRows: rows.length, failures: rows.droppedCount || 0 },

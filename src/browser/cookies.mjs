@@ -1,4 +1,4 @@
-import { navigateSite, navigationFailureCode } from "./navigation.mjs"
+import { navigateSite, navigationFailureCode, recordedNavigationFailure } from "./navigation.mjs"
 
 // Plain paste (owner rule): the user copies a cookie from the browser and
 // pastes it as-is, without building JSON. Accept the standard cookie
@@ -500,6 +500,12 @@ export function createSiteCookieImporter(context, page, site) {
         }
       }
       await context.addCookies(cookies)
+      // If this tab's document was already refused (403/429/...), applying
+      // cookies must not become an automatic second navigation/retry
+      // around the access stop. Preserve the exact recorded code and
+      // require explicit reconnect after normal access returns.
+      const recorded = recordedNavigationFailure(page)
+      if (recorded) throw new Error(recorded)
       await navigateSite(page, site)
     } catch (error) {
       const failure = new Error("COOKIE_IMPORT_RESTART_REQUIRED")
