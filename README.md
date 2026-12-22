@@ -1,6 +1,6 @@
 # MaxRouter — eight-site browser bridge for Magpie / OpenCode
 
-**Current version: 0.5** (latest release: 0.4) · Browser-only · No API keys · No direct-HTTP fallback
+**Current version: 0.5** (latest release: 0.5) · Browser-only · No API keys · No direct-HTTP fallback
 
 MaxRouter connects Magpie / OpenCode to eight AI chat websites through a
 **tab in your already-open Chrome/Edge** (the normal/default path since
@@ -70,8 +70,8 @@ For an optional local inspection of your own Arena account, run `npm run inspect
 ## Install (Magpie)
 
 The repository rename is done (`ali-shortcuts/maxrouter`, formerly
-`ali-shortcuts/opencode-multiverse-auth`). The latest release is **0.4**;
-its GitHub release carries `maxrouter-0.4.tgz` and the SBOM.
+`ali-shortcuts/opencode-multiverse-auth`). The latest release is **0.5**;
+its GitHub release carries `maxrouter-0.5.tgz` and the SBOM.
 
 The GitHub install string is:
 
@@ -101,10 +101,10 @@ magpie plugin add "$env:USERPROFILE\maxrouter"
 runtime dependencies first, then add the extracted `package` folder:
 
 ```powershell
-New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.4" | Out-Null
-tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.4.tgz" -C "$env:USERPROFILE\maxrouter-0.4"
-npm install --prefix "$env:USERPROFILE\maxrouter-0.4\package" --omit=dev --ignore-scripts --no-audit --no-fund
-magpie plugin add "$env:USERPROFILE\maxrouter-0.4\package"
+New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.5" | Out-Null
+tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.5.tgz" -C "$env:USERPROFILE\maxrouter-0.5"
+npm install --prefix "$env:USERPROFILE\maxrouter-0.5\package" --omit=dev --ignore-scripts --no-audit --no-fund
+magpie plugin add "$env:USERPROFILE\maxrouter-0.5\package"
 ```
 
 Then restart Magpie.
@@ -113,8 +113,8 @@ Then restart Magpie.
 Chrome/Edge cannot silently install an extension, so this is manual
 once. Follow the exact Windows steps in
 [docs/EXISTING-BROWSER.md](docs/EXISTING-BROWSER.md#install) — either
-download the `maxrouter-0.4.tgz` release asset and extract it (v0.4
-behaviour until v0.5 is released), or use a git clone after `npm ci`;
+download the `maxrouter-0.5.tgz` release asset and extract it, or
+use a git clone after `npm ci`;
 **Load unpacked** that copy's `extension` folder, run the setup script
 by full path (`--extension-id` may be omitted: the ID is pinned by
 the manifest key, `ibpmmkagcnggbcpcfpabebjlmcnlfebj`, not derived from

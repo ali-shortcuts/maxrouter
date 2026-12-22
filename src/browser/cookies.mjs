@@ -199,6 +199,10 @@ function stripPasteWrapper(text) {
         const header = /^cookie\s*:\s*(.*)$/i.exec(
           tokens[i].slice("--header=".length))
         if (header) arg = header[1]
+      } else if (/^-H\S/.test(tokens[i])) {
+        // Attached form: -H'Cookie: ...' tokenises to one token.
+        const header = /^cookie\s*:\s*(.*)$/i.exec(tokens[i].slice(2))
+        if (header) arg = header[1]
       }
       if (arg !== null) {
         if (arg.startsWith("@"))
@@ -261,6 +265,10 @@ function parseDevToolsRows(text, host) {
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim()) continue
     const fields = line.split("\t").map((field) => field.trim())
+    // Trailing empty columns are copy artefacts, not an empty
+    // domain column: name<tab>value<tab> is the two-column copy.
+    while (fields.length > 2 && fields[fields.length - 1] === "")
+      fields.pop()
     if (fields.length < 2) return null
     const [name, value, domain, path, expires, , httpOnly, secure,
       sameSite] = fields
