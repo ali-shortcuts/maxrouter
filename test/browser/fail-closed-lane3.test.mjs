@@ -176,13 +176,11 @@ describe("cookie entry cannot repair a missing map, even when the page cannot be
       const value = JSON.stringify([{
         name: "session", value: "fixture-only", domain: "app.infinall.ai"
       }])
-      const imported = await fetch(`${flow.url}/cookies`, {
+      // Import auto-validates in the background (no Confirm click);
+      // the import response itself carries the missing-map refusal.
+      const confirmed = await fetch(`${flow.url}/cookies`, {
         method: "POST", headers: { origin },
         body: new URLSearchParams({ cookies: value })
-      })
-      expect(imported.status).toBe(200)
-      const confirmed = await fetch(flow.url, {
-        method: "POST", headers: { origin }
       })
       expect(confirmed.status).toBe(409)
       const text = await confirmed.text()
@@ -201,7 +199,7 @@ describe("cookie entry cannot repair a missing map, even when the page cannot be
 describe("cookie paste prompt diagnostics keep row-level detail", () => {
   test("a malformed row names its row and rule, never its value", async () => {
     const { defineBrowserProvider } = await import("../../src/browser/provider.mjs")
-    const plugin = await defineBrowserProvider("infinall")({})
+    const plugin = await defineBrowserProvider("infinall")({}, { existingBrowser: false })
     try {
       const validate = plugin.auth.methods[1].prompts[0].validate
       const bad = JSON.stringify([{

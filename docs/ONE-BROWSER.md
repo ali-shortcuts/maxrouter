@@ -3,12 +3,16 @@
 ## Primary architecture (owner decision, 2026-12-21): the already-open browser
 
 The primary surface is **the owner's already-open Chrome/Edge**: each
-site opens as **one tab in that browser**, beside one
-`MaxRouter Confirm — <site>` tab, and **MaxRouter never launches a
-second Chrome** for Connect, sign-in, security verification,
-discovery, or chat. Security verification and sign-in happen only
-in the site tab; the Confirm tab only confirms/cancels and never
-asks for a password.
+site opens as **one tab in that browser**, and **MaxRouter never
+launches a second Chrome** for Connect, sign-in, security
+verification, discovery, or chat in the default path. There is **no
+MaxRouter Confirm tab** in the default path (owner rule
+2026-12-22): security verification and sign-in happen only in the
+site tab, then MaxRouter detects the signed-in tab in the
+background, discovers models and lists them in the host
+automatically. The Confirm tab exists only in the explicit
+isolated-profile opt-in (`"existingBrowser": false` or an
+account-slot entry), whose window model is described below.
 
 Driving a tab inside an already-running everyday browser requires a
 **MaxRouter browser extension** (per-site host permissions only,

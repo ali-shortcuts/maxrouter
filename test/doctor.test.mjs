@@ -14,12 +14,13 @@ test("offline doctor reports unmapped sites honestly and never claims live succe
     expect(report.ok).toBe(false)
     expect(report.sites).toHaveLength(8)
     expect(report.sites.every((site) => site.liveChatVerified === false)).toBe(true)
-    expect(report.sites.every((site) => JSON.stringify(site.authModes) === JSON.stringify(["browser-or-guest", "paste-own-site-cookies"]))).toBe(true)
+    expect(report.sites.every((site) => JSON.stringify(site.authModes) === JSON.stringify(["existing-browser"]))).toBe(true)
+    expect(report.sites.every((site) => site.existingBrowser === true)).toBe(true)
     expect(report.sites.find((site) => site.id === "duckai").manualGoogleStatus).toBe("not-offered")
     expect(report.sites.find((site) => site.id === "infinall").manualGoogleStatus).toBe("not-observed")
     expect(report.sites.find((site) => site.id === "g4f").mappingReady).toBe(false)
     expect(report.sites.find((site) => site.id === "gemma").mappingReady).toBe(true)
-    expect(report.sites.filter((site) => site.mappingReady)).toHaveLength(3)
+    expect(report.sites.filter((site) => site.mappingReady)).toHaveLength(4)
     // DeepSeek mappingReady is the structural driver only: login-gated,
     // zero modes signed-out, plugin live proof pending owner sign-in.
     expect(report.sites.find((site) => site.id === "deepseek").mappingReady).toBe(true)
@@ -132,7 +133,11 @@ async function doctorWithSites(sites, options) {
   process.env.MULTIVERSE_CONFIG_DIR = root
   try {
     await writeFile(join(root, "browser.json"), JSON.stringify({ sites }))
-    return await runDoctor(options)
+    // Offline: the default-path bridge probe is injected reachable
+    // unless a test overrides it; unit tests never ping the real
+    // native-messaging bridge.
+    return await runDoctor({
+      existingBrowserProbe: async () => ({ ok: true }), ...options })
   } finally {
     if (previous === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
     else process.env.MULTIVERSE_CONFIG_DIR = previous
@@ -160,11 +165,13 @@ test("doctor authModes/guestEligible come from mappingReport, not site.anonymous
 })
 
 test("broken custom selectors are named, never masked by site defaults", async () => {
+  // Custom selector maps are isolated-profile configuration, so
+  // each case opts out of the existing-browser default explicitly.
   const cases = [
-    ["gemma", { selectors: { turnMode: "bogus" } }, "INVALID_TURN_MODE"],
-    ["gemma", { selectors: { notASelector: "#x" } }, "INVALID_SELECTORS"],
-    ["askai", { selectors: { modelTrigger: "#picker" } }, "INVALID_MODEL_PICKER"],
-    ["gemma", { selectors: { modelIdAttribute: "href" } }, "INVALID_MODEL_ATTRIBUTE"]
+    ["gemma", { existingBrowser: false, selectors: { turnMode: "bogus" } }, "INVALID_TURN_MODE"],
+    ["gemma", { existingBrowser: false, selectors: { notASelector: "#x" } }, "INVALID_SELECTORS"],
+    ["askai", { existingBrowser: false, selectors: { modelTrigger: "#picker" } }, "INVALID_MODEL_PICKER"],
+    ["gemma", { existingBrowser: false, selectors: { modelIdAttribute: "href" } }, "INVALID_MODEL_ATTRIBUTE"]
   ]
   for (const [id, options, code] of cases) {
     const report = await doctorWithSites({ [id]: options })
@@ -187,7 +194,11 @@ test("broken custom selectors are named, never masked by site defaults", async (
 
 test("invalid site options keep the full mapping shape instead of null", async () => {
   for (const options of [null, { maxConversations: "private-invalid-value" }]) {
-    const report = await doctorWithSites({ gemma: options })
+    // Compare against an isolated-profile site's mapping shape;
+    // the existing-browser default mapping carries its own
+    // existingBrowser marker on top of the shared shape.
+    const report = await doctorWithSites({
+      gemma: options, duckai: { existingBrowser: false } })
     const gemma = siteOf(report, "gemma")
     const duck = siteOf(report, "duckai")
     expect(gemma.optionsValid).toBe(false)
@@ -210,12 +221,18 @@ test("invalid site options keep the full mapping shape instead of null", async (
 test("pickerReady blocks ok: chat-ready without a picker is not configuration-ready", async () => {
   const chat = { composer: "#composer", send: "#send", newChat: "#new", assistant: ".answer", busy: ".busy" }
   const complete = { ...chat, modelSelect: "#model" }
+  // Picker readiness is isolated-profile selector-map behaviour:
+  // every site opts out of the existing-browser default so picker
+  // readiness alone decides ok.
   const sites = {
-    g4f: { selectors: { assistant: ".answer" } },
-    askai: { selectors: chat },
-    "t3-chat": { selectors: { assistant: ".answer", modelSelect: "#model" } },
-    infinall: { selectors: complete },
-    arena: { selectors: complete }
+    duckai: { existingBrowser: false },
+    gemma: { existingBrowser: false },
+    deepseek: { existingBrowser: false },
+    g4f: { existingBrowser: false, selectors: { assistant: ".answer" } },
+    askai: { existingBrowser: false, selectors: chat },
+    "t3-chat": { existingBrowser: false, selectors: { assistant: ".answer", modelSelect: "#model" } },
+    infinall: { existingBrowser: false, selectors: complete },
+    arena: { existingBrowser: false, selectors: complete }
     // deepseek keeps its structural toggle driver: a custom CSS map
     // must not claim readiness for it, so it stays at defaults here.
   }
@@ -231,7 +248,8 @@ test("pickerReady blocks ok: chat-ready without a picker is not configuration-re
   // Every other site is ready, so picker readiness alone blocks ok.
   expect(report.checks.filter((check) => !check.ok).map((check) => check.id)).toEqual(["askai"])
   expect(report.ok).toBe(false)
-  const fixed = await doctorWithSites({ ...sites, askai: { selectors: complete } })
+  const fixed = await doctorWithSites({
+    ...sites, askai: { existingBrowser: false, selectors: complete } })
   expect(siteOf(fixed, "askai").mapping.pickerReady).toBe(true)
   expect(checkOf(fixed, "askai").ok).toBe(true)
   expect(fixed.ok).toBe(true)
@@ -239,7 +257,8 @@ test("pickerReady blocks ok: chat-ready without a picker is not configuration-re
 
 test("check detail names every failure instead of hiding mapping behind executable/picker", async () => {
   const missingExe = "/nonexistent/maxrouter-doctor-browser"
-  const unmapped = await doctorWithSites({ askai: { executablePath: missingExe } })
+  const unmapped = await doctorWithSites({
+    askai: { existingBrowser: false, executablePath: missingExe } })
   const askaiDetail = checkOf(unmapped, "askai").detail
   expect(checkOf(unmapped, "askai").ok).toBe(false)
   expect(askaiDetail).toContain("BROWSER_MAPPING_REQUIRED")
@@ -249,7 +268,8 @@ test("check detail names every failure instead of hiding mapping behind executab
   expect(siteOf(unmapped, "askai").mapping.error).toBe("BROWSER_MAPPING_REQUIRED")
 
   const broken = await doctorWithSites({
-    gemma: { selectors: { turnMode: "bogus" }, executablePath: missingExe }
+    gemma: { existingBrowser: false,
+      selectors: { turnMode: "bogus" }, executablePath: missingExe }
   })
   const gemmaDetail = checkOf(broken, "gemma").detail
   expect(gemmaDetail).toContain("INVALID_TURN_MODE")
@@ -370,7 +390,10 @@ test("doctor JSON and human output carry per-site readiness without inventing mo
   const g4f = siteOf(report, "g4f").readiness
   expect(g4f.map.state).toBe("missing")
   expect(g4f.toolCall.reason).toBe("map-missing")
-  expect(g4f.nextAction.id).toBe("complete-reviewed-map")
+  // g4f is unwired on the existing-browser default, so the single
+  // next action names the explicit isolated opt-in or a map.
+  expect(g4f.nextAction.id).toBe("remove-existing-browser-or-complete-map")
+  expect(g4f.nextAction.summary).toContain("existingBrowser to false")
   const human = formatReport(report)
   expect(human).toContain("readiness gemma (no exact model identity):")
   expect(human).toContain("tool_call: not advertised (identity-required)")
@@ -386,6 +409,10 @@ test("harness status/listSites readiness is exact-identity and map-honest", asyn
   const previous = process.env.MULTIVERSE_CONFIG_DIR
   const root = await mkdtemp(join(tmpdir(), "maxrouter-readiness-"))
   process.env.MULTIVERSE_CONFIG_DIR = root
+  // Isolated-profile readiness/map honesty is the subject; opt
+  // both fixture sites out of the existing-browser default.
+  await writeFile(join(root, "browser.json"), JSON.stringify({ sites: {
+    gemma: { existingBrowser: false }, g4f: { existingBrowser: false } } }))
   const emptyStore = { list: async () => [], load: async () => { throw new Error("BROWSER_CHECKPOINT_NOT_FOUND") } }
   const harness = new BrowserHarness({
     connections: { gemma: newProfileId(), g4f: newProfileId() },
@@ -420,6 +447,10 @@ test("harness status readiness flips to L4-proven only after the exact identity 
   const previous = process.env.MULTIVERSE_CONFIG_DIR
   const root = await mkdtemp(join(tmpdir(), "maxrouter-readiness-l4-"))
   process.env.MULTIVERSE_CONFIG_DIR = root
+  // L4 tool_call claims belong to the isolated profile; the
+  // existing-browser default caps them, so opt out explicitly.
+  await writeFile(join(root, "browser.json"), JSON.stringify({ sites: {
+    gemma: { existingBrowser: false } } }))
   let answers = 0, remembered = null
   const nonceIn = (text) => text.match(/MR-[A-Z2-7]{8}/)?.[0]
   const turn = (answerText) => ({ answerText, dispatchCount: 1, cached: false,
@@ -499,11 +530,17 @@ test("readiness: a recorded marker failure outranks even a precomputed opt-in bo
   expect(r.toolCall.reason).not.toBe("opt-in-enabled")
 })
 
-// Connect-fix lane: an unconfigured install defaults to Chrome, so
-// doctor must probe Chrome/Edge presence and warn naming the browser
-// instead of reporting ready on an Edge-only (or browser-less) machine.
-test("doctor warns naming Edge when unconfigured and only Microsoft Edge is found", async () => {
-  const report = await doctorWithSites({}, {
+// Connect-fix lane: an unconfigured isolated-profile site defaults
+// to Chrome, so doctor must probe Chrome/Edge presence and warn
+// naming the browser instead of reporting ready on an Edge-only
+// (or browser-less) machine. Browser-presence warnings apply only
+// to isolated sites; existing-browser-default sites use the
+// already-open browser and get the bridge check instead.
+const isolatedUnconfigured = Object.fromEntries(
+  ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
+    .map((id) => [id, { existingBrowser: false }]))
+test("doctor warns naming Edge when isolated sites are unconfigured and only Microsoft Edge is found", async () => {
+  const report = await doctorWithSites(isolatedUnconfigured, {
     browserProbe: async () => ({ chrome: false, msedge: true })
   })
   const browser = checkOf(report, "browser")
@@ -517,8 +554,8 @@ test("doctor warns naming Edge when unconfigured and only Microsoft Edge is foun
   expect(formatReport(report)).toContain("WARN browser:")
 })
 
-test("doctor warns naming both browsers when unconfigured and neither is found", async () => {
-  const report = await doctorWithSites({}, {
+test("doctor warns naming both browsers when isolated sites are unconfigured and neither is found", async () => {
+  const report = await doctorWithSites(isolatedUnconfigured, {
     browserProbe: async () => ({ chrome: false, msedge: false })
   })
   const browser = checkOf(report, "browser")
@@ -530,8 +567,8 @@ test("doctor warns naming both browsers when unconfigured and neither is found",
   expect(browser.detail).toContain("BROWSER_LAUNCH_FAILED")
 })
 
-test("doctor names Google Chrome when unconfigured and Chrome is found", async () => {
-  const report = await doctorWithSites({}, {
+test("doctor names Google Chrome when isolated sites are unconfigured and Chrome is found", async () => {
+  const report = await doctorWithSites(isolatedUnconfigured, {
     browserProbe: async () => ({ chrome: true, msedge: false })
   })
   const browser = checkOf(report, "browser")
@@ -560,8 +597,10 @@ test("doctor probes an explicit msedge channel instead of assuming Edge exists",
   expect(edge.detail).toContain('"channel": "msedge"')
 })
 
-test("doctor browser warning names only the unconfigured sites", async () => {
-  const report = await doctorWithSites({ gemma: { channel: "msedge" } }, {
+test("doctor browser warning names only the unconfigured isolated sites", async () => {
+  const report = await doctorWithSites({
+    ...isolatedUnconfigured,
+    gemma: { existingBrowser: false, channel: "msedge" } }, {
     browserProbe: async () => ({ chrome: false, msedge: true })
   })
   const browser = checkOf(report, "browser")

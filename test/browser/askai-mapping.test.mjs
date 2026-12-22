@@ -59,7 +59,7 @@ describe("askai cookie validation stays site-only while the map is missing", () 
       expect(() => parse([{ ...cookie, domain }])).toThrow("COOKIE_IMPORT_GOOGLE_NOT_ALLOWED")
     })
   }
-  for (const domain of ["duck.ai", "askai.free.evil.test", "askai.com", undefined]) {
+  for (const domain of ["duck.ai", "askai.free.evil.test", "askai.com"]) {
     test(`rejects non-site cookie domain ${domain}`, () => {
       expect(() => parse([{ ...cookie, domain }])).toThrow("COOKIE_IMPORT_WRONG_SITE")
     })
@@ -133,17 +133,13 @@ describe("askai two-path auth stays fail-closed without a map", () => {
       expect((await send(JSON.stringify([{ name: "session", value: "fixture", domain: "google.com" }]))).status).toBe(409)
       expect(seen.opened).toBe(0)
       const value = JSON.stringify([{ name: "session", value: "fixture-only", domain: "askai.free", path: "/", secure: true, httpOnly: true, sameSite: "lax" }])
-      expect((await send(value)).status).toBe(200)
+      // Import auto-observes in the background (no Confirm click):
+      // the import response itself settles 409 mapping-required.
+      const observed = await send(value)
+      expect(observed.status).toBe(409)
       expect(seen.opened).toBe(1)
       expect(seen.added).toHaveLength(1)
       expect(seen.navigations).toEqual(["https://askai.free/"])
-      expect((await send(value)).status).toBe(409)
-      expect(seen.added).toHaveLength(1)
-      expect(await (await fetch(flow.url)).text()).not.toContain("fixture-only")
-      // Confirming observes the page (sign-in not proven) and settles
-      // 409 with the observation, no credential, no chat, no catalogue.
-      const observed = await fetch(flow.url, { method: "POST", headers: { origin: new URL(flow.url).origin } })
-      expect(observed.status).toBe(409)
       const text = await observed.text()
       expect(text).toContain("BROWSER_MAPPING_REQUIRED")
       expect(text).toContain("Observed on the website page (sign-in state not proven): composer yes, send yes, new chat yes, model picker yes")

@@ -457,7 +457,7 @@ test("provider surfaces stall/checkpoint/preflight codes, checkpointId and resum
   }
   let hooks
   try {
-    hooks = await defineBrowserProvider("gemma")({})
+    hooks = await defineBrowserProvider("gemma")({}, { existingBrowser: false })
     const loader = await hooks.auth.loader(async () => ({
       type: "oauth", access: PROFILE, refresh: "browser:gemma"
     }))

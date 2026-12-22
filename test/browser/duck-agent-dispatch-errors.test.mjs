@@ -127,7 +127,7 @@ test("provider fetch surfaces dispatch state for non-refusal errors too", async 
   const original = BrowserRuntime.prototype.chatTurn
   const [modelId] = rowFor("gpt-6-luna", "GPT-6 Luna")
   const now = Date.now()
-  const hooks = await defineBrowserProvider("duckai")({}, { toolOptIns: [{
+  const hooks = await defineBrowserProvider("duckai")({}, { existingBrowser: false, toolOptIns: [{
     modelId, acknowledged: TOOL_OPT_IN_ACK,
     issuedAt: now - 1000, expiresAt: now + 3600000 }] })
   try {

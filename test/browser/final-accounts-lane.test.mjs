@@ -39,35 +39,35 @@ function gemmaRegistry() {
 test("legacy provider fails closed when slot 1 is disabled or removed and a registry exists", async () => {
   const { registry, first, work } = gemmaRegistry()
   // Slot 1 enabled: legacy entry registers as before.
-  const enabled = await GemmaPlugin({}, { accountRegistry: registry })
+  const enabled = await GemmaPlugin({}, { accountRegistry: registry, existingBrowser: false })
   try { expect(enabled.auth.provider).toBe("gemma") }
   finally { await enabled.dispose() }
   // Slot 1 disabled (slot 2 promoted active): no legacy entry, so the
   // disabled account's profile cannot be reached through it.
   const disabled = setAccountEnabled(registry, "gemma", first.id, false,
     { now: NOW }).registry
-  expect(await GemmaPlugin({}, { accountRegistry: disabled })).toEqual({})
+  expect(await GemmaPlugin({}, { accountRegistry: disabled, existingBrowser: false })).toEqual({})
   // Slot 1 removed while slot 2 remains: still no legacy entry.
   const active2 = setActiveAccount(registry, "gemma", work.id,
     { now: NOW }).registry
   const removed = removeAccount(active2, "gemma", first.id,
     { profileDisposition: "retain" }).registry
-  expect(await GemmaPlugin({}, { accountRegistry: removed })).toEqual({})
+  expect(await GemmaPlugin({}, { accountRegistry: removed, existingBrowser: false })).toEqual({})
   // Registry exists but this site has no slot 1 at all: fail closed
   // for that site; the site that owns slot 1 keeps its entry.
   const duckOnly = mergeLegacyConnections(createAccountRegistry(),
     { duckai: randomUUID() }, { now: NOW }).registry
-  expect(await GemmaPlugin({}, { accountRegistry: duckOnly })).toEqual({})
-  const duck = await DuckAIPlugin({}, { accountRegistry: duckOnly })
+  expect(await GemmaPlugin({}, { accountRegistry: duckOnly, existingBrowser: false })).toEqual({})
+  const duck = await DuckAIPlugin({}, { accountRegistry: duckOnly, existingBrowser: false })
   try { expect(duck.auth.provider).toBe("duckai") }
   finally { await duck.dispose() }
   // Legacy-only install (no registry): unchanged.
-  const legacyOnly = await GemmaPlugin({}, { accountRegistry: null })
+  const legacyOnly = await GemmaPlugin({}, { accountRegistry: null, existingBrowser: false })
   try { expect(legacyOnly.auth.provider).toBe("gemma") }
   finally { await legacyOnly.dispose() }
   // Corrupt registry keeps the documented legacy-preserving behavior
   // (per-account entries fail closed; the legacy eight are not broken).
-  const corrupt = await GemmaPlugin({}, { accountRegistry: { bogus: true } })
+  const corrupt = await GemmaPlugin({}, { accountRegistry: { bogus: true }, existingBrowser: false })
   try { expect(corrupt.auth.provider).toBe("gemma") }
   finally { await corrupt.dispose() }
   // Existing-browser mode uses the already-open browser's own session,
@@ -85,14 +85,14 @@ test("legacy provider reads the durable registry file; a missing file is legacy-
   try {
     const file = join(dir, "accounts.json")
     const store = new AccountRegistryStore({ file })
-    const legacyOnly = await GemmaPlugin({}, { accountRegistryStore: store })
+    const legacyOnly = await GemmaPlugin({}, { accountRegistryStore: store, existingBrowser: false })
     try { expect(legacyOnly.auth.provider).toBe("gemma") }
     finally { await legacyOnly.dispose() }
     const { registry, first } = gemmaRegistry()
     const disabled = setAccountEnabled(registry, "gemma", first.id, false,
       { now: NOW }).registry
     await writeFile(file, serializeAccountRegistry(disabled), { mode: 0o600 })
-    expect(await GemmaPlugin({}, { accountRegistryStore: store })).toEqual({})
+    expect(await GemmaPlugin({}, { accountRegistryStore: store, existingBrowser: false })).toEqual({})
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
@@ -102,7 +102,9 @@ test("OpenCode 2.x setup registers the slot-2 entry but not the disabled slot-1 
     { now: NOW }).registry
   const providers = []
   const ctx = {
-    options: {},
+    // Isolated-profile account gating is the subject; the
+    // existing-browser default entry is not account-gated.
+    options: { existingBrowser: false },
     integration: {
       transform: async (fn) => fn({
         update: (id, cb) => { const d = { id, name: id }; cb(d) },

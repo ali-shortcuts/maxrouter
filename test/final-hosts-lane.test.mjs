@@ -37,6 +37,11 @@ async function withConfigDir(fn) {
   const previous = [process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR]
   process.env.MAXROUTER_CONFIG_DIR = root
   delete process.env.MULTIVERSE_CONFIG_DIR
+  // This lane's subject is isolated-profile behaviour (L4 claims,
+  // tool opt-ins, account mode): opt duckai out of the
+  // existing-browser default explicitly in config.
+  await writeFile(join(root, "browser.json"), JSON.stringify({
+    sites: { duckai: { existingBrowser: false } } }), { mode: 0o600 })
   try { return await fn(root) } finally {
     if (previous[0] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
     else process.env.MAXROUTER_CONFIG_DIR = previous[0]
@@ -59,7 +64,7 @@ async function providerDouble({ rows, options = {} }) {
     return { text: "plain answer", toolCall: null,
       conversationId: "conv-final-hosts", cached: false }
   }
-  const hooks = await defineBrowserProvider("duckai")({}, options)
+  const hooks = await defineBrowserProvider("duckai")({}, { existingBrowser: false, ...options })
   const profile = newProfileId()
   const loader = await hooks.auth.loader(async () =>
     ({ type: "oauth", access: profile, refresh: "browser:duckai" }))
@@ -256,37 +261,39 @@ test("L4 claims persist in the shared config dir and reseed the shipped harness 
 })
 
 test("both-auth L4 proof surfaces on auth-blind listings; single-auth does not", async () => {
-  const now = Date.now()
-  const model = duckId("a")
-  const claimAt = (auth, level) => {
-    let claim = createClaim({ site: "duckai", model, auth }, { now })
-    for (let tier = 0; tier <= level; tier++)
-      claim = applyTierResult(claim,
-        { level: tier, status: "pass", evidence: { dispatchCount: 1 } }, { now })
-    return claim
-  }
-  const harnessWith = (claims) => new BrowserHarness({
-    connections: { duckai: newProfileId() }, modelTestClaims: claims,
-    runtimeFactory: () => ({
-      models: async () => new Map([duckRow("a")]),
-      dispose: async () => {}
+  await withConfigDir(async () => {
+    const now = Date.now()
+    const model = duckId("a")
+    const claimAt = (auth, level) => {
+      let claim = createClaim({ site: "duckai", model, auth }, { now })
+      for (let tier = 0; tier <= level; tier++)
+        claim = applyTierResult(claim,
+          { level: tier, status: "pass", evidence: { dispatchCount: 1 } }, { now })
+      return claim
+    }
+    const harnessWith = (claims) => new BrowserHarness({
+      connections: { duckai: newProfileId() }, modelTestClaims: claims,
+      runtimeFactory: () => ({
+        models: async () => new Map([duckRow("a")]),
+        dispose: async () => {}
+      })
     })
+    const single = harnessWith([claimAt("guest", 4)])
+    try {
+      const listed = await single.models({ site: "duckai" })
+      expect(listed.models[0].tested.level).toBe(-1)
+      expect(listed.models[0].tool_call).toBe(false)
+      const exact = await single.models({ site: "duckai", auth: "guest" })
+      expect(exact.models[0].tested.level).toBe(4)
+      expect(exact.models[0].tool_call).toBe(true)
+    } finally { await single.dispose() }
+    const both = harnessWith([claimAt("guest", 4), claimAt("signed-in", 4)])
+    try {
+      const listed = await both.models({ site: "duckai" })
+      expect(listed.models[0].tested.level).toBe(4)
+      expect(listed.models[0].tool_call).toBe(true)
+    } finally { await both.dispose() }
   })
-  const single = harnessWith([claimAt("guest", 4)])
-  try {
-    const listed = await single.models({ site: "duckai" })
-    expect(listed.models[0].tested.level).toBe(-1)
-    expect(listed.models[0].tool_call).toBe(false)
-    const exact = await single.models({ site: "duckai", auth: "guest" })
-    expect(exact.models[0].tested.level).toBe(4)
-    expect(exact.models[0].tool_call).toBe(true)
-  } finally { await single.dispose() }
-  const both = harnessWith([claimAt("guest", 4), claimAt("signed-in", 4)])
-  try {
-    const listed = await both.models({ site: "duckai" })
-    expect(listed.models[0].tested.level).toBe(4)
-    expect(listed.models[0].tool_call).toBe(true)
-  } finally { await both.dispose() }
 })
 
 test("OpenCode2 inventory re-projects at expiry: tools drop without a credential event", async () => {

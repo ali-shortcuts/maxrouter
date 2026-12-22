@@ -1,8 +1,7 @@
 import { BrowserRuntime } from "./runtime.mjs"
-import {
-  EXISTING_BROWSER_CHAT_SITES, ExistingBrowserRuntime
-} from "./existing-browser.mjs"
+import { ExistingBrowserRuntime } from "./existing-browser.mjs"
 import { optionsForSite } from "./config.mjs"
+import { existingBrowserEnabled } from "./options.mjs"
 import { rememberConnection } from "./harness.mjs"
 import { removeProfile } from "./profiles.mjs"
 import { safeFailure } from "./provider.mjs"
@@ -52,15 +51,20 @@ export async function runConnection(siteId, mode, {
   let existingBrowser = false
   try {
     if (!["browser", "google", "cookies"].includes(mode)) throw new Error("INVALID_BROWSER_AUTH_MODE")
-    // Explicit existingBrowser config wins on the CLI too: never
-    // launch the isolated browser or import cookies behind it.
+    // Existing-browser is the default on the CLI too (owner rule
+    // 2026-12-22): never launch a second Chrome window or import
+    // cookies behind it. An explicit --account is an explicit
+    // isolated-profile request, unless existingBrowser: true was
+    // set explicitly, which then refuses precisely. Unwired sites
+    // still open their tab via the runtime, then fail closed.
     const siteOptions = optionsForSite(siteId)
-    existingBrowser = siteOptions.existingBrowser === true
+    const hasAccount = account !== null && account !== undefined
+    existingBrowser = hasAccount
+      ? siteOptions.existingBrowser === true
+      : existingBrowserEnabled(siteOptions)
     if (existingBrowser) {
-      if (account !== null && account !== undefined)
-        throw new Error("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: existing-browser mode uses your already-open browser tab and its own session; per-account entries belong to the isolated-profile mode")
-      if (!EXISTING_BROWSER_CHAT_SITES.includes(siteId))
-        throw new Error("EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser model discovery and chat are wired only for Duck.ai, Gemma AI, Arena and DeepSeek Chat; this site fails closed and nothing was dispatched")
+      if (hasAccount)
+        throw new Error("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: existing-browser mode uses your already-open browser tab and its own session; per-account entries belong to the isolated-profile mode. Set existingBrowser to false for this site to connect an account profile")
       if (mode === "cookies")
         throw new Error("EXISTING_BROWSER_COOKIE_PASTE_NOT_USED: existing-browser mode never pastes or imports cookies; sign in manually in the website tab in your already-open browser instead")
       if (mode === "google")
@@ -87,7 +91,9 @@ export async function runConnection(siteId, mode, {
     // the CLI must use the same path names: Path 1, Path 2, Browser.
     log(`Path: ${mode === "google" ? "Path 1 — Continue with Google (manual)" : mode === "cookies" ? "Path 2 — Paste own-site cookies" : "Browser / guest"}${bound ? ` · account ${boundLabel}` : ""}`)
     log(flow.instructions)
-    log(flow.url ? `Open this short-lived local confirmation page: ${flow.url}` : "One MaxRouter window is open: website tab for verification/sign-in, MaxRouter Confirm tab in the same window to confirm.")
+    log(existingBrowser
+      ? "No Confirm tab: sign in manually in the website tab if asked; MaxRouter detects the signed-in tab in the background and lists the discovered models automatically."
+      : flow.url ? `Open this short-lived local confirmation page: ${flow.url}` : "One MaxRouter window is open: website tab for verification/sign-in, MaxRouter Confirm tab in the same window to confirm.")
     const result = await flow.callback()
     connectedProfile = result.access
     if (existingBrowser) {

@@ -225,7 +225,7 @@ describe("D8 existing-browser never advertises stored L4 tool_call", () => {
     })
     // Control: the same stored claim on the isolated surface (the
     // surface it was proven on) still advertises tool_call.
-    await withConfig({}, async () => {
+    await withConfig({ deepseek: { existingBrowser: false } }, async () => {
       const harness = new BrowserHarness({
         connections: { deepseek: randomUUID() },
         modelTestClaims: claims, runtimeFactory })
