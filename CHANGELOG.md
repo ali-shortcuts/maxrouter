@@ -19,8 +19,16 @@ All notable changes to this project are documented here, following
   `lastDiscoveryError`, and is no longer erased by another account's
   successful discovery. The same account's later failure still
   invalidates its own cache, and the legacy site-level read still
-  names the latest recorded failure.- CLI errors keep their precise guidance: `existing-browser ping`
-  before setup now prints the setup step instead of a generic line,
+  names the latest recorded failure.- CLI errors keep their precise guidance: `existing-browser ping`- Cookie paste follow-ups: a long lowercase/hex Infinall
+  `refresh_token` value pasted bare imports (short word-shaped tokens
+  still refuse), JSON object-map export-metadata keys (`version` and
+  friends) refuse precisely instead of importing as cookies, a
+  two-column tab-separated copy drops and counts an empty-value row
+  instead of voiding the paste, and curl `--header=Cookie:` /
+  `-H 'Cookie: ...'` fragments import. Own-site scope and
+  fail-closed rules are unchanged; no cookie value is logged or shown.
+
+- CLI errors keep their precise guidance: `existing-browser ping`  before setup now prints the setup step instead of a generic line,
   and setup/connect/inspect/forget/bugs/doctor failures surface the
   fixed local next step for their error code (browser.json, extension
   ID, browser choice, site ID, account binding). Raw browser/site

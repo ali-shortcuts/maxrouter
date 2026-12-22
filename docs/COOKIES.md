@@ -17,8 +17,10 @@ reachable only through that isolated opt-in, never in the default tab
 mode.
 
 Rule for every site: export **all cookies for the site's own domain**
-(JSON array, `{cookies:[...]}`, Netscape cookies.txt, a `Cookie:` /
-`Set-Cookie:` header, or a curl `-b` fragment). A website session often
+(JSON array, `{cookies:[...]}`, a JSON name-to-value object map with no
+export-metadata keys such as `version`/`exportedAt`, Netscape
+cookies.txt, a two-column name/value tab-separated copy, a `Cookie:` /
+`Set-Cookie:` header, or a curl `-b` / `--header=Cookie:` fragment). A website session often
 needs several cookies together; one `name=value` may import cleanly yet
 not sign you in. Cookie names are never guessed — the only reviewed
 name is Infinall's `refresh_token`. Google-domain cookies are always

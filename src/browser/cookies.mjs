@@ -195,6 +195,10 @@ function stripPasteWrapper(text) {
       else if (tokens[i] === "-H" || tokens[i] === "--header") {
         const header = /^cookie\s*:\s*(.*)$/i.exec(tokens[i + 1] ?? "")
         if (header) arg = header[1]
+      } else if (tokens[i].startsWith("--header=")) {
+        const header = /^cookie\s*:\s*(.*)$/i.exec(
+          tokens[i].slice("--header=".length))
+        if (header) arg = header[1]
       }
       if (arg !== null) {
         if (arg.startsWith("@"))
@@ -205,6 +209,24 @@ function stripPasteWrapper(text) {
     if (!cookieArgs.length)
       throw cookieError("COOKIE_IMPORT_INVALID", "curl-no-cookie")
     out = cookieArgs.join("; ")
+  }
+  // A curl header fragment copied alone: --header=Cookie: ...,
+  // --header 'Cookie: ...' or -H 'Cookie: ...'. Only a Cookie
+  // header names cookie text; any other header refuses precisely
+  // instead of minting a cookie out of the header line.
+  const headerArg = out.match(
+    /^(?:--header=|--header\s+|-H(?=\s|['"]|cookie\s*:)\s*)([\s\S]+)$/i)
+  if (headerArg) {
+    let arg = headerArg[1].trim()
+    if (arg.length >= 2 && ((arg.startsWith("'") && arg.endsWith("'"))
+      || (arg.startsWith('"') && arg.endsWith('"'))))
+      arg = arg.slice(1, -1).trim()
+    else if (/^['"]/.test(arg))
+      throw cookieError("COOKIE_IMPORT_INVALID", "unmatched-quote")
+    const cookieHeader = arg.match(/^cookie\s*:\s*([\s\S]+)$/i)
+    if (!cookieHeader)
+      throw cookieError("COOKIE_IMPORT_INVALID", "curl-no-cookie")
+    return { text: cookieHeader[1].trim(), kind: "cookie" }
   }
   const attached = out.match(/^(?:--cookie=|-b(?=\S)|--cookie\s+|-b\s+)([\s\S]+)$/)
   if (attached) out = attached[1].trim()
@@ -231,7 +253,7 @@ const unquoteValue = (value) =>
 // an empty value among valid rows is kept as an invalid row so
 // bulk validation drops and counts it instead of nulling the
 // whole paste into a generic failure.
-function parseDevToolsRows(text) {
+function parseDevToolsRows(text, host) {
   const rows = []
   const flag = (field) => field === undefined || field === "" ? undefined
     : /^(?:✓|✔|true|yes)$/i.test(field) ? true
@@ -243,6 +265,9 @@ function parseDevToolsRows(text) {
     const [name, value, domain, path, expires, , httpOnly, secure,
       sameSite] = fields
     if (/^name$/i.test(name) && /^value$/i.test(value)) continue
+    // A name carrying "=" is the plain name=value grammar with a
+    // tab in it, not a DevTools row; leave it to that parser.
+    if (name.includes("=")) return null
     const domainLike = domain !== undefined && domain !== ""
       && /^\.?[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(domain)
     // Third column, when present and non-empty, must look like a
@@ -252,13 +277,20 @@ function parseDevToolsRows(text) {
       // A domain-shaped row with a bad name/empty value is still a
       // DevTools row: keep it invalid for bulk drop+count (alone
       // it refuses coded) instead of discarding the whole paste.
-      if (!domainLike) return null
+      // Two-column copy with an empty value and no domain column:
+      // keep it invalid for bulk drop+count (alone it refuses
+      // bad-value) instead of voiding the whole paste.
+      if (!domainLike && !(!value && domain === undefined
+        && /^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$/.test(name))) return null
       rows.push({ name: name || "invalid", value: value || "",
-        domain })
+        domain: domain || host })
       continue
     }
     const row = { name, value: unquoteValue(value),
-      ...(domain ? { domain } : {}),
+      // Exactly two columns is the trimmed name/value copy: rows
+      // take the selected site host. A wider row with an empty
+      // domain column stays domain-less (missing-domain drop).
+      ...(domain ? { domain } : fields.length === 2 ? { domain: host } : {}),
       ...(path && path.startsWith("/") ? { path } : {}) }
     if (expires && !/^session$/i.test(expires)) {
       const ms = Date.parse(expires)
@@ -660,11 +692,18 @@ export function cookieMonitorCounts(rows) {
   }
   return counts
 }
-const OBJECT_MAP_METADATA = new Set(["exportedAt", "exported_at",
-  "exportDate", "createdAt", "created_at", "generatedAt",
-  "generated_at", "timestamp"])
+// Keys are compared case/underscore/hyphen-insensitively so
+// spelling variants of the same envelope field cannot slip past;
+// a real cookie with one of these names still imports via
+// name=value or the array form.
+const OBJECT_MAP_METADATA = new Set(["version", "format", "schema",
+  "schemaversion", "exportedat", "exportdate", "exportedby",
+  "exporter", "generator", "source", "site", "url", "origin",
+  "origins", "timestamp", "createdat", "generatedat", "updatedat",
+  "cookies"])
 function objectMapRows(data) {
-  if (Object.keys(data).some((key) => OBJECT_MAP_METADATA.has(key)))
+  if (Object.keys(data).some((key) => OBJECT_MAP_METADATA.has(
+    key.toLowerCase().replace(/[_-]/g, ""))))
     throw cookieError("COOKIE_IMPORT_INVALID",
       "json-object-map-metadata")
   return Object.entries(data).map(([name, value]) => ({ name, value }))
@@ -703,15 +742,21 @@ function parseSiteCookiesInner(text, site, now) {
     || /^[A-Za-z0-9._~+/\-]{12,}={1,2}$/.test(trimmed)
     || /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+={0,2}$/.test(trimmed)
     ? trimmed : null
-  if (bareValue && !/[\s;]/.test(bareValue)) {
+  if (bareValue && !/[\s;]/.test(bareValue) && !text.includes("\t")) {
     const primary = siteCookieMap(site)?.primaryCookieName
     // A bare token is a value only if it plausibly is one: a
     // cookie NAME copied alone (refresh_token itself, or any
     // short lowercase word) must never import as the session
     // value. Real refresh values are long opaque/JWT tokens.
+    // Word-shape refusal is capped: a long (>=32) lowercase-
+    // alphanumeric/hex opaque value is a plausible refresh value,
+    // not a name. A pure-digit token never is (require a letter).
     const plausibleBareValue = bareValue.length >= 8
       && bareValue !== primary
-      && !/^[a-z][a-z0-9_]*$/.test(bareValue)
+      && /[A-Za-z]/.test(bareValue)
+      && (!/^[a-z][a-z0-9_]*$/.test(bareValue)
+        || (bareValue.length >= 32
+          && /^(?=.*[a-z])[a-z0-9][a-z0-9_]{30,}[a-z0-9]$/.test(bareValue)))
     if (primary && plausibleBareValue) {
       rows = [{ name: primary, value: bareValue, domain: host,
         secure: true, httpOnly: true }]
@@ -721,10 +766,20 @@ function parseSiteCookiesInner(text, site, now) {
   }
   // DevTools Application > Cookies tab-separated row copy.
   if (!headerKind && trimmed.includes("\t") && !looksLikeNetscape(trimmed)) {
-    const devToolsRows = parseDevToolsRows(trimmed)
+    const devToolsRows = parseDevToolsRows(trimmed, host)
     if (devToolsRows)
       return validateCookieRows(devToolsRows, site, host, now,
         { bulk: devToolsRows.length > 1 })
+  }
+  // Preserve a trailing tab (a lone empty-value row) that the
+  // wrapper trim would otherwise erase into a bare name.
+  const tsvText = text.replace(/^[ \r\n]+|[ \r\n]+$/g, "")
+  if (!headerKind && tsvText.includes("\t") && !/^[[{'"]/.test(tsvText)
+    && !looksLikeNetscape(tsvText)) {
+    const twoColumnRows = parseDevToolsRows(tsvText, host)
+    if (twoColumnRows)
+      return validateCookieRows(twoColumnRows, site, host, now,
+        { bulk: twoColumnRows.length > 1 })
   }
   const unwrapped = trimmed
   if (looksLikeNetscape(unwrapped)) {
