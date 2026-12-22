@@ -12,6 +12,9 @@ import {
   parseExistingBrowserSetupArgs, setupExistingBrowser
 } from "../src/browser/existing-browser-setup.mjs"
 import { cliErrorCode, formatCliError } from "../src/browser/cli-errors.mjs"
+import {
+  existingBrowserResultGuidance, existingBrowserFailureGuidance
+} from "../src/browser/existing-browser-guidance.mjs"
 
 const [command, siteId, ...rest] = process.argv.slice(2)
 const help = `MaxRouter — browser-only plugin (eight sites)
@@ -25,8 +28,7 @@ Commands:
   accounts list|add|rename|enable|disable|set-active|remove ...  (up to five accounts per site; see below)
   inspect <site-id>  (local graphical desktop and interactive terminal)
   existing-browser setup [--extension-id <id>] [--browser chrome|edge]
-  existing-browser ping|open <site-id>|state <site-id>  (tab in already-open Chrome/Edge via extension)
-  forget <site-id> <profile-uuid> --confirm
+  existing-browser ping|open <site-id>|state <site-id>  (tab in already-open Chrome/Edge via extension; plain Persian/English next step printed after the JSON)  forget <site-id> <profile-uuid> --confirm
   forget <site-id> --mapping-profile --confirm  (delete the preserved mapping profile reused by Connect while the chat map is missing)
 
 ${ACCOUNTS_CLI_USAGE}
@@ -119,16 +121,16 @@ if (bugsValid) {
       const setupRecord = existingBrowserCliBugRecord("setup",
         { result: { ok: true }, durationMs: Date.now() - setupStarted })
       await appendBugRecord(setupRecord.siteId, setupRecord.record).catch(() => {})
-      console.log(`Extension ID (pinned): ${result.extensionId}\nInstalled native host manifest: ${result.installedManifest ?? result.manifestPath}\n${result.nextStep}`)
-    } catch (error) {
+      console.log(`Extension ID (pinned): ${result.extensionId}\nInstalled native host manifest for ${result.browser === "edge" ? "Microsoft Edge" : "Google Chrome"}: ${result.installedManifest ?? result.manifestPath}\n${result.nextStep}`)    } catch (error) {
       const code = cliErrorCode(error, "EXISTING_BROWSER_FAILED")
       const setupRecord = existingBrowserCliBugRecord("setup",
         { errorCode: code, durationMs: Date.now() - setupStarted })
       await appendBugRecord(setupRecord.siteId, setupRecord.record).catch(() => {})
+      const failureGuidance = existingBrowserFailureGuidance(code)
       console.error(`${formatCliError(error, {
         fallbackCode: "EXISTING_BROWSER_FAILED",
         generic: "existing-browser setup did not finish."
-      })} No token or credential is shown.`)
+      })} No token or credential is shown.${failureGuidance ? `\n${failureGuidance}` : ""}`)
       process.exitCode = 1
     }
   }
@@ -144,6 +146,7 @@ if (bugsValid) {
       { siteId: rest[0] || null, result, durationMs: Date.now() - started })
     await appendBugRecord(cliRecord.siteId, cliRecord.record).catch(() => {})
     console.log(JSON.stringify(result, null, 2))
+    console.log(existingBrowserResultGuidance(siteId, result))
     process.exitCode = result.ok ? 0 : 1
   } catch (error) {
     const code = cliErrorCode(error, "EXISTING_BROWSER_STATE_UNKNOWN")
@@ -151,10 +154,11 @@ if (bugsValid) {
       { siteId: rest[0] || null, errorCode: code,
         durationMs: Date.now() - started })
     await appendBugRecord(cliRecord.siteId, cliRecord.record).catch(() => {})
+    const failureGuidance = existingBrowserFailureGuidance(code)
     console.error(`${formatCliError(error, {
       fallbackCode: "EXISTING_BROWSER_STATE_UNKNOWN",
       generic: "existing-browser command did not finish; check Chrome/Edge and the MaxRouter extension."
-    })} No token or credential is shown.`); process.exitCode = 1 }
+    })} No token or credential is shown.${failureGuidance ? `\n${failureGuidance}` : ""}`); process.exitCode = 1 }
 } else if (command === "accounts") {
   process.exitCode = await runAccountsCli([siteId, ...rest].filter((arg) => arg !== undefined))
 } else if (command === "connect" && siteId && connectionArgs(rest) !== null) {
