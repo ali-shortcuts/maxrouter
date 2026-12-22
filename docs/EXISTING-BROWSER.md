@@ -1,8 +1,16 @@
 # Existing-browser mode
 
-Owner requirement (2026-12-21): when Chrome/Edge is already open, MaxRouter
-must open the site as a tab in that same browser, not start a second browser
-window/profile. Arena human verification is completed manually in that tab.
+Owner requirement (2026-12-21, made the default 2026-12-22): when
+Chrome/Edge is already open, MaxRouter must open the site as a tab in
+that same browser, not start a second browser window/profile, and
+there is no MaxRouter Confirm tab. This is the normal/default Connect
+path for all eight sites: you sign in manually in the site tab
+(including Continue with Google and human verification), then
+MaxRouter detects the signed-in tab in the background, discovers the
+models and lists them in Magpie automatically. Only explicit
+`"existingBrowser": false` for a site (or an account-slot entry) opts
+into the isolated profile, with its second Chrome window, Confirm tab
+and cookie paste.
 
 ## Route evaluation
 
@@ -11,7 +19,7 @@ window/profile. Arena human verification is completed manually in that tab.
 | Extension + Native Messaging | Yes. The extension runs in the user's Chrome/Edge and creates/focuses a tab there. | Narrow extension APIs; host permissions can be limited to the eight sites. | **Chosen.** |
 | CDP attach | No for a normally opened default profile. Chrome 136+ ignores remote-debugging switches for the default data directory; they require a non-standard `--user-data-dir`, which is another profile/browser. Chrome 144+ has an opt-in inspect-page remote-debugging flow, but it is version-specific, permission-prompted, and exposes broad DevTools control. | Very broad. | Rejected for this mode. |
 | Launch default profile with a URL | Usually opens a tab in the running browser. | None: MaxRouter cannot reliably find the tab, read state, discover models, or dispatch/observe a turn. | Rejected except as a manual fallback. |
-| Isolated Playwright profile (current default) | No; this is the second Chrome icon the owner rejected. | Full reviewed runtime. | Keep only as the explicit isolated mode. |
+| Isolated Playwright profile (explicit opt-in only) | No; this is the second Chrome icon the owner rejected as the default. | Full reviewed runtime. | Only on explicit `existingBrowser: false` or an account-slot entry. |
 
 References: Chrome Native Messaging documentation
 <https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging>
@@ -70,45 +78,56 @@ Live model discovery/chat through the extension is still fixture-only:
 do not claim any site works live through existing-browser mode until it
 is proven in Magpie against the owner's already-open signed-in browser
 on Windows. Human verification and
-sign-in remain manual in the tab. Enable per site in `browser.json` (exact Windows path and JSON in the
-Install section below), restart Magpie, then Connect website.
-The second connect entry is the same flow with no cookie paste. The
-same config is honored by Magpie/OpenCode, the MCP/local harness and
-the DeepSeek Harness adapter, and by `maxrouter connect <site>`:
-none of them silently substitutes the isolated profile, a cookie
-paste, or a per-account entry (accounts fail closed in this mode;
-remove `existingBrowser` to use account profiles). Existing-browser
+sign-in remain manual in the tab. No per-site config is needed: this is the default for every site
+after the one-time extension setup below. Restart Magpie, then
+Connect website; sign in manually in the tab if asked, and the
+models are discovered in the background and listed automatically —
+no Confirm tab to click. The second connect entry is the same flow
+with no cookie paste. The same default is honored by
+Magpie/OpenCode, the MCP/local harness and the DeepSeek Harness
+adapter, and by `maxrouter connect <site>`: none of them silently
+substitutes the isolated profile or a cookie paste, and if the
+extension bridge is unreachable they fail precisely with setup
+guidance instead of opening a second Chrome window. Per-account
+entries remain explicit isolated profiles (set
+`"existingBrowser": false` for a site to use them for its main
+entry too). All eight sites open as a tab in the same browser;
+G4F/AskAI/T3/Infinall then fail closed with zero models until a
+reviewed driver exists for them. Existing-browser
 chat returns answer text only: host tools and routing metadata are
 refused precisely instead of being dropped, and one tab holds one
 conversation at a time (close it before starting another).
 
 ## Install
 
-### Windows: exact steps after `magpie plugin add github:ali-shortcuts/maxrouter`
+Chrome/Edge cannot silently install an extension, so this one-time
+setup is manual. It works from a plain git clone — no release
+tarball is required. The published v0.4 release tarball
+(`maxrouter-0.4.tgz`, 2026-12-22) can be used the same way, with
+its `package\extension` folder in place of the clone's `extension`
+folder; note the tarball carries v0.4 behaviour, while the default
+tab mode in this document is v0.5. Keep the folder permanently and
+do not move it: the extension ID is derived from its path (no
+manifest key), so moving it silently changes the ID and kills the
+bridge — re-run setup and the `.reg` step after any move.
 
-Magpie does not document a stable on-disk plugin directory, so do not hunt
-for its internal copy. Use the version-matched release tarball instead; it
-contains the same `extension/`, setup script and CLI, and the native host
-will point into this folder, so keep it permanently (if you move or delete
-it, re-run setup and the `.reg` step below).
+### Windows: exact steps
 
-1. Download `maxrouter-0.4.tgz` from the v0.4 GitHub release, then in
-   PowerShell extract it (Windows 10/11 ships `tar.exe`):
+1. In PowerShell, clone the repo and install the CLI dependencies
+   (the setup script and native host are dependency-free; the CLI
+   verify step imports `playwright-core`):
 
    ```powershell
-   New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.4" | Out-Null
-   tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.4.tgz" -C "$env:USERPROFILE\maxrouter-0.4"
-   npm install --prefix "$env:USERPROFILE\maxrouter-0.4\package" --omit=dev --ignore-scripts --no-audit --no-fund
+   git clone https://github.com/ali-shortcuts/maxrouter.git "$env:USERPROFILE\maxrouter"
+   npm install --prefix "$env:USERPROFILE\maxrouter" --omit=dev --ignore-scripts --no-audit --no-fund
    ```
 
-   The `npm install` line is required: an extracted tarball has no
-   `node_modules`, and the CLI verify step below imports
-   `playwright-core`, so without it `existing-browser ping` crashes
-   with `ERR_MODULE_NOT_FOUND`. (The setup script and native host are
-   dependency-free; only the CLI needs the installed dependencies.)
-
    The extension folder is now exactly
-   `%USERPROFILE%\maxrouter-0.4\package\extension`.
+   `%USERPROFILE%\maxrouter\extension`. From the extracted v0.4
+   release tarball instead, install its CLI dependencies the same
+   way before verifying:
+   `npm install --prefix "$env:USERPROFILE\maxrouter-0.4\package" --omit=dev --ignore-scripts --no-audit --no-fund`
+   and load `%USERPROFILE%\maxrouter-0.4\package\extension`.
 2. In the Chrome/Edge you already keep open, open `chrome://extensions`
    (Edge: `edge://extensions`), turn on **Developer mode**, choose
    **Load unpacked**, and select that `extension` folder. Copy the
@@ -117,7 +136,7 @@ it, re-run setup and the `.reg` step below).
    `--browser chrome` for Chrome):
 
    ```powershell
-   node "$env:USERPROFILE\maxrouter-0.4\package\scripts\setup-existing-browser.mjs" --extension-id <paste-the-ID> --browser edge
+   node "$env:USERPROFILE\maxrouter\scripts\setup-existing-browser.mjs" --extension-id <paste-the-ID> --browser edge
    ```
 
 4. Double-click `%USERPROFILE%\.config\maxrouter\maxrouter-existing-browser.reg`
@@ -131,36 +150,31 @@ it, re-run setup and the `.reg` step below).
 6. Verify from PowerShell (full paths again):
 
    ```powershell
-   node "$env:USERPROFILE\maxrouter-0.4\package\bin\maxrouter.mjs" existing-browser ping
-   node "$env:USERPROFILE\maxrouter-0.4\package\bin\maxrouter.mjs" existing-browser open arena
-   node "$env:USERPROFILE\maxrouter-0.4\package\bin\maxrouter.mjs" existing-browser state arena
+   node "$env:USERPROFILE\maxrouter\bin\maxrouter.mjs" existing-browser ping
+   node "$env:USERPROFILE\maxrouter\bin\maxrouter.mjs" doctor
    ```
 
-   Arena must appear as a tab in that same browser. If it shows
-   `state: "challenge"`, complete **Verify you are human** yourself in
+   Doctor's `existing-browser-bridge` check must say the bridge is
+   reachable; if it does not, it names the one-time step still
+   missing. Optionally open a site tab directly:
+   `node "$env:USERPROFILE\maxrouter\bin\maxrouter.mjs" existing-browser open deepseek`
+   — it must appear as a tab in that same browser. If it shows
+   `state: "challenge"`, complete the website check yourself in
    that tab; MaxRouter will not click it.
-7. Enable the mode per site in `%USERPROFILE%\.config\maxrouter\browser.json`
-   (create the file/folder if missing; merge into any existing `sites`
-   object instead of replacing your other settings). Chat is wired only
-   for `duckai`, `gemma`, `arena` and `deepseek`:
-
-   ```json
-   {
-     "sites": {
-       "arena": { "existingBrowser": true },
-       "deepseek": { "existingBrowser": true }
-     }
-   }
-   ```
-
-8. Restart **Magpie only** (not the browser), then Connect website for
-   that site. Sign in manually in the tab if asked; no cookie paste is
-   used in this mode.
+7. Restart **Magpie only** (not the browser), then Connect website
+   for any site. No `browser.json` edit is needed — existing-browser
+   is the default. The site opens as a tab in your already-open
+   browser; sign in manually there if asked (including Continue
+   with Google), and MaxRouter detects the signed-in tab in the
+   background and lists the discovered models in Magpie
+   automatically. There is no Confirm tab and no cookie paste.
+   To explicitly use the isolated profile for one site instead
+   (second Chrome window, Confirm tab, cookie paste), set
+   `"existingBrowser": false` for that site in
+   `%USERPROFILE%\.config\maxrouter\browser.json`.
 
 On macOS/Linux, load this package's `extension/` folder the same way,
-then from the package root first install the CLI's dependencies (an
-extracted tarball has no `node_modules`, so `existing-browser ping`
-would crash with `ERR_MODULE_NOT_FOUND`):
+then from the package root first install the CLI's dependencies:
 `npm install --omit=dev --ignore-scripts --no-audit --no-fund`, then run
 `node scripts/setup-existing-browser.mjs --extension-id <id>
 --browser chrome|edge`; setup installs the
@@ -194,5 +208,5 @@ file is owner-only and setup never writes through a symlink.
   and a divergent history fails closed instead of mixing into the
   tab thread. Tool-role/tool-call history is refused in this mode.
 - Existing-browser mode uses the user's signed-in browser session in place.
-  Nothing is copied out of it. This is an explicit owner-selected mode and
-  does not replace the isolated-profile mode's account separation.
+  Nothing is copied out of it. This is the default owner-selected mode; the isolated-profile
+  mode remains the explicit opt-in for account separation.

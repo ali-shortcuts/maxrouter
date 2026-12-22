@@ -1,6 +1,7 @@
 import { defineBrowserProvider, testedFlagsOf, capToolClaimFlags, hostModelCapabilities } from "./src/browser/provider.mjs"
 import { SITES, siteById, selectorMap, requireSiteChatMapping } from "./src/browser/sites.mjs"
 import { optionsForSite } from "./src/browser/config.mjs"
+import { existingBrowserEnabled } from "./src/browser/options.mjs"
 import { buildInfo, banner } from "./src/core/version.mjs"
 import {
   classifyModelId, createModelIdentity, matchesLegacyModelId,
@@ -335,7 +336,7 @@ const sitePlugin = (siteId, binding = null) => {
     const { existingBrowserSender: _sender, ...siteOptions } = options ?? {}
     const resolvedSiteOptions = optionsForSite(siteId, siteOptions)
     const configuredSelectors = resolvedSiteOptions.selectors
-    const existingBrowser = resolvedSiteOptions.existingBrowser === true
+    const existingBrowser = !binding && existingBrowserEnabled(resolvedSiteOptions)
     // Arena candidate structural driver is the production default
     // with no custom selector map: listing/refresh must reach the
     // runtime's validated discovery (signed-out still fails precise
@@ -460,8 +461,8 @@ export function legacySitePlugin(siteId) {
     let existingBrowser = false
     try {
       const { existingBrowserSender: _sender, ...siteOptions } = rest
-      existingBrowser = optionsForSite(siteId, siteOptions)
-        .existingBrowser === true
+      existingBrowser = existingBrowserEnabled(
+        optionsForSite(siteId, siteOptions))
     } catch { /* invalid options/config: the inner plugin refuses precisely */ }
     if (!existingBrowser) {
       let registry

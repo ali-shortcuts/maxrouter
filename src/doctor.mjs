@@ -4,13 +4,13 @@ import { SITES, selectorMap, mappingReport } from "./browser/sites.mjs"
 import { readBrowserConfig, configTrustReport, executablePathIssues } from "./browser/config.mjs"
 import { profileRoot } from "./browser/profiles.mjs"
 import { validateOptions } from "./browser/runtime.mjs"
-import { effectiveBrowser } from "./browser/options.mjs"
+import { effectiveBrowser, existingBrowserEnabled } from "./browser/options.mjs"
 import { browserCandidates, executableFile } from "./browser/browser-executable.mjs"
 import { buildInfo } from "./core/version.mjs"
 import { MODEL_TEST_TIERS, activeToolOptIn, toolOptInGuidance } from "./browser/model-tests.mjs"
 import { testedFlagsOf } from "./browser/provider.mjs"
 import { bugMonitorSummary, siteBugMonitorSummary } from "./browser/bug-monitor.mjs"
-import { EXISTING_BROWSER_CHAT_SITES } from "./browser/existing-browser.mjs"
+import { EXISTING_BROWSER_CHAT_SITES, sendExistingBrowserCommand } from "./browser/existing-browser.mjs"
 
 // Security warnings are checks with ok:true and warning:true: they
 // never fail the report by themselves, but they are always shown.
@@ -230,9 +230,9 @@ export function modelReadiness({
           : `no reviewed chat map for ${siteId} (missing: ${missing.join(", ") || "chat selectors"}); chat and model discovery fail closed` }
     nextAction = existingUnsupported
       ? { id: "remove-existing-browser-or-complete-map",
-          summary: `Remove existingBrowser for ${siteId} in browser.json to use the isolated browser, or complete a reviewed selector map first; existing-browser discovery/chat fail closed until that wiring exists`,
+          summary: `Set existingBrowser to false for ${siteId} in browser.json to explicitly use the isolated browser (a second Chrome window), or complete a reviewed selector map first; existing-browser discovery/chat fail closed until that wiring exists`,
           command: "maxrouter doctor --json",
-          steps: [`Remove the existingBrowser option for ${siteId} in browser.json (or keep it and accept fail-closed on that surface)`,
+          steps: [`Set existingBrowser to false for ${siteId} in browser.json (or keep the default tab mode and accept fail-closed on that surface)`,
             "Run: maxrouter doctor --json",
             `Only continue when ${siteId}'s map state is ready`] }
       : { id: "complete-reviewed-map",
@@ -532,9 +532,11 @@ function errorCode(error, fallback) {
 // not-ready with the named error. Site defaults are never
 // substituted, so a broken override on a mapped site (Duck/Gemma)
 // cannot inherit the default map's chatReady/pickerReady.
-function unusableMapping(site, code) {
+function unusableMapping(site, code, existingBrowser = false) {
   return { ...mappingReport(site, site.selectors),
-    chatReady: false, pickerReady: false, missing: [code], error: code }
+    chatReady: false, pickerReady: false, missing: [code], error: code,
+    existingBrowser,
+    ...(existingBrowser ? { authModes: ["existing-browser"] } : {}) }
 }
 // ---- Browser presence (unconfigured installs) ---------------------------
 // A site with neither channel nor executablePath launches Google
@@ -646,7 +648,8 @@ async function bugMonitorReport() {
   }
 }
 export async function runDoctor({
-  browserProbe = null, platform = process.platform,
+  browserProbe = null, existingBrowserProbe = null,
+  platform = process.platform,
   uid = typeof process.getuid === "function" ? process.getuid() : null
 } = {}) {
   const checks = []
@@ -723,7 +726,7 @@ export async function runDoctor({
       executablePermissionSiteIds.push(site.id)
     // Unconfigured = valid options with no browser choice at all;
     // an invalid channel/executablePath already fails by name above.
-    const existingBrowser = optionsValid && options.existingBrowser === true
+    const existingBrowser = optionsValid && existingBrowserEnabled(options)
     if (optionsValid && !existingBrowser && !hasExecutable && !options.channel)
       unconfiguredSiteIds.push(site.id)
     // Explicit channel (no executablePath overriding it): presence of
@@ -737,8 +740,17 @@ export async function runDoctor({
       // Existing-browser mode needs no isolated selector map, channel
       // or executable: the reviewed extension driver is the map for
       // the four chat sites, and the other four fail closed.
-      const report = mappingReport(site, selectorMap(site, options.selectors))
-      mapping = EXISTING_BROWSER_CHAT_SITES.includes(site.id)
+      let report
+      try {
+        report = mappingReport(site, selectorMap(site, options.selectors))
+      } catch (error) {
+        // A stale/broken selector map must be diagnosed by name in
+        // the report, never crash doctor on the default path.
+        mapping = unusableMapping(site,
+          errorCode(error, "INVALID_SELECTORS"), true)
+        report = null
+      }
+      if (report) mapping = EXISTING_BROWSER_CHAT_SITES.includes(site.id)
         ? { ...report, chatReady: true, pickerReady: true, missing: [],
             error: null, existingBrowser: true,
             authModes: ["existing-browser"] }
@@ -749,8 +761,8 @@ export async function runDoctor({
       checks.push({ id: `${site.id}-existing-browser`, ok: true,
         warning: true,
         detail: EXISTING_BROWSER_CHAT_SITES.includes(site.id)
-          ? `${site.id} uses existing-browser mode: a tab in your already-open Chrome/Edge via the MaxRouter extension, no isolated profile and no cookie paste. Run maxrouter existing-browser setup once, keep the browser open, and verify with maxrouter existing-browser ping. Live proof in your signed-in browser is still required; doctor cannot prove it offline.`
-          : `${site.id} has existingBrowser set but existing-browser chat is wired only for Duck.ai, Gemma AI, Arena and DeepSeek Chat; this site fails closed. Remove existingBrowser for ${site.id} to use the isolated browser.` })
+          ? `${site.id} uses the default existing-browser mode: a tab in your already-open Chrome/Edge via the MaxRouter extension, no second Chrome window, no isolated profile, no cookie paste and no Confirm tab; after manual sign-in, models are discovered in the background and listed automatically. Live proof in your signed-in browser is still required; doctor cannot prove it offline.`
+          : `${site.id} opens as a tab in your already-open browser by default, but existing-browser chat is wired only for Duck.ai, Gemma AI, Arena and DeepSeek Chat; discovery/chat fail closed with zero models. Set existingBrowser to false for ${site.id} only to explicitly use the isolated browser.` })
     }
     else try {
       const report = mappingReport(site, selectorMap(site, options.selectors))
@@ -762,7 +774,7 @@ export async function runDoctor({
       const error = report.chatReady || candidateArena ? null
         : report.missing.length === 1 && /^[A-Z][A-Z0-9_]+$/.test(report.missing[0])
           ? report.missing[0] : "BROWSER_MAPPING_REQUIRED"
-      mapping = { ...report, error }
+      mapping = { ...report, error, existingBrowser: false }
     } catch (error) { mapping = unusableMapping(site, errorCode(error, "INVALID_SELECTORS")) }
     // mappingReady is exactly mapping.chatReady: one source of truth.
     const mappingReady = mapping.chatReady
@@ -818,7 +830,7 @@ export async function runDoctor({
     else if (mapping.error === "BROWSER_MAPPING_REQUIRED")
       failures.push(`BROWSER_MAPPING_REQUIRED: configure ${mapping.missing.join(", ")}; follow docs/BROWSER-MAPPING.md`)
     else if (mapping.error === "EXISTING_BROWSER_SITE_UNSUPPORTED")
-      failures.push(`EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser mode is not wired for ${site.id} (no reviewed chat map on that surface), so discovery/chat fail closed there; remove existingBrowser for ${site.id} in browser.json to use the isolated browser, or complete a reviewed selector map first (docs/BROWSER-MAPPING.md).`)
+      failures.push(`EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser mode is not wired for ${site.id} (no reviewed chat map on that surface), so discovery/chat fail closed there; set existingBrowser to false for ${site.id} in browser.json to explicitly use the isolated browser, or complete a reviewed selector map first (docs/BROWSER-MAPPING.md).`)
     else if (mapping.error)
       failures.push(`${mapping.error}: custom selectors are invalid; fix browser.json locally. Site defaults are not substituted.`)
     if (optionsValid && !mapping.pickerReady
@@ -852,7 +864,39 @@ export async function runDoctor({
   }
   checks.push(...securityWarnings({ platform, uid, profileDirMode, executableSiteIds, selectorSiteIds,
     executablePermissionSiteIds, configSources: trust.sources }))
+  // Default-path bridge reachability, said plainly: Connect opens a
+  // tab in the already-open browser only when the extension bridge
+  // answers; otherwise it fails with setup guidance and never
+  // launches a second Chrome window. The probe is the same
+  // token-authenticated ping the CLI uses (no site tab is opened).
+  // A missing bridge is a setup-required failure only when at
+  // least one site uses the default existing-browser path.
+  const existingSiteIds = sites.filter((site) => site.existingBrowser)
+    .map((site) => site.id)
+  let existingBrowserBridge = { reachable: null, code: null,
+    siteIds: existingSiteIds }
+  if (existingSiteIds.length) {
+    try {
+      const probe = typeof existingBrowserProbe === "function"
+        ? existingBrowserProbe
+        : () => sendExistingBrowserCommand(
+          { type: "ping", requestId: "doctor-ping-1" },
+          { timeoutMs: 3_000 })
+      await probe()
+      existingBrowserBridge = { reachable: true, code: null,
+        siteIds: existingSiteIds }
+      checks.push({ id: "existing-browser-bridge", ok: true,
+        detail: `Extension bridge reachable: Connect opens ${existingSiteIds.join(", ")} as a tab in your already-open Chrome/Edge; sign in manually there (including Continue with Google) and models are discovered in the background and listed automatically, with no Confirm tab and no second Chrome window.` })
+    } catch (error) {
+      const code = errorCode(error, "EXISTING_BROWSER_NOT_CONNECTED")
+      existingBrowserBridge = { reachable: false, code,
+        siteIds: existingSiteIds }
+      checks.push({ id: "existing-browser-bridge", ok: false,
+        detail: `${code}: extension bridge not reachable, so Connect for ${existingSiteIds.join(", ")} will fail precisely instead of opening a second Chrome window. One-time setup still missing: load the MaxRouter extension folder unpacked in your already-open Chrome/Edge (chrome://extensions, Developer mode, Load unpacked), run the existing-browser setup with its ID, confirm the registry file once (Windows), restart the browser once, keep it open, then re-run doctor. Exact steps: docs/EXISTING-BROWSER.md.` })
+    }
+  }
   return { ok: checks.every((check) => check.ok), version: buildInfo().version, transport: "browser-ui-only", sites, checks,
+    existingBrowserBridge,
     bugMonitor: bugSummary }
 }
 export function formatReport(report) {

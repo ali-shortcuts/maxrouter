@@ -219,7 +219,9 @@ test("duckai cookie entry accepts own-site JSON now that the live map is complet
     expect((await send(JSON.stringify([{ name: "session", value: "fixture", domain: "accounts.google.com" }]))).status).toBe(409)
     expect(seen.opened).toBe(0)
     const value = JSON.stringify([{ name: "session", value: "fixture-only", domain: "duck.ai" }])
-    expect((await send(value)).status).toBe(200)
+    // Import auto-validates; the mock page is not ready, so the
+    // precise failure returns with the import retained.
+    expect((await send(value)).status).toBe(409)
     expect(seen.opened).toBe(1)
     expect(added).toHaveLength(1)
     expect(seen.navigations).toEqual(["https://duck.ai/"])
@@ -250,20 +252,17 @@ for (const id of ["arena", "infinall"]) {
       } else expect(html).toContain("Cookie entry is step 1")
       expect(seen.opened).toBe(0)
       const send = (cookies) => fetch(`${flow.url}/cookies`, { method: "POST", headers: { origin: new URL(flow.url).origin }, body: new URLSearchParams({ cookies }) })
-      expect((await send("private-not-parsed")).status).toBe(409)
-      expect(await (await send("private-not-parsed")).text()).not.toContain("private-not-parsed")
+      expect((await send("{private-not-parsed")).status).toBe(409)
+      expect(await (await send("{private-not-parsed")).text()).not.toContain("private-not-parsed")
       expect(seen.opened).toBe(0)
       const domain = id === "arena" ? "arena.ai" : "app.infinall.ai"
       const value = JSON.stringify([{ name: "session", value: "fixture-only", domain, path: "/", secure: true, httpOnly: true, sameSite: "lax" }])
-      expect((await send(value)).status).toBe(200)
+      const catalogueKeysBefore = [...runtime.catalogues.keys()]
+      const observed = await send(value)
+      expect(observed.status).toBe(409)
       expect(seen.opened).toBe(1)
       expect(seen.added).toHaveLength(1)
       expect(seen.navigations).toEqual([siteById(id).url])
-      expect((await send(value)).status).toBe(409)
-      expect(seen.added).toHaveLength(1)
-      const catalogueKeysBefore = [...runtime.catalogues.keys()]
-      const observed = await fetch(flow.url, { method: "POST", headers: { origin: new URL(flow.url).origin } })
-      expect(observed.status).toBe(409)
       const text = await observed.text()
       if (id === "arena") {
         // Mock page cannot validate candidate locators: fail closed,
@@ -299,7 +298,7 @@ test("cookie text validates own-site JSON before launch, applies once then navig
     expect((await send(JSON.stringify([{ name: "session", value: "fixture", domain: "accounts.google.com" }]))).status).toBe(409)
     expect(seen.opened).toBe(0)
     const value = JSON.stringify([{ name: "session", value: "fixture-only", domain: "gemmaai.online" }])
-    expect((await send(value)).status).toBe(200)
+    expect((await send(value)).status).toBe(409)
     expect(seen.opened).toBe(1)
     expect(added).toHaveLength(1)
     expect(seen.navigations).toEqual(["https://gemmaai.online/chat"])

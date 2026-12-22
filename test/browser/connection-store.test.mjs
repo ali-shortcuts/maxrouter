@@ -91,6 +91,14 @@ test("two concurrent registry saves merge under the lock or reject without a los
 
 test("actual CLI registry integration preserves a committed profile on lock-close failure without leaking errors", async () => {
   await withFile(async (file) => {
+    // Manual-Google isolated-profile connect is the subject;
+    // existing-browser is the default, so gemma opts in explicitly.
+    const configDir = join(file, "..")
+    await fs.writeFile(join(configDir, "browser.json"), JSON.stringify({
+      sites: { gemma: { existingBrowser: false } } }))
+    const previousConfigDir = process.env.MAXROUTER_CONFIG_DIR
+    process.env.MAXROUTER_CONFIG_DIR = configDir
+    try {
     const removed = [], errors = [], calls = []
     const result = await runConnection("gemma", "google", {
       runtimeFactory: () => ({
@@ -110,6 +118,10 @@ test("actual CLI registry integration preserves a committed profile on lock-clos
     expect(errors[0]).toContain("Connection reference was saved")
     expect(errors[0]).not.toContain("private-descriptor-detail")
     expect(errors[0]).not.toContain(file)
+    } finally {
+      if (previousConfigDir === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+      else process.env.MAXROUTER_CONFIG_DIR = previousConfigDir
+    }
   })
 })
 

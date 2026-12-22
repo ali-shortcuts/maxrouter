@@ -150,7 +150,7 @@ test("harness/MCP models propagate verified Arena identity and cap ineligible cl
   const root = await mkdtemp(join(process.cwd(), ".arena-hosts-"))
   process.env.MAXROUTER_CONFIG_DIR = root
   delete process.env.MULTIVERSE_CONFIG_DIR
-  await writeFile(join(root, "browser.json"), JSON.stringify({ sites: { arena: {
+  await writeFile(join(root, "browser.json"), JSON.stringify({ sites: { arena: { existingBrowser: false,
     catalogueScope: { mode: "Chat", modality: "Code" },
     selectors: { composer: "textarea", send: "#send", newChat: "#new",
       assistant: ".answer", busy: "#busy", modelTrigger: "#picker",

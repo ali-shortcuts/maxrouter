@@ -63,7 +63,7 @@ test("bug event schema is exact, timed, identified and deeply redacted", () => {
   expect(event).toMatchObject({
     schemaVersion: 1,
     timestamp: "2026-12-20T12:00:00.000Z",
-    version: "0.4",
+    version: "0.5",
     site: "arena",
     operation: "arena-section",
     stage: "section-switch",
@@ -110,7 +110,7 @@ test("redaction fuzz: arbitrary secret-shaped strings never survive allowlisted 
     })
     const text = JSON.stringify(event)
     for (const fragment of fragments) expect(text).not.toContain(fragment)
-    expect(event.version).toBe("0.4")
+    expect(event.version).toBe("0.5")
     expect(event.site).toBe("unknown")
   }
 })
@@ -143,14 +143,14 @@ test("JSONL append is bounded, concurrent-safe, private and summary/export agree
     expect(lines.length).toBeGreaterThan(BUG_MONITOR_MAX_ENTRIES - 100)
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(BUG_MONITOR_MAX_BYTES)
     expect(text).not.toContain(SECRET)
-    expect(lines.every((line) => JSON.parse(line).version === "0.4")).toBe(true)
+    expect(lines.every((line) => JSON.parse(line).version === "0.5")).toBe(true)
     if (process.platform !== "win32") {
       expect((await stat(paths.events)).mode & 0o777).toBe(0o600)
       expect((await stat(join(root, "diagnostics"))).mode & 0o777).toBe(0o700)
     }
     const summary = await bugMonitorSummary({ root })
     expect(summary).toMatchObject({
-      schemaVersion: 1, version: "0.4",
+      schemaVersion: 1, version: "0.5",
       paths: { events: "diagnostics/maxrouter-bugs.jsonl",
         summary: "diagnostics/maxrouter-bugs-summary.json" },
       totals: { events: lines.length }
@@ -250,7 +250,7 @@ test("runtime integration records connect/discovery/chat/tool/Arena boundaries v
   expect(events.filter((event) => event.stage === "chat-routing")).toHaveLength(1)
   expect(events.map((event) => event.operation)).toContain("tool-loop")
   expect(events.map((event) => event.operation)).toContain("arena-section")
-  expect(events.every((event) => event.version === "0.4" && Number.isInteger(event.durationMs))).toBe(true)
+  expect(events.every((event) => event.version === "0.5" && Number.isInteger(event.durationMs))).toBe(true)
   expect(JSON.stringify(events)).not.toContain(SECRET)
 })
 

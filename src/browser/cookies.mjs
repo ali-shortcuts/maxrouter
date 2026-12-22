@@ -10,6 +10,78 @@ import { navigateSite, navigationFailureCode, recordedNavigationFailure } from "
 // refresh_token shortcut below, a bare value needs an explicit cookie name.
 // Known attribute names after the first pair
 // belong to that cookie; any other `name=value` starts a new one.
+
+// ---- Per-site cookie map (owner sequencing rule 2026-12-22: map
+// first, then recognise) ----
+// One explicit map for all eight sites: own domain scope, primary
+// session cookie name or name pattern ONLY where established by
+// code/docs/owner evidence (unknown stays unknown, never invented),
+// supporting cookies observed to travel with a session, and the
+// site-surface driver status so cookie recognition is never
+// presented as chat readiness for an unmapped site. The parser
+// recognises pastes against this map; docs/COOKIES.md mirrors it.
+// Evidence: Infinall refresh_token (screenshot-reviewed, shipped
+// shortcut); Arena arena-auth-prod* prefix + supporting names
+// (owner DevTools screenshot 2026-12-22, names only, full suffix
+// not visible, two rows seen so chunked rows travel together).
+// Every other primary name is unknown until owner evidence (cookie
+// NAMES only, never values) or a reviewed capture establishes it.
+export const SITE_COOKIE_MAP = Object.freeze({
+  duckai: Object.freeze({ host: "duck.ai", parentDomain: null,
+    primaryCookieName: null, primaryCookieNamePrefix: null,
+    supportingCookieNames: Object.freeze([]),
+    driver: "reviewed-map", guest: true }),
+  g4f: Object.freeze({ host: "g4f.dev", parentDomain: null,
+    primaryCookieName: null, primaryCookieNamePrefix: null,
+    supportingCookieNames: Object.freeze([]),
+    driver: "fail-closed", guest: false }),
+  askai: Object.freeze({ host: "askai.free", parentDomain: null,
+    primaryCookieName: null, primaryCookieNamePrefix: null,
+    supportingCookieNames: Object.freeze([]),
+    driver: "fail-closed", guest: false }),
+  "t3-chat": Object.freeze({ host: "t3.chat", parentDomain: null,
+    primaryCookieName: null, primaryCookieNamePrefix: null,
+    supportingCookieNames: Object.freeze([]),
+    driver: "fail-closed", guest: false }),
+  gemma: Object.freeze({ host: "gemmaai.online", parentDomain: null,
+    primaryCookieName: null, primaryCookieNamePrefix: null,
+    supportingCookieNames: Object.freeze([]),
+    driver: "reviewed-map", guest: true }),
+  infinall: Object.freeze({ host: "app.infinall.ai",
+    parentDomain: "infinall.ai",
+    primaryCookieName: "refresh_token", primaryCookieNamePrefix: null,
+    supportingCookieNames: Object.freeze([]),
+    driver: "fail-closed", guest: false }),
+  arena: Object.freeze({ host: "arena.ai", parentDomain: null,
+    primaryCookieName: null,
+    primaryCookieNamePrefix: "arena-auth-prod",
+    supportingCookieNames: Object.freeze([
+      "arena_acq_source", "arena_device_id", "arena_visit_id"]),
+    driver: "candidate-structural", guest: false }),
+  deepseek: Object.freeze({ host: "chat.deepseek.com",
+    parentDomain: "deepseek.com",
+    primaryCookieName: null, primaryCookieNamePrefix: null,
+    supportingCookieNames: Object.freeze([]),
+    driver: "structural-toggle", guest: false })
+})
+export const siteCookieMap = (site) =>
+  SITE_COOKIE_MAP[site?.id] ?? null
+// Accepted paste shapes for every site (validated own-site only):
+// name=value (one or many, ';' or newline separated), Cookie: /
+// Set-Cookie: header lines, curl -b/--cookie fragments and full
+// curl commands carrying them, JSON array exports (Cookie-Editor /
+// EditThisCookie), {cookies:[...]} wrappers, a single {name,value}
+// object, a JSON name->value object map, Netscape cookies.txt, and
+// DevTools Application>Cookies tab-separated rows (name, value,
+// domain, ...). Rows without a domain belong to the selected site
+// host. A bare value maps only where the map names an exact
+// primary cookie (Infinall refresh_token today).
+export const COOKIE_PASTE_SHAPES = Object.freeze([
+  "name=value", "cookie-header", "set-cookie-header", "curl-cookie",
+  "json-array", "json-cookies-wrapper", "json-single-object",
+  "json-object-map", "netscape", "devtools-row"
+])
+
 const PLAIN_ATTRIBUTES = new Set(["domain", "path", "expires", "max-age", "samesite"])
 // Every rejection carries a precise rule (and row index when known) so the
 // owner's paste test reports exactly what to fix. Rules are fixed local
@@ -78,7 +150,16 @@ function parseNetscapeCookies(text) {
 // Copies users actually make: a DevTools `Cookie:`/`Set-Cookie:` header
 // line, a curl `-b '...'` fragment, or the whole paste wrapped in quotes.
 function stripPasteWrapper(text) {
-  let out = text.trim()
+  let out = text.replace(/^\uFEFF/, "").trim()
+  // A whole curl command copied from DevTools "Copy as cURL": take
+  // only its cookie argument (-b/--cookie or a Cookie: header);
+  // the URL and other headers are never used or stored.
+  if (/^curl\b/i.test(out)) {
+    const cookieArg = out.match(/(?:--cookie|-b)(?:=|\s+)(?:'([^']*)'|"([^"]*)"|(\S+))/)
+      || out.match(/-H\s+(?:'cookie:\s*([^']*)'|"cookie:\s*([^"]*)")/i)
+    if (!cookieArg) throw cookieError("COOKIE_IMPORT_INVALID", "malformed-segment")
+    out = (cookieArg[1] ?? cookieArg[2] ?? cookieArg[3] ?? "").trim()
+  }
   const attached = out.match(/^(?:--cookie=|-b(?=\S)|--cookie\s+|-b\s+)([\s\S]+)$/)
   if (attached) out = attached[1].trim()
   if (out.length >= 2 && ((out.startsWith("'") && out.endsWith("'")) || (out.startsWith('"') && out.endsWith('"'))))
@@ -93,6 +174,32 @@ function stripPasteWrapper(text) {
 const unquoteValue = (value) =>
   value.length >= 2 && value.startsWith('"') && value.endsWith('"') ? value.slice(1, -1) : value
 
+// DevTools Application > Cookies copy: tab-separated rows of
+// name, value, domain, path, expires, size, HttpOnly, Secure,
+// SameSite, ... (column count/order varies by Chrome version; only
+// name/value/domain/path are read, flags are re-derived safely:
+// Secure is forced by shared validation, httpOnly defaults false
+// unless a literal true/check column is present after the path).
+// A two-column name<tab>value row is the same copy trimmed down.
+function parseDevToolsRows(text) {
+  const rows = []
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    const fields = line.split("\t").map((field) => field.trim())
+    if (fields.length < 2) return null
+    const [name, value, domain, path] = fields
+    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$/.test(name) || !value)
+      return null
+    // Third column, when present and non-empty, must look like a
+    // domain; otherwise this is not a DevTools cookie row copy.
+    if (domain && !/^\.?[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(domain))
+      return null
+    rows.push({ name, value: unquoteValue(value),
+      ...(domain ? { domain } : {}),
+      ...(path && path.startsWith("/") ? { path } : {}) })
+  }
+  return rows.length ? rows : null
+}
 function parsePlainCookies(text, host, now, kind = null) {
   const segments = text.replace(/[\r\n]+/g, ";").split(";").map((segment) => segment.trim()).filter(Boolean)
   if (!segments.length) throw cookieError("COOKIE_IMPORT_INVALID", "empty-paste")
@@ -243,7 +350,19 @@ function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
     // Domains are case-insensitive and may carry a trailing root dot;
     // normalize before the Google/site checks so a valid paste is not
     // falsely rejected and an uppercase Google domain keeps its code.
-    const domain = typeof row.domain === "string" ? row.domain.toLowerCase().replace(/\.$/, "") : row.domain
+    // Rows without a domain (some exporters omit it; a JSON
+    // name->value map has none) belong to the site the user
+    // selected in the host — that selection is the scope. A
+    // Playwright-style url field names its own host the same way.
+    // An explicit wrong/Google domain still refuses below.
+    let rawDomain = row.domain
+    if ((rawDomain === undefined || rawDomain === null || rawDomain === "")
+      && typeof row.url === "string") {
+      try { rawDomain = new URL(row.url).hostname } catch { rawDomain = row.url }
+    }
+    const domain = rawDomain === undefined || rawDomain === null || rawDomain === ""
+      ? host
+      : typeof rawDomain === "string" ? rawDomain.toLowerCase().replace(/\.$/, "") : rawDomain
     // Google domains are rejected explicitly, with their own code, so a
     // Google-cookie file is never mistaken for a wrong-site typo — and
     // so "auto-capture the Google cookie" has no path through this
@@ -298,9 +417,15 @@ function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
         const expirySeconds = numericExpiry > 1e11 ? numericExpiry / 1000 : numericExpiry
         // Bulk wrapper drops an expired analytics row; alone it fails precise.
         if (expirySeconds <= now) throw cookieError("COOKIE_IMPORT_EXPIRED", "expired", rowIndex)
-        if (expirySeconds > now + 10 * 365 * 86400)
+        // Far-future expiries (some exporters write year-9999) are
+        // clamped to the browser's own ~400-day cap instead of
+        // rejecting an otherwise valid own-site session row;
+        // absurd values beyond a century still refuse coded.
+        if (expirySeconds > 1e12)
           throw cookieError("COOKIE_IMPORT_INVALID", "expiry-too-far", rowIndex)
-        normalized.push(expirySeconds)
+        const clampedExpiry = expirySeconds > now + 10 * 365 * 86400
+          ? now + 400 * 86400 : expirySeconds
+        normalized.push(clampedExpiry)
       }
       if (normalized.length) {
         if (row.session === true
@@ -417,17 +542,34 @@ function parseSiteCookiesInner(text, site, now) {
     return validateCookieRows(rows, site, host, now)
   }
   const { text: trimmed, kind: headerKind } = stripPasteWrapper(text)
-  // Screenshot-reviewed Infinall cookie name only. Recognize the three
-  // opaque base64url-style segments; never decode, verify, log or infer
-  // identity/expiry from their contents. No cookie names are guessed for
-  // other sites. Explicit name=value and JSON always retain their names.
-  if (/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+={0,2}$/.test(trimmed)) {
-    if (site.id === "infinall") {
-      rows = [{ name: "refresh_token", value: trimmed, domain: host, secure: true, httpOnly: true }]
+  // Bare value (DevTools value column copied alone): recognised
+  // only where the per-site cookie map names an exact primary
+  // session cookie (Infinall refresh_token, screenshot-reviewed).
+  // The value is never decoded, verified, logged or inferred from.
+  // Every other site refuses precisely: its primary name is not
+  // established (Arena's is a chunked arena-auth-prod* family, so
+  // one bare value cannot name its row), and the prompt error
+  // names the exact accepted forms instead.
+  const bareValue = /^[\[{]/.test(trimmed) ? null
+    : !trimmed.includes("=")
+    || /^[A-Za-z0-9._~+/\-]{12,}={1,2}$/.test(trimmed)
+    || /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+={0,2}$/.test(trimmed)
+    ? trimmed : null
+  if (bareValue && !/[\s;]/.test(bareValue)) {
+    const primary = siteCookieMap(site)?.primaryCookieName
+    if (primary) {
+      rows = [{ name: primary, value: bareValue, domain: host,
+        secure: true, httpOnly: true }]
       return validateCookieRows(rows, site, host, now)
     }
-    if (!site.anonymous) throw cookieError("COOKIE_IMPORT_NAME_REQUIRED", "missing-name")
-    // Preserve the existing guest-site parser behavior unchanged.
+    throw cookieError("COOKIE_IMPORT_NAME_REQUIRED", "missing-name")
+  }
+  // DevTools Application > Cookies tab-separated row copy.
+  if (!headerKind && trimmed.includes("\t") && !looksLikeNetscape(trimmed)) {
+    const devToolsRows = parseDevToolsRows(trimmed)
+    if (devToolsRows)
+      return validateCookieRows(devToolsRows, site, host, now,
+        { bulk: devToolsRows.length > 1 })
   }
   const unwrapped = trimmed
   if (looksLikeNetscape(unwrapped)) {
@@ -443,6 +585,14 @@ function parseSiteCookiesInner(text, site, now) {
       // never import that.
       : data && Array.isArray(data.cookies) && !("origins" in data) ? data.cookies
       : data && typeof data.name === "string" && "value" in data ? [data]
+      // JSON name->value object map (several exporters and
+      // hand-built pastes): every value must be a plain cookie
+      // value; rows take the selected site host as their domain.
+      : data && typeof data === "object" && !Array.isArray(data)
+        && Object.keys(data).length
+        && Object.values(data).every((value) =>
+          typeof value === "string" || typeof value === "number")
+        ? Object.entries(data).map(([name, value]) => ({ name, value }))
       : null
     bulk = Array.isArray(rows) && rows.length > 1
   } catch {

@@ -7,7 +7,7 @@
 // must fail closed, and crash/close cleanup must not leave stale
 // state that blocks or bricks the next acquisition.
 import { test, expect, beforeAll, afterAll, afterEach } from "bun:test"
-import { mkdtemp } from "node:fs/promises"
+import { mkdtemp, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BrowserRuntime } from "../../src/browser/runtime.mjs"
@@ -18,6 +18,7 @@ import { safeFailure } from "../../src/browser/provider.mjs"
 
 let root
 let previousBrowserDir
+let previousConfigDir
 const runtimes = []
 const tick = (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms))
 // Poll for the exact race state instead of assuming one 25 ms tick
@@ -83,10 +84,18 @@ beforeAll(async () => {
   root = await mkdtemp(join(tmpdir(), "maxrouter-one-browser-hardening-"))
   previousBrowserDir = process.env.MAXROUTER_BROWSER_DIR
   process.env.MAXROUTER_BROWSER_DIR = root
+  // The harness lease test is isolated-profile behaviour;
+  // existing-browser is the default, so gemma opts in explicitly.
+  previousConfigDir = process.env.MAXROUTER_CONFIG_DIR
+  await writeFile(join(root, "browser.json"), JSON.stringify({
+    sites: { gemma: { existingBrowser: false } } }))
+  process.env.MAXROUTER_CONFIG_DIR = root
 })
 afterAll(() => {
   if (previousBrowserDir === undefined) delete process.env.MAXROUTER_BROWSER_DIR
   else process.env.MAXROUTER_BROWSER_DIR = previousBrowserDir
+  if (previousConfigDir === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+  else process.env.MAXROUTER_CONFIG_DIR = previousConfigDir
 })
 afterEach(async () => {
   while (runtimes.length) {

@@ -152,16 +152,20 @@ describe("existing-browser Magpie route (simulated extension)", () => {
       await hooks.dispose()
     })
   }
-  test("unsupported site fails closed, zero dispatch", async () => {
+  test("unsupported site opens its tab, then fails closed, zero dispatch", async () => {
     const commands = []
     const hooks = await G4FPlugin({}, { existingBrowser: true,
       existingBrowserSender: async (command) => {
         commands.push(command)
-        throw new Error("must not be called")
+        if (command.type === "open-site")
+          return { requestId: command.requestId, ok: true, siteId: "g4f",
+            state: "ready", created: true,
+            session: "browser-managed", guidance: "none" }
+        throw new Error("must not discover or dispatch")
       } })
     await expect(hooks.auth.methods[0].authorize())
       .rejects.toThrow("EXISTING_BROWSER_SITE_UNSUPPORTED")
-    expect(commands).toHaveLength(0)
+    expect(commands.map((command) => command.type)).toEqual(["open-site"])
     await hooks.dispose()
   })
   test("protocol rejects arbitrary URL, oversized prompt, smuggled reply", () => {

@@ -34,3 +34,47 @@ If discovery then fails (consent/language/login screen), the profile is
 preserved and reused by the next Connect — no re-paste needed. The bug
 monitor records `cookie-validate` and `cookie-import` particles with
 kept/dropped counts and the failing row, never a cookie name or value.
+
+## Cookie map (map first, then recognise)
+
+The explicit map lives in code as `SITE_COOKIE_MAP`
+(`src/browser/cookies.mjs`) and is mirrored here. A primary session
+cookie name is recorded only where code/docs/owner evidence establishes
+it; **unknown stays unknown and is never invented**. Cookie recognition
+is not chat readiness: the driver column says whether discovery/chat can
+run after a valid import.
+
+| Site | Own domain scope | Primary session cookie | Supporting cookies | Driver after import |
+|---|---|---|---|---|
+| Duck.ai | `duck.ai` + subdomains | unknown | unknown | reviewed map (guest works without cookies) |
+| G4F Chat | `g4f.dev` + subdomains | unknown | unknown | fail-closed, session observed only |
+| AskAI.free | `askai.free` + subdomains | unknown | unknown | fail-closed, session observed only |
+| T3 Chat | `t3.chat` + subdomains | unknown | unknown | fail-closed, session observed only |
+| Gemma AI | `gemmaai.online` + subdomains | unknown | unknown | reviewed map (guest works without cookies) |
+| Infinall | `app.infinall.ai` + exact parent `infinall.ai` | `refresh_token` (exact, reviewed) | unknown | fail-closed, session observed only |
+| Arena | `arena.ai` + subdomains | `arena-auth-prod*` name family (owner DevTools evidence 2026-12-22; full suffix not established; seen split across two rows, paste every matching row together) | observed travelling with it: `arena_acq_source`, `arena_device_id`, `arena_visit_id`, `cf_clearance` | candidate structural driver |
+| DeepSeek Chat | `chat.deepseek.com` + exact parent `deepseek.com` | unknown | unknown | structural toggle driver (signed-in only) |
+
+Rows dropped/refused for every site: Google-domain rows (dropped and
+counted in a multi-row export, refused alone), other-site and sibling
+subdomain rows, partitioned rows, expired rows. An unknown primary name
+is completed by owner evidence of cookie **names only** (never values):
+the name column from DevTools Application > Cookies for that site's
+domain, after signing in manually.
+
+Accepted paste shapes for every site (validated own-site only, before
+any browser launch, one import mutation into a fresh isolated profile,
+paste never stored or logged): `name=value` (one or many, `;` or
+newline separated), `Cookie:` / `Set-Cookie:` header lines, curl
+`-b`/`--cookie` fragments and full curl commands carrying them, JSON
+array exports (Cookie-Editor / EditThisCookie), `{cookies:[...]}`
+wrappers, a single `{name,value}` object, a JSON name→value object map,
+Netscape cookies.txt, and DevTools tab-separated rows (name, value,
+domain, ...). Rows without a domain belong to the selected site host.
+A bare value alone maps only where the map names an exact primary
+cookie (Infinall `refresh_token`); elsewhere the error names the exact
+accepted forms instead of guessing. After a valid import, signed-in
+detection and model discovery run automatically in the background and
+models list in the host — no Confirm-tab click. If the imported session
+is not signed in, the result is a precise login-required failure with
+zero dispatch.

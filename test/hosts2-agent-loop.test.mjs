@@ -284,6 +284,12 @@ test("OpenCode setup registers slot-2 account entries beside enabled slot-1 lega
   process.env.MAXROUTER_CONFIG_DIR = root
   try {
     writeFileSync(join(root, "accounts.json"), serializeAccountRegistry(registry))
+    // Isolated-profile account gating is the subject; the
+    // existing-browser default entries are not account-gated.
+    writeFileSync(join(root, "browser.json"), JSON.stringify({ sites:
+      Object.fromEntries(["duckai", "g4f", "askai", "t3-chat", "gemma",
+        "infinall", "arena", "deepseek"]
+        .map((id) => [id, { existingBrowser: false }])) }))
     const captured = { integrations: [], methods: [], providers: [], hooks: [] }
     const cleanup = await plugin.setup(hostCtx(captured))
     try {

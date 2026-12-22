@@ -529,7 +529,9 @@ test("newly added account appears on harness reload and OpenCode2 setup reload",
     const registry = await new AccountRegistryStore({ file }).load()
     const providers = []
     const ctx = {
-      options: {},
+      // Isolated-profile account gating is the subject; the
+      // existing-browser default entries are not account-gated.
+      options: { existingBrowser: false },
       integration: {
         transform: async (fn) => fn({
           update: (id, cb) => { const d = { id, name: id }; cb(d) },

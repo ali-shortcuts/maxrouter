@@ -2,7 +2,7 @@
 // liveChatVerified stays false pending owner sign-in proof,
 // candidate evidence only for Chat+Text/Code agent candidates.
 import { test, expect } from "bun:test"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BrowserHarness } from "../../src/browser/harness.mjs"
@@ -75,6 +75,10 @@ test("harness gate: candidate Arena may attempt discovery, mappingReady stays fa
     process.env.MULTIVERSE_CONFIG_DIR]
   process.env.MAXROUTER_CONFIG_DIR = root
   delete process.env.MULTIVERSE_CONFIG_DIR
+  // Candidate-driver mapping honesty is isolated-profile
+  // behaviour; existing-browser is the default, so opt in.
+  await writeFile(join(root, "browser.json"), JSON.stringify({
+    sites: { arena: { existingBrowser: false } } }))
   const profile = "11111111-1111-4111-8111-111111111111"
   let calls = 0
   const harness = new BrowserHarness({

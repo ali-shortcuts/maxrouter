@@ -179,18 +179,27 @@ describe("existing-browser unsupported sites are honest", () => {
       expect(runtime.supported, siteId).toBe(false)
       expect(runtime.mappingRequired(), siteId).toBe(true)
       await runtime.dispose()
+      // Unwired sites open their tab for manual sign-in, then fail
+      // closed: only open-site is sent, never discovery/dispatch.
+      const commands = []
       const hooks = await plugin({}, { existingBrowser: true,
-        existingBrowserSender: async () => {
-          throw new Error("sender must not be called")
+        existingBrowserSender: async (command) => {
+          commands.push(command.type)
+          if (command.type === "open-site")
+            return { requestId: command.requestId, ok: true, siteId,
+              state: "ready", created: true,
+              session: "browser-managed", guidance: "none" }
+          throw new Error("must not discover or dispatch")
         } })
       try {
         for (const method of hooks.auth.methods) {
           expect(method.label, siteId).not.toBe(
             "Connect website · existing browser tab")
-          expect(method.label, siteId).toContain("not available")
+          expect(method.label, siteId).toContain("chat map missing")
         }
         await expect(hooks.auth.methods[0].authorize())
           .rejects.toThrow("EXISTING_BROWSER_SITE_UNSUPPORTED")
+        expect(commands, siteId).toEqual(["open-site"])
       } finally { await hooks.dispose() }
     }
   })

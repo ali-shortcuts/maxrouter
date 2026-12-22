@@ -4,6 +4,54 @@ All notable changes to this project are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5] - 2026-12-22
+
+- Existing-browser is now the normal/default Connect path for all
+  eight sites (owner rule 2026-12-22): Connect opens or focuses the
+  site as a tab in the already-open Chrome/Edge, the owner signs in
+  manually there (including Continue with Google), and MaxRouter
+  detects the signed-in tab in the background, discovers models and
+  lists them in the host automatically. There is no MaxRouter
+  Confirm tab and no second Chrome window/profile in the default
+  path; the background watch is bounded (`captchaWaitMs`, default
+  5 minutes) with precise login/challenge timeout errors, and
+  nothing is clicked, read from cookies/storage, or dispatched
+  while a gate is up. Only explicit `"existingBrowser": false`
+  opts into the isolated profile (Confirm tab + cookie paste);
+  account-slot entries remain explicit isolated account profiles.
+  Duck.ai/Gemma/Arena/DeepSeek discover and chat through the
+  extension; G4F/AskAI/T3/Infinall open their tab, allow manual
+  sign-in, then fail closed with zero invented models. If the
+  extension bridge is not installed/reachable, Connect fails
+  precisely with one-time setup guidance instead of launching a
+  second browser; doctor now probes the bridge and says plainly
+  whether it is reachable and which one-time step is missing.
+  Documented setup works from a git clone (the v0.4 release
+  tarball route also works now that v0.4 is published
+  (2026-12-22); the clone route needs no release asset at all. Live model/chat through the
+  extension is still fixture-only until owner Windows proof.
+- Cookie paste recognised against an explicit per-site cookie map
+  (`SITE_COOKIE_MAP`, mirrored in docs/COOKIES.md; owner sequencing
+  rule 2026-12-22: map first, then recognise). Primary session
+  cookie names are recorded only where established: Infinall
+  `refresh_token` (exact) and Arena's `arena-auth-prod*` chunked
+  name family (owner DevTools evidence, names only); every other
+  site's primary name remains honestly unknown, never invented.
+  Paste shapes broken before this release and accepted now, for
+  every site: DevTools tab-separated name/value rows, JSON
+  name→value object maps, JSON rows without a domain (they belong
+  to the selected site host), full curl commands carrying a cookie
+  argument, and far-future exporter expiries (clamped to the
+  browser cap instead of rejected). A bare value now maps to
+  Infinall's reviewed `refresh_token`; for other sites it refuses
+  precisely, naming the exact accepted forms (Arena guidance names
+  the `arena-auth-prod*` rows to paste together). Multi-row
+  exports containing Google-domain rows beside own-site rows import
+  the own-site rows and drop/count the Google rows. After a valid
+  import, signed-in detection and model discovery run automatically
+  in the background with no Confirm-tab click; a not-signed-in
+  import fails precisely with zero dispatch.
+
 ## [0.4] - 2026-12-21
 
 - Proof status aligned to the 2026-12-21 live evidence: Gemma guest
