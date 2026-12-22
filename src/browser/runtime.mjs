@@ -289,7 +289,7 @@ function sharedState(siteId) {
       contexts: new Map(), starting: new Map(), queues: new Map(), queueDepths: new Map(),
       cataloguePages: new Map(), catalogues: new Map(), pools: new Map(),
       discoveryInFlight: new Map(), lastDiscoveryErrorByProfile: new Map(),
-      connectedPages: new Map(), closedContexts: new Set(), probeLanes: new Map(), challengeGates: new Map(), reconcileChains: new Map(), stallTrackers: new Map(), draftResumePages: new WeakMap(), pendingSignInProfiles: new Set(), gateClosing: new Map(), closingPromises: new Map(), workLeases: new Map(), lastDiscoveryError: null, refs: 0, reaper: null, checkpointStore: null, durableActivity: null, durableRefresh: null, durableRefreshStore: null
+      connectedPages: new Map(), closedContexts: new Set(), probeLanes: new Map(), challengeGates: new Map(), reconcileChains: new Map(), stallTrackers: new Map(), draftResumePages: new WeakMap(), pendingSignInProfiles: new Set(), gateClosing: new Map(), closingPromises: new Map(), workLeases: new Map(), lastDiscoveryError: null, lastDiscoveryErrorProfile: null, refs: 0, reaper: null, checkpointStore: null, durableActivity: null, durableRefresh: null, durableRefreshStore: null
     })
   }
   return sharedBySite.get(siteId)
@@ -1311,11 +1311,35 @@ export class BrowserRuntime {
   // ---- Catalogue cache + discovery honesty (WAVE3-1) ----
   catalogueNow() { return this.catalogueClock ? this.catalogueClock() : Date.now() }
   // Last discovery failure, sanitized to {code, site, operation, at,
-  // automaticRetry:false}; cleared on the next successful discovery.
-  // Codes only: never page text, selectors or URLs.
-  lastDiscoveryError() {
-    const recorded = this.shared.lastDiscoveryError
+  // automaticRetry:false}; cleared on that profile's next successful
+  // discovery. Codes only: never page text, selectors or URLs.
+  // With a profile, only that profile's own failure (or an unscoped
+  // site-level failure, e.g. a missing map) is reported: one
+  // account's error never labels another account. Without a profile
+  // the legacy site-level read names the latest recorded failure.
+  lastDiscoveryError(profile = null) {
+    const recorded = profile
+      ? this.shared.lastDiscoveryErrorByProfile.get(profile)
+        ?? (this.shared.lastDiscoveryErrorProfile === null
+          ? this.shared.lastDiscoveryError : null)
+      : this.shared.lastDiscoveryError
     return recorded ? { ...recorded } : null
+  }
+  // Re-derive the legacy site-level error from the per-profile
+  // records after one profile's record clears, so another account's
+  // still-standing failure stays named instead of being erased.
+  #refreshLegacyDiscoveryError() {
+    let latest = null
+    let latestProfile = null
+    for (const [profile, recorded]
+        of this.shared.lastDiscoveryErrorByProfile) {
+      if (!latest || recorded.at >= latest.at) {
+        latest = recorded
+        latestProfile = profile
+      }
+    }
+    this.shared.lastDiscoveryError = latest ? { ...latest } : null
+    this.shared.lastDiscoveryErrorProfile = latestProfile
   }
   // Precise partial state for a host list read while discovery is
   // still running (live finding 2026-12-21: the first gateway list
@@ -1355,6 +1379,7 @@ export class BrowserRuntime {
       code, site: this.site.id, operation: "models",
       at: this.catalogueNow(), automaticRetry: false
     }
+    this.shared.lastDiscoveryErrorProfile = profile ?? null
     if (profile)
       this.shared.lastDiscoveryErrorByProfile.set(profile,
         { ...this.shared.lastDiscoveryError })
@@ -1373,7 +1398,7 @@ export class BrowserRuntime {
           dispatchCount: 0 })
       }
     }
-    return this.lastDiscoveryError()
+    return this.lastDiscoveryError(profile)
   }
   catalogueScopeOf(models) {
     const meta = models?.catalogue?.scope
@@ -1453,8 +1478,14 @@ export class BrowserRuntime {
     this.catalogues.set(`${profile}\0${scopeKey}`, {
       models: enriched, discoveredAt: now, profile, scopeKey, scope
     })
-    this.shared.lastDiscoveryError = null
     this.shared.lastDiscoveryErrorByProfile.delete(profile)
+    // Only this profile's success clears its own error. An unscoped
+    // site-level error clears too (discovery just proved the site
+    // works); another account's standing error is re-derived as the
+    // legacy site-level read, never erased by this success.
+    if (this.shared.lastDiscoveryErrorProfile === profile
+        || this.shared.lastDiscoveryErrorProfile === null)
+      this.#refreshLegacyDiscoveryError()
     return enriched
   }
   invalidateCatalogues(profile) {
@@ -3901,7 +3932,12 @@ export class BrowserRuntime {
       .filter((entry) => entry.profile === profile && entry.models?.size > 0)
     if (entries.length !== 1) return null
     const [entry] = entries
-    const error = this.shared.lastDiscoveryError
+    // Only this profile's own later failure (or an unscoped
+    // site-level one) invalidates its cache: another account's
+    // error must not force this account to rediscover.
+    const error = this.shared.lastDiscoveryErrorByProfile.get(profile)
+      ?? (this.shared.lastDiscoveryErrorProfile === null
+        ? this.shared.lastDiscoveryError : null)
     if (error && error.at >= entry.discoveredAt) return null
     return entry.models
   }
@@ -4024,7 +4060,7 @@ export class BrowserRuntime {
     // must refuse before reading the cache or touching a page.
     try { if (!this.arenaCandidate) requireSiteChatMapping(this.site, this.selectors) }
     catch (error) {
-      this.noteDiscoveryError(error, { record: false })
+      this.noteDiscoveryError(error, { record: false, profile })
       await this.bugRecord({ operation: "discovery", stage: "catalogue",
         outcome: "failed", durationMs: 0, error,
         model: this.bugModel(modelId, profile), page: this.bugPage(profile),
@@ -4051,7 +4087,7 @@ export class BrowserRuntime {
         ? this.serial(profile, () => this.readModels(profile, signal), signal, { deadline })
         : this.readModels(profile, signal))
     } catch (error) {
-      this.noteDiscoveryError(error, { record: false })
+      this.noteDiscoveryError(error, { record: false, profile })
       throw error
     }
   }
@@ -4157,7 +4193,7 @@ export class BrowserRuntime {
         return this.arenaCandidate ? models
           : this.cacheCatalogue(profile, models)
       } catch (error) {
-        this.noteDiscoveryError(error, { record: false })
+        this.noteDiscoveryError(error, { record: false, profile })
         throw error
       }
     }, { resultCounts: (models) => ({ models: models?.size ?? 0 }),
@@ -7580,6 +7616,8 @@ export class BrowserRuntime {
     this.shared.lastDiscoveryError = null
     this.shared.checkpointStore = null
     this.shared.durableActivity = null
+    this.shared.lastDiscoveryErrorProfile = null
+    this.shared.lastDiscoveryErrorByProfile.clear()
     await this.flushBugRecords()
   }
 }
