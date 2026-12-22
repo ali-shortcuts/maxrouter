@@ -105,6 +105,12 @@ async function rejectsCoded(promise, pattern = /^[A-Z][A-Z0-9_]+/) {
 // checkpoint: hash-only persistence, transition graph, resume proof
 // ---------------------------------------------------------------------
 
+// Explicit timeout: 60 iterations of real checkpoint IO (create with
+// fsync + load + remove) is legitimately slower than bun's 5s
+// default on Windows CI under parallel load. The root-cause fix is
+// the deduplicated directory verification in checkpoint.mjs; this
+// bound only stops a slow-but-progressing IO fuzz from being
+// reported as a hang (same pattern as duck418/challenge-edges).
 test("wave2 checkpoint: marker in every sensitive input never persists (fuzz)", async () => {
   const rand = rng(0xc4ec)
   const { root, store } = await tempStore()
@@ -147,7 +153,7 @@ test("wave2 checkpoint: marker in every sensitive input never persists (fuzz)", 
     await store.remove(created.siteId, created.checkpointId)
   }
   expect(cases).toBe(60)
-})
+}, 25_000)
 
 test("wave2 checkpoint: mutated checkpoints validate fully or fail coded, never echo", () => {
   const rand = rng(0xc4ed)

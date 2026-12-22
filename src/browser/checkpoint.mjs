@@ -458,9 +458,19 @@ export function buildCheckpoint({
 // Windows POSIX modes do not describe ACLs: nothing is set or
 // verified there; the owner must apply user-only ACLs (SECURITY.md).
 export async function privateDirectory(path, { create = true } = {}) {
-  if (create) await mkdir(path, { recursive: true, mode: 0o700 })
+  // Fast path: an existing directory needs no recursive mkdir walk
+  // (the lstat/realpath verification below still runs every time a
+  // directory is verified; only the redundant create is skipped).
+  // On Windows each mkdir/realpath is an antivirus-scanned syscall,
+  // and checkpoint operations verify three components, so the
+  // redundant walks were a measurable share of unit-test IO time.
   const unsafe = (detail) => checkpointError("BROWSER_CHECKPOINT_UNSAFE_DIRECTORY", detail)
-  let stat = await lstat(path)
+  let stat
+  try { stat = await lstat(path) } catch (error) {
+    if (!create || error?.code !== "ENOENT") throw error
+    await mkdir(path, { recursive: true, mode: 0o700 })
+    stat = await lstat(path)
+  }
   // Windows realpath expands 8.3 short names / drive casing, so a
   // literal compare against resolve() false-positives on ordinary
   // temp/profile paths. Canonicalise the parent the same way and
@@ -553,6 +563,20 @@ async function withInProcessLock(key, fn) {
 // which would otherwise retry against its own write until the
 // attempt bound instead of failing precisely.
 const updateContext = new AsyncLocalStorage()
+// Directory verification is deduplicated within one top-level store
+// operation: create() alone verified root/checkpoints/site four
+// times (lock, prune/list, list, writeAtomic), each verification
+// being mkdir+lstat+realpath per component — on Windows under
+// parallel unit load that redundant IO pushed the 60-case marker
+// fuzz past bun's 5s default test timeout. Re-verifying inside the
+// same operation adds no protection against a pre-planted symlink
+// (the first verification refuses it) and cannot close the
+// swap-after-verify race either (a swap after the last verify is
+// equally invisible), so one verification per operation preserves
+// the security property. The set is cleared when a lock is
+// acquired (the wait may have been long; the first use inside the
+// critical section re-verifies) and between update retries.
+const verifyContext = new AsyncLocalStorage()
 
 export class CheckpointStore {
   constructor({
@@ -579,12 +603,23 @@ export class CheckpointStore {
       throw invalid("checkpointId must be a generated UUID")
     return join(this.directory(siteId), `${checkpointId}.json`)
   }
+  // Run one top-level operation with a fresh verified-directory
+  // set; nested store calls (list -> load, create -> prune) reuse
+  // the outer operation's set.
+  #scoped(operation) {
+    if (verifyContext.getStore()) return operation()
+    return verifyContext.run(new Set(), operation)
+  }
   // Root, checkpoints/ and the per-site directory are all verified
   // (and tightened on Unix) before any read, write, list or delete.
   async #verifyDirectories(siteId, { create = false } = {}) {
+    const verified = verifyContext.getStore()
+    const key = `${this.root}\0${siteId}`
+    if (verified?.has(key)) return
     await privateDirectory(this.root, { create })
     await privateDirectory(join(this.root, "checkpoints"), { create })
     await privateDirectory(this.directory(siteId), { create })
+    verified?.add(key)
   }
   // Serialize one short critical section per checkpoint (or per site
   // for create) across store instances and processes: an in-process
@@ -657,6 +692,10 @@ export class CheckpointStore {
           await sleep(Math.min(25, Math.max(1, deadline - Date.now())))
         }
       }
+      // The lock wait may have outlasted the pre-lock verification;
+      // force the first directory use inside the critical section
+      // to re-verify instead of trusting the pre-wait result.
+      verifyContext.getStore()?.delete(`${this.root}\0${siteId}`)
       try { return await fn() } finally {
         // Remove only our own lock; if it was reclaimed as stale,
         // the file now belongs to another writer. Bounded read: a
@@ -704,6 +743,9 @@ export class CheckpointStore {
     return checkpoint
   }
   async create(input) {
+    return this.#scoped(() => this.#create(input))
+  }
+  async #create(input) {
     const checkpoint = buildCheckpoint({ now: this.clock(), ...input })
     // The capacity check, any eviction, and the write are one
     // per-site critical section: concurrent creates cannot each see
@@ -759,7 +801,10 @@ export class CheckpointStore {
   // Load one checkpoint. Missing, expired and corrupt are three
   // distinct precise outcomes; a corrupt file is left untouched as
   // evidence and never silently replaced with a fresh checkpoint.
-  async load(siteId, checkpointId, { allowExpired = false } = {}) {
+  async load(siteId, checkpointId, options = {}) {
+    return this.#scoped(() => this.#load(siteId, checkpointId, options))
+  }
+  async #load(siteId, checkpointId, { allowExpired = false } = {}) {
     const path = this.pathFor(siteId, checkpointId)
     const notFound = () => checkpointError("BROWSER_CHECKPOINT_NOT_FOUND",
       "no durable checkpoint exists for this task; nothing was resumed or replayed")
@@ -825,7 +870,10 @@ export class CheckpointStore {
   // pre-restart process, fire-and-forget stall persistence racing
   // boundary recording) can never pass the same sequence check and
   // overwrite newer resume state.
-  async save(checkpoint, { expectedSequence } = {}) {
+  async save(checkpoint, options = {}) {
+    return this.#scoped(() => this.#save(checkpoint, options))
+  }
+  async #save(checkpoint, { expectedSequence } = {}) {
     validateCheckpoint(checkpoint)
     try { await this.#verifyDirectories(checkpoint.siteId) }
     catch (error) {
@@ -880,7 +928,7 @@ export class CheckpointStore {
       throw checkpointError("BROWSER_CHECKPOINT_CONFLICT",
         "checkpoint update mutator re-entered update for the same checkpoint")
     return updateContext.run(new Set([...(updateContext.getStore() ?? []), key]),
-      () => this.#updateWithRetry(siteId, checkpointId, mutator))
+      () => this.#scoped(() => this.#updateWithRetry(siteId, checkpointId, mutator)))
   }
   async #updateWithRetry(siteId, checkpointId, mutator) {
     for (let attempt = 0; ; attempt++) {
@@ -898,6 +946,9 @@ export class CheckpointStore {
         return await this.save(next, { expectedSequence: current.sequence })
       } catch (error) {
         if (!error?.sequenceConflict || attempt >= 128) throw error
+        // A retry re-reads after a concurrent write and a sleep;
+        // do not trust directory verification from before it.
+        verifyContext.getStore()?.clear()
         // Wide jitter desynchronizes contending writers so retries
         // stop colliding in lockstep.
         await sleep(1 + Math.floor(Math.random() * Math.min(128, 32 * (attempt + 1))))
@@ -945,6 +996,9 @@ export class CheckpointStore {
     })
   }
   async remove(siteId, checkpointId) {
+    return this.#scoped(() => this.#remove(siteId, checkpointId))
+  }
+  async #remove(siteId, checkpointId) {
     // Explicit owner/host deletion only; never called implicitly for
     // corrupt or uncertain checkpoints. Directories are verified
     // first so a planted symlink cannot redirect the delete, and
@@ -953,10 +1007,18 @@ export class CheckpointStore {
     const path = this.pathFor(siteId, checkpointId)
     try { await this.#verifyDirectories(siteId) }
     catch (error) { if (error?.code === "ENOENT") return; throw error }
-    return this.#withCheckpointLock(siteId, checkpointId,
-      () => rm(path, { force: true }))
+    return this.#withCheckpointLock(siteId, checkpointId, async () => {
+      // Re-verify inside the lock (the lock wait invalidated the
+      // pre-lock verification) so a directory swapped while waiting
+      // cannot redirect the delete.
+      await this.#verifyDirectories(siteId)
+      await rm(path, { force: true })
+    })
   }
   async list(siteId) {
+    return this.#scoped(() => this.#list(siteId))
+  }
+  async #list(siteId) {
     const directory = this.directory(siteId)
     try { await this.#verifyDirectories(siteId) }
     catch (error) { if (error?.code === "ENOENT") return []; throw error }
@@ -1009,6 +1071,9 @@ export class CheckpointStore {
   // landed — explicit deletion only). Terminal/clean-ready
   // eviction happens only under capacity pressure in create.
   async prune(siteId) {
+    return this.#scoped(() => this.#prune(siteId))
+  }
+  async #prune(siteId) {
     let removed = 0
     for (const entry of await this.list(siteId)) {
       if (entry.corrupt || !entry.expired || entry.requiresReconciliation) continue
