@@ -212,3 +212,13 @@ workspace dirs; reports:
   existing-browser tab + background auto-discovery with no Confirm
   tab, per-site cookie map + parser recognition, doctor
   existingBrowser fields, and this handoff report.
+- Docs/install lane completed: PR #70
+  (https://github.com/ali-shortcuts/maxrouter/pull/70), head
+  `7be3acd0edaf2d4af36015d003ff41031f88b0ca`, branch
+  `docs/install-route-fixes` on main `95ad2f5`, 4 files +156/-29,
+  stale 0.3 corrected to 0.4, clone route with `npm ci` +
+  PowerShell, `github:` route labelled unverified in Magpie;
+  version+package tests 24 pass / 0 fail in that lane, full suite
+  NOT_RUN there (CI on the PR is its gate). Not merged. This
+  branch's minimal release-line corrections overlap that PR's
+  files; whoever merges second resolves the overlap.
