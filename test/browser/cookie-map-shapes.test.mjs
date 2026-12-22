@@ -122,6 +122,37 @@ describe("per-site cookie map", () => {
     expect(() => parseSiteCookies("", arena)).toThrow()
   })
 
+  test("curl extraction is quote-aware; DevTools flags never widen scope", () => {
+    const arena = siteById("arena")
+    // A "-b" inside another quoted header is data, not the flag:
+    // only the real cookie argument is imported.
+    const rows = parseSiteCookies(
+      `curl 'https://arena.ai/' -H 'x-note: -b evil=1' -b 'a=1; b=2'`,
+      arena)
+    expect(rows.map((row) => row.name)).toEqual(["a", "b"])
+    const header = parseSiteCookies(
+      `curl "https://arena.ai/" -H "x-note: -b evil=1" -H "Cookie: a=1"`,
+      arena)
+    expect(header.map((row) => row.name)).toEqual(["a"])
+    expect(() => parseSiteCookies(
+      `curl 'https://arena.ai/' -b 'a=1`, arena)).toThrow()
+    // DevTools row with flag columns: name/value/domain/path only,
+    // Secure forced by shared validation, wrong domain still refuses.
+    const devTools = parseSiteCookies(
+      "a\tsynthetic1\tarena.ai\t/\tSession\t10\t✓\t✓\tLax", arena)
+    expect(devTools).toHaveLength(1)
+    expect(devTools[0].secure).toBe(true)
+    expect(() => parseSiteCookies(
+      "a\tsynthetic1\tduck.ai\t/\tSession\t10\t✓\t✓\tLax", arena))
+      .toThrow("COOKIE_IMPORT_WRONG_SITE")
+    // Other-site rows in a bulk export drop and count, never import.
+    const bulk = parseSiteCookies(JSON.stringify([
+      { name: "a", value: "1", domain: "arena.ai" },
+      { name: "b", value: "2", domain: "duck.ai" }]), arena)
+    expect(bulk.map((row) => row.name)).toEqual(["a"])
+    expect(bulk.droppedCount).toBe(1)
+  })
+
   test("far-future expiry clamps instead of rejecting the session", () => {
     const now = 1_800_000_000
     const rows = parseSiteCookies(JSON.stringify([

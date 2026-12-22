@@ -155,10 +155,41 @@ function stripPasteWrapper(text) {
   // only its cookie argument (-b/--cookie or a Cookie: header);
   // the URL and other headers are never used or stored.
   if (/^curl\b/i.test(out)) {
-    const cookieArg = out.match(/(?:--cookie|-b)(?:=|\s+)(?:'([^']*)'|"([^"]*)"|(\S+))/)
-      || out.match(/-H\s+(?:'cookie:\s*([^']*)'|"cookie:\s*([^"]*)")/i)
+    // Quote-aware token scan: a "-b" inside another quoted header
+    // value is data, not the cookie flag, and must never be the
+    // extracted argument. Only a bare -b/--cookie token (or an
+    // -H "Cookie: ..." header token) names the cookie argument.
+    const tokens = []
+    let token = "", quote = null
+    for (let i = 0; i < out.length; i++) {
+      const ch = out[i]
+      if (quote) {
+        if (ch === quote) quote = null
+        else if (ch === "\\" && quote === '"' && i + 1 < out.length)
+          token += out[++i]
+        else token += ch
+      } else if (ch === "'" || ch === '"') quote = ch
+      else if (ch === "\\" && i + 1 < out.length) token += out[++i]
+      else if (/\s/.test(ch)) {
+        if (token) { tokens.push(token); token = "" }
+      } else token += ch
+    }
+    if (quote) throw cookieError("COOKIE_IMPORT_INVALID", "unmatched-quote")
+    if (token) tokens.push(token)
+    let cookieArg = null
+    for (let i = 1; i < tokens.length; i++) {
+      if (tokens[i] === "-b" || tokens[i] === "--cookie")
+        cookieArg = tokens[i + 1] ?? null
+      else if (tokens[i].startsWith("--cookie="))
+        cookieArg = tokens[i].slice("--cookie=".length)
+      else if (tokens[i] === "-H" || tokens[i] === "--header") {
+        const header = /^cookie\s*:\s*(.*)$/i.exec(tokens[i + 1] ?? "")
+        if (header) cookieArg = header[1]
+      }
+      if (cookieArg !== null) break
+    }
     if (!cookieArg) throw cookieError("COOKIE_IMPORT_INVALID", "malformed-segment")
-    out = (cookieArg[1] ?? cookieArg[2] ?? cookieArg[3] ?? "").trim()
+    out = cookieArg.trim()
   }
   const attached = out.match(/^(?:--cookie=|-b(?=\S)|--cookie\s+|-b\s+)([\s\S]+)$/)
   if (attached) out = attached[1].trim()

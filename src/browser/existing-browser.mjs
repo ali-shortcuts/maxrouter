@@ -1188,6 +1188,10 @@ export class ExistingBrowserRuntime {
         ? `connect-${mode}` : "connect-invalid",
       retry: { dispatched: false } },
     async () => {
+    // Disposed-only here, deliberately not #assertUsable(): an
+    // unwired site must still open its tab and allow manual
+    // sign-in before failing closed below; #assertUsable would
+    // refuse it before the tab ever opens.
     if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
     if (bound)
       throw new Error("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: existing-browser "
