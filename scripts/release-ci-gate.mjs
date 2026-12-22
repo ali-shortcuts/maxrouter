@@ -17,14 +17,16 @@
 export const REQUIRED_CHECKS = [
   "unit (ubuntu-latest, node 20)",
   "unit (ubuntu-latest, node 22)",
+  "unit (ubuntu-latest, node 24)",
   "unit (windows-latest, node 22)",
+  "dependency audit (full tree incl. dev, high+ fails)",
   "dependency audit (runtime, high+ fails)",
   "DSH adapter types (0.3.0-rc.4)",
   "installed tarball smoke",
-  ...Array.from({ length: 8 }, (_, i) =>
-    `real Chromium ui-${i + 1}/8, synthetic UI only`),
-  ...Array.from({ length: 8 }, (_, i) =>
-    `real Chromium files-${i + 1}/8, synthetic UI only`),
+  ...Array.from({ length: 10 }, (_, i) =>
+    `real Chromium ui-${i + 1}/10, synthetic UI only`),
+  ...Array.from({ length: 2 }, (_, i) =>
+    `real Chromium files-${i + 1}/2, synthetic UI only`),
 ]
 
 // rows: [{ id, name, status, conclusion }] for one exact commit.

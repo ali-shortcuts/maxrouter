@@ -12,7 +12,7 @@ const skippedDuplicates = (startId) => REQUIRED_CHECKS.map((name, i) => ({
 
 test("release gate: green main checks pass", () => {
   expect(evaluateCheckRuns(green()).ok).toBe(true)
-  expect(REQUIRED_CHECKS.length).toBe(22)
+  expect(REQUIRED_CHECKS.length).toBe(20)
 })
 
 test("release gate: skipped tag duplicates do not supersede green main checks", () => {
@@ -57,11 +57,11 @@ test("release gate: failure then successful rerun passes, missing blocks", () =>
 test("release gate: TSV from gh api parses, empty conclusion kept", () => {
   const rows = parseCheckRunsTsv(
     "7\tunit (ubuntu-latest, node 20)\tcompleted\tsuccess\n"
-    + "9\treal Chromium ui-1/8, synthetic UI only\tin_progress\t\n")
+    + "9\treal Chromium ui-1/10, synthetic UI only\tin_progress\t\n")
   expect(rows).toEqual([
     { id: 7, name: "unit (ubuntu-latest, node 20)",
       status: "completed", conclusion: "success" },
-    { id: 9, name: "real Chromium ui-1/8, synthetic UI only",
+    { id: 9, name: "real Chromium ui-1/10, synthetic UI only",
       status: "in_progress", conclusion: "" },
   ])
 })
