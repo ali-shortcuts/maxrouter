@@ -73,7 +73,7 @@ test("Magpie gateway provider/model form dispatches the bare ui2 identity", asyn
     seenModel = body.model
     return { text: "ok", conversationId: null, toolCall: null }
   }
-  const hooks = await defineBrowserProvider("duckai")({})
+  const hooks = await defineBrowserProvider("duckai")({}, { existingBrowser: false })
   try {
     const loader = await hooks.auth.loader(async () => ({
       type: "oauth", access: newProfileId(), refresh: "browser:duckai" }))

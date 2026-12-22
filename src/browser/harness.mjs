@@ -21,6 +21,7 @@
 import { existsSync } from "node:fs"
 import { join } from "node:path"
 import { configDir, legacyConfigDir, optionsForSite } from "./config.mjs"
+import { existingBrowserEnabled } from "./options.mjs"
 import { persistConnections } from "./connection-store.mjs"
 import { validProfileId, profileRoot } from "./profiles.mjs"
 import {
@@ -298,7 +299,7 @@ export class BrowserHarness {
     connections = readHarnessConnections(),
     runtimeFactory = (site) => {
       const options = optionsForSite(site)
-      return options.existingBrowser === true
+      return existingBrowserEnabled(options)
         ? new ExistingBrowserRuntime(site, options)
         : new BrowserRuntime(site, options)
     },
@@ -524,17 +525,19 @@ export class BrowserHarness {
   // Offline map facts for readiness/status. A broken local config
   // must not masquerade as "map missing": its code rides along as
   // configError and as the mapping error, defaults never substituted.
-  // Explicit existingBrowser config is honored on this surface too
-  // (MCP/DSH/local harness), never silently replaced by the isolated
-  // profile: supported sites route to the already-open tab, the
-  // other four and per-account entries fail closed precisely.
+  // Existing-browser is the default on this surface too
+  // (MCP/DSH/local harness; only explicit existingBrowser: false
+  // opts into the isolated profile), never silently replaced by a
+  // second Chrome window: supported sites route to the
+  // already-open tab, the other four and per-account entries fail
+  // closed precisely.
   existingBrowserFor(siteId) {
-    return optionsForSite(siteId).existingBrowser === true
+    return existingBrowserEnabled(optionsForSite(siteId))
   }
   siteMapping(site) {
     try {
       const options = optionsForSite(site.id)
-      if (options.existingBrowser === true) {
+      if (existingBrowserEnabled(options)) {
         const mapping = mappingReport(site, selectorMap(site, options.selectors))
         if (!EXISTING_BROWSER_CHAT_SITES.includes(site.id))
           return { mappingReady: false, existingBrowser: true,
@@ -582,7 +585,7 @@ export class BrowserHarness {
     try {
       const options = optionsForSite(siteId)
       // Existing-browser returns answer text only; never advertise tools.
-      return options.existingBrowser === true
+      return existingBrowserEnabled(options)
         ? [] : options.toolOptIns ?? []
     } catch { return [] }
   }
@@ -668,7 +671,7 @@ export class BrowserHarness {
       // refusing on registry presence alone broke every
       // existing-browser discovery/chat call there.
       if (selector !== undefined && selector !== null)
-        throw new Error("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: existing-browser mode uses your already-open browser tab and its own session; per-account entries belong to the isolated-profile mode. Remove existingBrowser for this site to use account profiles")
+        throw new Error("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: existing-browser mode uses your already-open browser tab and its own session; per-account entries belong to the isolated-profile mode. Set existingBrowser to false for this site to use account profiles")
       if (!EXISTING_BROWSER_CHAT_SITES.includes(site))
         throw new Error("EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser model discovery and chat are wired only for Duck.ai, Gemma AI, Arena and DeepSeek Chat; this site fails closed and nothing was dispatched")
       if (!this.runtimes.has(site)) this.runtimes.set(site, this.runtimeFactory(site))

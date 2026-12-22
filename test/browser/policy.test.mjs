@@ -195,8 +195,29 @@ test("disabled Stop controls are not active generation evidence", async () => {
 })
 
 test("every website exposes exactly two browser methods without promising unavailable Google login", async () => {
+  // Default (owner rule 2026-12-22): existing-browser tab, no cookie
+  // paste, no prompts; unwired sites are labelled chat-map-missing
+  // and fail closed. Wired: duckai/gemma/arena/deepseek.
   for (const site of SITES) {
     const plugin = await defineBrowserProvider(site.id)({})
+    try {
+      expect(plugin.auth.methods).toHaveLength(2)
+      expect(plugin.auth.methods.every((method) => method.type === "oauth")).toBe(true)
+      expect(plugin.auth.methods.every((method) => method.prompts === undefined)).toBe(true)
+      expect(plugin.auth.methods.every((method) => method.label.includes("existing browser"))).toBe(true)
+      expect(plugin.auth.methods[1].label).toContain("no cookie paste")
+      expect(plugin.auth.methods.every((method) => !method.label.includes("Paste own site cookies"))).toBe(true)
+      expect(plugin.auth.methods.every((method) => !method.label.includes("isolated browser"))).toBe(true)
+      expect(plugin.auth.methods.every((method) => !method.label.includes("Google"))).toBe(true)
+      const wired = ["duckai", "gemma", "arena", "deepseek"].includes(site.id)
+      expect(plugin.auth.methods[0].label.includes("chat map missing")).toBe(!wired)
+      if (wired) expect(plugin.auth.methods[0].label).toBe("Connect website · existing browser tab")
+    } finally { await plugin.dispose() }
+  }
+  // Explicit existingBrowser: false keeps the isolated profile with
+  // its two entries: browser/guest and own-site cookie paste.
+  for (const site of SITES) {
+    const plugin = await defineBrowserProvider(site.id)({}, { existingBrowser: false })
     try {
       expect(plugin.auth.methods).toHaveLength(2)
       expect(plugin.auth.methods.every((method) => method.type === "oauth")).toBe(true)
@@ -307,7 +328,7 @@ test("host option two invokes cookie entry, never Google", async () => {
   BrowserRuntime.prototype.authorize = async function (mode) { modes.push([this.site.id, mode]); return { method: "auto", instructions: "fixture" } }
   try {
     for (const id of ["arena", "gemma", "askai", "g4f", "t3-chat"]) {
-      const plugin = await defineBrowserProvider(id)({})
+      const plugin = await defineBrowserProvider(id)({}, { existingBrowser: false })
       try { await plugin.auth.methods[1].authorize() }
       finally { await plugin.dispose() }
     }
@@ -317,7 +338,7 @@ test("host option two invokes cookie entry, never Google", async () => {
 
 test("cookie-paste method declares one password prompt for the inline paste", async () => {
   for (const site of SITES) {
-    const plugin = await defineBrowserProvider(site.id)({})
+    const plugin = await defineBrowserProvider(site.id)({}, { existingBrowser: false })
     try {
       const method = plugin.auth.methods[1]
       expect(method.prompts).toHaveLength(1)
@@ -331,13 +352,21 @@ test("cookie-paste method declares one password prompt for the inline paste", as
       expect(typeof prompt.placeholder).toBe("string")
       expect(prompt.placeholder.length).toBeGreaterThan(0)
       expect(typeof prompt.validate).toBe("function")
-      expect(prompt.validate("invalid-json")).toContain("has no cookie name")
-      expect(prompt.validate("invalid-json")).toContain("name=value")
-      expect(prompt.validate("invalid-json")).not.toContain("invalid-json")
-      // A plain name=value paste is accepted, and a bare value is refused
-      // with guidance instead of being guessed at.
+      if (site.id === "infinall") {
+        // Infinall's exact primary name (refresh_token) is reviewed,
+        // so a bare value maps to it; no other site guesses a name.
+        expect(prompt.validate("invalid-json")).toBeNull()
+        expect(prompt.validate("fixture-only")).toBeNull()
+      } else {
+        expect(prompt.validate("invalid-json")).toContain("has no cookie name")
+        expect(prompt.validate("invalid-json")).toContain("name=value")
+        expect(prompt.validate("invalid-json")).not.toContain("invalid-json")
+        // A bare value is refused with guidance instead of being
+        // guessed at.
+        expect(prompt.validate("fixture-only")).toContain("name=value")
+      }
+      // A plain name=value paste is accepted.
       expect(prompt.validate("session=fixture-only")).toBeNull()
-      expect(prompt.validate("fixture-only")).toContain("name=value")
       const domain = new URL(site.url).hostname
       expect(prompt.validate(JSON.stringify([{ name: "session", value: "fixture-only", domain }]))).toBeNull()
       expect(prompt.validate(JSON.stringify([{ name: "session", value: "fixture-only", domain, expires: 1 }]))).toContain("A cookie has expired")
@@ -354,7 +383,7 @@ test("cookie-paste authorize passes the host's inputs through to the runtime", a
   const root = await realpath(await mkdtemp(join(tmpdir(), "multiverse-inline-paste-")))
   const previous = process.env.MULTIVERSE_BROWSER_DIR
   process.env.MULTIVERSE_BROWSER_DIR = root
-  const plugin = await defineBrowserProvider("gemma")({}, { executablePath: "/nonexistent" })
+  const plugin = await defineBrowserProvider("gemma")({}, { existingBrowser: false, executablePath: "/nonexistent" })
   try {
     const value = JSON.stringify([{ name: "session", value: "fixture-only", domain: "gemmaai.online", path: "/", secure: true, httpOnly: true, sameSite: "lax" }])
     // The inputs object is unwrapped: a broken pass-through would fail
@@ -386,7 +415,7 @@ test("cookie-paste authorize passes the host's inputs through to the runtime", a
 })
 
 test("Infinall prompt accepts the copied refresh_token value and explains the site-only binding", async () => {
-  const plugin = await defineBrowserProvider("infinall")({})
+  const plugin = await defineBrowserProvider("infinall")({}, { existingBrowser: false })
   try {
     const prompt = plugin.auth.methods[1].prompts[0]
     expect(prompt.validate("fixtureHeader.fixturePayload.fixtureSignature")).toBeNull()
@@ -396,7 +425,7 @@ test("Infinall prompt accepts the copied refresh_token value and explains the si
 })
 test("other sites explain a missing cookie name without exposing pasted token contents", async () => {
   for (const id of ["arena", "askai", "t3-chat"]) {
-    const plugin = await defineBrowserProvider(id)({})
+    const plugin = await defineBrowserProvider(id)({}, { existingBrowser: false })
     try {
       const message = plugin.auth.methods[1].prompts[0].validate("fixtureHeader.fixturePayload.fixtureSignature")
       expect(message).toContain("cookie name")

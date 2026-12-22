@@ -219,7 +219,9 @@ test("duckai cookie entry accepts own-site JSON now that the live map is complet
     expect((await send(JSON.stringify([{ name: "session", value: "fixture", domain: "accounts.google.com" }]))).status).toBe(409)
     expect(seen.opened).toBe(0)
     const value = JSON.stringify([{ name: "session", value: "fixture-only", domain: "duck.ai" }])
-    expect((await send(value)).status).toBe(200)
+    // Import auto-validates; the mock page is not ready, so the
+    // precise failure returns with the import retained.
+    expect((await send(value)).status).toBe(409)
     expect(seen.opened).toBe(1)
     expect(added).toHaveLength(1)
     expect(seen.navigations).toEqual(["https://duck.ai/"])
@@ -250,20 +252,17 @@ for (const id of ["arena", "infinall"]) {
       } else expect(html).toContain("Cookie entry is step 1")
       expect(seen.opened).toBe(0)
       const send = (cookies) => fetch(`${flow.url}/cookies`, { method: "POST", headers: { origin: new URL(flow.url).origin }, body: new URLSearchParams({ cookies }) })
-      expect((await send("private-not-parsed")).status).toBe(409)
-      expect(await (await send("private-not-parsed")).text()).not.toContain("private-not-parsed")
+      expect((await send("{private-not-parsed")).status).toBe(409)
+      expect(await (await send("{private-not-parsed")).text()).not.toContain("private-not-parsed")
       expect(seen.opened).toBe(0)
       const domain = id === "arena" ? "arena.ai" : "app.infinall.ai"
       const value = JSON.stringify([{ name: "session", value: "fixture-only", domain, path: "/", secure: true, httpOnly: true, sameSite: "lax" }])
-      expect((await send(value)).status).toBe(200)
+      const catalogueKeysBefore = [...runtime.catalogues.keys()]
+      const observed = await send(value)
+      expect(observed.status).toBe(409)
       expect(seen.opened).toBe(1)
       expect(seen.added).toHaveLength(1)
       expect(seen.navigations).toEqual([siteById(id).url])
-      expect((await send(value)).status).toBe(409)
-      expect(seen.added).toHaveLength(1)
-      const catalogueKeysBefore = [...runtime.catalogues.keys()]
-      const observed = await fetch(flow.url, { method: "POST", headers: { origin: new URL(flow.url).origin } })
-      expect(observed.status).toBe(409)
       const text = await observed.text()
       if (id === "arena") {
         // Mock page cannot validate candidate locators: fail closed,
@@ -299,7 +298,7 @@ test("cookie text validates own-site JSON before launch, applies once then navig
     expect((await send(JSON.stringify([{ name: "session", value: "fixture", domain: "accounts.google.com" }]))).status).toBe(409)
     expect(seen.opened).toBe(0)
     const value = JSON.stringify([{ name: "session", value: "fixture-only", domain: "gemmaai.online" }])
-    expect((await send(value)).status).toBe(200)
+    expect((await send(value)).status).toBe(409)
     expect(seen.opened).toBe(1)
     expect(added).toHaveLength(1)
     expect(seen.navigations).toEqual(["https://gemmaai.online/chat"])
@@ -398,8 +397,9 @@ test("inline cookie paste on a mapped site starts the browser once and fails clo
     expect(flow.instructions).toContain("No helper page was opened")
     expect(runtime.helpers.size).toBe(0)
     // The mocked page has no editable composer, so discovery cannot run:
-    // the inline attempt fails closed instead of connecting.
-    await expect(flow.callback()).rejects.toThrow("BROWSER_NOT_READY")
+    // the inline attempt fails closed instead of connecting, with the
+    // precise discovery code (not a generic BROWSER_NOT_READY mask).
+    await expect(flow.callback()).rejects.toThrow(/BROWSER_[A-Z_]+: cookies were applied/)
     expect(seen.opened).toBe(1)
     expect(seen.added).toHaveLength(1)
     expect(seen.navigations).toEqual(["https://gemmaai.online/chat"])
@@ -485,7 +485,7 @@ test("a second inline cookie paste during a pending flow is refused, never silen
     // After cancellation the paste is accepted as a fresh attempt.
     const next = await runtime.authorize("cookie-paste", "session=fixture-only")
     expect(next.url).toBe("")
-    await expect(next.callback()).rejects.toThrow("BROWSER_NOT_READY")
+    await expect(next.callback()).rejects.toThrow(/BROWSER_[A-Z_]+: cookies were applied/)
   }, "gemma")
 })
 
@@ -493,7 +493,7 @@ test("inline cookie paste failure preserves profile; reconnect reuses it without
   await fixture(async (runtime, seen) => {
     const value = "session=fixture-only"
     const first = await runtime.authorize("cookie-paste", value)
-    await expect(first.callback()).rejects.toThrow("BROWSER_NOT_READY")
+    await expect(first.callback()).rejects.toThrow(/BROWSER_[A-Z_]+: cookies were applied/)
     expect(seen.profiles).toHaveLength(1)
     const second = await runtime.authorize("cookie-paste", value)
     await expect(second.callback()).rejects.toThrow("no re-paste is needed")

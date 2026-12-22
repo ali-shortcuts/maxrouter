@@ -107,7 +107,10 @@ function safeDetail(code, error) {
   const prefix = `${code}: `
   if (!message.startsWith(prefix)) return null
   const detail = message.slice(prefix.length).replace(/\s+/g, " ").trim()
-  if (!detail || detail.length > 400) return null
+  // Bound covers this project's longest fixed guidance string (the
+  // existing-browser one-time setup guidance, 440 chars); anything
+  // longer is not a fixed local string and stays code-only.
+  if (!detail || detail.length > 600) return null
   if (/https?:\/\/|www\./i.test(detail)) return null
   if (/[^\s@]+@[^\s@]+\.[^\s@]+/.test(detail)) return null
   if (/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(detail)) return null

@@ -176,7 +176,7 @@ test("provider fetch error carries code, guidance and sanitized guard state", as
   }
   let hooks
   try {
-    hooks = await defineBrowserProvider("gemma")({})
+    hooks = await defineBrowserProvider("gemma")({}, { existingBrowser: false })
     const loader = await hooks.auth.loader(async () => ({
       type: "oauth", access: "11111111-2222-4333-8444-555555555555",
       refresh: "browser:gemma"

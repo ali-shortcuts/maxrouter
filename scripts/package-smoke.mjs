@@ -39,18 +39,29 @@ for (const plugin of Object.entries(plugins).map(([, plugin]) => plugin)) {
     continue
   }
   authHooks += 1
+  // Default (v0.5 owner rule): existing-browser tab, no Confirm tab,
+  // no cookie paste, no prompts on either entry.
+  const isolated = await plugin({}, { existingBrowser: false })
   try {
     assert.equal(hook.auth.methods.length, 2)
-    assert.match(hook.auth.methods[1].label, /Paste own site cookies/)
-    assert.doesNotMatch(hook.auth.methods[1].label, /Google/)
-    if (hook.auth.provider === "infinall") {
-      assert.equal(hook.auth.methods[1].prompts[0].validate("fixtureHeader.fixturePayload.fixtureSignature"), null)
-      assert.match(hook.auth.methods[1].prompts[0].message, /refresh_token/)
-    }
+    assert.match(hook.auth.methods[0].label, /existing browser/)
+    assert.match(hook.auth.methods[1].label, /existing browser.*no cookie paste/)
+    assert.doesNotMatch(hook.auth.methods[1].label, /Paste own site cookies|Google/)
     assert.equal(hook.auth.methods[0].prompts, undefined)
+    assert.equal(hook.auth.methods[1].prompts, undefined)
     assert.ok(hook.auth.methods.every((method) => method.type === "oauth" && typeof method.authorize === "function"))
+    // Explicit isolated opt-in keeps the cookie-entry method exactly.
+    assert.equal(isolated.auth.methods.length, 2)
+    assert.match(isolated.auth.methods[1].label, /Paste own site cookies/)
+    assert.doesNotMatch(isolated.auth.methods[1].label, /Google/)
+    if (isolated.auth.provider === "infinall") {
+      assert.equal(isolated.auth.methods[1].prompts[0].validate("fixtureHeader.fixturePayload.fixtureSignature"), null)
+      assert.match(isolated.auth.methods[1].prompts[0].message, /refresh_token/)
+    }
+    assert.equal(isolated.auth.methods[0].prompts, undefined)
+    assert.ok(isolated.auth.methods.every((method) => method.type === "oauth" && typeof method.authorize === "function"))
   }
-  finally { await hook.dispose() }
+  finally { await hook.dispose(); await isolated.dispose() }
 }
 assert.equal(authHooks, 8)
 const cliHelp = execFileSync(process.execPath, [resolve(pkgPath, "..", "bin/maxrouter.mjs"), "help"], { encoding: "utf8" })
@@ -89,7 +100,13 @@ try {
   const response = await client.callTool({ name: "maxrouter_sites", arguments: {} })
   const sites = JSON.parse(response.content[0].text).sites
   assert.equal(sites.length, 8)
-  assert.ok(sites.every((site) => site.connectionConfigured === false && site.liveChatVerified === false))
+  // Existing-browser default: the four wired sites report configured
+  // (tab route ready, still no live claim); the other four fail
+  // closed unconfigured. No site claims live verification.
+  const wired = new Set(["duckai", "gemma", "arena", "deepseek"])
+  assert.ok(sites.every((site) => site.existingBrowser === true
+    && site.connectionConfigured === wired.has(site.id)
+    && site.liveChatVerified === false))
   console.log("Installed MCP CLI: stdio initialization, seven maxrouter tools plus seven multiverse aliases and offline eight-site status OK")
 } finally {
   await client.close()

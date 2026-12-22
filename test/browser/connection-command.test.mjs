@@ -1,6 +1,31 @@
-import { test, expect } from "bun:test"
+import { test, expect, beforeAll, afterAll } from "bun:test"
 import { execFileSync } from "node:child_process"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
+
+// These tests exercise the isolated-profile connection flow
+// (manual Google / cookie paste / Confirm callback / saved
+// profile). Existing-browser is the default Connect path, so the
+// fixture sites opt into the isolated profile explicitly.
+let configRoot, previousConfigDir
+beforeAll(async () => {
+  previousConfigDir = process.env.MAXROUTER_CONFIG_DIR
+  configRoot = await mkdtemp(join(tmpdir(), "maxrouter-connection-command-"))
+  await writeFile(join(configRoot, "browser.json"), JSON.stringify({
+    sites: {
+      gemma: { existingBrowser: false },
+      arena: { existingBrowser: false }
+    }
+  }))
+  process.env.MAXROUTER_CONFIG_DIR = configRoot
+})
+afterAll(async () => {
+  if (previousConfigDir === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+  else process.env.MAXROUTER_CONFIG_DIR = previousConfigDir
+  await rm(configRoot, { recursive: true, force: true })
+})
 
 const cli = fileURLToPath(new URL("../../bin/opencode-multiverse-auth.mjs", import.meta.url))
 test("CLI help exposes the distinct manual Google connection flag", () => {

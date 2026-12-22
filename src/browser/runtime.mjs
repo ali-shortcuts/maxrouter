@@ -6,7 +6,7 @@ import { newProfileId, profilePath, validProfileId, removeProfile, readPreserved
 import { assertReady, freshChat, waitForIdle, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, observeAuthenticatedSession, describeSessionObservation, attachLayoutDiagnostics, attachSnifferDiagnostics, inspectTurnState, captchaError, hasVisibleChallenge, waitChallengeClear } from "./ui.mjs"
 import { confirmationPage } from "./confirmation.mjs"
 import { discoverDeepSeekModels, selectDeepSeekMode, freshDeepSeekChat, assertDeepSeekReady, assertDeepSeekAnswerHistory, inspectDeepSeekTurnState, sendDeepSeekChat } from "./deepseek-driver.mjs"
-import { createSiteCookieImporter, parseSiteCookies } from "./cookies.mjs"
+import { cookieMonitorCounts, createSiteCookieImporter, parseSiteCookies } from "./cookies.mjs"
 import { ConversationPool, messageKeys, validConversationKey, digest, appendAnswerHash } from "./conversations.mjs"
 import { normalizeToolRequest, toolCallInstructionsFor, classifySiteToolResponse, toolCallRepairPrompt, MAX_TOOL_CALL_REPAIRS, toolResultPrompt, toolResultDelivery, hostAssistantMessage, TOOL_CALL_OPEN, TOOL_CALL_CLOSE } from "./tool-calls.mjs"
 import { createModelIdentity, classifyModelId, legacyModelId, matchesLegacyModelId, modelScopeKey } from "./model-identity.mjs"
@@ -2652,7 +2652,7 @@ export class BrowserRuntime {
         const rows = parseSiteCookies(inlineCookies, this.site)
         await this.recordBug({ step: "cookie-validate", authPath: "cookie-paste",
           outcome: "succeeded", code: "COOKIE_VALIDATE_OK",
-          counts: { cookieRows: rows.length, failures: rows.droppedCount || 0 },
+          counts: cookieMonitorCounts(rows),
           windowState: "not-opened", profileState: "not-created", dispatchCount: 0 })
       } catch (error) {
         await this.recordBug({ step: "cookie-validate", authPath: "cookie-paste",
@@ -2817,7 +2817,7 @@ export class BrowserRuntime {
         }
         await this.recordBug({ step: "cookie-validate", authPath: "cookie-paste",
           outcome: "succeeded", code: "COOKIE_VALIDATE_OK",
-          counts: { cookieRows: validatedRows.length, failures: validatedRows.droppedCount || 0 },
+          counts: cookieMonitorCounts(validatedRows),
           windowState: "not-opened", profileState: "preserved", dispatchCount: 0 })
         if (finished || this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
         attempted = true
@@ -2829,7 +2829,11 @@ export class BrowserRuntime {
           await createSiteCookieImporter(context, page, this.site)(text)
           await this.recordBug({ step: "cookie-import", authPath: "cookie-paste",
             outcome: "succeeded", code: "COOKIE_IMPORT_OK",
-            counts: { cookieRows: validatedRows.length, failures: validatedRows.droppedCount || 0 },
+            // Duck.ai/Gemma discovery can succeed as guest: an
+            // invalid session must never read as signed-in proof.
+            ...(this.site.id === "duckai" || this.site.id === "gemma"
+              ? { detailRule: "signed-in-unproven" } : {}),
+            counts: cookieMonitorCounts(validatedRows),
             windowState: "open-preserved", profileState: "preserved", dispatchCount: 0 })
           if (finished || this.disposed) { await cleanup(); throw new Error("BROWSER_RUNTIME_CLOSED") }
         } catch (error) {
@@ -2992,11 +2996,22 @@ export class BrowserRuntime {
     // returned at once, so the host's authorize call is not held by it.
     const completed = (async () => {
       if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
+      // Already validated in authorize() before any launch;
+      // re-parsing (pure, no mutation) gives the monitor counts.
+      const validatedRows = parseSiteCookies(text, this.site)
       try {
         context = await this.context(profile, { create: true, signIn: true })
         if (this.disposed) { await cleanup(); throw new Error("BROWSER_RUNTIME_CLOSED") }
         const page = context.pages()[0] || await openManagedTab(context)
         await createSiteCookieImporter(context, page, this.site)(text)
+        // Same cookie-import OK particle as helper/legacy paths:
+        // the inline path must not be invisible in the monitor.
+        await this.recordBug({ step: "cookie-import", authPath: "cookie-paste",
+          outcome: "succeeded", code: "COOKIE_IMPORT_OK",
+          ...(this.site.id === "duckai" || this.site.id === "gemma"
+            ? { detailRule: "signed-in-unproven" } : {}),
+          counts: cookieMonitorCounts(validatedRows),
+          windowState: "open-preserved", profileState: "preserved", dispatchCount: 0 })
         if (this.disposed) { await cleanup(); throw new Error("BROWSER_RUNTIME_CLOSED") }
       } catch (error) {
         await cleanup()
@@ -3016,6 +3031,8 @@ export class BrowserRuntime {
         throw error
       }
       // Same validate/observe logic as the helper path's validate().
+      const validateStarted = Date.now()
+      let confirmFailureRecorded = false, lastConfirmError = null
       for (const candidate of context.pages()) {
         let candidateUrl = null
         try { candidateUrl = candidate.url() } catch { continue }
@@ -3046,8 +3063,13 @@ export class BrowserRuntime {
           await this.#settlePreservedProfile(profile, bound, mappingRequired)
           return this.#credential(profile, "cookie-paste", bound)
         } catch (error) {
-          await this.recordDeepseekLoginGate(error,
-            "cookie-paste", "cookie-paste")
+          // Precise confirm-failure particle + code, exactly as
+          // the helper path: discarding the discovery error left
+          // a generic BROWSER_NOT_READY and no monitor trace.
+          confirmFailureRecorded = true
+          lastConfirmError = error
+          await this.recordConfirmFailure("cookie-paste", "cookie-paste",
+            error, validateStarted, { forceBlocked: this.arenaCandidate })
         }
       }
       await cleanup()
@@ -3055,7 +3077,10 @@ export class BrowserRuntime {
       // redirect) must not mask the known missing map.
       if (mappingRequired)
         return { type: "failed", error: "BROWSER_MAPPING_REQUIRED: Cookie paste applied (sign-in state not proven), but chat is unavailable until a reviewed chat map is configured. The page could not be observed on the site (it may have redirected to a login page), so no controls are reported. No chat was sent. The isolated profile is preserved and reused by the next Connect." }
-      throw new Error("BROWSER_NOT_READY: cookies were applied and the isolated profile is preserved; finish any consent/language/sign-in screen in the browser window, then reconnect — no re-paste is needed")
+      if (!confirmFailureRecorded)
+        await this.recordConfirmFailure("cookie-paste", "cookie-paste",
+          new Error("BROWSER_NOT_READY"), validateStarted)
+      throw new Error(`${this.confirmFailureCode(lastConfirmError) || "BROWSER_NOT_READY"}: cookies were applied and the isolated profile is preserved; finish any consent/language/sign-in screen in the browser window, then reconnect — no re-paste is needed`)
     })()
     completed.catch(() => {})
     return {
@@ -3159,12 +3184,14 @@ export class BrowserRuntime {
           }
           await this.recordBug({ step: "cookie-validate", authPath: "cookies",
             outcome: "succeeded", code: "COOKIE_VALIDATE_OK",
-            counts: { cookieRows: rows.length, failures: rows.droppedCount || 0 },
+            counts: cookieMonitorCounts(rows),
             windowState: "open-preserved", profileState: "preserved", dispatchCount: 0 })
           await cookieImporter(text)
           await this.recordBug({ step: "cookie-import", authPath: "cookies",
             outcome: "succeeded", code: "COOKIE_IMPORT_OK",
-            counts: { cookieRows: rows.length, failures: rows.droppedCount || 0 },
+            ...(this.site.id === "duckai" || this.site.id === "gemma"
+              ? { detailRule: "signed-in-unproven" } : {}),
+            counts: cookieMonitorCounts(rows),
             windowState: "open-preserved", profileState: "preserved", dispatchCount: 0 })
         } } : {}),
         validate: async () => {
@@ -4311,6 +4338,7 @@ export class BrowserRuntime {
       entries: pool?.entries.size || 0,
       warmPages: pool?.warmPages.size || 0,
       uncertain: pool?.uncertain.size || 0,
+      guardSaturated: pool?.uncertainSaturated ? 1 : 0,
       pages: context ? context.pages().filter((page) => !page.isClosed()).length : 0,
       queueDepth: this.queueDepths.get(profile) || 0,
       claimCounts: pool?.claimCounts() ?? null
@@ -4322,7 +4350,7 @@ export class BrowserRuntime {
     try { state = this.stateCounts(profile) } catch { return error }
     Object.defineProperties(error, {
       snifferState: { value: state, configurable: true },
-      stateDetail: { value: `state=lane${state.laneActive}/${state.laneWaiters},gate${state.gatePages},entries${state.entries},warm${state.warmPages},uncertain${state.uncertain},pages${state.pages}`, configurable: true }
+      stateDetail: { value: `state=lane${state.laneActive}/${state.laneWaiters},gate${state.gatePages},entries${state.entries},warm${state.warmPages},uncertain${state.uncertain},guardSaturated${state.guardSaturated},pages${state.pages}`, configurable: true }
     })
     return error
   }
@@ -4509,7 +4537,15 @@ export class BrowserRuntime {
   // previous manual release left it stranded) and only takes the
   // entry at the head of the queue. A busy/reserved entry refuses
   // precise instead of queueing a shape pool.find cannot validate.
-  async claimManualEntry(pool, entry, keys, signal, deadline = null) {
+  // A saturated uncertain-turn guard refuses every dispatching
+  // manual claim (repair continuation, resumeEntry, internal
+  // resume) exactly like pool.claim/find/create: no entry is taken
+  // and nothing is sent until the host restarts. The sole
+  // exemption is the reconcile-only handle, which reads landed
+  // evidence and dispatches nothing itself; any resumed dispatch
+  // loops back through the guarded pool claim.
+  async claimManualEntry(pool, entry, keys, signal, deadline = null, { allowSaturated = false } = {}) {
+    if (!allowSaturated) pool.assertGuardNotSaturated()
     let waiter = null
     try {
       for (;;) {
@@ -4518,6 +4554,8 @@ export class BrowserRuntime {
         entry.claimWaiters ??= []
         const head = entry.claimWaiters.find((candidate) => !candidate.settled)
         if (!head || head === waiter) {
+          // Saturation may have latched while this claim queued.
+          if (!allowSaturated) pool.assertGuardNotSaturated()
           if (waiter) pool._removeWaiter(entry.claimWaiters, waiter)
           entry.busy = true
           entry.lastUsed = pool.clock()
@@ -5211,7 +5249,7 @@ export class BrowserRuntime {
           // resumed internal dispatch re-claims normally below.
           let reconcileHandle
           try {
-            reconcileHandle = await this.claimManualEntry(pool, entry, keys, opSignal, deadline)
+            reconcileHandle = await this.claimManualEntry(pool, entry, keys, opSignal, deadline, { allowSaturated: true })
           } catch (claimError) {
             if (!String(claimError?.message || "").startsWith("BROWSER_CONVERSATION_BUSY"))
               throw claimError

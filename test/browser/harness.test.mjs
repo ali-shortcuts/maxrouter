@@ -1,4 +1,4 @@
-import { test, expect } from "bun:test"
+import { test, expect, beforeAll, afterAll } from "bun:test"
 import { mkdtemp, readFile, writeFile, stat, rm } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
@@ -8,6 +8,34 @@ import { digest } from "../../src/browser/conversations.mjs"
 import { BrowserRuntime } from "../../src/browser/runtime.mjs"
 
 const message = [{ role: "user", content: "fixture question" }]
+// This file's subject is the isolated-profile harness: fixed
+// profile routing, unconfigured-site login refusal, L4 claims,
+// checkpoints and tool opt-ins. Pin a config dir that opts every
+// site out of the existing-browser default (explicit
+// existingBrowser: false) so fixtures are hermetic against the
+// owner's real config; the default itself is covered by
+// existing-browser-default.test.mjs. Env is restored after the file.
+let isolatedConfigDir = null, previousConfigEnv = null
+beforeAll(async () => {
+  isolatedConfigDir = await mkdtemp(join(tmpdir(), "maxrouter-harness-isolated-"))
+  previousConfigEnv = [process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR]
+  process.env.MAXROUTER_CONFIG_DIR = isolatedConfigDir
+  delete process.env.MULTIVERSE_CONFIG_DIR
+  const sites = Object.fromEntries(
+    ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
+      .map((id) => [id, { existingBrowser: false }]))
+  await writeFile(join(isolatedConfigDir, "browser.json"),
+    JSON.stringify({ sites }), { mode: 0o600 })
+})
+afterAll(async () => {
+  if (previousConfigEnv) {
+    if (previousConfigEnv[0] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    else process.env.MAXROUTER_CONFIG_DIR = previousConfigEnv[0]
+    if (previousConfigEnv[1] === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
+    else process.env.MULTIVERSE_CONFIG_DIR = previousConfigEnv[1]
+  }
+  if (isolatedConfigDir) await rm(isolatedConfigDir, { recursive: true, force: true })
+})
 test("connection references are site-scoped UUIDs, merged atomically without storing credentials", async () => {
   const root = await mkdtemp(join(tmpdir(), "multiverse-connections-"))
   const file = join(root, "connections.json")
@@ -569,7 +597,7 @@ test("harness models forwards only the live exact-identity owner opt-in from con
   })
   try {
     await writeFile(join(root, "browser.json"), JSON.stringify({
-      sites: { duckai: { toolOptIns: [optInFor(optedId), optInFor(failedId)] } }
+      sites: { duckai: { existingBrowser: false, toolOptIns: [optInFor(optedId), optInFor(failedId)] } }
     }))
     const listed = await harness.models({ site: "duckai" })
     expect(listed.models[0].toolOptIn).toEqual(optInFor(optedId))

@@ -47,7 +47,7 @@ const COUNT_KEYS = ["composer", "send", "newChat", "modelTrigger",
 // gate or a full lane never reaches a page, so it has no structural
 // snapshot. Numeric counts only, fixed keys; anything else dropped.
 const STATE_KEYS = ["laneActive", "laneWaiters", "gatePages", "entries", "warmPages",
-  "uncertain", "pages", "queueDepth"]
+  "uncertain", "guardSaturated", "pages", "queueDepth"]
 const plain = (value) => value !== null && typeof value === "object" && !Array.isArray(value)
 const token = (value) => {
   if (typeof value !== "string") return null

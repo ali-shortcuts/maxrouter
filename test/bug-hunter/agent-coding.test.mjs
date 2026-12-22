@@ -34,7 +34,7 @@ test("agent-coding: many parameters/constraints preserved exactly host -> plugin
     seen = request
     return { text: "done", conversationId: "conv-x", cached: false }
   }
-  const hooks = await defineBrowserProvider("duckai")({})
+  const hooks = await defineBrowserProvider("duckai")({}, { existingBrowser: false })
   try {
     const loader = await hooks.auth.loader(async () =>
       ({ type: "oauth", access: newProfileId(), refresh: "browser:duckai" }))
