@@ -24,7 +24,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # CI-green gate: a release may only ship from the exact commit
-      # whose CI (unit matrix, audit, DSH types, all 16 browser
+      # whose CI (24 required checks: unit matrix incl. node 24,
+        # runtime + full-tree audits, DSH types, all 16 browser
       # shards, tarball smoke) completed green. The browser suite is
       # deliberately not re-run in this job (see below), so this
       # gate is what makes that safe: no green CI for this SHA, no
