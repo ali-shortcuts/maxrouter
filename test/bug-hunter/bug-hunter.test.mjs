@@ -54,7 +54,7 @@ test("bug-hunter: cookie parser never echoes input and always codes rejections",
           expect(row.value.length).toBeGreaterThan(0)
           expect(/[\x00-\x20\x7f;]/.test(row.value)).toBe(false)
           const domain = (row.domain || new URL(row.url).hostname).replace(/^\./, "")
-          expect(domain.includes("google.com")).toBe(false)
+          expect(domain === "google.com" || domain.endsWith(".google.com")).toBe(false)
           if (row.expires !== undefined) expect(row.expires).toBeGreaterThan(Date.now() / 1000)
         }
       }

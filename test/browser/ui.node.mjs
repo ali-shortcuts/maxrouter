@@ -1180,7 +1180,7 @@ test("inline cookie paste returns no URL and connects a mapped site from the pas
   try {
     const value = JSON.stringify([{ name: "fixture_session", value: "synthetic-inline", domain: "gemmaai.online", path: "/", secure: true, httpOnly: true, sameSite: "lax" }])
     const flow = await runtime.authorize("cookie-paste", value)
-    assert.equal(helperUrl(runtime), "")
+    assert.equal(flow.url, "")
     assert.equal(flow.method, "auto")
     assert.match(flow.instructions, /No helper page was opened/)
     assert.equal(runtime.helpers.size, 0)
@@ -2523,8 +2523,15 @@ test("OpenCode 2 setup routes streamed Requests locally, reuses conversations an
       const flow = await methods[0].authorize({})
       assert.equal(flow.mode, "auto")
       assert.equal(flow.url, "")
-      const fixtureContext = (await [...fixtures.values()][0]).context
-      const confirmUrl = fixtureContext.pages().find((page) => page.url().startsWith("http://127.0.0.1:")).url()
+      // Each account profile has its own fixture context; the
+      // Confirm tab lives in the newest one, not always the first.
+      let confirmUrl
+      for (const pending of fixtures.values()) {
+        const page = (await pending).context.pages()
+          .find((candidate) => candidate.url().startsWith("http://127.0.0.1:"))
+        if (page) confirmUrl = page.url()
+      }
+      assert.ok(confirmUrl)
       assert.equal((await fetch(confirmUrl, { method: "POST", headers: { origin: new URL(confirmUrl).origin } })).status, 200)
       active = await flow.callback
       return active
@@ -2837,7 +2844,8 @@ test("runtime refuses native model drift caused by filling the first turn before
     const model = [...(await runtime.models(profile)).keys()][1]
     await assert.rejects(runtime.chatTurn(profile, { model, messages: [{ role: "user", content: "model-drift first turn" }] }, undefined, { key: "first-model-drift" }), /BROWSER_CONVERSATION_CONFLICT/)
     assert.equal(submissions.length, 0)
-    assert.equal(runtime.pool(profile).entries.size, 0)
+    // Durable keyed pre-dispatch refusal keeps the resumable entry/tab.
+    assert.equal(runtime.pool(profile).entries.size, 1)
     assert.equal(runtime.pool(profile).uncertain.size, 0)
   } finally { await runtime.dispose(); await context.close() }
 })
@@ -2934,6 +2942,7 @@ test("failed confirmation offers real Back and Cancel controls without opening a
   const helper = await confirmationPage({ label: "Fixture site", validate: async () => {
     checks++
     if (!ready) throw new Error("private-fixture-selector-and-token")
+    return 1 // discovered model count; confirm requires a positive count
   } })
   const context = await browser.newContext()
   try {
@@ -3337,6 +3346,9 @@ for (const [status, code] of [[403, "BROWSER_ACCESS_DENIED"], [429, "BROWSER_RAT
       let visits = 0, dispatches = 0
       await context.exposeBinding("recordSubmit", () => { dispatches++ })
       await context.route("**/*", (route) => {
+        // The one-window Confirm tab is loopback; only the site
+        // document is refused, everything else external aborts.
+        if (route.request().url().startsWith("http://127.0.0.1:")) return route.continue()
         if (route.request().url() !== siteById("g4f").url) return route.abort()
         visits++
         return route.fulfill({ status: stage === "chat" && visits === 1 ? 200 : status, contentType: "text/html", body: html() })
@@ -3452,11 +3464,10 @@ for (const accept of [false, true]) {
   test(`manual Google CLI ${accept ? "stores only confirmed DOM-ready profile" : "cancels without saving"} with no chat dispatch`, async () => {
     const { runConnection } = await import("../../src/browser/connection-command.mjs")
     const { context, submissions } = await fixture({}, siteById("gemma"))
-    const helperContext = await browser.newContext()
     const runtime = new BrowserRuntime("gemma", { selectors })
     runtime.context = async () => context
     let opened
-    const helperUrl = new Promise((resolve) => { opened = resolve })
+    const helperReady = new Promise((resolve) => { opened = resolve })
     const saved = [], deleted = [], errors = []
     let running
     try {
@@ -3464,11 +3475,13 @@ for (const accept of [false, true]) {
         runtimeFactory: () => runtime,
         saveConnection: async (...args) => { saved.push(args) },
         deleteProfile: async (...args) => { deleted.push(args) },
-        log: (text) => { if (text.startsWith("Open this short-lived local confirmation page: ")) opened(text.split("page: ")[1]) },
+        log: (text) => { if (text.startsWith("One MaxRouter window is open:")) opened() },
         reportError: (text) => errors.push(text)
       })
-      const page = await helperContext.newPage()
-      await page.goto(await helperUrl)
+      await helperReady
+      // One window: the Confirm tab is already open in this context.
+      const page = context.pages().find((candidate) => candidate.url().startsWith("http://127.0.0.1:"))
+      assert.ok(page)
       assert.equal(saved.length, 0)
       assert.equal(await page.getByRole("heading", { name: "Manual Google sign-in", exact: true }).count(), 1)
       assert.equal(await page.locator('input[type="file"], input[type="password"]').count(), 0)
@@ -3487,7 +3500,6 @@ for (const accept of [false, true]) {
     } finally {
       await runtime.dispose()
       await running?.catch(() => {})
-      await helperContext.close()
       await context.close()
     }
   })
@@ -3776,7 +3788,7 @@ test("Gemma Test Models wait for fresh-tab hydration before the single dispatch"
   }
 })
 
-for (const id of ["duckai", "g4f"]) test(`${id}: a pre-submit UI failure releases the unused session ID so the same request can retry safely`, async () => {
+for (const id of ["duckai", "g4f"]) test(`${id}: a pre-submit UI failure keeps the resumable session so the same request can retry safely`, async () => {
   const { context, page, submissions } = await fixture({}, siteById(id))
   const runtime = new BrowserRuntime(id, { selectors: id === "g4f" ? g4fSelectors : selectors, timeoutMs: 60000 })
   runtime.context = async () => context
@@ -3795,10 +3807,14 @@ for (const id of ["duckai", "g4f"]) test(`${id}: a pre-submit UI failure release
     const request = { model, messages: [{ role: "user", content: "retry only because no Send occurred" }] }
     await assert.rejects(runtime.chatTurn(profile, request, undefined, { key: "pre-submit-session" }), /BROWSER_SEND_DISABLED/)
     assert.equal(submissions.length, 0)
-    assert.deepEqual(context.pages(), [page])
-    assert.equal(runtime.pool(profile).entries.size, 0)
-    assert.equal(runtime.pool(profile).usedScopes.size, 0)
-    await page.locator("#send").evaluate((send) => { send.disabled = false })
+    // Durable keyed turn: the pre-dispatch failure keeps its entry
+    // and conversation tab (plus the anchor) so the exact turn
+    // resumes; nothing was dispatched and no second entry exists.
+    assert.equal(context.pages().length, 2)
+    assert.equal(runtime.pool(profile).entries.size, 1)
+    assert.equal(runtime.pool(profile).usedScopes.size, 1)
+    for (const open of context.pages())
+      await open.locator("#send").evaluate((send) => { send.disabled = false })
     const retried = await runtime.chatTurn(profile, request, undefined, { key: "pre-submit-session" })
     assert.equal(retried.text, "Fixture answer")
     assert.equal(submissions.length, 1)

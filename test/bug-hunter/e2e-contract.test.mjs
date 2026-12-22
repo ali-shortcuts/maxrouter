@@ -11,6 +11,7 @@ import { test, expect } from "bun:test"
 import { defineBrowserProvider } from "../../src/browser/provider.mjs"
 import { BrowserRuntime } from "../../src/browser/runtime.mjs"
 import { newProfileId } from "../../src/browser/profiles.mjs"
+import { modelIdFor } from "../../src/browser/model-identity.mjs"
 
 const url = "https://multiverse-browser.invalid/v1/chat/completions"
 async function loaderFor(siteId = "duckai", auth = true) {
@@ -25,6 +26,18 @@ const okBody = { model: "current", messages: [{ role: "user", content: "hi" }] }
 
 test("e2e-contract: synthetic chat request returns OpenAI shape, stream and non-stream", async () => {
   const original = BrowserRuntime.prototype.chatTurn
+  const originalModels = BrowserRuntime.prototype.models
+  // Tool-bearing turns pass the provider capability gate only on L4
+  // proof or a live owner opt-in: seed strict L4 flags for "current".
+  const scoped = modelIdFor({ site: "duckai", value: "model-current" })
+  const flags = { level: 4, listed: true, selectable: true, answers: true,
+    continues: true, toolMarker: true, codingLoop: false,
+    toolCallClaim: true, codingAgentClaim: false, repairAssisted: false,
+    expiresAt: Date.now() + 3_600_000 }
+  BrowserRuntime.prototype.models = async () => new Map([[scoped, {
+    id: scoped, name: "Current", value: "model-current",
+    tested: flags, modelTestFlags: flags,
+    identity: { site: "duckai", value: "model-current" } }]])
   let seen
   BrowserRuntime.prototype.chatTurn = async (profile, request, signal, scope) => {
     seen = { profile, request, scope }
@@ -33,7 +46,7 @@ test("e2e-contract: synthetic chat request returns OpenAI shape, stream and non-
   const { hooks, loader } = await loaderFor()
   try {
     const response = await post(loader, {
-      ...okBody,
+      ...okBody, model: scoped,
       tools: [{ type: "function", function: { name: "context7", parameters: { type: "object" } } }],
       tool_choice: "auto"
     })
@@ -42,14 +55,18 @@ test("e2e-contract: synthetic chat request returns OpenAI shape, stream and non-
     expect(response.headers.get("x-multiverse-conversation-id")).toBeNull()
     const payload = await response.json()
     expect(payload.choices[0].message.content).toBe("OK")
-    expect(payload.model).toBe("current")
+    expect(payload.model).toBe(scoped)
     expect(seen.request.messages[0].content).toBe("hi")
     expect(seen.request.tool_choice).toBe("auto")
     expect(seen.request.tools[0].function.name).toBe("context7")
     const streamed = await post(loader, { ...okBody, stream: true })
     expect(streamed.headers.get("content-type")).toContain("text/event-stream")
     expect(await streamed.text()).toContain("data: [DONE]")
-  } finally { BrowserRuntime.prototype.chatTurn = original; await hooks.dispose() }
+  } finally {
+    BrowserRuntime.prototype.chatTurn = original
+    BrowserRuntime.prototype.models = originalModels
+    await hooks.dispose()
+  }
 })
 
 test("e2e: every validation hop fails precisely before any browser dispatch", async () => {

@@ -117,7 +117,7 @@ describe("t3-chat two-path auth stays setup-only while the map is missing", () =
     }
     runtime.context = async () => {
       opened++
-      return { pages: () => [page], addCookies: async (rows) => { added.push(rows) }, close: async () => { closed++ }, once: () => {}, off: () => {} }
+      return { pages: () => [page], clearCookies: async () => {}, addCookies: async (rows) => { added.push(rows) }, close: async () => { closed++ }, once: () => {}, off: () => {} }
     }
     try {
       const flow = await runtime.authorize("cookie-paste")

@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test"
-import { readFileSync } from "node:fs"
+import { readFileSync, readdirSync } from "node:fs"
 
 const workflow = readFileSync(new URL("../.github/workflows/dependency-review.yml", import.meta.url), "utf8")
 
@@ -12,4 +12,56 @@ test("dependency security audit does not depend on optional GitHub Dependency Gr
   expect(audit).not.toContain("if:")
   expect(workflow).toContain("if: vars.ENABLE_GITHUB_DEPENDENCY_REVIEW == 'true'")
   expect(workflow).toContain("fail-on-severity: moderate")
+})
+
+test("CI browser shards run every browser node test file", () => {
+  const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8")
+  const files = readdirSync(new URL("./browser/", import.meta.url))
+    .filter((name) => name.endsWith(".node.mjs")).sort()
+  expect(files.length).toBeGreaterThan(0)
+  for (const file of files)
+    expect(ci).toContain(`test/browser/${file}`)
+})
+
+test("CI browser matrix shards are distinct and complete", () => {
+  const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8")
+  const labels = [...ci.matchAll(/label: ((?:ui|files)-\d+\/8)/g)]
+    .map((m) => m[1])
+  expect(labels.sort()).toEqual([
+    ...Array.from({ length: 8 }, (_, i) => `files-${i + 1}/8`),
+    ...Array.from({ length: 8 }, (_, i) => `ui-${i + 1}/8`)
+  ])
+  const uiShards = [...ci.matchAll(/ui_shard: "(\d+)\/8"/g)].map((m) => m[1])
+  const fileShards = [...ci.matchAll(/file_shard: "(\d+)\/8"/g)].map((m) => m[1])
+  expect(uiShards.sort()).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"])
+  expect(fileShards.sort()).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"])
+  // Every browser node file is listed exactly once in the file shards
+  // (ui.node.mjs runs in its own ui shards, exactly once there).
+  const files = readdirSync(new URL("./browser/", import.meta.url))
+    .filter((name) => name.endsWith(".node.mjs")).sort()
+  for (const file of files)
+    expect(ci.split(`test/browser/${file}`).length - 1).toBe(1)
+})
+
+test("release workflow gates on exact-commit CI green", () => {
+  const release = readFileSync(
+    new URL("../.github/workflows/release.yml", import.meta.url), "utf8")
+  const gate = release.slice(
+    release.indexOf("- name: exact commit CI is green"),
+    release.indexOf("- uses: actions/setup-node"))
+  expect(gate).toContain("commits/$GITHUB_SHA/check-runs")
+  expect(gate).toContain("GH_TOKEN")
+  expect(release).toContain("checks: read")
+  for (const required of ["unit (ubuntu-latest, node 20)",
+    "unit (windows-latest, node 22)",
+    "dependency audit (runtime, high+ fails)",
+    "installed tarball smoke",
+    "real Chromium ui-", "real Chromium files-"])
+    expect(gate).toContain(required)
+  expect(gate).toContain("run.conclusion !== 'success'")
+  expect(gate).not.toContain("continue-on-error")
+  expect(gate).not.toMatch(/\|\|\s*true/)
+  // Gate runs before anything is packed or uploaded.
+  expect(release.indexOf("exact commit CI is green"))
+    .toBeLessThan(release.indexOf("- name: pack"))
 })

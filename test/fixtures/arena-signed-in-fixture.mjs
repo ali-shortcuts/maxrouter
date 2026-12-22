@@ -12,7 +12,7 @@ export function arenaFixtureHtml(scenario = {}) {
   const config = JSON.stringify({
     hydration: false, narrow: false, duplicateModelTrigger: false,
     duplicateComposer: false, bothNewChat: false, termsFirst: false,
-    challenge: false, quota: false, partial: false, error: false,
+    challenge: false, quota: false, quotaAfterDispatch: false, partial: false, error: false,
     mentionActive: false, prefilledSearch: false,
     conversationLocked: false, login: false, manyModels: false,
     ...scenario
@@ -69,6 +69,7 @@ body{font-family:sans-serif} button{margin:2px}
 <script>
 const CFG = ${config};
 window.__arena = { dispatches: 0, prompts: [], termsAccepted: false,
+  repairStep: 0,
   modality: "Text", mode: "Chat", selected: { Text: "Max Router", Code: "Max Router", Search: "Max Router", Image: "Max Router" },
   filter: "Text", answers: 0 };
 const MODELS = {
@@ -214,7 +215,40 @@ function addAssistant(text) {
   window.__arena.answers += 1;
   composer.placeholder = "Ask followup\u2026";
 }
+function toolCall(name, args) {
+  return "[[MAXROUTER_TOOL_CALL]]\\n"
+    + JSON.stringify({ name, arguments: args })
+    + "\\n[[/MAXROUTER_TOOL_CALL]]";
+}
 function replyFor(prompt) {
+  // Agent-proof loop: AP1..AP4 are the host-double tool results for
+  // read -> search -> edit -> run_tests; highest token wins because
+  // a tool-result prompt may also carry earlier results.
+  if (prompt.includes("REPAIR-RESULT"))
+    return "Final: repair loop complete.";
+  if (prompt.includes("AP4"))
+    return "Final: note.txt updated; tests passed.";
+  if (prompt.includes("AP3"))
+    return toolCall("run_tests", { command: "grep -q DONE note.txt" });
+  if (prompt.includes("AP2"))
+    return toolCall("edit_file",
+      { path: "note.txt", content: "hello DONE world\\n" });
+  if (prompt.includes("AP1"))
+    return toolCall("search_text", { query: "TODO" });
+  if (prompt.includes("No tool was executed"))
+    return toolCall("edit_file",
+      { path: "note.txt", content: "hello DONE world\\n" });
+  if (prompt.includes("AGENT-REPAIR")) {
+    window.__arena.repairStep += 1;
+    // First attempt is schema-invalid (missing required content):
+    // the runtime must repair, never execute it.
+    if (window.__arena.repairStep === 1)
+      return toolCall("edit_file", { path: "note.txt" });
+    return toolCall("edit_file",
+      { path: "note.txt", content: "hello DONE world\\n" });
+  }
+  if (prompt.includes("AGENT-PROOF"))
+    return toolCall("read_file", { path: "note.txt" });
   if (prompt.includes("edited ok")) return "Final: note.txt updated.";
   if (prompt.includes("hello fixture"))
     return "[[MAXROUTER_TOOL_CALL]]\\n" + JSON.stringify({ name: "edit_file",
@@ -234,10 +268,14 @@ $("sendBtn").addEventListener("click", () => {
   }
   window.__arena.dispatches += 1;
   window.__arena.prompts.push(prompt);
+  // Optional test hook (exposeFunction) so dispatch evidence
+  // survives the runtime closing/replacing conversation tabs.
+  window.__proofDispatch?.(prompt);
   addUser(prompt);
   composer.value = ""; $("sendBtn").hidden = true;
   if (CFG.error) { $("errorBox").hidden = false; return; }
   $("generating").hidden = false;
+  if (CFG.quotaAfterDispatch) { $("quotaBox").hidden = false; return; }
   if (CFG.partial) return; // streams forever, never completes
   setTimeout(() => {
     $("generating").hidden = true;
