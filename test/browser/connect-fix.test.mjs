@@ -101,6 +101,8 @@ test("launch failure names exact cause without leaking raw error paths", async (
     .toContain("still locked")
   expect(launchFailureDetail(new Error("Chromium sandboxing failed!")))
     .toContain("sandbox could not start")
+  expect(launchFailureDetail(new Error("spawn /usr/bin/microsoft-edge ENOENT")))
+    .toContain("executable was not found")
   expect(launchFailureDetail(new Error("something else entirely"))).toBeNull()
   await withRoot(async () => {
     const runtime = new BrowserRuntime("arena", { channel: "msedge" })

@@ -1,10 +1,11 @@
 import { test, expect } from "bun:test"
 import { EventEmitter } from "node:events"
-import { mkdtemp, rm, symlink } from "node:fs/promises"
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
-  browserLaunchArgs, launchIsolatedBrowser, validDevToolsVersion
+  browserLaunchArgs, devToolsActivePortMatches, launchIsolatedBrowser,
+  validDevToolsVersion
 } from "../../src/browser/cdp-launch.mjs"
 import {
   browserCandidates, resolveBrowserExecutable
@@ -189,4 +190,73 @@ test("windows candidates resolve installed Chrome and Edge", async () => {
   const missing = await resolveBrowserExecutable({ channel: "chrome",
     platform: "win32", env, fileExists: async () => false })
   expect(missing).toBeNull()
+})
+
+test("DevToolsActivePort exact match pins port and browser id", () => {
+  const version = versionFor(49152)
+  expect(devToolsActivePortMatches(
+    "49152\n/devtools/browser/test-id\n", 49152, version)).toBe(true)
+  expect(devToolsActivePortMatches(
+    "49153\n/devtools/browser/test-id\n", 49152, version)).toBe(false)
+  expect(devToolsActivePortMatches(
+    "49152\n/devtools/browser/other-id\n", 49152, version)).toBe(false)
+  expect(devToolsActivePortMatches("49152\n", 49152, version)).toBe(false)
+  expect(devToolsActivePortMatches("", 49152, version)).toBe(false)
+})
+
+test("endpoint answering for a dead child is refused, never attached", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "maxrouter-cdp-"))
+  try {
+    const child = fakeChild()
+    await expect(launchIsolatedBrowser({
+      profileDir: dir, channel: "chrome", timeoutMs: 2_000,
+      fileExists: async () => true,
+      reservePortImpl: async () => 49152,
+      spawnImpl: () => child,
+      versionImpl: async (port) => {
+        // Port answers, but the spawned child has already exited:
+        // the endpoint belongs to whoever won the bind race.
+        child.exitCode = 0
+        return versionFor(port)
+      },
+      connectImpl: async () => { throw new Error("must not connect") }
+    })).rejects.toThrow("did not match the spawned browser")
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test("DevToolsActivePort mismatch refuses; exact match attaches", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "maxrouter-cdp-"))
+  try {
+    const child = fakeChild()
+    await expect(launchIsolatedBrowser({
+      profileDir: dir, channel: "chrome", timeoutMs: 2_000,
+      fileExists: async () => true,
+      reservePortImpl: async () => 49152,
+      spawnImpl: () => child,
+      versionImpl: async (port) => {
+        await writeFile(join(dir, "DevToolsActivePort"),
+          `${port}\n/devtools/browser/someone-else\n`)
+        return versionFor(port)
+      },
+      connectImpl: async () => { throw new Error("must not connect") }
+    })).rejects.toThrow("did not match the spawned browser")
+    expect(child.exitCode).toBe(0)
+
+    const child2 = fakeChild()
+    const sent = []
+    const context = await launchIsolatedBrowser({
+      profileDir: dir, channel: "chrome", timeoutMs: 2_000,
+      fileExists: async () => true,
+      reservePortImpl: async () => 49152,
+      spawnImpl: () => child2,
+      versionImpl: async (port) => {
+        await writeFile(join(dir, "DevToolsActivePort"),
+          `${port}\n/devtools/browser/test-id\n`)
+        return versionFor(port)
+      },
+      connectImpl: async () => fakeBrowser(child2, sent)
+    })
+    await context.close()
+    expect(child2.exitCode).toBe(0)
+  } finally { await rm(dir, { recursive: true, force: true }) }
 })

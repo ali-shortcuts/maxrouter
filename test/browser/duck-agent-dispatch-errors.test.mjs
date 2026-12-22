@@ -16,6 +16,7 @@ import { BrowserRuntime } from "../../src/browser/runtime.mjs"
 import { defineBrowserProvider, modelRecords } from "../../src/browser/provider.mjs"
 import { createModelIdentity } from "../../src/browser/model-identity.mjs"
 import { newProfileId } from "../../src/browser/profiles.mjs"
+import { TOOL_OPT_IN_ACK } from "../../src/browser/model-tests.mjs"
 import {
   recordBugOperation, sanitizeBugEvent
 } from "../../src/browser/bug-monitor.mjs"
@@ -124,14 +125,18 @@ test("repair-exhausted Duck agent turn reports its real dispatches", async () =>
 
 test("provider fetch surfaces dispatch state for non-refusal errors too", async () => {
   const original = BrowserRuntime.prototype.chatTurn
-  const hooks = await defineBrowserProvider("duckai")({})
+  const [modelId] = rowFor("gpt-6-luna", "GPT-6 Luna")
+  const now = Date.now()
+  const hooks = await defineBrowserProvider("duckai")({}, { toolOptIns: [{
+    modelId, acknowledged: TOOL_OPT_IN_ACK,
+    issuedAt: now - 1000, expiresAt: now + 3600000 }] })
   try {
     const loader = await hooks.auth.loader(async () => ({
       type: "oauth", access: newProfileId(), refresh: "browser:duckai" }))
     const post = (body) => loader.fetch(
       "https://multiverse-browser.invalid/v1/chat/completions",
       { method: "POST", body: JSON.stringify(body) })
-    const agentBody = { model: "ui2-x", stream: true,
+    const agentBody = { model: modelId, stream: true,
       messages: [{ role: "system", content: "agent" },
         { role: "user", content: "read a.txt" }],
       tools: TOOLS, tool_choice: "auto", parallel_tool_calls: true }

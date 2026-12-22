@@ -22,7 +22,7 @@ async function fixture(check, siteId = "duckai") {
       goto: async (url) => { seen.navigations.push(url); return { status: () => 200 } },
       locator: (selector) => ({ filter: () => ({ count: async () => counts[selector] ?? 0 }) })
     }
-    return { pages: () => [page], newPage: async () => ({ goto: async () => ({ status: () => 200 }), bringToFront: async () => {}, close: async () => {}, once: () => {}, off: () => {} }), addCookies: async (rows) => { seen.added.push(rows) }, close: async () => { seen.closed++ }, once: () => {}, off: () => {} }
+    return { pages: () => [page], newPage: async () => ({ goto: async () => ({ status: () => 200 }), bringToFront: async () => {}, close: async () => {}, once: () => {}, off: () => {} }), clearCookies: async () => {}, addCookies: async (rows) => { seen.added.push(rows) }, close: async () => { seen.closed++ }, once: () => {}, off: () => {} }
   }
   try { await check(runtime, seen) }
   finally {
@@ -211,7 +211,7 @@ test("duckai cookie entry accepts own-site JSON now that the live map is complet
   await fixture(async (runtime, seen) => {
     const added = []
     const old = runtime.context
-    runtime.context = async (...args) => { const context = await old(...args); context.addCookies = async (rows) => { added.push(rows) }; return context }
+    runtime.context = async (...args) => { const context = await old(...args); context.clearCookies = async () => {}; context.addCookies = async (rows) => { added.push(rows) }; return context }
     const flow = await runtime.authorize("cookie-paste")
     const send = (cookies) => fetch(`${flow.url}/cookies`, { method: "POST", headers: { origin: new URL(flow.url).origin }, body: new URLSearchParams({ cookies }) })
     expect(seen.opened).toBe(0)
@@ -291,7 +291,7 @@ test("cookie text validates own-site JSON before launch, applies once then navig
   await fixture(async (runtime, seen) => {
     const added = []
     const old = runtime.context
-    runtime.context = async (...args) => { const context = await old(...args); context.addCookies = async (rows) => { added.push(rows) }; return context }
+    runtime.context = async (...args) => { const context = await old(...args); context.clearCookies = async () => {}; context.addCookies = async (rows) => { added.push(rows) }; return context }
     const flow = await runtime.authorize("cookie-paste")
     const send = (cookies) => fetch(`${flow.url}/cookies`, { method: "POST", headers: { origin: new URL(flow.url).origin }, body: new URLSearchParams({ cookies }) })
     expect(seen.opened).toBe(0)
@@ -333,7 +333,7 @@ test("cancelling cookie entry during slow browser startup cannot apply cookies a
     const closing = new Promise((resolve) => { didClose = resolve })
     const starting = new Promise((resolve) => { started = resolve })
     const gate = new Promise((resolve) => { release = resolve })
-    runtime.context = async () => { started(); await gate; return { close: async () => { closed++; didClose() }, addCookies: async () => { applied++ } } }
+    runtime.context = async () => { started(); await gate; return { close: async () => { closed++; didClose() }, clearCookies: async () => {}, addCookies: async () => { applied++ } } }
     const flow = await runtime.authorize("cookie-paste")
     const request = fetch(`${flow.url}/cookies`, { method: "POST", headers: { origin: new URL(flow.url).origin }, body: new URLSearchParams({ cookies: JSON.stringify([{ name: "session", value: "fixture", domain: "gemmaai.online" }]) }) }).catch(() => null)
     await starting
@@ -351,7 +351,7 @@ test("cookie mutation failure cannot accept a second paste or navigate as guest"
   await fixture(async (runtime, seen) => {
     let applied = 0
     const old = runtime.context
-    runtime.context = async (...args) => { const context = await old(...args); context.addCookies = async () => { applied++; throw new Error("private-cookie-error") }; return context }
+    runtime.context = async (...args) => { const context = await old(...args); context.clearCookies = async () => {}; context.addCookies = async () => { applied++; throw new Error("private-cookie-error") }; return context }
     const flow = await runtime.authorize("cookie-paste")
     const send = () => fetch(`${flow.url}/cookies`, { method: "POST", headers: { origin: new URL(flow.url).origin }, body: new URLSearchParams({ cookies: JSON.stringify([{ name: "session", value: "fixture", domain: "gemmaai.online" }]) }) })
     const first = await send()

@@ -3,6 +3,16 @@ import { confirmationPage } from "../../src/browser/confirmation.mjs"
 import { parseSiteCookies } from "../../src/browser/cookies.mjs"
 import { siteById } from "../../src/browser/sites.mjs"
 
+// Deterministic "operation is now running" signal: a fixed sleep
+// only assumes the first fetch reached the helper and set its
+// in-progress flag within 50 ms, which scheduler starvation breaks
+// (the second request then wins instead of being refused).
+function entrySignal() {
+  let entered
+  const promise = new Promise((resolve) => { entered = resolve })
+  return { entered, promise }
+}
+
 test("confirmation success states the discovered model count", async () => {
   for (const [count, text] of [[3, "Discovered 3 enabled models"], [1, "Discovered 1 enabled model"]]) {
     const helper = await confirmationPage({ label: "Gemma AI", validate: async () => count })
@@ -298,11 +308,12 @@ test("cookie paste is an empty same-origin field, accepts only one bounded value
 test("cancel settles the helper even while validation is still running", async () => {
   let releaseValidate
   const gate = new Promise((resolve) => { releaseValidate = resolve })
-  const helper = await confirmationPage({ label: "Gemma AI", validate: async () => { await gate; return 1 } })
+  const validating = entrySignal()
+  const helper = await confirmationPage({ label: "Gemma AI", validate: async () => { validating.entered(); await gate; return 1 } })
   const origin = new URL(helper.url).origin
   try {
     const confirming = fetch(helper.url, { method: "POST", headers: { origin } })
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    await validating.promise
     const cancel = await fetch(`${helper.url}/cancel`, { method: "POST", headers: { origin } })
     expect(cancel.status).toBe(200)
     await expect(helper.completion).rejects.toThrow("BROWSER_SIGN_IN_CANCELLED")
@@ -376,13 +387,14 @@ test("concurrent 409 names the operation actually running and the one refused", 
   // Import attempted while a confirmation check is running.
   let releaseConfirm
   const confirmGate = new Promise((resolve) => { releaseConfirm = resolve })
+  const confirmingEntered = entrySignal()
   const first = await confirmationPage({ label: "Gemma AI", pasteCookies: true,
-    importCookies: async () => {}, validate: async () => { await confirmGate; return 1 } })
+    importCookies: async () => {}, validate: async () => { confirmingEntered.entered(); await confirmGate; return 1 } })
   const firstOrigin = new URL(first.url).origin
   try {
     expect((await fetch(`${first.url}/cookies`, { method: "POST", headers: { origin: firstOrigin }, body: new URLSearchParams({ cookies: "x" }) })).status).toBe(200)
     const confirming = fetch(first.url, { method: "POST", headers: { origin: firstOrigin } }); confirming.catch(() => {})
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    await confirmingEntered.promise
     const refusedImport = await fetch(`${first.url}/cookies`, { method: "POST", headers: { origin: firstOrigin }, body: new URLSearchParams({ cookies: "y" }) })
     expect(refusedImport.status).toBe(409)
     const importText = await refusedImport.text()
@@ -396,12 +408,13 @@ test("concurrent 409 names the operation actually running and the one refused", 
   // Confirm attempted while a cookie import is running.
   let releaseImport
   const importGate = new Promise((resolve) => { releaseImport = resolve })
+  const importingEntered = entrySignal()
   const second = await confirmationPage({ label: "Gemma AI", pasteCookies: true,
-    importCookies: async () => { await importGate }, validate: async () => 1 })
+    importCookies: async () => { importingEntered.entered(); await importGate }, validate: async () => 1 })
   const secondOrigin = new URL(second.url).origin
   try {
     const importing = fetch(`${second.url}/cookies`, { method: "POST", headers: { origin: secondOrigin }, body: new URLSearchParams({ cookies: "x" }) }); importing.catch(() => {})
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    await importingEntered.promise
     const refusedConfirm = await fetch(second.url, { method: "POST", headers: { origin: secondOrigin } })
     expect(refusedConfirm.status).toBe(409)
     const confirmText = await refusedConfirm.text()
@@ -433,7 +446,7 @@ test("failed confirm 409 records a connect-confirm monitor event with the real c
       locator: () => ({ filter: () => ({ count: async () => 0 }) }) }
     return { pages: () => [page],
       newPage: async () => ({ goto: async () => ({ status: () => 200 }), bringToFront: async () => {}, close: async () => {}, once: () => {}, off: () => {} }),
-      addCookies: async () => {}, close: async () => {}, once: () => {}, off: () => {} }
+      clearCookies: async () => {}, addCookies: async () => {}, close: async () => {}, once: () => {}, off: () => {} }
   }
   try {
     const flow = await runtime.authorize("browser")
@@ -455,4 +468,4 @@ test("failed confirm 409 records a connect-confirm monitor event with the real c
     else process.env.MULTIVERSE_BROWSER_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
-})
+}, 20_000) // dynamic runtime import + authorize/dispose flow; load exceeds 5s

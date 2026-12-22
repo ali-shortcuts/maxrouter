@@ -100,7 +100,7 @@ async function withRuntime(check) {
   }
   runtime.context = async () => {
     seen.opened++
-    return { pages: () => [page], addCookies: async (rows) => { seen.added.push(rows) }, close: async () => { seen.closed++ }, once: () => {}, off: () => {} }
+    return { pages: () => [page], clearCookies: async () => {}, addCookies: async (rows) => { seen.added.push(rows) }, close: async () => { seen.closed++ }, once: () => {}, off: () => {} }
   }
   try { await check(runtime, seen) }
   finally {

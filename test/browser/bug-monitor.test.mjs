@@ -322,7 +322,7 @@ test("hot-path record drops promptly under a held lock instead of stalling the o
       await expect(recordBugEvent({
         site: "gemma", operation: "connect", stage: "connect-browser",
         outcome: "started"
-      }, { root })).rejects.toThrow("BROWSER_BUG_MONITOR_UNSAFE")
+      }, { root })).rejects.toThrow("BROWSER_BUG_MONITOR_LOCK_TIMEOUT")
       // Bounded well under the old 5s-per-record stall: several
       // awaited records per operation stacked past test/host
       // timeouts whenever processes recorded in parallel.

@@ -53,7 +53,7 @@ for (const domain of ["accounts.google.com", ".google.com", "google.com", "mail.
   })
 }
 test("cookie import rejects expired, malformed, oversized and ambiguous data without values in errors", () => {
-  const invalid = [[], [{ ...cookie, value: "line\nbreak" }], [{ ...cookie, name: "invalid;name" }], [{ ...cookie, expires: 1 }], [{ ...cookie, secure: "true" }], [{ ...cookie, sameSite: "whatever" }], [{ ...cookie, sameSite: "__proto__" }], [{ ...cookie, partitionKey: { topLevelSite: "https://duck.ai" } }], [{ ...cookie, sameSite: "none", secure: false }], [{ ...cookie, path: "relative" }], { cookies: [cookie], origins: [{}] }, [{ ...cookie, value: "x".repeat(8193) }]]
+  const invalid = [[], [{ ...cookie, value: "line\nbreak" }], [{ ...cookie, name: "invalid;name" }], [{ ...cookie, expires: 1 }], [{ ...cookie, secure: "true" }], [{ ...cookie, sameSite: "whatever" }], [{ ...cookie, sameSite: "__proto__" }], [{ ...cookie, partitionKey: { topLevelSite: "https://duck.ai" } }], [{ ...cookie, path: "relative" }], { cookies: [cookie], origins: [{}] }, [{ ...cookie, value: "x".repeat(8193) }]]
   for (const input of invalid) {
     try { parse(input); throw new Error("expected failure") }
     catch (error) { expect(error.message).toStartWith("COOKIE_IMPORT_"); expect(error.message).not.toContain(cookie.value) }
@@ -124,7 +124,7 @@ test("cookie import is size-bounded even for a valid multipart form", async () =
 test("a rejected cookie file may be corrected before any browser mutation", async () => {
   const { createSiteCookieImporter } = await import("../../src/browser/cookies.mjs")
   const calls = []
-  const importer = createSiteCookieImporter({ addCookies: async () => { calls.push("add") } }, { goto: async () => { calls.push("goto"); return { status: () => 200 } } }, siteById("duckai"))
+  const importer = createSiteCookieImporter({ clearCookies: async () => {}, clearCookies: async () => {}, addCookies: async () => { calls.push("add") } }, { goto: async () => { calls.push("goto"); return { status: () => 200 } } }, siteById("duckai"))
   await expect(importer(JSON.stringify([{ ...cookie, domain: ".google.com" }]))).rejects.toThrow("COOKIE_IMPORT_GOOGLE_NOT_ALLOWED")
   expect(calls).toEqual([])
   await importer(JSON.stringify([cookie]))
@@ -137,7 +137,7 @@ for (const failure of ["add", "goto"]) {
   test(`partial cookie import failure at ${failure} refuses any second import without leaking raw errors`, async () => {
     const { createSiteCookieImporter } = await import("../../src/browser/cookies.mjs")
     const calls = []
-    const importer = createSiteCookieImporter({ addCookies: async () => { calls.push("add"); if (failure === "add") throw new Error("private-browser-error") } }, { goto: async () => { calls.push("goto"); throw new Error("private-browser-error") } }, siteById("duckai"))
+    const importer = createSiteCookieImporter({ clearCookies: async () => {}, clearCookies: async () => {}, addCookies: async () => { calls.push("add"); if (failure === "add") throw new Error("private-browser-error") } }, { goto: async () => { calls.push("goto"); throw new Error("private-browser-error") } }, siteById("duckai"))
     const helper = await confirmationPage({ label: "Duck.ai", importCookies: importer, validate: async () => { throw new Error("must-not-confirm") } })
     try {
       const first = await upload(helper, JSON.stringify([cookie]))
@@ -217,7 +217,7 @@ test("cookie import honors hostOnly scope instead of widening to subdomains", ()
 })
 test("cookie import normalizes domain case and trailing dot, rejects duplicate plain attributes", () => {
   expect(parse([{ ...cookie, domain: ".DUCK.AI" }])[0].domain).toBe(".duck.ai")
-  expect(plain("session=x; Domain=DUCK.AI.")[0].url).toBe("https://duck.ai/")
+  expect(plain("session=x; Domain=DUCK.AI.")[0].domain).toBe(".duck.ai")
   expect(() => plain("session=x; Domain=accounts.GOOGLE.com")).toThrow("COOKIE_IMPORT_GOOGLE_NOT_ALLOWED")
   expect(() => plain("session=x; Domain=duck.ai; Domain=duck.ai")).toThrow("COOKIE_IMPORT_INVALID")
   expect(() => plain("session=x; Secure; Secure")).toThrow("COOKIE_IMPORT_INVALID")
@@ -259,7 +259,9 @@ test("host-only scope is never widened; attribute ambiguity never mints cookies"
   ]), arena)).toHaveLength(2)
   expect(() => parseSiteCookies("session=x; Secure=true", arena)).toThrow("COOKIE_IMPORT_INVALID")
   expect(() => parseSiteCookies("session=x; Priority=High", arena)).toThrow("COOKIE_IMPORT_INVALID")
-  expect(() => parseSiteCookies("session=x; Expires=Wed, 01 Jan 2030 00:00:00 GMT; Max-Age=60", arena)).toThrow("COOKIE_IMPORT_INVALID")
+  // RFC 6265: Max-Age wins over Expires when a server sends both.
+  expect(parseSiteCookies("session=x; Expires=Wed, 01 Jan 2030 00:00:00 GMT; Max-Age=60", arena)[0].expires)
+    .toBeLessThan(Date.now() / 1000 + 120)
   expect(() => parseSiteCookies(JSON.stringify([{ name: "s", value: "x", domain: "arena.ai", expires: 1e20 }]), arena)).toThrow("COOKIE_IMPORT_INVALID")
   expect(parseSiteCookies(JSON.stringify([{ name: "s", value: "x", domain: "arena.ai", expires: "2030-01-01" }]), arena)[0].expires).toBeGreaterThan(Date.now() / 1000)
 })
@@ -356,4 +358,191 @@ test("netscape cookies.txt and quoted values paste as copied", () => {
   expect(rows.map((row) => row.name)).toEqual(["session", "second"])
   expect(rows[0].httpOnly).toBe(true)
   expect(plain('session="synthetic-only"')[0].value).toBe("synthetic-only")
+})
+
+test("Domain= without a dot and Netscape TRUE are domain cookies; Netscape FALSE is host-only", () => {
+  // Set-Cookie Domain attribute (leading dot optional/ignored) scopes to
+  // subdomains; Playwright needs the leading dot to express that.
+  expect(plain("session=x; Domain=duck.ai")[0]).toEqual({
+    name: "session", value: "x", domain: ".duck.ai", path: "/", secure: true, httpOnly: false, sameSite: "Lax" })
+  expect(plain("session=x; Domain=DUCK.AI.")[0].domain).toBe(".duck.ai")
+  // The attribute belongs only to its own cookie; the next stays host-only.
+  const pair = plain("session=x; Domain=duck.ai; other=y")
+  expect(pair[0].domain).toBe(".duck.ai")
+  expect(pair[1].url).toBe("https://duck.ai/")
+  // JSON hostOnly:false without a dot is likewise a domain cookie.
+  expect(parse([{ ...cookie, domain: "duck.ai", hostOnly: false }])[0].domain).toBe(".duck.ai")
+  const netscape = (domain, includeSubdomains, path = "/") =>
+    plain(`${domain}\t${includeSubdomains}\t${path}\tTRUE\t1893456000\tsession\tx`)[0]
+  expect(netscape("duck.ai", "TRUE").domain).toBe(".duck.ai")
+  expect(netscape(".duck.ai", "TRUE").domain).toBe(".duck.ai")
+  expect(netscape(".duck.ai", "FALSE").url).toBe("https://duck.ai/")
+  expect(netscape("duck.ai", "false").url).toBe("https://duck.ai/")
+  // A malformed include-subdomains/secure/expiry field is not guessed at.
+  expect(() => plain("duck.ai\tYES\t/\tTRUE\t1893456000\tsession\tx")).toThrow("COOKIE_IMPORT_INVALID")
+  expect(() => plain("duck.ai\tTRUE\t/\tYES\t1893456000\tsession\tx")).toThrow("COOKIE_IMPORT_INVALID")
+  expect(() => plain("duck.ai\tTRUE\t/\tTRUE\tjunk\tsession\tx")).toThrow("COOKIE_IMPORT_INVALID")
+  expect(() => plain("duck.ai\tTRUE\t/\tTRUE\t-5\tsession\tx")).toThrow("COOKIE_IMPORT_INVALID")
+})
+
+test("host-only non-root path stays exact instead of widening to /", () => {
+  // Playwright truncates a url-form cookie path to its directory
+  // (/chat -> /), so a host-only path cookie must use bare domain+path.
+  expect(parse([{ ...cookie, domain: "duck.ai", hostOnly: true, path: "/chat" }])[0])
+    .toMatchObject({ domain: "duck.ai", path: "/chat" })
+  expect(parse([{ ...cookie, domain: "duck.ai", hostOnly: true, path: "/chat" }])[0].url).toBeUndefined()
+  expect(plain("session=x; Path=/chat")[0]).toMatchObject({ domain: "duck.ai", path: "/chat" })
+  expect(plain("session=x; Path=/chat/")[0]).toMatchObject({ domain: "duck.ai", path: "/chat/" })
+  expect(plain("session=x; Domain=duck.ai; Path=/chat")[0]).toMatchObject({ domain: ".duck.ai", path: "/chat" })
+  expect(plain("session=x")[0].url).toBe("https://duck.ai/")
+})
+
+test("cookie paths containing ? # or backslash are rejected, never reinterpreted", () => {
+  for (const path of ["/chat?next=/", "/chat#frag", "/chat\\evil", "/\\evil"]) {
+    expect(() => parse([{ ...cookie, path }])).toThrow("COOKIE_IMPORT_INVALID")
+    expect(() => plain(`session=x; Path=${path}`)).toThrow("COOKIE_IMPORT_INVALID")
+  }
+  // Percent-encoding is a literal path character and stays allowed.
+  expect(plain("session=x; Path=/chat%3Fx")[0].path).toBe("/chat%3Fx")
+  // Bulk: the bad-path row is dropped, the usable row still imports.
+  expect(parse([cookie, { ...cookie, name: "bad", path: "/chat?x=1" }])).toHaveLength(1)
+})
+
+test("malformed domain labels are rejected instead of passing as own-site", () => {
+  for (const domain of ["..duck.ai", ".duck..ai", "x..duck.ai", "-x.duck.ai", "x-.duck.ai",
+    "_x.duck.ai", "x_y.duck.ai", `${"a".repeat(64)}.duck.ai`, "duck.ai:443", "*.duck.ai",
+    "duck.ai..", "duck .ai", "duck.ai/path", "@duck.ai"]) {
+    expect(() => parse([{ ...cookie, domain }])).toThrow("COOKIE_IMPORT_INVALID")
+  }
+  expect(() => plain("session=x; Domain=..duck.ai")).toThrow("COOKIE_IMPORT_INVALID")
+  expect(() => plain("session=x; Domain=-duck.ai")).toThrow("COOKIE_IMPORT_INVALID")
+  // Bulk: malformed row dropped, usable row imports; valid labels still pass.
+  expect(parse([cookie, { ...cookie, name: "bad", domain: "..duck.ai" }])).toHaveLength(1)
+  expect(parse([{ ...cookie, domain: "api-1.duck.ai" }])).toHaveLength(1)
+  expect(parse([{ ...cookie, domain: ".duck.ai." }])[0].domain).toBe(".duck.ai")
+  // A well-formed unrelated domain keeps its precise wrong-site code.
+  expect(() => parse([{ ...cookie, domain: "example.com" }])).toThrow("COOKIE_IMPORT_WRONG_SITE")
+})
+
+test("__Secure-/__Host- prefix rules are case-insensitive", () => {
+  for (const name of ["__secure-session", "__SECURE-session", "__SeCuRe-session"]) {
+    // secure:false is forced to Secure on import (own https site),
+    // so the prefix rule is satisfied, never planted insecure.
+    expect(parse([{ ...cookie, name, domain: "duck.ai", secure: false }])[0].secure).toBe(true)
+    expect(parse([{ ...cookie, name, domain: "duck.ai", secure: true }])).toHaveLength(1)
+  }
+  for (const name of ["__host-session", "__HOST-session", "__HoSt-session"]) {
+    // Domain cookie, non-root path, and insecure variants all refuse.
+    expect(() => parse([{ ...cookie, name }])).toThrow("COOKIE_IMPORT_INVALID")
+    expect(() => parse([{ ...cookie, name, domain: "duck.ai", hostOnly: false }])).toThrow("COOKIE_IMPORT_INVALID")
+    expect(() => parse([{ ...cookie, name, domain: "duck.ai", path: "/chat" }])).toThrow("COOKIE_IMPORT_INVALID")
+    expect(parse([{ ...cookie, name, domain: "duck.ai", secure: false }])[0].secure).toBe(true)
+    expect(parse([{ ...cookie, name, domain: "duck.ai" }])).toHaveLength(1)
+    // A plain Domain= attribute (even without dot, even same host) is a
+    // domain cookie, so __Host- with it refuses in any casing.
+    expect(() => plain(`${name}=x; Domain=duck.ai; Secure`)).toThrow("COOKIE_IMPORT_INVALID")
+    expect(plain(`${name}=x; Path=/; Secure`)[0].url).toBe("https://duck.ai/")
+  }
+})
+
+test("an expired expiry is never resurrected by a session flag or a second expiry field", () => {
+  const past = 1000000000, future = 1893456000
+  expect(() => parse([{ ...cookie, session: true, expires: past }])).toThrow("COOKIE_IMPORT_EXPIRED")
+  expect(() => parse([{ ...cookie, session: true, expirationDate: past }])).toThrow("COOKIE_IMPORT_EXPIRED")
+  expect(() => parse([{ ...cookie, session: true, expires: 0 }])).toThrow("COOKIE_IMPORT_EXPIRED")
+  expect(() => parse([{ ...cookie, expires: -1, expirationDate: past }])).toThrow("COOKIE_IMPORT_EXPIRED")
+  expect(() => parse([{ ...cookie, expires: future, expirationDate: past }])).toThrow("COOKIE_IMPORT_EXPIRED")
+  expect(() => parse([{ ...cookie, expires: past, expirationDate: future }])).toThrow("COOKIE_IMPORT_EXPIRED")
+  // Contradictory session+future-expiry and malformed expiry refuse coded,
+  // instead of silently picking one interpretation.
+  expect(() => parse([{ ...cookie, session: true, expires: future }])).toThrow("COOKIE_IMPORT_INVALID")
+  expect(() => parse([{ ...cookie, session: true, expires: "junk" }])).toThrow("COOKIE_IMPORT_INVALID")
+  // The genuine session forms keep working.
+  expect(parse([{ ...cookie, session: true, expires: -1 }])[0].expires).toBeUndefined()
+  expect(parse([{ ...cookie, session: true }])[0].expires).toBeUndefined()
+  expect(parse([{ ...cookie, expires: future, expirationDate: future }])[0].expires).toBe(future)
+  // Bulk: the expired-session row is dropped, never imported as a session.
+  const rows = parse([cookie, { ...cookie, name: "old", session: true, expires: past }])
+  expect(rows.map((row) => row.name)).toEqual(["session"])
+})
+
+test("bulk invalid SameSite is dropped, never downgraded to Lax", () => {
+  for (const sameSite of ["bogus", "Strict-ish", "", null, true, 42]) {
+    const rows = parse([cookie, { ...cookie, name: "bad", sameSite }])
+    expect(rows.map((row) => row.name)).toEqual(["session"])
+    expect(() => parse([{ ...cookie, sameSite }])).toThrow("COOKIE_IMPORT_INVALID")
+  }
+  // Known exporter spellings still normalize exactly.
+  expect(parse([{ ...cookie, sameSite: "no_restriction" }])[0].sameSite).toBe("None")
+  expect(parse([{ ...cookie, sameSite: "unspecified" }])[0].sameSite).toBe("Lax")
+  expect(parse([{ ...cookie, sameSite: "STRICT" }])[0].sameSite).toBe("Strict")
+})
+
+test("importer clears own-scope cookie domains by pattern without reading values", async () => {
+  const { createSiteCookieImporter } = await import("../../src/browser/cookies.mjs")
+  const existing = [
+    { name: "session", value: "old", domain: "duck.ai", path: "/" },
+    { name: "session", value: "old", domain: ".duck.ai", path: "/" },
+    { name: "api", value: "old", domain: "api.duck.ai", path: "/chat" },
+    { name: "deep", value: "old", domain: ".api.duck.ai", path: "/" },
+    { name: "session", value: "old", domain: "duck.ai", path: "/" }, // duplicate triple
+    { name: "g", value: "keep", domain: ".google.com", path: "/" },
+    { name: "other", value: "keep", domain: "example.com", path: "/" },
+    { name: "lookalike", value: "keep", domain: "duck.ai.evil.test", path: "/" },
+    { name: "notduck", value: "keep", domain: ".notduck.ai", path: "/" }
+  ]
+  const cleared = [], calls = []
+  const importer = createSiteCookieImporter({
+    clearCookies: async (filter) => { calls.push("clear")
+      for (const entry of existing) if (filter.domain.test(entry.domain)) cleared.push(entry.domain) },
+    addCookies: async () => { calls.push("add") }
+  }, { goto: async () => { calls.push("goto"); return { status: () => 200 } } }, siteById("duckai"))
+  await importer("session=fixture-only")
+  expect(cleared).toEqual(["duck.ai", ".duck.ai", "api.duck.ai", ".api.duck.ai", "duck.ai"])
+  expect(calls.at(-2)).toBe("add"); expect(calls.at(-1)).toBe("goto")
+})
+
+test("importer clears parent-domain cookies exactly but keeps sibling subdomains", async () => {
+  const { createSiteCookieImporter } = await import("../../src/browser/cookies.mjs")
+  const existing = [
+    { name: "session", value: "old", domain: ".deepseek.com", path: "/" },
+    { name: "session", value: "old", domain: "deepseek.com", path: "/" },
+    { name: "session", value: "old", domain: "chat.deepseek.com", path: "/" },
+    { name: "session", value: "old", domain: ".chat.deepseek.com", path: "/api" },
+    { name: "sibling", value: "keep", domain: "auth.deepseek.com", path: "/" },
+    { name: "sibling", value: "keep", domain: ".auth.deepseek.com", path: "/" },
+    { name: "g", value: "keep", domain: "accounts.google.com", path: "/" }
+  ]
+  const cleared = []
+  const importer = createSiteCookieImporter({
+    clearCookies: async (filter) => {
+      for (const entry of existing) if (filter.domain.test(entry.domain)) cleared.push(entry.domain) },
+    addCookies: async () => {}
+  }, { goto: async () => ({ status: () => 200 }) }, siteById("deepseek"))
+  await importer("session=fixture-only")
+  expect(new Set(cleared)).toEqual(new Set(
+    [".deepseek.com", "deepseek.com", "chat.deepseek.com", ".chat.deepseek.com"]))
+})
+
+test("importer clear failure refuses before adding", async () => {
+  const { createSiteCookieImporter } = await import("../../src/browser/cookies.mjs")
+  let added = 0
+  for (const context of [
+    { clearCookies: async () => { throw new Error("private") }, addCookies: async () => { added++ } }
+  ]) {
+    const importer = createSiteCookieImporter(context,
+      { goto: async () => ({ status: () => 200 }) }, siteById("duckai"))
+    await expect(importer("session=fixture-only")).rejects.toThrow("COOKIE_IMPORT_RESTART_REQUIRED")
+  }
+  expect(added).toBe(0)
+})
+
+test("secure:false is forced to Secure for the site's own cookies", () => {
+  expect(parse([{ ...cookie, secure: false }])[0].secure).toBe(true)
+  expect(parse([{ ...cookie, sameSite: "none", secure: false }])[0])
+    .toMatchObject({ secure: true, sameSite: "None" })
+  // Netscape FALSE and plain no-Secure forms force on too.
+  const netscape = ".duck.ai\tTRUE\t/\tFALSE\t1893456000\tsession\tfixture-only"
+  expect(parseSiteCookies(netscape, siteById("duckai"))[0].secure).toBe(true)
+  expect(plain("session=fixture-only; Path=/")[0].secure).toBe(true)
 })
