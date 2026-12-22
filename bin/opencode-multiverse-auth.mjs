@@ -15,6 +15,7 @@ import { cliErrorCode, formatCliError } from "../src/browser/cli-errors.mjs"
 import {
   existingBrowserResultGuidance, existingBrowserFailureGuidance
 } from "../src/browser/existing-browser-guidance.mjs"
+import { bugBundleGuidance, parseBugBundleArgs, writeBugBundle } from "../src/browser/bug-bundle.mjs"
 
 const [command, siteId, ...rest] = process.argv.slice(2)
 const help = `MaxRouter — browser-only plugin (eight sites)
@@ -24,6 +25,7 @@ Commands:
   bugs [--json] [--site <site-id>]  (one canonical bug-monitor timeline; optional per-site filtered view)
   bugs timeline [--site <site-id>] [--limit <n>]  (particle-level events in global order)
   bugs export [--json]  (write summary JSON; send it with maxrouter-bugs.jsonl)
+  bugs bundle [--json] [--out <path>]  (ONE shareable file: sanitized monitor summary+events, per-site diagnostics, site status, version/commit; send only maxrouter-bug-bundle.json)
   connect <site-id> [--google | --cookies] [--account <slot>]  (local graphical desktop and interactive terminal)
   accounts list|add|rename|enable|disable|set-active|remove ...  (up to five accounts per site; see below)
   inspect <site-id>  (local graphical desktop and interactive terminal)
@@ -41,12 +43,36 @@ const bugsSiteIndex = bugsArgs.indexOf("--site")
 const bugsSite = bugsSiteIndex >= 0 ? bugsArgs[bugsSiteIndex + 1] : null
 const bugsLimitIndex = bugsArgs.indexOf("--limit")
 const bugsLimit = bugsLimitIndex >= 0 ? Number(bugsArgs[bugsLimitIndex + 1]) : 50
-const bugsValid = command === "bugs"
+const bugsValid = command === "bugs" && bugsArgs[0] !== "bundle"
   && bugsArgs.every((arg, index) => ["export", "timeline", "--json", "--site", "--limit"].includes(arg)
     || index === bugsSiteIndex + 1 || index === bugsLimitIndex + 1)
   && (bugsSiteIndex < 0 || /^[a-z0-9][a-z0-9-]*$/.test(bugsSite || ""))
   && (bugsLimitIndex < 0 || (Number.isInteger(bugsLimit) && bugsLimit >= 1 && bugsLimit <= 300))
-if (bugsValid) {
+const bundleArgs = command === "bugs" ? parseBugBundleArgs(bugsArgs) : null
+if (bundleArgs) {
+  try {
+    const { path, bundle } = await writeBugBundle({ out: bundleArgs.out })
+    if (bundleArgs.json) console.log(JSON.stringify({
+      path, sendThisFile: bundle.sendThisFile,
+      version: bundle.maxrouter.version, commit: bundle.maxrouter.commit,
+      totals: bundle.monitor.summary.totals,
+      guidance: bugBundleGuidance(path)
+    }, null, 2))
+    else console.log([
+      `MaxRouter bug bundle v${bundle.maxrouter.version}`
+        + `${bundle.maxrouter.commit ? ` commit ${bundle.maxrouter.commit.slice(0, 12)}` : " commit unknown (installed package)"}`,
+      `Bundle: ${path}`,
+      `Totals: events=${bundle.monitor.summary.totals.events} failures=${bundle.monitor.summary.totals.failures} successes=${bundle.monitor.summary.totals.successes}`,
+      bugBundleGuidance(path)
+    ].join("\n"))
+  } catch (error) {
+    console.error(formatCliError(error, {
+      fallbackCode: "BROWSER_BUG_MONITOR_UNSAFE",
+      generic: "bug bundle was not written; check diagnostics directory ownership/permissions locally."
+    }))
+    process.exitCode = 1
+  }
+} else if (bugsValid) {
   try {
     const exported = bugsArgs.includes("export") ? await exportBugMonitor() : null
     const summary = exported?.summary ?? await bugMonitorSummary()
@@ -209,6 +235,6 @@ if (bugsValid) {
   else if (command === "forget")
     usageError("forget requires <site-id> <profile-uuid> --confirm or <site-id> --mapping-profile --confirm")
   else if (command === "bugs")
-    usageError("bugs accepts only [export|timeline] [--json] [--site <site-id>] [--limit <1-300>]")
+    usageError("bugs accepts only [export|timeline] [--json] [--site <site-id>] [--limit <1-300>], or bundle [--json] [--out <path>]")
   else usageError(`unknown or malformed command: ${command}`)
 }
