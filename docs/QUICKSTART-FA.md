@@ -226,7 +226,7 @@ Duck.ai و Gemma مهمان‌اند و حساب نمی‌خواهند. برای
 کامل نیست، چسباندن کوکی فقط قدم اولِ دیدن صفحهٔ واردشده است و چت را
 روشن نمی‌کند.
 
-وضعیت و شاهد هر سایت: [READINESS.md](READINESS.md)
+وضعیت و شاهد هر سایت: [READINESS.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/READINESS.md)
 
 ## گزارش مشکل
 
@@ -286,5 +286,5 @@ Duck.ai و Gemma مهمان‌اند و حساب نمی‌خواهند. برای
 - نصب کامل در Magpie: [INSTALL-MAGPIE.md](INSTALL-MAGPIE.md)
 - حالت تب در مرورگر باز: [EXISTING-BROWSER.md](EXISTING-BROWSER.md)
 - لاگ و گزارش مشکل: [DIAGNOSTICS.md](DIAGNOSTICS.md)
-- وضعیت هر سایت: [READINESS.md](READINESS.md)
+- وضعیت هر سایت: [READINESS.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/READINESS.md)
 - توضیح کامل پروژه: [README.md](../README.md)

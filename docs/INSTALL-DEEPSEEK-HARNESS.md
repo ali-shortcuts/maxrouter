@@ -50,7 +50,7 @@ Complete the website flow in the visible isolated browser and confirm the sessio
 
 A successful connection saves a local profile reference in `connections.json` beside `browser.json`. The reference is not an API key. Keep the directory private; it controls access to local browser profiles. Do not place cookies, passwords or tokens in `cordis.yml`. The native provider plugin reads this file in the DSH process itself: its environment must contain the same `MAXROUTER_CONFIG_DIR`. Setting the variable only for the one-time connection command is not enough when DSH is launched by another process. After connecting, launch DSH from that same PowerShell session so it inherits the variable; for a desktop-launched DSH, configure the same variable in that application's environment.
 
-All eight provider route names are registered in the native adapter. Only Duck.ai and Gemma currently pass the offline chat-map check and can expose selectable models; G4F, AskAI, T3, Infinall and Arena remain registered but return no model options and refuse chat until each map is reviewed. Authorization cannot create missing selectors or bypass CAPTCHA/rate-limit gates. See [READINESS](READINESS.md).
+All eight provider route names are registered in the native adapter. Only Duck.ai and Gemma currently pass the offline chat-map check and can expose selectable models; G4F, AskAI, T3, Infinall and Arena remain registered but return no model options and refuse chat until each map is reviewed. Authorization cannot create missing selectors or bypass CAPTCHA/rate-limit gates. See [READINESS](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/READINESS.md).
 
 ## 3. Add the MCP client row to the active DSH profile patch
 

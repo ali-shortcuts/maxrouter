@@ -1,6 +1,6 @@
 # MaxRouter — browser-only mapping and acceptance guide
 
-Read [READINESS.md](READINESS.md) first. Exactly eight website origins are allowed (DeepSeek Chat added 2026-12-21; see DEEPSEEK-CHAT.md). Defaults use site roots, never supplied private conversation URLs. A missing map does not prevent opening setup, but it prevents successful connection confirmation/model discovery and chat execution.
+Read [READINESS.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/READINESS.md) first. Exactly eight website origins are allowed (DeepSeek Chat added 2026-12-21; see DEEPSEEK-CHAT.md). Defaults use site roots, never supplied private conversation URLs. A missing map does not prevent opening setup, but it prevents successful connection confirmation/model discovery and chat execution.
 
 ## Fixed sites
 
@@ -122,7 +122,7 @@ The website's own JavaScript naturally communicates with its backend. Plugin cod
 
 The runtime serializes each profile, bounds/evicts/expires tabs, preserves scoped conversation IDs and hashes prior mapped assistant answers. Conversation metadata/cache are memory-only; restart does not resume a website thread. Website text cannot modify code, configuration or policy.
 
-See [SESSIONS.md](SESSIONS.md), [PUBLIC-UI-REVIEW.md](PUBLIC-UI-REVIEW.md), [TESTING.md](TESTING.md) and [SECURITY.md](../SECURITY.md).
+See [SESSIONS.md](SESSIONS.md), [PUBLIC-UI-REVIEW.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/PUBLIC-UI-REVIEW.md), [TESTING.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/TESTING.md) and [SECURITY.md](../SECURITY.md).
 
 ## Strict local configuration
 
@@ -149,9 +149,9 @@ After filling the composer, verify the selected model again for native and custo
 
 ## Arena public surface reconnaissance
 
-Arena now exposes multiple first-party routes (Direct, Side-by-Side, Agent, Code, Image, Video and Search). The opt-in public review visits the fixed same-origin routes listed in [PUBLIC-UI-REVIEW.md](PUBLIC-UI-REVIEW.md), records only bounded control metadata and may open the previously reviewed Model dropdown solely for read-only inspection. It never selects an option or submits a message.
+Arena now exposes multiple first-party routes (Direct, Side-by-Side, Agent, Code, Image, Video and Search). The opt-in public review visits the fixed same-origin routes listed in [PUBLIC-UI-REVIEW.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/PUBLIC-UI-REVIEW.md), records only bounded control metadata and may open the previously reviewed Model dropdown solely for read-only inspection. It never selects an option or submits a message.
 
 The Arena model picker observed on a public landing page is not sufficient to map all surfaces or authenticated sessions. Each mode needs its own reviewed composer/send/selection/response lifecycle. In Agent Mode, the visible Agent selector and remote workflow are not proof of a direct model ID or a local host tool call. Authenticated session and final-answer/completion evidence remains a prerequisite before any selector is promoted into `sites.mjs`.
 
 
-The latest exact Arena Mode, Modality and visible model-label snapshot is recorded in [ARENA-PUBLIC-CATALOGUE.md](ARENA-PUBLIC-CATALOGUE.md). Keep its view-specific menu contents and historical snapshots separate; none is production mapping evidence.
+The latest exact Arena Mode, Modality and visible model-label snapshot is recorded in [ARENA-PUBLIC-CATALOGUE.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/ARENA-PUBLIC-CATALOGUE.md). Keep its view-specific menu contents and historical snapshots separate; none is production mapping evidence.

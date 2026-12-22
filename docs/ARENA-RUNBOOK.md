@@ -2,10 +2,10 @@
 
 This runbook is the exact owner procedure for moving Arena from
 "public menu labels observed" toward a reviewed chat map, without inventing
-readiness. Read [READINESS.md](READINESS.md),
-[ARENA-PUBLIC-CATALOGUE.md](ARENA-PUBLIC-CATALOGUE.md) and
+readiness. Read [READINESS.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/READINESS.md),
+[ARENA-PUBLIC-CATALOGUE.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/ARENA-PUBLIC-CATALOGUE.md) and
 [BROWSER-MAPPING.md](BROWSER-MAPPING.md) first. The mandatory project policy
-in [../AGENTS.md](../AGENTS.md) governs every step below.
+in [../AGENTS.md](https://github.com/ali-shortcuts/maxrouter/blob/main/AGENTS.md) governs every step below.
 
 ## Current status — this runbook changes nothing by itself
 
@@ -53,7 +53,7 @@ in [../AGENTS.md](../AGENTS.md) governs every step below.
   snapshot differed, so the menu is dynamic. Direct returned HTTP 200 but
   exposed no visible picker controls in the latest capture; Agent exposed
   no enabled individual Model selector. See
-  [ARENA-PUBLIC-CATALOGUE.md](ARENA-PUBLIC-CATALOGUE.md) for the exact
+  [ARENA-PUBLIC-CATALOGUE.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/ARENA-PUBLIC-CATALOGUE.md) for the exact
   labels and run references.
 - A later Arena probe stopped at a Cloudflare **HTTP 403** and was not
   bypassed or retried. Image, Video and Search page routes previously
@@ -499,7 +499,7 @@ A blocked result is inconclusive — it neither passes nor fails the model.
 ## Blocked? Legitimate alternatives only
 
 Research verdicts with sources are in
-[HARDENING-PATTERNS.md](HARDENING-PATTERNS.md) (Arena night research,
+[HARDENING-PATTERNS.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/HARDENING-PATTERNS.md) (Arena night research,
 rows 15–22). In short: a block changes the *evidence route*, never
 the transport. Owner-machine manual access in the isolated profile,
 observe-only inspector capture, owner-proposed locators judged by the
@@ -577,4 +577,4 @@ reviewed evidence packet as above or an explicit stop record, the
 dispatch count is stated, and no readiness flag has been changed on the
 basis of capture alone. Arena remains fail-closed with
 `liveChatVerified=false` until Phase B–D evidence exists and is recorded
-in [READINESS.md](READINESS.md).
+in [READINESS.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/READINESS.md).

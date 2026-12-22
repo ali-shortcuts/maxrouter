@@ -1,6 +1,6 @@
 # MaxRouter — browser-only security model
 
-See [AGENTS.md](AGENTS.md) for the mandatory project policy.
+See [AGENTS.md](https://github.com/ali-shortcuts/maxrouter/blob/main/AGENTS.md) for the mandatory project policy.
 
 ## Credentials and Google
 

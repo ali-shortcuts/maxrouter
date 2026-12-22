@@ -7,7 +7,7 @@
 // These tests read package.json and the pack list, not the working tree.
 
 import { describe, expect, test } from "bun:test"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, readdirSync } from "node:fs"
 
 const root = new URL("../", import.meta.url)
 const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8"))
@@ -32,6 +32,59 @@ describe("package: the declared surface exists", () => {
     // the tarball's own docs point at missing files.
     for (const doc of ["README.md", "SECURITY.md", "CHANGELOG.md", "CONTRIBUTING.md"]) {
       expect({ doc, shipped: pkg.files.includes(doc) }).toEqual({ doc, shipped: true })
+    }
+  })
+
+  // The tarball ships user docs by explicit allowlist, never the whole
+  // docs/ tree: internal working docs (plans, audits, readiness and
+  // research notes, agent policy) stay in the repository only. A new
+  // docs/*.md file fails the classification test below until it is
+  // deliberately added to one of the two lists.
+  const shippedDocs = [
+    "docs/ACCOUNTS.md", "docs/ARENA-RUNBOOK.md", "docs/BROWSER-MAPPING.md",
+    "docs/BUG-BUNDLE.md",
+    "docs/COOKIES.md", "docs/DEEPSEEK-CHAT.md", "docs/DIAGNOSTICS.md",
+    "docs/EXISTING-BROWSER.md", "docs/HOSTS-AND-AGENTS.md",
+    "docs/INSTALL-DEEPSEEK-HARNESS.md", "docs/INSTALL-MAGPIE.md",
+    "docs/INSTALL-OPENCODE.md", "docs/ONE-BROWSER.md", "docs/QUICKSTART-FA.md",
+    "docs/SESSIONS.md",
+    "docs/SINGLE-TAB-MODEL-TESTS.md"
+  ]
+  const internalDocs = [
+    "docs/ACCEPTANCE-MATRIX.md", "docs/ARENA-PUBLIC-CATALOGUE.md",
+    "docs/COMPLETION-PLAN.md", "docs/HANDOFF-2026-12-22-OWNER-CHANGES.md",
+    "docs/HARDENING-PATTERNS.md",
+    "docs/OSS-HARNESS-RESEARCH.md", "docs/PUBLIC-UI-REVIEW.md",
+    "docs/READINESS.md", "docs/SEVEN-SITE-COMPLETION-AUDIT.md",
+    "docs/TESTING.md"
+  ]
+
+  test("only the allowlisted user docs ship, no wholesale docs tree", () => {
+    expect(pkg.files).not.toContain("docs")
+    expect(pkg.files).not.toContain("AGENTS.md")
+    expect(pkg.files.filter((f) => f.startsWith("docs/")).sort())
+      .toEqual([...shippedDocs].sort())
+    for (const doc of internalDocs)
+      expect({ doc, shipped: pkg.files.includes(doc) })
+        .toEqual({ doc, shipped: false })
+    // No handoff/working notes by any name.
+    expect(pkg.files.some((f) => /HANDOFF/i.test(f))).toBe(false)
+  })
+
+  test("every docs file is classified shipped or internal", () => {
+    const onDisk = readdirSync(new URL("docs/", root))
+      .filter((f) => f.endsWith(".md")).map((f) => `docs/${f}`).sort()
+    expect(onDisk).toEqual([...shippedDocs, ...internalDocs].sort())
+  })
+
+  test("shipped docs link internal docs on GitHub, not missing files", () => {
+    for (const doc of ["README.md", "CONTRIBUTING.md", "SECURITY.md", ...shippedDocs]) {
+      const text = readFileSync(new URL(doc, root), "utf8")
+      for (const internal of [...internalDocs, "AGENTS.md"]) {
+        const name = internal.replace("docs/", "")
+        expect({ doc, internal, dangling: text.includes(`](${name})`) || text.includes(`](docs/${name})`) || text.includes(`](../${name})`) })
+          .toEqual({ doc, internal, dangling: false })
+      }
     }
   })
 
