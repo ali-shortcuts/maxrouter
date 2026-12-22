@@ -1,7 +1,12 @@
 name: ci
 
 on:
+  # Main pushes and PRs only. A release-tag push must not trigger CI:
+  # every job would skip (not main, not a PR) and those skipped check
+  # runs would supersede the green main checks on the tagged commit,
+  # breaking the release workflow's exact-commit CI gate.
   push:
+    branches: [main]
   pull_request:
 
 permissions:

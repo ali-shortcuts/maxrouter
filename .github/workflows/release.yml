@@ -38,44 +38,7 @@ jobs:
             --paginate \
             --jq '.check_runs[] | [.id, .name, .status, (.conclusion // "")] | @tsv' \
             > "$RUNNER_TEMP/check-runs.tsv"
-          node -e "
-          const fs = require('node:fs');
-          const latest = new Map();
-          for (const line of fs.readFileSync(process.env.RUNNER_TEMP + '/check-runs.tsv', 'utf8').split('\\n')) {
-            if (!line) continue;
-            const [id, name, status, conclusion] = line.split('\\t');
-            if (!latest.has(name) || Number(id) > latest.get(name).id)
-              latest.set(name, { id: Number(id), status, conclusion });
-          }
-          const required = [
-            'unit (ubuntu-latest, node 20)',
-            'unit (ubuntu-latest, node 22)',
-            'unit (windows-latest, node 22)',
-            'dependency audit (runtime, high+ fails)',
-            'DSH adapter types (0.3.0-rc.4)',
-            'installed tarball smoke',
-            ...Array.from({ length: 8 }, (_, i) =>
-              'real Chromium ui-' + (i + 1) + '/8, synthetic UI only'),
-            ...Array.from({ length: 8 }, (_, i) =>
-              'real Chromium files-' + (i + 1) + '/8, synthetic UI only'),
-          ];
-          const bad = required.filter((name) => {
-            const run = latest.get(name);
-            return !run || run.status !== 'completed'
-              || run.conclusion !== 'success';
-          });
-          if (bad.length) {
-            console.error('CI is not green for ' + process.env.GITHUB_SHA
-              + '; missing/not-successful required checks:');
-            for (const name of bad)
-              console.error(' - ' + name + ': '
-                + JSON.stringify(latest.get(name) || null));
-            process.exit(1);
-          }
-          console.log('CI green for ' + process.env.GITHUB_SHA + ': '
-            + required.length + ' required checks successful');
-          "
-
+          node scripts/release-ci-gate.mjs "$RUNNER_TEMP/check-runs.tsv"
       - uses: actions/setup-node@v4
         with:
           node-version: 24
