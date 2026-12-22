@@ -3,7 +3,7 @@
 // before routing), per-enabled-account provider entries, MCP optional
 // `account` argument, and account-scoped ui3 model identity. Five
 // unmapped sites still fail closed on every account.
-import { test, expect } from "bun:test"
+import { test, expect, beforeAll, afterAll } from "bun:test"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -27,6 +27,30 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 
 const NOW = 1_700_000_000_000
+// Account slots belong to the isolated-profile mode. Existing-
+// browser is the default Connect path, so the fixture sites opt
+// into the isolated profile explicitly; without this the harness
+// correctly routes the unscoped entry to the already-open tab and
+// refuses explicit account selectors.
+let configRoot, previousConfigDir
+beforeAll(async () => {
+  previousConfigDir = process.env.MAXROUTER_CONFIG_DIR
+  configRoot = await mkdtemp(join(tmpdir(), "maxrouter-host-accounts-"))
+  await writeFile(join(configRoot, "browser.json"), JSON.stringify({
+    sites: {
+      gemma: { existingBrowser: false },
+      duckai: { existingBrowser: false },
+      g4f: { existingBrowser: false },
+      arena: { existingBrowser: false }
+    }
+  }))
+  process.env.MAXROUTER_CONFIG_DIR = configRoot
+})
+afterAll(async () => {
+  if (previousConfigDir === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+  else process.env.MAXROUTER_CONFIG_DIR = previousConfigDir
+  await rm(configRoot, { recursive: true, force: true })
+})
 // Two gemma accounts: slot 1 migrated (active), slot 2 "Work".
 function fixtureRegistry() {
   const profile1 = randomUUID(), profile2 = randomUUID()

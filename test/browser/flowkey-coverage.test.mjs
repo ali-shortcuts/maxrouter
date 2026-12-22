@@ -190,9 +190,6 @@ test("deferred helper validate/import callbacks re-enter the connect flow", asyn
     const imported = await fetch(`${helper.url}/cookies`, { method: "POST",
       headers: { origin }, body: new URLSearchParams({ cookies: "a=b" }) })
     expect(imported.status).toBe(200)
-    const confirmed = await fetch(helper.url,
-      { method: "POST", headers: { origin } })
-    expect(confirmed.status).toBe(200)
     await helper.completion
     expect(seen).toEqual([flowKey, flowKey])
   } finally { helper.cancel() }

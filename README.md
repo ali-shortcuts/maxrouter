@@ -1,9 +1,17 @@
 # MaxRouter — eight-site browser bridge for Magpie / OpenCode
 
-**Current version: 0.4** (latest release: 0.4) · Browser-only · No API keys · No direct-HTTP fallback
+**Current version: 0.5** (latest release: 0.4) · Browser-only · No API keys · No direct-HTTP fallback
 
 MaxRouter connects Magpie / OpenCode to eight AI chat websites through a
-**visible local browser window**. Every model list, message and answer goes
+**tab in your already-open Chrome/Edge** (the normal/default path since
+0.5: one-time extension setup, then Connect opens or focuses the site
+tab in that same browser — never a second Chrome window/profile, and
+no MaxRouter Confirm tab. You sign in manually in the site tab,
+including Continue with Google where offered; MaxRouter then detects
+the signed-in tab in the background, discovers the models and lists
+them in Magpie automatically. The isolated-profile mode, with its
+Confirm tab and cookie paste, runs only when you explicitly set
+`"existingBrowser": false` for a site, or on an account-slot entry). Every model list, message and answer goes
 through the website's own user interface, exactly as a person would use it.
 There is no official-API adapter, no API-key method, no protocol replay and no
 hidden transport: if the website UI cannot do it, the plugin does not do it.
@@ -101,22 +109,27 @@ magpie plugin add "$env:USERPROFILE\maxrouter-0.4\package"
 
 Then restart Magpie.
 
-**Optional: use your already-open Chrome/Edge** (one browser, site opens
-as a tab there, your existing sign-in is used in place, no cookie paste):
-install the bundled extension and enable it per site by following the
-exact Windows steps in
+**One-time extension setup (required for the default tab mode):**
+Chrome/Edge cannot silently install an extension, so this is manual
+once. Follow the exact Windows steps in
 [docs/EXISTING-BROWSER.md](docs/EXISTING-BROWSER.md#install) — either
-download the `maxrouter-0.4.tgz` release asset and extract it, or use a
-git clone after `npm ci`; **Load unpacked** that copy's `extension`
-folder, run the setup script by full path, double-click the generated
-`.reg` file once, restart the browser once, set
-`"existingBrowser": true` per site in
-`%USERPROFILE%\.config\maxrouter\browser.json`, then restart Magpie
-only. Keep that folder where it is: the unpacked extension ID is
-derived from its path, so moving it breaks the bridge until setup is
-re-run and the browser restarted. Live model/chat through the
-extension is still fixture-proven only; the extension finding the same-browser tab is live-proven in Edge
-(2026-12-21).
+download the `maxrouter-0.4.tgz` release asset and extract it (v0.4
+behaviour until v0.5 is released), or use a git clone after `npm ci`;
+**Load unpacked** that copy's `extension` folder, run the setup script
+by full path (`--extension-id` may be omitted: the ID is pinned by
+the manifest key, `ibpmmkagcnggbcpcfpabebjlmcnlfebj`, not derived from
+the folder path), double-click the generated `.reg` file once, restart
+the browser once, then restart Magpie only. No per-site config is
+needed after that: Connect opens the site as a tab in that same
+browser, you sign in manually there, and the models appear in Magpie
+automatically — no Confirm tab. Keep that folder where it is: the
+native host points into it, so moving it breaks the bridge until
+setup is re-run and the browser restarted. If the extension bridge
+is not set up, Connect fails precisely with setup guidance instead
+of opening a second Chrome window. Live model/chat through the
+extension is still fixture-proven only; the extension finding the
+same-browser tab is live-proven in Edge (2026-12-21), and live proof
+on the owner's Windows is pending.
 
 Updates arrive through Magpie's **Update** button: every
 merged upgrade bumps the two-number version (0.2 → 0.3 → …) and is published
@@ -256,20 +269,33 @@ See [the OpenCode provider setup](docs/INSTALL-OPENCODE.md#mode-a-opencode-provi
 
 ## Connect a site
 
-Each site has exactly two connection methods:
+Normal Connect opens the site as a tab in your already-open
+Chrome/Edge (one-time extension setup, see
+[docs/EXISTING-BROWSER.md](docs/EXISTING-BROWSER.md)). You sign in
+manually in that tab (including Continue with Google); MaxRouter then
+detects the signed-in tab in the background, discovers models and
+lists them in the host automatically — no Confirm tab, no second
+Chrome window. Only explicit `"existingBrowser": false` opts into
+the isolated profile, which keeps exactly two connection methods:
 
 1. **Connect website** — opens an isolated browser profile. Guest sites
    (Duck.ai, Gemma) work immediately. For sign-in sites you use the website's
    own visible sign-in (including its Google button) yourself; the plugin
    never asks for or automates your password.
 2. **Paste own-site cookie** — a masked prompt (or a nonce-protected local
-   helper) accepts a cookie for that one site only. Cookies stay in the
-   isolated local profile; they are never stored in host config or logs,
-   never exported, and never sent off your machine. For a site without a
-   reviewed chat map, a valid paste is step 1 only: it opens your signed-in
-   page so the map can be captured, and chat stays disabled
-   (`BROWSER_MAPPING_REQUIRED`) until the map is reviewed. Every rejection names the exact problem (wrong site, missing
-   cookie name, malformed value, expired shape).
+   helper) accepts a cookie for that one site only, recognised against
+   the per-site cookie map in [docs/COOKIES.md](docs/COOKIES.md)
+   (`name=value`, DevTools rows, JSON/Netscape exports, Cookie headers
+   and curl forms; Google-domain rows in a multi-row export are
+   dropped, never imported). Cookies stay in the isolated local
+   profile; they are never stored in host config or logs, never
+   exported, and never sent off your machine. After a valid import,
+   signed-in detection and model discovery run automatically with no
+   Confirm click. For a site without a reviewed chat map, a valid
+   paste is step 1 only: it opens your signed-in page so the map can
+   be captured, and chat stays disabled (`BROWSER_MAPPING_REQUIRED`)
+   until the map is reviewed. Every rejection names the exact problem
+   (wrong site, missing cookie name, malformed value, expired shape).
 
 Never paste a cookie or token into a chat, an issue, or a commit. The masked
 prompt inside the plugin is the only place a cookie belongs.
@@ -365,9 +391,12 @@ present, and a persistent challenge fails precisely instead of stalling.
 Optional `~/.config/maxrouter/browser.json` (or
 `MAXROUTER_CONFIG_DIR`). Only the eight fixed site IDs are allowed; options
 are restricted to `selectors`, `channel`, `executablePath`, `timeoutMs`,
-`turnTimeoutMs`, `maxConversations`, `conversationIdleMs`, `captchaWaitMs`, `toolOptIns`, `existingBrowser` (true = tab in your already-open
-Chrome/Edge via the extension, wired for Duck.ai/Gemma/Arena/DeepSeek
-only; see [docs/EXISTING-BROWSER.md](docs/EXISTING-BROWSER.md)) and
+`turnTimeoutMs`, `maxConversations`, `conversationIdleMs`, `captchaWaitMs`, `toolOptIns`, `existingBrowser` (absent/true = the default:
+tab in your already-open Chrome/Edge via the extension, background
+discovery after manual sign-in, no Confirm tab; discovery/chat wired
+for Duck.ai/Gemma/Arena/DeepSeek, the other four open their tab and
+fail closed; explicit false = isolated profile opt-in, a second
+Chrome window; see [docs/EXISTING-BROWSER.md](docs/EXISTING-BROWSER.md)) and
 (Arena only) `catalogueScope` — exactly
 `{"mode":"Chat","modality":"Text"}` or `{"mode":"Chat","modality":"Code"}`;
 any other site or shape fails closed, and scope alone never enables

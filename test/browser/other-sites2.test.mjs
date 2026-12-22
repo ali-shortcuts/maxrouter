@@ -1,4 +1,7 @@
-import { test, expect } from "bun:test"
+import { test, expect, beforeAll, afterAll } from "bun:test"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import {
   classifyBugCode, classifyBugError, sanitizedBugRecord, sanitizeBugEvent
 } from "../../src/browser/bug-monitor.mjs"
@@ -19,6 +22,24 @@ import { classifyChallengeKind } from "../../src/browser/ui.mjs"
 // while the chat map is missing, invisible-hCaptcha guidance for T3,
 // and cookie-429 wait/no-rotation. No sign-in, bypass, trial or spam:
 // every check here is offline with doubles only.
+
+
+// Isolated-profile behaviour is the subject here; existing-browser
+// is the default Connect path, so fixture sites opt in explicitly.
+let configRoot, previousConfigDir
+beforeAll(async () => {
+  previousConfigDir = process.env.MAXROUTER_CONFIG_DIR
+  configRoot = await mkdtemp(join(tmpdir(), "maxrouter-other-sites2-"))
+  await writeFile(join(configRoot, "browser.json"), JSON.stringify({ sites:
+    Object.fromEntries(["g4f", "askai", "t3-chat", "infinall"]
+      .map((id) => [id, { existingBrowser: false }])) }))
+  process.env.MAXROUTER_CONFIG_DIR = configRoot
+})
+afterAll(async () => {
+  if (previousConfigDir === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+  else process.env.MAXROUTER_CONFIG_DIR = previousConfigDir
+  await rm(configRoot, { recursive: true, force: true })
+})
 
 test("recordBug records each unmapped site under its own id, not Arena", async () => {
   for (const site of ["g4f", "askai", "t3-chat", "infinall"]) {

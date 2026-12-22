@@ -24,7 +24,7 @@ Commands:
   connect <site-id> [--google | --cookies] [--account <slot>]  (local graphical desktop and interactive terminal)
   accounts list|add|rename|enable|disable|set-active|remove ...  (up to five accounts per site; see below)
   inspect <site-id>  (local graphical desktop and interactive terminal)
-  existing-browser setup --extension-id <id> [--browser chrome|edge]
+  existing-browser setup [--extension-id <id>] [--browser chrome|edge]
   existing-browser ping|open <site-id>|state <site-id>  (tab in already-open Chrome/Edge via extension)
   forget <site-id> <profile-uuid> --confirm
   forget <site-id> --mapping-profile --confirm  (delete the preserved mapping profile reused by Connect while the chat map is missing)
@@ -110,9 +110,7 @@ if (bugsValid) {
     const browserIndex = rest.indexOf("--browser")
     usageError(browserIndex >= 0 && !["chrome", "edge"].includes(rest[browserIndex + 1])
       ? "existing-browser setup --browser must be chrome or edge (the browser that holds the MaxRouter extension)"
-      : !rest.includes("--extension-id")
-        ? "existing-browser setup requires --extension-id <id> copied from the MaxRouter Existing Browser card in chrome://extensions or edge://extensions"
-        : "existing-browser setup requires --extension-id <id> [--browser chrome|edge] with no other arguments")
+      : "existing-browser setup accepts [--extension-id <id>] [--browser chrome|edge] with no other arguments (--extension-id may be omitted: the pinned extension identity is assumed)")
   }
   else {
     const setupStarted = Date.now()
@@ -121,7 +119,7 @@ if (bugsValid) {
       const setupRecord = existingBrowserCliBugRecord("setup",
         { result: { ok: true }, durationMs: Date.now() - setupStarted })
       await appendBugRecord(setupRecord.siteId, setupRecord.record).catch(() => {})
-      console.log(`Installed native host manifest: ${result.installedManifest ?? result.manifestPath}\n${result.nextStep}`)
+      console.log(`Extension ID (pinned): ${result.extensionId}\nInstalled native host manifest: ${result.installedManifest ?? result.manifestPath}\n${result.nextStep}`)
     } catch (error) {
       const code = cliErrorCode(error, "EXISTING_BROWSER_FAILED")
       const setupRecord = existingBrowserCliBugRecord("setup",

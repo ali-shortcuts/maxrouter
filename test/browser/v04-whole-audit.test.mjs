@@ -222,7 +222,7 @@ describe("existing-browser setup and doctor", () => {
       })).rejects.toThrow("EXISTING_BROWSER_EXTENSION_ID_INVALID")
       expect(await readdir(dir)).toEqual(["browser.json"])
       const first = await setupExistingBrowser({
-        extensionId: "a".repeat(32), browser: "chrome",
+        extensionId: "ibpmmkagcnggbcpcfpabebjlmcnlfebj", browser: "chrome",
         env: { ...process.env }, home, platform: "linux",
         execPath: process.execPath, packageRoot: process.cwd()
       })
@@ -233,7 +233,7 @@ describe("existing-browser setup and doctor", () => {
       }
       const token = await readFile(join(dir, "existing-browser.token"), "utf8")
       await setupExistingBrowser({
-        extensionId: "a".repeat(32), browser: "edge",
+        extensionId: "ibpmmkagcnggbcpcfpabebjlmcnlfebj", browser: "edge",
         env: { ...process.env }, home, platform: "linux",
         execPath: process.execPath, packageRoot: process.cwd()
       })

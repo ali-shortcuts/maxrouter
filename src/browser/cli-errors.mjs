@@ -32,7 +32,7 @@ const PRECISE_DETAIL = [
 // precise detail of its own (or to complete a bare refusal).
 const NEXT_STEP = Object.freeze({
   EXISTING_BROWSER_NOT_SET_UP:
-    "run maxrouter existing-browser setup --extension-id <id> [--browser chrome|edge] once, import the registry file on Windows, restart Chrome/Edge, then try again",
+    "run maxrouter existing-browser setup [--extension-id <id>] [--browser chrome|edge] once, import the registry file on Windows, restart Chrome/Edge, then try again",
   EXISTING_BROWSER_NOT_CONNECTED:
     "open the same Chrome/Edge that holds the MaxRouter extension (setup --browser must match that browser), keep it open, then try again",
   EXISTING_BROWSER_UNAUTHORIZED:
@@ -42,7 +42,9 @@ const NEXT_STEP = Object.freeze({
   EXISTING_BROWSER_SITE_INVALID:
     "use one of the eight site IDs: duckai, g4f, askai, t3-chat, gemma, infinall, arena, deepseek",
   EXISTING_BROWSER_EXTENSION_ID_INVALID:
-    "copy the ID shown on the MaxRouter Existing Browser card in chrome://extensions (or edge://extensions) and run setup again with that exact ID",
+    "check the ID on the MaxRouter Existing Browser card in chrome://extensions (or edge://extensions) against the pinned identity setup names, remove any old or wrong copy, Load unpacked this package's extension folder, then run setup again (--extension-id may be omitted)",
+  EXISTING_BROWSER_EXTENSION_ID_MISMATCH:
+    "this is an old or wrong extension copy: remove it in chrome://extensions (or edge://extensions), Load unpacked this package's extension folder, confirm the ID shown is the pinned identity, then run setup again (--extension-id may be omitted) and restart the browser once; nothing was sent",
   EXISTING_BROWSER_HOST_PATH_INVALID:
     "check the --browser value (chrome or edge) and that the setup target files are regular files you own, then run setup again",
   EXISTING_BROWSER_IPC_OCCUPIED:
@@ -105,7 +107,10 @@ function safeDetail(code, error) {
   const prefix = `${code}: `
   if (!message.startsWith(prefix)) return null
   const detail = message.slice(prefix.length).replace(/\s+/g, " ").trim()
-  if (!detail || detail.length > 400) return null
+  // Bound covers this project's longest fixed guidance string (the
+  // existing-browser one-time setup guidance, 440 chars); anything
+  // longer is not a fixed local string and stays code-only.
+  if (!detail || detail.length > 600) return null
   if (/https?:\/\/|www\./i.test(detail)) return null
   if (/[^\s@]+@[^\s@]+\.[^\s@]+/.test(detail)) return null
   if (/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(detail)) return null

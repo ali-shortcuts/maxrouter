@@ -1158,12 +1158,13 @@ test("cookie connection seeds only its isolated browser, discovers models and sa
     const origin = new URL(helperUrl(runtime)).origin
     const imported = await fetch(`${helperUrl(runtime)}/cookies`, { method: "POST", headers: { origin }, body: form })
     assert.equal(imported.status, 200)
+    // Auto-discovery on import: the import response itself reports the
+    // discovered models and the helper closes; no Confirm click/POST.
+    assert.match(await imported.text(), /Discovered 2 enabled models/)
     const sessionPage = context.pages()[0]
     assert.equal(await sessionPage.evaluate(() => document.cookie.includes("fixture_session=synthetic-import") && document.cookie.includes("__Host-fixture=synthetic-host")), true)
-    const confirmed = await fetch(helperUrl(runtime), { method: "POST", headers: { origin } })
-    assert.equal(confirmed.status, 200)
-    assert.match(await confirmed.text(), /Discovered 2 enabled models/)
     const credential = await flow.callback()
+    assert.equal(runtime.helpers.size, 0)
     assert.equal(runtime.cachedCatalogue(credential.access).size, 2)
     assert.equal(JSON.stringify(credential).includes("synthetic-import"), false)
     assert.equal(credential.method, "cookies")
@@ -1215,7 +1216,7 @@ test("host bridge preserves identity across two turns and exposes close/list act
   const original = BrowserRuntime.prototype.context
   BrowserRuntime.prototype.context = async () => context
   const { defineBrowserProvider } = await import("../../src/browser/provider.mjs")
-  const hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 20000 })
+  const hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 20000, existingBrowser: false })
   const auth = { type: "oauth", access: newProfileId(), refresh: "browser:duckai" }
   try {
     const model = Object.keys(await hooks.provider.models({}, { auth }))[0]
@@ -1260,7 +1261,7 @@ test("Magpie Test-models probe shape (max_tokens: 16) reaches the browser instea
   const original = BrowserRuntime.prototype.context
   BrowserRuntime.prototype.context = async () => context
   const { defineBrowserProvider } = await import("../../src/browser/provider.mjs")
-  const hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 20000 })
+  const hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 20000, existingBrowser: false })
   const auth = { type: "oauth", access: newProfileId(), refresh: "browser:duckai" }
   try {
     const model = Object.keys(await hooks.provider.models({}, { auth }))[0]
@@ -1291,7 +1292,7 @@ test("loader surfaces the staged UI wait and runtime stage, and never leaks raw 
   const originalSendTurn = BrowserRuntime.prototype.sendTurn
   BrowserRuntime.prototype.context = async () => context
   const { defineBrowserProvider } = await import("../../src/browser/provider.mjs")
-  const hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 20000 })
+  const hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 20000, existingBrowser: false })
   const auth = { type: "oauth", access: newProfileId(), refresh: "browser:duckai" }
   try {
     const model = Object.keys(await hooks.provider.models({}, { auth }))[0]
@@ -1302,7 +1303,7 @@ test("loader surfaces the staged UI wait and runtime stage, and never leaks raw 
     assert.equal(staged.status, 502)
     const stagedBody = await staged.json()
     assert.equal(stagedBody.error.code, "BROWSER_UI_TIMEOUT")
-    assert.match(stagedBody.error.message, /BROWSER_UI_TIMEOUT: composer-fill stage send-and-wait ans=\d+ busy=\d+ err=\d+ btns=Send\|New_Chat(?: fp=[0-9a-f]{8})? state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+\./)
+    assert.match(stagedBody.error.message, /BROWSER_UI_TIMEOUT: composer-fill stage send-and-wait ans=\d+ busy=\d+ err=\d+ btns=Send\|New_Chat(?: fp=[0-9a-f]{8})? state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,guardSaturated[01],pages\d+\./)
     assert.equal(submissions.length, 0)
     const raw = new Error("TimeoutError: locator('textarea#secret-selector') timed out at https://private.example/token")
     raw.name = "TimeoutError"
@@ -1311,7 +1312,7 @@ test("loader surfaces the staged UI wait and runtime stage, and never leaks raw 
     assert.equal(unstaged.status, 502)
     const unstagedBody = await unstaged.json()
     assert.equal(unstagedBody.error.code, "BROWSER_UI_TIMEOUT")
-    assert.match(unstagedBody.error.message, /^BROWSER_UI_TIMEOUT: stage send-and-wait state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+\. Check the browser window and selector mapping; no automatic retry was sent\.$/)
+    assert.match(unstagedBody.error.message, /^BROWSER_UI_TIMEOUT: stage send-and-wait state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,guardSaturated[01],pages\d+\. Check the browser window and selector mapping; no automatic retry was sent\.$/)
     assert.ok(!JSON.stringify(unstagedBody).includes("secret-selector"))
     assert.ok(!JSON.stringify(unstagedBody).includes("private.example"))
   } finally {
@@ -1332,7 +1333,7 @@ test("loader banner composes outer stage, inner stage and layout counts", async 
   BrowserRuntime.prototype.context = async () => context
   const { defineBrowserProvider } = await import("../../src/browser/provider.mjs")
   const { layoutError } = await import("../../src/browser/ui.mjs")
-  const hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 20000 })
+  const hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 20000, existingBrowser: false })
   const auth = { type: "oauth", access: newProfileId(), refresh: "browser:duckai" }
   try {
     const model = Object.keys(await hooks.provider.models({}, { auth }))[0]
@@ -1350,7 +1351,7 @@ test("loader banner composes outer stage, inner stage and layout counts", async 
     const body = await response.json()
     assert.equal(body.error.code, "BROWSER_LAYOUT_CHANGED")
     assert.match(body.error.message,
-      /BROWSER_LAYOUT_CHANGED: stage send-and-wait inner send composer=1 send=0 new-chat=0 viewport=800x600 ans=\d+ busy=\d+ err=\d+ btns=Send\|New_Chat(?: fp=[0-9a-f]{8})? state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+\./)
+      /BROWSER_LAYOUT_CHANGED: stage send-and-wait inner send composer=1 send=0 new-chat=0 viewport=800x600 ans=\d+ busy=\d+ err=\d+ btns=Send\|New_Chat(?: fp=[0-9a-f]{8})? state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,guardSaturated[01],pages\d+\./)
     assert.ok(!JSON.stringify(body).includes("#send"))
     assert.equal(submissions.length, 0)
   } finally {
@@ -2518,7 +2519,7 @@ test("OpenCode 2 setup routes streamed Requests locally, reuses conversations an
       model: { reload: async () => {} },
       session: { hook: async () => ({ dispose: async () => {} }) },
       aisdk: { hook: async (_name, fn) => sdk.push(fn) }
-    }, { Duck: async () => (hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 20000 })) })
+    }, { Duck: async () => (hooks = await defineBrowserProvider("duckai")({}, { selectors, timeoutMs: 20000, existingBrowser: false })) })
     const connect = async () => {
       const flow = await methods[0].authorize({})
       assert.equal(flow.mode, "auto")
@@ -2610,7 +2611,7 @@ test("MCP agent tools use actual browser runtime, isolate agent conversations an
   // under a mapped fixture, not live G4F chat.
   const configRoot = await mkdtemp(join(process.cwd(), ".ui-mcp-g4f-"))
   await writeFile(join(configRoot, "browser.json"),
-    JSON.stringify({ sites: { g4f: { selectors: g4fSelectors } } }))
+    JSON.stringify({ sites: { g4f: { selectors: g4fSelectors, existingBrowser: false } } }))
   const previousConfig = [process.env.MAXROUTER_CONFIG_DIR,
     process.env.MULTIVERSE_CONFIG_DIR]
   process.env.MAXROUTER_CONFIG_DIR = configRoot
@@ -2668,6 +2669,16 @@ test("MCP agent recovers a new Duck.ai session only on a safe same-origin reopen
   const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
   const profile = newProfileId()
+  // The injected runtime is the isolated profile; the harness default
+  // is now the existing-browser tab, so opt this fixture out in config
+  // (same shape as the MCP G4F fixture above).
+  const configRoot = await mkdtemp(join(process.cwd(), ".ui-mcp-duckai-"))
+  await writeFile(join(configRoot, "browser.json"),
+    JSON.stringify({ sites: { duckai: { existingBrowser: false } } }))
+  const previousConfig = [process.env.MAXROUTER_CONFIG_DIR,
+    process.env.MULTIVERSE_CONFIG_DIR]
+  process.env.MAXROUTER_CONFIG_DIR = configRoot
+  delete process.env.MULTIVERSE_CONFIG_DIR
   const harness = new BrowserHarness({ connections: { duckai: profile }, runtimeFactory: () => runtime })
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair()
   const server = createMcpServer(harness)
@@ -2711,6 +2722,11 @@ test("MCP agent recovers a new Duck.ai session only on a safe same-origin reopen
     assert.equal(submissions[1].prompt.includes("independent local MCP fixture turn"), true)
   } finally {
     await client.close(); await server.close(); await harness.dispose(); await context.close()
+    ;[process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR] =
+      previousConfig
+    if (previousConfig[0] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    if (previousConfig[1] === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
+    await rm(configRoot, { recursive: true, force: true })
   }
 })
 
@@ -3435,7 +3451,7 @@ test("Duck host cookie option shows an empty enabled field without launching web
   const original = BrowserRuntime.prototype.context
   let launches = 0
   BrowserRuntime.prototype.context = async () => { launches++; throw new Error("must-not-launch") }
-  const plugin = await defineBrowserProvider("duckai")({})
+  const plugin = await defineBrowserProvider("duckai")({}, { existingBrowser: false })
   try {
     const flow = await plugin.auth.methods[1].authorize()
     const page = await helperContext.newPage()
@@ -3466,6 +3482,17 @@ for (const accept of [false, true]) {
     const { context, submissions } = await fixture({}, siteById("gemma"))
     const runtime = new BrowserRuntime("gemma", { selectors })
     runtime.context = async () => context
+    // Manual-Google CLI is the isolated-profile flow; the default is
+    // now the existing-browser tab (which refuses --google precisely),
+    // so opt this fixture out in config. Without this the await below
+    // never settles and the shard hangs to its 60-minute timeout.
+    const configRoot = await mkdtemp(join(process.cwd(), ".ui-google-cli-"))
+    await writeFile(join(configRoot, "browser.json"),
+      JSON.stringify({ sites: { gemma: { existingBrowser: false } } }))
+    const previousConfig = [process.env.MAXROUTER_CONFIG_DIR,
+      process.env.MULTIVERSE_CONFIG_DIR]
+    process.env.MAXROUTER_CONFIG_DIR = configRoot
+    delete process.env.MULTIVERSE_CONFIG_DIR
     let opened
     const helperReady = new Promise((resolve) => { opened = resolve })
     const saved = [], deleted = [], errors = []
@@ -3478,7 +3505,11 @@ for (const accept of [false, true]) {
         log: (text) => { if (text.startsWith("One MaxRouter window is open:")) opened() },
         reportError: (text) => errors.push(text)
       })
-      await helperReady
+      // Fail fast by name if the connection settles before the helper
+      // opens, instead of hanging the whole shard.
+      await Promise.race([helperReady, running.then((code) => {
+        throw new Error(`connection settled (${code}) before helper opened: ${errors.join("; ")}`)
+      })])
       // One window: the Confirm tab is already open in this context.
       const page = context.pages().find((candidate) => candidate.url().startsWith("http://127.0.0.1:"))
       assert.ok(page)
@@ -3501,6 +3532,11 @@ for (const accept of [false, true]) {
       await runtime.dispose()
       await running?.catch(() => {})
       await context.close()
+      ;[process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR] =
+        previousConfig
+      if (previousConfig[0] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+      if (previousConfig[1] === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
+      await rm(configRoot, { recursive: true, force: true })
     }
   })
 }
@@ -3534,14 +3570,15 @@ test("cookie entry starts no site browser until valid paste, applies before navi
     assert.equal(await page.locator("textarea").inputValue(), "")
     await page.locator("textarea").fill(JSON.stringify([{ name: "session", value: "fixture-only", domain: "gemmaai.online" }]))
     await page.getByRole("button", { name: "Apply cookies and open website", exact: true }).click()
-    await page.getByRole("link", { name: "Back to confirmation", exact: true }).waitFor()
+    // Auto-discovery on import (owner rule 2026-12-22): a valid paste
+    // validates + discovers with no Confirm click and no
+    // "Back to confirmation" step; the paste field is gone.
+    await page.getByText(/Browser connected\. Discovered 2 enabled models\./).waitFor()
     assert.equal(launches, 1)
     assert.equal(visits, 1)
     assert.equal(unexpectedVisits, 0)
     assert.equal(await page.locator("textarea").count(), 0)
-    await page.getByRole("link", { name: "Back to confirmation", exact: true }).click()
-    assert.equal(await page.locator("textarea").inputValue(), "")
-    await page.getByRole("button", { name: "Confirm session and discover models", exact: true }).click()
+    assert.equal(await page.getByRole("button", { name: "Confirm session and discover models", exact: true }).count(), 0)
     const result = await flow.callback()
     assert.equal(result.type, "success")
     assert.equal(visits, 1)
@@ -3573,7 +3610,7 @@ test("Infinall host accepts the value-only fixture and seeds refresh_token befor
   const original = BrowserRuntime.prototype.context
   BrowserRuntime.prototype.context = async () => { launches++; return context }
   // Fixture-only map: no real production mapping or account is supplied.
-  const plugin = await defineBrowserProvider("infinall")({}, { selectors })
+  const plugin = await defineBrowserProvider("infinall")({}, { selectors, existingBrowser: false })
   try {
     const method = plugin.auth.methods[1]
     assert.equal(method.prompts.length, 1)

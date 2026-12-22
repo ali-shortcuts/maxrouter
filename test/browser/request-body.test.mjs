@@ -56,7 +56,7 @@ test("oversized local SDK bodies return a safe 400 before chatTurn is called", a
   const original = BrowserRuntime.prototype.chatTurn
   let calls = 0
   BrowserRuntime.prototype.chatTurn = async () => { calls++; throw new Error("must-not-dispatch") }
-  const hooks = await defineBrowserProvider("duckai")({})
+  const hooks = await defineBrowserProvider("duckai")({}, { existingBrowser: false })
   try {
     const loader = await hooks.auth.loader(async () => ({ type: "oauth", access: newProfileId(), refresh: "browser:duckai" }))
     const body = JSON.stringify({ model: "current", messages: [{ role: "user", content: "\u0622".repeat(1_100_000) }] })
@@ -76,7 +76,7 @@ test("oversized local SDK bodies return a safe 400 before chatTurn is called", a
 test("provider errors carry precise next-step guidance per code", async () => {
   const original = BrowserRuntime.prototype.chatTurn
   BrowserRuntime.prototype.chatTurn = async () => { throw new Error("BROWSER_TURN_UNCERTAIN") }
-  const hooks = await defineBrowserProvider("duckai")({})
+  const hooks = await defineBrowserProvider("duckai")({}, { existingBrowser: false })
   try {
     const loader = await hooks.auth.loader(async () => ({ type: "oauth", access: newProfileId(), refresh: "browser:duckai" }))
     const response = await loader.fetch(url, { method: "POST", body: JSON.stringify({ model: "current", messages: [{ role: "user", content: "hi" }] }) })
@@ -100,7 +100,7 @@ test("launch/profile failures carry plain next-step guidance and leak no raw det
       "read and write"]]
   ]
   const original = BrowserRuntime.prototype.chatTurn
-  const hooks = await defineBrowserProvider("duckai")({})
+  const hooks = await defineBrowserProvider("duckai")({}, { existingBrowser: false })
   try {
     const loader = await hooks.auth.loader(async () => ({ type: "oauth", access: newProfileId(), refresh: "browser:duckai" }))
     for (const [code, phrases] of cases) {

@@ -135,9 +135,21 @@ test("existing-browser mapping truth: unsupported sites are mapping-required, go
   await expect(duck.authorize("google"))
     .rejects.toThrow("EXISTING_BROWSER_GOOGLE_NOT_AUTOMATED")
   await duck.dispose()
-  const askai = new ExistingBrowserRuntime("askai", {}, sender)
+  // Unwired sites open their tab in the already-open browser for
+  // manual sign-in, then fail closed: only open-site is sent, no
+  // discovery or dispatch command ever follows.
+  const askaiCommands = []
+  const askai = new ExistingBrowserRuntime("askai", {}, async (command) => {
+    askaiCommands.push(command.type)
+    if (command.type === "open-site")
+      return { requestId: command.requestId, ok: true, siteId: "askai",
+        state: "ready", created: true,
+        session: "browser-managed", guidance: "none" }
+    throw new Error("must not discover or dispatch")
+  })
   await expect(askai.authorize("browser"))
     .rejects.toThrow("EXISTING_BROWSER_SITE_UNSUPPORTED")
+  expect(askaiCommands).toEqual(["open-site"])
   await askai.dispose()
 })
 
