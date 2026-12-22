@@ -1,0 +1,180 @@
+// Existing-browser setup: install the native-host manifest and the
+// local IPC token. Validation happens before any write, so a bad
+// extension ID or browser choice leaves no half-installed state.
+// Token/wrapper/manifest targets are never followed through a
+// symlink: a pre-planted link must not redirect the token or the
+// executable wrapper into another file.
+import { randomBytes } from "node:crypto"
+import { lstat, mkdir, open } from "node:fs/promises"
+import { constants as fsConstants } from "node:fs"
+import { homedir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+import {
+  EXISTING_BROWSER_HOST, existingBrowserPaths, nativeHostManifest,
+  readExistingBrowserToken
+} from "./existing-browser.mjs"
+import { absoluteEnvPath } from "./local-text.mjs"
+
+const unsafeTarget = async (path) => {
+  try {
+    const info = await lstat(path)
+    return info.isSymbolicLink() || !info.isFile()
+      || (process.platform !== "win32" && info.nlink > 1)
+  } catch (error) {
+    if (error?.code === "ENOENT") return false
+    throw error
+  }
+}
+const unsafeSetup = (detail) => new Error(
+  `EXISTING_BROWSER_HOST_PATH_INVALID: ${detail}`)
+// Write through an O_NOFOLLOW handle, tightening the mode on the
+// opened inode before any body bytes land: a symlink swapped in
+// after the pre-check is refused by the open itself, and a
+// pre-existing loose file never holds the new token/wrapper at its
+// old permissions. The open must NOT carry O_TRUNC: truncation
+// happens at open, before the hardlink check below, so a target
+// hardlinked to another file would destroy that file's contents
+// even though the write is then refused. Truncate explicitly only
+// after the opened inode is proven single-linked and regular.
+async function writePrivate(path, body, mode) {
+  let handle
+  try {
+    handle = await open(path,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT
+        | (fsConstants.O_NOFOLLOW || 0), mode)
+  } catch {
+    throw unsafeSetup("a setup target is a symlink or not a regular file; remove it locally and run setup again. Nothing was written through it")
+  }
+  try {
+    const stat = await handle.stat()
+    if (!stat.isFile()
+      || (process.platform !== "win32" && stat.nlink > 1))
+      throw unsafeSetup("a setup target is a symlink or not a regular file; remove it locally and run setup again. Nothing was written through it")
+    if (process.platform !== "win32") await handle.chmod(mode)
+    await handle.truncate(0)
+    await handle.writeFile(body)
+  } finally { await handle.close().catch(() => {}) }
+}
+// The config directory holds the token, wrapper and manifest: it is
+// created owner-only, a pre-existing symlinked/foreign directory is
+// refused (writes must not land wherever a planted link points),
+// and a loose existing directory is tightened to 0700. The browser's
+// NativeMessagingHosts directory is only checked, never tightened:
+// it belongs to Chrome/Edge's own config tree.
+async function verifiedDirectory(path, { tighten = false } = {}) {
+  await mkdir(path, { recursive: true, mode: 0o700 })
+  const stat = await lstat(path).catch(() => null)
+  if (!stat?.isDirectory() || stat.isSymbolicLink()
+    || (process.platform !== "win32"
+      && typeof process.getuid === "function"
+      && stat.uid !== process.getuid()))
+    throw unsafeSetup("a setup directory is a symlink, not a directory, or owned by another user; remove it locally and run setup again. Nothing was written through it")
+  if (tighten && process.platform !== "win32"
+    && (stat.mode & 0o7777) !== 0o700) {
+    const handle = await open(path, fsConstants.O_RDONLY
+      | (fsConstants.O_NOFOLLOW || 0)
+      | (fsConstants.O_DIRECTORY || 0)).catch(() => null)
+    if (!handle) throw unsafeSetup("the config directory permissions could not be tightened to 0700; fix them locally and run setup again")
+    try { await handle.chmod(0o700) }
+    catch { throw unsafeSetup("the config directory permissions could not be tightened to 0700; fix them locally and run setup again") }
+    finally { await handle.close().catch(() => {}) }
+  }
+}
+// POSIX single quotes make $, backticks and backslashes literal; only
+// a single quote needs the close-escape-reopen form. A batch file
+// has no such quoting (%VAR% expands inside double quotes), so
+// expansion/metacharacters in a Windows path are refused instead.
+const shellQuote = (value) => `'${value.replaceAll("'", "'\\''")}'`
+
+export function parseExistingBrowserSetupArgs(args) {
+  if (!Array.isArray(args)) return null
+  let extensionId = null, browser = "chrome"
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--extension-id" && extensionId === null
+      && typeof args[i + 1] === "string") extensionId = args[++i]
+    else if (args[i] === "--browser"
+      && ["chrome", "edge"].includes(args[i + 1])) browser = args[++i]
+    else return null
+  }
+  return extensionId ? { extensionId, browser } : null
+}
+
+export async function setupExistingBrowser({
+  extensionId, browser = "chrome",
+  env = process.env, home = env.HOME || env.USERPROFILE || homedir(),
+  platform = process.platform, execPath = process.execPath,
+  packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..")
+} = {}) {
+  // Validate everything before the first write.
+  if (!["chrome", "edge"].includes(browser))
+    throw new Error("EXISTING_BROWSER_HOST_PATH_INVALID: --browser must be chrome or edge")
+  const paths = existingBrowserPaths({ home, platform, env })
+  const hostScript = join(packageRoot, "bin", "maxrouter-native-host.mjs")
+  const wrapper = join(paths.configDir,
+    platform === "win32" ? "maxrouter-native-host.bat" : "maxrouter-native-host.sh")
+  // nativeHostManifest validates the extension ID; the wrapper body
+  // quotes both paths (see shellQuote / the batch refusal below).
+  const manifest = nativeHostManifest({ extensionId, hostPath: wrapper })
+  const unquotable = platform === "win32"
+    ? /["\r\n%^&|<>\u0000-\u001f\u007f]/
+    : /[\u0000-\u001f\u007f]/
+  if (unquotable.test(execPath) || unquotable.test(hostScript)
+    || /[\u0000-\u001f\u007f]/.test(wrapper))
+    throw new Error("EXISTING_BROWSER_HOST_PATH_INVALID: the Node or package path cannot be quoted safely in the native-host wrapper")
+  const manifestPath = join(paths.configDir, `${EXISTING_BROWSER_HOST}.json`)
+  const installedDir = platform === "win32" ? null
+    : platform === "darwin"
+      ? join(absoluteEnvPath(home, "HOME/USERPROFILE"), "Library",
+        "Application Support",
+        browser === "edge" ? "Microsoft Edge" : "Google/Chrome",
+        "NativeMessagingHosts")
+      : join(absoluteEnvPath(home, "HOME/USERPROFILE"), ".config",
+        browser === "edge" ? "microsoft-edge" : "google-chrome",
+        "NativeMessagingHosts")
+  const installedManifest = installedDir
+    ? join(installedDir, `${EXISTING_BROWSER_HOST}.json`) : null
+  const registryFile = platform === "win32"
+    ? join(paths.configDir, "maxrouter-existing-browser.reg") : null
+  for (const target of [paths.tokenFile, wrapper, manifestPath,
+    ...(installedManifest ? [installedManifest] : []),
+    ...(registryFile ? [registryFile] : [])])
+    if (await unsafeTarget(target))
+      throw new Error("EXISTING_BROWSER_HOST_PATH_INVALID: a setup target is a symlink or not a regular file; remove it locally and run setup again. Nothing was written through it")
+
+  await verifiedDirectory(paths.configDir, { tighten: true })
+  // Keep the existing token only in its exact setup-minted, private
+  // form (a running native host keeps working across re-setup). A
+  // planted known value, a loose-mode file or any other shape is
+  // rotated to a fresh token instead of being honored.
+  let token = null
+  try { token = await readExistingBrowserToken(paths.tokenFile) }
+  catch { token = null }
+  if (!token) {
+    token = randomBytes(32).toString("hex")
+    await writePrivate(paths.tokenFile, `${token}\n`, 0o600)
+  }
+  const wrapperBody = platform === "win32"
+    ? `@echo off\r\n"${execPath}" "${hostScript}" %*\r\n`
+    : `#!/bin/sh\nexec ${shellQuote(execPath)} ${shellQuote(hostScript)} "$@"\n`
+  await writePrivate(wrapper, wrapperBody, 0o700)
+  const manifestBody = `${JSON.stringify(manifest, null, 2)}\n`
+  await writePrivate(manifestPath, manifestBody, 0o600)
+  if (platform === "win32") {
+    const key = browser === "edge"
+      ? "HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Edge\\NativeMessagingHosts"
+      : "HKEY_CURRENT_USER\\SOFTWARE\\Google\\Chrome\\NativeMessagingHosts"
+    await writePrivate(registryFile,
+      `Windows Registry Editor Version 5.00\r\n\r\n[${key}\\${EXISTING_BROWSER_HOST}]\r\n@="${manifestPath.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"\r\n`,
+      0o600)
+  } else {
+    await verifiedDirectory(installedDir)
+    await writePrivate(installedManifest, manifestBody, 0o600)
+  }
+  return Object.freeze({
+    browser, manifestPath, installedManifest, registryFile,
+    nextStep: platform === "win32"
+      ? `Double-click ${registryFile} once, restart ${browser}, then run: maxrouter existing-browser ping`
+      : `Restart ${browser}, then run: maxrouter existing-browser ping`
+  })
+}

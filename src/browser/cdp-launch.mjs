@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process"
-import { lstat } from "node:fs/promises"
+import { lstat, readFile, unlink } from "node:fs/promises"
 import { get as httpGet } from "node:http"
 import { createServer } from "node:net"
 import { join } from "node:path"
@@ -30,10 +30,12 @@ import { resolveBrowserExecutable } from "./browser-executable.mjs"
 // checked (loopback websocket URL on the exact port, expected
 // browser product, spawned child still alive) before Playwright
 // attaches. Residual risk, stated plainly: while the window is
-// open, another process running as the same local user could in
-// principle discover and speak to that loopback port — the same
-// trust level as the isolated profile directory itself, which is
-// why the profile stays owner-only and the window idle-closes.
+// open, another local process — including one running as a
+// different local user, since loopback TCP has no per-user
+// boundary — could in principle discover that port by scanning
+// and speak unauthenticated DevTools to the isolated window. The
+// random port, loopback bind, identity check and idle close bound
+// the exposure; they are not authentication (SECURITY.md).
 // The endpoint dies with the browser process on close.
 
 const LAUNCH_TIMEOUT_MS = 30_000
@@ -76,6 +78,22 @@ export function validDevToolsVersion(version, port) {
     return url.protocol === "ws:" && url.hostname === "127.0.0.1"
       && Number(url.port) === port
       && url.pathname.startsWith("/devtools/browser/")
+  } catch { return false }
+}
+
+// Chrome publishes "<port>\n/devtools/browser/<id>" in
+// DevToolsActivePort inside the profile it actually opened. Exact
+// agreement with the endpoint that answered binds that endpoint to
+// the profile (and child) we spawned, not merely to some Chrome
+// that won the reserved port in the release/bind race.
+export function devToolsActivePortMatches(text, port, version) {
+  if (typeof text !== "string") return false
+  const lines = text.split(/\r?\n/).map((line) => line.trim())
+    .filter(Boolean)
+  if (lines.length !== 2 || lines[0] !== String(port)) return false
+  try {
+    return lines[1]
+      === new URL(String(version?.webSocketDebuggerUrl || "")).pathname
   } catch { return false }
 }
 
@@ -167,10 +185,15 @@ export async function launchIsolatedBrowser({
   // inside the profile; a planted symlink there would redirect that
   // write. The profile directory is owner-only, but refuse the
   // launch rather than follow it (defense in depth).
+  const activePortPath = join(profileDir, "DevToolsActivePort")
   try {
-    const stat = await lstat(join(profileDir, "DevToolsActivePort"))
+    const stat = await lstat(activePortPath)
     if (stat.isSymbolicLink() || !stat.isFile())
       throw new Error("BROWSER_PROFILE_UNAVAILABLE: profile directory contains an unsafe DevToolsActivePort entry; move the profile aside and reconnect")
+    // Remove the stale file from a previous launch so any
+    // DevToolsActivePort seen after spawn was written by this
+    // launch and can be exact-matched against the endpoint.
+    await unlink(activePortPath)
   } catch (error) {
     if (error?.code !== "ENOENT") throw error
   }
@@ -226,8 +249,33 @@ export async function launchIsolatedBrowser({
       if (exited) throw lastError
       continue
     }
+    // Bind the answering endpoint to the spawned child before
+    // attaching: the child must still be alive (a dead child with
+    // an answering port means another process won the bind race),
+    // and a DevToolsActivePort written by this launch must name
+    // exactly this port and browser id. Absence after a short
+    // grace is tolerated (some builds publish late/never) only
+    // with the child alive and the version identity already exact.
+    {
+      let activePortText = null
+      for (let i = 0; i < 10; i++) {
+        activePortText = await readFile(activePortPath, "utf8")
+          .catch(() => null)
+        if (activePortText) break
+        await delay(50)
+      }
+      const childAlive = child.exitCode === null
+        && child.signalCode === null && !spawnError
+      if (!childAlive || (activePortText
+        && !devToolsActivePortMatches(activePortText, port, version))) {
+        await stopChild(child, null)
+        throw new Error("browser DevTools endpoint identity did not match the spawned browser process; refusing to attach")
+      }
+    }
     let browser
     try {
+      if (child.exitCode !== null || child.signalCode !== null)
+        throw new Error("browser process exited before attach")
       browser = await connect(`http://127.0.0.1:${port}`)
       const contexts = browser.contexts()
       if (contexts.length !== 1)

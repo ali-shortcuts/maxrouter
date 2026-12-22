@@ -49,13 +49,27 @@ function parseNetscapeCookies(text) {
     if (!trimmed || (trimmed.startsWith("#") && !trimmed.startsWith("#HttpOnly_"))) continue
     const fields = line.split("\t")
     if (fields.length < 7) continue
-    const [rawDomain, , path, secure, expiry, name, ...rest] = fields
+    const [rawDomain, includeSubdomains, path, secure, expiry, name, ...rest] = fields
     const httpOnly = rawDomain.startsWith("#HttpOnly_")
     const domain = rawDomain.replace(/^#HttpOnly_/, "").trim()
-    const expires = Number(expiry)
+    // TRUE is a domain cookie (subdomains included) even without a
+    // leading dot; FALSE is host-only even with one. A field that is
+    // neither TRUE nor FALSE, a malformed secure flag, or a non-numeric
+    // / negative expiry is never guessed at (guessing session:true for
+    // a junk expiry would resurrect a dead cookie): the sentinel
+    // values fail shared validation, so a bulk file drops the row and
+    // a single-row paste rejects coded. Expiry 0 is a session cookie.
+    const flag = (field) => /^true$/i.test(field.trim()) ? true
+      : /^false$/i.test(field.trim()) ? false : null
+    const subdomains = flag(includeSubdomains)
+    const secureFlag = flag(secure)
+    const expiryText = expiry.trim()
+    const expires = /^\d+(\.\d+)?$/.test(expiryText) ? Number(expiryText) : Number.NaN
     rows.push({ name: name.trim(), value: rest.join("\t").trim(), domain,
-      path: path.trim() || "/", secure: /^true$/i.test(secure.trim()), httpOnly,
-      ...(Number.isFinite(expires) && expires > 0 ? { expires } : { session: true }) })
+      path: path.trim() || "/",
+      secure: secureFlag === null ? "malformed" : secureFlag, httpOnly,
+      hostOnly: subdomains === null ? "malformed" : !subdomains,
+      ...(expires === 0 ? { session: true } : { expires }) })
   }
   if (!rows.length) throw cookieError("COOKIE_IMPORT_INVALID", "malformed-netscape")
   if (rows.length > 100) throw cookieError("COOKIE_IMPORT_INVALID", "too-many-cookies")
@@ -65,16 +79,21 @@ function parseNetscapeCookies(text) {
 // line, a curl `-b '...'` fragment, or the whole paste wrapped in quotes.
 function stripPasteWrapper(text) {
   let out = text.trim()
-  out = out.replace(/^(?:-b|--cookie)\s+/, "")
+  const attached = out.match(/^(?:--cookie=|-b(?=\S)|--cookie\s+|-b\s+)([\s\S]+)$/)
+  if (attached) out = attached[1].trim()
   if (out.length >= 2 && ((out.startsWith("'") && out.endsWith("'")) || (out.startsWith('"') && out.endsWith('"'))))
     out = out.slice(1, -1).trim()
-  out = out.replace(/^(?:cookie|set-cookie)\s*:\s*/i, "")
-  return out
+  else if (/^['"]/.test(out))
+    throw cookieError("COOKIE_IMPORT_INVALID", "unmatched-quote")
+  const header = out.match(/^(cookie|set-cookie)\s*:\s*/i)
+  const kind = header ? header[1].toLowerCase() : null
+  if (header) out = out.slice(header[0].length)
+  return { text: out, kind }
 }
 const unquoteValue = (value) =>
   value.length >= 2 && value.startsWith('"') && value.endsWith('"') ? value.slice(1, -1) : value
 
-function parsePlainCookies(text, host, now) {
+function parsePlainCookies(text, host, now, kind = null) {
   const segments = text.replace(/[\r\n]+/g, ";").split(";").map((segment) => segment.trim()).filter(Boolean)
   if (!segments.length) throw cookieError("COOKIE_IMPORT_INVALID", "empty-paste")
   const rows = []
@@ -104,29 +123,35 @@ function parsePlainCookies(text, host, now) {
       throw cookieError("COOKIE_IMPORT_INVALID", "unknown-attribute", rows.length - 1)
     // An attribute before any cookie (Domain=x; a=1) is likewise not
     // a cookie: it would mint a site cookie literally named Domain.
-    if (!current && (PLAIN_ATTRIBUTES.has(lower)
+    if (kind !== "cookie" && !current && (PLAIN_ATTRIBUTES.has(lower)
       || ["secure", "httponly", "priority", "partitioned", "sameparty"].includes(lower)))
       throw cookieError("COOKIE_IMPORT_INVALID", "unknown-attribute", 0)
-    if (current && PLAIN_ATTRIBUTES.has(lower)) {
+    if (kind !== "cookie" && current && PLAIN_ATTRIBUTES.has(lower)) {
       // A repeated attribute is ambiguous (Set-Cookie vs Cookie-header
       // paste); never let the later value silently overwrite the first.
       if (seenAttributes.has(lower)) throw cookieError("COOKIE_IMPORT_INVALID", "duplicate-attribute", rows.length - 1)
       seenAttributes.add(lower)
-      if (lower === "domain") current.domain = value
+      // A Domain attribute makes a domain cookie (subdomains
+      // included) whether or not it carries a leading dot, and even
+      // when it names the site host itself; only a paste with no
+      // Domain attribute at all is host-only.
+      if (lower === "domain") { current.domain = value; current.hostOnly = false }
       else if (lower === "path") current.path = value
       else if (lower === "expires") {
-        if (seenAttributes.has("max-age")) throw cookieError("COOKIE_IMPORT_INVALID", "ambiguous-expiry", rows.length - 1)
         const ms = Date.parse(value)
         if (Number.isNaN(ms)) throw cookieError("COOKIE_IMPORT_INVALID", "bad-expires-date", rows.length - 1)
-        current.expires = Math.floor(ms / 1000)
+        // RFC 6265: Max-Age takes precedence over Expires when both
+        // are present (many servers send both); never reject for it.
+        if (!seenAttributes.has("max-age")) current.expires = Math.floor(ms / 1000)
       } else if (lower === "max-age") {
-        if (seenAttributes.has("expires")) throw cookieError("COOKIE_IMPORT_INVALID", "ambiguous-expiry", rows.length - 1)
-        const secs = Number(value)
+        const secs = /^\d+$/.test(value) ? Number(value) : Number.NaN
         if (!Number.isInteger(secs) || secs < 0 || secs > 10 * 365 * 86400) throw cookieError("COOKIE_IMPORT_INVALID", "bad-max-age", rows.length - 1)
         current.expires = Math.floor(now) + secs
       } else if (lower === "samesite") current.sameSite = value
       continue
     }
+    if (kind === "set-cookie" && current)
+      throw cookieError("COOKIE_IMPORT_INVALID", "unknown-attribute", rows.length - 1)
     current = { name: key, value, domain: host }
     seenAttributes = new Set()
     rows.push(current)
@@ -136,24 +161,43 @@ function parsePlainCookies(text, host, now) {
   return rows
 }
 
+// Own-site scope: the site host, its subdomains, and its parent
+// domain exactly (chat.deepseek.com sessions are commonly exported
+// with .deepseek.com cookies; rejecting those made every DeepSeek
+// paste fail). A sibling subdomain (evil.infinall.ai beside
+// app.infinall.ai) is a different site's cookie and is refused,
+// even though the parent domain itself is allowed. The parent is
+// never a bare public suffix for our sites. The same scope decides
+// which existing cookies the importer clears before replacing a
+// session, so import and clear can never drift apart. `domain` is
+// already lowercased with any trailing root dot removed; a single
+// leading dot (domain-cookie spelling) is ignored for scope.
+function ownCookieDomain(domain, site, host) {
+  const bare = domain.replace(/^\./, "")
+  const labels = host.split(".")
+  const parent = labels.length > 2 ? labels.slice(1).join(".") : null
+  return bare === host || bare.endsWith(`.${host}`)
+    || (parent !== null && bare === parent)
+    || (site.cookieDomains || []).some((entry) => typeof entry === "string"
+      && entry.toLowerCase().replace(/^\./, "").replace(/\.$/, "") === bare)
+}
+// LDH labels only: 1-63 chars, alphanumerics and interior hyphens,
+// no empty label (so "..duck.ai" / "x..duck.ai" never pass as
+// own-site), no underscore/port/wildcard/path characters, bounded
+// total length. A single leading dot is the domain-cookie spelling.
+function malformedDomainLabels(domain) {
+  const bare = domain.replace(/^\./, "")
+  if (!bare || bare.length > 253) return true
+  return bare.split(".").some((label) =>
+    !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label) || label.length > 63)
+}
+
 // Shared row validation for both the JSON export and the plain paste: the
 // same site-only, Google, expiry, shape and prefix rules apply either way.
 function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
   const seen = new Map()
   const dropped = []
   const validated = []
-  // Own-site scope: the site host, its subdomains, and its parent
-  // domain (chat.deepseek.com sessions are commonly exported with
-  // .deepseek.com cookies; rejecting those made every DeepSeek paste
-  // fail). The parent is never a bare public suffix for our sites.
-  const labels = host.split(".")
-  const parent = labels.length > 2 ? labels.slice(1).join(".") : null
-  const ownDomain = (domain) => {
-    const bare = domain.replace(/^\./, "")
-    return (site.cookieDomains || [host]).some((candidate) =>
-      bare === candidate || bare.endsWith(`.${candidate}`))
-      || (parent !== null && (bare === parent || bare.endsWith(`.${parent}`)))
-  }
   rows.forEach((row, rowIndex) => {
    try { validated.push(validateCookieRow(row, rowIndex)) }
    catch (error) {
@@ -175,7 +219,12 @@ function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
       : e.message === "COOKIE_IMPORT_WRONG_SITE" ? 2 : 3
     throw dropped.sort((a, b) => rank(a) - rank(b))[0]
   }
-  return validated.filter(Boolean)
+  const kept = validated.filter(Boolean)
+  Object.defineProperties(kept, {
+    droppedCount: { value: dropped.length },
+    droppedRules: { value: Object.freeze(dropped.map((e) => e.rule)) }
+  })
+  return kept
   function validateCookieRow(row, rowIndex) {
     if (!row || typeof row !== "object" || typeof row.name !== "string" || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$/.test(row.name))
       throw cookieError("COOKIE_IMPORT_INVALID", "bad-name", rowIndex)
@@ -199,51 +248,125 @@ function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
     // Google-cookie file is never mistaken for a wrong-site typo — and
     // so "auto-capture the Google cookie" has no path through this
     // importer at all. No cookie name or value is ever echoed.
-    if (typeof domain === "string" && (domain === "google.com" || domain.endsWith(".google.com"))) {
+    // Google ccTLDs (google.co.uk, accounts.google.de, ...) are the
+    // same Google export as google.com and keep the precise code;
+    // a "google" label under someone else's domain is not Google.
+    const googleLabels = typeof domain === "string"
+      ? domain.replace(/^\./, "").split(".") : []
+    const isGoogleDomain = googleLabels.length >= 2
+      && (googleLabels.at(-2) === "google"
+        || (googleLabels.length >= 3 && googleLabels.at(-3) === "google"
+          && ["co", "com", "org", "net", "ac"].includes(googleLabels.at(-2))))
+    if (isGoogleDomain) {
       throw cookieError("COOKIE_IMPORT_GOOGLE_NOT_ALLOWED", "google-domain", rowIndex)
     }
-    if (typeof domain !== "string" || !ownDomain(domain)) {
+    if (typeof domain === "string" && domain && malformedDomainLabels(domain))
+      throw cookieError("COOKIE_IMPORT_INVALID", "bad-domain", rowIndex)
+    if (typeof domain !== "string" || !domain || !ownCookieDomain(domain, site, host)) {
       // A full browser export mixes in analytics/third-party rows:
       // in bulk mode the wrapper drops this row (never importing it);
       // a single-row paste fails precisely here.
       throw cookieError("COOKIE_IMPORT_WRONG_SITE", "wrong-site", rowIndex)
     }
     const path = row.path ?? "/"
-    if (typeof path !== "string" || !path.startsWith("/") || path.length > 1024 || /[\x00-\x20\x7f;]/.test(path)) throw cookieError("COOKIE_IMPORT_INVALID", "bad-path", rowIndex)
+    // ? # and backslash are never cookie-path characters: in a URL
+    // they would truncate or rewrite the path (\ becomes /), so the
+    // imported cookie would silently land on a different path.
+    if (typeof path !== "string" || !path.startsWith("/") || path.length > 1024 || /[\x00-\x20\x7f;?#\\]/.test(path)) throw cookieError("COOKIE_IMPORT_INVALID", "bad-path", rowIndex)
     for (const key of ["secure", "httpOnly", "session", "hostOnly"]) if (row[key] !== undefined && typeof row[key] !== "boolean") throw cookieError("COOKIE_IMPORT_INVALID", "bad-flag-type", rowIndex)
-    const rawExpiry = row.expires ?? row.expirationDate
+    // Every expiry field present is checked: a session flag, the -1
+    // session sentinel in one field, or a future date in the other
+    // field must never resurrect an expired cookie as a live session.
+    // A real expiry beside session:true is contradictory and refuses
+    // coded instead of silently picking one interpretation.
+    const expiryValues = [row.expires, row.expirationDate]
+      .filter((value) => value !== undefined && value !== null)
     let expires
-    if (rawExpiry !== undefined && rawExpiry !== -1 && row.session !== true) {
-      // Some exporters write milliseconds. A seconds expiry beyond the
-      // year 5138 (1e11) cannot be a real session, so treat larger values
-      // as milliseconds instead of handing the browser an absurd date.
-      const numericExpiry = typeof rawExpiry === "string"
-        ? (/^\d+(\.\d+)?$/.test(rawExpiry.trim()) ? Number(rawExpiry) : Date.parse(rawExpiry) / 1000)
-        : rawExpiry
-      if (typeof numericExpiry !== "number" || !Number.isFinite(numericExpiry))
-        throw cookieError("COOKIE_IMPORT_INVALID", "bad-expiry-type", rowIndex)
-      const expirySeconds = numericExpiry > 1e11 ? numericExpiry / 1000 : numericExpiry
-      // Bulk wrapper drops an expired analytics row; alone it fails precise.
-      if (expirySeconds <= now) throw cookieError("COOKIE_IMPORT_EXPIRED", "expired", rowIndex)
-      if (expirySeconds > now + 10 * 365 * 86400)
-        throw cookieError("COOKIE_IMPORT_INVALID", "expiry-too-far", rowIndex)
-      expires = expirySeconds
+    if (expiryValues.length) {
+      const normalized = []
+      for (const rawExpiry of expiryValues) {
+        if (rawExpiry === -1) continue // Playwright session sentinel
+        // Some exporters write milliseconds. A seconds expiry beyond
+        // the year 5138 (1e11) cannot be a real session, so treat
+        // larger values as milliseconds instead of handing the
+        // browser an absurd date.
+        const numericExpiry = typeof rawExpiry === "string"
+          ? (/^\d+(\.\d+)?$/.test(rawExpiry.trim()) ? Number(rawExpiry) : Date.parse(rawExpiry) / 1000)
+          : rawExpiry
+        if (typeof numericExpiry !== "number" || !Number.isFinite(numericExpiry))
+          throw cookieError("COOKIE_IMPORT_INVALID", "bad-expiry-type", rowIndex)
+        const expirySeconds = numericExpiry > 1e11 ? numericExpiry / 1000 : numericExpiry
+        // Bulk wrapper drops an expired analytics row; alone it fails precise.
+        if (expirySeconds <= now) throw cookieError("COOKIE_IMPORT_EXPIRED", "expired", rowIndex)
+        if (expirySeconds > now + 10 * 365 * 86400)
+          throw cookieError("COOKIE_IMPORT_INVALID", "expiry-too-far", rowIndex)
+        normalized.push(expirySeconds)
+      }
+      if (normalized.length) {
+        if (row.session === true
+          || normalized.some((value) => Math.abs(value - normalized[0]) > 1))
+          throw cookieError("COOKIE_IMPORT_INVALID", "ambiguous-expiry", rowIndex)
+        expires = normalized[0]
+      }
     }
     const sameSites = { strict: "Strict", lax: "Lax", none: "None", no_restriction: "None", unspecified: "Lax" }
     const sameSiteKey = typeof row.sameSite === "string" ? row.sameSite.toLowerCase() : ""
     const sameSite = row.sameSite === undefined ? "Lax" : Object.hasOwn(sameSites, sameSiteKey) ? sameSites[sameSiteKey] : undefined
     if (row.partitionKey !== undefined || row.partitioned) throw cookieError("COOKIE_IMPORT_INVALID", "partitioned-cookie", rowIndex)
-    if (!sameSite && !bulk) throw cookieError("COOKIE_IMPORT_INVALID", "bad-samesite", rowIndex)
-    const effectiveSameSite = sameSite || "Lax"
-    const secure = row.secure ?? true
-    if (effectiveSameSite === "None" && !secure || row.name.startsWith("__Secure-") && !secure
-      || row.name.startsWith("__Host-") && (!secure || path !== "/" || domain.startsWith("."))) throw cookieError("COOKIE_IMPORT_INVALID", "prefix-rule", rowIndex)
-    // Host-only is the safe default: a plain paste or a JSON row without
-    // an explicit leading-dot domain / hostOnly:false must not be widened
-    // into a domain cookie replayed to every subdomain. The URL form
-    // scopes it to exactly this host.
-    const hostOnly = row.hostOnly === true || (row.hostOnly === undefined && !domain.startsWith("."))
-    const key = `${row.name}\0${domain.replace(/^\./, "")}\0${path}\0${hostOnly ? "host" : "domain"}`
+    // Firefox Total Cookie Protection exports carry firstPartyDomain:
+    // a cookie partitioned under another first party must never
+    // import as an unpartitioned session cookie. Only the selected
+    // site's own host (its own first-party context) is the same jar.
+    if (row.firstPartyDomain !== undefined && row.firstPartyDomain !== null
+      && row.firstPartyDomain !== "") {
+      const firstParty = typeof row.firstPartyDomain === "string"
+        ? row.firstPartyDomain.toLowerCase().replace(/^\./, "").replace(/\.$/, "")
+        : null
+      if (firstParty !== host)
+        throw cookieError("COOKIE_IMPORT_INVALID", "partitioned-cookie", rowIndex)
+    }
+    // An unrecognized SameSite is never downgraded to Lax, in bulk
+    // either: the row refuses here and the bulk wrapper drops it,
+    // rather than importing it under weaker cross-site rules than
+    // the export stated. Only an absent SameSite defaults to Lax.
+    if (!sameSite) throw cookieError("COOKIE_IMPORT_INVALID", "bad-samesite", rowIndex)
+    const effectiveSameSite = sameSite
+    // Every imported row is scoped to the selected site's own
+    // https host (wrong-site rows refuse above), so Secure is
+    // forced on: an export stating secure:false must not plant a
+    // session cookie that also travels over plaintext http.
+    const secure = true
+    // Host-only is the safe default: a JSON row without an explicit
+    // leading-dot domain / hostOnly:false must not be widened into a
+    // domain cookie replayed to every subdomain. (Plain Domain= and
+    // Netscape TRUE set hostOnly:false explicitly, above.)
+    const bareForScope = domain.replace(/^\./, "")
+    // A bare parent/declared non-host domain (infinall.ai /
+    // deepseek.com) with no hostOnly flag is a domain cookie in
+    // every real export (the exporter stripped the leading dot);
+    // making it host-only would import successfully yet never
+    // reach the site host. Explicit hostOnly:true stays exact,
+    // and a bare subdomain of the host (api.chat.deepseek.com)
+    // stays host-only: it is never widened to its own subdomains.
+    const parentDomainDefault = row.hostOnly === undefined
+      && !domain.startsWith(".") && bareForScope !== host
+      && (host.endsWith(`.${bareForScope}`)
+        || (site.cookieDomains || []).some((entry) =>
+          typeof entry === "string"
+          && entry.toLowerCase().replace(/^\./, "").replace(/\.$/, "")
+            === bareForScope))
+    const hostOnly = row.hostOnly === true
+      || (row.hostOnly === undefined && !domain.startsWith(".")
+        && !parentDomainDefault)
+    // Prefix matching is case-insensitive: __secure- / __HOST- carry
+    // the same rules as the canonical spellings.
+    const lowerName = row.name.toLowerCase()
+    if ((effectiveSameSite === "None" && !secure)
+      || (lowerName.startsWith("__secure-") && !secure)
+      || (lowerName.startsWith("__host-") && (!secure || path !== "/" || !hostOnly)))
+      throw cookieError("COOKIE_IMPORT_INVALID", "prefix-rule", rowIndex)
+    const bareDomain = domain.replace(/^\./, "")
+    const key = `${row.name}\0${bareDomain}\0${path}\0${hostOnly ? "host" : "domain"}`
     if (seen.has(key)) {
       if (!bulk) throw cookieError("COOKIE_IMPORT_INVALID", "duplicate-cookie", rowIndex)
       const prior = seen.get(key)
@@ -253,9 +376,17 @@ function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
       validated[prior.index] = null
     }
     seen.set(key, { index: validated.length, value: row.value })
-    const scope = hostOnly
-      ? { url: `https://${domain.replace(/^\./, "")}${path}` }
-      : { domain, path }
+    // Playwright expresses a domain cookie only with a leading dot
+    // (bare domain+path is host-only), and it truncates a url-form
+    // cookie path to its directory (/chat would widen to /). So:
+    // domain cookies always carry the dot, host-only root cookies
+    // keep the url form, and a host-only non-root path uses bare
+    // domain+path so the path stays exact.
+    const scope = !hostOnly
+      ? { domain: `.${bareDomain}`, path }
+      : path === "/"
+        ? { url: `https://${bareDomain}/` }
+        : { domain: bareDomain, path }
     return { name: row.name, value: row.value, ...scope, secure, httpOnly: row.httpOnly ?? false, sameSite: effectiveSameSite, ...(expires === undefined ? {} : { expires }) }
   }
 }
@@ -278,12 +409,19 @@ function parseSiteCookiesInner(text, site, now) {
   if (Buffer.byteLength(text) > MAX_COOKIE_BYTES) throw cookieError("COOKIE_IMPORT_INVALID", "paste-too-large")
   const host = new URL(site.url).hostname
   let rows
-  const trimmed = stripPasteWrapper(text)
+  const rawLines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+  if (rawLines.length > 1 && rawLines.every((l) => /^set-cookie\s*:/i.test(l))) {
+    const rows = rawLines.flatMap((l) =>
+      parsePlainCookies(l.replace(/^set-cookie\s*:\s*/i, ""), host, now, "set-cookie"))
+    if (rows.length > 100) throw cookieError("COOKIE_IMPORT_INVALID", "too-many-cookies")
+    return validateCookieRows(rows, site, host, now)
+  }
+  const { text: trimmed, kind: headerKind } = stripPasteWrapper(text)
   // Screenshot-reviewed Infinall cookie name only. Recognize the three
   // opaque base64url-style segments; never decode, verify, log or infer
   // identity/expiry from their contents. No cookie names are guessed for
   // other sites. Explicit name=value and JSON always retain their names.
-  if (/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(trimmed)) {
+  if (/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+={0,2}$/.test(trimmed)) {
     if (site.id === "infinall") {
       rows = [{ name: "refresh_token", value: trimmed, domain: host, secure: true, httpOnly: true }]
       return validateCookieRows(rows, site, host, now)
@@ -308,7 +446,10 @@ function parseSiteCookiesInner(text, site, now) {
       : null
     bulk = Array.isArray(rows) && rows.length > 1
   } catch {
-    rows = parsePlainCookies(unwrapped, host, now)
+    const setCookieLines = unwrapped.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+    if (setCookieLines.length > 1 && setCookieLines.every((l) => /^set-cookie\s*:/i.test(l)))
+      rows = setCookieLines.flatMap((l) => parsePlainCookies(l.replace(/^set-cookie\s*:\s*/i, ""), host, now, "set-cookie"))
+    else rows = parsePlainCookies(unwrapped, host, now, headerKind)
   }
   if (!rows) throw cookieError("COOKIE_IMPORT_INVALID", "malformed-json")
   if (!rows.length) throw cookieError("COOKIE_IMPORT_INVALID", "empty-paste")
@@ -331,10 +472,32 @@ export function createSiteCookieImporter(context, page, site) {
       // identities never hybridize, instead of refusing every import
       // into a profile that Connect already created. Other domains
       // (e.g. a manual Google sign-in in the same profile) stay.
-      if (typeof context.clearCookies === "function") {
+      if (typeof context.clearCookies !== "function")
+        throw new Error("COOKIE_IMPORT_RESTART_REQUIRED")
+      {
         const host = new URL(site.url).hostname
-        for (const domain of new Set([host, ...(site.cookieDomains || [])]))
-          await context.clearCookies({ domain }).catch(() => {})
+        // A failed clear must refuse before the new session is added:
+        // proceeding would hybridize two website identities in one
+        // profile (old parent-domain rows beside new host rows).
+        // Clearing {domain: host} alone would leave ".host",
+        // subdomain and ".parent" cookies behind.
+        // Never enumerate/read stored cookie values. Playwright
+        // clearCookies accepts a domain RegExp, so clear by domain
+        // pattern only: host + its subdomains (optional leading dot),
+        // plus exact parent/declared domains. Sibling subdomains of
+        // a parent (auth.deepseek.com) and other sites stay.
+        const labels = host.split(".")
+        const parent = labels.length > 2 ? labels.slice(1).join(".") : null
+        const bases = new Set([host, ...(parent ? [parent] : []),
+          ...(site.cookieDomains || []).filter((entry) => typeof entry === "string")
+            .map((entry) => entry.toLowerCase().replace(/^\./, "").replace(/\.$/, ""))])
+        const escapeRe = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        for (const base of bases) {
+          const pattern = base === host || base.endsWith(`.${host}`)
+            ? `^\\.?(?:[^.]+\\.)*${escapeRe(base)}$`
+            : `^\\.?${escapeRe(base)}$`
+          await context.clearCookies({ domain: new RegExp(pattern, "i") })
+        }
       }
       await context.addCookies(cookies)
       await navigateSite(page, site)

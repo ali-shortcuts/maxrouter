@@ -66,8 +66,66 @@ const digestOf = (canonical) =>
 // with no site context uses the Arena rule. backendModelKnown is
 // always false: a visible UI label, named or router, never proves a
 // backend model identity.
-const ROUTER_LABEL = /(?:\bmaxrouter\b|\brouters?\b)/i
-const ROUTER_SUFFIX = /[a-z]Router\b/
+// Capability suffixes ever emitted by any host face (the Magpie/
+// OpenCode " · …" family and the DSH " (…)" family, including
+// retired observed/retest forms). Capability state is structured
+// (tested flags / tool_call) and the display name is the exact site
+// label, so a website-controlled name carrying our own suffix text
+// (once or stacked, from either family) is stripped before display
+// or router classification on every face: "Auto (untested)" and
+// "Auto · tool marker proven (L4)" are the Arena Auto router label
+// with forged decoration, never a named model with a proven claim.
+// This is the ONE list; DSH mirrors it as literals (standalone
+// adapter) and must stay in sync.
+export const CAPABILITY_SUFFIXES = Object.freeze([
+  " · tool marker failed — retest to re-enable",
+  " · continuation proven (L3) · tools untested (owner enabled)",
+  " · answers proven (L2) · tools untested (owner enabled)",
+  " · tools untested (owner enabled)",
+  " · tool marker proven (L4)",
+  " · tool marker observed (not L4-tested)",
+  " · tool marker failed",
+  " · continuation proven (L3)",
+  " · answers proven (L2)",
+  " · untested",
+  " (L3 proven; tools untested, owner enabled)",
+  " (L2 proven; tools untested, owner enabled)",
+  " (tools untested, owner enabled)",
+  " (L5 coding proven, repair-assisted)",
+  " (L4 tool proven, repair-assisted)",
+  " (L5 coding proven)",
+  " (L4 tool proven)",
+  " (untested for tools)",
+  " (tool test failed)",
+  " (untested)"
+])
+export function stripCapabilitySuffix(name) {
+  if (typeof name !== "string") return name
+  let stripped = name
+  for (;;) {
+    const suffix = CAPABILITY_SUFFIXES.find((candidate) =>
+      stripped.endsWith(candidate) || stripped === candidate.trim())
+    if (!suffix) return stripped
+    stripped = stripped === suffix.trim()
+      ? "" : stripped.slice(0, -suffix.length)
+  }
+}
+// Detection reads the label a human sees, the same folding
+// canonicalModelLabelKey applies for duplicate detection: NFKC
+// (fullwidth MaxRouter / Auto) and zero-width/format
+// decoration removed ("Rout\u200ber", "Auto\u200b", "kimi\u200b-max"
+// are the router/Auto/-max labels they render as, never named
+// backends). Underscore is a separator like hyphen/space, so a
+// snake_case UI value ("max_router", "x_router") classifies exactly
+// like its hyphenated spelling, and a version digit does not
+// disguise the token ("MaxRouter2" / "FooRouter2", like the already
+// flagged "FooRouter-2"). Detection only adds the honesty flag.
+const FORMAT_CHARS = /[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufe0f\ufeff]/g
+const foldLabelForDetection = (label) =>
+  stripCapabilitySuffix(label.trim().normalize("NFKC")
+    .replace(FORMAT_CHARS, "")).trim()
+const ROUTER_LABEL = /(?:\bmaxrouter\d*\b|\brouters?\d*\b)/i
+const ROUTER_SUFFIX = /[a-z]Router\d*\b/
 const ARENA_MAX_SUFFIX = /[a-z0-9][\s_-]+max[)\].,;:]*$/i
 const ARENA_AUTO_LABEL = /^auto$/i
 export function classifyModelLabel(input) {
@@ -80,11 +138,17 @@ export function classifyModelLabel(input) {
     siteContext.trim().toLowerCase() === "arena"
   const flagged = row !== null && (row.router === true ||
     row.orchestratorChosen === true || row.kind === "router")
-  const router = flagged || labels.some(
-    (label) => typeof label === "string" &&
-      (ROUTER_LABEL.test(label.trim()) || ROUTER_SUFFIX.test(label.trim()) ||
-        (arenaRulesApply && (ARENA_MAX_SUFFIX.test(label.trim()) ||
-          ARENA_AUTO_LABEL.test(label.trim())))))
+  const router = flagged || labels.some((label) => {
+    if (typeof label !== "string") return false
+    const bare = foldLabelForDetection(
+      stripCapabilitySuffix(label.trim()))
+    // Underscore-separated spellings fold to the hyphen form the
+    // word-boundary rules already catch.
+    const separated = bare.replace(/_/g, "-")
+    return ROUTER_LABEL.test(separated) || ROUTER_SUFFIX.test(bare) ||
+      (arenaRulesApply && (ARENA_MAX_SUFFIX.test(bare) ||
+        ARENA_AUTO_LABEL.test(bare)))
+  })
   return Object.freeze(router
     ? { kind: "router", orchestratorChosen: true, backendModelKnown: false }
     : { kind: "named", orchestratorChosen: false, backendModelKnown: false })
@@ -98,7 +162,7 @@ export function classifyModelLabel(input) {
 export function canonicalModelLabelKey(label) {
   if (typeof label !== "string") return null
   return label.normalize("NFKC")
-    .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, "")
+    .replace(/[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, "")
     .replace(/\s+/g, " ").trim().toLowerCase()
 }
 
@@ -177,11 +241,26 @@ const MAX_STORED_NAME_LENGTH = 512
 function normalizeName(value) {
   if (value === undefined || value === null) return null
   if (typeof value !== "string") throw invalidIdentity("name must be a string")
-  const normalized = value.replace(/\s+/g, " ").trim()
-  if (!normalized) return null
-  if (normalized.length > MAX_LABEL_LENGTH || CONTROL.test(value))
-    throw invalidIdentity("name is too long or contains control characters")
-  return normalized
+  // The display name never enters the identity hash; it only feeds
+  // router-label detection and the stored label. A website label
+  // with control/bidi characters or past the label bound is
+  // sanitized/bounded here — the one minting path every host face
+  // shares — instead of throwing, which dropped the row on the
+  // provider face while the index/harness faces listed it clean.
+  const normalized = boundedDisplayText(
+    value.replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ")
+      .replace(/\s+/g, " ").trim(),
+    MAX_LABEL_LENGTH).trim()
+  return normalized || null
+}
+// Length-bound display text without splitting a surrogate pair: a
+// lone high surrogate at the cut is malformed text for host pickers
+// and JSON consumers, never a clean name.
+export function boundedDisplayText(text, max) {
+  if (text.length <= max) return text
+  const cut = text.slice(0, max)
+  const last = cut.charCodeAt(cut.length - 1)
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut
 }
 
 function normalizeScope(input, { requireValue = true } = {}) {
@@ -215,6 +294,19 @@ function normalizeScope(input, { requireValue = true } = {}) {
     if (!valid)
       throw invalidIdentity("Arena identity requires an explicit taxonomy scope: "
         + "Chat+Text, Chat+Code, Chat+Web Search or Side-by-Side+Text")
+    // Battle/Battle Mode/Side-by-Side are surfaces, never picker
+    // model labels: a drifted picker row or forged value naming
+    // one must not mint a named-model identity (discovery skips
+    // the row via this throw, selection fails closed).
+    if (requireValue) {
+      const rawValue = pickField(input, "value", "uiValue")
+      const folded = typeof rawValue === "string"
+        ? rawValue.trim().toLowerCase().replace(/[-_]+/g, " ")
+            .replace(/\s+/g, " ") : ""
+      if (["battle", "battle mode", "side by side"].includes(folded))
+        throw invalidIdentity("Arena Battle/Side-by-Side is a surface, "
+          + "not a model label; no identity is minted for it")
+    }
   }
   const provider = normalizeProvider(pickField(input, "provider", "providerValue"))
   // DeepSeek Chat has no model selector: identity scope is closed to
@@ -288,7 +380,9 @@ export function arenaToolClaimEligible(identity) {
   if (!identity || typeof identity !== "object") return false
   const site = typeof identity.site === "string"
     ? identity.site.trim().toLowerCase() : ""
-  if (site !== "arena") return site !== ""
+  // An unknown site is not a non-Arena site: only the seven other
+  // reviewed sites are unaffected, anything else fails closed.
+  if (site !== "arena") return KNOWN_SITES.has(site)
   const norm = (v) => typeof v === "string"
     ? v.trim().toLowerCase().replace(/[-_]+/g, " ").replace(/\s+/g, " ") : ""
   if (norm(identity.mode) !== "chat") return false
@@ -382,20 +476,31 @@ export const LOCKED_MARKER_VOCABULARY = Object.freeze([
   "subscription", "sign in", "log in", "upgrade", "members only",
   "paid plan", "billing required"
 ])
-const normalizeMarker = (text) => text.toLowerCase()
+// Badge text folds like label detection (NFKC + format chars), so a
+// fullwidth "Pro" or zero-width-split "pr\u200bo" badge is the
+// locked marker it renders as. A format char between words
+// ("sign\u200bin") and inside a word are both plausible renderings,
+// so both readings (removed, and as a separator) are checked.
+const normalizeMarker = (text) => text.normalize("NFKC").toLowerCase()
   .replace(/[-_]+/g, " ").replace(/[^\p{L}\p{N} ]+/gu, " ")
   .replace(/\s+/g, " ").trim()
+const markerReadings = (text) => [
+  normalizeMarker(text.replace(FORMAT_CHARS, "")),
+  normalizeMarker(text.replace(FORMAT_CHARS, " "))
+]
 export function isLockedMarkerText(text, extraMarkers = []) {
   if (typeof text !== "string") return false
-  const normalized = ` ${normalizeMarker(text)} `
-  if (normalized.trim() === "") return false
+  const readings = markerReadings(text).map((reading) => ` ${reading} `)
+  if (readings.every((reading) => reading.trim() === "")) return false
   const vocabulary = [...LOCKED_MARKER_VOCABULARY,
     ...(Array.isArray(extraMarkers) ? extraMarkers : [])]
   return vocabulary.some((marker) => typeof marker === "string" &&
-    normalized.includes(` ${normalizeMarker(marker)} `))
+    readings.some((reading) =>
+      reading.includes(` ${normalizeMarker(marker)} `)))
 }
 const isUpgradeMarkerText = (text) =>
-  typeof text === "string" && ` ${normalizeMarker(text)} `.includes(" upgrade ")
+  typeof text === "string" && markerReadings(text)
+    .some((reading) => ` ${reading} `.includes(" upgrade "))
 
 function markerTexts(row) {
   const texts = []
@@ -563,10 +668,28 @@ export function assessCatalogueCompleteness(input) {
     // label's spelling variants ("Max Router" / "MaxRouter" /
     // "max-router") are one label: a dynamic rename listing both
     // spellings is ambiguous, never two routers.
+    // Fold through the same canonical key used for label
+    // attribution (NFKC, so fullwidth spellings fold to ASCII)
+    // plus Cyrillic/Greek confusables: "GPT-5", its fullwidth
+    // spelling and a Cyrillic-Р spelling are one visible label,
+    // never three distinct models a host cannot tell apart.
+    const CONFUSABLE_FOLD = {
+      "\u0410": "a", "\u0412": "b", "\u0421": "c", "\u0415": "e",
+      "\u041d": "h", "\u041a": "k", "\u041c": "m", "\u041e": "o",
+      "\u0420": "p", "\u0422": "t", "\u0425": "x", "\u0430": "a",
+      "\u0441": "c", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+      "\u0445": "x", "\u0443": "y", "\u0456": "i", "\u0458": "j",
+      "\u0455": "s", "\u04bb": "h",
+      "\u0391": "a", "\u0392": "b", "\u0395": "e", "\u0396": "z",
+      "\u0397": "h", "\u0399": "i", "\u039a": "k", "\u039c": "m",
+      "\u039d": "n", "\u039f": "o", "\u03a1": "p", "\u03a4": "t",
+      "\u03a7": "x", "\u03bf": "o", "\u03bd": "v", "\u03c1": "p",
+      "\u03c4": "t", "\u03c7": "x", "\u03c5": "u"
+    }
     const foldName = (name) => {
-      const folded = name.normalize("NFC")
-        .replace(/[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g, "")
-        .replace(/\s+/g, " ").trim().toLowerCase()
+      const folded = [...(canonicalModelLabelKey(name) ?? "")]
+        .map((char) => CONFUSABLE_FOLD[char] ?? char).join("")
+        .replace(/\u00ad/g, "")
       return folded.replace(/[\s_-]+/g, "") === "maxrouter" ? "maxrouter" : folded
     }
     const valuesByName = new Map()

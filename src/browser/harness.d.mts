@@ -85,6 +85,10 @@ export interface HarnessTested {
 }
 export interface HarnessCapabilities {
   textOnly: true; nativeTools: false; nativeStreaming: false;
+  /** Explicit, never omitted: true only on validated L4+ flags for
+   *  the exact identity; a per-model owner opt-in rides the model
+   *  row (toolOptIn), never upgraded here. */
+  tool_call: boolean;
   toolBridge: HarnessToolBridge;
   /** Exact-identity flags where an identity was supplied; the
    *  all-false baseline where none was (no site-wide claim). */
@@ -137,6 +141,8 @@ export interface HarnessModelTestResult {
   tested: HarnessTested; capabilities: HarnessCapabilities;
   lastDiscoveryError: HarnessDiscoveryError | null;
   missingProbeMethods?: string[]; causeCode?: string;
+  /** Durable claim-file outcome; persisted:false names why not. */
+  claimPersistence?: { persisted: boolean; code?: string };
 }
 /** Model-tests probe interface (see src/browser/model-tests.mjs).
  *  A probe that cannot prove a field reports it false/absent. */
@@ -189,8 +195,14 @@ export interface HarnessReadiness {
       modelId: string; acknowledged: "enable tools (untested)";
       issuedAt: number; expiresAt: number }> }> } };
 }
+export interface HarnessDiscoveryState {
+  state: "discovering" | "failed" | "idle"; partial: boolean;
+  site: SiteId; operation: "models"; automaticRetry: false;
+  startedAt?: number | null; code?: string; at?: number | null;
+}
 export interface HarnessStatus {
   site: SiteId; connectionConfigured: boolean; attributed: boolean;
+  existingBrowser: boolean; discoveryState: HarnessDiscoveryState;
   account?: HarnessAccount;
   accounts?: HarnessAccountEntry[];
   mappingReady: boolean; candidateDriver: string | null; configError?: string; liveChatVerified: false;
@@ -214,6 +226,7 @@ export interface HarnessStatusInput {
 }
 export interface HarnessSite {
   id: SiteId; name: string; connectionConfigured: boolean;
+  existingBrowser: boolean; discoveryState: HarnessDiscoveryState;
   /** Present in account-registry mode: every account of this site. */
   accounts?: HarnessAccountEntry[];
   mappingReady: boolean; candidateDriver: string | null; configError?: string; liveChatVerified: false;
@@ -267,6 +280,10 @@ export class BrowserHarness {
     runtimeFactory?: (site: SiteId) => unknown;
     /** Persisted model-test claims to re-seed (exportModelTestClaims). */
     modelTestClaims?: unknown[];
+    /** Durable claim file to reseed from and persist to; null/absent
+     *  keeps claims in memory only. The shipped factory defaults it
+     *  to model-test-claims.json in the shared config directory. */
+    modelTestClaimsFile?: string | null;
     /** Host probe supplier; without it (and without a runtime
      *  modelTestProbe) modelTest fails closed as blocked. */
     modelTestProbeFactory?: (
@@ -304,7 +321,10 @@ export class BrowserHarness {
     signal?: AbortSignal): Promise<{
       site: SiteId;
       account?: HarnessAccount;
-      models: Array<{ id: string; name: string; tested: HarnessTested;
+      models: Array<{ id: string; name: string;
+        /** Explicit on every row: false unless validated L4+ flags
+         *  or a live labelled owner opt-in for this exact identity. */
+        tool_call: boolean; tested: HarnessTested;
         identity?: HarnessCatalogueIdentity;
         modelTestFlags: HarnessTested; legacyId?: string;
         /** ui2 base of a ui3 id; migration/diagnostic only. */
@@ -339,5 +359,7 @@ export function createAccountBrowserHarness(options?: {
   connections?: HarnessConnections;
   runtimeFactory?: (site: SiteId) => unknown;
   modelTestClaims?: unknown[];
+  /** Defaults to the shared config-dir claim file; null disables. */
+  modelTestClaimsFile?: string | null;
   accountRegistryStore?: unknown;
 }): Promise<BrowserHarness>;

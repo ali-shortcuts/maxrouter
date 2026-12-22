@@ -111,7 +111,8 @@ export function evaluateDeepSeekTurn({ expectedAnswers = 0, doneCount = 0,
   lastAnswer = "", busy = false, composerEmpty = false,
   errorKind = null } = {}) {
   if (errorKind) return Object.freeze({ state: "error", errorKind })
-  if (!Number.isInteger(doneCount) || doneCount < expectedAnswers
+  if (!Number.isInteger(expectedAnswers) || expectedAnswers < 0
+      || !Number.isInteger(doneCount) || doneCount < expectedAnswers
       || doneCount > expectedAnswers + 1)
     return Object.freeze({ state: "ambiguous" })
   if (busy) return Object.freeze({ state: "busy" })
@@ -136,19 +137,59 @@ function coded(code, detail, extra = {}) {
 }
 const layoutError = (detail) => coded("BROWSER_LAYOUT_CHANGED",
   `deepseek ${detail}; nothing was dispatched`, { notDispatched: true })
-const loginError = (phase) => coded("BROWSER_LOGIN_REQUIRED",
+const loginError = (phase, dispatched = false) => coded("BROWSER_LOGIN_REQUIRED",
   "sign in manually in the open plugin browser window (email/phone flow, "
   + "or Log in with Google / Login with Apple only if visibly offered), "
   + "solve any website check and enter any verification code yourself, "
-  + `then send the same turn again (phase: ${phase})`,
-  { resumable: true, loginPhase: phase })
+  + (dispatched
+    ? "then reconcile the dispatched turn; it was not resent "
+    : "then send the same turn again ")
+  + `(phase: ${phase})`,
+  { resumable: true, loginPhase: phase, dispatched,
+    notDispatched: !dispatched })
+const termsError = (phase, dispatched = false) => coded(
+  "BROWSER_TERMS_REQUIRED",
+  "DeepSeek Chat is showing a Terms dialog. Accept or decline it "
+  + "yourself in the open plugin browser window; it is never "
+  + `accepted automatically (phase: ${phase})`,
+  { termsGate: true, resumable: true, dispatched,
+    notDispatched: !dispatched })
 const challengeError = (phase, dispatched = false) => coded(
   "BROWSER_CAPTCHA_REQUIRED",
   "the website is showing a CAPTCHA/bot check. Solve it yourself in the "
   + "open plugin browser window, then send again. It is never solved "
   + `or bypassed automatically (phase: ${phase})`,
   { challengeWaiting: true, challengePhase: phase,
-    challengeKind: "visible-interactive", resumable: true, dispatched })
+    challengeKind: "visible-interactive", resumable: true, dispatched,
+    notDispatched: !dispatched })
+// Post-submit guard: once the Send click has been delivered, no
+// assert/read failure may surface as notDispatched — reconciliation
+// treats that flag as proof of non-delivery and could resend the
+// turn. Convert any escaping error in place (code/flags preserved),
+// scrubbing wording that claims nothing was dispatched.
+function asDispatched(error) {
+  const scrub = (message) => String(message ?? "")
+    .replace(/nothing was (?:cleared or )?dispatched(?: or resent)?/gi,
+      "the dispatched turn was not resent")
+    .replace(/then send the same turn again/gi,
+      "then reconcile the dispatched turn")
+  if (error && typeof error === "object") {
+    try {
+      Object.defineProperties(error, {
+        dispatched: { value: true, configurable: true },
+        notDispatched: { value: false, configurable: true }
+      })
+      if (typeof error.message === "string")
+        error.message = scrub(error.message)
+      return error
+    } catch { /* frozen error: fall through to a coded copy */ }
+  }
+  return coded(
+    typeof error?.code === "string" ? error.code : "BROWSER_TURN_UNCERTAIN",
+    scrub(error?.message) || "DeepSeek turn outcome is uncertain; "
+      + "the dispatched turn was not resent",
+    { dispatched: true, notDispatched: false })
+}
 
 const delay = (ms, signal) => new Promise((resolve, reject) => {
   const timer = setTimeout(resolve, ms)
@@ -260,24 +301,56 @@ function deepSeekScanInPage() {
       const clone = node.cloneNode(true)
       for (const control of clone.querySelectorAll(
         "button, [role='button'], [aria-hidden='true']")) control.remove()
-      const lines = String(clone.innerText || clone.textContent || "")
-        .split("\n").map((line) => line.trim()).filter(Boolean)
+      // Duplicated message body (a11y dup=1/2 + dup=2/2 shape) is a
+      // structural fact, not a text pattern: exactly two identical
+      // container subtrees (same tag, descendant tags and text) at
+      // the answer-body level are one answer. Text-level dedupe
+      // (consecutive lines, doubled halves/string) corrupted
+      // legitimate repeated lines — choruses, code, "Ha/Ha", "OKOK"
+      // — so repeated lines inside one body, repeated paragraphs
+      // and repeated halves are all preserved verbatim. Residual
+      // ambiguity: a legitimate answer rendered as exactly two
+      // identical top-level container blocks is indistinguishable
+      // from the duplicated-body shape and collapses to one.
+      const containerTags = new Set(["DIV", "SECTION", "ARTICLE"])
+      const signature = (el) => el.tagName + "|"
+        + [...el.querySelectorAll("*")].map((c) => c.tagName).join(",")
+        + "|" + String(el.textContent || "").replace(/\s+/g, " ").trim()
+      let bodyNode = clone
+      for (let depth = 0; depth < 6; depth++) {
+        const kids = [...bodyNode.children]
+          .filter((kid) => textOf(kid))
+        if (kids.length === 2
+            && kids.every((kid) => containerTags.has(kid.tagName))
+            && signature(kids[0]) === signature(kids[1])) {
+          kids[1].remove()
+          break
+        }
+        if (kids.length === 1 && containerTags.has(kids[0].tagName)) {
+          bodyNode = kids[0]
+          continue
+        }
+        break
+      }
+      // Detached clone innerText loses block/<br> boundaries; walk
+      // text nodes with block markers so lines stay apart.
+      const blockTags = new Set(["P", "DIV", "LI", "PRE", "BLOCKQUOTE",
+        "H1", "H2", "H3", "H4", "H5", "H6", "TR", "SECTION", "ARTICLE",
+        "UL", "OL", "TABLE"])
+      let raw = ""
+      const walk = (current) => {
+        if (current.nodeType === 3) { raw += current.textContent; return }
+        if (current.tagName === "BR") { raw += "\n"; return }
+        const block = blockTags.has(current.tagName)
+        if (block) raw += "\n"
+        for (const child of current.childNodes) walk(child)
+        if (block) raw += "\n"
+      }
+      walk(clone)
+      const text = raw.split("\n").map((line) => line.trim())
+        .filter(Boolean)
         .filter((line) => !/^(Read aloud|Usage cost.*|Copy|Edit)$/.test(line))
-      let deduped = []
-      for (const line of lines)
-        if (deduped.at(-1) !== line) deduped.push(line)
-      // Duplicated multi-line body: identical first/second halves
-      // are one answer, never two.
-      if (deduped.length >= 2 && deduped.length % 2 === 0
-          && deduped.slice(0, deduped.length / 2).join("\n")
-            === deduped.slice(deduped.length / 2).join("\n"))
-        deduped = deduped.slice(0, deduped.length / 2)
-      let text = deduped.join("\n").trim()
-      // Duplicated message body (a11y dup=1/2 + dup=2/2 shape): an
-      // exact doubled text is one answer, never two.
-      if (text.length >= 2 && text.length % 2 === 0
-          && text.slice(0, text.length / 2) === text.slice(text.length / 2))
-        text = text.slice(0, text.length / 2).trim()
+        .join("\n").trim()
       if (text) { answer = text; break }
     }
     if (answer === null) answerShapeAmbiguous = true
@@ -329,12 +402,30 @@ function deepSeekScanInPage() {
   const challenge = [...document.querySelectorAll(
     "iframe[src*='hcaptcha'], iframe[title*='hCaptcha'], "
     + "iframe[src*='recaptcha'], iframe[title*='reCAPTCHA'], "
-    + "iframe[src*='challenges.cloudflare.com'], iframe[src*='turnstile']")]
+    + "iframe[src*='challenges.cloudflare.com'], iframe[src*='turnstile'], "
+    + ".cf-turnstile")]
     .some((node) => {
+      // The permanent invisible-reCAPTCHA badge is not a check
+      // (ui.mjs rule); counting it blocks every turn forever.
+      if ((node.getAttribute("src") || "").includes("size=invisible"))
+        return false
+      if (node.closest(".grecaptcha-badge")) return false
       const rect = rectOf(node)
       return visible(node) && rect.width >= 140 && rect.height >= 60
     })
 
+  // Terms overlay, same structural shape as the extension guard:
+  // a visible dialog naming terms with an agree/accept/continue
+  // control inside it. Answer prose mentioning terms is not a
+  // dialog and never counts; the control is never clicked.
+  const termsOverlay = [...document.querySelectorAll(
+    "[role='dialog'], [role='alertdialog']")]
+    .filter(visible)
+    .some((dialog) => /\bterms\b/i.test(textOf(dialog))
+      && [...dialog.querySelectorAll("button, a, [role='button']")]
+        .filter(visible)
+        .some((node) => /^(agree|i agree|accept|accept all|i accept|accept (&|and) continue|agree (&|and) continue|continue)$/i
+          .test(labelOf(node) || textOf(node))))
   const labels = [...document.querySelectorAll("button, a, [role='button']")]
     .filter(visible).map((node) => labelOf(node) || textOf(node))
   return {
@@ -357,12 +448,16 @@ function deepSeekScanInPage() {
     busy: animated.length > 0
       || unnamedButtons.at(-1)?.animated === true,
     animatedCount: animated.length,
-    errorKind, challenge,
+    errorKind, challenge, termsOverlay,
+    // Email-first sign-in (email field + Log in, password step not
+    // yet shown, no Google/Apple offered) is the same login wall;
+    // requiring the full password+social shape misfiled it as
+    // layout drift. Still bounded: exact /sign_in path, a visible
+    // credential field, a Log in control and no chat composer.
     loginWall: location.pathname === "/sign_in"
-      && [...document.querySelectorAll("input[type='password']")].some(visible)
+      && ([...document.querySelectorAll("input[type='password']")].some(visible)
+        || [...document.querySelectorAll("input[type='email']")].some(visible))
       && labels.includes("Log in")
-      && (labels.includes("Log in with Google")
-        || labels.includes("Login with Apple"))
       && composers.length === 0,
     freshHeading: [...document.querySelectorAll("h1, h2, div")]
       .some((node) => visible(node)
@@ -387,6 +482,7 @@ export async function observeDeepSeekSurface(page) {
 export function assertDeepSeekSurface(scan, { phase = "pre-submit" } = {}) {
   if (scan.loginWall) throw loginError(phase)
   if (scan.challenge) throw challengeError(phase)
+  if (scan.termsOverlay) throw termsError(phase)
   if (scan.composerCount !== 1 || !scan.composerEditable)
     throw layoutError("composer is missing, duplicated or not editable")
   if (scan.deepThink.count !== 1 || scan.search.count !== 1)
@@ -404,13 +500,24 @@ export function assertDeepSeekSurface(scan, { phase = "pre-submit" } = {}) {
     deepThink: scan.deepThinkState === "on" })
 }
 
+// Quota/capacity/verification/login/site-error banner gate: the
+// precise coded stop for the observed banner, never a generic
+// layout/site error and never a dispatch or toggle click into it.
+// Discovery, ready and select all respect it exactly like send.
+function assertNoDeepSeekGate(scan, dispatched = false) {
+  if (scan.errorKind) throw siteRefusal(scan.errorKind, dispatched)
+}
+
 export async function discoverDeepSeekModels(page, { signal } = {}) {
   signal?.throwIfAborted()
   const scan = await observeDeepSeekSurface(page)
   // Listing requires the signed-in surface proven on this page:
   // login wall / challenge / drift list zero models, never a fake
-  // catalogue from the cloud session or a cached guess.
+  // catalogue from the cloud session or a cached guess. A quota/
+  // capacity/verification/site-error banner lists zero too: the
+  // modes are not selectable while the site is refusing turns.
   assertDeepSeekSurface(scan, { phase: "discovery" })
+  assertNoDeepSeekGate(scan)
   if (scan.busy) throw coded("BROWSER_CONVERSATION_BUSY",
     "a DeepSeek generation is already running; discovery dispatched nothing",
     { notDispatched: true })
@@ -431,6 +538,7 @@ export async function selectDeepSeekMode(page, model,
     { notDispatched: true })
   let scan = await observeDeepSeekSurface(page)
   const current = assertDeepSeekSurface(scan, { phase: "model-select" })
+  assertNoDeepSeekGate(scan)
   if (current.value === desired.value) return desired
   if (preserveCurrent) throw coded("BROWSER_MODEL_IDENTITY_DRIFT",
     "DeepSeek toggle state changed after selection; nothing was dispatched",
@@ -446,18 +554,21 @@ export async function selectDeepSeekMode(page, model,
     ["search", desired.search]]) {
     scan = await observeDeepSeekSurface(page)
     assertDeepSeekSurface(scan, { phase: "model-select" })
+    assertNoDeepSeekGate(scan)
     const state = key === "deepThink" ? scan.deepThinkState : scan.searchState
     if ((state === "on") === want) continue
     await clickRect(page, scan[key].rect, signal)
     await delay(350, signal)
     scan = await observeDeepSeekSurface(page)
     assertDeepSeekSurface(scan, { phase: "model-select" })
+    assertNoDeepSeekGate(scan)
     const after = key === "deepThink" ? scan.deepThinkState : scan.searchState
     if ((after === "on") !== want)
       throw layoutError(`${key} toggle did not reach the selected state`)
   }
   scan = await observeDeepSeekSurface(page)
   const landed = assertDeepSeekSurface(scan, { phase: "model-select" })
+  assertNoDeepSeekGate(scan)
   if (landed.value !== desired.value)
     throw layoutError("toggle state does not match the selected mode")
   return desired
@@ -467,10 +578,9 @@ export async function assertDeepSeekReady(page, { signal } = {}) {
   signal?.throwIfAborted()
   const scan = await observeDeepSeekSurface(page)
   assertDeepSeekSurface(scan)
+  assertNoDeepSeekGate(scan)
   if (scan.busy) throw coded("BROWSER_CONVERSATION_BUSY",
     "a DeepSeek generation is already running", { notDispatched: true })
-  if (scan.errorKind === "login" || scan.errorKind === "verification")
-    throw loginError("pre-submit")
   return scan
 }
 
@@ -551,7 +661,7 @@ export async function inspectDeepSeekTurnState(page) {
       lastAnswer: scan.answers.at(-1) ?? "",
       done: scan.doneCount > 0,
       guestQuotaGate: false,
-      quotaGate: scan.errorKind === "quota" ? "site" : null,
+      quotaGate: scan.errorKind === "quota" ? "limit" : null,
       quotaGateUnknown: false
     }
   } catch { return null }
@@ -577,12 +687,15 @@ function siteRefusal(errorKind, dispatched) {
     return coded("BROWSER_RATE_LIMITED",
       `DeepSeek Chat stopped the turn (${errorKind}); it is never retried, `
       + "rotated or evaded — wait for normal access or sign in manually",
-      { dispatched, resumable: true })
+      // Banner-derived: quotaGate names the gate in monitor
+      // taxonomy; no HTTP status was observed, none is claimed.
+      { dispatched, notDispatched: !dispatched, resumable: true,
+        quotaGate: "limit" })
   if (errorKind === "login" || errorKind === "verification")
-    return loginError(dispatched ? "post-submit" : "pre-submit")
+    return loginError(dispatched ? "post-submit" : "pre-submit", dispatched)
   return coded("BROWSER_SITE_ERROR",
     "DeepSeek Chat reported an error; inspect the website; no retry was sent",
-    { dispatched })
+    { dispatched, notDispatched: !dispatched })
 }
 
 export async function sendDeepSeekChat(page, site, options = {}) {
@@ -634,9 +747,13 @@ export async function sendDeepSeekChat(page, site, options = {}) {
 
   scan = await observeDeepSeekSurface(page)
   const filledMode = assertDeepSeekSurface(scan)
+  // A gate banner appearing after fill keeps its precise code
+  // (quota/capacity/login/verification/site-error), never a
+  // generic SITE_ERROR/LAYOUT_CHANGED collapse.
+  assertNoDeepSeekGate(scan)
   if (filledMode.value !== desired.value || scan.busy
-      || scan.doneCount !== expectedAnswers || scan.errorKind)
-    throw coded(scan.errorKind ? "BROWSER_SITE_ERROR" : "BROWSER_LAYOUT_CHANGED",
+      || scan.doneCount !== expectedAnswers)
+    throw coded("BROWSER_LAYOUT_CHANGED",
       "DeepSeek surface drifted after fill; nothing was dispatched",
       { notDispatched: true })
   const sendRect = scan.unnamedButtons.at(-1)?.rect
@@ -653,8 +770,9 @@ export async function sendDeepSeekChat(page, site, options = {}) {
   // so reconciliation can resume the same turn exactly once.
   scan = await observeDeepSeekSurface(page)
   const finalMode = assertDeepSeekSurface(scan)
+  assertNoDeepSeekGate(scan)
   if (finalMode.value !== desired.value || scan.busy
-      || scan.doneCount !== expectedAnswers || scan.errorKind
+      || scan.doneCount !== expectedAnswers
       || String(scan.composerValue || "") !== prompt)
     throw coded("BROWSER_LAYOUT_CHANGED",
       "DeepSeek surface drifted before dispatch; nothing was dispatched",
@@ -666,90 +784,95 @@ export async function sendDeepSeekChat(page, site, options = {}) {
   catch {
     throw coded("BROWSER_TURN_UNCERTAIN",
       "DeepSeek send click outcome is unknown; the turn was not resent",
-      { dispatched: true })
+      { dispatched: true, notDispatched: false })
   }
-  onDispatch?.()
+  // Everything past the delivered click is dispatched territory:
+  // completion/history asserts and surface reads convert through
+  // asDispatched so none can claim notDispatched and invite a resend.
+  try {
+    onDispatch?.()
 
-  const deadline = Date.now() + timeoutMs
-  let abortDeadline = null
-  let candidate = null, sawBusy = false, challengeActive = false
-  let dispatchEvidence = false
-  const evidenceDeadline = Date.now() + 5_000
-  for (;;) {
-    const now = Date.now()
-    if (signal?.aborted && abortDeadline === null)
-      abortDeadline = now + Math.max(0, abortObserveMs)
-    if (now >= deadline || (abortDeadline !== null && now >= abortDeadline)) {
-      emit("stall-timeout", { outcome: "uncertain",
-        errorClass: "BROWSER_RESPONSE_TIMEOUT", dispatchCount: 1,
-        counts: { ans: Math.max(0, scan.doneCount), expected: expectedAnswers } })
-      throw coded("BROWSER_RESPONSE_TIMEOUT",
-        "DeepSeek completion was not confirmed; no retry was sent",
-        { dispatched: true })
-    }
-    await delay(150)
-    scan = await observeDeepSeekSurface(page).catch(() => null)
-    if (!scan) continue
-    if (scan.challenge) {
-      if (!challengeActive) { challengeActive = true; onChallenge?.(true) }
-      if (!captchaPause) throw challengeError("post-submit", true)
-      if (now >= deadline) throw challengeError("post-submit", true)
-      continue
-    }
-    if (challengeActive) { challengeActive = false; onChallenge?.(false) }
-    if (scan.loginWall) throw loginError("post-submit")
-    if (scan.busy) sawBusy = true
-    const composerEmpty = !String(scan.composerValue || "").trim()
-    if (!dispatchEvidence
-        && (composerEmpty || scan.busy || scan.doneCount > expectedAnswers)) {
-      dispatchEvidence = true
-      emit("dispatch-evidence", { dispatchCount: 1,
-        counts: { ans: Math.max(0, scan.doneCount), expected: expectedAnswers } })
-    }
-    if (!dispatchEvidence && now >= evidenceDeadline) {
-      emit("dispatch-uncertain", { outcome: "uncertain", dispatchCount: 1,
-        counts: { ans: Math.max(0, scan.doneCount), expected: expectedAnswers } })
-      throw coded("BROWSER_TURN_UNCERTAIN",
-        "DeepSeek dispatch produced no composer-clear, busy or answer "
-        + "evidence; the turn was not resent", { dispatched: true })
-    }
-    if (scan.answerShapeAmbiguous)
-      throw coded("BROWSER_AMBIGUOUS_RESPONSE",
-        "DeepSeek assistant action-row shape became ambiguous; no retry was sent",
-        { dispatched: true })
-    const verdict = evaluateDeepSeekTurn({
-      expectedAnswers, doneCount: scan.doneCount,
-      lastAnswer: scan.answers.at(-1) ?? "", busy: scan.busy,
-      composerEmpty, errorKind: scan.errorKind })
-    if (verdict.state === "error") throw siteRefusal(verdict.errorKind, true)
-    if (verdict.state === "ambiguous")
-      throw coded("BROWSER_AMBIGUOUS_RESPONSE",
-        "DeepSeek answer count grew by more than one or shrank; no retry was sent",
-        { dispatched: true })
-    if (verdict.state === "done-candidate") {
-      if (!candidate || candidate.text !== verdict.answer)
-        candidate = { text: verdict.answer, since: now, samples: 1 }
-      else candidate.samples++
-      // Terminal proof is the new action-row pair itself; require
-      // stability across samples so a streaming partial that briefly
-      // renders actions can never return as final.
-      if (candidate.samples >= 3 && now - candidate.since >= 1000) {
-        const finalScan = await observeDeepSeekSurface(page)
-        assertDeepSeekSurface(finalScan, { phase: "completion" })
-        if (finalScan.doneCount !== expectedAnswers + 1
-            || finalScan.answers.at(-1)?.trim() !== candidate.text
-            || finalScan.busy || finalScan.errorKind)
-          { candidate = null; continue }
-        if (expectedAnswerHashes?.length)
-          await assertDeepSeekAnswerHistory(page, expectedAnswerHashes,
-            { answerCount: expectedAnswers, additional: 1 })
-        emit("completion", { outcome: "complete", dispatchCount: 1,
-          counts: { ans: finalScan.doneCount, expected: expectedAnswers,
-            ansTextLen: Math.min(100_000, candidate.text.length) } })
-        return candidate.text
+    const deadline = Date.now() + timeoutMs
+    let abortDeadline = null
+    let candidate = null, sawBusy = false, challengeActive = false
+    let dispatchEvidence = false
+    const evidenceDeadline = Date.now() + 5_000
+    for (;;) {
+      const now = Date.now()
+      if (signal?.aborted && abortDeadline === null)
+        abortDeadline = now + Math.max(0, abortObserveMs)
+      if (now >= deadline || (abortDeadline !== null && now >= abortDeadline)) {
+        emit("stall-timeout", { outcome: "uncertain",
+          errorClass: "BROWSER_RESPONSE_TIMEOUT", dispatchCount: 1,
+          counts: { ans: Math.max(0, scan.doneCount), expected: expectedAnswers } })
+        throw coded("BROWSER_RESPONSE_TIMEOUT",
+          "DeepSeek completion was not confirmed; no retry was sent",
+          { dispatched: true, notDispatched: false })
       }
-    } else candidate = null
-    void sawBusy
-    void captchaWaitMs
-  }
+      await delay(150)
+      scan = await observeDeepSeekSurface(page).catch(() => null)
+      if (!scan) continue
+      if (scan.challenge) {
+        if (!challengeActive) { challengeActive = true; onChallenge?.(true) }
+        if (!captchaPause) throw challengeError("post-submit", true)
+        if (now >= deadline) throw challengeError("post-submit", true)
+        continue
+      }
+      if (challengeActive) { challengeActive = false; onChallenge?.(false) }
+      if (scan.loginWall) throw loginError("post-submit", true)
+      if (scan.busy) sawBusy = true
+      const composerEmpty = !String(scan.composerValue || "").trim()
+      if (!dispatchEvidence
+          && (composerEmpty || scan.busy || scan.doneCount > expectedAnswers)) {
+        dispatchEvidence = true
+        emit("dispatch-evidence", { dispatchCount: 1,
+          counts: { ans: Math.max(0, scan.doneCount), expected: expectedAnswers } })
+      }
+      if (!dispatchEvidence && now >= evidenceDeadline) {
+        emit("dispatch-uncertain", { outcome: "uncertain", dispatchCount: 1,
+          counts: { ans: Math.max(0, scan.doneCount), expected: expectedAnswers } })
+        throw coded("BROWSER_TURN_UNCERTAIN",
+          "DeepSeek dispatch produced no composer-clear, busy or answer "
+          + "evidence; the turn was not resent", { dispatched: true, notDispatched: false })
+      }
+      if (scan.answerShapeAmbiguous)
+        throw coded("BROWSER_AMBIGUOUS_RESPONSE",
+          "DeepSeek assistant action-row shape became ambiguous; no retry was sent",
+          { dispatched: true, notDispatched: false })
+      const verdict = evaluateDeepSeekTurn({
+        expectedAnswers, doneCount: scan.doneCount,
+        lastAnswer: scan.answers.at(-1) ?? "", busy: scan.busy,
+        composerEmpty, errorKind: scan.errorKind })
+      if (verdict.state === "error") throw siteRefusal(verdict.errorKind, true)
+      if (verdict.state === "ambiguous")
+        throw coded("BROWSER_AMBIGUOUS_RESPONSE",
+          "DeepSeek answer count grew by more than one or shrank; no retry was sent",
+          { dispatched: true, notDispatched: false })
+      if (verdict.state === "done-candidate") {
+        if (!candidate || candidate.text !== verdict.answer)
+          candidate = { text: verdict.answer, since: now, samples: 1 }
+        else candidate.samples++
+        // Terminal proof is the new action-row pair itself; require
+        // stability across samples so a streaming partial that briefly
+        // renders actions can never return as final.
+        if (candidate.samples >= 3 && now - candidate.since >= 1000) {
+          const finalScan = await observeDeepSeekSurface(page)
+          assertDeepSeekSurface(finalScan, { phase: "completion" })
+          if (finalScan.doneCount !== expectedAnswers + 1
+              || finalScan.answers.at(-1)?.trim() !== candidate.text
+              || finalScan.busy || finalScan.errorKind)
+            { candidate = null; continue }
+          if (expectedAnswerHashes?.length)
+            await assertDeepSeekAnswerHistory(page, expectedAnswerHashes,
+              { answerCount: expectedAnswers, additional: 1 })
+          emit("completion", { outcome: "complete", dispatchCount: 1,
+            counts: { ans: finalScan.doneCount, expected: expectedAnswers,
+              ansTextLen: Math.min(100_000, candidate.text.length) } })
+          return candidate.text
+        }
+      } else candidate = null
+      void sawBusy
+      void captchaWaitMs
+    }
+  } catch (error) { throw asDispatched(error) }
 }

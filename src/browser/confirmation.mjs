@@ -56,6 +56,11 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, validate,
     res.setHeader("Cache-Control", "no-store")
     res.setHeader("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
     res.setHeader("X-Content-Type-Options", "nosniff")
+    // The route itself is the nonce: it must never ride a Referer
+    // header off this origin. "same-origin" (not "no-referrer",
+    // which makes Chromium omit/null the Origin header on the
+    // helper's own form POSTs and breaks cookie import/confirm).
+    res.setHeader("Referrer-Policy", "same-origin")
     const isImport = req.url === `${route}/cookies` && typeof importCookies === "function"
     const isCancel = req.url === `${route}/cancel`
     if (req.headers.host !== new URL(origin).host || req.url !== route && !isImport && !isCancel || req.headers.origin && req.headers.origin !== origin) {
@@ -222,7 +227,20 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, validate,
       // Row-level cookie detail only: row index + rule name, never a
       // cookie name, domain value, or value (Gap G6). Set by
       // parseSiteCookies() in cookies.mjs; absent for other errors.
-      const rowDetail = typeof error?.rowIndex === "number" && typeof error?.rule === "string"
+      // Only the parser's fixed rule vocabulary may be named; an
+      // arbitrary rule string from a lower layer is never reflected.
+      const COOKIE_RULES = new Set(["ambiguous-expiry", "bad-expires-date",
+        "bad-expiry-type", "bad-flag-type", "bad-max-age", "bad-name",
+        "bad-path", "bad-samesite", "bad-value", "duplicate-attribute",
+        "duplicate-cookie", "empty-paste", "empty-value", "expired",
+        "expiry-too-far", "google-domain", "malformed-json",
+        "malformed-netscape", "malformed-paste", "malformed-row",
+        "malformed-segment", "missing-name", "not-text",
+        "partitioned-cookie", "paste-too-large", "prefix-rule",
+        "too-many-cookies", "unknown-attribute", "wrong-site"])
+      const rowDetail = Number.isInteger(error?.rowIndex)
+        && error.rowIndex >= 0 && error.rowIndex < 100
+        && COOKIE_RULES.has(error?.rule)
         ? ` Cookie row ${error.rowIndex + 1}: ${error.rule}. No cookie name or value is shown.`
         : ""
       const codeHead = typeof error?.code === "string" ? error.code
@@ -255,7 +273,7 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, validate,
   })
   server.headersTimeout = 5_000
   // Validation/import handlers legitimately run longer than 10 s
-  // (catalogue waits); the helper's own five-minute timer bounds setup.
+  // (catalogue waits); the helper's own expiry timer bounds setup.
   server.requestTimeout = 0
   server.maxHeadersCount = 32
   await new Promise((resolve, reject) => {

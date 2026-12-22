@@ -54,6 +54,42 @@ const token = (value) => {
   const trimmed = value.trim().replace(/\s+/g, " ")
   return TOKEN.test(trimmed) ? trimmed : null
 }
+// Page-derived labels (button aria-labels, model names, composer
+// names, test ids) get the bug monitor's stricter label rules: a
+// secret-shaped word, a phone/card digit run or a long opaque
+// mixed alphanumeric run is never a control label, even when it
+// fits the token shape.
+const SECRETISH_LABEL = /(?:bearer|cookie|token|password|passwd|secret|api[-_ ]?key|authorization|credential|session|prompt|reply|https?:|www\.|@)/i
+const labelToken = (value) => {
+  const trimmed = token(value)
+  if (!trimmed || SECRETISH_LABEL.test(trimmed)) return null
+  if (/(?<![\p{L}\p{N}_-])\+?\d(?:[ ().-]*\d){6,}(?![\p{L}\p{N}_-])/u.test(trimmed)) return null
+  for (const part of trimmed.split(/\s+/)) {
+    const core = part.replace(/^[^A-Za-z0-9]+/, "").replace(/[^A-Za-z0-9._-]+$/, "")
+    if (core.length >= 20 && /^[A-Za-z0-9_]+$/.test(core)
+      && /[A-Za-z]/.test(core) && /[0-9]/.test(core)) return null
+    const hex = core.replaceAll("-", "")
+    if (hex.length >= 24 && /^[0-9a-fA-F]+$/.test(hex)) return null
+  }
+  return trimmed
+}
+// Only the canonical scoped model identity may be recorded. A
+// host-presented account route (maxrouter-<site>--<account-uuid>/
+// ui3-...) is stripped to the bare ui hash so the account UUID
+// never lands in a support file; any other shape (a path, an opaque
+// id, a foreign route) is dropped, never persisted verbatim.
+const canonicalModelId = (siteId, value) => {
+  if (typeof value !== "string") return null
+  const match = /^(?:(.+)\/)?(ui[23]-[0-9a-f]{32}|ui-[0-9a-f]{16,64})$/.exec(value)
+  if (!match) return null
+  const [, prefix, id] = match
+  if (prefix === undefined) return id
+  const routes = [siteId, `maxrouter-${siteId}`, `multiverse-${siteId}`,
+    ...(siteId === "deepseek" ? ["deepseek-chat"] : [])]
+  if (routes.includes(prefix)) return `${prefix}/${id}`
+  return routes.some((route) =>
+    new RegExp(`^${route}--[0-9a-f-]{36}$`).test(prefix)) ? id : null
+}
 const boundedInt = (value, max) =>
   Number.isInteger(value) && value >= 0 && value <= max ? value : null
 export function sanitizedStateCounts(state) {
@@ -87,7 +123,6 @@ const BUG_OUTCOMES = new Set([
   "uncertain", "site-refused", "login-required", "repair-dispatched",
   "completed", "failed", "cancelled", "unknown"
 ])
-const MODEL_ID = /^[a-z0-9][a-z0-9/_.-]{0,127}$/i
 export function bugErrorClass(code, error = null) {
   if (error?.guestQuotaGate === true) return "quota-login"
   if (error?.quotaGate === "limit") return "rate-limited"
@@ -125,9 +160,8 @@ export function sanitizedBugRecord(siteId, bug) {
     // Catalogue model label / scoped model id only (public UI names,
     // bounded token shape); anything longer or prose-shaped is null.
     model: typeof bug.model === "string" && bug.model.length <= 80
-      ? token(bug.model) : null,
-    modelId: typeof bug.modelId === "string" && MODEL_ID.test(bug.modelId)
-      ? bug.modelId : null,
+      ? labelToken(bug.model) : null,
+    modelId: canonicalModelId(siteId, bug.modelId),
     timing: {
       elapsedMs: int(timing.elapsedMs, 86_400_000),
       timeoutMs: int(timing.timeoutMs, 86_400_000)
@@ -161,7 +195,7 @@ function sanitizedEntry(siteId, snapshot, at) {
   }
   const composer = plain(source.composer) ? {
     tag: token(source.composer.tag),
-    name: token(source.composer.name),
+    name: labelToken(source.composer.name),
     placeholderPresent: source.composer.placeholderPresent === true,
     editable: source.composer.editable === true
   } : null
@@ -169,8 +203,8 @@ function sanitizedEntry(siteId, snapshot, at) {
     ? source.buttons.slice(0, 16).map((button) => {
       const row = plain(button) ? button : {}
       return {
-        role: token(row.role), label: token(row.label), type: token(row.type),
-        testid: token(row.testid), disabled: row.disabled === true,
+        role: token(row.role), label: labelToken(row.label), type: token(row.type),
+        testid: labelToken(row.testid), disabled: row.disabled === true,
         w: boundedInt(row.w, 100_000), h: boundedInt(row.h, 100_000),
         pos: token(row.pos)
       }
