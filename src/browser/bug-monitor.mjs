@@ -6,7 +6,7 @@ import { dirname, join } from "node:path"
 import { profileRoot } from "./profiles.mjs"
 import { validFingerprint } from "./hardening.mjs"
 import { sanitizedStateCounts } from "./diagnostics.mjs"
-import { localFileTrustIssues, trustIssueRefuses } from "./local-text.mjs"
+import { localFileTrustIssues, trustIssueRefuses, renameAtomic } from "./local-text.mjs"
 import { buildInfo } from "../core/version.mjs"
 import { NETWORK_FAILURE_CODES } from "./network-errors.mjs"
 
@@ -1350,7 +1350,7 @@ async function atomicWrite(path, text) {
     try {
       await handle.writeFile(text)
     } finally { await handle.close() }
-    await rename(temporary, path)
+    await renameAtomic(temporary, path, { renameImpl: rename })
   } catch (error) {
     try { await unlink(temporary) } catch { /* already gone */ }
     throw error?.message?.startsWith("BROWSER_BUG_MONITOR_UNSAFE") ? error : unsafe()

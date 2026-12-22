@@ -46,7 +46,7 @@ import { AsyncLocalStorage } from "node:async_hooks"
 import { SITES, siteById } from "./sites.mjs"
 import { newProfileId, profilePath, profileRoot, removeProfile, validProfileId } from "./profiles.mjs"
 import { configDir } from "./config.mjs"
-import { readBoundedLocalText, localFileTrustIssues, trustIssueRefuses } from "./local-text.mjs"
+import { readBoundedLocalText, localFileTrustIssues, trustIssueRefuses, renameAtomic } from "./local-text.mjs"
 
 export const ACCOUNT_REGISTRY_VERSION = 1
 export const MAX_ACCOUNTS_PER_SITE = 5
@@ -776,7 +776,7 @@ export class AccountRegistryStore {
           const handle = await fs.open(temporary, "r")
           try { await handle.sync?.() } finally { await handle.close() }
         } catch {}
-        await fs.rename(temporary, this.file)
+        await renameAtomic(temporary, this.file, { renameImpl: fs.rename })
         committed = true
         persisted = true
         try {

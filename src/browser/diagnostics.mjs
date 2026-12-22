@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import { dirname, join } from "node:path"
 import { profileRoot } from "./profiles.mjs"
 import { validFingerprint } from "./hardening.mjs"
-import { localFileTrustIssues, trustIssueRefuses } from "./local-text.mjs"
+import { localFileTrustIssues, trustIssueRefuses, renameAtomic } from "./local-text.mjs"
 import { NETWORK_FAILURE_CODES } from "./network-errors.mjs"
 
 const NETWORK_CODES = new Set(NETWORK_FAILURE_CODES)
@@ -299,7 +299,7 @@ async function appendJsonlLogNow(path, siteId, entry, limit, retainLine) {
     finally { await handle.close() }
     // Rename replaces the directory entry itself, so a log swapped
     // for a symlink after the check above is replaced, not followed.
-    await rename(temporary, path)
+    await renameAtomic(temporary, path, { renameImpl: rename })
   } catch (error) {
     try { await unlink(temporary) } catch { /* already gone */ }
     throw error?.message?.startsWith("BROWSER_DIAGNOSTICS_UNSAFE") ? error : unsafe()

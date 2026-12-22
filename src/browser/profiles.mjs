@@ -5,7 +5,7 @@ import { homedir } from "node:os"
 import { join, resolve, dirname, basename } from "node:path"
 import { randomUUID } from "node:crypto"
 import { siteById } from "./sites.mjs"
-import { absoluteEnvPath } from "./local-text.mjs"
+import { absoluteEnvPath, renameAtomic } from "./local-text.mjs"
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 export function newProfileId() { return randomUUID() }
@@ -149,7 +149,7 @@ export async function rememberPreservedMappingProfile(siteId, id, { root = profi
     const handle = await open(temporary, "wx", 0o600)
     try { await handle.writeFile(`${JSON.stringify({ version: 1, profileId: id })}\n`) }
     finally { await handle.close() }
-    await rename(temporary, marker)
+    await renameAtomic(temporary, marker, { renameImpl: rename })
   } catch (error) {
     try { await unlink(temporary) } catch { /* already gone */ }
     throw error

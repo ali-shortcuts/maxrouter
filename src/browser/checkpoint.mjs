@@ -36,6 +36,7 @@ import { AsyncLocalStorage } from "node:async_hooks"
 import { siteById } from "./sites.mjs"
 import { profileRoot } from "./profiles.mjs"
 import { digest } from "./conversations.mjs"
+import { renameAtomic } from "./local-text.mjs"
 
 export const CHECKPOINT_VERSION = 1
 export const MAX_CHECKPOINT_BYTES = 96_000
@@ -689,7 +690,7 @@ export class CheckpointStore {
         await handle.writeFile(text, "utf8")
         await handle.sync()
       } finally { await handle.close() }
-      await rename(temp, target)
+      await renameAtomic(temp, target, { renameImpl: rename })
       // Best-effort directory fsync so the rename itself is durable;
       // some platforms (Windows) refuse directory handles.
       try {

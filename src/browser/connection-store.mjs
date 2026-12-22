@@ -5,7 +5,7 @@ import * as fs from "node:fs/promises"
 import { dirname, resolve } from "node:path"
 import { randomUUID } from "node:crypto"
 import { AsyncLocalStorage } from "node:async_hooks"
-import { localFileTrustIssues, trustIssueRefuses } from "./local-text.mjs"
+import { localFileTrustIssues, trustIssueRefuses, renameAtomic } from "./local-text.mjs"
 
 const STALE_LOCK_MS = 10 * 60_000
 // Same-process writers queue per file instead of failing BUSY
@@ -140,7 +140,7 @@ async function persistLocalJsonLocked(file, produceText, io) {
     // Durability: flush the temp file before the atomic rename and the
     // directory after it, best-effort where the platform/io supports it.
     try { const handle = await io.open(temporary, "r"); try { await handle.sync?.() } finally { await handle.close() } } catch {}
-    await io.rename(temporary, file)
+    await renameAtomic(temporary, file, { renameImpl: io.rename })
     try { const dir = await io.open(dirname(file), "r"); try { await dir.sync?.() } finally { await dir.close() } } catch {}
   } finally {
     try { await io.unlink(temporary) } catch (error) { if (error.code !== "ENOENT") cleanupPending = true }
