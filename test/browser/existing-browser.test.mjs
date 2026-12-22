@@ -2,11 +2,16 @@ import { describe, expect, test } from "bun:test"
 import { readFile } from "node:fs/promises"
 import { join, sep } from "node:path"
 import {
+  EXISTING_BROWSER_EXTENSION_ID, EXISTING_BROWSER_EXTENSION_KEY,
   EXISTING_BROWSER_SITES, NativeMessageDecoder, encodeNativeMessage,
-  existingBrowserPaths, existingBrowserSocketPath,
+  existingBrowserExtensionIdFromKey, existingBrowserPaths,
+  existingBrowserSocketPath, existingBrowserVersionSkew,
   nativeHostManifest, tokenMatches, validateExistingBrowserCommand,
   validateExistingBrowserResponse
 } from "../../src/browser/existing-browser.mjs"
+import {
+  parseExistingBrowserSetupArgs, setupExistingBrowser
+} from "../../src/browser/existing-browser-setup.mjs"
 
 describe("existing-browser mode", () => {
   test("closed eight-site allowlist and command shape", () => {
@@ -68,6 +73,59 @@ describe("existing-browser mode", () => {
         MAXROUTER_BROWSER_DIR: deep
       }
     }).ipcPath).toContain("maxrouter-existing-browser")
+  })
+  test("manifest key pins the extension ID independent of folder path", async () => {
+    const manifest = JSON.parse(await readFile(new URL("../../extension/manifest.json", import.meta.url), "utf8"))
+    expect(manifest.key).toBe(EXISTING_BROWSER_EXTENSION_KEY)
+    expect(existingBrowserExtensionIdFromKey(manifest.key))
+      .toBe(EXISTING_BROWSER_EXTENSION_ID)
+    expect(EXISTING_BROWSER_EXTENSION_ID).toMatch(/^[a-p]{32}$/)
+    expect(() => existingBrowserExtensionIdFromKey("not base64!!")).toThrow()
+    // Setup: --extension-id is optional (pinned identity), a
+    // supplied matching ID parses, duplicates/unknown flags refuse.
+    expect(parseExistingBrowserSetupArgs([]))
+      .toEqual({ extensionId: null, browser: "chrome" })
+    expect(parseExistingBrowserSetupArgs(
+      ["--extension-id", EXISTING_BROWSER_EXTENSION_ID, "--browser", "edge"]))
+      .toEqual({ extensionId: EXISTING_BROWSER_EXTENSION_ID, browser: "edge" })
+    expect(parseExistingBrowserSetupArgs(["--nope"])).toBeNull()
+  })
+  test("setup refuses a non-pinned extension ID precisely, writes nothing", async () => {
+    await expect(setupExistingBrowser({
+      extensionId: "a".repeat(32), browser: "chrome",
+      env: { MAXROUTER_CONFIG_DIR: "/tmp/mr-ext-id-mismatch-config" },
+      home: "/tmp/mr-ext-id-mismatch-home", platform: "linux",
+      execPath: process.execPath, packageRoot: process.cwd()
+    })).rejects.toThrow("EXISTING_BROWSER_EXTENSION_ID_MISMATCH")
+    await expect(setupExistingBrowser({
+      extensionId: "not-an-id", browser: "chrome",
+      env: { MAXROUTER_CONFIG_DIR: "/tmp/mr-ext-id-mismatch-config" },
+      home: "/tmp/mr-ext-id-mismatch-home", platform: "linux",
+      execPath: process.execPath, packageRoot: process.cwd()
+    })).rejects.toThrow("EXISTING_BROWSER_EXTENSION_ID_INVALID")
+  })
+  test("ping version handshake names skew instead of failing generically", () => {
+    const ping = { requestId: "request-1", ok: true, state: "ready",
+      extensionId: EXISTING_BROWSER_EXTENSION_ID,
+      extensionVersion: "0.4", hostVersion: "0.4" }
+    expect(validateExistingBrowserResponse(ping, "request-1", "ping"))
+      .toMatchObject({ extensionVersion: "0.4", hostVersion: "0.4" })
+    // Identity/version fields are ping-only, shapes are closed.
+    expect(() => validateExistingBrowserResponse(
+      { ...ping, siteId: "arena" }, "request-1", "site-state")).toThrow()
+    expect(() => validateExistingBrowserResponse(
+      { ...ping, extensionVersion: "0.4.0" }, "request-1", "ping")).toThrow()
+    expect(() => validateExistingBrowserResponse(
+      { ...ping, extensionId: "z".repeat(32) }, "request-1", "ping")).toThrow()
+    expect(existingBrowserVersionSkew({ clientVersion: "0.4",
+      extensionVersion: "0.4", hostVersion: "0.4" }).versionSkew).toBe(false)
+    expect(existingBrowserVersionSkew({ clientVersion: "0.5",
+      extensionVersion: "0.4", hostVersion: "0.5" }))
+      .toMatchObject({ versionSkew: true, extensionVersion: "0.4" })
+    // A peer too old to report a version is skew, labelled unknown.
+    expect(existingBrowserVersionSkew({ clientVersion: "0.4" }))
+      .toMatchObject({ versionSkew: true, extensionVersion: "unknown",
+        hostVersion: "unknown" })
   })
   test("extension permissions are only native messaging, tabs, and eight site hosts", async () => {
     const manifest = JSON.parse(await readFile(new URL("../../extension/manifest.json", import.meta.url), "utf8"))

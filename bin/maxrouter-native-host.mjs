@@ -13,7 +13,7 @@
 // socket/pipe therefore never receives a command or prompt, and the
 // Windows pipe name itself is bound to the token by hash.
 import { createServer } from "node:net"
-import { rmSync } from "node:fs"
+import { readFileSync, rmSync } from "node:fs"
 import {
   EXISTING_BROWSER_LIMITS, NativeMessageDecoder, encodeNativeMessage,
   existingBrowserCommandMac, existingBrowserIpcPath,
@@ -25,6 +25,17 @@ import {
 } from "../src/browser/existing-browser.mjs"
 
 const basePaths = existingBrowserPaths()
+// This host's own package version (two-number display form), reported
+// on ping so a stale tarball/clone copy beside a newer plugin copy
+// surfaces as named version skew, not a generic bridge failure.
+const hostVersion = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(
+      new URL("../package.json", import.meta.url), "utf8"))
+    const match = /^(\d+)\.(\d+)(?:\.\d+)?/.exec(String(pkg.version || ""))
+    return match ? `${match[1]}.${match[2]}` : "unknown"
+  } catch { return "unknown" }
+})()
 const pending = new Map()
 const decoder = new NativeMessageDecoder()
 process.stdin.on("data", (chunk) => {
@@ -119,7 +130,8 @@ const server = createServer((socket) => {
             clearTimeout(timer); pending.delete(command.requestId); reject(error)
           }
         })
-        socket.end(`${JSON.stringify(response)}\n`)
+        socket.end(`${JSON.stringify(command.type === "ping" && response.ok
+          ? { ...response, hostVersion } : response)}\n`)
       } catch (error) {
         const code = /^[A-Z][A-Z0-9_]+$/.test(String(error?.message || "").split(":", 1)[0]) ? String(error.message).split(":", 1)[0] : "EXISTING_BROWSER_FAILED"
         socket.end(`${JSON.stringify({ requestId: "invalid", ok: false, error: code })}\n`)

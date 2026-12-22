@@ -71,7 +71,8 @@ magpie plugin add "$env:USERPROFILE\maxrouter-0.4\package"
 
 Keep that folder where it is: the already-open-browser extension is
 loaded from `package\extension` inside it, its unpacked extension ID
-is derived from that path, and the native host points into the same
+is pinned by the manifest key (`ibpmmkagcnggbcpcfpabebjlmcnlfebj`),
+not derived from that path, and the native host points into the same
 folder. Moving or deleting it breaks that bridge until setup is
 re-run and the browser restarted (see
 [EXISTING-BROWSER.md](EXISTING-BROWSER.md#install)).

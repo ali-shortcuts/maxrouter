@@ -23,6 +23,7 @@ test("bare known codes gain a human next step", () => {
     ["EXISTING_BROWSER_TIMEOUT", "nothing was resent"],
     ["EXISTING_BROWSER_SITE_INVALID", "eight site IDs"],
     ["EXISTING_BROWSER_EXTENSION_ID_INVALID", "chrome://extensions"],
+    ["EXISTING_BROWSER_EXTENSION_ID_MISMATCH", "old or wrong extension copy"],
     ["BROWSER_CONFIG_INVALID_JSON", "browser.json"],
     ["INVALID_BROWSER_CHANNEL", "\"msedge\""],
     ["INVALID_DIAGNOSTICS_SITE", "eight site IDs"]
@@ -109,6 +110,30 @@ test("CLI setup with a bad extension ID names where to copy it from", () => {
   expect(r.status).toBe(1)
   expect(r.err).toContain("EXISTING_BROWSER_EXTENSION_ID_INVALID:")
   expect(r.err).toContain("chrome://extensions")
+}, 30_000)
+
+test("CLI setup with a non-pinned extension ID names the old-copy fix", () => {
+  const r = runCli(["existing-browser", "setup",
+    "--extension-id", "a".repeat(32), "--browser", "chrome"])
+  expect(r.status).toBe(1)
+  expect(r.err).toContain("EXISTING_BROWSER_EXTENSION_ID_MISMATCH:")
+  expect(r.err).toContain("old or wrong extension copy")
+  expect(r.err).toContain("chrome://extensions")
+  expect(r.err).not.toContain("setup did not finish. No token")
+}, 30_000)
+
+test("CLI setup without --extension-id uses the pinned identity", () => {
+  const r = runCli(["existing-browser", "setup", "--browser", "chrome"])
+  expect(r.status).toBe(0)
+  expect(r.out).toContain(
+    "Extension ID (pinned): ibpmmkagcnggbcpcfpabebjlmcnlfebj")
+}, 30_000)
+
+test("CLI setup usage shows --extension-id as optional", () => {
+  const r = runCli(["existing-browser", "setup", "--bogus"])
+  expect(r.status).toBe(1)
+  expect(r.err).toContain("[--extension-id <id>]")
+  expect(r.err).not.toContain("requires --extension-id")
 }, 30_000)
 
 test("CLI setup with a wrong browser names chrome or edge", () => {

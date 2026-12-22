@@ -320,7 +320,9 @@ async function openSite(siteId, site) {
 async function handle(message) {
   const requestId = typeof message?.requestId === "string" ? message.requestId : "invalid";
   try {
-    if (message?.type === "ping") return reply({ requestId, ok: true, state: "ready" });
+    if (message?.type === "ping") return reply({ requestId, ok: true, state: "ready",
+      extensionId: chrome.runtime.id,
+      extensionVersion: chrome.runtime.getManifest?.().version ?? "unknown" });
     if (message?.type === "discover-models" || message?.type === "chat-turn") {
       const command = validateOp(message);
       if (!command)

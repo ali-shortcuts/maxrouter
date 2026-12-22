@@ -10,6 +10,7 @@ import { createModelIdentity, legacyModelId } from "./model-identity.mjs"
 import { validateOptions } from "./options.mjs"
 import { messageKeys } from "./conversations.mjs"
 import { absoluteEnvPath } from "./local-text.mjs"
+import { buildInfo } from "../core/version.mjs"
 import { bugMonitorEnabled, currentBugFlowKey, newBugFlowKey, recordBugEvent, recordBugOperation, validBugFlowKey } from "./bug-monitor.mjs"
 
 // Existing-browser mode is deliberately narrow: the extension may only
@@ -41,6 +42,56 @@ export const EXISTING_BROWSER_SITES = Object.freeze({
 export const EXISTING_BROWSER_CHAT_SITES = Object.freeze(
   ["duckai", "gemma", "arena", "deepseek"])
 export const EXISTING_BROWSER_HOST = "com.maxrouter.browser"
+// Stable extension identity: extension/manifest.json carries a
+// pinned "key" (base64 DER public key; the private half is not in
+// the repo and is not needed for Load-unpacked). Chrome/Edge derive
+// the unpacked extension ID from that key, not from the folder path,
+// so moving or re-extracting the extension folder keeps the same ID
+// and the native-host allowed_origins entry stays valid. Setup
+// verifies any user-supplied ID against this pinned value and fails
+// precisely on mismatch instead of installing a dead bridge.
+export const EXISTING_BROWSER_EXTENSION_KEY =
+  "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA8zMviUbqclEO3eB1kkQ/gQPmoQoDkWRvpJeIFgAzAIe4L/kYwmp/DdCJ9TmOu+hgc8PwpOzyX4bX+clsWftee86v5p4uyBNAPr7DqK+QlIzlwOnUTdE9TtQ424F3QrtVwUftx/9TMrt1AdssAKk+iTP14TpEYchI+n4WaGV6F6yml8TJ+zw1jouhIKdOwQDmAfmwMmQg3pBhH0erW7pQ0wbJS+LafOqktaUX64H0UuCjpUq0uT0nuyGwLeEX0hyT/Rpul9xi6zCfAjDs7kndchK9J3mevqGWn03+fZIXH55IHE9BNlwI29Yh1UYiSd52KLqC0fL+zz2VUafL1UnjtwIDAQAB"
+// Chrome extension ID from a manifest key: SHA-256 of the DER public
+// key, first 16 bytes, each nibble mapped 0-15 -> a-p.
+export function existingBrowserExtensionIdFromKey(key) {
+  if (typeof key !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(key))
+    throw new Error("EXISTING_BROWSER_EXTENSION_ID_INVALID")
+  const digest = createHash("sha256")
+    .update(Buffer.from(key, "base64")).digest()
+  let id = ""
+  for (const byte of digest.subarray(0, 16))
+    id += String.fromCharCode(97 + (byte >> 4), 97 + (byte & 15))
+  return id
+}
+export const EXISTING_BROWSER_EXTENSION_ID =
+  existingBrowserExtensionIdFromKey(EXISTING_BROWSER_EXTENSION_KEY)
+// Two-number display versions only (owner rule); "unknown" is the
+// honest value for a peer too old to report one.
+const DISPLAY_VERSION = /^(?:\d+\.\d+|unknown)$/
+export const validExistingBrowserVersion = (value) =>
+  typeof value === "string" && DISPLAY_VERSION.test(value)
+// Version handshake verdict for a ping reply: skew is true when any
+// reporting peer (extension, native host) differs from this client,
+// or fails to report a version at all (an old copy). Two package
+// copies (Magpie's plugin and the folder the native host points
+// into) therefore surface as a named state, never a generic failure.
+export function existingBrowserVersionSkew({
+  clientVersion, extensionVersion, hostVersion
+} = {}) {
+  const client = validExistingBrowserVersion(clientVersion)
+    ? clientVersion : "unknown"
+  const extension = validExistingBrowserVersion(extensionVersion)
+    ? extensionVersion : "unknown"
+  const host = validExistingBrowserVersion(hostVersion)
+    ? hostVersion : "unknown"
+  return Object.freeze({
+    clientVersion: client, extensionVersion: extension,
+    hostVersion: host,
+    versionSkew: client === "unknown" || extension !== client
+      || host !== client
+  })
+}
 // Host credential profile sentinel: there is no isolated profile in
 // this mode, so the credential access field carries this fixed UUID
 // (a valid profile-id shape for hosts) and the refresh marker names
@@ -143,7 +194,7 @@ export function validateExistingBrowserCommand(value) {
 export function validateExistingBrowserResponse(value, requestId, commandType = null) {
   if (!value || typeof value !== "object" || Array.isArray(value) || value.requestId !== requestId
     || typeof value.ok !== "boolean") throw invalidResponse()
-  const allowed = new Set(["requestId", "ok", "siteId", "tabId", "windowId", "origin", "state", "created", "error", "session", "guidance", "models", "text", "dispatched"])
+  const allowed = new Set(["requestId", "ok", "siteId", "tabId", "windowId", "origin", "state", "created", "error", "session", "guidance", "models", "text", "dispatched", "extensionId", "extensionVersion", "hostVersion"])
   if (Object.keys(value).some((key) => !allowed.has(key))) throw invalidResponse()
   if (value.siteId !== undefined && !isExistingBrowserSiteId(value.siteId)) throw invalidResponse()
   if (value.origin !== undefined && value.origin !== EXISTING_BROWSER_SITES[value.siteId]?.origin)
@@ -160,6 +211,12 @@ export function validateExistingBrowserResponse(value, requestId, commandType = 
   for (const key of ["tabId", "windowId"])
     if (value[key] !== undefined
       && (!Number.isInteger(value[key]) || value[key] < 0 || value[key] > 2 ** 31))
+      throw invalidResponse()
+  if (value.extensionId !== undefined
+    && !/^[a-p]{32}$/.test(value.extensionId)) throw invalidResponse()
+  for (const key of ["extensionVersion", "hostVersion"])
+    if (value[key] !== undefined
+      && !validExistingBrowserVersion(value[key]))
       throw invalidResponse()
   if (value.created !== undefined && typeof value.created !== "boolean")
     throw invalidResponse()
@@ -195,6 +252,9 @@ export function validateExistingBrowserResponse(value, requestId, commandType = 
   } else if (commandType !== null && commandType !== undefined) {
     if (models !== undefined || value.text !== undefined
       || value.dispatched !== undefined) throw invalidResponse()
+    if (commandType !== "ping" && (value.extensionId !== undefined
+      || value.extensionVersion !== undefined
+      || value.hostVersion !== undefined)) throw invalidResponse()
   }
   return Object.freeze({ ...value, ...(models ? { models } : {}) })
 }
@@ -582,8 +642,18 @@ export async function sendExistingBrowserCommand(command, { paths = existingBrow
           && ERROR_CODE.test(message?.error || ""))
           return finish(new Error(message.error))
         try {
-          return finish(null, validateExistingBrowserResponse(
-            message, checked.requestId, checked.type))
+          const result = validateExistingBrowserResponse(
+            message, checked.requestId, checked.type)
+          // Ping carries the version handshake: annotate this
+          // client's own version and the skew verdict so CLI/doctor
+          // callers surface a stale extension/host copy precisely.
+          return finish(null, checked.type === "ping" && result.ok
+            ? Object.freeze({ ...result,
+              ...existingBrowserVersionSkew({
+                clientVersion: buildInfo().version,
+                extensionVersion: result.extensionVersion,
+                hostVersion: result.hostVersion }) })
+            : result)
         } catch (error) { return finish(error) }
       }
     })

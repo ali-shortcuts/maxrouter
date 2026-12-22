@@ -65,7 +65,7 @@ describe("existing-browser closed shapes", () => {
 
 describe("existing-browser token trust", () => {
   const setupArgs = (dir, extra = {}) => ({
-    extensionId: "a".repeat(32), browser: "chrome",
+    extensionId: "ibpmmkagcnggbcpcfpabebjlmcnlfebj", browser: "chrome",
     env: { MAXROUTER_CONFIG_DIR: join(dir, "config") },
     home: join(dir, "home"), platform: "linux",
     execPath: process.execPath, packageRoot: process.cwd(), ...extra
