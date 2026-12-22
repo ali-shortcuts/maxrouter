@@ -7,9 +7,15 @@ function files(root) {
   return readdirSync(root, { withFileTypes: true }).flatMap((entry) => skip.has(entry.name) ? [] : entry.isDirectory() ? files(resolve(root, entry.name)) : [resolve(root, entry.name)])
 }
 test("project-owned source, UI and reports use English; localized fixture data stays escaped", () => {
+  // Owner-requested exception (2026-12-22, board issue 75 lane H): the
+  // Persian quick-start for the owner is the one non-English document.
+  // Everything else stays English; a stale exception fails below.
+  const persianQuickstart = resolve(process.cwd(), "docs/QUICKSTART-FA.md")
+  expect(existsSync(persianQuickstart)).toBe(true)
   const failed = []
   for (const file of files(process.cwd())) {
     if (![".md", ".mjs", ".ts", ".json", ".yml", ".yaml"].includes(extname(file))) continue
+    if (file === persianQuickstart) continue
     if (/[\u0600-\u06ff]/u.test(readFileSync(file, "utf8"))) failed.push(file)
   }
   expect(failed).toEqual([])
