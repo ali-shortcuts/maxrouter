@@ -23,10 +23,10 @@ export const REQUIRED_CHECKS = [
   "dependency audit (runtime, high+ fails)",
   "DSH adapter types (0.3.0-rc.4)",
   "installed tarball smoke",
-  ...Array.from({ length: 10 }, (_, i) =>
-    `real Chromium ui-${i + 1}/10, synthetic UI only`),
-  ...Array.from({ length: 2 }, (_, i) =>
-    `real Chromium files-${i + 1}/2, synthetic UI only`),
+  ...Array.from({ length: 9 }, (_, i) =>
+    `real Chromium ui-${i + 1}/9, synthetic UI only`),
+  ...Array.from({ length: 3 }, (_, i) =>
+    `real Chromium files-${i + 1}/3, synthetic UI only`),
 ]
 
 // rows: [{ id, name, status, conclusion }] for one exact commit.
