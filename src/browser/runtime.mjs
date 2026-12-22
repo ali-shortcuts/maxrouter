@@ -32,7 +32,7 @@ import { createHostTurnDeadline, queueTimeoutError, resolveQueueWaitMs,
   reconcileStableMs, busyStuckStableMs, RECONCILE_MIN_READS }
   from "./turn-deadline.mjs"
 export { createHostTurnDeadline } from "./turn-deadline.mjs"
-import { createTurnEventRecorder, currentBugFlowKey, newBugFlowKey, recordBugEvent, recordBugOperation, sanitizedBugRecord, validBugFlowKey, withBugFlow } from "./bug-monitor.mjs"
+import { arenaCandidateBugRecord, bugMonitorEnabled, createTurnEventRecorder, currentBugFlowKey, newBugFlowKey, recordBugEvent, recordBugOperation, sanitizedBugRecord, validBugFlowKey, withBugFlow } from "./bug-monitor.mjs"
 export { validateOptions } from "./options.mjs"
 
 // Precise launch-failure classification (live proof 2026-12-21): a
@@ -44,6 +44,8 @@ export { validateOptions } from "./options.mjs"
 // local paths).
 export function launchFailureDetail(error) {
   const text = String(error?.message || error || "")
+  if (/executable (?:doesn'?t|does not) exist|spawn .*ENOENT|ENOENT.*spawn|no such file or directory/i.test(text))
+    return "Exact cause: the configured Chrome/Edge executable was not found on this machine. Install Google Chrome or Microsoft Edge, or remove the executablePath/channel override in browser.json, then try Connect once more; the profile and its sign-in are preserved."
   if (/socket path too long/i.test(text))
     return "Exact cause: the temporary/profile path is too long for the browser singleton socket. Set TMPDIR to a short path (for example /tmp) and keep the MaxRouter profile path short, then try Connect once more."
   if (/headed browser without|missing x server|no display|display.*not set|cannot open display/i.test(text))
@@ -286,6 +288,7 @@ function sharedState(siteId) {
     sharedBySite.set(siteId, {
       contexts: new Map(), starting: new Map(), queues: new Map(), queueDepths: new Map(),
       cataloguePages: new Map(), catalogues: new Map(), pools: new Map(),
+      discoveryInFlight: new Map(), lastDiscoveryErrorByProfile: new Map(),
       connectedPages: new Map(), closedContexts: new Set(), probeLanes: new Map(), challengeGates: new Map(), reconcileChains: new Map(), stallTrackers: new Map(), draftResumePages: new WeakMap(), pendingSignInProfiles: new Set(), gateClosing: new Map(), closingPromises: new Map(), workLeases: new Map(), lastDiscoveryError: null, refs: 0, reaper: null, checkpointStore: null, durableActivity: null, durableRefresh: null
     })
   }
@@ -800,12 +803,12 @@ export class BrowserRuntime {
       const driver = createArenaCandidateDriver({
         resolvePage: () => this.arenaCandidatePage(),
         onEvent: (step, fields) => {
-          void this.recordBug({ step: step === "dispatch"
-              ? "chat-dispatch" : "section-switch",
-            section: fields?.section ?? null,
-            outcome: fields?.enabled === false ? "fail-closed"
-              : "observed",
-            code: null, dispatchCount: step === "dispatch" ? 1 : 0 })
+          // Validate/discovery/select map to their own particles;
+          // turn particles are already recorded by the turn
+          // recorder, so their duplicate candidate copy is dropped
+          // instead of filed as section-switch.
+          const record = arenaCandidateBugRecord(step, fields)
+          if (record) void this.recordBug(record)
         } })
       this.arenaCandidateDriver = driver
       this.installArenaDriver(driver, {
@@ -859,6 +862,9 @@ export class BrowserRuntime {
   // Pending records are tracked and flushed boundedly on dispose;
   // a contended or failed record is dropped, never surfaced.
   async bugRecord(event) {
+    // MAXROUTER_BUG_MONITOR=off disables every recording route,
+    // including an injected sink seam.
+    if (!bugMonitorEnabled()) return
     // Browser class/effective channel (closed enums, never the
     // executable path): a Duck 418 under bundled Chromium must be
     // separable from a 418 under real Chrome in the monitor alone.
@@ -983,10 +989,14 @@ export class BrowserRuntime {
       // Hosts present `gemma/ui2-…` / `maxrouter-gemma/ui2-…`; the
       // catalogue keys are the bare scoped ids, so resolve the label
       // through this site's own route prefix too (a foreign prefix
-      // never resolves here).
+      // never resolves here). DeepSeek's Magpie/OpenCode provider
+      // id is `deepseek-chat`, so that exact prefix must strip too
+      // or every chat particle loses its mode label.
       const bare = typeof modelId === "string"
         ? modelId.replace(new RegExp(
-            `^(?:maxrouter-|multiverse-)?${this.site.id}(?:--[0-9a-f-]{36})?/`), "")
+            `^(?:(?:maxrouter-|multiverse-)?${this.site.id}`
+            + `${this.site.id === "deepseek" ? "|deepseek-chat" : ""})`
+            + `(?:--[0-9a-f-]{36})?/`), "")
         : modelId
       const catalogue = profile
         ? this.catalogueContaining(profile, bare)
@@ -1127,7 +1137,8 @@ export class BrowserRuntime {
     if (typeof record?.code === "string"
       && ["failed", "blocked", "fail-closed", "not-reached", "timeout"]
         .includes(record.outcome))
-      this.lastBugStageFailure = { code: record.code, at: Date.now() }
+      this.lastBugStageFailure = { code: record.code, at: Date.now(),
+        flowKey: currentBugFlowKey() }
     try {
       const enriched = record?.code === "BROWSER_MAPPING_REQUIRED"
         && !Array.isArray(record.missingControls)
@@ -1251,15 +1262,21 @@ export class BrowserRuntime {
     await this.recordArenaLifecycle(summary, observed)
     return summary
   }
-  async recordArenaLifecycle(summary, observation = null) {
+  async recordArenaLifecycle(summary, observation = null, context = {}) {
     if (!summary) return null
     const outcome = summary.humanChoiceRequired ? "blocked"
       : ["done", "empty"].includes(summary.state) ? "succeeded"
       : summary.state === "error" ? "failed"
       : summary.state === "generating" ? "started" : "uncertain"
+    // Ground-truth dispatch state from the lifecycle verdict: a
+    // generating/landed turn was dispatched, an uncertain one may
+    // have been; never record either as not-dispatched.
+    const dispatched = summary.dispatchState === "dispatched" ? true
+      : summary.dispatchState === "not-dispatched" ? false : null
     await this.bugRecord({ operation: "arena-section",
       stage: summary.bugPhase, outcome,
-      model: { section: null },
+      model: { section: context.section ?? null,
+        label: context.modelLabel ?? null },
       ...(summary.code ? { error: new Error(summary.code) } : {}),
       counts: {
         ...(Number.isInteger(observation?.assistantBefore)
@@ -1267,8 +1284,8 @@ export class BrowserRuntime {
         ...(Number.isInteger(observation?.assistantCount)
           ? { answersObserved: observation.assistantCount } : {}),
         termsDialogs: summary.state === "terms-gate" ? 1 : 0,
-        dispatchCount: 0 },
-      retry: { dispatched: false } })
+        ...(dispatched === null ? {} : { dispatchCount: dispatched ? 1 : 0 }) },
+      retry: { dispatched } })
     return null
   }
 
@@ -1281,7 +1298,37 @@ export class BrowserRuntime {
     const recorded = this.shared.lastDiscoveryError
     return recorded ? { ...recorded } : null
   }
-  noteDiscoveryError(error, { record = true } = {}) {
+  // Precise partial state for a host list read while discovery is
+  // still running (live finding 2026-12-21: the first gateway list
+  // showed only Gemma's 10 models while the Duck.ai catalogue ran,
+  // with no error — readable as "Duck has no models"). While a
+  // discovery for this profile is in flight the state is
+  // discovering/partial, never idle/empty; a settled failure names
+  // its code, and only a settled success reads idle. Codes and
+  // timestamps only: never page text, selectors or profile refs.
+  discoveryState(profile = null) {
+    const inFlight = profile
+      ? this.shared.discoveryInFlight.get(profile)
+      : this.shared.discoveryInFlight.values().next().value
+    if (inFlight) return {
+      state: "discovering", partial: true, site: this.site.id,
+      operation: "models", startedAt: inFlight.startedAt,
+      automaticRetry: false
+    }
+    const recorded = profile
+      ? this.shared.lastDiscoveryErrorByProfile.get(profile) ?? null
+      : this.shared.lastDiscoveryError
+    if (recorded) return {
+      state: "failed", partial: false, site: this.site.id,
+      operation: "models", code: recorded.code, at: recorded.at,
+      automaticRetry: false
+    }
+    return {
+      state: "idle", partial: false, site: this.site.id,
+      operation: "models", automaticRetry: false
+    }
+  }
+  noteDiscoveryError(error, { record = true, profile = null } = {}) {
     const raw = typeof error === "string" ? error
       : String(error?.message || "").split(":", 1)[0]
     const code = /^[A-Z][A-Z0-9_]{2,63}$/.test(raw) ? raw : "BROWSER_OPERATION_FAILED"
@@ -1289,6 +1336,9 @@ export class BrowserRuntime {
       code, site: this.site.id, operation: "models",
       at: this.catalogueNow(), automaticRetry: false
     }
+    if (profile)
+      this.shared.lastDiscoveryErrorByProfile.set(profile,
+        { ...this.shared.lastDiscoveryError })
     // Monitor recording is coalesced: hosts poll model enumeration
     // for every site, and a not-connected/mapping-required note per
     // poll filled the bounded monitor and evicted real failures.
@@ -1385,6 +1435,7 @@ export class BrowserRuntime {
       models: enriched, discoveredAt: now, profile, scopeKey, scope
     })
     this.shared.lastDiscoveryError = null
+    this.shared.lastDiscoveryErrorByProfile.delete(profile)
     return enriched
   }
   invalidateCatalogues(profile) {
@@ -2490,8 +2541,13 @@ export class BrowserRuntime {
       // terminal record; a second generic connect-* event for the
       // same code only spammed the bounded monitor.
       const code = String(error?.message || "").split(":", 1)[0]
+      // Flow-scoped: a concurrent connect (another account) that
+      // recorded the same code inside this window must not
+      // suppress this flow's terminal particle.
       const alreadyRecorded = this.lastBugStageFailure?.code === code
         && this.lastBugStageFailure.at >= startedAt
+        && this.lastBugStageFailure.flowKey != null
+        && this.lastBugStageFailure.flowKey === currentBugFlowKey()
       if (!alreadyRecorded)
         await this.bugRecord({ operation: "connect", stage,
           outcome: String(error?.message || "").startsWith("BROWSER_CAPTCHA") ? "blocked" : "failed",
@@ -2573,12 +2629,18 @@ export class BrowserRuntime {
     // passes nothing keeps the loopback helper-page flow below.
     const inline = mode === "cookie-paste" && typeof inlineCookies === "string"
     if (inline) {
-      try { parseSiteCookies(inlineCookies, this.site) }
-      catch (error) {
+      try {
+        const rows = parseSiteCookies(inlineCookies, this.site)
+        await this.recordBug({ step: "cookie-validate", authPath: "cookie-paste",
+          outcome: "succeeded", code: "COOKIE_VALIDATE_OK",
+          counts: { cookieRows: rows.length, failures: rows.droppedCount || 0 },
+          windowState: "not-opened", profileState: "not-created", dispatchCount: 0 })
+      } catch (error) {
         await this.recordBug({ step: "cookie-validate", authPath: "cookie-paste",
           outcome: "fail-closed",
           code: String(error?.message || "COOKIE_IMPORT_INVALID").split(":", 1)[0],
           detailRule: typeof error?.rule === "string" ? error.rule : null,
+          ...(Number.isInteger(error?.rowIndex) ? { counts: { cookieRow: error.rowIndex + 1 } } : {}),
           windowState: "not-opened", profileState: "not-created", dispatchCount: 0 })
         throw error
       }
@@ -2625,14 +2687,16 @@ export class BrowserRuntime {
     // Candidate Arena is not mapping-required, but its signed-in
     // isolated profile is likewise preserved and reused by the next
     // Connect instead of orphaning the owner's session.
-    if (mappingRequired || this.arenaCandidate) {
-      const preserved = await readPreservedMappingProfile(this.site.id).catch(() => null)
-      if (preserved) return preserved
-    }
+    // A preserved profile (e.g. a cookie session whose discovery
+    // failed) is reused by the next Connect on every site, mapped
+    // or not; minting a fresh profile would orphan that session and
+    // make "no re-paste needed" false.
+    const preserved = await readPreservedMappingProfile(this.site.id).catch(() => null)
+    if (preserved) return preserved
     return newProfileId()
   }
   async #preserveMappingProfile(profile, bound, mappingRequired) {
-    if (!bound && (mappingRequired || this.arenaCandidate))
+    if (!bound)
       await rememberPreservedMappingProfile(this.site.id, profile).catch(() => {})
   }
   // On success the candidate/mapping profile is remembered, not
@@ -2721,15 +2785,21 @@ export class BrowserRuntime {
         // Validate the entire bounded own-site export before starting Chrome.
         // Invalid text may be corrected; launch/mutation is a single attempt.
         // The bug monitor records only the code/rule, never the paste.
-        try { parseSiteCookies(text, this.site) }
+        let validatedRows
+        try { validatedRows = parseSiteCookies(text, this.site) }
         catch (error) {
-          await this.recordBug({ step: "cookie-paste", authPath: "cookie-paste",
+          await this.recordBug({ step: "cookie-validate", authPath: "cookie-paste",
             outcome: "fail-closed",
             code: String(error?.message || "COOKIE_IMPORT_INVALID").split(":", 1)[0],
             detailRule: typeof error?.rule === "string" ? error.rule : null,
+            ...(Number.isInteger(error?.rowIndex) ? { counts: { cookieRow: error.rowIndex + 1 } } : {}),
             windowState: "not-opened", profileState: "not-created", dispatchCount: 0 })
           throw error
         }
+        await this.recordBug({ step: "cookie-validate", authPath: "cookie-paste",
+          outcome: "succeeded", code: "COOKIE_VALIDATE_OK",
+          counts: { cookieRows: validatedRows.length, failures: validatedRows.droppedCount || 0 },
+          windowState: "not-opened", profileState: "preserved", dispatchCount: 0 })
         if (finished || this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
         attempted = true
         try {
@@ -2738,6 +2808,10 @@ export class BrowserRuntime {
           context.once?.("close", browserClosed)
           const page = context.pages()[0] || await openManagedTab(context)
           await createSiteCookieImporter(context, page, this.site)(text)
+          await this.recordBug({ step: "cookie-import", authPath: "cookie-paste",
+            outcome: "succeeded", code: "COOKIE_IMPORT_OK",
+            counts: { cookieRows: validatedRows.length, failures: validatedRows.droppedCount || 0 },
+            windowState: "open-preserved", profileState: "preserved", dispatchCount: 0 })
           if (finished || this.disposed) { await cleanup(); throw new Error("BROWSER_RUNTIME_CLOSED") }
         } catch (error) {
           await this.recordBug({ step: "cookie-paste", authPath: "cookie-paste",
@@ -3047,7 +3121,28 @@ export class BrowserRuntime {
         // Cookie-file import stays refused in this state.
         ...(mappingRequired && mode !== "cookies" ? { mappingObservation: "browser" } : {}),
         ...(navigationNote ? { accessNotice: navigationNote.trim() } : {}),
-        ...(mode === "cookies" ? { importCookies: createSiteCookieImporter(context, page, this.site) } : {}),
+        ...(mode === "cookies" ? { importCookies: async (text) => {
+          let rows
+          try { rows = parseSiteCookies(text, this.site) }
+          catch (error) {
+            await this.recordBug({ step: "cookie-validate", authPath: "cookies",
+              outcome: "fail-closed",
+              code: String(error?.message || "COOKIE_IMPORT_INVALID").split(":", 1)[0],
+              detailRule: typeof error?.rule === "string" ? error.rule : null,
+              ...(Number.isInteger(error?.rowIndex) ? { counts: { cookieRow: error.rowIndex + 1 } } : {}),
+              windowState: "open-preserved", profileState: "preserved", dispatchCount: 0 })
+            throw error
+          }
+          await this.recordBug({ step: "cookie-validate", authPath: "cookies",
+            outcome: "succeeded", code: "COOKIE_VALIDATE_OK",
+            counts: { cookieRows: rows.length, failures: rows.droppedCount || 0 },
+            windowState: "open-preserved", profileState: "preserved", dispatchCount: 0 })
+          await createSiteCookieImporter(context, page, this.site)(text)
+          await this.recordBug({ step: "cookie-import", authPath: "cookies",
+            outcome: "succeeded", code: "COOKIE_IMPORT_OK",
+            counts: { cookieRows: rows.length, failures: rows.droppedCount || 0 },
+            windowState: "open-preserved", profileState: "preserved", dispatchCount: 0 })
+        } } : {}),
         validate: async () => {
           const validateStarted = Date.now()
           let confirmFailureRecorded = false, lastConfirmError = null
@@ -3780,6 +3875,11 @@ export class BrowserRuntime {
     // and a catalogue tab must not be opened for a site that cannot
     // confirm chat (G4F/AskAI/T3/Infinall partial or empty maps).
     const started = performance.now()
+    // True once this call is waiting on (or owns) a registered
+    // in-flight discovery: that discovery notes/records its own
+    // precise failure exactly once, so waiters never duplicate the
+    // monitor terminal or the lastDiscoveryError note.
+    let discoveryShared = false
     try {
       // Mapping-required (incomplete map, or custom-map Arena
       // without an explicit catalogueScope) precedes login-required:
@@ -3799,10 +3899,59 @@ export class BrowserRuntime {
         // bounded monitor. The live discovery that filled the cache
         // already recorded its catalogue-complete terminal.
         if (cached) return cached
+        // Enumeration during discovery waits for that discovery and
+        // serves its result (or its precise shared failure) instead
+        // of queueing a second full discovery behind it — the
+        // second discovery kept the host list partial for another
+        // whole catalogue run, readable as "this site has no
+        // models" (live finding 2026-12-21). Registration below is
+        // synchronous, so concurrent enumeration on any instance of
+        // this site coalesces onto the one in-flight discovery.
+        const inFlight = this.shared.discoveryInFlight.get(profile)
+        if (inFlight) {
+          discoveryShared = true
+          return await this.raceAbort(inFlight.promise, signal)
+        }
       }
-      return await this.serial(profile, () => this.readModels(profile, signal), signal)
+      // Owner path. Explicit refresh always rediscovers: it never
+      // shares an in-flight enumeration, it waits for it in the
+      // serial lane and then discovers live itself. The shared
+      // discovery is not bound to one caller's signal — a caller
+      // abort stops that caller waiting (raceAbort) while the
+      // bounded discovery finishes and caches for the next
+      // enumeration; it never cancels the waiters sharing it.
+      const entry = { startedAt: this.catalogueNow(),
+        forceRefresh: options?.forceRefresh === true, promise: null }
+      entry.promise = (async () => {
+        try {
+          return await this.serial(profile,
+            () => this.readModels(profile, undefined))
+        } catch (error) {
+          this.noteDiscoveryError(error, { record: false, profile })
+          if (!(error instanceof Error) || !this.bugRecordedErrors.has(error))
+            await this.bugRecord({ operation: "discovery", stage: "catalogue",
+              outcome: "failed", durationMs: performance.now() - started, error,
+              page: this.bugPage(profile), retry: { dispatched: false } })
+          throw error
+        }
+      })()
+      this.shared.discoveryInFlight.set(profile, entry)
+      const clear = () => {
+        if (this.shared.discoveryInFlight.get(profile) === entry)
+          this.shared.discoveryInFlight.delete(profile)
+      }
+      entry.promise.then(clear, clear)
+      discoveryShared = true
+      return await this.raceAbort(entry.promise, signal)
     } catch (error) {
-      this.noteDiscoveryError(error, { record: false })
+      // A caller abort is not a discovery failure: it must not
+      // poison lastDiscoveryError or the monitor, and the shared
+      // discovery keeps running for its other waiters.
+      if (signal?.aborted && (error === signal.reason
+        || error?.name === "AbortError" || error?.name === "TimeoutError"))
+        throw error
+      if (discoveryShared) throw error
+      this.noteDiscoveryError(error, { record: false, profile })
       if (!(error instanceof Error) || !this.bugRecordedErrors.has(error))
         await this.bugRecord({ operation: "discovery", stage: "catalogue",
           outcome: "failed", durationMs: performance.now() - started, error,
@@ -3833,6 +3982,17 @@ export class BrowserRuntime {
     }
     const cached = this.catalogueContaining(profile, modelId)
     if (cached) return cached // cache hit: no monitor record (see models())
+    // A discovery already in flight for this profile (host
+    // enumeration/refresh) is waited for, never raced with a
+    // second picker read on the catalogue tab; its precise
+    // failure surfaces here instead of an automatic re-discovery.
+    const inFlight = this.shared.discoveryInFlight.get(profile)
+    if (inFlight) {
+      await this.raceAbort(inFlight.promise, signal)
+      deadline?.assert("queued", { dispatched: false })
+      const waited = this.catalogueContaining(profile, modelId)
+      if (waited) return waited
+    }
     // Concurrent turns must not race discovery; a cache miss
     // discovers through the serial lane exactly once when asked.
     try {
@@ -4154,7 +4314,12 @@ export class BrowserRuntime {
     const code = error.name === "TimeoutError" || error.name === "AbortError"
       ? "BROWSER_CANCELLED" : String(error.message || "").split(":", 1)[0]
     const state = entry?.toolTurnState ?? null
-    const pendingKind = state?.pending?.kind ?? null
+    // A repair-exhausted terminal cleared the state machine; its
+    // preserved snapshot is this error's ground truth (stage,
+    // sends, repair breakdown), not cumulative entry counters.
+    const preserved = !state && error.repairExhausted === true
+      ? entry?.lastToolLoop ?? null : null
+    const pendingKind = state?.pending?.kind ?? preserved?.stage ?? null
     const loopStage = ["guard-repair", "marker-repair", "ack-repair",
       "chunk-part", "chunk-final", "chunk-completion"].includes(pendingKind)
       ? pendingKind
@@ -4188,10 +4353,11 @@ export class BrowserRuntime {
           fingerprint: error.snifferSnapshot?.fingerprint ?? null,
           toolLoop: {
             stage: loopStage, outcome,
-            sends: state?.sends ?? entry?.dispatches ?? null,
-            guardRepairs: state?.guardRepairs ?? null,
-            markerRepairs: state?.markerRepairs ?? null,
-            ackRepairs: state?.ackRepairs ?? null,
+            sends: state?.sends ?? preserved?.sends
+              ?? entry?.dispatches ?? null,
+            guardRepairs: state?.guardRepairs ?? preserved?.guardRepairs ?? null,
+            markerRepairs: state?.markerRepairs ?? preserved?.markerRepairs ?? null,
+            ackRepairs: state?.ackRepairs ?? preserved?.ackRepairs ?? null,
             answersBefore,
             answersObserved: Number.isInteger(counts.assistant)
               ? counts.assistant : entry?.answers ?? null,
@@ -4650,14 +4816,14 @@ export class BrowserRuntime {
               .filter((message) => message.role === "assistant").length,
             turnState: arenaRouting.turnState ?? "between-turns" } })
         arenaRouting = Object.freeze({ ...arenaRouting, lifecycle })
-        await this.recordArenaLifecycle(lifecycle, {
-          assistantBefore: request.messages
-            .filter((message) => message.role === "assistant").length,
-          assistantCount: request.messages
-            .filter((message) => message.role === "assistant").length })
+        await this.recordArenaLifecycle(lifecycle, null,
+          { section: arenaRouting.targetSection ?? null,
+            modelLabel: arenaRouting.modelLabel ?? null })
       } catch (error) {
         const lifecycle = error?.arenaLifecycle ?? null
-        if (lifecycle) await this.recordArenaLifecycle(lifecycle)
+        if (lifecycle) await this.recordArenaLifecycle(lifecycle, null,
+          { section: arenaRouting.targetSection ?? null,
+            modelLabel: arenaRouting.modelLabel ?? null })
         await this.recordBug({ step: "section-switch",
           section: arenaRouting.targetSection ?? null,
           modelLabel: arenaRouting.modelLabel ?? null,
@@ -6193,9 +6359,16 @@ export class BrowserRuntime {
     const internalRestart = INTERNAL_RESUME_KINDS.includes(internalPhase?.kind)
     if (internalRestart || (internalProtocolText(text)
       && (entry.awaitingToolCallId || entry.awaitingToolCallName || toolPolicy?.enabled))) {
+      const alreadyRecorded = entry.answers
+          >= reconciled.checkpoint.history.answerCount
+        && entry.answerHashes.at(-1) === digest(text)
+        && entry.answersAtDispatch
+          !== reconciled.checkpoint.history.answerCount - 1
       entry.answers = Math.max(entry.answers, reconciled.checkpoint.history.answerCount)
-      const hash = digest(text)
-      if (entry.answerHashes.at(-1) !== hash) appendAnswerHash(entry, hash)
+      // Positional suffix tail: a landed answer identical to the
+      // previous one still occupies its own slot; only an already
+      // recorded landing (restart rehydration) is not re-appended.
+      if (!alreadyRecorded) appendAnswerHash(entry, digest(text))
       entry.awaitingToolCallId = null
       entry.awaitingToolCallName = null
       entry.submitted = false
@@ -6237,9 +6410,13 @@ export class BrowserRuntime {
           && ["allow", "accept"].includes(guardDecision?.action)
         ? "BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED"
         : guardDecision?.code || "BROWSER_AGENT_GUARD_INVALID_INPUT"
+      const alreadyRecorded = entry.answers
+          >= reconciled.checkpoint.history.answerCount
+        && entry.answerHashes.at(-1) === digest(text)
+        && entry.answersAtDispatch
+          !== reconciled.checkpoint.history.answerCount - 1
       entry.answers = Math.max(entry.answers, reconciled.checkpoint.history.answerCount)
-      if (entry.answerHashes.at(-1) !== digest(text))
-        appendAnswerHash(entry, digest(text))
+      if (!alreadyRecorded) appendAnswerHash(entry, digest(text))
       entry.submitted = false
       entry.resumeDraft = false
       entry.repairExhaustedKeys = [...keys]
@@ -6427,6 +6604,7 @@ export class BrowserRuntime {
         content = `sha256:${createHash("sha256").update(content).digest("hex")}`
       const observed = observeToolResult(state, {
         content, isError: result.is_error === true || result.isError === true
+          || result.status === "error"
       })
       const decision = observed?.decision
       if (!decision || !["accept", "warn"].includes(decision.action)
@@ -6508,16 +6686,53 @@ export class BrowserRuntime {
   // redelivered. Nothing uncertain is ever resent.
   async completeToolTurn(args) {
     const { entry, toolPolicy } = args ?? {}
+    // Monitor ground truth for this host turn: repair breakdown,
+    // sends and the last internal stage, read from the live state
+    // machine or the snapshot terminal()/success preserved before
+    // clearing it. A stale snapshot from a previous turn is dropped
+    // first so it can never be attributed to this one.
+    if (entry && typeof entry === "object") entry.lastToolLoop = null
+    const loopSnapshot = () => {
+      const state = entry?.toolTurnState ?? entry?.lastToolLoop ?? null
+      if (!state) return null
+      const stage = state.pending?.kind ?? state.lastKind ?? state.stage ?? "host"
+      return {
+        stage: ["host", "marker-repair", "guard-repair", "ack-repair",
+          "chunk-part", "chunk-final", "chunk-completion"].includes(stage)
+          ? stage : "unknown",
+        sends: state.sends ?? 0,
+        markerRepairs: state.markerRepairs ?? 0,
+        guardRepairs: state.guardRepairs ?? 0,
+        ackRepairs: state.ackRepairs ?? 0
+      }
+    }
+    const loopCounts = () => {
+      const snap = loopSnapshot()
+      return snap ? { sends: snap.sends,
+        dispatchCount: snap.sends,
+        repairCount: snap.markerRepairs + snap.guardRepairs + snap.ackRepairs,
+        markerRepairs: snap.markerRepairs,
+        guardRepairs: snap.guardRepairs,
+        ackRepairs: snap.ackRepairs } : {}
+    }
+    const loopDetail = (outcome) => {
+      const snap = loopSnapshot()
+      return snap ? { toolLoop: { stage: snap.stage, outcome } } : {}
+    }
     return this.bugOperation({ operation: "tool-loop", stage: "tool-turn",
       model: this.bugModel(entry?.model),
       counts: { tools: Array.isArray(toolPolicy?.tools) ? toolPolicy.tools.length : 0 },
       retry: { dispatched: entry?.submitted === true ? true : null } },
     () => this.#completeToolTurnInner(args),
     { resultStage: (result) => result?.toolCall ? "tool-call" : "tool-final",
-      resultCounts: (result) => ({ dispatchCount: result?.dispatchCount ?? 0,
-        repairCount: (entry?.toolTurnState?.markerRepairs ?? 0)
-          + (entry?.toolTurnState?.guardRepairs ?? 0)
-          + (entry?.toolTurnState?.ackRepairs ?? 0) }) })
+      resultCounts: (result) => ({ ...loopCounts(),
+        dispatchCount: result?.dispatchCount ?? 0,
+        repairCount: entry?.lastRepairCount ?? 0 }),
+      resultDetail: () => loopDetail("succeeded"),
+      errorCounts: () => loopCounts(),
+      errorDetail: (error) => loopDetail(
+        String(error?.message || "").startsWith("BROWSER_TURN_UNCERTAIN")
+          ? "uncertain" : "failed") })
   }
   async #completeToolTurnInner({ page, pool, entry, keys, prompt, toolPolicy, sendOptions,
     checkpointContext = null, toolResultDelivery: delivery = null,
@@ -6687,6 +6902,14 @@ export class BrowserRuntime {
       }
     }
     const terminal = (code, guardDecision = null) => {
+      entry.lastRepairCount = (state?.markerRepairs ?? 0)
+        + (state?.guardRepairs ?? 0) + (state?.ackRepairs ?? 0)
+      // Preserve the loop ground truth before clearing the state
+      // machine: the monitor terminal (and bugContext) must name
+      // the repair breakdown/stage that actually happened.
+      entry.lastToolLoop = { sends: state.sends,
+        markerRepairs: state.markerRepairs, guardRepairs: state.guardRepairs,
+        ackRepairs: state.ackRepairs, stage: state.lastKind ?? "host" }
       entry.toolTurnState = null
       entry.repairExhaustedKeys = [...keys]
       entry.repairExhaustedCode = code
@@ -6773,6 +6996,7 @@ export class BrowserRuntime {
       }
       state.pending = null
       state.pendingPrompt = null
+      state.lastKind = item.kind ?? "host"
       // Internal chunk acknowledgement turns.
       if (chunk && item.part !== null && item.part < partCount) {
         let parsed = null
@@ -6806,7 +7030,7 @@ export class BrowserRuntime {
         const ackRepairItem = {
           part: item.part, final: false, kind: "ack-repair",
           prompt: "Your previous reply was not the exact acknowledgement line. " +
-            "No tool was executed. Reply with exactly this one line and nothing else:\n" +
+            "The tool result delivery is not complete yet. Reply with exactly this one line and nothing else:\n" +
             toolResultChunkAckLine(chunk.manifest, item.part)
         }
         await recordRepairBoundary("tool-result-chunk-ack-repair",
@@ -6921,6 +7145,11 @@ export class BrowserRuntime {
       const toolCall = classified.kind === "tool-call" ? classified.toolCall : null
       const assistantMessage = toolCall ? hostAssistantMessage(toolCall) : { role: "assistant", content: text }
       const sends = state.sends
+      entry.lastRepairCount = (state.markerRepairs ?? 0)
+        + (state.guardRepairs ?? 0) + (state.ackRepairs ?? 0)
+      entry.lastToolLoop = { sends,
+        markerRepairs: state.markerRepairs, guardRepairs: state.guardRepairs,
+        ackRepairs: state.ackRepairs, stage: state.lastKind ?? "host" }
       entry.toolTurnState = null
       pool.complete(entry, keys, text, assistantMessage)
       entry.awaitingToolCallName = toolCall ? toolCall.function.name : null

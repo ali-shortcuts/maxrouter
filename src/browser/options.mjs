@@ -1,3 +1,5 @@
+import { isAbsolute } from "node:path"
+
 // Shared shape validation before configuration merging and browser setup.
 // Selector-map fields (including opt-in turnMode/turn/turnAnswer/
 // turnExclude/doneScope) are validated in sites.mjs selectorMap /
@@ -93,7 +95,13 @@ export function validateOptions(options) {
   // unsupported option.
   if (options.existingBrowser !== undefined && typeof options.existingBrowser !== "boolean")
     throw new Error('INVALID_BROWSER_OPTIONS: existingBrowser must be exactly true or false (true uses a tab in your already-open Chrome/Edge with no cookie paste; false or absent keeps the isolated browser profile). The configured value is not shown')
-  if (options.executablePath !== undefined && (typeof options.executablePath !== "string" || !options.executablePath))
+  // Absolute only, at every layer: config loading trust-checks the
+  // merged value, but a direct runtime/host construction must not
+  // run a cwd-relative binary either. Control characters can never
+  // be a real path and would inject into logs/spawn errors.
+  if (options.executablePath !== undefined && (typeof options.executablePath !== "string" || !options.executablePath
+    || !isAbsolute(options.executablePath)
+    || /[\u0000-\u001f\u007f]/.test(options.executablePath)))
     throw new Error('INVALID_BROWSER_EXECUTABLE: executablePath must be a non-empty absolute path to a trusted local browser binary (it overrides channel); for a standard Microsoft Edge install remove executablePath and set "channel": "msedge" instead ("chrome" for Google Chrome). The configured value is not shown')
   for (const [key, min, max] of [["timeoutMs", 1000, 600_000], ["turnTimeoutMs", 1000, 1_800_000], ["maxConversations", 1, 16], ["conversationIdleMs", 60_000, 86_400_000], ["captchaWaitMs", 1000, 900_000]]) {
     if (options[key] !== undefined && (!Number.isInteger(options[key]) || options[key] < min || options[key] > max)) throw new Error("INVALID_BROWSER_OPTIONS")

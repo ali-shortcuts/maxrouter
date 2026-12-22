@@ -351,7 +351,10 @@ const definitions = [
       composer: "textarea", send: 'button[aria-label="Send message"]',
       newChat: 'button[aria-label="Start a new chat from the sidebar"]',
       // Reasoning uses chat-markdown too; never combine it with final answers.
-      assistant: ".chat-markdown.bg-transparent.text-foreground", busy: 'button[aria-label^="Stop"]',
+      assistant: ".chat-markdown.bg-transparent.text-foreground",
+      // Exact Stop labels only: a prefix match reads "Stopwatch"
+      // (or any Stop*) control as a live generation forever.
+      busy: 'button[aria-label="Stop"], button[aria-label="Stop generating"], button[aria-label="Stop response"], button[aria-label="Stop generation"]',
       modelTrigger: 'button[aria-haspopup="menu"]',
       modelOptions: '[role="menuitem"]', modelIdAttribute: "text"
     }
@@ -566,6 +569,59 @@ export function mergeSelectorMaps(base = {}, custom = {}) {
   }
   return Object.freeze(merged)
 }
+// Does a selector reference one exact element id, in any spelling
+// (#provider, select#provider, [id="provider"], :is(#provider),
+// CSS-escaped forms)? Exact-string equality alone let
+// "select#provider" pose as the model picker while "#provider"
+// stayed the provider scope: discovery would then read provider
+// options as models under a provider scope read from the model
+// select. Judge the id the browser would match, escapes decoded.
+function selectorReferencesId(selector, id) {
+  if (typeof selector !== "string") return false
+  const decoded = selector
+    .replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_match, hex) => {
+      const code = Number.parseInt(hex, 16)
+      return code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code) : "\uFFFD"
+    })
+    .replace(/\\(.)/g, "$1")
+  const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  return new RegExp(`#${escaped}(?![A-Za-z0-9_-])`).test(decoded)
+    || new RegExp(`\\[\\s*id\\s*=\\s*(?:"${escaped}"|'${escaped}'|${escaped})\\s*\\]`)
+      .test(decoded)
+}
+const selectorIdOf = (selector) =>
+  typeof selector === "string"
+    && /^#([A-Za-z][A-Za-z0-9_-]*)$/.test(selector.trim())
+    ? selector.trim().slice(1) : null
+// Element ids a single-compound selector targets (#userInput,
+// textarea#userInput, [id="userInput"]). A selector with a
+// combinator outside []/() scopes under an ancestor instead
+// (#chat textarea): that ancestor id is shared scope, not the
+// control identity, so it yields no target id.
+function selectorTargetIds(selector) {
+  if (typeof selector !== "string") return []
+  const decoded = selector.trim()
+    .replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_match, hex) => {
+      const code = Number.parseInt(hex, 16)
+      return code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code) : "\uFFFD"
+    })
+    .replace(/\\(.)/g, "$1")
+  let depth = 0
+  for (const char of decoded) {
+    if (char === "[" || char === "(") depth++
+    else if (char === "]" || char === ")") depth--
+    else if (depth === 0 && /[\s>+~,]/.test(char)) return []
+  }
+  const ids = new Set()
+  for (const match of decoded.matchAll(/#([A-Za-z][A-Za-z0-9_-]*)/g))
+    ids.add(match[1])
+  for (const match of decoded.matchAll(
+    /\[\s*id\s*=\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z][A-Za-z0-9_-]*))\s*\]/g))
+    ids.add(match[1] ?? match[2] ?? match[3])
+  return [...ids]
+}
 export function selectorMap(site, custom = {}) {
   // Provider-as-model gate: a provider control's options are
   // providers, never models. Local reviewed mappings stay possible,
@@ -575,9 +631,13 @@ export function selectorMap(site, custom = {}) {
   const providerSelect = custom.providerSelect ?? site.selectors.providerSelect
   if (custom.providerSelect !== undefined && !site.selectors.providerSelect)
     throw new Error("INVALID_SELECTORS: providerSelect is reviewed only where the site map declares it")
+  const providerId = selectorIdOf(site.selectors.providerSelect)
+  const modelId = selectorIdOf(site.selectors.modelSelect)
   if (providerSelect && (custom.modelSelect === providerSelect
       || custom.providerSelect !== undefined
-        && custom.providerSelect === (custom.modelSelect ?? site.selectors.modelSelect)))
+        && custom.providerSelect === (custom.modelSelect ?? site.selectors.modelSelect)
+      || providerId && selectorReferencesId(custom.modelSelect, providerId)
+      || modelId && selectorReferencesId(custom.providerSelect, modelId)))
     throw new Error("INVALID_SELECTORS: the provider control can never be the model picker; provider options are not models")
   const merged = mergeSelectorMaps(site.selectors, custom)
   const picker = PICKER_KEYS.filter((key) => merged[key])
@@ -741,7 +801,7 @@ export function classifyArenaPickerLabel(label) {
       || /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(label)
       || isPlaceholderModelLabel(label))
     throw new Error("INVALID_ARENA_PICKER_LABEL: a non-empty visible picker label is required; placeholder trigger text (for example a bare Model button) is not a model label")
-  const trimmed = label.replace(/[\u200b-\u200f\u2060\ufeff]/g, "")
+  const trimmed = label.replace(/[\u00ad\u061c\u200b-\u200f\u2060\ufeff]/g, "")
     .replace(/\s+/g, " ").trim()
   const router = classifyModelLabel({ site: "arena", name: trimmed }).kind === "router"
   return Object.freeze({
@@ -1348,13 +1408,39 @@ export function evaluateCandidateMapping(siteId, submission = {}) {
       && value !== null && value !== undefined))
   for (const key of CANDIDATE_REQUIRED_SELECTORS[siteId])
     if (!provided[key]) missing.push(`selector:${key}`)
+  // One element cannot be two controls: the identical selector
+  // string in two distinct slots (composer = send, turn =
+  // turnAnswer, assistant = composer, trigger = options) is
+  // ambiguity wearing a complete bundle, never ready for review.
+  {
+    const seenSelectors = new Map(), seenTargetIds = new Map()
+    for (const [key, value] of Object.entries(provided)) {
+      if (["modelIdAttribute", "turnMode", "pickerSearchFact"].includes(key)
+        || typeof value !== "string") continue
+      const normalized = value.trim().replace(/\s+/g, " ")
+      if (seenSelectors.has(normalized))
+        rejected.push(`selector-duplicate:${seenSelectors.get(normalized)}:${key} (one element cannot be two controls)`)
+      else seenSelectors.set(normalized, key)
+      // Alias spellings of one target element (#userInput vs
+      // textarea#userInput) are the same duplicate control.
+      for (const id of selectorTargetIds(value)) {
+        if (seenTargetIds.has(id) && seenTargetIds.get(id) !== key)
+          rejected.push(`selector-duplicate:${seenTargetIds.get(id)}:${key} (one element cannot be two controls)`)
+        else seenTargetIds.set(id, key)
+      }
+    }
+  }
   if (siteId === "g4f") {
     if (provided.turnMode !== "turn-pair")
       missing.push("selector:turnMode:turn-pair (assistant-only extraction cannot refuse the two-assistant provider fallback)")
     if (provided.modelSelect && provided.providerSelect
         && provided.modelSelect === provided.providerSelect)
       rejected.push("provider-as-model: the provider control can never be the model picker")
-    if (provided.modelSelect === "#provider" || provided.providerSelect === "#model")
+    // Alias spellings of the reviewed ids are the same controls:
+    // select#provider / [id="provider"] as the model picker (or
+    // select#model as the provider scope) is provider-as-model.
+    if (selectorReferencesId(provided.modelSelect, "provider")
+        || selectorReferencesId(provided.providerSelect, "model"))
       rejected.push("provider-as-model: model/provider controls are swapped")
   }
   if (siteId === "askai" || siteId === "infinall") {
@@ -1395,8 +1481,10 @@ export function evaluateCandidateMapping(siteId, submission = {}) {
         rejected.push("locator-spec:unknown or malformed entry"); continue
       }
       const { slot, role, scope, uniqueness } = entry
-      const name = boundedText(entry.label) ? entry.label.trim()
-        : boundedText(entry.text) ? entry.text.trim() : null
+      const name = boundedText(entry.label)
+        ? entry.label.trim().replace(/\s+/g, " ")
+        : boundedText(entry.text)
+          ? entry.text.trim().replace(/\s+/g, " ") : null
       if (!allowedSlots.includes(slot) && slot !== "modelOptions") {
         rejected.push(`locator-spec:unknown slot ${String(slot)}`); continue
       }
@@ -1411,7 +1499,12 @@ export function evaluateCandidateMapping(siteId, submission = {}) {
       if (!expected.includes(uniqueness))
         rejected.push(`locator-spec:${slot}:uniqueness-must-be-${expected.join("-or-")}`)
       if (name && boundedText(scope)) {
-        const identity = `${scope.trim().toLowerCase()}|${role}|${name.toLowerCase()}`
+        // Whitespace spelling is not identity: "Send  message" in
+        // "composer  form" is the same control as "Send message"
+        // in "composer form", never a second distinct locator.
+        const normalize = (text) =>
+          text.trim().replace(/\s+/g, " ").toLowerCase()
+        const identity = `${normalize(scope)}|${role}|${normalize(name)}`
         if (seenIdentities.has(identity) && seenIdentities.get(identity) !== slot)
           rejected.push(`locator-spec:${slot}:duplicate role/label identity in scope`)
         seenIdentities.set(identity, slot)
@@ -1445,6 +1538,17 @@ export function evaluateCandidateMapping(siteId, submission = {}) {
       missing.push("catalogue:selectable-models (zero enabled values fail closed; provider choices are not models)")
     if (count("entries") && count("selectable") && catalogue.selectable > catalogue.entries)
       rejected.push("catalogue:selectable-exceeds-entries")
+    // Exact duplicates are rows inside entries, and selectable rows
+    // are what remains after dedupe: either count beyond the entry
+    // total is an internally inconsistent catalogue claim, never a
+    // ready bundle (a miscounted duplicate scope hides identity).
+    if (count("entries") && count("duplicateExact")
+        && catalogue.duplicateExact > catalogue.entries)
+      rejected.push("catalogue:duplicate-exact-exceeds-entries")
+    else if (count("entries") && count("selectable")
+        && count("duplicateExact")
+        && catalogue.selectable + catalogue.duplicateExact > catalogue.entries)
+      rejected.push("catalogue:selectable-plus-duplicate-exact-exceeds-entries")
     if (catalogue.duplicateHandling !== "dedupe-exact-fail-conflicting")
       missing.push("catalogue:duplicateHandling:dedupe-exact-fail-conflicting")
     if (count("duplicateConflicting") && catalogue.duplicateConflicting > 0)
@@ -1478,6 +1582,13 @@ export function evaluateCandidateMapping(siteId, submission = {}) {
       if (!["human-cleared", "absent-proven"].includes(challenge.state))
         missing.push(`challenge:${kind}:${challenge.state === "timeout"
           ? "timeout-is-terminal-never-resent" : "present-stop-report"}`)
+      // Gate/challenge coherence: the entry-gate state and the
+      // challenge outcome describe the same gate in one bundle.
+      // "human-cleared" in one and "absent-proven" in the other
+      // cannot both be ground truth, so the bundle is not ready.
+      else if (["human-cleared", "absent-proven"].includes(gates[kind])
+          && gates[kind] !== challenge.state)
+        rejected.push(`gate-challenge-mismatch:${kind} gate is ${gates[kind]} but challenge outcome is ${challenge.state}`)
       if (!["none", "human-wait"].includes(challenge.driverAction))
         rejected.push("challenge:driver must never solve, bypass or click through a challenge/dialog")
       if (challenge.dispatchedTurnResent !== false)
@@ -1489,6 +1600,11 @@ export function evaluateCandidateMapping(siteId, submission = {}) {
 // Pure pre-dispatch driver gate for a candidate observation. It can
 // never authorize dispatch (the candidate is not a production map);
 // it names exactly why the driver must stop/report instead.
+// "await-reviewed-production-map" is earned only by a fully proven
+// observation: every required field present, exactly typed and
+// clear. An empty/partial/malformed observation is unproven, never
+// silently ok (a fractional duplicate count, a padded provider
+// value or a "yes" picker flag previously read as no problem).
 export function evaluateCandidateDriverState(siteId, observation = {}) {
   if (!CANDIDATE_MAPS[siteId]) throw new Error(
     "CANDIDATE_SITE_NOT_SUPPORTED: candidate gates exist only for g4f, askai, t3-chat and infinall")
@@ -1498,35 +1614,96 @@ export function evaluateCandidateDriverState(siteId, observation = {}) {
     const allowed = ["dialogPresent", "challengeState", "gatePresent",
       "composerCount", "sendCount", "newChatCount", "catalogueSelectable",
       "duplicateConflicting", "providerValue", "modelSource",
-      "pickerGroupsComplete", "dispatchedTurnState"]
+      "pickerGroupsComplete", "dispatchedTurnState", "rateLimitState"]
     for (const key of Object.keys(observation))
       if (!allowed.includes(key)) reasons.push(`unknown-observation-field:${key}`)
-    if (observation.dialogPresent === true) reasons.push("dialog-present:human-gate-stop-report")
-    if (observation.gatePresent === true) reasons.push("entry-gate-present:owner-decision-required")
+    // Dialog (G4F AI/language/consent gate): proven absent only by
+    // an exact false on G4F; present anywhere is a human stop.
+    if (observation.dialogPresent === true)
+      reasons.push("dialog-present:human-gate-stop-report")
+    else if (siteId === "g4f" && observation.dialogPresent !== false)
+      reasons.push("dialog-state-unproven:human-gate-stop-report")
+    else if (observation.dialogPresent !== undefined
+        && typeof observation.dialogPresent !== "boolean")
+      reasons.push("dialog-state-unproven:human-gate-stop-report")
+    // Entry gates (AskAI trial / Infinall Terms+Cloudflare): proven
+    // absent only by an exact false there; present is owner-decision.
+    if (observation.gatePresent === true)
+      reasons.push("entry-gate-present:owner-decision-required")
+    else if ((siteId === "askai" || siteId === "infinall")
+        && observation.gatePresent !== false)
+      reasons.push("entry-gate-state-unproven:owner-decision-required")
+    else if (observation.gatePresent !== undefined
+        && typeof observation.gatePresent !== "boolean")
+      reasons.push("entry-gate-state-unproven:owner-decision-required")
+    // Challenge (T3 invisible hCaptcha): only human-cleared or
+    // absent-proven clears it; present/timeout/unknown and every
+    // malformed/absent state on T3 stop, never solved or resent.
     if (["present", "timeout", "unknown"].includes(observation.challengeState))
       reasons.push(`challenge-${observation.challengeState}:stop-report-never-resend`)
+    else if (siteId === "t3-chat"
+        && !["human-cleared", "absent-proven"].includes(observation.challengeState))
+      reasons.push("challenge-state-unproven:stop-report-never-resend")
+    else if (observation.challengeState !== undefined
+        && !["human-cleared", "absent-proven"].includes(observation.challengeState))
+      reasons.push("challenge-state-unproven:stop-report-never-resend")
+    // Rate limit (T3 HTTP 429): its own named wait stop. Never
+    // retry, rotate session/profile/account or re-paste cookies.
+    if (observation.rateLimitState === "present")
+      reasons.push("rate-limited:wait-never-retry-or-rotate")
+    else if (siteId === "t3-chat"
+        && observation.rateLimitState !== "absent-proven")
+      reasons.push("rate-limit-state-unproven:wait-never-retry-or-rotate")
+    else if (observation.rateLimitState !== undefined
+        && observation.rateLimitState !== "absent-proven")
+      reasons.push("rate-limit-state-unproven:wait-never-retry-or-rotate")
     for (const [key, label] of [["composerCount", "composer"],
       ["sendCount", "send"], ["newChatCount", "new-chat"]]) {
-      if (observation[key] !== undefined && observation[key] !== 1)
-        reasons.push(`${label}-count-${observation[key] === 0 ? "missing" : "ambiguous"}:fail-closed`)
+      const count = observation[key]
+      if (!Number.isInteger(count) || count < 0)
+        reasons.push(`${label}-count-unproven:fail-closed`)
+      else if (count !== 1)
+        reasons.push(`${label}-count-${count === 0 ? "missing" : "ambiguous"}:fail-closed`)
     }
-    if (observation.catalogueSelectable !== undefined
-        && !(Number.isInteger(observation.catalogueSelectable)
-          && observation.catalogueSelectable > 0))
+    if (!(Number.isInteger(observation.catalogueSelectable)
+        && observation.catalogueSelectable > 0))
       reasons.push("catalogue-empty-or-unproven:provider-choices-are-not-models")
-    if (Number.isInteger(observation.duplicateConflicting)
-        && observation.duplicateConflicting > 0)
+    if (!Number.isInteger(observation.duplicateConflicting)
+        || observation.duplicateConflicting < 0)
+      reasons.push("duplicate-conflicting-unproven:fail-ambiguous")
+    else if (observation.duplicateConflicting > 0)
       reasons.push("duplicate-conflicting-identities:fail-ambiguous")
-    if (siteId === "g4f" && observation.providerValue !== undefined
-        && !boundedText(observation.providerValue, 64))
-      reasons.push("provider-scope-unproven:re-read-selected-provider")
+    // Provider scope exists only on G4F, as one exact re-read value:
+    // padded/empty/malformed text is not the selected provider.
+    if (siteId === "g4f") {
+      const provider = observation.providerValue
+      if (!boundedText(provider, 64) || provider !== provider.trim())
+        reasons.push("provider-scope-unproven:re-read-selected-provider")
+    } else if (observation.providerValue !== undefined)
+      reasons.push("provider-scope-unexpected:provider-dimension-is-g4f-only")
     if (observation.modelSource === "provider")
       reasons.push("provider-as-model:provider-options-are-never-models")
-    if (siteId === "t3-chat" && observation.pickerGroupsComplete === false)
-      reasons.push("grouped-picker-incomplete:show-more-unexpanded")
+    else if (observation.modelSource !== "model")
+      reasons.push("model-source-unproven:provider-options-are-never-models")
+    // Grouped picker completeness (T3 groups + Show more; G4F
+    // favorites group): exact true only, false is incomplete.
+    if (observation.pickerGroupsComplete === false)
+      reasons.push(siteId === "t3-chat"
+        ? "grouped-picker-incomplete:show-more-unexpanded"
+        : "catalogue-groups-incomplete:fail-incomplete")
+    else if (siteId === "t3-chat"
+        && observation.pickerGroupsComplete !== true)
+      reasons.push("grouped-picker-unproven:show-more-unexpanded")
+    else if (observation.pickerGroupsComplete !== undefined
+        && typeof observation.pickerGroupsComplete !== "boolean")
+      reasons.push("grouped-picker-unproven:show-more-unexpanded")
     if (["uncertain", "challenge-refused", "site-refused"]
         .includes(observation.dispatchedTurnState))
       reasons.push("dispatched-turn-terminal:never-resent-or-retried")
+    else if (observation.dispatchedTurnState !== undefined
+        && !["none", "not-dispatched", "completed"]
+          .includes(observation.dispatchedTurnState))
+      reasons.push("dispatched-turn-state-unproven:never-resent-or-retried")
   }
   return Object.freeze({
     site: siteId, canDispatch: false, dispatch: "fail-closed",
@@ -1847,13 +2024,22 @@ export function mappingReport(site, selectors) {
   const driverReady = site.driver === "deepseek-structural"
     && Object.keys(selectors).length === 0
   if (driverReady) missing = []
-  const pickerReady = driverReady || Boolean(selectors.modelSelect
-    || selectors.modelTrigger && selectors.modelOptions && selectors.modelIdAttribute)
+  // A custom CSS map never enables DeepSeek: siteChatMapped counts
+  // only the untouched empty map, generic CSS dispatch never
+  // fires, and runtime discovery refuses. Reporting chatReady
+  // from a complete custom map contradicted that ground truth.
+  const structuralOnly = site.driver === "deepseek-structural"
+  if (structuralOnly && !driverReady && !missing.length)
+    missing = ["deepseek-structural-driver"]
+  const pickerReady = driverReady || (!structuralOnly
+    && Boolean(selectors.modelSelect
+      || selectors.modelTrigger && selectors.modelOptions && selectors.modelIdAttribute))
   const guestChat = surface?.auth.guestChat ?? "unknown"
   return {
     site: site.id,
     turnMode: turnModeOf(selectors),
-    chatReady: driverReady || missing.length === 0,
+    chatReady: driverReady
+      || (!structuralOnly && missing.length === 0),
     missing,
     pickerReady,
     driver: driverReady ? site.driver : null,

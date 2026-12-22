@@ -105,6 +105,12 @@ const mappingMarkerPath = (siteId, root) => {
 }
 export async function readPreservedMappingProfile(siteId, { root = profileRoot() } = {}) {
   const marker = mappingMarkerPath(siteId, root)
+  // Verify the directory chain before reading through it: a
+  // symlinked site directory must not redirect the marker read.
+  try {
+    await privateDirectory(resolve(root), { create: false })
+    await privateDirectory(dirname(marker), { create: false })
+  } catch { return null }
   let text
   try {
     const stat = await lstat(marker)
@@ -151,6 +157,18 @@ export async function rememberPreservedMappingProfile(siteId, id, { root = profi
 }
 export async function forgetPreservedMappingProfile(siteId, { root = profileRoot(), deleteProfile = false } = {}) {
   const id = await readPreservedMappingProfile(siteId, { root })
+  // Never unlink through an unverified directory: a symlinked site
+  // directory would redirect the delete onto another location's
+  // mapping-profile.json. A missing root/site directory means there
+  // is no marker to forget.
+  try {
+    await privateDirectory(resolve(root), { create: false })
+    await privateDirectory(dirname(mappingMarkerPath(siteId, root)),
+      { create: false })
+  } catch (error) {
+    if (error?.code === "ENOENT") return id
+    throw error
+  }
   try { await unlink(mappingMarkerPath(siteId, root)) }
   catch (error) { if (error?.code !== "ENOENT") throw error }
   if (deleteProfile && id) {
