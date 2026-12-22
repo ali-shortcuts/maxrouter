@@ -384,14 +384,15 @@ test("warm probe tabs are capped at 4; excess finished tabs close", async () => 
   expect(pool.warmPages.size).toBe(0)
 })
 
-test("pool guard sets FIFO-evict at 1024 instead of growing for the runtime lifetime", async () => {
+test("uncertain guard saturates at 1024 without evicting; waiter queue stays bounded", async () => {
   const pool = new ConversationPool({ maximum: 8 })
   const keysFor = (i) => [digest(`uncertain-${i}`)]
   for (let i = 0; i < 1_100; i++) pool.markUncertain(keysFor(i), { model: "m" })
   expect(pool.uncertain.size).toBe(1024)
-  // Oldest evicted, most recent still enforced.
-  expect(pool.uncertainRecord(keysFor(0), "", "m")).toBeNull()
-  expect(pool.uncertainRecord(keysFor(1_099), "", "m")).not.toBeNull()
+  expect(pool.uncertainSaturated).toBe(true)
+  // Oldest retained; overflow turns are untracked and the pool fails closed.
+  expect(pool.uncertainRecord(keysFor(0), "", "m")).not.toBeNull()
+  expect(pool.uncertainRecord(keysFor(1_099), "", "m")).toBeNull()
   // Waiter queue bound: queueMaximum caps entry+tab waiters together.
   const small = new ConversationPool({ maximum: 1, queueMaximum: 2 })
   const held = await small.claim(claimIdentity("held"))

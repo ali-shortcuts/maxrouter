@@ -179,7 +179,7 @@ const GUIDANCE = {
   BROWSER_HOST_TURN_TIMEOUT: "The host turn exceeded its total active budget (queue, preparation, repair/chunk sends and generation share one deadline, plus one shared human-challenge pause). If it had already been dispatched it is uncertain and will not be resent; inspect the website tab and send the same turn again to reconcile from evidence. Raise turnTimeoutMs in browser.json if this site legitimately needs longer.",
   BROWSER_QUEUE_TIMEOUT: "The turn waited in a local queue past its time cap and was removed; nothing was dispatched and it will not start later. Send again when the running turn finishes.",
   BROWSER_AMBIGUOUS_RESPONSE: "More than one answer was visible; inspect the website tab. Nothing was guessed.",
-  BROWSER_SESSION_CAPACITY: "Restart the host/plugin to reset the local conversation-scope limit.",
+  BROWSER_SESSION_CAPACITY: "A bounded local safety guard is full. Existing exact cached answers remain readable, but no new website message will be sent until the host/plugin restarts; unresolved turns are never evicted to make room.",
   BROWSER_COMPOSER_MISMATCH: "The website composer altered the prompt; nothing was sent. Shorten the prompt and retry.",
   BROWSER_TRANSCRIPT_TOO_LARGE: "Shorten the conversation history and retry.",
   BROWSER_TEXT_ONLY: "This browser bridge accepts text only; images and attachments remain unsupported.",
@@ -1404,7 +1404,7 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
                   && error.snifferDetail.length <= 160
                   ? error.snifferDetail : null
                 const stateDetail = typeof error?.stateDetail === "string"
-                  && /^state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+$/.test(error.stateDetail)
+                  && /^state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,guardSaturated[01],pages\d+$/.test(error.stateDetail)
                   ? error.stateDetail : null
                 const boundDetail = typeof error?.boundDetail === "string"
                   && /^[a-z-]+(?::[A-Za-z0-9_.-]+)?(?:>\d+)?$/.test(error.boundDetail)
@@ -1456,7 +1456,7 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
                   // Paused/conflict/switch/checkpoint states are 409:
                   // the request conflicts with durable task state and
                   // resumes after the owner action, not a server fault.
-                  status: code === "BROWSER_LOGIN_REQUIRED" || code === "BROWSER_SESSION_EXPIRED" ? 502 : code === "BROWSER_CANCELLED" ? 499 : code === "INVALID_MESSAGES" || code === "BROWSER_TEXT_ONLY" || code.startsWith("BROWSER_TOOL_") || code.startsWith("MODEL_TEST_CLAIM") || code === "BROWSER_UNSUPPORTED_PARAMETER" || code === "BROWSER_INVALID_CONVERSATION" || code === "BROWSER_BOUNDS_EXCEEDED" || code.startsWith("BROWSER_COMPACTION_") || code.startsWith("BROWSER_AGENT_") || code === "BROWSER_ACCOUNT_IDENTITY_REQUIRED" || code === "BROWSER_ACCOUNT_INVALID" ? 400 : code.startsWith("BROWSER_CONVERSATION_") || code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_CONTROL_OBSTRUCTED" || code.startsWith("BROWSER_STALL_") || code.startsWith("BROWSER_SWITCH_") || code === "BROWSER_HANDOFF_INVALID" || code.startsWith("BROWSER_CHECKPOINT_") || code === "BROWSER_PREFLIGHT_MODEL_MISMATCH" || code === "BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY" || code === "BROWSER_DISCOVERY_WOULD_DISTURB" || code.startsWith("BROWSER_ACCOUNT_") || code === "ARENA_TERMS_HUMAN_CHOICE_REQUIRED" || code === "BROWSER_ARENA_TERMS_REQUIRED" ? 409 : 502
+                  status: code === "BROWSER_LOGIN_REQUIRED" || code === "BROWSER_SESSION_EXPIRED" ? 502 : code === "BROWSER_CANCELLED" ? 499 : code === "INVALID_MESSAGES" || code === "BROWSER_TEXT_ONLY" || code.startsWith("BROWSER_TOOL_") || code.startsWith("MODEL_TEST_CLAIM") || code === "BROWSER_UNSUPPORTED_PARAMETER" || code === "BROWSER_INVALID_CONVERSATION" || code === "BROWSER_BOUNDS_EXCEEDED" || code.startsWith("BROWSER_COMPACTION_") || code.startsWith("BROWSER_AGENT_") || code === "BROWSER_ACCOUNT_IDENTITY_REQUIRED" || code === "BROWSER_ACCOUNT_INVALID" ? 400 : code.startsWith("BROWSER_CONVERSATION_") || code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_SESSION_CAPACITY" || code === "BROWSER_CONTROL_OBSTRUCTED" || code.startsWith("BROWSER_STALL_") || code.startsWith("BROWSER_SWITCH_") || code === "BROWSER_HANDOFF_INVALID" || code.startsWith("BROWSER_CHECKPOINT_") || code === "BROWSER_PREFLIGHT_MODEL_MISMATCH" || code === "BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY" || code === "BROWSER_DISCOVERY_WOULD_DISTURB" || code.startsWith("BROWSER_ACCOUNT_") || code === "ARENA_TERMS_HUMAN_CHOICE_REQUIRED" || code === "BROWSER_ARENA_TERMS_REQUIRED" ? 409 : 502
                 })
               }
             }

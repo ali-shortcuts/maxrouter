@@ -80,10 +80,10 @@ export function messageKeys(messages) {
 const managedId = (key) => /^conv-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(key)
 const requestFingerprint = (keys, agent = "") => digest(JSON.stringify([agent, keys]))
 const same = (a, b) => a.length === b.length && a.every((value, i) => value === b[i])
-// Guard sets must stay bounded for the runtime's lifetime: a long-lived
-// host pressing Test repeatedly creates/retires entries forever, and an
-// unbounded closed/uncertain set is a slow memory leak. FIFO-evict the
-// oldest beyond the bound; the most recent guards always stay enforced.
+// Closed-request history is a best-effort replay guard and may use
+// bounded FIFO eviction. Uncertain turns are different: evicting one can
+// silently permit a message that may already have reached the website to
+// be sent again. Keep their records and fail closed at capacity instead.
 const MAX_GUARDS = 1024
 // Live answer-hash tail bound (G1): a conversation retains only the
 // most recent answer hashes, exactly the tail a durable checkpoint
@@ -144,6 +144,12 @@ export class ConversationPool {
     // Reconciliation never replays a turn that may have dispatched
     // without evidence; see BrowserRuntime.reconcileUncertain.
     this.uncertain = new Map()
+    // Once all detailed reconciliation slots are occupied, keep every
+    // existing fingerprint and refuse any new website dispatch. This
+    // latch is intentionally irreversible for this pool lifetime: an
+    // overflow turn has no detailed record, so reopening dispatch after
+    // other records clear could replay that untracked turn.
+    this.uncertainSaturated = false
     this.closedRequests = new Set()
     // Warm probe tabs: completed/discarded parallel-probe pages kept in
     // the isolated window for reuse across model-test rounds, instead
@@ -177,7 +183,8 @@ export class ConversationPool {
       entryWaiters: entries.reduce((total, entry) => total + (entry.claimWaiters?.length || 0), 0),
       tabWaiters: this.tabWaiters.length,
       warmPages: this.warmPages.size,
-      uncertain: this.uncertain.size
+      uncertain: this.uncertain.size,
+      guardSaturated: this.uncertainSaturated ? 1 : 0
     }
   }
   releaseWarm(page) {
@@ -230,13 +237,22 @@ export class ConversationPool {
     return [...this.entries.values()].some((entry) => entry.page === page && entry.busy)
   }
   pageHasUncertain(page) {
+    if ([...this.entries.values()].some((entry) => entry.page === page && entry.uncertainSaturated)) return true
     return [...this.uncertain.values()].some((record) => {
       const entry = record.entryId ? this.entries.get(record.entryId) : null
       return entry?.page === page
     })
   }
   isUncertainEntry(entry) {
-    return [...this.uncertain.values()].some((record) => record.entryId === entry.id)
+    return entry?.uncertainSaturated === true
+      || [...this.uncertain.values()].some((record) => record.entryId === entry.id)
+  }
+  // Saturated guard: exact completed caches stay readable (they dispatch
+  // nothing), but every new send, continuation or fresh reservation is
+  // refused until the host/plugin restarts with a fresh pool.
+  assertGuardNotSaturated() {
+    if (this.uncertainSaturated)
+      throw new Error("BROWSER_SESSION_CAPACITY: uncertain-turn safety guard is full; no new website messages can be sent until the host restarts")
   }
   isWarm(page) { return this.warmPages.has(page) }
   // A warm tab reused by a newer probe may still be referenced by a
@@ -337,6 +353,7 @@ export class ConversationPool {
         // only for a completed idle entry.
         if (this.isLiveEntry(entry)) throw new Error("BROWSER_CONVERSATION_CONFLICT: conversation identity is already in use by a live conversation")
         if (uncertainBlocks) throw new Error("BROWSER_TURN_UNCERTAIN")
+        this.assertGuardNotSaturated()
         return { stale: entry }
       }
     } else {
@@ -355,6 +372,7 @@ export class ConversationPool {
       // mark blocks (see uncertainBlocks). Independent agent
       // namespaces do not inherit this guard.
       if (uncertainBlocks) throw new Error("BROWSER_TURN_UNCERTAIN")
+      this.assertGuardNotSaturated()
       return null
     }
     if (entry.reservation) throw new Error("BROWSER_CONVERSATION_BUSY")
@@ -379,9 +397,11 @@ export class ConversationPool {
     if (hasMessageHistory && tail[0]?.role === "tool") {
       if (!entry.awaitingToolCallId || tail[0].tool_call_id !== entry.awaitingToolCallId)
         throw new Error("BROWSER_TOOL_RESULT_INVALID")
+      this.assertGuardNotSaturated()
       return { entry, cached: false, toolResults: tail }
     }
     if (entry.awaitingToolCallId) throw new Error("BROWSER_TOOL_RESULT_INVALID")
+    this.assertGuardNotSaturated()
     return { entry, cached: false, toolResults: [] }
   }
   _abortError(signal, stage) {
@@ -564,6 +584,7 @@ export class ConversationPool {
       if (target.model !== model) throw new Error("BROWSER_CONVERSATION_CONFLICT")
       if (target.request.length && same(keys, target.request))
         return { handle: this._claimHandle("cached", target) }
+      this.assertGuardNotSaturated()
       if (this._isContinuation(target, keys, messages)) return { waitEntry: target }
       // Duplicate of, or a follow-up extending, the in-flight turn
       // queues behind it and re-validates exact history on wake
@@ -706,6 +727,7 @@ export class ConversationPool {
   }
   async create(page, identity, { ownPage, reservation = null } = {}) {
     const { key = null, agent = "", model, keys = [] } = identity
+    this.assertGuardNotSaturated()
     if (reservation) {
       const entry = reservation.entry ?? reservation
       return this._attachReservation(entry, page, { ownPage: ownPage ?? true })
@@ -756,10 +778,19 @@ export class ConversationPool {
   }
   markUncertain(keys, { agent = "", entry = null, model = null } = {}) {
     const key = this.uncertainKey(keys, agent, model)
+    if (!this.uncertain.has(key) && this.uncertain.size >= MAX_GUARDS) {
+      // Do not evict a previous replay guard to make room. The overflow
+      // request cannot be safely reconciled by fingerprint, so quarantine
+      // its originating entry and latch this pool closed to new dispatches.
+      this.uncertainSaturated = true
+      if (entry) entry.uncertainSaturated = true
+      return null
+    }
     this.uncertain.delete(key)
-    this.uncertain.set(key, { keys: [...keys], agent, model, entryId: entry?.id ?? null,
-      fingerprint: requestFingerprint(keys, agent) })
-    while (this.uncertain.size > MAX_GUARDS) this.uncertain.delete(this.uncertain.keys().next().value)
+    const record = { keys: [...keys], agent, model, entryId: entry?.id ?? null,
+      fingerprint: requestFingerprint(keys, agent) }
+    this.uncertain.set(key, record)
+    return record
   }
   // The still-generating entry for an identical keyless probe, if any:
   // a host timeout leaves the background turn observing, and the next

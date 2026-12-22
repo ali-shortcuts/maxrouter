@@ -13,6 +13,12 @@ All notable changes to this project are documented here, following
   ID, browser choice, site ID, account binding). Raw browser/site
   error detail stays code-only; no token, cookie or credential is
   shown.
+- Harden uncertain-turn replay protection: retain all 1024 detailed
+  fingerprints without FIFO eviction, quarantine overflow evidence, and
+  fail closed before further website dispatches when the guard reaches
+  capacity. Exact completed caches remain readable; the saturated pool
+  requires a host/plugin restart. Add regression tests and a sanitized
+  saturation diagnostic.
 
 ## [0.4] - 2026-12-21
 
