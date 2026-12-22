@@ -26,43 +26,46 @@ import { navigateSite, navigationFailureCode, recordedNavigationFailure } from "
 // not visible, two rows seen so chunked rows travel together).
 // Every other primary name is unknown until owner evidence (cookie
 // NAMES only, never values) or a reviewed capture establishes it.
+// guestChatMapped means a reviewed guest-chat map exists (Duck.ai,
+// Gemma only); it is NOT sites.mjs `anonymous` (a reachable landing
+// page, true also for fail-closed G4F/AskAI/T3).
 export const SITE_COOKIE_MAP = Object.freeze({
   duckai: Object.freeze({ host: "duck.ai", parentDomain: null,
     primaryCookieName: null, primaryCookieNamePrefix: null,
     supportingCookieNames: Object.freeze([]),
-    driver: "reviewed-map", guest: true }),
+    driver: "reviewed-map", guestChatMapped: true }),
   g4f: Object.freeze({ host: "g4f.dev", parentDomain: null,
     primaryCookieName: null, primaryCookieNamePrefix: null,
     supportingCookieNames: Object.freeze([]),
-    driver: "fail-closed", guest: false }),
+    driver: "fail-closed", guestChatMapped: false }),
   askai: Object.freeze({ host: "askai.free", parentDomain: null,
     primaryCookieName: null, primaryCookieNamePrefix: null,
     supportingCookieNames: Object.freeze([]),
-    driver: "fail-closed", guest: false }),
+    driver: "fail-closed", guestChatMapped: false }),
   "t3-chat": Object.freeze({ host: "t3.chat", parentDomain: null,
     primaryCookieName: null, primaryCookieNamePrefix: null,
     supportingCookieNames: Object.freeze([]),
-    driver: "fail-closed", guest: false }),
+    driver: "fail-closed", guestChatMapped: false }),
   gemma: Object.freeze({ host: "gemmaai.online", parentDomain: null,
     primaryCookieName: null, primaryCookieNamePrefix: null,
     supportingCookieNames: Object.freeze([]),
-    driver: "reviewed-map", guest: true }),
+    driver: "reviewed-map", guestChatMapped: true }),
   infinall: Object.freeze({ host: "app.infinall.ai",
     parentDomain: "infinall.ai",
     primaryCookieName: "refresh_token", primaryCookieNamePrefix: null,
     supportingCookieNames: Object.freeze([]),
-    driver: "fail-closed", guest: false }),
+    driver: "fail-closed", guestChatMapped: false }),
   arena: Object.freeze({ host: "arena.ai", parentDomain: null,
     primaryCookieName: null,
     primaryCookieNamePrefix: "arena-auth-prod",
     supportingCookieNames: Object.freeze([
       "arena_acq_source", "arena_device_id", "arena_visit_id"]),
-    driver: "candidate-structural", guest: false }),
+    driver: "candidate-structural", guestChatMapped: false }),
   deepseek: Object.freeze({ host: "chat.deepseek.com",
     parentDomain: "deepseek.com",
     primaryCookieName: null, primaryCookieNamePrefix: null,
     supportingCookieNames: Object.freeze([]),
-    driver: "structural-toggle", guest: false })
+    driver: "structural-toggle", guestChatMapped: false })
 })
 export const siteCookieMap = (site) =>
   SITE_COOKIE_MAP[site?.id] ?? null
@@ -176,20 +179,32 @@ function stripPasteWrapper(text) {
     }
     if (quote) throw cookieError("COOKIE_IMPORT_INVALID", "unmatched-quote")
     if (token) tokens.push(token)
-    let cookieArg = null
+    // Repeated -b/--cookie/Cookie: arguments all belong to the
+    // paste (curl sends them together); taking only the first
+    // silently dropped session rows. A -b @file argument names a
+    // cookie file on disk, never cookie text: refuse precisely
+    // instead of importing the filename as a bare value.
+    const cookieArgs = []
     for (let i = 1; i < tokens.length; i++) {
+      let arg = null
       if (tokens[i] === "-b" || tokens[i] === "--cookie")
-        cookieArg = tokens[i + 1] ?? null
+        arg = tokens[i + 1] ?? null
       else if (tokens[i].startsWith("--cookie="))
-        cookieArg = tokens[i].slice("--cookie=".length)
+        arg = tokens[i].slice("--cookie=".length)
+      else if (/^-b\S/.test(tokens[i])) arg = tokens[i].slice(2)
       else if (tokens[i] === "-H" || tokens[i] === "--header") {
         const header = /^cookie\s*:\s*(.*)$/i.exec(tokens[i + 1] ?? "")
-        if (header) cookieArg = header[1]
+        if (header) arg = header[1]
       }
-      if (cookieArg !== null) break
+      if (arg !== null) {
+        if (arg.startsWith("@"))
+          throw cookieError("COOKIE_IMPORT_INVALID", "curl-cookie-file")
+        if (arg.trim()) cookieArgs.push(arg.trim())
+      }
     }
-    if (!cookieArg) throw cookieError("COOKIE_IMPORT_INVALID", "malformed-segment")
-    out = cookieArg.trim()
+    if (!cookieArgs.length)
+      throw cookieError("COOKIE_IMPORT_INVALID", "curl-no-cookie")
+    out = cookieArgs.join("; ")
   }
   const attached = out.match(/^(?:--cookie=|-b(?=\S)|--cookie\s+|-b\s+)([\s\S]+)$/)
   if (attached) out = attached[1].trim()
@@ -207,27 +222,57 @@ const unquoteValue = (value) =>
 
 // DevTools Application > Cookies copy: tab-separated rows of
 // name, value, domain, path, expires, size, HttpOnly, Secure,
-// SameSite, ... (column count/order varies by Chrome version; only
-// name/value/domain/path are read, flags are re-derived safely:
-// Secure is forced by shared validation, httpOnly defaults false
-// unless a literal true/check column is present after the path).
-// A two-column name<tab>value row is the same copy trimmed down.
+// SameSite, ... Every column present is honoured: an expired
+// Expires value must never resurrect as a session cookie, and
+// HttpOnly/SameSite must never silently downgrade. Secure is
+// additionally forced by shared validation. A two-column
+// name<tab>value row is the same copy trimmed down. The copied
+// header row (Name/Value/Domain/...) is skipped, and a row with
+// an empty value among valid rows is kept as an invalid row so
+// bulk validation drops and counts it instead of nulling the
+// whole paste into a generic failure.
 function parseDevToolsRows(text) {
   const rows = []
+  const flag = (field) => field === undefined || field === "" ? undefined
+    : /^(?:✓|✔|true|yes)$/i.test(field) ? true
+    : /^(?:false|no)$/i.test(field) ? false : "malformed"
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim()) continue
     const fields = line.split("\t").map((field) => field.trim())
     if (fields.length < 2) return null
-    const [name, value, domain, path] = fields
-    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$/.test(name) || !value)
-      return null
+    const [name, value, domain, path, expires, , httpOnly, secure,
+      sameSite] = fields
+    if (/^name$/i.test(name) && /^value$/i.test(value)) continue
+    const domainLike = domain !== undefined && domain !== ""
+      && /^\.?[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(domain)
     // Third column, when present and non-empty, must look like a
     // domain; otherwise this is not a DevTools cookie row copy.
-    if (domain && !/^\.?[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(domain))
-      return null
-    rows.push({ name, value: unquoteValue(value),
+    if (domain && !domainLike) return null
+    if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$/.test(name) || !value) {
+      // A domain-shaped row with a bad name/empty value is still a
+      // DevTools row: keep it invalid for bulk drop+count (alone
+      // it refuses coded) instead of discarding the whole paste.
+      if (!domainLike) return null
+      rows.push({ name: name || "invalid", value: value || "",
+        domain })
+      continue
+    }
+    const row = { name, value: unquoteValue(value),
       ...(domain ? { domain } : {}),
-      ...(path && path.startsWith("/") ? { path } : {}) })
+      ...(path && path.startsWith("/") ? { path } : {}) }
+    if (expires && !/^session$/i.test(expires)) {
+      const ms = Date.parse(expires)
+      // An unparseable expiry is never guessed as a session
+      // cookie: the sentinel fails shared validation (bulk drop,
+      // single-row coded refusal).
+      row.expires = Number.isNaN(ms) ? Number.NaN : Math.floor(ms / 1000)
+    }
+    const httpOnlyFlag = flag(httpOnly)
+    if (httpOnlyFlag !== undefined) row.httpOnly = httpOnlyFlag
+    const secureFlag = flag(secure)
+    if (secureFlag !== undefined) row.secure = secureFlag
+    if (sameSite) row.sameSite = sameSite
+    rows.push(row)
   }
   return rows.length ? rows : null
 }
@@ -254,6 +299,12 @@ function parsePlainCookies(text, host, now, kind = null) {
     const value = unquoteValue(segment.slice(eq + 1).trim())
     if (!key) throw cookieError("COOKIE_IMPORT_NAME_REQUIRED", "missing-name", rows.length)
     if (!value) throw cookieError("COOKIE_IMPORT_INVALID", "empty-value", rows.length)
+    // A lone segment whose value is only base64 padding
+    // (abc123==, abc%3Ddef==) is a bare value copied without its
+    // cookie name, not a cookie named abc123 with value "=":
+    // name it missing-name instead of importing a wrong session.
+    if (!current && segments.length === 1 && /^=+$/.test(value))
+      throw cookieError("COOKIE_IMPORT_NAME_REQUIRED", "missing-name", 0)
     const lower = key.toLowerCase()
     // Known Set-Cookie attributes in name=value form must never mint
     // extra cookies named Secure/HttpOnly/Priority/... sent to the site.
@@ -283,8 +334,12 @@ function parsePlainCookies(text, host, now, kind = null) {
         if (!seenAttributes.has("max-age")) current.expires = Math.floor(ms / 1000)
       } else if (lower === "max-age") {
         const secs = /^\d+$/.test(value) ? Number(value) : Number.NaN
-        if (!Number.isInteger(secs) || secs < 0 || secs > 10 * 365 * 86400) throw cookieError("COOKIE_IMPORT_INVALID", "bad-max-age", rows.length - 1)
-        current.expires = Math.floor(now) + secs
+        if (!Number.isInteger(secs) || secs < 0) throw cookieError("COOKIE_IMPORT_INVALID", "bad-max-age", rows.length - 1)
+        // Consistent with far-future Expires: a Max-Age beyond
+        // ten years clamps to the browser's ~400-day cap instead
+        // of rejecting an otherwise valid own-site session row.
+        current.expires = secs > 10 * 365 * 86400
+          ? Math.floor(now) + 400 * 86400 : Math.floor(now) + secs
       } else if (lower === "samesite") current.sameSite = value
       continue
     }
@@ -333,6 +388,17 @@ function malformedDomainLabels(domain) {
 // Shared row validation for both the JSON export and the plain paste: the
 // same site-only, Google, expiry, shape and prefix rules apply either way.
 function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
+  // A bulk export mixing explicit-domain rows with domain-less
+  // rows is ambiguous: a domain-less row there may belong to
+  // another site whose domain the exporter stripped, and
+  // assigning it to the selected host would import it as
+  // own-site. Such rows drop (missing-domain). When every row
+  // is domain-less (object map, selected-site export) the host
+  // selection is the scope, as documented.
+  const hasExplicitDomain = rows.some((row) => row
+    && typeof row === "object"
+    && ((typeof row.domain === "string" && row.domain !== "")
+      || typeof row.url === "string"))
   const seen = new Map()
   const dropped = []
   const validated = []
@@ -387,10 +453,22 @@ function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
     // Playwright-style url field names its own host the same way.
     // An explicit wrong/Google domain still refuses below.
     let rawDomain = row.domain
+    let urlPath = null
     if ((rawDomain === undefined || rawDomain === null || rawDomain === "")
       && typeof row.url === "string") {
-      try { rawDomain = new URL(row.url).hostname } catch { rawDomain = row.url }
+      try {
+        const parsed = new URL(row.url)
+        rawDomain = parsed.hostname
+        // The url path is part of the cookie's scope: honour it
+        // exactly instead of silently widening the row to /.
+        if (parsed.pathname && parsed.pathname !== "/")
+          urlPath = parsed.pathname
+      } catch { rawDomain = row.url }
     }
+    if (bulk && hasExplicitDomain
+      && (rawDomain === undefined || rawDomain === null
+        || rawDomain === ""))
+      throw cookieError("COOKIE_IMPORT_INVALID", "missing-domain", rowIndex)
     const domain = rawDomain === undefined || rawDomain === null || rawDomain === ""
       ? host
       : typeof rawDomain === "string" ? rawDomain.toLowerCase().replace(/\.$/, "") : rawDomain
@@ -418,7 +496,10 @@ function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
       // a single-row paste fails precisely here.
       throw cookieError("COOKIE_IMPORT_WRONG_SITE", "wrong-site", rowIndex)
     }
-    const path = row.path ?? "/"
+    const path = row.path ?? urlPath ?? "/"
+    if (row.path !== undefined && urlPath !== null
+      && row.path !== urlPath)
+      throw cookieError("COOKIE_IMPORT_INVALID", "ambiguous-path", rowIndex)
     // ? # and backslash are never cookie-path characters: in a URL
     // they would truncate or rewrite the path (\ becomes /), so the
     // imported cookie would silently land on a different path.
@@ -454,15 +535,17 @@ function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
         // absurd values beyond a century still refuse coded.
         if (expirySeconds > 1e12)
           throw cookieError("COOKIE_IMPORT_INVALID", "expiry-too-far", rowIndex)
-        const clampedExpiry = expirySeconds > now + 10 * 365 * 86400
-          ? now + 400 * 86400 : expirySeconds
-        normalized.push(clampedExpiry)
+        // Keep the raw value for the ambiguity check below:
+        // clamping first collapsed two different far-future
+        // expiries to the same value and hid the contradiction.
+        normalized.push(expirySeconds)
       }
       if (normalized.length) {
         if (row.session === true
           || normalized.some((value) => Math.abs(value - normalized[0]) > 1))
           throw cookieError("COOKIE_IMPORT_INVALID", "ambiguous-expiry", rowIndex)
-        expires = normalized[0]
+        expires = normalized[0] > now + 10 * 365 * 86400
+          ? now + 400 * 86400 : normalized[0]
       }
     }
     const sameSites = { strict: "Strict", lax: "Lax", none: "None", no_restriction: "None", unspecified: "Lax" }
@@ -552,6 +635,40 @@ function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
 // either the JSON cookie export or a plain copy from the browser
 // (`name=value`, Cookie-header or Set-Cookie form); both are validated
 // the same way before any browser mutation.
+// A JSON name->value object map, unless it is really an export
+// envelope: metadata keys (exportedAt and friends) are not
+// cookies and must never import as own-site session rows.
+// Refuse precisely so the owner pastes the cookies array (or a
+// {cookies:[...]} wrapper, where metadata is fine) instead.
+// Monitor counts for one validated paste: kept rows, total
+// dropped, and dropped rows bucketed by rule family, so the bug
+// monitor names WHY rows dropped, never a cookie name/value.
+// Bucket keys are allowlisted in bug-monitor COUNT_KEYS.
+const DROPPED_RULE_BUCKETS = Object.freeze({
+  expired: "droppedExpired",
+  "wrong-site": "droppedWrongSite",
+  "google-domain": "droppedGoogle",
+  "partitioned-cookie": "droppedPartitioned",
+  "missing-domain": "droppedMissingDomain"
+})
+export function cookieMonitorCounts(rows) {
+  const counts = { cookieRows: rows?.length || 0,
+    failures: rows?.droppedCount || 0 }
+  for (const rule of rows?.droppedRules || []) {
+    const bucket = DROPPED_RULE_BUCKETS[rule] || "droppedMalformed"
+    counts[bucket] = (counts[bucket] || 0) + 1
+  }
+  return counts
+}
+const OBJECT_MAP_METADATA = new Set(["exportedAt", "exported_at",
+  "exportDate", "createdAt", "created_at", "generatedAt",
+  "generated_at", "timestamp"])
+function objectMapRows(data) {
+  if (Object.keys(data).some((key) => OBJECT_MAP_METADATA.has(key)))
+    throw cookieError("COOKIE_IMPORT_INVALID",
+      "json-object-map-metadata")
+  return Object.entries(data).map(([name, value]) => ({ name, value }))
+}
 export const MAX_COOKIE_BYTES = 64 * 1024
 export function parseSiteCookies(text, site, now = Date.now() / 1000) {
   try {
@@ -588,7 +705,14 @@ function parseSiteCookiesInner(text, site, now) {
     ? trimmed : null
   if (bareValue && !/[\s;]/.test(bareValue)) {
     const primary = siteCookieMap(site)?.primaryCookieName
-    if (primary) {
+    // A bare token is a value only if it plausibly is one: a
+    // cookie NAME copied alone (refresh_token itself, or any
+    // short lowercase word) must never import as the session
+    // value. Real refresh values are long opaque/JWT tokens.
+    const plausibleBareValue = bareValue.length >= 8
+      && bareValue !== primary
+      && !/^[a-z][a-z0-9_]*$/.test(bareValue)
+    if (primary && plausibleBareValue) {
       rows = [{ name: primary, value: bareValue, domain: host,
         secure: true, httpOnly: true }]
       return validateCookieRows(rows, site, host, now)
@@ -623,10 +747,15 @@ function parseSiteCookiesInner(text, site, now) {
         && Object.keys(data).length
         && Object.values(data).every((value) =>
           typeof value === "string" || typeof value === "number")
-        ? Object.entries(data).map(([name, value]) => ({ name, value }))
+        ? objectMapRows(data)
       : null
     bulk = Array.isArray(rows) && rows.length > 1
-  } catch {
+  } catch (error) {
+    // A coded refusal from the JSON branch (object-map metadata)
+    // is precise; only a JSON syntax failure falls through to
+    // the plain-paste grammar.
+    if (error instanceof Error
+      && /^COOKIE_IMPORT_[A-Z_]+$/.test(error.message)) throw error
     const setCookieLines = unwrapped.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
     if (setCookieLines.length > 1 && setCookieLines.every((l) => /^set-cookie\s*:/i.test(l)))
       rows = setCookieLines.flatMap((l) => parsePlainCookies(l.replace(/^set-cookie\s*:\s*/i, ""), host, now, "set-cookie"))

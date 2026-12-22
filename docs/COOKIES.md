@@ -24,7 +24,10 @@ not sign you in. Cookie names are never guessed — the only reviewed
 name is Infinall's `refresh_token`. Google-domain cookies are always
 refused; wrong-site/expired rows in a multi-row export are dropped and
 counted in the bug monitor (`cookieRows` kept, `failures` dropped,
-`cookieRow` names a failing row), never imported.
+dropped rows bucketed by rule family — `droppedExpired`,
+`droppedWrongSite`, `droppedGoogle`, `droppedPartitioned`,
+`droppedMissingDomain`, `droppedMalformed` — and `cookieRow` names a
+failing row), never imported.
 
 | Site | Paste cookies for | Also accepted | After a valid paste |
 |---|---|---|---|
@@ -63,7 +66,7 @@ run after a valid import.
 | T3 Chat | `t3.chat` + subdomains | unknown | unknown | fail-closed, session observed only |
 | Gemma AI | `gemmaai.online` + subdomains | unknown | unknown | reviewed map (guest works without cookies) |
 | Infinall | `app.infinall.ai` + exact parent `infinall.ai` | `refresh_token` (exact, reviewed) | unknown | fail-closed, session observed only |
-| Arena | `arena.ai` + subdomains | `arena-auth-prod*` name family (owner DevTools evidence 2026-12-22; full suffix not established; seen split across two rows, paste every matching row together) | observed travelling with it: `arena_acq_source`, `arena_device_id`, `arena_visit_id`, `cf_clearance` | candidate structural driver |
+| Arena | `arena.ai` + subdomains | `arena-auth-prod*` name family (owner DevTools evidence 2026-12-22; full suffix not established; seen split across two rows, paste every matching row together) | observed travelling with it: `arena_acq_source`, `arena_device_id`, `arena_visit_id` | candidate structural driver |
 | DeepSeek Chat | `chat.deepseek.com` + exact parent `deepseek.com` | unknown | unknown | structural toggle driver (signed-in only) |
 
 Rows dropped/refused for every site: Google-domain rows (dropped and
@@ -74,7 +77,7 @@ the name column from DevTools Application > Cookies for that site's
 domain, after signing in manually.
 
 Accepted paste shapes for every site (validated own-site only, before
-any browser launch, one import mutation into a fresh isolated profile,
+any browser launch, one import mutation into the preserved isolated profile (reused by the next Connect, never a fresh profile that orphans the session),
 paste never stored or logged): `name=value` (one or many, `;` or
 newline separated), `Cookie:` / `Set-Cookie:` header lines, curl
 `-b`/`--cookie` fragments and full curl commands carrying them, JSON
@@ -83,9 +86,14 @@ wrappers, a single `{name,value}` object, a JSON name→value object map,
 Netscape cookies.txt, and DevTools tab-separated rows (name, value,
 domain, ...). Rows without a domain belong to the selected site host.
 A bare value alone maps only where the map names an exact primary
-cookie (Infinall `refresh_token`); elsewhere the error names the exact
-accepted forms instead of guessing. After a valid import, signed-in
-detection and model discovery run automatically in the background and
-models list in the host — no Confirm-tab click. If the imported session
-is not signed in, the result is a precise login-required failure with
-zero dispatch.
+cookie (Infinall `refresh_token`), and only when it plausibly is a
+value — a cookie name copied alone never imports as the session.
+Elsewhere the error names the exact accepted forms instead of
+guessing. After a valid import, model discovery runs automatically in
+the background and models list in the host — no Confirm-tab click.
+What discovery proves depends on the site: Duck.ai/Gemma can discover
+as guest, so a successful import there does **not** prove the pasted
+session was signed in (the bug monitor records
+`signed-in-unproven`); fail-closed sites report mapping-required
+observation only; Arena/DeepSeek validate their signed-in surface
+structurally and a login wall fails precisely with zero dispatch.

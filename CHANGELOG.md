@@ -48,9 +48,24 @@ All notable changes to this project are documented here, following
   the `arena-auth-prod*` rows to paste together). Multi-row
   exports containing Google-domain rows beside own-site rows import
   the own-site rows and drop/count the Google rows. After a valid
-  import, signed-in detection and model discovery run automatically
-  in the background with no Confirm-tab click; a not-signed-in
-  import fails precisely with zero dispatch.
+  import, model discovery runs automatically in the background
+  with no Confirm-tab click (Duck.ai/Gemma can discover as guest,
+  so import success there does not prove a signed-in session;
+  fail-closed sites stay observation-only; Arena/DeepSeek login
+  walls fail precisely with zero dispatch).
+- Cookie defects round (Lane D audit): DevTools rows honour
+  Expires/HttpOnly/SameSite and header/empty rows no longer void
+  the paste; a cookie name alone never imports as Infinall's
+  bare `refresh_token` value and padded bare values refuse as
+  missing-name; repeated curl cookie arguments all import and a
+  cookie-less/`@file` curl refuses precisely; JSON object-map
+  metadata never imports as cookies, domain-less rows in a mixed
+  bulk export drop instead of importing as own-site, and a row
+  `url` path is honoured exactly; ambiguous dual expiries stay
+  ambiguous after clamping and huge Max-Age clamps like
+  far-future Expires; the inline paste path records the same
+  cookie-import/confirm-failure monitor particles as the helper
+  path with dropped rows bucketed by rule family.
 
 ## [0.4] - 2026-12-21
 

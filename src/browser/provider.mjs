@@ -1252,9 +1252,11 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
           // entry is the same open-tab + discover flow, labelled so
           // nobody pastes a cookie into it. No prompts are declared.
           type: "oauth",
+          // Name the exact opt-in that reaches cookie paste, so
+          // the default entry never reads as a dead end.
           label: existingUnsupported || existingAccountUnsupported
-            ? "Open website tab · existing browser · chat map missing · no cookie paste"
-            : "Connect website · existing browser tab · no cookie paste",
+            ? "Open website tab · existing browser · chat map missing · no cookie paste (paste needs existingBrowser:false)"
+            : "Connect website · existing browser tab · no cookie paste (paste needs existingBrowser:false)",
           authorize: () => runtime.authorize("browser", undefined, boundTarget)
         } : {
           type: "oauth", label: `Paste own site cookies · empty local field${mappingRequired ? " · session first, chat map pending" : runtime.arenaCandidate ? " · candidate driver, live proof pending" : ""}${binding ? ` · ${binding.label}` : ""}`,
