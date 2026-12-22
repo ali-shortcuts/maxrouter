@@ -4292,6 +4292,7 @@ export class BrowserRuntime {
       entries: pool?.entries.size || 0,
       warmPages: pool?.warmPages.size || 0,
       uncertain: pool?.uncertain.size || 0,
+      guardSaturated: pool?.uncertainSaturated ? 1 : 0,
       pages: context ? context.pages().filter((page) => !page.isClosed()).length : 0,
       queueDepth: this.queueDepths.get(profile) || 0,
       claimCounts: pool?.claimCounts() ?? null
@@ -4303,7 +4304,7 @@ export class BrowserRuntime {
     try { state = this.stateCounts(profile) } catch { return error }
     Object.defineProperties(error, {
       snifferState: { value: state, configurable: true },
-      stateDetail: { value: `state=lane${state.laneActive}/${state.laneWaiters},gate${state.gatePages},entries${state.entries},warm${state.warmPages},uncertain${state.uncertain},pages${state.pages}`, configurable: true }
+      stateDetail: { value: `state=lane${state.laneActive}/${state.laneWaiters},gate${state.gatePages},entries${state.entries},warm${state.warmPages},uncertain${state.uncertain},guardSaturated${state.guardSaturated},pages${state.pages}`, configurable: true }
     })
     return error
   }
@@ -4490,7 +4491,15 @@ export class BrowserRuntime {
   // previous manual release left it stranded) and only takes the
   // entry at the head of the queue. A busy/reserved entry refuses
   // precise instead of queueing a shape pool.find cannot validate.
-  async claimManualEntry(pool, entry, keys, signal, deadline = null) {
+  // A saturated uncertain-turn guard refuses every dispatching
+  // manual claim (repair continuation, resumeEntry, internal
+  // resume) exactly like pool.claim/find/create: no entry is taken
+  // and nothing is sent until the host restarts. The sole
+  // exemption is the reconcile-only handle, which reads landed
+  // evidence and dispatches nothing itself; any resumed dispatch
+  // loops back through the guarded pool claim.
+  async claimManualEntry(pool, entry, keys, signal, deadline = null, { allowSaturated = false } = {}) {
+    if (!allowSaturated) pool.assertGuardNotSaturated()
     let waiter = null
     try {
       for (;;) {
@@ -4499,6 +4508,8 @@ export class BrowserRuntime {
         entry.claimWaiters ??= []
         const head = entry.claimWaiters.find((candidate) => !candidate.settled)
         if (!head || head === waiter) {
+          // Saturation may have latched while this claim queued.
+          if (!allowSaturated) pool.assertGuardNotSaturated()
           if (waiter) pool._removeWaiter(entry.claimWaiters, waiter)
           entry.busy = true
           entry.lastUsed = pool.clock()
@@ -5192,7 +5203,7 @@ export class BrowserRuntime {
           // resumed internal dispatch re-claims normally below.
           let reconcileHandle
           try {
-            reconcileHandle = await this.claimManualEntry(pool, entry, keys, opSignal, deadline)
+            reconcileHandle = await this.claimManualEntry(pool, entry, keys, opSignal, deadline, { allowSaturated: true })
           } catch (claimError) {
             if (!String(claimError?.message || "").startsWith("BROWSER_CONVERSATION_BUSY"))
               throw claimError
