@@ -67,7 +67,27 @@ tokens, profile/conversation IDs, URLs (including query strings), or
 error messages. Serialization is allowlist-only and re-sanitized on
 every append/export; planted/corrupt lines are dropped and symlinked
 files/directories are refused. Set `MAXROUTER_BUG_MONITOR=off` to
-disable recording.
+disable recording on every route (hot-path records, direct stage
+appends, CLI/inspector records and injected sinks alike; no
+diagnostics directory is created while disabled, and reading or
+exporting an existing file still works). Arena candidate-driver
+validation, discovery and model selection are their own particles
+(`arena-validate`, `model-discovery`, `model-select`), never
+section-switch approximations, and turn particles are recorded once
+by the turn recorder. Existing-browser CLI setup/ping/open/state are
+recorded with their exact step, observed tab state and error code.
+Cause/next-action derivation names one-browser budget/switch stops
+(`one-browser-blocked` → `finish-or-close-tab-manually`), an unmapped
+Arena section (`mapping-missing`), a router label needing the
+owner's explicit choice (`owner-choice-required`), unproven Arena
+state (`state-unproven`/`uncertain-dispatch`, never resendable), an
+invisible token challenge (`let-invisible-check-run-or-stop`, never
+"solve" guidance for a widget that does not exist), and a bare
+access refusal without an observed challenge
+(`check-site-tab-manually`, not solve-verification). Consecutive
+repeat dedupe includes the flow key, HTTP status and gate, so the
+same stage in another flow, with another status or behind another
+gate is a distinct particle.
 
 ```sh
 node bin/maxrouter.mjs doctor          # includes bug-monitor path + totals

@@ -24,8 +24,14 @@ fails precisely.
 > window eviction or idle close cannot close the window under live
 > work. Account-bound host provider entries exist
 > (`accountSitePlugins` in `index.mjs`): OpenCode 2.x setup
-> registers the slot>=2 entries beside the legacy eight (slot 1
-> keeps its shipped site-id route and `ui2-…` identities), and
+> registers the slot>=2 entries beside the legacy entries (slot 1
+> keeps its shipped site-id route and `ui2-…` identities while it
+> is enabled; once a registry exists, a disabled, removed or
+> never-created slot 1 registers no legacy entry for that site, so
+> its profile cannot be reached through the legacy route — a
+> legacy-only install with no registry file is unchanged, and a
+> corrupt registry still leaves the legacy entries registered while
+> per-account entries fail closed), and
 > DeepSeek Harness accepts per-account
 > `maxrouter-<site>--<accountId>` provider routes over the shared
 > multi-account harness. **Both authorize methods on a bound entry
@@ -197,7 +203,10 @@ removed.
 - **Rename** — changes only the label shown in your host, doctor and
   status. Nothing else moves.
 - **Disable** — hides the account's models from hosts and stops
-  discovery and chat for it. The profile and sign-in stay on this
+  discovery and chat for it. Disabling slot 1 also unregisters the
+  legacy provider entry on host restart (the disabled account's
+  profile is not reachable through the legacy route); enabling it
+  again and restarting brings the entry back. The profile and sign-in stay on this
   machine, so **Enable** needs no new login (if the website session
   has since expired, status names signing in again as the next
   step). Other accounts keep working.
@@ -209,7 +218,10 @@ removed.
   or your website history, and it does not affect your other
   accounts. The **active** account (below) cannot be removed: make
   another account active first. Conversations using the removed
-  account stop working.
+  account stop working. Removing slot 1 likewise unregisters the
+  legacy provider entry on host restart; add a new slot 1 account
+  (`maxrouter accounts add <site>`) and restart to get an entry for
+  that site back.
 
 ## Host and MCP naming
 

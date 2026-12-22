@@ -7,7 +7,10 @@ import { connectionArgs, runConnection } from "../src/browser/connection-command
 import { runAccountsCli, ACCOUNTS_CLI_USAGE } from "../src/browser/accounts-cli.mjs"
 import { appendBugRecord, bugMonitorPaths, bugMonitorSummary, exportBugMonitor, readBugEvents, siteBugMonitorSummary } from "../src/browser/bug-monitor.mjs"
 import { randomUUID } from "node:crypto"
-import { sendExistingBrowserCommand } from "../src/browser/existing-browser.mjs"
+import { existingBrowserCliBugRecord, sendExistingBrowserCommand } from "../src/browser/existing-browser.mjs"
+import {
+  parseExistingBrowserSetupArgs, setupExistingBrowser
+} from "../src/browser/existing-browser-setup.mjs"
 
 const [command, siteId, ...rest] = process.argv.slice(2)
 const help = `MaxRouter — browser-only plugin (eight sites)
@@ -20,6 +23,7 @@ Commands:
   connect <site-id> [--google | --cookies] [--account <slot>]  (local graphical desktop and interactive terminal)
   accounts list|add|rename|enable|disable|set-active|remove ...  (up to five accounts per site; see below)
   inspect <site-id>  (local graphical desktop and interactive terminal)
+  existing-browser setup --extension-id <id> [--browser chrome|edge]
   existing-browser ping|open <site-id>|state <site-id>  (tab in already-open Chrome/Edge via extension)
   forget <site-id> <profile-uuid> --confirm
   forget <site-id> --mapping-profile --confirm  (delete the preserved mapping profile reused by Connect while the chat map is missing)
@@ -90,26 +94,48 @@ if (bugsValid) {
   const report = await runDoctor()
   console.log(siteId === "--json" ? JSON.stringify(report, null, 2) : formatReport(report))
   process.exitCode = report.ok ? 0 : 1
-} else if (command === "existing-browser" && ["ping", "open", "state"].includes(siteId)) {
+} else if (command === "existing-browser" && siteId === "setup") {
+  const parsed = parseExistingBrowserSetupArgs(rest)
+  if (!parsed) usageError("existing-browser setup requires --extension-id <id> [--browser chrome|edge]")
+  else {
+    const setupStarted = Date.now()
+    try {
+      const result = await setupExistingBrowser(parsed)
+      const setupRecord = existingBrowserCliBugRecord("setup",
+        { result: { ok: true }, durationMs: Date.now() - setupStarted })
+      await appendBugRecord(setupRecord.siteId, setupRecord.record).catch(() => {})
+      console.log(`Installed native host manifest: ${result.installedManifest ?? result.manifestPath}\n${result.nextStep}`)
+    } catch (error) {
+      const code = /^[A-Z][A-Z0-9_]+$/.test(String(error?.message || "").split(":")[0])
+        ? String(error.message).split(":")[0] : "EXISTING_BROWSER_FAILED"
+      const setupRecord = existingBrowserCliBugRecord("setup",
+        { errorCode: code, durationMs: Date.now() - setupStarted })
+      await appendBugRecord(setupRecord.siteId, setupRecord.record).catch(() => {})
+      console.error(`${code}: existing-browser setup did not finish; no token or credential is shown.`)
+      process.exitCode = 1
+    }
+  }
+} else if (command === "existing-browser" && ["ping", "open", "state"].includes(siteId)
+  && (siteId === "ping" ? rest.length === 0 : rest.length === 1)) {
+  const type = siteId === "ping" ? "ping" : siteId === "open" ? "open-site" : "site-state"
+  const started = Date.now()
   try {
-    const type = siteId === "ping" ? "ping" : siteId === "open" ? "open-site" : "site-state"
-    const started = Date.now()
     const result = await sendExistingBrowserCommand({ type, requestId: randomUUID(), ...(type === "ping" ? {} : { siteId: rest[0] }) })
-    // Existing-browser CLI particles belong in the one timeline too:
-    // ping/open/state were invisible in the v0.4 live evidence.
-    await appendBugRecord(rest[0] || "unknown", {
-      step: type === "ping" ? "tab-focus" : type === "open-site" ? (result.created ? "tab-open" : "tab-focus") : "login-state",
-      outcome: result.ok ? "succeeded" : "failed", gate: "existing-browser",
-      code: result.ok ? null : "EXISTING_BROWSER_STATE_UNKNOWN",
-      durationMs: Date.now() - started, dispatchCount: 0 }).catch(() => {})
+    // Existing-browser CLI particles belong in the one timeline too,
+    // with their exact step, observed tab state and error code.
+    const cliRecord = existingBrowserCliBugRecord(type,
+      { siteId: rest[0] || null, result, durationMs: Date.now() - started })
+    await appendBugRecord(cliRecord.siteId, cliRecord.record).catch(() => {})
     console.log(JSON.stringify(result, null, 2))
     process.exitCode = result.ok ? 0 : 1
   } catch (error) {
     const code = /^[A-Z][A-Z0-9_]+$/.test(String(error?.message || "").split(":")[0])
       ? String(error.message).split(":")[0] : "EXISTING_BROWSER_STATE_UNKNOWN"
-    await appendBugRecord(rest[0] || "unknown", { step: "tab-focus", outcome: "failed",
-      gate: "existing-browser", code, dispatchCount: 0 }).catch(() => {})
-    console.error(String(error?.message || error)); process.exitCode = 1 }
+    const cliRecord = existingBrowserCliBugRecord(type,
+      { siteId: rest[0] || null, errorCode: code,
+        durationMs: Date.now() - started })
+    await appendBugRecord(cliRecord.siteId, cliRecord.record).catch(() => {})
+    console.error(`${code}: existing-browser command did not finish; check Chrome/Edge and the MaxRouter extension. No token or credential is shown.`); process.exitCode = 1 }
 } else if (command === "accounts") {
   process.exitCode = await runAccountsCli([siteId, ...rest].filter((arg) => arg !== undefined))
 } else if (command === "connect" && siteId && connectionArgs(rest) !== null) {

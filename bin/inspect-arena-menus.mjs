@@ -1889,7 +1889,8 @@ async function runArenaMenuInspectionInner() {
   const recordBug = async (record) => {
     try {
       return await appendBugRecord("arena", arenaInspectorBugRecord({
-        authPath: "inspector", counts: { captures: captures.length }, ...record,
+        authPath: "inspector", host: { kind: "cli" },
+        counts: { captures: captures.length }, ...record,
         counts: { captures: captures.length, ...(record.counts ?? {}) }
       }))
     } catch { return null }

@@ -9,7 +9,6 @@ npm ci
 npm run typecheck
 npx playwright-core install --with-deps chromium
 npm test
-npm run benchmark
 npm pack --dry-run
 ```
 
@@ -27,4 +26,25 @@ v6 removes the v5 API/protocol adapters and capture/login strategies. Tests tigh
 
 ## Release
 
-Update package.json and lockfile together. Versions are read by src/core/version.mjs. Build, typecheck, unit tests, real-browser fixture tests, package smoke checks and policy checks must pass. Live-site checks are owner-operated and must be reported separately. Never publish, tag or merge automatically in response to a website change. A release does not certify a site's Google login or free access without live evidence.
+Owner release rules (binding; see also AGENTS.md "Versioning"):
+
+- **Two-number versions everywhere user-visible:** the release tag and
+  title are exactly `vX.Y` (for example `v0.4`) — never a three-number
+  form. `package.json` keeps the internal three-part semver (`X.Y.0`)
+  only because npm tooling requires it; that form is never displayed,
+  and the release workflow renames the packed tarball to the
+  two-number name (`maxrouter-X.Y.tgz`) before attaching it.
+- **Empty body:** a GitHub release carries title/tag and
+  assets only — no release notes, changelog text or report text in
+  the body. (The changelog lives in CHANGELOG.md in the repository
+  and tarball, not in the release body.)
+- **npm publish is off by default:** nothing is published to npm
+  unless the owner explicitly authorizes it for that release and
+  `NPM_PUBLISH_MODE` is set to exactly `token` (with the npm token
+  secret present). Unset, empty, `off` or `auto` never publish — a
+  stray npm token secret alone must not turn publication on — and
+  any other mode value fails the release workflow instead of
+  guessing. Verify the mode is off before and after merging a
+  release change when npm publication is not authorized.
+
+Update package.json and lockfile together. Versions are read by src/core/version.mjs. Build, typecheck, unit tests, real-browser fixture tests, package smoke checks and policy checks must pass, and CI (browser shards included) must be green on the exact release commit. Live-site checks are owner-operated and must be reported separately. Never publish, tag or merge automatically in response to a website change, and never publish, push, merge or release without the owner's explicit approval for that step. A release does not certify a site's Google login or free access without live evidence.

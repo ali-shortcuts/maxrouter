@@ -6,23 +6,60 @@ All notable changes to this project are documented here, following
 
 ## [0.4] - 2026-12-21
 
-- Magpie gateway tool advertisement: Magpie's plugin-host
-  normalization drops the flat `tool_call` field and its gateway
-  defaults a missing `capabilities.toolcall` to true, so untested
-  models could advertise `tool_call:true` in the gateway despite
-  the plugin reporting flat `tool_call:false`. Every Magpie-facing
-  record (provider records, the shared host projection, the
-  Magpie/V1 records object and the OpenCode 2.x face) now carries
-  explicit `capabilities.toolcall` / `capabilities.tools`
-  mirroring the one validated boolean — false unless validated
-  L4+ proof or a live labelled owner opt-in for that exact
-  identity; a row's own capabilities claim is never forwarded.
+- Proof status aligned to the 2026-12-21 live evidence: Gemma guest
+  (10 models, chat + follow-up + agent read/write/Done) and Duck.ai
+  guest (6 models, one dispatch, exact reply, no 418) are live-proven
+  in the Muse environment; Duck.ai on the owner's Windows/browser
+  remains unproven and the site may still return 418 there (detected
+  precisely, never resent/bypassed). The existing-browser extension
+  in real Edge found the same-browser Duck.ai tab
+  (`ping`/`open`/`state`); live model/chat through the extension is
+  still fixture-only. Arena/DeepSeek drivers are built, manual
+  sign-in pending; G4F/T3 candidate drivers fail closed;
+  AskAI/Infinall stay gated. Exact Windows extension-install steps
+  are in `docs/EXISTING-BROWSER.md`. The prototype
+  `integrations/browser-extension` is no longer shipped in the
+  package (kept in the repo; the shipped extension is `extension/`).
+
+- Host projection consistency (overnight audit): the DSH adapter
+  and the MCP `maxrouter_chat` schema now mirror the shared
+  128-tool bridge bound (they still refused at the retired 64, so
+  DSH agent turns with 65–128 tools died pre-dispatch); capability
+  suffixes from either host family (` · …` and ` (…)`) are
+  stripped on every face — provider records, Magpie/OpenCode
+  projection, harness/MCP and DSH — and before Arena router
+  classification, so `Auto (untested)` / `Auto · tool marker
+  proven (L4)` can no longer hide the Auto router label or forge a
+  display claim; DSH catalogue listing/resolution/tool gate bind
+  rows to the route site and the adapter-resolved account (only
+  that account's ui3 rows on an account route, only unscoped rows
+  in legacy mode, foreign-site identity rows never list). Clean
+  display names stay the exact site label everywhere.
+
+- Magpie gateway tool advertisement is a host limitation: every
+  Magpie-facing record (provider records, the shared host
+  projection, the Magpie/V1 records object and the OpenCode 2.x
+  face) carries explicit `tool_call` plus
+  `capabilities.toolcall` / `capabilities.tools` mirroring the one
+  validated boolean — false unless validated L4+ proof or a live
+  labelled owner opt-in for that exact identity; a row's own
+  capabilities claim is never forwarded. Magpie 0.1.6914's
+  plugin-host summary nevertheless drops the toolcall field, so
+  its gateway shows `tool_call:true` for every chat model whatever
+  the plugin sends (proven live 2026-12-21 with a stub plugin:
+  13 variants, every spelling false including a complete OpenCode
+  Model object, all gateway-true; reasoning was honoured as the
+  control). That gateway flag is not a MaxRouter claim and no
+  plugin-side field fixes it; the explicit booleans stay for hosts
+  that read them and for a fixed Magpie.
 
 - Live Edge/Magpie evidence (2026-12-21): Gemma AI listed 10
   selectable models and chat, follow-up, agent work and the final
-  answer were proven live in that run; Duck.ai listed 6 models but
-  its chat turn ended uncertain with no reply, so Duck.ai chat
-  remains **unproven**. This is not a 100%-complete claim and
+  answer were proven live in that run. Duck.ai listed 6 models; an
+  earlier Edge/Magpie turn ended uncertain with no reply, but a later
+  bounded guest run in the Muse environment proved one dispatch with
+  an exact reply and no 418/resend. Duck.ai on the owner's
+  Windows/browser remains **unproven**. This is not a 100%-complete claim and
   promotes no model to L4/`tool_call: true` by itself — that still
   needs a validated exact-identity claim record. The Duck turn also
   exposed an error-labelling bug, now fixed: an identical host retry
@@ -67,8 +104,8 @@ All notable changes to this project are documented here, following
   ambiguous, restart, account-switch, one-window, tool-errors,
   fake-completion). The per-model pass/fail-closed/blocked report
   is `docs/ACCEPTANCE-MATRIX.md` with `liveProof: false`; simulator
-  evidence promotes no site, model or L-tier. Version stays
-  two-number 0.3 everywhere user-visible. Live Magpie retest
+  evidence promotes no site, model or L-tier. Version is two-number
+  0.4 everywhere user-visible (0.3 was the previous release). Live Magpie retest
   (2026-12-21) resolved the Gemma count: 10 selectable models
   (helper = refresh = gateway; Duck.ai 6, 16 total); gateway
   `tool_call:true` on untested models is Magpie host defaulting —
