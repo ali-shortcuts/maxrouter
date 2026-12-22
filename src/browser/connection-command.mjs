@@ -5,6 +5,7 @@ import { existingBrowserEnabled } from "./options.mjs"
 import { rememberConnection } from "./harness.mjs"
 import { removeProfile } from "./profiles.mjs"
 import { safeFailure } from "./provider.mjs"
+import { formatCliError } from "./cli-errors.mjs"
 
 // A CLI connection chooses one explicit mode, never a fallback chain.
 export function connectionMode(args) {
@@ -126,7 +127,15 @@ export async function runConnection(siteId, mode, {
         ? "Connection reference was saved, but registry lock cleanup did not finish; do not delete the referenced profile or bypass the registry lock."
         : "Connection reference was saved, but cleanup did not finish; close the existing browser process before reuse."
       : "Connection setup did not finish; check the selected website method, access and reviewed mapping."
-    reportError(`${code === "BROWSER_OPERATION_FAILED" ? "BROWSER_CONNECT_FAILED" : code}: ${message} No automatic retry was attempted. No raw error or credential is shown.`)
+    // Precise local refusals (existing-browser mode, browser.json,
+    // account binding) keep their fixed guidance and next step;
+    // browser/site failures stay code-only via safeFailure above.
+    const precise = formatCliError(failure, {
+      code: code === "BROWSER_OPERATION_FAILED"
+        ? "BROWSER_CONNECT_FAILED" : code,
+      generic: message
+    })
+    reportError(`${precise} No automatic retry was attempted. No raw error or credential is shown.`)
     return 1
   }
   log(existingBrowser

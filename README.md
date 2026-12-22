@@ -69,17 +69,42 @@ For an optional local inspection of your own Arena account, run `npm run inspect
 
 ## Install (Magpie)
 
-Install from GitHub — the repository rename is done
-(`ali-shortcuts/maxrouter`, formerly `ali-shortcuts/opencode-multiverse-auth`):
+The repository rename is done (`ali-shortcuts/maxrouter`, formerly
+`ali-shortcuts/opencode-multiverse-auth`). The latest release is **0.4**;
+its GitHub release carries `maxrouter-0.4.tgz` and the SBOM.
+
+The GitHub install string is:
 
 ```text
 github:ali-shortcuts/maxrouter
 ```
 
-Equivalently, from a local checkout or extracted release tarball:
+That route has **not been verified in Magpie**, and Magpie does not
+document a stable on-disk plugin directory, so it gives you no path to
+the bundled `extension/` folder, setup script or CLI. For the
+already-open-Chrome/Edge setup below, use the release-tarball or
+git-clone route instead, which keeps those files at a known path.
 
-```sh
-magpie plugin add /absolute/path/to/package
+From a local git checkout on Windows (PowerShell) — a fresh clone has
+no `dist/` or `node_modules/`, so the dependency install/build step is
+required before Magpie can load it:
+
+```powershell
+git clone https://github.com/ali-shortcuts/maxrouter.git "$env:USERPROFILE\maxrouter"
+Set-Location "$env:USERPROFILE\maxrouter"
+npm ci --no-audit --no-fund
+magpie plugin add "$env:USERPROFILE\maxrouter"
+```
+
+`npm ci` installs the dependencies and builds `dist/` (via the
+`prepare` script). From an extracted release tarball, install its
+runtime dependencies first, then add the extracted `package` folder:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.4" | Out-Null
+tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.4.tgz" -C "$env:USERPROFILE\maxrouter-0.4"
+npm install --prefix "$env:USERPROFILE\maxrouter-0.4\package" --omit=dev --ignore-scripts --no-audit --no-fund
+magpie plugin add "$env:USERPROFILE\maxrouter-0.4\package"
 ```
 
 Then restart Magpie.
@@ -87,19 +112,24 @@ Then restart Magpie.
 **One-time extension setup (required for the default tab mode):**
 Chrome/Edge cannot silently install an extension, so this is manual
 once. Follow the exact Windows steps in
-[docs/EXISTING-BROWSER.md](docs/EXISTING-BROWSER.md#install) — they
-work from a plain git clone, with no release tarball needed: clone the
-repo, **Load unpacked** its `extension` folder in your already-open
-Chrome/Edge, run the setup script by full path with the extension ID,
-double-click the generated `.reg` file once, restart the browser
-once, then restart Magpie only. No per-site config is needed after
-that: Connect opens the site as a tab in that same browser, you sign
-in manually there, and the models appear in Magpie automatically —
-no Confirm tab. If the extension bridge is not set up, Connect fails
-precisely with setup guidance instead of opening a second Chrome
-window. Live model/chat through the extension is still fixture-proven
-only; the extension finding the same-browser tab is live-proven in
-Edge (2026-12-21), and live proof on the owner's Windows is pending.
+[docs/EXISTING-BROWSER.md](docs/EXISTING-BROWSER.md#install) — either
+download the `maxrouter-0.4.tgz` release asset and extract it (v0.4
+behaviour until v0.5 is released), or use a git clone after `npm ci`;
+**Load unpacked** that copy's `extension` folder, run the setup script
+by full path (`--extension-id` may be omitted: the ID is pinned by
+the manifest key, `ibpmmkagcnggbcpcfpabebjlmcnlfebj`, not derived from
+the folder path), double-click the generated `.reg` file once, restart
+the browser once, then restart Magpie only. No per-site config is
+needed after that: Connect opens the site as a tab in that same
+browser, you sign in manually there, and the models appear in Magpie
+automatically — no Confirm tab. Keep that folder where it is: the
+native host points into it, so moving it breaks the bridge until
+setup is re-run and the browser restarted. If the extension bridge
+is not set up, Connect fails precisely with setup guidance instead
+of opening a second Chrome window. Live model/chat through the
+extension is still fixture-proven only; the extension finding the
+same-browser tab is live-proven in Edge (2026-12-21), and live proof
+on the owner's Windows is pending.
 
 Updates arrive through Magpie's **Update** button: every
 merged upgrade bumps the two-number version (0.2 → 0.3 → …) and is published

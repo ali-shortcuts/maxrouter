@@ -397,8 +397,9 @@ test("inline cookie paste on a mapped site starts the browser once and fails clo
     expect(flow.instructions).toContain("No helper page was opened")
     expect(runtime.helpers.size).toBe(0)
     // The mocked page has no editable composer, so discovery cannot run:
-    // the inline attempt fails closed instead of connecting.
-    await expect(flow.callback()).rejects.toThrow("BROWSER_NOT_READY")
+    // the inline attempt fails closed instead of connecting, with the
+    // precise discovery code (not a generic BROWSER_NOT_READY mask).
+    await expect(flow.callback()).rejects.toThrow(/BROWSER_[A-Z_]+: cookies were applied/)
     expect(seen.opened).toBe(1)
     expect(seen.added).toHaveLength(1)
     expect(seen.navigations).toEqual(["https://gemmaai.online/chat"])
@@ -484,7 +485,7 @@ test("a second inline cookie paste during a pending flow is refused, never silen
     // After cancellation the paste is accepted as a fresh attempt.
     const next = await runtime.authorize("cookie-paste", "session=fixture-only")
     expect(next.url).toBe("")
-    await expect(next.callback()).rejects.toThrow("BROWSER_NOT_READY")
+    await expect(next.callback()).rejects.toThrow(/BROWSER_[A-Z_]+: cookies were applied/)
   }, "gemma")
 })
 
@@ -492,7 +493,7 @@ test("inline cookie paste failure preserves profile; reconnect reuses it without
   await fixture(async (runtime, seen) => {
     const value = "session=fixture-only"
     const first = await runtime.authorize("cookie-paste", value)
-    await expect(first.callback()).rejects.toThrow("BROWSER_NOT_READY")
+    await expect(first.callback()).rejects.toThrow(/BROWSER_[A-Z_]+: cookies were applied/)
     expect(seen.profiles).toHaveLength(1)
     const second = await runtime.authorize("cookie-paste", value)
     await expect(second.callback()).rejects.toThrow("no re-paste is needed")

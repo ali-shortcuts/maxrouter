@@ -8,6 +8,7 @@ import { BrowserRuntime } from "../src/browser/runtime.mjs"
 import { optionsForSite } from "../src/browser/config.mjs"
 import { siteById, isSitePage } from "../src/browser/sites.mjs"
 import { newProfileId, removeProfile } from "../src/browser/profiles.mjs"
+import { formatCliError } from "../src/browser/cli-errors.mjs"
 
 // Exact known UI labels are reduced to constant hints. Never export raw labels:
 // buttons in a sidebar can contain a user's name or conversation title.
@@ -136,8 +137,11 @@ export async function runInspection(siteId) {
         console.log("BROWSER_LOGIN_REQUIRED: return to the original site before inspecting.")
       }
     }
-  } catch {
-    console.error("BROWSER_INSPECTION_FAILED: check local desktop, browser installation and site access. No credential output was produced.")
+  } catch (error) {
+    console.error(`${formatCliError(error, {
+      fallbackCode: "BROWSER_INSPECTION_FAILED",
+      generic: "check local desktop, browser installation and site access."
+    })} No credential output was produced.`)
     process.exitCode = 1
   } finally {
     terminal.close()

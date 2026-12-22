@@ -31,7 +31,7 @@ A project rule is not a tamper-proof operating-system security boundary: someone
 
 ## Latest owner revision: second host method is cookie entry — inline or helper
 
-The owner replaced the manual-Google second host method after screenshot feedback, then required inline entry wherever the host supports prompts. Keep exactly two host entries: browser/guest and own-site cookie entry. The cookie-paste method declares one password-masked prompt for the own-site cookie text (plain name=value or bounded JSON). When a host supplies the prompt value, the plugin validates the whole paste with parseSiteCookies before any browser launch or profile creation, then applies it once to a fresh isolated browser profile before fixed-site navigation. This inline path uses no helper URL/server and opens no website browser for entry. If the host supplies no prompt value, the same method falls back to an empty nonce-protected local-helper page. Never open Google, show a file selector, or launch the website browser before valid own-site import. The plugin never persists the cookie text to credentials, logs, project files, or output; only row-level detail (row index + rule) is reported. In the inline path, the value necessarily transits the host's own prompt/input channel, whose handling the plugin cannot control; the helper path receives it through the local loopback page. For a missing map, cookie entry stays enabled as step 1: a valid own-site paste starts the isolated browser so the authenticated page can be observed, but confirmation still cannot connect chat until a reviewed map exists. No incomplete map may be bypassed for chat. Keep explicit legacy CLI file/Google paths separate from host option two, not additional host entries.
+The owner replaced the manual-Google second host method after screenshot feedback, then required inline entry wherever the host supports prompts. Keep exactly two host entries: browser/guest and own-site cookie entry. The cookie-paste method declares one password-masked prompt for the own-site cookie text (plain name=value or bounded JSON). When a host supplies the prompt value, the plugin validates the whole paste with parseSiteCookies before any browser launch or profile creation, then applies it once to the preserved isolated browser profile (reused by the next Connect, never a fresh profile that orphans the session; cookie paste is reachable only through the explicit `existingBrowser:false` isolated opt-in or an account slot, never in the default existing-browser tab entry) before fixed-site navigation. This inline path uses no helper URL/server and opens no website browser for entry. If the host supplies no prompt value, the same method falls back to an empty nonce-protected local-helper page. Never open Google, show a file selector, or launch the website browser before valid own-site import. The plugin never persists the cookie text to credentials, logs, project files, or output; only row-level detail (row index + rule) is reported. In the inline path, the value necessarily transits the host's own prompt/input channel, whose handling the plugin cannot control; the helper path receives it through the local loopback page. For a missing map, cookie entry stays enabled as step 1: a valid own-site paste starts the isolated browser so the authenticated page can be observed, but confirmation still cannot connect chat until a reviewed map exists. No incomplete map may be bypassed for chat. Keep explicit legacy CLI file/Google paths separate from host option two, not additional host entries.
 
 ## Versioning (owner rule, 2026-12-20)
 
@@ -62,6 +62,10 @@ that map (name=value, headers, curl forms, JSON array/wrapper/single/
 object-map, Netscape, DevTools tab rows; domain-less rows belong to
 the selected site host; a bare value maps only to an exact reviewed
 primary name, otherwise the error names the exact accepted forms).
-After a valid import, signed-in detection and model discovery run
-automatically in the background with no Confirm-tab click; a
-not-signed-in import fails precisely with zero dispatch.
+After a valid import, model discovery runs automatically in the
+background with no Confirm-tab click. Guest-mapped sites (Duck.ai,
+Gemma) can discover as guest, so import success there is recorded
+`signed-in-unproven`, never as signed-in proof; fail-closed sites
+report mapping-required observation; only a login-wall site
+(Arena/DeepSeek) proves not-signed-in, and that import fails
+precisely with zero dispatch.

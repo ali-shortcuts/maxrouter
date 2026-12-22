@@ -180,7 +180,7 @@ const GUIDANCE = {
   BROWSER_HOST_TURN_TIMEOUT: "The host turn exceeded its total active budget (queue, preparation, repair/chunk sends and generation share one deadline, plus one shared human-challenge pause). If it had already been dispatched it is uncertain and will not be resent; inspect the website tab and send the same turn again to reconcile from evidence. Raise turnTimeoutMs in browser.json if this site legitimately needs longer.",
   BROWSER_QUEUE_TIMEOUT: "The turn waited in a local queue past its time cap and was removed; nothing was dispatched and it will not start later. Send again when the running turn finishes.",
   BROWSER_AMBIGUOUS_RESPONSE: "More than one answer was visible; inspect the website tab. Nothing was guessed.",
-  BROWSER_SESSION_CAPACITY: "Restart the host/plugin to reset the local conversation-scope limit.",
+  BROWSER_SESSION_CAPACITY: "A bounded local safety guard is full. Existing exact cached answers remain readable, but no new website message will be sent until the host/plugin restarts; unresolved turns are never evicted to make room.",
   BROWSER_COMPOSER_MISMATCH: "The website composer altered the prompt; nothing was sent. Shorten the prompt and retry.",
   BROWSER_TRANSCRIPT_TOO_LARGE: "Shorten the conversation history and retry.",
   BROWSER_TEXT_ONLY: "This browser bridge accepts text only; images and attachments remain unsupported.",
@@ -249,7 +249,7 @@ const GUIDANCE = {
   BROWSER_ACCOUNT_NOT_CONNECTED: "This account is not connected yet; connect it explicitly (Connect website, or Paste own-site cookies through the masked prompt), then refresh models. Other accounts are not affected.",
   BROWSER_ACCOUNT_IDENTITY_REQUIRED: "Select the account-scoped ui3 model ID listed for this account; unscoped ui2 ids are migration data only and cannot select a model across accounts.",
   BROWSER_ACCOUNT_PROFILE_NOT_FRESH: "Cookie import could not replace this account's site session. Close that account's browser window and try Paste own-site cookies once more, or sign in via Connect website.",
-  EXISTING_BROWSER_NOT_SET_UP: "The MaxRouter extension bridge is not set up yet, so no second Chrome window was opened. One-time setup: load the extension folder unpacked in your already-open Chrome/Edge (chrome://extensions, Developer mode, Load unpacked), run the existing-browser setup with its ID, confirm the registry file once, restart the browser once, then reconnect. Exact steps: docs/EXISTING-BROWSER.md. No cookie paste is used in this mode.",
+  EXISTING_BROWSER_NOT_SET_UP: "The MaxRouter extension bridge is not set up yet, so no second Chrome window was opened. One-time setup: load the extension folder unpacked in your already-open Chrome/Edge (chrome://extensions, Developer mode, Load unpacked), run the existing-browser setup (extension ID is pinned; --extension-id may be omitted), confirm the registry file once, restart the browser once, then reconnect. Exact steps: docs/EXISTING-BROWSER.md. No cookie paste is used in this mode.",
   EXISTING_BROWSER_NOT_CONNECTED: "The MaxRouter extension in your already-open Chrome/Edge is not connected. Open Chrome/Edge with the extension enabled, then reconnect. No cookie paste is used in this mode.",
   EXISTING_BROWSER_TIMEOUT: "The existing-browser tab did not answer in time. Check the website tab in your already-open browser; if a turn was dispatched it will not be resent automatically.",
   EXISTING_BROWSER_SITE_UNSUPPORTED: "Existing-browser model discovery and chat are wired only for Duck.ai, Gemma AI, Arena and DeepSeek Chat. This site fails closed in existing-browser mode; set existingBrowser to false for it to explicitly use the isolated browser instead.",
@@ -1252,9 +1252,11 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
           // entry is the same open-tab + discover flow, labelled so
           // nobody pastes a cookie into it. No prompts are declared.
           type: "oauth",
+          // Name the exact opt-in that reaches cookie paste, so
+          // the default entry never reads as a dead end.
           label: existingUnsupported || existingAccountUnsupported
-            ? "Open website tab · existing browser · chat map missing · no cookie paste"
-            : "Connect website · existing browser tab · no cookie paste",
+            ? "Open website tab · existing browser · chat map missing · no cookie paste (paste needs existingBrowser:false)"
+            : "Connect website · existing browser tab · no cookie paste (paste needs existingBrowser:false)",
           authorize: () => runtime.authorize("browser", undefined, boundTarget)
         } : {
           type: "oauth", label: `Paste own site cookies · empty local field${mappingRequired ? " · session first, chat map pending" : runtime.arenaCandidate ? " · candidate driver, live proof pending" : ""}${binding ? ` · ${binding.label}` : ""}`,
@@ -1422,7 +1424,7 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
                   && error.snifferDetail.length <= 160
                   ? error.snifferDetail : null
                 const stateDetail = typeof error?.stateDetail === "string"
-                  && /^state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,pages\d+$/.test(error.stateDetail)
+                  && /^state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,guardSaturated[01],pages\d+$/.test(error.stateDetail)
                   ? error.stateDetail : null
                 const boundDetail = typeof error?.boundDetail === "string"
                   && /^[a-z-]+(?::[A-Za-z0-9_.-]+)?(?:>\d+)?$/.test(error.boundDetail)
@@ -1474,7 +1476,7 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
                   // Paused/conflict/switch/checkpoint states are 409:
                   // the request conflicts with durable task state and
                   // resumes after the owner action, not a server fault.
-                  status: code === "BROWSER_LOGIN_REQUIRED" || code === "BROWSER_SESSION_EXPIRED" ? 502 : code === "BROWSER_CANCELLED" ? 499 : code === "INVALID_MESSAGES" || code === "BROWSER_TEXT_ONLY" || code.startsWith("BROWSER_TOOL_") || code.startsWith("MODEL_TEST_CLAIM") || code === "BROWSER_UNSUPPORTED_PARAMETER" || code === "BROWSER_INVALID_CONVERSATION" || code === "BROWSER_BOUNDS_EXCEEDED" || code.startsWith("BROWSER_COMPACTION_") || code.startsWith("BROWSER_AGENT_") || code === "BROWSER_ACCOUNT_IDENTITY_REQUIRED" || code === "BROWSER_ACCOUNT_INVALID" ? 400 : code.startsWith("BROWSER_CONVERSATION_") || code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_CONTROL_OBSTRUCTED" || code.startsWith("BROWSER_STALL_") || code.startsWith("BROWSER_SWITCH_") || code === "BROWSER_HANDOFF_INVALID" || code.startsWith("BROWSER_CHECKPOINT_") || code === "BROWSER_PREFLIGHT_MODEL_MISMATCH" || code === "BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY" || code === "BROWSER_DISCOVERY_WOULD_DISTURB" || code.startsWith("BROWSER_ACCOUNT_") || code === "ARENA_TERMS_HUMAN_CHOICE_REQUIRED" || code === "BROWSER_ARENA_TERMS_REQUIRED" ? 409 : 502
+                  status: code === "BROWSER_LOGIN_REQUIRED" || code === "BROWSER_SESSION_EXPIRED" ? 502 : code === "BROWSER_CANCELLED" ? 499 : code === "INVALID_MESSAGES" || code === "BROWSER_TEXT_ONLY" || code.startsWith("BROWSER_TOOL_") || code.startsWith("MODEL_TEST_CLAIM") || code === "BROWSER_UNSUPPORTED_PARAMETER" || code === "BROWSER_INVALID_CONVERSATION" || code === "BROWSER_BOUNDS_EXCEEDED" || code.startsWith("BROWSER_COMPACTION_") || code.startsWith("BROWSER_AGENT_") || code === "BROWSER_ACCOUNT_IDENTITY_REQUIRED" || code === "BROWSER_ACCOUNT_INVALID" ? 400 : code.startsWith("BROWSER_CONVERSATION_") || code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_SESSION_CAPACITY" || code === "BROWSER_CONTROL_OBSTRUCTED" || code.startsWith("BROWSER_STALL_") || code.startsWith("BROWSER_SWITCH_") || code === "BROWSER_HANDOFF_INVALID" || code.startsWith("BROWSER_CHECKPOINT_") || code === "BROWSER_PREFLIGHT_MODEL_MISMATCH" || code === "BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY" || code === "BROWSER_DISCOVERY_WOULD_DISTURB" || code.startsWith("BROWSER_ACCOUNT_") || code === "ARENA_TERMS_HUMAN_CHOICE_REQUIRED" || code === "BROWSER_ARENA_TERMS_REQUIRED" ? 409 : 502
                 })
               }
             }

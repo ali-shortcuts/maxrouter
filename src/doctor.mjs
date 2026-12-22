@@ -892,7 +892,7 @@ export async function runDoctor({
       existingBrowserBridge = { reachable: false, code,
         siteIds: existingSiteIds }
       checks.push({ id: "existing-browser-bridge", ok: false,
-        detail: `${code}: extension bridge not reachable, so Connect for ${existingSiteIds.join(", ")} will fail precisely instead of opening a second Chrome window. One-time setup still missing: load the MaxRouter extension folder unpacked in your already-open Chrome/Edge (chrome://extensions, Developer mode, Load unpacked), run the existing-browser setup with its ID, confirm the registry file once (Windows), restart the browser once, keep it open, then re-run doctor. Exact steps: docs/EXISTING-BROWSER.md.` })
+        detail: `${code}: extension bridge not reachable, so Connect for ${existingSiteIds.join(", ")} will fail precisely instead of opening a second Chrome window. One-time setup still missing: load the MaxRouter extension folder unpacked in your already-open Chrome/Edge (chrome://extensions, Developer mode, Load unpacked), run the existing-browser setup (extension ID is pinned; --extension-id may be omitted), confirm the registry file once (Windows), restart the browser once, keep it open, then re-run doctor. Exact steps: docs/EXISTING-BROWSER.md.` })
     }
   }
   return { ok: checks.every((check) => check.ok), version: buildInfo().version, transport: "browser-ui-only", sites, checks,

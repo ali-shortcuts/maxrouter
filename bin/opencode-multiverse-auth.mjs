@@ -11,6 +11,7 @@ import { existingBrowserCliBugRecord, sendExistingBrowserCommand } from "../src/
 import {
   parseExistingBrowserSetupArgs, setupExistingBrowser
 } from "../src/browser/existing-browser-setup.mjs"
+import { cliErrorCode, formatCliError } from "../src/browser/cli-errors.mjs"
 
 const [command, siteId, ...rest] = process.argv.slice(2)
 const help = `MaxRouter — browser-only plugin (eight sites)
@@ -23,7 +24,7 @@ Commands:
   connect <site-id> [--google | --cookies] [--account <slot>]  (local graphical desktop and interactive terminal)
   accounts list|add|rename|enable|disable|set-active|remove ...  (up to five accounts per site; see below)
   inspect <site-id>  (local graphical desktop and interactive terminal)
-  existing-browser setup --extension-id <id> [--browser chrome|edge]
+  existing-browser setup [--extension-id <id>] [--browser chrome|edge]
   existing-browser ping|open <site-id>|state <site-id>  (tab in already-open Chrome/Edge via extension)
   forget <site-id> <profile-uuid> --confirm
   forget <site-id> --mapping-profile --confirm  (delete the preserved mapping profile reused by Connect while the chat map is missing)
@@ -85,18 +86,32 @@ if (bugsValid) {
         : "Run: maxrouter bugs export"
     ].join("\n"))
   } catch (error) {
-    const code = /^[A-Z][A-Z0-9_]+$/.test(String(error?.message || "").split(":")[0])
-      ? String(error.message).split(":")[0] : "BROWSER_BUG_MONITOR_UNSAFE"
-    console.error(`${code}: bug monitor file was not read or written; check diagnostics directory ownership/permissions locally.`)
+    console.error(formatCliError(error, {
+      fallbackCode: "BROWSER_BUG_MONITOR_UNSAFE",
+      generic: "bug monitor file was not read or written; check diagnostics directory ownership/permissions locally."
+    }))
     process.exitCode = 1
   }
 } else if (command === "doctor" && (!siteId || siteId === "--json" && rest.length === 0)) {
-  const report = await runDoctor()
-  console.log(siteId === "--json" ? JSON.stringify(report, null, 2) : formatReport(report))
-  process.exitCode = report.ok ? 0 : 1
+  try {
+    const report = await runDoctor()
+    console.log(siteId === "--json" ? JSON.stringify(report, null, 2) : formatReport(report))
+    process.exitCode = report.ok ? 0 : 1
+  } catch (error) {
+    console.error(formatCliError(error, {
+      fallbackCode: "BROWSER_DOCTOR_FAILED",
+      generic: "doctor did not finish; check browser.json in the MaxRouter config directory and local file ownership/permissions."
+    }))
+    process.exitCode = 1
+  }
 } else if (command === "existing-browser" && siteId === "setup") {
   const parsed = parseExistingBrowserSetupArgs(rest)
-  if (!parsed) usageError("existing-browser setup requires --extension-id <id> [--browser chrome|edge]")
+  if (!parsed) {
+    const browserIndex = rest.indexOf("--browser")
+    usageError(browserIndex >= 0 && !["chrome", "edge"].includes(rest[browserIndex + 1])
+      ? "existing-browser setup --browser must be chrome or edge (the browser that holds the MaxRouter extension)"
+      : "existing-browser setup accepts [--extension-id <id>] [--browser chrome|edge] with no other arguments (--extension-id may be omitted: the pinned extension identity is assumed)")
+  }
   else {
     const setupStarted = Date.now()
     try {
@@ -104,14 +119,16 @@ if (bugsValid) {
       const setupRecord = existingBrowserCliBugRecord("setup",
         { result: { ok: true }, durationMs: Date.now() - setupStarted })
       await appendBugRecord(setupRecord.siteId, setupRecord.record).catch(() => {})
-      console.log(`Installed native host manifest: ${result.installedManifest ?? result.manifestPath}\n${result.nextStep}`)
+      console.log(`Extension ID (pinned): ${result.extensionId}\nInstalled native host manifest: ${result.installedManifest ?? result.manifestPath}\n${result.nextStep}`)
     } catch (error) {
-      const code = /^[A-Z][A-Z0-9_]+$/.test(String(error?.message || "").split(":")[0])
-        ? String(error.message).split(":")[0] : "EXISTING_BROWSER_FAILED"
+      const code = cliErrorCode(error, "EXISTING_BROWSER_FAILED")
       const setupRecord = existingBrowserCliBugRecord("setup",
         { errorCode: code, durationMs: Date.now() - setupStarted })
       await appendBugRecord(setupRecord.siteId, setupRecord.record).catch(() => {})
-      console.error(`${code}: existing-browser setup did not finish; no token or credential is shown.`)
+      console.error(`${formatCliError(error, {
+        fallbackCode: "EXISTING_BROWSER_FAILED",
+        generic: "existing-browser setup did not finish."
+      })} No token or credential is shown.`)
       process.exitCode = 1
     }
   }
@@ -129,13 +146,15 @@ if (bugsValid) {
     console.log(JSON.stringify(result, null, 2))
     process.exitCode = result.ok ? 0 : 1
   } catch (error) {
-    const code = /^[A-Z][A-Z0-9_]+$/.test(String(error?.message || "").split(":")[0])
-      ? String(error.message).split(":")[0] : "EXISTING_BROWSER_STATE_UNKNOWN"
+    const code = cliErrorCode(error, "EXISTING_BROWSER_STATE_UNKNOWN")
     const cliRecord = existingBrowserCliBugRecord(type,
       { siteId: rest[0] || null, errorCode: code,
         durationMs: Date.now() - started })
     await appendBugRecord(cliRecord.siteId, cliRecord.record).catch(() => {})
-    console.error(`${code}: existing-browser command did not finish; check Chrome/Edge and the MaxRouter extension. No token or credential is shown.`); process.exitCode = 1 }
+    console.error(`${formatCliError(error, {
+      fallbackCode: "EXISTING_BROWSER_STATE_UNKNOWN",
+      generic: "existing-browser command did not finish; check Chrome/Edge and the MaxRouter extension."
+    })} No token or credential is shown.`); process.exitCode = 1 }
 } else if (command === "accounts") {
   process.exitCode = await runAccountsCli([siteId, ...rest].filter((arg) => arg !== undefined))
 } else if (command === "connect" && siteId && connectionArgs(rest) !== null) {
@@ -154,8 +173,10 @@ if (bugsValid) {
       ? "Preserved mapping profile deleted. The next Connect for this site starts a fresh isolated profile. This does not revoke the website's server-side session."
       : "No preserved mapping profile was recorded for this site; nothing was deleted.")
   } catch (error) {
-    const code = /^[A-Z][A-Z0-9_]+$/.test(String(error?.message || "").split(":")[0]) ? String(error.message).split(":")[0] : "PROFILE_DELETE_FAILED"
-    console.error(`${code}: verify the site ID and close the browser first.`)
+    console.error(formatCliError(error, {
+      fallbackCode: "PROFILE_DELETE_FAILED",
+      generic: "verify the site ID and close the browser first."
+    }))
     process.exitCode = 1
   }
 } else if (command === "forget" && siteId && rest[0] && rest[1] === "--confirm" && rest.length === 2) {
@@ -163,11 +184,27 @@ if (bugsValid) {
     await removeProfile(siteId, rest[0])
     console.log("Browser profile deleted. Also remove the connection from Magpie/OpenCode. This does not revoke the website's server-side session.")
   } catch (error) {
-    const code = /^[A-Z][A-Z0-9_]+$/.test(String(error?.message || "").split(":")[0]) ? String(error.message).split(":")[0] : "PROFILE_DELETE_FAILED"
-    console.error(`${code}: verify site/profile ID and close the browser first.`)
+    console.error(formatCliError(error, {
+      fallbackCode: "PROFILE_DELETE_FAILED",
+      generic: "verify site/profile ID and close the browser first."
+    }))
     process.exitCode = 1
   }
 } else {
   if (!command || ["help", "--help", "-h"].includes(command)) console.log(help)
+  else if (command === "connect")
+    usageError(siteId
+      ? "connect accepts only [--google | --cookies] [--account <slot>] after the site ID; mixed or unknown flags are refused"
+      : "connect requires a site ID: maxrouter connect <site-id> [--google | --cookies]")
+  else if (command === "existing-browser")
+    usageError("existing-browser requires setup, ping, open <site-id> or state <site-id>")
+  else if (command === "doctor")
+    usageError("doctor accepts only [--json]")
+  else if (command === "inspect")
+    usageError("inspect requires exactly one site ID: maxrouter inspect <site-id>")
+  else if (command === "forget")
+    usageError("forget requires <site-id> <profile-uuid> --confirm or <site-id> --mapping-profile --confirm")
+  else if (command === "bugs")
+    usageError("bugs accepts only [export|timeline] [--json] [--site <site-id>] [--limit <1-300>]")
   else usageError(`unknown or malformed command: ${command}`)
 }
