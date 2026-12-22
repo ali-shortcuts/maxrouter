@@ -12,7 +12,7 @@ This is not native function calling implemented by Duck.ai/Gemma/Arena. It is an
 
 ### 1. Build the local package
 
-Requirements for this repository: Windows 10/11, Node.js 20+, a graphical desktop, and installed Chrome or Edge. Use a stable checkout path; do not point OpenCode at a temporary download directory.
+Requirements for this repository: Windows 10/11 (the supported product platform; macOS and Linux are not supported, and any POSIX-shell snippets in this repository are source-checkout/CI equivalents, not a supported macOS/Linux product route), Node.js 20+, a graphical desktop, and installed Chrome or Edge. Use a stable checkout path; do not point OpenCode at a temporary download directory.
 
 From the repository directory:
 
@@ -109,9 +109,9 @@ Before a long coding run, checkpoint the workspace so a stall or a bad edit is r
 | AskAI.free | Incomplete | No reviewed chat map; chat fails closed |
 | T3 Chat | Partial | Assistant/completion and full picker mapping are missing; CAPTCHA/rate-limit gates are not bypassed |
 | Infinall | Incomplete | No reviewed chat map; own-site cookie entry is session observation only |
-| Arena | Incomplete | Authenticated chat map and reply extraction are missing; cookie entry is session observation only |
+| Arena | Candidate structural | Chat+Text/Code driver dispatches only when every locator validates uniquely on the signed-in page, otherwise zero dispatch; `chatMapped=false`, live plugin proof UNVERIFIED pending owner sign-in |
 
-Five website maps remain incomplete: G4F, AskAI, T3, Infinall and Arena. DeepSeek Chat's structural toggle-mode driver is ready but login-gated, with plugin live proof pending owner sign-in (docs/DEEPSEEK-CHAT.md). All eight `liveChatVerified` flags remain false until each site's full live and installed-host criteria are met. A cookie cannot supply missing DOM selectors.
+Four sites fail closed with zero models: G4F, AskAI, T3 and Infinall. Arena has a candidate structural driver (conditional dispatch only, no complete reviewed selector map), and DeepSeek Chat's structural toggle-mode driver is login-gated (four modes signed-in, zero signed-out), with plugin live proof UNVERIFIED pending owner sign-in (docs/DEEPSEEK-CHAT.md). All eight `liveChatVerified` flags remain false until each site's full live and installed-host criteria are met. A cookie cannot supply missing DOM selectors.
 
 ## Mode B: MCP companion (advice, or host-executed tool loop)
 
@@ -272,6 +272,6 @@ A valid cookie can establish a website session only where the website accepts it
 | AskAI.free | No reviewed chat map | Cookie entry is setup/observation only |
 | T3 Chat | Partial map; assistant/completion and full picker remain missing | A cookie cannot solve the CAPTCHA gate or fill the map |
 | Infinall | No reviewed chat map; email/login session not accepted here | Cookie entry is setup/observation only; value-only `refresh_token` parsing is not live login proof |
-| Arena | No reviewed chat map; authenticated chat remains unavailable here | Cookie entry is setup/observation only |
+| Arena | Candidate structural driver; no complete reviewed selector map, conditional dispatch only | Cookie entry is setup/observation only and cannot supply the signed-in structural evidence |
 
-For incomplete maps, the plugin fails closed rather than guessing selectors or claiming success. On a map-incomplete site, cookie entry can be enabled only as a session-observation step where the setup explicitly says so; it still cannot connect chat or confirm a completed model integration. Five maps remain incomplete (G4F, AskAI, T3, Infinall and Arena), and all eight `liveChatVerified` flags remain false until separate live-site and installed-host acceptance is completed. See [READINESS.md](READINESS.md), [BROWSER-MAPPING.md](BROWSER-MAPPING.md) and [SEVEN-SITE-COMPLETION-AUDIT.md](SEVEN-SITE-COMPLETION-AUDIT.md).
+For incomplete maps, the plugin fails closed rather than guessing selectors or claiming success. On a map-incomplete site, cookie entry can be enabled only as a session-observation step where the setup explicitly says so; it still cannot connect chat or confirm a completed model integration. Four sites fail closed with zero models (G4F, AskAI, T3, Infinall), Arena is candidate-structural only, and all eight `liveChatVerified` flags remain false until separate live-site and installed-host acceptance is completed. See [READINESS.md](READINESS.md), [BROWSER-MAPPING.md](BROWSER-MAPPING.md) and [SEVEN-SITE-COMPLETION-AUDIT.md](SEVEN-SITE-COMPLETION-AUDIT.md).

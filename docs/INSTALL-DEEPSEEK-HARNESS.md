@@ -5,13 +5,13 @@ This integration supports two separate DSH paths: an experimental native `LlmAda
 There are two distinct ways to use a website model with an agent:
 
 - **MCP companion mode:** DSH's selected primary model stays in charge and calls MaxRouter browser tools as separate text-advice tools — or, when it explicitly passes its tool schemas to `maxrouter_chat`, as a host-executed tool loop whose one returned `toolCall` DSH executes under its own permissions; it then continues with its own filesystem, shell and other DSH tools. The MCP server itself executes no local tool.
-- **Also available experimentally: website model as DSH's primary LLM provider.** This repository includes a DSH `LlmAdapter` plugin with eight registered routes (Duck.ai, G4F, AskAI, T3, Gemma, Infinall and Arena). Only connected sites with complete reviewed chat maps expose models; at this revision Duck.ai and Gemma pass that gate. This is a browser text bridge, not native website function calling, and still needs acceptance in an installed DSH session.
+- **Also available experimentally: website model as DSH's primary LLM provider.** This repository includes a DSH `LlmAdapter` plugin with eight registered routes (Duck.ai, G4F, AskAI, T3, Gemma, Infinall, Arena and DeepSeek Chat). Only connected sites whose driver validates expose models; at this revision Duck.ai and Gemma are selectable, Arena is candidate-structural (conditional dispatch only), DeepSeek Chat lists four toggle modes only signed-in, and G4F/AskAI/T3/Infinall fail closed with zero models. This is a browser text bridge, not native website function calling, and still needs acceptance in an installed DSH session.
 
 The configuration below follows DSH's official [`dsh-mcp-client` package guide](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md), which documents stdio servers, the `serverName` namespace and the `mcp__<serverName>__<tool>` model-facing tool names.
 
 ## Requirements
 
-- Windows 10/11, Node.js 20+, a local graphical desktop and installed Chrome or Edge for this repository's browser runtime.
+- Windows 10/11 (the supported product platform; macOS and Linux are not supported — POSIX-shell snippets in this repository are source-checkout/CI equivalents only), Node.js 20+, a local graphical desktop and installed Chrome or Edge for this repository's browser runtime.
 - **The DSH host has a separate, newer Node requirement.** The official DSH CLI manifest checked on 2026-12-19 identifies version `0.3.0-rc.4` and declares Node.js `^24.22.3 || >=26.13.1`. Run DSH itself on a Node version satisfying the engine of the exact DSH release you install; the MaxRouter package's Node 20 minimum does not lower DSH's requirement.
 - The MaxRouter repository installed at a stable path with its npm dependencies installed.
 - A DSH installation with its core `@deepseek-ai/dsh-llm`, `@deepseek-ai/cordis`, `@deepseek-ai/dsh-brand` and `@deepseek-ai/schemastery` packages; `@deepseek-ai/dsh-mcp-client` is needed only for MCP companion mode.

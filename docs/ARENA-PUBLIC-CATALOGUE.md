@@ -126,7 +126,7 @@ It proves only that these labels and controls were visible in an anonymous publi
 - a completed answer, final-answer selector, stop/error lifecycle or same-tab continuation;
 - authenticated readiness or installed OpenCode/DSH/Magpie acceptance.
 
-The eight-site browser integration (seven registered plus the DeepSeek candidate) remains fail-closed where unmapped. Arena is still **not chat-ready** until a permitted authenticated map, one completed non-sensitive turn, same-tab follow-up/cache and installed-host acceptance are separately verified.
+Current state (supersedes this 2026-12-19 snapshot's framing): eight sites are registered. Arena now has a candidate structural driver for Chat+Text/Code that dispatches only when every role/accessible-name locator validates uniquely on the current signed-in page and otherwise fails closed with zero dispatch (`chatMapped=false`, `liveChatVerified=false`); DeepSeek Chat is the registered eighth site (login-gated structural driver, zero modes signed-out). Four sites fail closed with zero models (G4F, AskAI.free, T3 Chat, Infinall). Arena live plugin proof remains UNVERIFIED pending owner manual sign-in, one completed non-sensitive turn, same-tab follow-up/cache and installed-host acceptance. See READINESS.md.
 
 
 ## Owner-local authenticated menu inspection
