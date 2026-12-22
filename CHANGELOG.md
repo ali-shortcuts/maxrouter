@@ -4,6 +4,16 @@ All notable changes to this project are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- CLI errors keep their precise guidance: `existing-browser ping`
+  before setup now prints the setup step instead of a generic line,
+  and setup/connect/inspect/forget/bugs/doctor failures surface the
+  fixed local next step for their error code (browser.json, extension
+  ID, browser choice, site ID, account binding). Raw browser/site
+  error detail stays code-only; no token, cookie or credential is
+  shown.
+
 ## [0.4] - 2026-12-21
 
 - Proof status aligned to the 2026-12-21 live evidence: Gemma guest
