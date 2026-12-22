@@ -122,7 +122,7 @@ if (bugsValid) {
       const setupRecord = existingBrowserCliBugRecord("setup",
         { result: { ok: true }, durationMs: Date.now() - setupStarted })
       await appendBugRecord(setupRecord.siteId, setupRecord.record).catch(() => {})
-      console.log(`Installed native host manifest for ${result.browser === "edge" ? "Microsoft Edge" : "Google Chrome"} (extension ID pinned: ${result.extensionId}): ${result.installedManifest ?? result.manifestPath}\n${result.nextStep}`)
+      console.log(`Extension ID (pinned): ${result.extensionId}\nInstalled native host manifest for ${result.browser === "edge" ? "Microsoft Edge" : "Google Chrome"}: ${result.installedManifest ?? result.manifestPath}\n${result.nextStep}`)
     } catch (error) {
       const code = cliErrorCode(error, "EXISTING_BROWSER_FAILED")
       const setupRecord = existingBrowserCliBugRecord("setup",
