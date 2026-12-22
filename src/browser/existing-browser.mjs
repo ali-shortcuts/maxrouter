@@ -446,6 +446,18 @@ const tokenRefusal = () => new Error(
  * ACLs; symlink, shape and size refusal still apply there.
  */
 export async function readExistingBrowserToken(tokenFile) {
+  // O_NOFOLLOW does not exist on Windows, where open() would follow
+  // a planted symlink/reparse point to a known token value. Refuse
+  // any non-regular or symlinked entry by lstat first on every
+  // platform, then bind the opened handle to that same file
+  // identity so a swap between check and open is also refused.
+  let entry
+  try { entry = await lstat(tokenFile) } catch (error) {
+    if (error?.code === "ENOENT")
+      throw new Error("EXISTING_BROWSER_NOT_SET_UP: run maxrouter existing-browser setup first")
+    throw tokenRefusal()
+  }
+  if (!entry.isFile() || entry.isSymbolicLink()) throw tokenRefusal()
   let handle
   try {
     handle = await open(tokenFile,
@@ -458,7 +470,8 @@ export async function readExistingBrowserToken(tokenFile) {
   }
   try {
     const stat = await handle.stat()
-    if (!stat.isFile() || stat.size > 256
+    if (!stat.isFile() || stat.dev !== entry.dev || stat.ino !== entry.ino
+      || stat.size > 256
       || (process.platform !== "win32" && (stat.nlink > 1
         || (stat.mode & 0o077) !== 0
         || (typeof process.getuid === "function"

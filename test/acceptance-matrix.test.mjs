@@ -1,6 +1,7 @@
 import { test, expect } from "bun:test"
 import { readFileSync } from "node:fs"
 import { spawnSync } from "node:child_process"
+import { fileURLToPath } from "node:url"
 import {
   MATRIX_SITES, MATRIX_ROWS, MATRIX_FAULTS, expectedCell,
   matrixGroundingProblems, runAcceptanceMatrix,
@@ -117,7 +118,7 @@ test("committed report file matches the seeded matrix exactly", () => {
 test("report CLI rejects out-of-bound iterations cleanly, no stack trace", () => {
   for (const iterations of ["0", "26", "100"]) {
     const run = spawnSync(process.execPath, [
-      new URL("../scripts/acceptance-matrix-report.mjs", import.meta.url).pathname,
+      fileURLToPath(new URL("../scripts/acceptance-matrix-report.mjs", import.meta.url)),
       "--seed", "1", "--iterations", iterations
     ], { encoding: "utf8" })
     expect(run.status).toBe(2)

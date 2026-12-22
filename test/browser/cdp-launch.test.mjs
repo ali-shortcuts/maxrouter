@@ -89,7 +89,7 @@ test("direct launch attaches over loopback, denies downloads, close shuts browse
     const sent = []
     const spawns = []
     const context = await launchIsolatedBrowser({
-      profileDir: dir, channel: "chrome",
+      profileDir: dir, channel: "chrome", platform: "linux", env: {},
       fileExists: async (path) => path === "/usr/bin/google-chrome",
       reservePortImpl: async () => 49152,
       spawnImpl: (exe, args, options) => {

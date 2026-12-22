@@ -227,8 +227,10 @@ describe("existing-browser setup and doctor", () => {
         execPath: process.execPath, packageRoot: process.cwd()
       })
       expect(first.installedManifest).toContain("NativeMessagingHosts")
-      const tokenMode = (await stat(join(dir, "existing-browser.token"))).mode & 0o777
-      expect(tokenMode).toBe(0o600)
+      if (process.platform !== "win32") {
+        const tokenMode = (await stat(join(dir, "existing-browser.token"))).mode & 0o777
+        expect(tokenMode).toBe(0o600)
+      }
       const token = await readFile(join(dir, "existing-browser.token"), "utf8")
       await setupExistingBrowser({
         extensionId: "a".repeat(32), browser: "edge",

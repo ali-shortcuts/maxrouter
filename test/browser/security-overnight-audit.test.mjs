@@ -83,8 +83,11 @@ describe("existing-browser token trust", () => {
         join(config, "existing-browser.token"), "utf8")).trim()
       expect(token).not.toBe(planted)
       expect(token).toMatch(/^[0-9a-f]{64}$/)
-      expect((await stat(join(config, "existing-browser.token"))).mode & 0o777)
-        .toBe(0o600)
+      // Windows mode bits do not describe ACLs (0666 always);
+      // owner-only mode is a POSIX assertion, ACLs unverified there.
+      if (process.platform !== "win32")
+        expect((await stat(join(config, "existing-browser.token"))).mode & 0o777)
+          .toBe(0o600)
     })
   })
   test("setup refuses a symlinked config directory", async () => {
@@ -343,7 +346,10 @@ describe("prototype extension policy", () => {
 })
 
 describe("config executable trust", () => {
-  test("a world-writable parent directory can swap the binary", async () => {
+  // POSIX mode semantics: chmod 0777 is a no-op for ACLs on
+  // Windows, where trust checks enforce symlink refusal only.
+  test.skipIf(process.platform === "win32")(
+    "a world-writable parent directory can swap the binary", async () => {
     await withTemp(async (dir) => {
       const bin = join(dir, "chrome")
       await writeFile(bin, "#!/bin/sh\n", { mode: 0o755 })
