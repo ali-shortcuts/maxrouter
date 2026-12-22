@@ -232,6 +232,56 @@ native-host manifest in the browser's per-user directory (no `.reg`
 step). Invalid input is refused before anything is written; the token
 file is owner-only and setup never writes through a symlink.
 
+## Windows troubleshooting (plain Persian/English)
+
+راهنمای ساده — اگر وصل نشد، فقط یک مرورگر را باز نگه دارید (همان Chrome
+یا Edge که افزونه MaxRouter در آن است؛ مرورگر دوم باز نکنید) و به ترتیب
+بررسی کنید:
+
+1. افزونه در همان مرورگر فعال است (`chrome://extensions` یا
+   `edge://extensions`، Developer mode روشن، کارت «MaxRouter Existing
+   Browser» فعال).
+2. setup برای همان مرورگر اجرا شده (`--browser chrome` برای Chrome و
+   `--browser edge` برای Edge؛ هر دو را با هم ننویسید).
+3. فایل `maxrouter-existing-browser.reg` یک بار با دو کلیک و **Yes**
+   تأیید شده.
+4. مرورگر بعد از setup یک بار **کامل** بسته (همه پنجره‌ها) و دوباره باز
+   شده؛ بستن یک پنجره وقتی مرورگر در پس‌زمینه باز است کافی نیست.
+5. پوشه MaxRouter جابه‌جا یا حذف نشده؛ اگر شد، setup و قدم `.reg` را
+   دوباره انجام دهید.
+6. بعد اجرا کنید: `existing-browser ping` با مسیر کامل (setup همان دستور
+   آماده را چاپ می‌کند؛ `maxrouter` لازم نیست روی PATH باشد). خروجی JSON
+   است و زیر آن راهنمای ساده فارسی/انگلیسی قدم بعدی را می‌گوید.
+   `doctor` هم قدم اول را بالای گزارش می‌نویسد.
+
+ورود به سایت و «Verify you are human» همیشه با دست خودتان در همان تب
+است. هیچ کوکی، رمز یا توکنی را در چت، issue یا فایل نفرستید.
+
+Plain guide — if Connect fails, keep only one browser open (the Chrome
+or Edge that holds the MaxRouter extension; never a second browser)
+and check in order:
+
+1. The extension is enabled in that same browser
+   (`chrome://extensions` or `edge://extensions`, Developer mode on,
+   the "MaxRouter Existing Browser" card enabled).
+2. Setup was run for that same browser (`--browser chrome` for
+   Chrome, `--browser edge` for Edge; never both in one command).
+3. `maxrouter-existing-browser.reg` was double-clicked once and
+   confirmed with **Yes**.
+4. The browser was **fully** closed (all windows) and reopened once
+   after setup; closing one window while it keeps running in the
+   background is not enough.
+5. The MaxRouter folder was not moved or deleted; if it was, re-run
+   setup and the `.reg` step.
+6. Then run `existing-browser ping` with the full path (setup prints
+   the ready command; `maxrouter` need not be on PATH). The output is
+   JSON with a plain Persian/English next step under it, and `doctor`
+   prints the first step at the top of its report.
+
+Sign-in and "Verify you are human" are always yours to do in that
+tab. Never send a cookie, password or token in chat, an issue or a
+file.
+
 ## Security boundaries
 
 - Commands are a closed set (`ping`, `open-site`, `site-state`,

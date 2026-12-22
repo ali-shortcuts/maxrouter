@@ -11,7 +11,7 @@ import { MODEL_TEST_TIERS, activeToolOptIn, toolOptInGuidance } from "./browser/
 import { testedFlagsOf } from "./browser/provider.mjs"
 import { bugMonitorSummary, siteBugMonitorSummary } from "./browser/bug-monitor.mjs"
 import { EXISTING_BROWSER_CHAT_SITES, sendExistingBrowserCommand } from "./browser/existing-browser.mjs"
-
+import { existingBrowserDoctorGuidance } from "./browser/existing-browser-guidance.mjs"
 // Security warnings are checks with ok:true and warning:true: they
 // never fail the report by themselves, but they are always shown.
 // Pure and exported so the Windows branch is fixture-testable.
@@ -915,7 +915,14 @@ export function formatReport(report) {
         + `${b.lastGate ? ` gate=${b.lastGate}` : ""}`
         + `${b.lastGateSignal ? ` signal=${b.lastGateSignal}` : ""}`
         + ` retry=${b.lastRetrySafety ?? "unknown"}` })
+  // Plain Persian/English first step for existing-browser sites,
+  // directly under the headline: it must not be buried under the
+  // per-site readiness blocks below.
+  const ebGuidance = existingBrowserDoctorGuidance(
+    (report.sites ?? []).filter((site) => site.existingBrowser)
+      .map((site) => site.id))
   return [`MaxRouter doctor: ${report.ok ? "configuration ready (not a live test)" : "setup required"}`,
+    ...(ebGuidance ? [ebGuidance] : []),
     ...report.checks.map((check) => `${check.warning ? "WARN" : check.ok ? "OK" : "FAIL"} ${check.id}${check.detail ? `: ${check.detail}` : ""}`),
     ...bugLine,
     ...bugSiteLines,
