@@ -7,7 +7,8 @@ import {
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
-  ExistingBrowserRuntime, NativeMessageDecoder, existingBrowserPaths,
+  EXISTING_BROWSER_EXTENSION_ID, ExistingBrowserRuntime,
+  NativeMessageDecoder, existingBrowserPaths,
   sendExistingBrowserCommand, validateExistingBrowserCommand,
   validateExistingBrowserResponse
 } from "../../src/browser/existing-browser.mjs"
@@ -211,7 +212,8 @@ describe("existing-browser IPC authentication", () => {
             expect(body.mac).toBe(mac)
             expect(JSON.stringify(body)).not.toContain(token)
             socket.end(`${JSON.stringify(
-              { requestId: body.command.requestId, ok: true, state: "ready" })}\n`)
+              { requestId: body.command.requestId, ok: true, state: "ready",
+                extensionId: EXISTING_BROWSER_EXTENSION_ID })}\n`)
           }
         })
       })
@@ -223,6 +225,55 @@ describe("existing-browser IPC authentication", () => {
           { paths: { tokenFile: join(dir, "existing-browser.token"), ipcPath } })
         expect(response.ok).toBe(true)
       } finally { server.close() }
+    })
+  })
+})
+
+describe("existing-browser ping identity", () => {
+  const listen = (server, path) => new Promise((resolve) =>
+    server.listen(path, resolve))
+  const pingWith = async (dir, replyFields) => {
+    const token = "f".repeat(64)
+    await writeFile(join(dir, "existing-browser.token"), `${token}\n`,
+      { mode: 0o600 })
+    const server = createServer((socket) => {
+      socket.setEncoding("utf8")
+      let text = ""
+      socket.on("data", (chunk) => {
+        text += chunk
+        const lines = text.split("\n").filter(Boolean)
+        if (lines.length === 1) {
+          const hello = JSON.parse(lines[0])
+          socket.write(`${JSON.stringify({ proof: createHmac("sha256",
+            token).update(`server:${hello.nonce}`).digest("hex") })}\n`)
+        } else if (lines.length === 2) {
+          const body = JSON.parse(lines[1])
+          socket.end(`${JSON.stringify({ requestId:
+            body.command.requestId, ok: true, state: "ready",
+            ...replyFields })}\n`)
+        }
+      })
+    })
+    const ipcPath = join(dir, "bridge.sock")
+    await listen(server, ipcPath)
+    try {
+      return await sendExistingBrowserCommand(
+        { type: "ping", requestId: "request-1" },
+        { paths: { tokenFile: join(dir, "existing-browser.token"),
+          ipcPath } })
+    } finally { server.close() }
+  }
+  test("wrong extension identity fails ping closed, versions matching", async () => {
+    await withTemp(async (dir) => {
+      await expect(pingWith(dir, { extensionId: "a".repeat(32),
+        extensionVersion: "0.4", hostVersion: "0.4" }))
+        .rejects.toThrow("EXISTING_BROWSER_EXTENSION_ID_MISMATCH")
+    })
+  })
+  test("old copy reporting no identity fails ping closed", async () => {
+    await withTemp(async (dir) => {
+      await expect(pingWith(dir, {}))
+        .rejects.toThrow("EXISTING_BROWSER_EXTENSION_ID_MISMATCH")
     })
   })
 })

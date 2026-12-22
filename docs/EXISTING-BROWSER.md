@@ -53,8 +53,21 @@ and Chrome remote-debugging change
   mismatch precisely (old/wrong copy) instead of installing a dead
   bridge; the flag may be omitted. `ping` reports
   `extensionId`/`extensionVersion`/`hostVersion` plus this client's
-  version and a `versionSkew` flag, so a stale second package copy
-  is a named state, not a generic failure.
+  version, an `identityMismatch` verdict and a `versionSkew` flag,
+  so a stale second package copy is a named state, not a generic
+  failure. Identity is part of skew: a connected extension whose
+  reported ID is not the pinned ID (or an old copy reporting none)
+  fails ping closed with
+  `EXISTING_BROWSER_EXTENSION_ID_MISMATCH` and the exact next step,
+  even if its versions match. `open`/`state` replies carry
+  `contentExtensionVersion` (the version of the content script
+  actually running in that tab) plus `contentVersionSkew`, so a
+  stale content script left in an already-open tab after an
+  extension reload is visible; reload the tab to update it. The
+  pinned public key is identity stability, not authentication —
+  anyone can copy a public key — so the setup token/HMAC remains
+  the command authentication boundary; rotating identity means a
+  new key, a new ID, and re-running setup plus one browser restart.
 - CLI: `maxrouter existing-browser setup [--extension-id <id>]
   [--browser chrome|edge]`, `ping`, `open <site-id>`, and
   `state <site-id>`.

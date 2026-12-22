@@ -70,11 +70,21 @@ async function tabState(tab, siteId) {
       origin: SITES[siteId].origin, state: "challenge",
       session: "browser-managed", guidance: "manual-verification" };
   let state = tab.status === "loading" ? "loading" : "unknown";
+  let contentExtensionVersion;
   try {
     const result = await chrome.tabs.sendMessage(tab.id, { type: "maxrouter-state" });
     if (["ready", "challenge", "login-required", "loading", "unknown"].includes(result?.state)) state = result.state;
+    // Forward only the closed two-number display-version shape (or
+    // "unknown"); a stale content script left in this already-open
+    // tab after an extension reload then reports its real version
+    // instead of the value being dropped here.
+    if (typeof result?.extensionVersion === "string"
+      && /^(?:\d+\.\d+|unknown)$/.test(result.extensionVersion))
+      contentExtensionVersion = result.extensionVersion;
   } catch {}
   return { tabId: tab.id, windowId: tab.windowId, origin: SITES[siteId].origin, state,
+    ...(contentExtensionVersion !== undefined
+      ? { contentExtensionVersion } : {}),
     session: "browser-managed",
     guidance: state === "challenge" ? "manual-verification" : state === "login-required" ? "manual-sign-in" : "none" };
 }

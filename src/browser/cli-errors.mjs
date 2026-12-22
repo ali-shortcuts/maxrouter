@@ -44,7 +44,7 @@ const NEXT_STEP = Object.freeze({
   EXISTING_BROWSER_EXTENSION_ID_INVALID:
     "check the ID on the MaxRouter Existing Browser card in chrome://extensions (or edge://extensions) against the pinned identity setup names, remove any old or wrong copy, Load unpacked this package's extension folder, then run setup again (--extension-id may be omitted)",
   EXISTING_BROWSER_EXTENSION_ID_MISMATCH:
-    "this is an old or wrong extension copy: remove it in chrome://extensions (or edge://extensions), Load unpacked this package's extension folder, confirm the ID shown is the pinned identity, then run setup again (--extension-id may be omitted) and restart the browser once; nothing was written",
+    "this is an old or wrong extension copy: remove it in chrome://extensions (or edge://extensions), Load unpacked this package's extension folder, confirm the ID shown is the pinned identity, then run setup again (--extension-id may be omitted) and restart the browser once; nothing was sent",
   EXISTING_BROWSER_HOST_PATH_INVALID:
     "check the --browser value (chrome or edge) and that the setup target files are regular files you own, then run setup again",
   EXISTING_BROWSER_IPC_OCCUPIED:

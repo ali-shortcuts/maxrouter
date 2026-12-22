@@ -73,11 +73,18 @@ export const validExistingBrowserVersion = (value) =>
   typeof value === "string" && DISPLAY_VERSION.test(value)
 // Version handshake verdict for a ping reply: skew is true when any
 // reporting peer (extension, native host) differs from this client,
-// or fails to report a version at all (an old copy). Two package
-// copies (Magpie's plugin and the folder the native host points
-// into) therefore surface as a named state, never a generic failure.
+// or fails to report a version at all (an old copy). Identity is
+// part of the verdict: a reported extension ID that is not the
+// pinned identity (or no ID at all, an old copy) is an identity
+// mismatch and therefore skew, never a clean result — a stale or
+// wrong extension copy reporting matching versions must not pass.
+// Two package copies (Magpie's plugin and the folder the native
+// host points into) therefore surface as a named state, never a
+// generic failure. The pinned key is identity stability, not
+// authentication: the setup token/HMAC remains the command
+// authentication boundary.
 export function existingBrowserVersionSkew({
-  clientVersion, extensionVersion, hostVersion
+  clientVersion, extensionId, extensionVersion, hostVersion
 } = {}) {
   const client = validExistingBrowserVersion(clientVersion)
     ? clientVersion : "unknown"
@@ -85,11 +92,14 @@ export function existingBrowserVersionSkew({
     ? extensionVersion : "unknown"
   const host = validExistingBrowserVersion(hostVersion)
     ? hostVersion : "unknown"
+  const identityMismatch = extensionId !== EXISTING_BROWSER_EXTENSION_ID
   return Object.freeze({
     clientVersion: client, extensionVersion: extension,
     hostVersion: host,
-    versionSkew: client === "unknown" || extension !== client
-      || host !== client
+    expectedExtensionId: EXISTING_BROWSER_EXTENSION_ID,
+    identityMismatch,
+    versionSkew: identityMismatch || client === "unknown"
+      || extension !== client || host !== client
   })
 }
 // Host credential profile sentinel: there is no isolated profile in
@@ -194,7 +204,7 @@ export function validateExistingBrowserCommand(value) {
 export function validateExistingBrowserResponse(value, requestId, commandType = null) {
   if (!value || typeof value !== "object" || Array.isArray(value) || value.requestId !== requestId
     || typeof value.ok !== "boolean") throw invalidResponse()
-  const allowed = new Set(["requestId", "ok", "siteId", "tabId", "windowId", "origin", "state", "created", "error", "session", "guidance", "models", "text", "dispatched", "extensionId", "extensionVersion", "hostVersion"])
+  const allowed = new Set(["requestId", "ok", "siteId", "tabId", "windowId", "origin", "state", "created", "error", "session", "guidance", "models", "text", "dispatched", "extensionId", "extensionVersion", "hostVersion", "contentExtensionVersion"])
   if (Object.keys(value).some((key) => !allowed.has(key))) throw invalidResponse()
   if (value.siteId !== undefined && !isExistingBrowserSiteId(value.siteId)) throw invalidResponse()
   if (value.origin !== undefined && value.origin !== EXISTING_BROWSER_SITES[value.siteId]?.origin)
@@ -214,7 +224,8 @@ export function validateExistingBrowserResponse(value, requestId, commandType = 
       throw invalidResponse()
   if (value.extensionId !== undefined
     && !/^[a-p]{32}$/.test(value.extensionId)) throw invalidResponse()
-  for (const key of ["extensionVersion", "hostVersion"])
+  for (const key of ["extensionVersion", "hostVersion",
+    "contentExtensionVersion"])
     if (value[key] !== undefined
       && !validExistingBrowserVersion(value[key]))
       throw invalidResponse()
@@ -255,6 +266,14 @@ export function validateExistingBrowserResponse(value, requestId, commandType = 
     if (commandType !== "ping" && (value.extensionId !== undefined
       || value.extensionVersion !== undefined
       || value.hostVersion !== undefined)) throw invalidResponse()
+    // The content script's own version rides only on tab-state
+    // replies (open-site/site-state), where the background worker
+    // forwards the state probe's closed version shape; a stale
+    // content script left in an already-open tab after an extension
+    // reload is then visible instead of dead data.
+    if (commandType !== "open-site" && commandType !== "site-state"
+      && value.contentExtensionVersion !== undefined)
+      throw invalidResponse()
   }
   return Object.freeze({ ...value, ...(models ? { models } : {}) })
 }
@@ -644,16 +663,52 @@ export async function sendExistingBrowserCommand(command, { paths = existingBrow
         try {
           const result = validateExistingBrowserResponse(
             message, checked.requestId, checked.type)
-          // Ping carries the version handshake: annotate this
-          // client's own version and the skew verdict so CLI/doctor
-          // callers surface a stale extension/host copy precisely.
-          return finish(null, checked.type === "ping" && result.ok
-            ? Object.freeze({ ...result,
-              ...existingBrowserVersionSkew({
-                clientVersion: buildInfo().version,
-                extensionVersion: result.extensionVersion,
-                hostVersion: result.hostVersion }) })
-            : result)
+          // Ping carries the identity/version handshake. A reported
+          // extension ID that is not the pinned identity (or none,
+          // an old copy) fails closed with the exact next step: a
+          // wrong/stale extension must never look like a healthy
+          // bridge. Version-only skew stays a named advisory state
+          // on the successful ping so CLI/doctor callers surface a
+          // stale extension/host copy precisely.
+          if (checked.type === "ping" && result.ok) {
+            const verdict = existingBrowserVersionSkew({
+              clientVersion: buildInfo().version,
+              extensionId: result.extensionId,
+              extensionVersion: result.extensionVersion,
+              hostVersion: result.hostVersion })
+            if (verdict.identityMismatch)
+              return finish(new Error(
+                "EXISTING_BROWSER_EXTENSION_ID_MISMATCH: "
+                + (result.extensionId
+                  ? `the connected extension ID ${result.extensionId} `
+                  : "the connected extension reported no ID (an old "
+                    + "copy) and ")
+                + `is not the pinned MaxRouter identity `
+                + `${EXISTING_BROWSER_EXTENSION_ID}; this is an old `
+                + `or wrong extension copy. Remove it in `
+                + `chrome://extensions (edge://extensions on Edge), `
+                + `Load unpacked the extension folder from this `
+                + `package, confirm the ID shown is `
+                + `${EXISTING_BROWSER_EXTENSION_ID}, then run `
+                + `maxrouter existing-browser setup again and restart `
+                + `the browser once. Nothing was sent`))
+            return finish(null,
+              Object.freeze({ ...result, ...verdict }))
+          }
+          // Tab-state replies carry the content script's version;
+          // annotate whether it skews from this client so a stale
+          // content script in an already-open tab is named.
+          if ((checked.type === "open-site"
+              || checked.type === "site-state") && result.ok
+            && result.contentExtensionVersion !== undefined) {
+            const clientVersion = buildInfo().version
+            return finish(null, Object.freeze({ ...result,
+              clientVersion: validExistingBrowserVersion(clientVersion)
+                ? clientVersion : "unknown",
+              contentVersionSkew:
+                result.contentExtensionVersion !== clientVersion }))
+          }
+          return finish(null, result)
         } catch (error) { return finish(error) }
       }
     })

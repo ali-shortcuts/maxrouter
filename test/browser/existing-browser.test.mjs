@@ -118,14 +118,41 @@ describe("existing-browser mode", () => {
     expect(() => validateExistingBrowserResponse(
       { ...ping, extensionId: "z".repeat(32) }, "request-1", "ping")).toThrow()
     expect(existingBrowserVersionSkew({ clientVersion: "0.4",
-      extensionVersion: "0.4", hostVersion: "0.4" }).versionSkew).toBe(false)
+      extensionId: EXISTING_BROWSER_EXTENSION_ID,
+      extensionVersion: "0.4", hostVersion: "0.4" }))
+      .toMatchObject({ versionSkew: false, identityMismatch: false })
     expect(existingBrowserVersionSkew({ clientVersion: "0.5",
+      extensionId: EXISTING_BROWSER_EXTENSION_ID,
       extensionVersion: "0.4", hostVersion: "0.5" }))
-      .toMatchObject({ versionSkew: true, extensionVersion: "0.4" })
-    // A peer too old to report a version is skew, labelled unknown.
+      .toMatchObject({ versionSkew: true, identityMismatch: false,
+        extensionVersion: "0.4" })
+    // Identity is part of skew: a wrong/stale extension copy with
+    // matching versions is never a clean result.
+    expect(existingBrowserVersionSkew({ clientVersion: "0.4",
+      extensionId: "a".repeat(32),
+      extensionVersion: "0.4", hostVersion: "0.4" }))
+      .toMatchObject({ versionSkew: true, identityMismatch: true,
+        expectedExtensionId: EXISTING_BROWSER_EXTENSION_ID })
+    // A peer too old to report identity or a version is skew,
+    // labelled unknown, and an identity mismatch.
     expect(existingBrowserVersionSkew({ clientVersion: "0.4" }))
-      .toMatchObject({ versionSkew: true, extensionVersion: "unknown",
-        hostVersion: "unknown" })
+      .toMatchObject({ versionSkew: true, identityMismatch: true,
+        extensionVersion: "unknown", hostVersion: "unknown" })
+    // Content-script version rides only on tab-state replies, in a
+    // closed display-version shape.
+    const state = { requestId: "request-1", ok: true, siteId: "arena",
+      origin: "https://arena.ai", state: "ready",
+      session: "browser-managed", guidance: "none",
+      contentExtensionVersion: "0.4" }
+    expect(validateExistingBrowserResponse(state, "request-1",
+      "site-state")).toMatchObject({ contentExtensionVersion: "0.4" })
+    expect(validateExistingBrowserResponse(state, "request-1",
+      "open-site")).toMatchObject({ contentExtensionVersion: "0.4" })
+    expect(() => validateExistingBrowserResponse(state, "request-1",
+      "ping")).toThrow()
+    expect(() => validateExistingBrowserResponse(
+      { ...state, contentExtensionVersion: "0.4.0" }, "request-1",
+      "site-state")).toThrow()
   })
   test("extension permissions are only native messaging, tabs, and eight site hosts", async () => {
     const manifest = JSON.parse(await readFile(new URL("../../extension/manifest.json", import.meta.url), "utf8"))
@@ -139,6 +166,10 @@ describe("existing-browser mode", () => {
     expect(content).not.toMatch(/document\.cookie|localStorage|sessionStorage/)
     expect(content).toContain("login-required")
     expect(background).toContain('session: "browser-managed"')
+    // The content script's version is wired through tabState, not
+    // dropped: background forwards only the closed shape.
+    expect(background).toContain("contentExtensionVersion")
+    expect(content).toContain("extensionVersion")
   })
 })
 
