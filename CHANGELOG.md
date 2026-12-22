@@ -523,6 +523,33 @@ All notable changes to this project are documented here, following
   completed-conversation confirmation and doctor/status wiring
   remain integration work; five sites still fail closed.
 
+## [0.3] - 2026-12-21
+
+Released as tag `v0.3` with `maxrouter-0.3.tgz` and the SBOM. The
+detailed change notes first written for this release were carried
+forward and extended in the [0.4] section above when that version
+superseded it a day later; this entry restores the shipped 0.3
+record so the release history has no gap. In summary, 0.3 brought:
+
+- The eighth site, DeepSeek Chat, as a login-gated structural
+  toggle-mode driver, alongside candidate drivers for the other
+  gated sites, all failing closed until a reviewed signed-in map
+  exists; Arena signed-in structural evidence recorded with the
+  driver kept fail-closed, and Arena human-clearance resume so the
+  owner can clear a challenge manually and the exact connect step
+  continues.
+- Accounts 2–5 activation and multi-account/one-browser runtime
+  wiring, the seeded eight-site acceptance matrix in the default
+  tests, and the canonical `maxrouter-bugs.jsonl` bug monitor with
+  Duck.ai/Gemma/Arena diagnosis.
+- Connect fixes and deep hardening across the runtime, Duck.ai 418
+  fail-fast with precise detection (never resent or bypassed),
+  network/doctor diagnosis, and the recorded live Magpie proof for
+  Gemma; Duck.ai on the owner's Windows/browser remained unproven.
+- CI hardening for the release gate: browser suite sharded across
+  runners, timing-sensitive fixtures given headroom, deadline
+  hierarchy, retained 403 stop, and crash profile recovery.
+
 ## [0.2] - 2026-12-20
 
 Display version is two numbers (0.2, 0.3, …, 1.0) by owner decision;
