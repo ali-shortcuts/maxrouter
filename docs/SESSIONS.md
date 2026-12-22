@@ -1,6 +1,6 @@
 # MaxRouter — browser connections, agents and stable conversations
 
-The 0.1 patch line is experimental. These are implemented contracts, not proof that every live site works. Read [READINESS.md](READINESS.md) for the eight-site matrix (READINESS.md is the dated seven-site snapshot; DeepSeek Chat status is in DEEPSEEK-CHAT.md).
+The 0.1 patch line is experimental. These are implemented contracts, not proof that every live site works. Read [READINESS.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/READINESS.md) for the eight-site matrix (READINESS.md is the dated seven-site snapshot; DeepSeek Chat status is in DEEPSEEK-CHAT.md).
 
 ## Two connection methods per site
 

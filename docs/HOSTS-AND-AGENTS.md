@@ -1,6 +1,6 @@
 # MaxRouter — host and agent compatibility
 
-All website operations stay browser-only. Host protocols below are **local compatibility surfaces**, not official/private provider APIs. Exactly eight website providers remain registered. Read [READINESS.md](READINESS.md) separately: adding a host adapter does not complete missing website maps.
+All website operations stay browser-only. Host protocols below are **local compatibility surfaces**, not official/private provider APIs. Exactly eight website providers remain registered. Read [READINESS.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/READINESS.md) separately: adding a host adapter does not complete missing website maps.
 
 ## Support matrix
 

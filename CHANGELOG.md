@@ -6,6 +6,14 @@ All notable changes to this project are documented here, following
 
 ## [Unreleased]
 
+- Release tarball trimmed: internal working docs (completion plan,
+  seven-site audit, readiness, acceptance matrix, public-UI review,
+  OSS harness research, hardening patterns, testing notes, Arena
+  public catalogue and the agent policy) no longer ship; the tarball
+  carries an explicit allowlist of user docs (install, existing
+  browser, cookies, diagnostics and the other user guides). Links
+  from shipped docs to the internal docs now point at GitHub.
+
 - CLI errors keep their precise guidance: `existing-browser ping`
   before setup now prints the setup step instead of a generic line,
   and setup/connect/inspect/forget/bugs/doctor failures surface the
