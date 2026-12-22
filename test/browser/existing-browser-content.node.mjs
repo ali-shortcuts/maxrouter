@@ -228,6 +228,95 @@ try {
   await page.close();
 }
 
+
+// ---------- Arena adversarial: locked badge, quota, select-no-take ----------
+{
+  const arenaPage = (extra) => pageFor("https://arena.ai", `
+  <body>
+    <button role="combobox" aria-label="Mode">Chat</button>
+    <button aria-label="Modality: Text">Modality</button>
+    <button aria-label="Model">Model</button>
+    ${extra}
+    <div id="picker" style="display:none" role="dialog" aria-label="Mention a model">
+      <input role="combobox" aria-label="Search models">
+      <div role="option" aria-selected="true">Max Router</div>
+      <div role="option" aria-selected="false">claude-fixture-1</div>
+      <div role="option" aria-selected="false">locked-fixture-9 <span>UPGRADE</span></div>
+    </div>
+    <div id="answers"></div>
+    <textarea aria-label="Ask anything…"></textarea>
+    <script>
+      window.__dispatches = 0; window.__selected = "Max Router";
+      const picker = document.getElementById('picker');
+      document.querySelector('button[aria-label=Model]').onclick =
+        () => { picker.style.display = 'block'; };
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') picker.style.display = 'none'; });
+      picker.querySelectorAll('[role=option]').forEach((o) => o.onclick = () => {
+        if (window.__noSelect) { picker.style.display = 'none'; return; }
+        picker.querySelectorAll('[role=option]')
+          .forEach((x) => x.setAttribute('aria-selected', 'false'));
+        o.setAttribute('aria-selected', 'true');
+        picker.style.display = 'none';
+        window.__selected = o.textContent.trim(); });
+      const ta = document.querySelector('textarea');
+      ta.addEventListener('input', () => {
+        let send = document.querySelector('button[aria-label="Send message"]');
+        if (ta.value && !send) {
+          send = document.createElement('button');
+          send.setAttribute('aria-label', 'Send message');
+          send.textContent = 'Send'; document.body.appendChild(send);
+          send.onclick = () => { window.__dispatches++;
+            const prompt = ta.value; ta.value = ''; send.remove();
+            setTimeout(() => { const w = document.createElement('div');
+              w.innerHTML = '<div>' + window.__selected + '</div><p>Ans: '
+                + prompt + '</p><div><button aria-label="Like">Like</button>'
+                + '<button aria-label="Dislike">Dislike</button>'
+                + '<button aria-label="Copy">Copy</button></div>';
+              document.getElementById('answers').appendChild(w);
+              ta.setAttribute('aria-label', 'Ask followup…'); }, 300); };
+        }
+        if (!ta.value && send) send.remove(); });
+    </script>
+  </body>`);
+  { // Locked-badge row is never advertised as selectable.
+    const page = await arenaPage("");
+    const res = await op(page, { type: "maxrouter-op",
+      op: "discover-models", siteId: "arena", timeoutMs: 10000 });
+    check("arena discover excludes locked-badge row", res.ok
+      && res.models.map((m) => m.label).join("|")
+        === "Max Router|claude-fixture-1", JSON.stringify(res));
+    await page.close();
+  }
+  { // Quota banner: exact rate-limit stop, zero dispatch.
+    const page = await arenaPage(
+      `<div role="alert">Daily limit reached. Upgrade to continue.</div>`);
+    const res = await op(page, { type: "maxrouter-op", op: "chat-turn",
+      siteId: "arena", model: { label: "Max Router", value: "Max Router" },
+      prompt: "hi", timeoutMs: 8000 });
+    check("arena quota fail closed exact", !res.ok
+      && res.error === "BROWSER_RATE_LIMITED" && res.dispatched === false
+      && await page.evaluate(() => window.__dispatches) === 0,
+      JSON.stringify(res));
+    await page.close();
+  }
+  { // Select click that only closes the dialog must not dispatch to
+    // the model that stayed selected.
+    const page = await arenaPage("");
+    await page.evaluate(() => { window.__noSelect = true; });
+    const res = await op(page, { type: "maxrouter-op", op: "chat-turn",
+      siteId: "arena",
+      model: { label: "claude-fixture-1", value: "claude-fixture-1" },
+      prompt: "hi", timeoutMs: 8000 });
+    check("arena select-no-take fail closed zero dispatch", !res.ok
+      && res.error === "BROWSER_ARENA_IDENTITY_DRIFT"
+      && res.dispatched === false
+      && await page.evaluate(() => window.__dispatches) === 0,
+      JSON.stringify(res));
+    await page.close();
+  }
+}
+
 // ---------- DeepSeek ----------
 {
   const page = await pageFor("https://chat.deepseek.com", `
@@ -324,6 +413,63 @@ try {
   const clicks = await page.evaluate(() => window.__clicks);
   check("uncertain no resend", !res.ok && res.error === "BROWSER_TURN_UNCERTAIN"
     && res.dispatched === true && clicks === 1,
+    JSON.stringify(res) + " clicks=" + clicks);
+  await page.close();
+}
+
+{
+  // Gemma guest-quota banner already up: precise login stop, zero sends.
+  const page = await pageFor("https://gemmaai.online", `
+  <body>
+    <div style="position:relative;width:700px;margin:200px auto">
+      <div>Guest quota exceeded. Please sign in to continue.
+        <button>Continue with Google</button></div>
+      <form>
+        <button type="button" aria-haspopup="menu">Gemma 4 26B</button>
+        <textarea placeholder="Ask Gemma AI" style="width:680px;height:60px"></textarea>
+        <button type="submit" aria-label="Send message">Send</button>
+      </form>
+    </div>
+    <script>
+      window.__clicks = 0;
+      document.querySelector('button[aria-label="Send message"]').onclick =
+        (e) => { e.preventDefault(); window.__clicks++; };
+    </script>
+  </body>`);
+  const res = await op(page, { type: "maxrouter-op", op: "chat-turn", siteId: "gemma",
+    model: { label: "Gemma 4 26B", value: "Gemma 4 26B" }, prompt: "hi", timeoutMs: 5000 });
+  const clicks = await page.evaluate(() => window.__clicks);
+  check("gemma quota fail closed", !res.ok
+    && res.error === "BROWSER_LOGIN_REQUIRED"
+    && res.dispatched === false && clicks === 0,
+    JSON.stringify(res) + " clicks=" + clicks);
+  await page.close();
+}
+
+{
+  // A composer that rewrites the prompt (newlines collapsed) must
+  // fail closed pre-dispatch, never send the altered text.
+  const page = await pageFor("https://duck.ai", `
+  <body>
+    <button data-testid="model-picker-button">M</button>
+    <form><textarea name="user-prompt"></textarea>
+      <button type="button" aria-label="Send">Send</button></form>
+    <script>
+      window.__clicks = 0;
+      const ta = document.querySelector('textarea');
+      ta.addEventListener('input', () => {
+        const flat = ta.value.replace(/\\n/g, ' ');
+        if (flat !== ta.value) ta.value = flat;
+      });
+      document.querySelector('button[aria-label=Send]').onclick =
+        () => { window.__clicks++; };
+    </script>
+  </body>`);
+  const res = await op(page, { type: "maxrouter-op", op: "chat-turn", siteId: "duckai",
+    model: { label: "M", value: "m" }, prompt: "line1\nline2", timeoutMs: 8000 });
+  const clicks = await page.evaluate(() => window.__clicks);
+  check("altered prompt never dispatched", !res.ok
+    && res.dispatched === false && clicks === 0,
     JSON.stringify(res) + " clicks=" + clicks);
   await page.close();
 }

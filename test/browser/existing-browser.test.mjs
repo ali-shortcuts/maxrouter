@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { readFile } from "node:fs/promises"
 import {
   EXISTING_BROWSER_SITES, NativeMessageDecoder, encodeNativeMessage,
+  existingBrowserPaths, existingBrowserSocketPath,
   nativeHostManifest, tokenMatches, validateExistingBrowserCommand,
   validateExistingBrowserResponse
 } from "../../src/browser/existing-browser.mjs"
@@ -32,6 +33,40 @@ describe("existing-browser mode", () => {
     expect(nativeHostManifest({ extensionId: "a".repeat(32), hostPath: "/tmp/host" }).allowed_origins)
       .toEqual([`chrome-extension://${"a".repeat(32)}/`])
     expect(() => nativeHostManifest({ extensionId: "*", hostPath: "/tmp/host" })).toThrow()
+  })
+  test("unix socket path shortens deterministically past the sun_path limit", () => {
+    // Short natural path is kept exactly.
+    expect(existingBrowserSocketPath("/tmp/mr/data", {}))
+      .toBe("/tmp/mr/data/existing-browser.sock")
+    // Deep data dir: natural path would exceed sun_path and bind
+    // would fail EINVAL (native host exits, CLI sees unknown state).
+    const deep = "/home/someone/workspace/maxrouter-arena-urgent/evidence/home/.local/share/maxrouter/browser"
+    const shortened = existingBrowserSocketPath(deep, { TMPDIR: "/tmp" })
+    expect(Buffer.byteLength(shortened)).toBeLessThanOrEqual(100)
+    expect(shortened.endsWith("/existing-browser.sock")).toBe(true)
+    expect(shortened).toContain("/tmp/maxrouter-")
+    // Deterministic for the same dataDir (CLI and native host must
+    // agree) and distinct across dataDirs.
+    expect(existingBrowserSocketPath(deep, { TMPDIR: "/tmp" })).toBe(shortened)
+    expect(existingBrowserSocketPath(`${deep}-other`, { TMPDIR: "/tmp" }))
+      .not.toBe(shortened)
+    // existingBrowserPaths applies the same shortening.
+    const paths = existingBrowserPaths({
+      platform: "linux",
+      env: {
+        MAXROUTER_CONFIG_DIR: "/tmp/mr-config",
+        MAXROUTER_BROWSER_DIR: deep, TMPDIR: "/tmp"
+      }
+    })
+    expect(paths.ipcPath).toBe(shortened)
+    // Windows keeps the named pipe regardless of path length.
+    expect(existingBrowserPaths({
+      platform: "win32",
+      env: {
+        MAXROUTER_CONFIG_DIR: "/tmp/mr-config",
+        MAXROUTER_BROWSER_DIR: deep
+      }
+    }).ipcPath).toContain("maxrouter-existing-browser")
   })
   test("extension permissions are only native messaging, tabs, and eight site hosts", async () => {
     const manifest = JSON.parse(await readFile(new URL("../../extension/manifest.json", import.meta.url), "utf8"))

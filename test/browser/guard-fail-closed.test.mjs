@@ -317,7 +317,9 @@ test("chatTurn: valid call surfaces guard decision; guard-throwing tool result s
       role: "tool", tool_call_id: first.toolCall.id, name: "read_file",
       content: "result \ud800 lone surrogate" }], { tools: [READ] })
       .catch((e) => e)
-    expect(error.message).toContain("BROWSER_AGENT_GUARD_INVALID_INPUT")
+    // Lone-surrogate text is refused precisely before dispatch
+    // (BROWSER_TEXT_ONLY supersedes the older guard-hash refusal).
+    expect(error.message).toContain("BROWSER_TEXT_ONLY")
     expect(f.sends).toHaveLength(1)
   } finally { await f.runtime.dispose() }
 })

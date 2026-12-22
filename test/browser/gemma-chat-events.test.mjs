@@ -117,6 +117,9 @@ function existingGemmaSender({ chatError = null } = {}) {
       return { requestId: command.requestId, ok: true, siteId: "gemma",
         state: "ready", created: false, session: "browser-managed",
         guidance: "none" }
+    if (command.type === "site-state")
+      return { requestId: command.requestId, ok: true, siteId: "gemma",
+        state: "ready", session: "browser-managed", guidance: "none" }
     if (command.type === "discover-models")
       return { requestId: command.requestId, ok: true, dispatched: false,
         models: [{ label: "Gemma 4 26B", value: "Gemma 4 26B" }] }
@@ -179,7 +182,7 @@ test("existing-browser gemma chat records started+terminal monitor events", asyn
 
 test("existing-browser gemma chat failure records dispatch truth, no duplicate", async () => {
   await withMonitorRoot(async (root) => {
-    const { sender } = existingGemmaSender({
+    const { commands, sender } = existingGemmaSender({
       chatError: { error: "BROWSER_LOGIN_REQUIRED", dispatched: false }
     })
     const { hooks, loader, modelId } = await existingGemmaLoader(sender)
@@ -189,6 +192,12 @@ test("existing-browser gemma chat failure records dispatch truth, no duplicate",
       const body = await response.json()
       expect(body.error.code).toBe("BROWSER_LOGIN_REQUIRED")
       expect(body.error.dispatch_attempted).toBe(false)
+      // Proven not-dispatched gate: wait in tab, resume exactly
+      // once, second identical gate stop surfaces (never a loop).
+      expect(commands.filter((c) => c.type === "chat-turn"))
+        .toHaveLength(2)
+      expect(commands.filter((c) => c.type === "site-state"))
+        .toHaveLength(1)
       await hooks.dispose()
       const { events } = await readBugEvents({ root, site: "gemma" })
       const chat = events.filter((event) => event.operation === "chat")

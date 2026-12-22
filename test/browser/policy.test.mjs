@@ -103,7 +103,7 @@ describe("closed browser-only policy", () => {
       locator: () => { throw new Error("unobservable") }, isClosed: () => false }
     runtime.context = async () => {
       opened++
-      return { pages: () => [page], newPage: async () => ({ goto: async () => ({ status: () => 200 }), bringToFront: async () => {}, close: async () => {}, once: () => {}, off: () => {} }), close: async () => { closed++ }, addCookies: async () => {} }
+      return { pages: () => [page], newPage: async () => ({ goto: async () => ({ status: () => 200 }), bringToFront: async () => {}, close: async () => {}, once: () => {}, off: () => {} }), close: async () => { closed++ }, clearCookies: async () => {}, addCookies: async () => {} }
     }
     try {
       const flow = await runtime.authorize("browser")
@@ -324,7 +324,7 @@ test("cookie-paste method declares one password prompt for the inline paste", as
       const prompt = method.prompts[0]
       expect(prompt.key).toBe("cookies")
       expect(prompt.type).toBe("password")
-      expect(prompt.message).toContain("Paste your own selected-site cookie")
+      expect(prompt.message).toContain(site.id === "infinall" ? "refresh_token" : "export ALL cookies for that domain")
       expect(prompt.message).toContain("name=value")
       expect(prompt.message).not.toContain("Google")
       expect(prompt.placeholder).toContain(site.id === "infinall" ? "refresh_token=..." : "session=...")

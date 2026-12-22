@@ -20,6 +20,20 @@ let root
 let previousBrowserDir
 const runtimes = []
 const tick = (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms))
+// Poll for the exact race state instead of assuming one 25 ms tick
+// reaches it: under CI load the planner's durable-activity refresh
+// can take longer, and releasing a not-yet-started hanging close
+// left the switch (and the global gate queue) hung forever.
+async function waitFor(predicate, label) {
+  // The deadline only bounds how long a never-reached state takes to
+  // fail; it is not a timing assertion, so it must outlast scheduler
+  // starvation on a loaded box rather than false-fail a slow reach.
+  const deadline = Date.now() + 15_000
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
+    await tick(5)
+  }
+}
 
 function fakePage(closed = false) {
   return { isClosed: () => closed, url: () => "about:blank",
@@ -143,7 +157,7 @@ test("a closing window is never handed out again during an account switch", asyn
   const switching = runtime.context(second, { create: true })
   switching.catch(() => {})
   try {
-    await tick()
+    await waitFor(() => releaseClose, "switch close to start")
     let handedOut = null
     const reacquiring = runtime.context(first)
       .then((context) => { handedOut = context }, (error) => { handedOut = error })
@@ -152,7 +166,8 @@ test("a closing window is never handed out again during an account switch", asyn
     // The dying context must not be returned to new work.
     expect(handedOut).toBeNull()
     releaseClose()
-    await tick()
+    await waitFor(() => handedOut !== null && releaseLaunch,
+      "reacquire refusal and hanging launch")
     // While the target account is still starting, reacquiring the old
     // account refuses precisely instead of using the closed window.
     expect(handedOut).toBeInstanceOf(Error)
@@ -182,7 +197,7 @@ test("serial work starting during an idle close waits and reopens instead of usi
   reaping.catch(() => {})
   // Let the planner close actually start (gate marker set, close
   // hanging) before new work arrives.
-  await tick()
+  await waitFor(() => releaseClose, "idle close to start")
   let ran = false
   const work = runtime.serial(active, async () => {
     ran = true
@@ -404,21 +419,27 @@ test("gate queue is bounded: excess concurrent acquisitions refuse precisely", a
     return originalClose()
   }
   const attempts = []
+  const settled = []
   for (let index = 0; index < 48; index++)
     attempts.push(runtime.context(newProfileId(), { create: true })
-      .then(() => "opened", (error) => error.message))
-  await tick(50)
-  const settled = []
-  for (const attempt of attempts)
-    settled.push(await Promise.race([attempt, tick(5).then(() => "pending")]))
+      .then(() => "opened", (error) => error.message)
+      .then((result) => { settled.push(result); return result }))
   try {
+    // Poll for the exact refusal state. The former shape raced each
+    // of the 48 attempts against its own sequential tick(5): under
+    // load each tick stretched past 100 ms and the polling loop
+    // itself consumed the whole 5 s test budget before asserting.
+    await waitFor(
+      () => settled.some((result) =>
+        String(result).includes("BROWSER_SESSION_CAPACITY")),
+      "excess acquisitions to refuse with BROWSER_SESSION_CAPACITY")
     expect(settled.some((result) => String(result).includes("BROWSER_SESSION_CAPACITY")))
       .toBe(true)
   } finally {
     releaseClose?.()
     await Promise.allSettled(attempts)
   }
-})
+}, 30_000) // 48 concurrent acquisitions + gated close cleanup
 
 test("disabled account may be opened for sign-in/connect, never for chat", () => {
   const target = { site: "duckai", siteLabel: "Duck.ai", accountId: "acct-2",
