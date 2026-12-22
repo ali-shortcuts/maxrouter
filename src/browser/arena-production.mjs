@@ -77,6 +77,11 @@ export function arenaLifecycleSummary(verdict, resume = null) {
     // decision is named by resumeAction, never by overwriting the
     // stage the turn actually reached.
     bugPhase: verdict.bugPhase,
+    // Dispatch truth is part of the verdict: dropping it made the
+    // bug-monitor particle claim nothing was dispatched for a
+    // generating/landed turn. Closed enum only.
+    dispatchState: ["not-dispatched", "dispatched", "uncertain"]
+      .includes(verdict.dispatchState) ? verdict.dispatchState : "uncertain",
     resumeAction: resume?.resumeAction ?? verdict.resumeAction,
     driverAction: verdict.driverAction,
     humanChoiceRequired: verdict.humanChoiceRequired === true,

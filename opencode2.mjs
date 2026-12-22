@@ -3,10 +3,11 @@
 // The OpenCode 2.x face of this package, verified against a real
 // OpenCode 2.6.4 install (temp HOME, fixture model double, no live site):
 //
-// - The host loads exports["./server"] (opencode.mjs), NOT exports["."],
+// - The host loads exports["./server"] (this file), NOT exports["."],
 //   and requires a default { id, setup } there; without it the whole
-//   plugin fails to load. opencode.mjs therefore re-exports this default
-//   alongside the eight V1/Magpie provider functions.
+//   plugin fails to load. The root entry (opencode.mjs) carries only
+//   the named V1/Magpie provider functions and no default, so Magpie's
+//   loader calls every named export there instead.
 // - Plain { id, setup } is accepted; Plugin.define from @opencode/plugin
 //   is not required and local-path plugins do not get dependencies
 //   installed, so this file must not import it.
@@ -42,19 +43,19 @@
 //   id migrates exactly once, and only when the record carries a
 //   verifiable scope (site/mode/modality/provider + UI value) whose
 //   legacy hash matches; anything else fails closed and is not listed.
-// - Capability honesty is projected into the model name, the only
-//   user-visible channel beyond the tools boolean: "· untested" by
-//   default, "· tool marker proven (L4)" only on strict testedFlagsOf-
-//   valid, unexpired, TTL-capped L4+ evidence, "· tool marker failed"
-//   on a recorded marker failure, and "· tools untested (owner
-//   enabled)" when tools are offered solely on a live owner opt-in
-//   for that exact identity (risk acceptance, never a tier claim).
-//   The tools boolean follows the same validated bases (raw tool_call
-//   or legacy {tier,marker} evidence proves nothing), and a scoped
-//   ui2- id on one of the eight sites is listed
-//   only with a scope that recomputes to it. Website limits are
-//   unknown: limit is always 0/0 and status/enabled are this face's
-//   own selectable-for-testing values, never forwarded row claims.
+// - Capability honesty is structured, never a name suffix: the
+//   display name is the exact site label, and tool_call /
+//   capabilities.tools / capabilities.toolcall carry the one
+//   validated boolean (strict testedFlagsOf-valid, unexpired,
+//   TTL-capped L4+ evidence, or a live owner opt-in for that exact
+//   identity — risk acceptance, never a tier claim; a recorded
+//   marker failure outranks an opt-in). The tools boolean follows
+//   the same validated bases (raw tool_call or legacy {tier,marker}
+//   evidence proves nothing), and a scoped ui2- id on one of the
+//   eight sites is listed only with a scope that recomputes to it.
+//   Website limits are unknown: limit is always 0/0 and
+//   status/enabled are this face's own selectable-for-testing
+//   values, never forwarded row claims.
 // - Transforms are replayed by the host on every reload, so model
 //   refresh captures state in ONE provider transform and calls reload();
 //   it never registers another transform. Account-specific inventories
@@ -132,11 +133,13 @@ export function modelsFrom(list, providerID, now = Date.now(), expectedAccountId
     modelID: entry.id,
     providerID,
     name: entry.name,
-    // Every spelling a host/gateway reads carries the same validated
+    // Every spelling a host reads carries the same validated
     // boolean explicitly: flat tool_call, capabilities.tools and
-    // capabilities.toolcall (Magpie's gateway defaults a missing
-    // toolcall to true). True only on validated L4+ flags or a live
-    // labelled owner opt-in, via the shared projection above.
+    // capabilities.toolcall. (Magpie 0.1.6914's gateway still
+    // shows tool_call:true: its host summary drops toolcall — a
+    // host limitation, not a MaxRouter claim.) True only on
+    // validated L4+ flags or a live labelled owner opt-in, via
+    // the shared projection above.
     tool_call: entry.tool_call === true,
     capabilities: {
       tools: entry.tool_call === true,
@@ -262,6 +265,13 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
       { client: undefined, directory, worktree: directory, project, serverUrl: undefined, $: undefined },
       options
     )) ?? {}
+  // Empty hooks are the account-gated "registers nothing" answer (a
+  // disabled/absent slot 1 legacy entry, an absent slot 2-5 entry):
+  // skip it cleanly instead of counting a setup failure. A hooks
+  // object with keys but no auth identity still fails below.
+  if (hooks && typeof hooks === "object" && !Array.isArray(hooks)
+    && Object.keys(hooks).length === 0)
+    return null
 
   // The plugin registers its provider through config(); 2.x hands that
   // config back so the provider can be transformed.
@@ -351,8 +361,15 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
   // capture and calls reload() (the host replays transforms). Registering
   // a new transform per refresh would accumulate stale inventories.
 
+  // Raw catalogue rows are retained beside the projection: L4/opt-in
+  // evidence expires on its own clock, so every transform replay
+  // re-projects from the raw rows at the current instant instead of
+  // serving the tool_call boolean frozen at discovery time. An
+  // expiry timer reloads the inventory when the earliest evidence
+  // lapses, even with no credential event or manual refresh.
   const inventory = {
-    models: modelsFrom(provider.models ?? hooks.provider?.models ?? {}, authID, Date.now(), accountId),
+    raw: provider.models ?? {},
+    models: modelsFrom(provider.models ?? {}, authID, Date.now(), accountId),
     sourceConnection: undefined,
     // Sanitized {code, site, operation:"models", at, automaticRetry:false}
     // for the last failed discovery, or null. Shown in the provider
@@ -368,12 +385,16 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
     package: NATIVE_PACKAGE,
     ...(baseURL ? { settings: { baseURL: String(baseURL) } } : {})
   }
+  const reprojectInventory = (now = Date.now()) => {
+    inventory.models = modelsFrom(inventory.raw, authID, now, accountId)
+    return inventory.models
+  }
   await ctx.provider.transform((editor) => {
     editor.add({
       info: inventory.lastDiscoveryError
         ? { ...info, name: `${providerName} · model discovery failed: ${inventory.lastDiscoveryError.code}` }
         : info,
-      models: inventory.models,
+      models: reprojectInventory(),
       ...(inventory.sourceConnection ? { sourceConnection: inventory.sourceConnection } : {})
     })
   })
@@ -617,6 +638,36 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
       console.error(`${pkg.name}: provider reload failed for ${authID}: ${discoveryCodeOf(error)}`)
     }
   }
+  let expiryTimer = null
+  const scheduleExpiryReload = () => {
+    if (expiryTimer) { clearTimeout(expiryTimer); expiryTimer = null }
+    if (!live.on) return
+    const now = Date.now()
+    const rows = inventory.raw instanceof Map
+      ? [...inventory.raw.values()]
+      : Array.isArray(inventory.raw) ? inventory.raw
+      : Object.values(record(inventory.raw))
+    let earliest = null
+    for (const row of rows) {
+      for (const expiresAt of [row?.tested?.expiresAt,
+          row?.modelTestFlags?.expiresAt, row?.toolOptIn?.expiresAt]) {
+        if (Number.isFinite(expiresAt) && expiresAt > now
+            && (earliest === null || expiresAt < earliest))
+          earliest = expiresAt
+      }
+    }
+    if (earliest === null) return
+    // Cap at the platform timer bound; a capped wake simply
+    // re-projects (still valid) and reschedules the remainder.
+    const delay = Math.min(earliest - now + 5, 2_147_483_647)
+    expiryTimer = setTimeout(() => {
+      expiryTimer = null
+      if (!live.on) return
+      reprojectInventory()
+      void reloadInventory().then(scheduleExpiryReload)
+    }, delay)
+    expiryTimer.unref?.()
+  }
   let refreshGeneration = 0
   let refreshInFlight = null
   let refreshPending = false
@@ -637,17 +688,19 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
       // see it) — with a precise diagnostic, never silently.
       if (generation === 1) return
       if (!inventory.models.length && !inventory.sourceConnection && !inventory.lastDiscoveryError) return
+      inventory.raw = {}
       inventory.models = []
       inventory.sourceConnection = undefined
       inventory.lastDiscoveryError = await recordedDiscoveryError(new Error("BROWSER_LOGIN_REQUIRED"))
       if (!current()) return
       console.error(`${pkg.name}: model discovery failed for ${authID}: BROWSER_LOGIN_REQUIRED; lastDiscoveryError=${JSON.stringify(inventory.lastDiscoveryError)}; model inventory emptied because no account is connected; no automatic retry was sent`)
       await reloadInventory()
+      scheduleExpiryReload()
       return
     }
-    let projected
+    let projected, got
     try {
-      const got = await hooks.provider.models({ id: authID, models: provider.models ?? {} }, { auth: a })
+      got = await hooks.provider.models({ id: authID, models: provider.models ?? {} }, { auth: a })
       if (!got || typeof got !== "object" || Array.isArray(got))
         throw new Error("BROWSER_CATALOGUE_UNAVAILABLE")
       projected = modelsFrom(got, authID, Date.now(), accountId)
@@ -666,6 +719,7 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
       // the stale inventory empties (with the coded diagnostic)
       // instead of being kept like other failures.
       if (inventory.lastDiscoveryError.code === "BROWSER_MAPPING_REQUIRED") {
+        inventory.raw = {}
         inventory.models = []
         inventory.sourceConnection = undefined
         console.error(`${pkg.name}: model discovery failed for ${authID}: BROWSER_MAPPING_REQUIRED; lastDiscoveryError=${JSON.stringify(inventory.lastDiscoveryError)}; model inventory emptied because the chat map is missing; no automatic retry was sent`)
@@ -673,13 +727,16 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
         console.error(`${pkg.name}: model discovery failed for ${authID}: ${inventory.lastDiscoveryError.code}; lastDiscoveryError=${JSON.stringify(inventory.lastDiscoveryError)}; previous model inventory kept (${inventory.models.length} model(s)); no automatic retry was sent`)
       }
       await reloadInventory()
+      scheduleExpiryReload()
       return
     }
     if (!current()) return
+    inventory.raw = got
     inventory.models = projected
     inventory.sourceConnection = connection
     inventory.lastDiscoveryError = null
     await reloadInventory()
+    scheduleExpiryReload()
   }
   // Coalesce: a credential-event burst shares the in-flight discovery
   // and queues at most one trailing run — never a parallel storm of
@@ -742,43 +799,63 @@ export async function setup(ctx, mod = v1, options = {}) {
   // Per-account entries (docs/ACCOUNTS.md): the production entry
   // (default export below) reads the existing account registry
   // read-only and registers one extra provider per enabled slot>=2
-  // account beside the slot-1 eight, bound to that account's
+  // account beside the legacy entries, bound to that account's
   // isolated profile and ui3 identities. Slot 1 keeps its shipped
   // site-id route/ui2 identities so existing selections keep
-  // working. A corrupt/unreadable registry registers no per-account
-  // entry (never a guessed account) and logs its precise code; the
-  // slot-1 eight still register. Direct setup() callers (tests,
-  // host doubles) opt in explicitly via options.accountRegistry or
+  // working, but only while slot 1 is enabled: once a registry
+  // exists, a disabled/removed/absent slot 1 registers no legacy
+  // entry (the registry snapshot is forwarded to the legacy entries
+  // so they gate on the same state; no registry file forwards null,
+  // the legacy-only install, unchanged). A corrupt/unreadable
+  // registry registers no per-account entry (never a guessed
+  // account) and logs its precise code; the legacy entries still
+  // register. Direct setup() callers (tests, host doubles) opt in
+  // explicitly via options.accountRegistry or
   // options.accountEntries === "auto", so a double never reads the
   // owner's real registry by accident. Registry changes are picked
   // up on host restart.
   let accountPlugins = []
-  if (options.accountRegistry || options.accountEntries === "auto") {
+  let legacyRegistry
+  if (options.accountRegistry !== undefined
+    || options.accountEntries === "auto") {
+    legacyRegistry = options.accountRegistry
     try {
-      const registry = options.accountRegistry
-        ?? await new AccountRegistryStore().load()
-      accountPlugins = accountSitePlugins(registry)
-        .filter((fn) => fn.slot > 1)
+      const registry = options.accountRegistry !== undefined
+        ? options.accountRegistry
+        : await new AccountRegistryStore().loadIfExists()
+      legacyRegistry = registry
+      if (registry !== null)
+        accountPlugins = accountSitePlugins(registry)
+          .filter((fn) => fn.slot > 1)
     } catch (error) {
       const code = /^[A-Z][A-Z0-9_]{2,63}/.exec(String(error?.message || ""))?.[0]
         ?? "ACCOUNT_REGISTRY_UNAVAILABLE"
-      console.error(`${pkg.name}: per-account providers not registered (${code}); slot-1 eight providers remain; fix the account registry and restart the host`)
+      console.error(`${pkg.name}: per-account providers not registered (${code}); legacy providers remain; fix the account registry and restart the host`)
     }
   }
   const live = { on: true }
   const hooks = []
   const failures = []
+  let skipped = 0
   for (const fn of [...pluginsOf(mod), ...accountPlugins]) {
     let created
     try {
       // Per-site option maps are narrowed by the provider's site id
       // (attached in index.mjs) before its runtime is created, so an
       // unknown option fails that provider closed instead of leaking
-      // into every site.
-      hooks.push(await setupPlugin(ctx, async (input, options) => {
+      // into every site. The registry snapshot rides only to legacy
+      // (unbound) entries, which strip it before option validation;
+      // bound account entries already carry their account.
+      const siteOptions = optionsFor(fn.siteId, ctx.options ?? {})
+      const fnOptions = legacyRegistry !== undefined && !fn.accountId
+        ? { ...siteOptions, accountRegistry: legacyRegistry }
+        : siteOptions
+      const hook = await setupPlugin(ctx, async (input, options) => {
         created = await fn(input, options)
         return created
-      }, live, optionsFor(fn.siteId, ctx.options ?? {}), fn.accountId ?? null))
+      }, live, fnOptions, fn.accountId ?? null)
+      if (hook === null) skipped++
+      else hooks.push(hook)
     } catch (e) {
       // A host registration failure must not leak the runtime/helper that was
       // already created. Cleanup failure must not stop the other providers.
@@ -787,10 +864,14 @@ export async function setup(ctx, mod = v1, options = {}) {
       console.error(`${pkg.name}: browser provider setup failed for ${fn.siteId ?? "unknown site"}; check local configuration`)
     }
   }
-  if (!hooks.length) {
+  if (!hooks.length && failures.length) {
     live.on = false
     throw new Error(`${pkg.name}: no browser provider registered (${failures.length} setup failure(s)); see host log`)
   }
+  // Every entry account-gated off (all slot 1 disabled/absent) is a
+  // clean registration of nothing, not a setup failure.
+  if (!hooks.length && skipped)
+    console.error(`${pkg.name}: no browser provider registered: every account slot 1 is disabled or absent in the account registry; enable or add slot 1 and restart the host`)
   return async () => {
     live.on = false
     await Promise.allSettled(hooks.map((hook) => hook?.dispose?.()))

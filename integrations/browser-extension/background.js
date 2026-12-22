@@ -30,7 +30,23 @@ async function handle(command) {
   if (command.type === "cdp") {
     const { tabId, method, params } = command
     if (!ownedTabs.has(tabId)) throw new Error("tab not owned by MaxRouter")
-    if (!allowedCdpMethod(method)) throw new Error("CDP method not allowlisted")
+    const site = ownedTabs.get(tabId)
+    if (!allowedCdpMethod(method, params ?? {}, site))
+      throw new Error("CDP method not allowlisted")
+    // Ownership is origin-bound, not tab-bound forever: if the tab
+    // has navigated away from its reviewed site origin (a link the
+    // user clicked, a redirect), MaxRouter's claim on it ends and
+    // no CDP command may run on the new page.
+    const tab = await chrome.tabs.get(tabId).catch(() => null)
+    const onSite = allowedSiteUrl(site, tab?.url) !== null
+    if (!onSite) {
+      ownedTabs.delete(tabId)
+      if (attachedTabs.has(tabId)) {
+        attachedTabs.delete(tabId)
+        await chrome.debugger.detach({ tabId }).catch(() => {})
+      }
+      throw new Error("tab left its MaxRouter site origin")
+    }
     if (!attachedTabs.has(tabId)) {
       await chrome.debugger.attach({ tabId }, "1.3")
       attachedTabs.add(tabId)
@@ -52,8 +68,10 @@ async function handle(command) {
 
 const port = chrome.runtime.connectNative("com.maxrouter.bridge")
 port.onMessage.addListener((command) => {
+  const id = typeof command?.id === "string" && command.id.length <= 80
+    || Number.isInteger(command?.id) ? command.id : null
   handle(command).then(
-    (result) => port.postMessage({ id: command?.id ?? null, ok: true, result }),
-    (error) => port.postMessage({ id: command?.id ?? null, ok: false,
-      error: String(error?.message || error) }))
+    (result) => port.postMessage({ id, ok: true, result }),
+    () => port.postMessage({ id, ok: false,
+      error: "EXTENSION_COMMAND_REFUSED" }))
 })

@@ -6,8 +6,8 @@
 //   Arena candidate, DeepSeek Chat as deepseek-chat) list scoped
 //   ui2- models, while the four mapping-required sites
 //   list zero models and dispatch zero turns (fail-closed, never a
-//   fake catalogue) -> capability name
-//   suffixes -> full host agent loops on the Duck.ai and Gemma
+//   fake catalogue) -> clean exact site-label names with structured
+//   capability state -> full host agent loops on the Duck.ai and Gemma
 //   identities in varied order (read/search/edit/shell; OpenCode
 //   executes every tool in a temporary workspace, correlated results
 //   return, the file actually changes and the shell verification
@@ -163,7 +163,15 @@ BrowserRuntime.prototype.models = async function () {
       : this.site.id === "arena"
         ? { site: "arena", mode: "Chat", modality: "Text", value, name: "Acceptance Fixture Model", kind: "named" }
         : { site: this.site.id, value, name: "Acceptance Fixture Model" })
+    const proven = suffix === "a"
+      && (this.site.id === "duckai" || this.site.id === "gemma")
+    const flags = proven ? {
+      level: 4, listed: true, selectable: true, answers: true,
+      continues: true, toolMarker: true, codingLoop: false,
+      toolCallClaim: true, codingAgentClaim: false,
+      repairAssisted: false, expiresAt: Date.now() + 3_600_000 } : undefined
     return [identity.id, { id: identity.id, name: "Acceptance Fixture Model", value,
+      ...(flags ? { tested: flags, modelTestFlags: flags } : {}),
       identity: { site: identity.site, mode: identity.mode, modality: identity.modality,
         provider: identity.provider, value: identity.value } }]
   })
@@ -423,7 +431,7 @@ async function main() {
     }
     skip("models", "LOAD_ONLY_NO_CONNECT",
       "connecting for real opens a browser; run without --load-only for the double-backed checks")
-    skip("model-suffixes", "LOAD_ONLY_NO_CONNECT", "no catalogue without a connection")
+    skip("model-capabilities", "LOAD_ONLY_NO_CONNECT", "no catalogue without a connection")
     skip("tool-loop", "LOAD_ONLY_NO_CONNECT", "no live login is performed by this script")
     return checks.some((c) => c.status === "FAIL") ? 1 : 0
   }
@@ -442,10 +450,12 @@ async function main() {
   pass("connect", "PROVIDERS_CONNECTED_OK",
     "all eight connected through the double authorize flow (no browser, no live login)")
 
-  // Models as the host lists them: scoped ui2- ids and the capability
-  // suffix in the name. The double has no tested evidence, so the
-  // honest listing is "untested" with no tool-call claim
-  // (capabilities.tools false); a tool claim requires L4 evidence.
+  // Models as the host lists them: scoped ui2- ids and the clean
+  // exact site-label name (capability state is structured, never a
+  // name suffix). The double's Duck/Gemma row "a" carries strict L4
+  // flags (capabilities.tools true, so the agent loop below passes
+  // the provider capability gate); every other row is untested with
+  // no tool-call claim.
   // Poll briefly: discovery refresh after connect is asynchronous.
   let siteModels = []
   const modelDeadline = Date.now() + opt.timeoutMs
@@ -457,23 +467,29 @@ async function main() {
   }
   const missing = MAPPED_SITE_IDS.filter((id) => !siteModels.some((m) => m.providerID === providerIdOf(id)))
   const leakedUnmapped = siteModels.filter((m) => UNMAPPED_SITE_IDS.map(providerIdOf).includes(m.providerID))
+  const toolTrueByProvider = Object.fromEntries(MAPPED_SITE_IDS.map((id) =>
+    [providerIdOf(id), siteModels.filter((m) =>
+      m.providerID === providerIdOf(id) && m.capabilities?.tools === true).length]))
   const malformedModels = siteModels.filter((m) =>
-    !/^ui2-[0-9a-f]{32}$/.test(m.id ?? "") || m.name !== "Acceptance Fixture Model \u00b7 untested"
-    || m.capabilities?.tools !== false)
-  if (missing.length || malformedModels.length || leakedUnmapped.length) {
+    !/^ui2-[0-9a-f]{32}$/.test(m.id ?? "") || m.name !== "Acceptance Fixture Model"
+    || typeof m.capabilities?.tools !== "boolean")
+  const toolClaimDrift = ["duckai", "gemma"].some((id) => toolTrueByProvider[id] !== 1)
+    || ["arena", "deepseek-chat"].some((id) => toolTrueByProvider[id] !== 0)
+  if (missing.length || malformedModels.length || leakedUnmapped.length || toolClaimDrift) {
     fail("models", "MODELS_NOT_LISTED",
-      `missing=${missing.join(",") || "none"} malformed=${malformedModels.length} unmappedListed=${leakedUnmapped.length}` +
+      `missing=${missing.join(",") || "none"} malformed=${malformedModels.length} unmappedListed=${leakedUnmapped.length} toolTrue=${JSON.stringify(toolTrueByProvider)}` +
       (malformedModels[0] ? ` sample=${JSON.stringify({ id: malformedModels[0].id, name: malformedModels[0].name, capabilities: malformedModels[0].capabilities }).slice(0, 240)}` : ""))
     return 1
   }
   pass("models", "MODELS_LISTED_OK",
-    `${siteModels.length} scoped ui2- models across the four driver providers (duckai, gemma, arena candidate, deepseek-chat), each named "... \u00b7 untested" with no tool-call claim; four mapping-required providers listed zero`)
+    `${siteModels.length} scoped ui2- models across the four driver providers (duckai, gemma, arena candidate, deepseek-chat), each with the clean exact site-label name; exactly the Duck/Gemma L4 fixture rows claim tools, every other row tool_call false; four mapping-required providers listed zero`)
 
-  // --- capability suffixes ---------------------------------------------
-  // The untested suffix was verified above in the host's own model
-  // listing; the evidence-dependent suffixes (L4 proven, marker-failed
-  // downgrade) are verified through the copied package's projection,
-  // the same code the host received the models from.
+  // --- structured capabilities, clean names ---------------------------
+  // Clean names + the tools boolean were verified above in the host's
+  // own model listing; the evidence-dependent states (L4 proven,
+  // marker-failed downgrade) are verified through the copied
+  // package's projection, the same code the host received models from.
+  // Capability state must never ride in the display name.
   try {
     const { modelRecords } = await import(pathToFileURL(join(pkg, "src/browser/provider.mjs")))
     const { modelsFrom } = await import(pathToFileURL(join(pkg, "opencode2.mjs")))
@@ -495,29 +511,31 @@ async function main() {
       tested: flagsAt(4), modelTestFlags: flagsAt(4) } }, "duckai")[0]
     const downgraded = modelsFrom({ [identity.id]: { ...records[identity.id], tool_call: true,
       tested: flagsAt(3, { failed: true }), modelTestFlags: flagsAt(3, { failed: true }) } }, "duckai")[0]
-    const ok = untested?.name === "Acceptance Fixture Model · untested"
+    const ok = untested?.name === "Acceptance Fixture Model"
       && untested?.capabilities?.tools === false
       && proven?.capabilities?.tools === true
-      && proven?.name === "Acceptance Fixture Model · tool marker proven (L4)"
-      && downgraded?.name === "Acceptance Fixture Model · tool marker failed"
+      && proven?.name === "Acceptance Fixture Model"
+      && downgraded?.name === "Acceptance Fixture Model"
       && downgraded?.capabilities?.tools === false
-    if (!ok) throw new Error("suffix projection mismatch")
-    pass("model-suffixes", "MODEL_SUFFIXES_OK",
-      "untested (host listing) / L4-proven / marker-failed-downgrade suffixes exact")
+    if (!ok) throw new Error("capability projection mismatch")
+    pass("model-capabilities", "MODEL_CAPABILITIES_OK",
+      "clean exact site-label names at every tier; tools boolean follows untested / L4-proven / marker-failed evidence only")
   } catch {
-    fail("model-suffixes", "MODEL_SUFFIXES_MISMATCH",
-      "copied package projection did not produce the exact capability suffixes")
+    fail("model-capabilities", "MODEL_CAPABILITIES_MISMATCH",
+      "copied package projection did not produce clean names with exact structured capabilities")
     return 1
   }
 
   // --- host agent loops (Duck + Arena identities, varied order) -------
-  const duckModel = siteModels.find((m) => m.providerID === "duckai")?.id
+  const duckModel = siteModels.find((m) =>
+    m.providerID === "duckai" && m.capabilities?.tools === true)?.id
   let helloAfter = ""
   for (const [site, expectedTurns] of [
     ["duckai", [0, 1, 2, 3, 4]],
     ["gemma", [0, 1, 2, 3, 4, 5]]
   ]) {
-    const model = siteModels.find((m) => m.providerID === site)?.id
+    const model = siteModels.find((m) =>
+      m.providerID === site && m.capabilities?.tools === true)?.id
     const loop = await oc(["run", "--auto", "--format", "json", "-m", `${site}/${model}`,
       `ACCEPTANCE:agent-loop read, search, edit and shell-verify hello-${site}.txt`])
     const fileAfter = await readFile(join(work, `hello-${site}.txt`), "utf8").catch(() => "")

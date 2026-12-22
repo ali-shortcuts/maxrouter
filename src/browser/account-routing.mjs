@@ -438,7 +438,13 @@ export class AccountDispatchGate {
     try { return await task }
     finally {
       state.inSystem--
-      state.agents.set(agentScope, state.agents.get(agentScope) - 1)
+      // Delete drained scopes: retaining zero-count entries made the
+      // per-account bound a lifetime cap on distinct subagent scopes,
+      // so a long-lived host bricked the account after 256 scopes
+      // even with nothing active.
+      const remaining = (state.agents.get(agentScope) ?? 1) - 1
+      if (remaining > 0) state.agents.set(agentScope, remaining)
+      else state.agents.delete(agentScope)
     }
   }
 

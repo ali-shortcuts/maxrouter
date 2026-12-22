@@ -138,13 +138,29 @@ interface ProjectedMessage {
 }
 
 function projectMessage(message: GenerateOptions["messages"][number]): ProjectedMessage {
+  // Mutated host shapes fail coded, never as a bare TypeError: a
+  // non-object message/block or non-string text is invalid history,
+  // not a runtime crash the host cannot classify.
+  if (!message || typeof message !== "object" || Array.isArray(message))
+    throw new Error("INVALID_MESSAGES")
   const blocks = Array.isArray(message.content) ? message.content : []
   const texts: string[] = []
   const toolCalls: Array<{ id: string; name: string; arguments: string }> = []
   for (const block of blocks) {
-    if (block.type === "text") texts.push(block.text)
+    if (!block || typeof block !== "object" || Array.isArray(block))
+      throw new Error("INVALID_MESSAGES")
+    if (block.type === "text") {
+      if (typeof block.text !== "string") throw new Error("INVALID_MESSAGES")
+      texts.push(block.text)
+    }
     else if (block.type === "reasoning") continue
-    else if (block.type === "tool-call") toolCalls.push({ id: String(block.id), name: block.name, arguments: block.arguments })
+    else if (block.type === "tool-call") {
+      if (typeof block.id !== "string" || !block.id
+        || typeof block.name !== "string" || !block.name
+        || typeof block.arguments !== "string")
+        throw new Error("BROWSER_TOOL_HISTORY_INVALID")
+      toolCalls.push({ id: block.id, name: block.name, arguments: block.arguments })
+    }
     else if (block.type === "tool-addition" || block.type === "tool-removal") continue
     else throw new Error("BROWSER_TEXT_ONLY")
   }
@@ -159,10 +175,12 @@ function projectMessage(message: GenerateOptions["messages"][number]): Projected
 // Mirrored from src/browser/tool-calls.mjs (MAX_TOOL_COUNT), the bound
 // normalizeToolRequest enforces: more schemas than the bridge carries
 // fail closed here, before any harness or browser work. Keep in sync.
-const MAX_TOOL_COUNT = 64
+const MAX_TOOL_COUNT = 128
 
 function openAiTools(tools: GenerateOptions["tools"]): HarnessTool[] | undefined {
-  if (!tools || tools.length === 0) return undefined
+  if (tools === undefined || tools === null) return undefined
+  if (!Array.isArray(tools)) throw new Error("BROWSER_TOOL_SCHEMA_INVALID")
+  if (tools.length === 0) return undefined
   if (tools.length > MAX_TOOL_COUNT) throw new Error("BROWSER_TOOL_SCHEMA_INVALID")
   const seen = new Set<string>()
   return tools.map((tool) => {
@@ -171,8 +189,11 @@ function openAiTools(tools: GenerateOptions["tools"]): HarnessTool[] | undefined
     // (the redundant type some hosts leave out), names are unique
     // bounded identifiers, description is text when present. Anything
     // else fails closed here instead of after a browser launch.
-    const parameters = tool.parameters
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(tool.name) || seen.has(tool.name)
+    const parameters = tool && typeof tool === "object" && !Array.isArray(tool)
+      ? tool.parameters : null
+    if (!tool || typeof tool !== "object" || Array.isArray(tool)
+      || typeof tool.name !== "string"
+      || !/^[A-Za-z0-9_-]{1,64}$/.test(tool.name) || seen.has(tool.name)
       || (tool.description !== undefined && typeof tool.description !== "string")
       || !parameters || typeof parameters !== "object" || Array.isArray(parameters)
       || (parameters.type !== undefined && parameters.type !== "object"))
@@ -201,6 +222,11 @@ export function browserChatRequest(
   options: GenerateOptions,
   resolvedAccountId?: string | null,
 ): HarnessChat {
+  if (!options || typeof options !== "object" || Array.isArray(options)
+    || !Array.isArray(options.messages)
+    || (options.system !== undefined && options.system !== null
+      && typeof options.system !== "string"))
+    throw new Error("INVALID_MESSAGES")
   const route = providerRoute(options.provider)
   const site = route.site
   if (resolvedAccountId !== undefined && resolvedAccountId !== null
@@ -209,12 +235,41 @@ export function browserChatRequest(
   if (route.accountId && resolvedAccountId && route.accountId !== resolvedAccountId)
     throw new Error("BROWSER_ACCOUNT_MODEL_MISMATCH")
   const accountId = route.accountId ?? resolvedAccountId ?? null
-  const tools = openAiTools(options.tools)
-  const hasHistory = options.messages.some((message) => message.role === "assistant" || message.role === "tool")
+  let tools = openAiTools(options.tools)
+  // A host toolChoice is a dispatch instruction, never silently
+  // dropped: "none" must not offer schemas, a forced name must name
+  // an offered tool. Forward the exact shape; the shared bridge
+  // layer re-validates it before any website turn.
+  const rawChoice = (options as unknown as Record<string, unknown>).toolChoice
+  let toolChoice: HarnessChat["toolChoice"]
+  if (rawChoice !== undefined) {
+    const offered = new Set((tools ?? []).map((tool) => tool.function.name))
+    const named = rawChoice && typeof rawChoice === "object"
+      && !Array.isArray(rawChoice)
+      && (rawChoice as { type?: unknown }).type === "function"
+      ? ((rawChoice as { function?: { name?: unknown } }).function?.name
+        ?? (rawChoice as { name?: unknown }).name)
+      : undefined
+    if (rawChoice === "auto" || rawChoice === "none"
+      || rawChoice === "required")
+      toolChoice = rawChoice
+    else if (typeof named === "string" && offered.has(named))
+      toolChoice = rawChoice as HarnessChat["toolChoice"]
+    else throw new Error("BROWSER_TOOL_SCHEMA_INVALID")
+  }
+  // "none" offers no schemas at all (and needs no session identity
+  // for tools it will never use); the choice itself still forwards.
+  if (toolChoice === "none") tools = undefined
+  const hasHistory = options.messages.some((message) =>
+    message && typeof message === "object"
+    && (message.role === "assistant" || message.role === "tool"))
   // A blank SessionId is no identity: parent, child (subagent) and sibling
   // Sessions are isolated only by their exact, non-blank SessionId.
-  const sessionKey = options.sessionId && String(options.sessionId).trim()
-    ? String(options.sessionId) : null
+  // A present-but-non-string SessionId is no identity either:
+  // String() coercion would merge every object session into the
+  // one "[object Object]" conversation (and 42 into "42").
+  const sessionKey = typeof options.sessionId === "string"
+    && options.sessionId.trim() ? options.sessionId : null
   if ((tools?.length || hasHistory) && !sessionKey) throw new Error("BROWSER_SESSION_ID_REQUIRED")
 
   const messages: HarnessMessage[] = []
@@ -234,9 +289,11 @@ export function browserChatRequest(
     } else if (message.role === "tool") {
       // The runtime frames error results itself from is_error; the content
       // stays the host's exact result text (empty results included).
+      if (typeof message.toolCallId !== "string" || !message.toolCallId)
+        throw new Error("BROWSER_TOOL_HISTORY_INVALID")
       messages.push({
         role: "tool",
-        tool_call_id: String(message.toolCallId),
+        tool_call_id: message.toolCallId,
         content: projected.text,
         ...(message.isError ? { is_error: true } : {}),
       })
@@ -271,6 +328,7 @@ export function browserChatRequest(
     conversationId,
     agent: `deepseek-harness:${identityProvider}`,
     ...(tools ? { tools, parallelToolCalls: false } : {}),
+    ...(toolChoice !== undefined ? { toolChoice } : {}),
   }
 }
 
@@ -400,8 +458,9 @@ export interface ModelTestFlags {
  * scoped hash cannot be reversed. `toolOptIn` is the owner's explicit
  * risk acceptance for this exact identity (model-tests.mjs), forwarded
  * by the harness only from validated site config; it is re-validated
- * here and labelled "tools untested, owner enabled", never a tier
- * claim. Absent flags/opt-in read as untested, never as a capability.
+ * here as structured toolOptIn state (tools untested, owner
+ * enabled), never a tier claim and never a display-name suffix.
+ * Absent flags/opt-in read as untested, never as a capability.
  */
 export interface CatalogEntry {
   id: string
@@ -540,7 +599,12 @@ function validatedFlags(entry: CatalogEntry, now: number): ValidatedFlags {
 /** Mirror of arenaToolClaimEligible (model-identity.mjs): Arena tool
  * claims need a named Chat+Text/Code identity on the Arena route. */
 function toolClaimEligible(entry: CatalogEntry, site: string): boolean {
-  if (site !== "arena") return true
+  // Mirror: only the seven other reviewed sites are unaffected;
+  // an explicit unknown site fails closed, never reads as
+  // non-Arena (empty stays the legacy unspecified-site call).
+  if (site !== "arena")
+    return site === "" || ["duckai", "g4f", "askai", "t3-chat",
+      "gemma", "infinall", "deepseek"].includes(site)
   const identity = entry.identity
   if (!identity || identity.site !== "arena") return false
   const norm = (v: unknown): string => typeof v === "string"
@@ -574,10 +638,23 @@ function toolClaimEligible(entry: CatalogEntry, site: string): boolean {
     && !/^auto$/i.test(label.trim()))
 }
 
-// Suffixes this face ever emits. A website-controlled catalogue name
-// can carry our own suffix text (once or stacked) to forge a claim;
-// strip it so the name stays the exact site label, mirroring index.mjs.
+// Suffixes any host face ever emits (mirrored from
+// CAPABILITY_SUFFIXES in src/browser/model-identity.mjs; keep in
+// sync). A website-controlled catalogue name can carry our own
+// suffix text (once or stacked, either family) to forge a claim or
+// hide a router label; strip it so the name stays the exact site
+// label, mirroring index.mjs.
 const CAPABILITY_SUFFIXES = [
+  " · tool marker failed — retest to re-enable",
+  " · continuation proven (L3) · tools untested (owner enabled)",
+  " · answers proven (L2) · tools untested (owner enabled)",
+  " · tools untested (owner enabled)",
+  " · tool marker proven (L4)",
+  " · tool marker observed (not L4-tested)",
+  " · tool marker failed",
+  " · continuation proven (L3)",
+  " · answers proven (L2)",
+  " · untested",
   " (L3 proven; tools untested, owner enabled)",
   " (L2 proven; tools untested, owner enabled)",
   " (tools untested, owner enabled)",
@@ -596,9 +673,16 @@ function displayName(entry: CatalogEntry, now: number, site: string): string {
   // line or reorder text, strip again (a bidi mark can hide a
   // suffix from the first pass), and bound the length. A
   // name that was only suffix text is unnamed, never the claim.
-  const clean = (value: string): string => value
-    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ")
-    .replace(/\s+/g, " ").trim().slice(0, 200).trim()
+  const clean = (value: string): string => {
+    const collapsed = value
+      .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ")
+      .replace(/\s+/g, " ").trim()
+    if (collapsed.length <= 200) return collapsed
+    const cut = collapsed.slice(0, 200)
+    const last = cut.charCodeAt(cut.length - 1)
+    return (last >= 0xd800 && last <= 0xdbff
+      ? cut.slice(0, -1) : cut).trim()
+  }
   const strip = (value: string): string => {
     let base = value
     for (;;) {
@@ -612,8 +696,9 @@ function displayName(entry: CatalogEntry, now: number, site: string): string {
   // Exact site label only: capability state is structured
   // (toolUseDecision/tested flags), never a name suffix, and the
   // internal ui2-/ui3- hash stays in the id field only.
-  const base = clean(strip(clean(strip(entry.name))))
-    .replace(/\s+ui[23]?-[0-9a-f]{32}$/i, "").trim()
+  const base = strip(clean(strip(clean(strip(entry.name))))
+    .replace(/\sui[23]?-[0-9a-f]{32}$/i, "").trim())
+    .replace(/\sui[23]?-[0-9a-f]{32}$/i, "").trim()
   return base
 }
 
@@ -628,12 +713,54 @@ function catalogSignature(entry: CatalogEntry, now: number, site: string): strin
     entry.tool_call === true, hasLiveToolOptIn(entry, now),
     entry.identity?.site ?? null, entry.identity?.mode ?? null,
     entry.identity?.modality ?? null, entry.identity?.provider ?? null,
-    entry.identity?.value ?? null, entry.identity?.kind ?? null])
+    entry.identity?.value ?? null, entry.identity?.kind ?? null,
+    entry.identity?.accountId ?? null, entry.legacyId ?? null])
 }
 
 function usableDisplayName(entry: CatalogEntry): boolean {
   const name = displayName(entry, 0, "")
   return Boolean(name) && !/^ui[23]?-[0-9a-f]{32}$/i.test(name)
+}
+
+/**
+ * Route binding for one catalogue row. A row whose verified identity
+ * names another site never belongs to this route. When the adapter
+ * resolved an account (`expectedAccountId` a stable ID: an explicit
+ * per-account route, or the active account on a default route in
+ * registry mode) only that account's ui3 rows bind — another
+ * account's ui3 and the unscoped ui2 base are never a selection
+ * there, mirroring the Magpie/OpenCode account projection. When it
+ * resolved none (`null`, legacy single-connection mode) only
+ * unscoped ui2/legacy rows bind. `undefined` is the direct-caller
+ * legacy shape: site binding only, no account expectation.
+ */
+function rowBoundToRoute(
+  entry: CatalogEntry, site: string,
+  expectedAccountId: string | null | undefined,
+): boolean {
+  if (site && entry.identity?.site && entry.identity.site !== site)
+    return false
+  if (expectedAccountId === undefined) return true
+  if (expectedAccountId === null)
+    return !entry.id.startsWith("ui3-") && !entry.identity?.accountId
+  return entry.id.startsWith("ui3-")
+    && entry.identity?.accountId === expectedAccountId
+    && entry.identity?.site === site
+}
+// The account expectation for a provider route: an explicit
+// per-account route always binds to its own account (a contradicting
+// adapter-resolved account fails closed); a default route binds to
+// the adapter-resolved active account when one is supplied.
+function routeExpectation(
+  provider: string, expectedAccountId: string | null | undefined,
+): { site: MaxRouterSite; expected: string | null | undefined } {
+  const route = providerRoute(provider)
+  if (route.accountId) {
+    if (expectedAccountId !== undefined && expectedAccountId !== route.accountId)
+      throw new Error("BROWSER_ACCOUNT_MODEL_MISMATCH")
+    return { site: route.site, expected: route.accountId }
+  }
+  return { site: route.site, expected: expectedAccountId }
 }
 
 /** Tool-schema gate decision for one exact catalogue identity. */
@@ -665,15 +792,20 @@ export function toolUseDecision(
   model: string,
   now: number = Date.now(),
   site: string = "",
+  expectedAccountId?: string | null,
 ): ToolUseDecision {
   const deny = (code: string, modelId = model): ToolUseDecision =>
     ({ allowed: false, code, basis: null, modelId, expiresAt: null })
   let rows = catalog.filter((candidate) =>
-    candidate.id === model && usableDisplayName(candidate) && usableCatalogId(candidate.id))
-  if (!rows.length && LEGACY_MODEL_ID.test(model)) {
+    candidate.id === model && usableDisplayName(candidate)
+    && usableCatalogId(candidate.id)
+    && rowBoundToRoute(candidate, site, expectedAccountId))
+  if (!rows.length && LEGACY_MODEL_ID.test(model)
+      && typeof expectedAccountId !== "string") {
     rows = catalog.filter((candidate) =>
       candidate.legacyId === model && usableDisplayName(candidate)
-      && usableCatalogId(candidate.id))
+      && usableCatalogId(candidate.id)
+      && rowBoundToRoute(candidate, site, expectedAccountId))
     if (rows.length > 1) return deny("BROWSER_CATALOGUE_AMBIGUOUS")
   }
   if (!rows.length) return deny("BROWSER_MODEL_UNAVAILABLE")
@@ -714,10 +846,13 @@ export function resolvedModelFromCatalog(
   model: string,
   catalog: readonly CatalogEntry[],
   now: number = Date.now(),
+  expectedAccountId?: string | null,
 ): LlmResolvedModelInfo {
-  const site = siteForProvider(provider)
+  const { site, expected } = routeExpectation(provider, expectedAccountId)
   const exactRows = catalog.filter((candidate) =>
-    candidate.id === model && usableDisplayName(candidate) && usableCatalogId(candidate.id))
+    candidate.id === model && usableDisplayName(candidate)
+    && usableCatalogId(candidate.id)
+    && rowBoundToRoute(candidate, site, expected))
   // Conflicting duplicates for one identity are ambiguous, never a
   // first-wins race a forged L4 row could win.
   if (new Set(exactRows.map((row) => catalogSignature(row, now, site))).size > 1)
@@ -725,9 +860,11 @@ export function resolvedModelFromCatalog(
   const exact = exactRows[0]
   if (exact)
     return { provider, id: exact.id, name: displayName(exact, now, site), inputModalities: ["text"] as const }
-  if (LEGACY_MODEL_ID.test(model)) {
+  if (LEGACY_MODEL_ID.test(model) && typeof expected !== "string") {
     const migrated = catalog.filter((candidate) =>
-      candidate.legacyId === model && usableDisplayName(candidate) && usableCatalogId(candidate.id))
+      candidate.legacyId === model && usableDisplayName(candidate)
+      && usableCatalogId(candidate.id)
+      && rowBoundToRoute(candidate, site, expected))
     if (migrated.length > 1) throw new Error("BROWSER_CATALOGUE_AMBIGUOUS")
     if (migrated.length === 1)
       return { provider, id: migrated[0].id, name: displayName(migrated[0], now, site), inputModalities: ["text"] as const }
@@ -764,8 +901,9 @@ export function listedModelInfos(
   provider: string,
   catalog: readonly CatalogEntry[],
   now: number = Date.now(),
+  expectedAccountId?: string | null,
 ): LlmModelInfo[] {
-  const infos = modelInfosFromCatalog(provider, catalog, now)
+  const infos = modelInfosFromCatalog(provider, catalog, now, expectedAccountId)
   if (!infos.length) throw new Error("BROWSER_CATALOGUE_EMPTY")
   return infos
 }
@@ -796,14 +934,16 @@ export function modelInfosFromCatalog(
   provider: string,
   catalog: readonly CatalogEntry[],
   now: number = Date.now(),
+  expectedAccountId?: string | null,
 ): LlmModelInfo[] {
-  const site = siteForProvider(provider)
+  const { site, expected } = routeExpectation(provider, expectedAccountId)
   const byId = new Map<string, LlmModelInfo>()
   const signatures = new Map<string, string>()
   const ambiguous = new Set<string>()
   for (const entry of catalog) {
     if (!entry.id?.trim() || !usableDisplayName(entry)) continue
     if (!usableCatalogId(entry.id) || ambiguous.has(entry.id)) continue
+    if (!rowBoundToRoute(entry, site, expected)) continue
     const info: LlmModelInfo = { provider, id: entry.id,
       name: displayName(entry, now, site), inputModalities: ["text"] as const }
     const existing = byId.get(entry.id)
@@ -978,6 +1118,38 @@ const SURFACED_CODES = new Set([
   "BROWSER_TOOL_RESULT_REASSEMBLY_MISMATCH",
   "BROWSER_TOOL_RESULT_SPILL_REQUIRED",
   "BROWSER_TOOL_RESULT_TOO_LARGE_FOR_CHUNKING", "INVALID_TURN_MODE",
+  // Precise local-network, existing-browser, Terms, config-trust and
+  // one-browser states reachable through the harness: collapsing
+  // them hid the exact owner action (proxy/TLS/DNS, extension setup,
+  // manual Terms choice) behind a generic failure.
+  "BROWSER_NETWORK_PROXY_TUNNEL_FAILED",
+  "BROWSER_NETWORK_PROXY_CONNECT_FAILED",
+  "BROWSER_NETWORK_TLS_CERTIFICATE_FAILED",
+  "BROWSER_NETWORK_TLS_HANDSHAKE_FAILED",
+  "BROWSER_NETWORK_DNS_FAILED",
+  "BROWSER_NETWORK_CONNECTION_REFUSED",
+  "BROWSER_NETWORK_CONNECTION_RESET",
+  "BROWSER_NETWORK_CONNECTION_TIMEOUT",
+  "BROWSER_NETWORK_UNREACHABLE", "BROWSER_NETWORK_PROTOCOL_FAILED",
+  "EXISTING_BROWSER_NOT_SET_UP", "EXISTING_BROWSER_NOT_CONNECTED",
+  "EXISTING_BROWSER_TIMEOUT", "EXISTING_BROWSER_SITE_INVALID",
+  "EXISTING_BROWSER_SITE_UNSUPPORTED",
+  "EXISTING_BROWSER_ACCOUNT_UNSUPPORTED",
+  "EXISTING_BROWSER_COOKIE_PASTE_NOT_USED",
+  "EXISTING_BROWSER_GOOGLE_NOT_AUTOMATED",
+  "EXISTING_BROWSER_COMMAND_INVALID",
+  "EXISTING_BROWSER_RESPONSE_INVALID",
+  "EXISTING_BROWSER_TAB_FAILED", "EXISTING_BROWSER_UNAUTHORIZED",
+  "EXISTING_BROWSER_MESSAGE_TOO_LARGE", "EXISTING_BROWSER_FAILED",
+  "ARENA_TERMS_HUMAN_CHOICE_REQUIRED", "BROWSER_ARENA_TERMS_REQUIRED",
+  "ARENA_COMPLETION_UNPROVEN", "ARENA_GENERATING_UNPROVEN",
+  "BROWSER_ARENA_COMPOSER_SIDE_BY_SIDE", "BROWSER_ARENA_DRIVER_INVALID",
+  "BROWSER_ARENA_OBSERVATION_INVALID",
+  "BROWSER_ARENA_SNAPSHOT_REAUTHORIZATION_REQUIRED",
+  "BROWSER_ACCOUNT_PROFILE_NOT_FRESH", "BROWSER_CONNECTIONS_UNTRUSTED",
+  "INVALID_BROWSER_ENV_PATH", "ONE_BROWSER_TAB_BUDGET",
+  "BROWSER_REQUEST_INVALID", "BROWSER_RESPONSE_INVALID",
+  "BROWSER_TAB_UNAVAILABLE", "BROWSER_TERMS_REQUIRED",
 ])
 
 const RESUME = "send a new message in this Session to resume"
@@ -1011,9 +1183,9 @@ const FAILURE_GUIDANCE: Record<string, string> = {
   BROWSER_SESSION_ID_REQUIRED:
     "The application that creates the Agent must supply a stable, non-blank DSH SessionId (each subagent its own); no website turn was sent.",
   BROWSER_TOOL_OPT_IN_REQUIRED:
-    "This exact model identity has no validated L4 tool-marker proof and no live owner tool opt-in, so no tool schemas were sent to the website and no website turn was spent. Run the L4 model test for this exact identity, or explicitly accept untested tool use with a per-site toolOptIns entry naming this exact ui2-/ui3- model ID and acknowledged \"enable tools (untested)\" (bounded issuedAt/expiresAt), refresh the model list so it reads \"tools untested, owner enabled\", then send a new message in this Session. Plain chat without tools remains available.",
+    "This exact model identity has no validated L4 tool-marker proof and no live owner tool opt-in, so no tool schemas were sent to the website and no website turn was spent. Explicitly accept untested tool use with a per-site toolOptIns entry naming this exact ui2-/ui3- model ID and acknowledged \"enable tools (untested)\" (bounded issuedAt/expiresAt), refresh the model list (display names stay the exact site label; the opt-in is structured state), then send a new message in this Session. An L4 claim earned through MCP persists in the shared claim file, but a single-auth (guest-only or signed-in-only) claim surfaces only on exact-auth MCP listing/status; this auth-blind face can use L4 proof only when both auth states hold it for this exact identity. Plain chat without tools remains available.",
   BROWSER_TOOL_TEST_FAILED:
-    "This exact model identity has a recorded L4 tool-marker failure, so no tool schemas were sent and no website turn was spent. An owner tool opt-in does not override a recorded failure: re-run the model test for this exact identity until L4 passes, or explicitly select another authorized model, then send a new message in this Session.",
+    "This exact model identity has a recorded L4 tool-marker failure, so no tool schemas were sent and no website turn was spent. An owner tool opt-in does not override a recorded failure: re-run the model test for this exact identity (exact auth/mode/modality/provider) until L4 passes, or explicitly select another authorized model, then send a new message in this Session. Plain chat without tools remains available.",
   BROWSER_ACCOUNT_NOT_FOUND:
     "That per-account route names no account in the local registry; check the account ID from maxrouter_sites/status (never a label or email), fix the DSH provider route, restart DSH, then send a new message. No other account was substituted.",
   BROWSER_ACCOUNT_DISABLED:
@@ -1070,6 +1242,36 @@ const FAILURE_GUIDANCE: Record<string, string> = {
     "The website model claimed an action in prose without a tool call; nothing was executed on that claim.",
   BROWSER_TOOL_MARKER_DRIFT:
     "The website model's tool marker drifted from the required format; no tool was executed.",
+  BROWSER_NETWORK_PROXY_TUNNEL_FAILED:
+    "The browser could not open a proxy tunnel to the website. Check your system proxy/VPN settings; no automatic retry, proxy rotation or bypass was attempted. Run maxrouter doctor, fix the local network, then send a new message in this Session.",
+  BROWSER_NETWORK_PROXY_CONNECT_FAILED:
+    "The browser could not connect to the configured system proxy. Check your system proxy/VPN settings; no automatic retry or bypass was attempted. Run maxrouter doctor, fix the local network, then send a new message in this Session.",
+  BROWSER_NETWORK_TLS_CERTIFICATE_FAILED:
+    "The website TLS certificate could not be verified. Check the system clock and certificate/proxy settings; certificate errors are never ignored. Then send a new message in this Session.",
+  BROWSER_NETWORK_TLS_HANDSHAKE_FAILED:
+    "The TLS handshake with the website failed. Check the local network/proxy; no automatic retry was attempted. Then send a new message in this Session.",
+  BROWSER_NETWORK_DNS_FAILED:
+    "DNS lookup for the website failed. Check the local network/DNS settings; no automatic retry was attempted. Then send a new message in this Session.",
+  EXISTING_BROWSER_NOT_SET_UP:
+    "Existing-browser mode is not set up yet. Install the MaxRouter extension in your already-open Chrome/Edge and run the existing-browser setup, then send a new message in this Session. No cookie paste is used in this mode.",
+  EXISTING_BROWSER_NOT_CONNECTED:
+    "The MaxRouter extension in your already-open Chrome/Edge is not connected. Open Chrome/Edge with the extension enabled, then send a new message in this Session.",
+  EXISTING_BROWSER_SITE_UNSUPPORTED:
+    "Existing-browser discovery and chat are wired only for Duck.ai, Gemma AI, Arena and DeepSeek Chat. This site fails closed in existing-browser mode; remove existingBrowser for it to use the isolated browser instead.",
+  EXISTING_BROWSER_ACCOUNT_UNSUPPORTED:
+    "Existing-browser mode uses your already-open browser tab and its own session, so per-account entries do not apply. Remove existingBrowser for this site to use isolated account profiles.",
+  ARENA_TERMS_HUMAN_CHOICE_REQUIRED:
+    "Arena is showing its Terms dialog; make that choice yourself in the browser window, then send a new message in this Session. It is never accepted automatically and nothing was dispatched.",
+  BROWSER_ARENA_TERMS_REQUIRED:
+    "Arena is showing its Terms dialog; make that choice yourself in the browser window, then send a new message in this Session. It is never accepted automatically and nothing was dispatched.",
+  BROWSER_TERMS_REQUIRED:
+    "The website is showing its Terms dialog in your browser tab; make that choice yourself there, then send a new message in this Session. It is never accepted automatically and nothing was dispatched.",
+  BROWSER_CONNECTIONS_UNTRUSTED:
+    "The saved connection references were refused as untrusted (symlink, another owner, or world-writable) and no profile was selected from them. Fix the connections file/directory ownership and permissions, then send a new message in this Session.",
+  INVALID_BROWSER_ENV_PATH:
+    "A MaxRouter environment directory is not an absolute path, so nothing was read or honored. Set it to an absolute path locally, restart DSH, then send a new message in this Session.",
+  ONE_BROWSER_TAB_BUDGET:
+    "This site window already holds the maximum number of tabs, so no new tab was opened and nothing was closed. Finish or close a tab, then send a new message in this Session.",
 }
 
 const CHECKPOINT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/

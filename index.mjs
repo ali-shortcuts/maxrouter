@@ -4,9 +4,9 @@ import { optionsForSite } from "./src/browser/config.mjs"
 import { buildInfo, banner } from "./src/core/version.mjs"
 import {
   classifyModelId, createModelIdentity, matchesLegacyModelId,
-  arenaToolClaimEligible
+  arenaToolClaimEligible, stripCapabilitySuffix, boundedDisplayText
 } from "./src/browser/model-identity.mjs"
-import { activeToolOptIn, TOOL_OPT_IN_SUFFIX } from "./src/browser/model-tests.mjs"
+import { activeToolOptIn } from "./src/browser/model-tests.mjs"
 import { hostProviderEntries, parseProviderRoute } from "./src/browser/host-accounts.mjs"
 import {
   profileIdForAccount, listAccounts, AccountRegistryStore
@@ -41,52 +41,27 @@ const record = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {})
 // failure. Capability state rides in structured tested/toolOptIn/
 // tool_call fields only: the display name is the exact site label,
 // never a capability suffix or the internal ui2-/ui3- hash. A malformed,
-// expired, revoked or identity-mismatched opt-in proves nothing. The
-// suffix is applied only here, at host-projection time; the catalogue name used for website
-// selection is never mutated. Projected records carry the validated
+// expired, revoked or identity-mismatched opt-in proves nothing. No
+// suffix is applied at projection time; the catalogue name used for
+// website selection is never mutated. Projected records carry the validated
 // flags (never the raw evidence), the normalized identity scope, and
 // no limit/status/enabled/attachment/modality claim beyond this
 // bridge's text-only reality — invented limits are unknown (0 on the
 // OpenCode face), never forwarded.
-// Suffixes ever emitted, including retired ones (observed/retest),
-// so re-projecting an already-labelled name strips instead of stacks.
-const CAPABILITY_SUFFIXES = [
-  " · tool marker failed — retest to re-enable",
-  ` · continuation proven (L3)${TOOL_OPT_IN_SUFFIX}`,
-  ` · answers proven (L2)${TOOL_OPT_IN_SUFFIX}`,
-  TOOL_OPT_IN_SUFFIX,
-  " · tool marker proven (L4)",
-  " · tool marker observed (not L4-tested)",
-  " · tool marker failed",
-  " · continuation proven (L3)",
-  " · answers proven (L2)",
-  " · untested"
-]
+// Suffixes ever emitted by any host face (model-identity.mjs
+// CAPABILITY_SUFFIXES, both suffix families), so re-projecting an
+// already-labelled name strips instead of stacks, and a suffix from
+// another face cannot hide a router label here.
 // Website-controlled display names: control characters (newlines
 // included) and bidi overrides can forge a second line or reorder
 // text in a host picker, and an unbounded name can bury it. Collapse to one bounded line; a name that was only our own
 // suffix text reads as unnamed, never as the forged claim.
 const sanitizeDisplayName = (name) => {
-  const cleaned = name
+  const cleaned = boundedDisplayText(name
     .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ")
-    .replace(/\s+/g, " ").trim().slice(0, 200).trim()
+    .replace(/\s+/g, " ").trim(), 200).trim()
   return cleaned || "Unnamed model"
 }
-const stripCapabilitySuffix = (name) => {
-  // Repeatedly: a website-controlled catalogue name can stack our own
-  // suffix text ("… · tool marker proven (L4) · untested") to forge a
-  // claim inside the projected name; only the suffix added here, from
-  // validated evidence, may remain.
-  let stripped = name
-  for (;;) {
-    const suffix = CAPABILITY_SUFFIXES.find((candidate) =>
-      stripped.endsWith(candidate) || stripped === candidate.trim())
-    if (!suffix) return stripped
-    stripped = stripped === suffix.trim()
-      ? "" : stripped.slice(0, -suffix.length)
-  }
-}
-
 // Tools boolean from strict tested flags only. A recorded marker
 // failure (failed:true, valid only below L4) outranks any opt-in.
 // L0/L1 proof is not a tool/answer claim, matching tool_call rules.
@@ -234,8 +209,12 @@ export function projectModelRecords(list, providerID, now = Date.now(), expected
     // (stale host picks render those as hash-only "Other" rows).
     // Never fall back to the list key/id as the name.
     if (typeof entry.name !== "string" || !entry.name.trim()) continue
-    const rawName = entry.name.trim()
-      .replace(/\s+ui[23]?-[0-9a-f]{32}$/i, "").trim()
+    // One separator only, then trim() removes any earlier ones: a
+    // \s+ quantifier is polynomial on a website-controlled name
+    // full of spaces (CodeQL js/polynomial-redos).
+    const rawName = stripCapabilitySuffix(entry.name.trim()
+      .replace(/\sui[23]?-[0-9a-f]{32}$/i, "").trim())
+      .replace(/\sui[23]?-[0-9a-f]{32}$/i, "").trim()
     if (!rawName || /^ui[23]?-[0-9a-f]{32}$/i.test(rawName)) continue
     const baseName = stripCapabilitySuffix(rawName)
     // Scope verification reads the name only for router-label
@@ -290,12 +269,12 @@ export function projectModelRecords(list, providerID, now = Date.now(), expected
       record: {
         id, name: displayName, tool_call: tools,
         // Explicit capabilities.toolcall/tools mirroring the same
-        // validated boolean: Magpie's host normalization drops the
-        // flat tool_call field and its gateway defaults a missing
-        // capabilities.toolcall to true, so flat-only records
-        // advertised tools for untested models in the gateway. A
-        // row's own capabilities claim is never forwarded; this is
-        // derived here from validated L4+/opt-in evidence only.
+        // validated boolean, for hosts that read them. Magpie
+        // 0.1.6914's host summary drops toolcall, so its gateway
+        // still defaults tool_call:true (host limitation, not a
+        // MaxRouter claim). A row's own capabilities claim is
+        // never forwarded; this is derived here from validated
+        // L4+/opt-in evidence only.
         capabilities: hostModelCapabilities(tools),
         ...(optIn ? { toolOptIn: { ...optIn } } : {}),
         ...(scope?.accountId ? { baseModelId: scope.id } : {}),
@@ -403,9 +382,10 @@ const sitePlugin = (siteId, binding = null) => {
 // (docs/ACCOUNTS.md): slot 1 keeps the maxrouter-<site> route,
 // later accounts are suffixed with the account ID, and each entry
 // is bound to that account's isolated profile and ui3 identities.
-// OpenCode 2.x setup registers the slot>=2 entries beside the eight
-// legacy site entries (slot 1 keeps its shipped site-id route and
-// ui2 identities there, so existing selections keep working); DSH
+// OpenCode 2.x setup registers the slot>=2 entries beside the legacy
+// site entries whose slot 1 is enabled (slot 1 keeps its shipped
+// site-id route and ui2 identities there, so existing selections keep
+// working; a disabled/absent slot 1 registers no legacy entry); DSH
 // takes per-account routes from its provider config. Magpie/V1
 // gets the same entries through predeclared slot exports below.
 export function accountSitePlugins(registry) {
@@ -427,7 +407,9 @@ export function accountSitePlugins(registry) {
 // likewise registers no slot entry (precise code on stderr) and
 // never breaks the legacy eight. Registry changes apply on host
 // restart/reload, when the host calls the exports again. Slot 1
-// keeps the legacy eight exports/routes below, unchanged.
+// keeps the legacy eight exports/routes below, gated by
+// legacySitePlugin: once a registry exists, a disabled or removed
+// (absent) slot 1 registers no legacy entry either.
 export function accountSlotPlugin(siteId, slot) {
   siteById(siteId)
   if (!Number.isInteger(slot) || slot < 2 || slot > 5)
@@ -436,8 +418,9 @@ export function accountSlotPlugin(siteId, slot) {
     const { accountRegistry, accountRegistryStore, ...rest } = options ?? {}
     let registry
     try {
-      registry = accountRegistry
-        ?? await (accountRegistryStore ?? new AccountRegistryStore()).load()
+      registry = accountRegistry !== undefined ? accountRegistry
+        : await (accountRegistryStore ?? new AccountRegistryStore()).loadIfExists()
+      if (registry === null) return {}
       const account = listAccounts(registry, siteId)
         .find((entry) => entry.slot === slot) ?? null
       if (!account || !account.enabled) return {}
@@ -454,6 +437,64 @@ export function accountSlotPlugin(siteId, slot) {
     }
   }
   return Object.assign(wrapped, { siteId, slot })
+}
+// Legacy slot-1 entry, account-gated. On a legacy-only install (no
+// account registry file) it registers exactly as before. Once a
+// registry exists, slot 1 is the account this entry serves: if slot 1
+// is disabled, removed, or was never created for this site, the entry
+// registers nothing (empty hooks) instead of keeping the disabled or
+// removed account's profile reachable through the legacy route with a
+// stale host credential. Add/enable slot 1 (`maxrouter accounts add
+// <site>`) and restart the host to get the entry back. A corrupt or
+// unreadable registry keeps the documented legacy-preserving
+// behavior: per-account entries fail closed, the legacy eight still
+// register, and the precise code is logged. Existing-browser mode is
+// exempt: it uses the already-open browser's own session, never the
+// slot-1 isolated profile, and per-account entries already fail
+// closed in that mode.
+export function legacySitePlugin(siteId) {
+  siteById(siteId)
+  const inner = sitePlugin(siteId)
+  const wrapped = async (input, options = {}) => {
+    const { accountRegistry, accountRegistryStore, ...rest } = options ?? {}
+    let existingBrowser = false
+    try {
+      const { existingBrowserSender: _sender, ...siteOptions } = rest
+      existingBrowser = optionsForSite(siteId, siteOptions)
+        .existingBrowser === true
+    } catch { /* invalid options/config: the inner plugin refuses precisely */ }
+    if (!existingBrowser) {
+      let registry
+      try {
+        registry = accountRegistry !== undefined ? accountRegistry
+          : await (accountRegistryStore ?? new AccountRegistryStore())
+            .loadIfExists()
+      } catch (error) {
+        const code = /^[A-Z][A-Z0-9_]{2,63}/.exec(String(error?.message || ""))?.[0]
+          ?? "ACCOUNT_REGISTRY_UNAVAILABLE"
+        console.error(`maxrouter: ${siteId} account registry unreadable (${code}); per-account entries not registered, legacy provider remains; fix the account registry and restart the host`)
+        registry = null
+      }
+      if (registry !== null) {
+        let slot1 = null
+        try {
+          slot1 = listAccounts(registry, siteId)
+            .find((entry) => entry.slot === 1) ?? null
+        } catch (error) {
+          const code = /^[A-Z][A-Z0-9_]{2,63}/.exec(String(error?.message || ""))?.[0]
+            ?? "ACCOUNT_REGISTRY_UNAVAILABLE"
+          console.error(`maxrouter: ${siteId} account registry unreadable (${code}); per-account entries not registered, legacy provider remains; fix the account registry and restart the host`)
+          return inner(input, rest)
+        }
+        if (!slot1 || !slot1.enabled) {
+          console.error(`maxrouter: ${siteId} legacy provider not registered: account slot 1 is ${slot1 ? "disabled" : "absent"} in the account registry; enable or add slot 1 (maxrouter accounts add ${siteId}) and restart the host`)
+          return {}
+        }
+      }
+    }
+    return inner(input, rest)
+  }
+  return Object.assign(wrapped, { siteId })
 }
 export const DuckAIAccount2Plugin = accountSlotPlugin("duckai", 2)
 export const DuckAIAccount3Plugin = accountSlotPlugin("duckai", 3)
@@ -487,14 +528,14 @@ export const DeepSeekAccount2Plugin = accountSlotPlugin("deepseek", 2)
 export const DeepSeekAccount3Plugin = accountSlotPlugin("deepseek", 3)
 export const DeepSeekAccount4Plugin = accountSlotPlugin("deepseek", 4)
 export const DeepSeekAccount5Plugin = accountSlotPlugin("deepseek", 5)
-export const InfinallAuthPlugin = sitePlugin("infinall")
-export const ArenaAuthPlugin = sitePlugin("arena")
-export const G4FPlugin = sitePlugin("g4f")
-export const AskAIPlugin = sitePlugin("askai")
-export const DuckAIPlugin = sitePlugin("duckai")
-export const GemmaPlugin = sitePlugin("gemma")
-export const T3ChatPlugin = sitePlugin("t3-chat")
-export const DeepSeekChatPlugin = sitePlugin("deepseek")
+export const InfinallAuthPlugin = legacySitePlugin("infinall")
+export const ArenaAuthPlugin = legacySitePlugin("arena")
+export const G4FPlugin = legacySitePlugin("g4f")
+export const AskAIPlugin = legacySitePlugin("askai")
+export const DuckAIPlugin = legacySitePlugin("duckai")
+export const GemmaPlugin = legacySitePlugin("gemma")
+export const T3ChatPlugin = legacySitePlugin("t3-chat")
+export const DeepSeekChatPlugin = legacySitePlugin("deepseek")
 
 // Browser-only surface. The pre-browser-bridge direct-HTTP/token stack
 // (transport, session codecs, SSE protocol parsers, credential vaults)

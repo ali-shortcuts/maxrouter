@@ -34,18 +34,34 @@
     "src",
     "examples",
     "README.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
     "LICENSE",
     "SECURITY.md",
     "docs",
     "AGENTS.md",
     "bin/multiverse-mcp.mjs",
-    "integrations",
+    "integrations/deepseek-harness",
     "bin/inspect-arena-menus.mjs",
     "bin/maxrouter.mjs",
     "bin/maxrouter-mcp.mjs",
     "extension",
     "bin/maxrouter-native-host.mjs",
-    "scripts/setup-existing-browser.mjs"
+    "scripts/setup-existing-browser.mjs",
+    "!**/.env",
+    "!**/.env.*",
+    "!**/*.pem",
+    "!**/*.key",
+    "!**/*.p12",
+    "!**/*.pfx",
+    "!**/id_rsa*",
+    "!**/id_ed25519*",
+    "!**/*credential*",
+    "!**/*secret*",
+    "!**/*.token",
+    "!**/existing-browser.token",
+    "!**/*.npmrc",
+    "!**/.npmrc"
   ],
   "keywords": [
     "maxrouter",
@@ -72,7 +88,7 @@
   },
   "scripts": {
     "prepare": "npm run build",
-    "prepack": "node scripts/build-version.mjs",
+    "prepack": "npm run build && node scripts/build-version.mjs",
     "postpack": "node scripts/build-version.mjs --clean",
     "build": "tsc -p tsconfig.json",
     "test:unit": "npm run build && bun test",
@@ -109,7 +125,7 @@
     "typescript": "^5.9.3"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "playwright-core": "^1.65.2"
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "playwright-core": "1.65.2"
   }
 }

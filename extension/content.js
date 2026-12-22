@@ -36,6 +36,10 @@
   const MAX_MODELS = 500;
   const POLL_MS = 150;
   const STABLE_MS = 700;
+  // Selector-mapped sites (Duck/Gemma) have no done marker, so a
+  // burst pause with Stop detached must hold far longer before a
+  // partial may final — the isolated driver requires 2.5 s there.
+  const GENERIC_STABLE_MS = 2500;
 
   class OpError extends Error {
     constructor(code, dispatched = false) {
@@ -132,7 +136,7 @@
   const unique = (list) => (list.length === 1 ? list[0] : null);
 
   // Never click a human-choice control, whatever a caller resolved.
-  const FORBIDDEN_CLICK = /^(log in|sign in|sign up|continue with google|log in with google|login with apple|verify( you are human| your account)?|i am human|accept( all)?|agree|i agree|terms( of service)?)$/i;
+  const FORBIDDEN_CLICK = /^(log in|sign in|sign up|continue with google|log in with google|login with apple|verify( you are human| your account)?|i am human|accept( all)?|i accept|accept (&|and) continue|agree|i agree|agree (&|and) continue|terms( of service)?)$/i;
   function clickEl(el, { allowName = false } = {}) {
     if (!el || disabledOf(el)) fail("BROWSER_LAYOUT_CHANGED");
     if (!allowName && FORBIDDEN_CLICK.test(nameOf(el)))
@@ -172,14 +176,30 @@
   }
 
   // ---- fail-closed page guard: challenge / Terms / login ----
-  function challengePresent() {
-    const title = document.title || "";
-    const text = rawText(document.body).slice(0, 4000);
-    if (/just a moment|security verification|verify you are human|checking your browser/i
-      .test(`${title}\n${text}`)) return true;
-    return all("iframe[src*='hcaptcha'], iframe[title*='hCaptcha'], "
+  // Interstitial titles are exact shapes, never substrings: a user
+  // conversation titled "Security verification help" is not a
+  // challenge, and quoted challenge prose in an answer beside a
+  // live composer is not one either (isolated ui.mjs rule:
+  // structural detection, never page-text guessing).
+  const INTERSTITIAL_TITLE = /^(just a moment|attention required|checking your browser|security verification)([.!\u2026]+)?(\s*[|\u00b7-]\s*cloudflare)?$/i;
+  const isPickerDialog = (el) => nameOf(el) === "Mention a model"
+    || byRoleName(["combobox", "textbox"], ["Search models"], el).length > 0;
+  const inPickerDialog = (el) => controls().some((dialog) =>
+    ["dialog", "alertdialog"].includes(roleOf(dialog))
+    && isPickerDialog(dialog) && dialog.contains(el));
+  function challengePresent(adapter) {
+    if (INTERSTITIAL_TITLE.test(clean(document.title || ""))) return true;
+    // A verification modal over the chat is structural: dialog
+    // scope, never the model picker, never answer prose.
+    if (controls().some((el) =>
+      ["dialog", "alertdialog"].includes(roleOf(el))
+      && !isPickerDialog(el)
+      && /verify (you are human|your identity)|security verification|checking your browser/i
+        .test(clean(rawText(el)).slice(0, 600)))) return true;
+    if (all("iframe[src*='hcaptcha'], iframe[title*='hCaptcha'], "
       + "iframe[src*='recaptcha'], iframe[title*='reCAPTCHA'], "
-      + "iframe[src*='challenges.cloudflare.com'], iframe[src*='turnstile']")
+      + "iframe[src*='challenges.cloudflare.com'], iframe[src*='turnstile'], "
+      + ".cf-turnstile")
       .some((frame) => {
         if (!visible(frame)) return false;
         // The permanent reCAPTCHA badge is not an interactive check.
@@ -188,16 +208,25 @@
         if (!hasLayout()) return true;
         const rect = rectOf(frame);
         return rect.width >= 100 && rect.height >= 40;
-      });
+      })) return true;
+    // Body prose counts only with no live composer (the bare
+    // interstitial shape); beside a composer it is quoted text.
+    if (adapter && adapter.composerCandidates().length) return false;
+    return /just a moment|security verification|verify you are human|checking your browser/i
+      .test(rawText(document.body).slice(0, 4000));
   }
   function termsPresent(siteId) {
     return controls().some((el) => {
       if (!["dialog", "alertdialog"].includes(roleOf(el))) return false;
-      if (nameOf(el) === "Mention a model") return false;
+      // Picker descriptions may mention terms; the picker is not a
+      // Terms gate (arena-driver excludes its picker dialog too).
+      if (isPickerDialog(el)) return false;
       if (!/\bterms\b/i.test(rawText(el))) return false;
       if (siteId === "arena") return true;
       return byRoleName(["button"],
-        ["Agree", "I agree", "Accept", "Accept all", "Continue"], el).length > 0;
+        ["Agree", "I agree", "Accept", "Accept all", "I accept",
+          "Accept & continue", "Accept and continue",
+          "Agree & continue", "Agree and continue", "Continue"], el).length > 0;
     });
   }
   function loginPresent(adapter) {
@@ -206,7 +235,8 @@
       // Reviewed Arena shape: any visible sign-in control means the
       // signed-in surface is not proven (arena-driver loginAbsent).
       return password || byRoleName(["button", "link"],
-        ["Sign in", "Log in", "Continue with Google", "Sign up"]).length > 0;
+        ["Sign in", "Log in", "Continue with Google", "Sign up"])
+        .some((el) => !inPickerDialog(el));
     }
     if (password) return true;
     if (adapter.siteId === "deepseek"
@@ -214,12 +244,179 @@
     // A guest composer may coexist with an optional Log in control.
     const loginControl = byRoleName(["button", "link"],
       ["Log in", "Sign in", "Continue with Google", "Log in with Google",
-        "Login with Apple"]).length > 0;
+        "Login with Apple"]).some((el) => !inPickerDialog(el));
     return loginControl && adapter.composerCandidates().length === 0;
   }
+  // Gemma quota gate, mirroring ui.mjs hasGemmaQuotaGate: a short
+  // visible banner container holding the exact guest-quota text (or
+  // a quota/usage-limit-reached shape) plus its sign-in/upgrade
+  // action, in the composer neighbourhood. A quoted phrase inside a
+  // chat message (long container, no action, far from the composer)
+  // never counts. Guest = login stop; limit = rate-limit stop.
+  function gemmaQuotaGate(adapter) {
+    if (adapter.siteId !== "gemma") return null;
+    const composers = adapter.composerCandidates();
+    if (!composers.length) return null;
+    const labelsOf = (el) => [el.getAttribute?.("aria-label"),
+      rawText(el), el.getAttribute?.("title")]
+      .map((label) => clean(label).toLowerCase()).filter(Boolean);
+    const guestText = "Guest quota exceeded. Please sign in to continue.";
+    const guestShape = (text) => text.includes(guestText)
+      || /guest quota\b[^.]{0,60}\bsign in to continue/i.test(text);
+    const limitText = (text) =>
+      /\b(quota|usage limit|daily limit|rate limit|message limit)\b[^.]{0,60}\b(exceeded|reached)\b/i.test(text)
+      || /\b(exceeded|reached)\b[^.]{0,40}\b(quota|usage limit|daily limit|rate limit|message limit)\b/i.test(text);
+    for (const kind of ["guest", "limit"]) {
+      for (const button of controls()) {
+        if (!["button", "link"].includes(roleOf(button))) continue;
+        const labels = labelsOf(button);
+        const action = kind === "guest"
+          ? labels.some((label) => /^continue with google\b/.test(label))
+          : labels.some((label) =>
+              /^(upgrade|sign in|log in|login|continue with google|subscribe|get more)\b/.test(label));
+        if (!action || disabledOf(button)) continue;
+        for (let node = button.parentElement, depth = 0;
+          node && depth < 6; node = node.parentElement, depth++) {
+          if (!visible(node)) continue;
+          const text = clean(rawText(node));
+          if (text.length > 220) continue;
+          if (kind === "guest" ? !guestShape(text)
+            : !limitText(text) || guestShape(text)) continue;
+          if (node.closest?.("dialog, [role='dialog'], header, nav, aside")
+            && kind === "limit") continue;
+          if (!hasLayout()) return kind;
+          const rect = rectOf(node);
+          for (const composer of composers) {
+            const cRect = rectOf(composer);
+            const overlapX = Math.min(rect.right, cRect.right)
+              - Math.max(rect.left, cRect.left);
+            if (overlapX <= 0) continue;
+            if (rect.bottom > cRect.bottom + 40
+              || cRect.top - rect.bottom > (kind === "guest" ? 480 : 200))
+              continue;
+            return kind;
+          }
+        }
+      }
+    }
+    return null;
+  }
+  // Arena quota gate, mirroring arena-driver's scoped snapshot: an
+  // alert/status/live/dialog surface (never the picker, never quoted
+  // answer prose) carrying a quota/limit shape. Without this the
+  // existing-browser Arena path dispatched into a limit banner or
+  // misdiagnosed it as a layout change.
+  function arenaQuotaGate(adapter) {
+    if (adapter.siteId !== "arena") return null;
+    // Answer containers are the smallest Like+Dislike+Copy trio
+    // scopes (arena-driver shape); quoted quota prose inside one
+    // never counts, a banner beside the answers still does.
+    const answerContainers = [];
+    for (const like of byRoleName(["button"], ["Like"])) {
+      let node = like.parentElement;
+      while (node && node !== document.body) {
+        const names = byRoleName(["button"],
+          ["Like", "Dislike", "Copy"], node).map(nameOf);
+        const count = (name) => names.filter((n) => n === name).length;
+        if (count("Like") === 1 && count("Dislike") === 1
+          && count("Copy") >= 1) { answerContainers.push(node); break; }
+        if (count("Like") > 1) break;
+        node = node.parentElement;
+      }
+    }
+    const inAnswer = (el) =>
+      answerContainers.some((container) => container.contains(el));
+    const pickerDialogs = controls().filter((el) =>
+      ["dialog", "alertdialog"].includes(roleOf(el)) && isPickerDialog(el));
+    const inPicker = (el) =>
+      pickerDialogs.some((dialog) => dialog.contains(el));
+    const surfaces = all("[role='alert'], [role='status'], "
+      + "[aria-live='polite'], [aria-live='assertive'], "
+      + "[role='dialog'], [role='alertdialog']")
+      .filter((el) => visible(el) && !isPickerDialog(el)
+        && !inPicker(el) && !inAnswer(el));
+    // Fixed/sticky short banner near the composer (arena-driver
+    // shape): a plain-div quota bar with no live role still gates.
+    const composer = unique(adapter.composerCandidates());
+    if (composer) {
+      const cRect = rectOf(composer);
+      for (const el of all("div, p, span")) {
+        if (!visible(el)) continue;
+        const position = styleOf(el)?.position;
+        if (position !== "fixed" && position !== "sticky") continue;
+        if (inAnswer(el) || inPicker(el)) continue;
+        const text = clean(rawText(el));
+        if (text.length < 8 || text.length > 300) continue;
+        if (all("*", el).some((child) => clean(rawText(child)) === text))
+          continue;
+        if (hasLayout()) {
+          const rect = rectOf(el);
+          if (rect.right < cRect.left - 40 || rect.left > cRect.right + 40
+            || rect.bottom < cRect.top - 180 || rect.top > cRect.bottom + 40)
+            continue;
+        }
+        surfaces.push(el);
+      }
+    }
+    for (const el of surfaces) {
+      const text = clean(rawText(el));
+      if (!text || text.length > 600) continue;
+      if (/quota|usage limit|limit reached|out of (?:free )?(?:messages|credits)/i
+        .test(text)) return "limit";
+    }
+    return null;
+  }
+  // DeepSeek quota/capacity gate, mirroring deepseek-driver's
+  // scoped scan: alert/dialog/assertive surfaces plus a fixed/
+  // sticky short banner near the composer. Without it the
+  // existing-browser path dispatched into a daily-limit banner and
+  // reported the refused turn as uncertain instead of rate-limited.
+  function deepseekQuotaGate(adapter) {
+    if (adapter.siteId !== "deepseek") return null;
+    const surfaces = all("[role='alert'], [role='dialog'], "
+      + "[role='alertdialog'], [aria-live='assertive']")
+      .filter((el) => visible(el) && !isPickerDialog(el));
+    const composer = unique(adapter.composerCandidates());
+    if (composer) {
+      const cRect = rectOf(composer);
+      for (const el of all("div, p, span")) {
+        if (!visible(el)) continue;
+        const position = styleOf(el)?.position;
+        if (position !== "fixed" && position !== "sticky") continue;
+        const text = clean(rawText(el));
+        if (text.length < 8 || text.length > 300) continue;
+        if (all("*", el).some((child) => clean(rawText(child)) === text))
+          continue;
+        if (hasLayout()) {
+          const rect = rectOf(el);
+          if (rect.right < cRect.left - 40 || rect.left > cRect.right + 40
+            || rect.bottom < cRect.top - 180 || rect.top > cRect.bottom + 40)
+            continue;
+        }
+        surfaces.push(el);
+      }
+    }
+    const gateText = surfaces.map((el) => clean(rawText(el)))
+      .filter((text) => text && text.length <= 600).join("\n");
+    if (/daily (?:usage )?limit|usage limit|quota|too many (?:requests|messages)|rate limit/i
+      .test(gateText)) return "limit";
+    if (/server (?:is )?busy|capacity|try again later/i.test(gateText))
+      return "limit";
+    if (/verify your account|verification code|session (?:has )?expired|please log in|sign in to continue/i
+      .test(gateText)) return "login";
+    return null;
+  }
   function guard(adapter, dispatched = false) {
-    if (challengePresent()) fail("BROWSER_CAPTCHA_REQUIRED", dispatched);
+    if (challengePresent(adapter)) fail("BROWSER_CAPTCHA_REQUIRED", dispatched);
     if (termsPresent(adapter.siteId)) fail("BROWSER_TERMS_REQUIRED", dispatched);
+    const arenaQuota = arenaQuotaGate(adapter);
+    if (arenaQuota) fail("BROWSER_RATE_LIMITED", dispatched);
+    const deepseekQuota = deepseekQuotaGate(adapter);
+    if (deepseekQuota === "limit") fail("BROWSER_RATE_LIMITED", dispatched);
+    if (deepseekQuota === "login") fail("BROWSER_LOGIN_REQUIRED", dispatched);
+    const quota = gemmaQuotaGate(adapter);
+    if (quota === "guest") fail("BROWSER_LOGIN_REQUIRED", dispatched);
+    if (quota === "limit") fail("BROWSER_RATE_LIMITED", dispatched);
     if (loginPresent(adapter)) fail("BROWSER_LOGIN_REQUIRED", dispatched);
   }
 
@@ -251,13 +448,19 @@
     }
     el.dispatchEvent(new Event("change", { bubbles: true }));
   }
+  // Exact-draft identity, mirroring ui.mjs normalizeComposerDraft:
+  // only editor artifacts (CRLF, trailing whitespace) normalize.
+  // Collapsing all whitespace would prove a rewritten prompt equal
+  // and dispatch altered text.
+  const normalizeDraft = (text) => String(text ?? "")
+    .replace(/\r\n?/g, "\n").replace(/\s+$/, "");
   async function fillComposer(el, prompt, deadline, guardFn) {
     // One refill is allowed pre-dispatch if hydration wipes the draft;
     // a value that never proves equal to the prompt fails closed.
     for (let attempt = 0; attempt < 2; attempt++) {
       setComposerValue(el, prompt);
       const proven = await waitFor(
-        () => clean(composerValue(el)) === clean(prompt) ? true : null,
+        () => normalizeDraft(composerValue(el)) === normalizeDraft(prompt) ? true : null,
         deadline, guardFn, 2000);
       if (proven) return;
       if (clean(composerValue(el))) break; // transformed, not wiped
@@ -299,9 +502,18 @@
     const labels = [el, ...all("*", el)].flatMap((node) =>
       [node.getAttribute?.("aria-label"), node.getAttribute?.("title")]
         .filter((value) => typeof value === "string"));
-    if (labels.some((value) => /\bupgrade\b/i.test(value)
+    if (labels.some((value) =>
+      /(^|[,;:\u2014\u2013-]\s*)upgrade(\s+(to|for|only|plan|required|needed|unlock|access|feature|features|model|models|tier|subscription|users?|members?)\b|\s*$|[,;:])/i.test(value)
       || /(^|[,;:—–-]\s*)locked\b/i.test(value)
       || /\b(paywall|members only|billing required|subscription required|sign in to|log in to)\b/i.test(value)))
+      return true;
+    // An exact badge line beside the name line (e.g. "Claude Pro" /
+    // "UPGRADE" as plain text, no badge element) locks the row; a
+    // lone badge word as the whole row is a model name, not a badge.
+    const rowLines = linesOf(el);
+    if (rowLines.length > 1 && rowLines.some((line) =>
+      LOCKED_BADGES.has(clean(line).toLowerCase()
+        .replace(/^[^a-z0-9]+/, "").replace(/[^a-z0-9]+$/, ""))))
       return true;
     // A short badge leaf inside the row (e.g. an UPGRADE badge beside
     // the name) locks the row; description prose does not.
@@ -357,46 +569,83 @@
   // Shared Duck/Gemma picker flow. `rows()` returns selectable rows as
   // { el, label, value, locked }; discovery excludes locked rows and
   // selection matches value first, then the exact label.
-  async function pickerDiscover({ trigger, options, rows, deadline, guardFn }) {
-    await openPicker({ trigger, options, deadline, guardFn });
+  async function pickerDiscover({ trigger, triggerOf, options, rows, deadline, guardFn }) {
+    const currentTrigger = () => (triggerOf ? triggerOf() : trigger);
+    await openPicker({ trigger: currentTrigger(), options, deadline, guardFn });
     try {
       const models = [];
-      const seen = new Set();
+      const seen = new Map();
       for (const row of rows()) {
         if (row.locked || !row.label || !row.value) continue;
-        if (seen.has(row.value)) continue;
-        seen.add(row.value);
+        // Same value under two labels is two identities sharing one
+        // key: ambiguous, never silently first-wins. Exact duplicate
+        // rows (virtualized double-render) still collapse.
+        if (seen.has(row.value)) {
+          if (seen.get(row.value) !== row.label)
+            fail("BROWSER_CATALOGUE_AMBIGUOUS");
+          continue;
+        }
+        seen.set(row.value, row.label);
         models.push({ label: row.label, value: row.value });
-        if (models.length >= MAX_MODELS) break;
+        // Collect one past the bound so validateModels can refuse
+        // an incomplete catalogue instead of silently truncating.
+        if (models.length > MAX_MODELS) break;
       }
       if (!models.length) fail("BROWSER_CATALOGUE_UNAVAILABLE");
       return models;
     } finally {
-      await closePicker(() => options().length > 0, trigger, deadline);
+      await closePicker(() => options().length > 0, currentTrigger(), deadline);
     }
   }
-  async function pickerSelect({ trigger, options, rows, model, deadline, guardFn }) {
-    if (trigger && model.label && clean(rawText(trigger)) === model.label)
+  async function pickerSelect({ trigger, triggerOf, options, rows, model, deadline, guardFn }) {
+    // The trigger element may be replaced by the site on selection,
+    // so always re-resolve it when a resolver is available.
+    const currentTrigger = () => (triggerOf ? triggerOf() : trigger);
+    const triggerProves = () => {
+      const current = currentTrigger();
+      // Exact label as the whole trigger text or as one exact line
+      // of it (a chevron/icon line beside the label); a substring
+      // of a longer label never proves this model.
+      return Boolean(current && model.label
+        && (clean(rawText(current)) === model.label
+          || linesOf(current).some((line) => clean(line) === model.label)));
+    };
+    if (triggerProves())
       return; // trigger label already proves this exact selection
-    await openPicker({ trigger, options, deadline, guardFn });
+    await openPicker({ trigger: currentTrigger(), options, deadline, guardFn });
     try {
       const selectable = rows().filter((row) => !row.locked);
-      let matches = model.value
-        ? selectable.filter((row) => row.value === model.value) : [];
-      if (!matches.length && model.label)
-        matches = selectable.filter((row) => row.label === model.label);
+      // Label and value must agree on the same row when both are
+      // known: a reused testid under a different label (or the same
+      // label under a different value) is a different model, and
+      // selecting it would dispatch to an identity never chosen.
+      const matches = selectable.filter((row) =>
+        (!model.value || row.value === model.value)
+        && (!model.label || row.label === model.label));
       if (!matches.length) fail("BROWSER_MODEL_UNAVAILABLE");
       if (matches.length > 1) fail("BROWSER_CATALOGUE_AMBIGUOUS");
-      if (!checkedOf(matches[0].el)) {
-        clickEl(matches[0].el, { allowName: true });
-        const settled = await waitFor(() => (!options().length
-          || rows().some((row) => row.value === matches[0].value
-            && checkedOf(row.el))) ? true : null,
-          deadline, guardFn, 5000);
-        if (!settled) fail("BROWSER_LAYOUT_CHANGED");
-      }
+      const target = matches[0];
+      const checkedProves = () => rows().some((row) => !row.locked
+        && row.value === target.value && row.label === target.label
+        && checkedOf(row.el));
+      if (checkedOf(target.el)) return; // already the checked row
+      clickEl(target.el, { allowName: true });
+      // Menu-closed alone proves nothing: a swallowed click, a
+      // foreign close, or an upgrade interstitial also closes the
+      // menu. Selection is proven only by the target row becoming
+      // checked or the trigger label becoming the exact model label.
+      const settled = await waitFor(() => (checkedProves()
+        || triggerProves() || !options().length) ? true : null,
+        deadline, guardFn, 5000);
+      if (!settled) fail("BROWSER_LAYOUT_CHANGED");
+      if (checkedProves() || triggerProves()) return;
+      // The menu closed without proof; reopen once and verify the
+      // checked row there (checked state is unreadable while closed).
+      await openPicker({ trigger: currentTrigger(), options, deadline, guardFn });
+      if (checkedProves() || triggerProves()) return;
+      fail("BROWSER_LAYOUT_CHANGED");
     } finally {
-      await closePicker(() => options().length > 0, trigger, deadline);
+      await closePicker(() => options().length > 0, currentTrigger(), deadline);
     }
   }
 
@@ -407,7 +656,9 @@
       el,
       label: optionLabel(el),
       value: clean(el.getAttribute("data-testid")) || optionLabel(el),
-      locked: disabledOf(el)
+      // Locked/UPGRADE rows are excluded from discovery and can
+      // never be selected, even when the row itself is enabled.
+      locked: rowLocked(el)
     }));
     const trigger = () =>
       unique(all("button[data-testid='model-picker-button']").filter(visible));
@@ -423,9 +674,9 @@
         roleOf(el) === "button" && ["Send", "Ask"].includes(nameOf(el))
         && !disabledOf(el)),
       discover: (deadline, guardFn) => pickerDiscover(
-        { trigger: trigger(), options, rows, deadline, guardFn }),
+        { trigger: trigger(), triggerOf: trigger, options, rows, deadline, guardFn }),
       select: (model, deadline, guardFn) => pickerSelect(
-        { trigger: trigger(), options, rows, model, deadline, guardFn })
+        { trigger: trigger(), triggerOf: trigger, options, rows, model, deadline, guardFn })
     };
   }
 
@@ -488,15 +739,18 @@
     return {
       siteId: "gemma",
       composerCandidates,
-      busy: () => all("button[aria-label^='Stop']")
+      busy: () => all("button[aria-label='Stop'], "
+          + "button[aria-label='Stop generating'], "
+          + "button[aria-label='Stop response'], "
+          + "button[aria-label='Stop generation']")
         .some((el) => visible(el) && !disabledOf(el)),
       answers: () =>
         selectorAnswers(".chat-markdown.bg-transparent.text-foreground"),
       sendCandidates: () => sendButtons().filter((el) => !disabledOf(el)),
       discover: (deadline, guardFn) => pickerDiscover(
-        { trigger: trigger(), options, rows, deadline, guardFn }),
+        { trigger: trigger(), triggerOf: trigger, options, rows, deadline, guardFn }),
       select: (model, deadline, guardFn) => pickerSelect(
-        { trigger: trigger(), options, rows, model, deadline, guardFn })
+        { trigger: trigger(), triggerOf: trigger, options, rows, model, deadline, guardFn })
     };
   }
 
@@ -539,10 +793,25 @@
       && /^@\S/.test(nameOf(el))).map((el) => nameOf(el).slice(1));
     const busy = () => byRoleName(["button"], ["Stop"])
       .some((el) => !disabledOf(el))
-      || all("div, span, p").some((el) => visible(el)
-        && /^Generating(\.\.\.|…)?$/.test(clean(rawText(el)))
-        && !all("*", el).some((child) =>
-          clean(rawText(child)) === clean(rawText(el))));
+      // Generating... counts only as a status/live leaf or in a
+      // short cluster with the Stop control (arena-driver shape);
+      // an answer quoting it alone is not a busy turn.
+      || all("div, span, p").some((el) => {
+        if (!visible(el)
+          || !/^Generating(\.\.\.|…)?$/.test(clean(rawText(el)))
+          || all("*", el).some((child) =>
+            clean(rawText(child)) === clean(rawText(el)))) return false;
+        if (roleOf(el) === "status"
+          || ["polite", "assertive"].includes(
+            el.getAttribute?.("aria-live"))) return true;
+        let node = el;
+        for (let depth = 0; depth < 5 && node?.parentElement; depth++) {
+          node = node.parentElement;
+          if (byRoleName(["button"], ["Stop"], node).length
+            && clean(rawText(node)).length <= 120) return true;
+        }
+        return false;
+      });
 
     // Assistant scope: smallest ancestor of a Like button holding
     // exactly one Like+Dislike+Copy trio. A Like without such a scope
@@ -698,9 +967,27 @@
       scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
       return scroller.scrollTop !== before;
     }
+    // An @mention chip is Side-by-Side composer state, never a
+    // direct Chat+Text selection — even a single chip naming the
+    // exact selected label (mention selection is not necessarily
+    // the routed model). The isolated driver requires mentions
+    // === 0 at validate, draft phase included; discovery/chat
+    // here fail closed the same way, zero dispatch, and the chip
+    // is never cleared for the user.
+    function requireNoMentions() {
+      if (mentions().length)
+        fail("BROWSER_ARENA_COMPOSER_SIDE_BY_SIDE");
+    }
+    // Battle/Battle Mode/Side-by-Side are surfaces, never picker
+    // model labels: a drifted picker row naming one is excluded
+    // from discovery and can never be selected/dispatched.
+    const isSurfaceLabel = (label) =>
+      ["battle", "battle mode", "side-by-side", "side by side"]
+        .includes(clean(label).toLowerCase());
     async function prepare(deadline, guardFn) {
       await ensureModeChat(deadline, guardFn);
       await ensureModalityText(deadline, guardFn);
+      requireNoMentions();
     }
     return {
       siteId: "arena",
@@ -717,8 +1004,9 @@
           for (let step = 0; step < 60; step++) {
             guardFn();
             const snapshot = pickerOptions(dialog)
-              .filter((el) => !disabledOf(el))
-              .map(optionName).filter(Boolean);
+              .filter((el) => !disabledOf(el) && !rowLocked(el))
+              .map(optionName).filter((label) =>
+                label && !isSurfaceLabel(label));
             const counts = new Map();
             for (const label of snapshot)
               counts.set(label, (counts.get(label) || 0) + 1);
@@ -727,12 +1015,12 @@
             for (const label of snapshot)
               if (!models.has(label))
                 models.set(label, { label, value: label });
-            if (models.size >= MAX_MODELS) break;
+            if (models.size > MAX_MODELS) break;
             if (!scrollPicker(dialog)) break;
             await sleep(120);
           }
           if (!models.size) fail("BROWSER_CATALOGUE_UNAVAILABLE");
-          return [...models.values()].slice(0, MAX_MODELS);
+          return [...models.values()];
         } finally {
           await closePicker(() => pickerDialogs().length > 0,
             unique(modelTriggers()), deadline);
@@ -741,36 +1029,76 @@
       async select(model, deadline, guardFn) {
         await prepare(deadline, guardFn);
         const label = clean(model.label || model.value);
-        if (!label) fail("BROWSER_MODEL_UNAVAILABLE");
-        const currentMentions = mentions();
-        if (currentMentions.length === 1
-          && currentMentions[0] === label) return;
-        if (currentMentions.length)
-          fail("BROWSER_LAYOUT_CHANGED"); // side-by-side/mention drift
+        if (!label || isSurfaceLabel(label))
+          fail("BROWSER_MODEL_UNAVAILABLE");
+        // Arena identity is the exact label (discovery value ===
+        // label); a mismatched pair names two different models.
+        if (model.label && model.value
+          && clean(model.value) !== clean(model.label))
+          fail("BROWSER_MODEL_UNAVAILABLE");
+        requireNoMentions();
         const dialog = await openPickerDialog(deadline, guardFn);
         try {
-          for (let step = 0; step < 60; step++) {
+          let clicked = false;
+          for (let step = 0; step < 60 && !clicked; step++) {
             guardFn();
             const matches = pickerOptions(dialog).filter((el) =>
-              !disabledOf(el) && optionName(el) === label);
+              optionName(el) === label);
             if (matches.length > 1) fail("BROWSER_CATALOGUE_AMBIGUOUS");
             if (matches.length === 1) {
+              if (disabledOf(matches[0]) || rowLocked(matches[0]))
+                fail("BROWSER_ARENA_SECTION_LOCKED");
               if (!checkedOf(matches[0]))
                 clickEl(matches[0], { allowName: true });
+              else pressEscape();
               const closed = await waitFor(
                 () => (pickerDialogs().length ? null : true),
                 deadline, guardFn, 5000);
               if (!closed) fail("BROWSER_LAYOUT_CHANGED");
-              return;
+              clicked = true;
+              break;
             }
             if (!scrollPicker(dialog)) break;
             await sleep(120);
           }
-          fail("BROWSER_MODEL_UNAVAILABLE");
+          if (!clicked) fail("BROWSER_MODEL_UNAVAILABLE");
+          // A click that merely closes the dialog proves nothing:
+          // reopen and prove exactly the target row is checked, or
+          // the turn would dispatch to whatever model stayed
+          // selected. Drift fails closed with zero dispatch.
+          const verifyDialog = await openPickerDialog(deadline, guardFn);
+          const checkedLabels = new Set();
+          let targetChecked = false;
+          for (let step = 0; step < 60; step++) {
+            guardFn();
+            for (const el of pickerOptions(verifyDialog)) {
+              if (!checkedOf(el)) continue;
+              checkedLabels.add(optionName(el));
+              if (optionName(el) === label) targetChecked = true;
+            }
+            if (!scrollPicker(verifyDialog)) break;
+            await sleep(120);
+          }
+          if (!targetChecked || checkedLabels.size !== 1)
+            fail("BROWSER_ARENA_IDENTITY_DRIFT");
         } finally {
           await closePicker(() => pickerDialogs().length > 0,
             unique(modelTriggers()), deadline);
         }
+      },
+      // No-click surface proof, re-run after fill (mirrors the
+      // isolated driver's draft-phase validate): a mention chip,
+      // Mode or Modality flip during fill fails closed
+      // pre-dispatch instead of sending a direct-chat turn into
+      // Side-by-Side / Agent / another modality.
+      verifySelection() {
+        requireNoMentions();
+        const trigger = unique(modeTriggers());
+        if (!trigger || modeValue(trigger) !== "Chat")
+          fail("BROWSER_LAYOUT_CHANGED");
+        const modality = unique(modalityTriggers());
+        if (!modality || nameOf(modality) !== "Modality: Text")
+          fail("BROWSER_LAYOUT_CHANGED");
       },
       // Done needs a new Like/Dislike/Copy trio plus the follow-up
       // composer; anything else is still generating or ambiguous.
@@ -778,7 +1106,14 @@
         const { texts, ambiguous } = answers(ctx.model);
         if (ambiguous) return { kind: "ambiguous" };
         if (texts.length > baseline.count + 1) return { kind: "ambiguous" };
-        if (texts.length !== baseline.count + 1) return { kind: "waiting" };
+        // Virtualized history may drop the oldest answer as the new
+        // one lands: same count with a changed last text is the new
+        // turn (identical text stays unproven and waits).
+        const virtualized = texts.length === baseline.count
+          && baseline.count > 0
+          && texts[texts.length - 1] !== baseline.last;
+        if (texts.length !== baseline.count + 1 && !virtualized)
+          return { kind: "waiting" };
         const composer = unique(composerCandidates());
         if (!composer || !nameOf(composer).startsWith("Ask followup"))
           return { kind: "waiting" };
@@ -929,21 +1264,48 @@
           const clone = node.cloneNode(true);
           for (const el of all("button, [role='button'], [aria-hidden='true']",
             clone)) el.remove();
-          const lines = rawText(clone).split("\n")
-            .map((line) => line.trim()).filter(Boolean)
-            .filter((line) =>
-              !/^(Read aloud|Usage cost.*|Copy|Edit)$/.test(line));
-          let deduped = [];
-          for (const line of lines)
-            if (deduped.at(-1) !== line) deduped.push(line);
-          if (deduped.length >= 2 && deduped.length % 2 === 0
-            && deduped.slice(0, deduped.length / 2).join("\n")
-              === deduped.slice(deduped.length / 2).join("\n"))
-            deduped = deduped.slice(0, deduped.length / 2);
-          let text = deduped.join("\n").trim();
-          if (text.length >= 2 && text.length % 2 === 0
-            && text.slice(0, text.length / 2) === text.slice(text.length / 2))
-            text = text.slice(0, text.length / 2).trim();
+          // Structural dedupe only, mirroring the isolated driver:
+          // exactly two identical container subtrees are the a11y
+          // duplicated body. Text-level dedupe (consecutive lines,
+          // doubled halves) corrupted legitimate repeated lines
+          // ("Ha/Ha", "OKOK") and must never run here either.
+          const containerTags = new Set(["DIV", "SECTION", "ARTICLE"]);
+          const signature = (el) => el.tagName + "|"
+            + all("*", el).map((c) => c.tagName).join(",")
+            + "|" + clean(rawText(el));
+          let bodyNode = clone;
+          for (let depth = 0; depth < 6; depth++) {
+            const kids = [...bodyNode.children]
+              .filter((kid) => clean(rawText(kid)));
+            if (kids.length === 2
+                && kids.every((kid) => containerTags.has(kid.tagName))
+                && signature(kids[0]) === signature(kids[1])) {
+              kids[1].remove();
+              break;
+            }
+            if (kids.length === 1 && containerTags.has(kids[0].tagName)) {
+              bodyNode = kids[0];
+              continue;
+            }
+            break;
+          }
+          const blockTags = new Set(["P", "DIV", "LI", "PRE", "BLOCKQUOTE",
+            "H1", "H2", "H3", "H4", "H5", "H6", "TR", "SECTION", "ARTICLE",
+            "UL", "OL", "TABLE"]);
+          let raw = "";
+          const walk = (current) => {
+            if (current.nodeType === 3) { raw += current.textContent; return; }
+            if (current.tagName === "BR") { raw += "\n"; return; }
+            const block = blockTags.has(current.tagName);
+            if (block) raw += "\n";
+            for (const child of current.childNodes) walk(child);
+            if (block) raw += "\n";
+          };
+          walk(clone);
+          const text = raw.split("\n").map((line) => line.trim())
+            .filter(Boolean)
+            .filter((line) => !/^(Read aloud|Usage cost.*|Copy|Edit)$/.test(line))
+            .join("\n").trim();
           if (text) { answer = text; break; }
         }
         if (answer === null) ambiguous = true;
@@ -964,6 +1326,13 @@
       if (deepThink.count !== 1 || search.count !== 1
         || deepThink.state === "ambiguous" || search.state === "ambiguous")
         fail("BROWSER_LAYOUT_CHANGED");
+      // Same surface proof as the isolated driver: exactly
+      // attachment+send unnamed buttons and an unambiguous answer
+      // action-row shape. Listing/selecting on a drifted shape
+      // claimed four selectable modes the tab could not dispatch.
+      if (unnamedButtons().length !== 2)
+        fail("BROWSER_LAYOUT_CHANGED");
+      if (answers().ambiguous) fail("BROWSER_AMBIGUOUS_RESPONSE");
       return { composer, deepThink, search };
     }
     return {
@@ -971,13 +1340,18 @@
       composerCandidates,
       busy,
       answers,
-      // Send is the rightmost unnamed button near the composer
-      // (attachment sits to its left); a tie for rightmost is
-      // ambiguous and yields no candidate.
+      // Send is the rightmost of exactly two unnamed buttons near
+      // the composer (attachment sits to its left), mirroring the
+      // isolated driver. One unnamed button is not proven send
+      // (it may be attachment alone) and three is drift: both
+      // yield no candidate, never a click on a guessed control.
+      // A tie for rightmost is likewise ambiguous.
       sendCandidates() {
-        const buttons = unnamedButtons().filter((el) => !disabledOf(el));
-        if (!buttons.length) return [];
-        if (hasLayout() && buttons.length > 1) {
+        const allButtons = unnamedButtons();
+        if (allButtons.length !== 2) return [];
+        const buttons = allButtons.filter((el) => !disabledOf(el));
+        if (buttons.length !== 2) return [];
+        if (hasLayout()) {
           const last = rectOf(buttons.at(-1));
           const prev = rectOf(buttons.at(-2));
           if (Math.abs((last.left + last.width / 2)
@@ -989,10 +1363,28 @@
         requireSurface();
         return DEEPSEEK_MODES.map(({ label, value }) => ({ label, value }));
       },
-      async select(model, deadline, guardFn) {
+      // No-click mode proof, re-run after fill: the toggle state
+      // proven at select time may have flipped while filling
+      // (site re-render or the user), and dispatching then would
+      // send under a mode identity the page no longer proves.
+      verifySelection(model) {
         const desired = DEEPSEEK_MODES.find((mode) =>
-          (model.value && mode.value === model.value)
-          || (model.label && mode.label === model.label));
+          (model.value || model.label)
+          && (!model.value || mode.value === model.value)
+          && (!model.label || mode.label === model.label));
+        if (!desired) fail("BROWSER_MODEL_UNAVAILABLE");
+        const { deepThink, search } = requireSurface();
+        if ((deepThink.state === "on") !== desired.deepThink
+          || (search.state === "on") !== desired.search)
+          fail("BROWSER_LAYOUT_CHANGED");
+      },
+      async select(model, deadline, guardFn) {
+        // Label and value must name the same toggle combination;
+        // a mismatched pair must not silently pick array order.
+        const desired = DEEPSEEK_MODES.find((mode) =>
+          (model.value || model.label)
+          && (!model.value || mode.value === model.value)
+          && (!model.label || mode.label === model.label));
         if (!desired) fail("BROWSER_MODEL_UNAVAILABLE");
         // Toggle only a mismatched control whose state is known,
         // verifying the styling state after each single click.
@@ -1022,7 +1414,11 @@
         const { texts, ambiguous } = answers();
         if (ambiguous) return { kind: "ambiguous" };
         if (texts.length > baseline.count + 1) return { kind: "ambiguous" };
-        if (texts.length !== baseline.count + 1) return { kind: "waiting" };
+        const virtualized = texts.length === baseline.count
+          && baseline.count > 0
+          && texts[texts.length - 1] !== baseline.last;
+        if (texts.length !== baseline.count + 1 && !virtualized)
+          return { kind: "waiting" };
         const text = texts[texts.length - 1] || "";
         if (!text) return { kind: "waiting" };
         return { kind: "candidate", text, key: `${texts.length}:${text}` };
@@ -1051,10 +1447,18 @@
   function validateModels(models) {
     if (!Array.isArray(models) || !models.length)
       fail("BROWSER_CATALOGUE_UNAVAILABLE");
-    const cleanModels = models.slice(0, MAX_MODELS).map((model) => ({
-      label: clean(model?.label).slice(0, 200),
-      value: clean(model?.value).slice(0, 200)
+    // Never truncate identity: a catalogue over the bound is
+    // incomplete, and a label/value over the bound would collide
+    // with every other identity sharing its truncated prefix.
+    if (models.length > MAX_MODELS)
+      fail("BROWSER_CATALOGUE_INCOMPLETE");
+    const cleanModels = models.map((model) => ({
+      label: clean(model?.label),
+      value: clean(model?.value)
     })).filter((model) => model.label && model.value);
+    if (cleanModels.some((model) => model.label.length > 200
+      || model.value.length > 200))
+      fail("BROWSER_CATALOGUE_INCOMPLETE");
     if (!cleanModels.length) fail("BROWSER_CATALOGUE_UNAVAILABLE");
     return cleanModels;
   }
@@ -1076,10 +1480,15 @@
     if (texts.length === baseline.count + 1)
       return { kind: "candidate", text: last, key: `${texts.length}:${last}` };
     // Some surfaces keep a single assistant element across turns, so a
-    // changed last text (or an identical reply after proven busy +
-    // cleared composer) is the new turn.
+    // changed last text at the same count is the new turn. An
+    // unchanged last text at the same count is NEVER a new answer:
+    // a refusal/418 shape also flickers busy and clears the composer
+    // while the old answer stays put, and returning it would replay
+    // the previous reply as this turn's. Identical text is proven
+    // new only by a new answer element (count + 1 above); anything
+    // else waits and ends uncertain, dispatched, never resent.
     if (baseline.count > 0 && texts.length === baseline.count
-      && (last !== baseline.last || (ctx.sawBusy && ctx.composerCleared)))
+      && last !== baseline.last)
       return { kind: "candidate", text: last, key: `${texts.length}:${last}` };
     return { kind: "waiting" };
   }
@@ -1087,8 +1496,13 @@
     const deadline = Date.now() + timeoutMs;
     const guardFn = () => guard(adapter, false);
     guardFn();
-    await requireComposer(adapter, deadline, guardFn);
+    const initialComposer = await requireComposer(adapter, deadline, guardFn);
     if (adapter.busy()) fail("BROWSER_CONVERSATION_BUSY");
+    // Draft check before any selection click: toggling DeepSeek
+    // modes (or opening a picker) for a turn that then refuses on
+    // the user's own draft mutates their tab for nothing.
+    if (clean(composerValue(initialComposer)))
+      fail("BROWSER_CHAT_NOT_EMPTY");
     await adapter.select(model, deadline, guardFn);
     guardFn();
     const composer = await requireComposer(adapter, deadline, guardFn);
@@ -1106,17 +1520,21 @@
       await fillComposer(composer, prompt, deadline, guardFn);
       filled = true;
       guardFn();
+      // Re-verify the selected mode after fill (DeepSeek toggles):
+      // a flip during fill fails closed here, pre-dispatch, and
+      // the catch below removes only our own proven draft.
+      adapter.verifySelection?.(model);
       send = await waitFor(() => {
         const candidates = adapter.sendCandidates();
         return candidates.length === 1 ? candidates[0] : null;
       }, deadline, guardFn, 5000);
       if (!send) fail("BROWSER_LAYOUT_CHANGED");
       if (adapter.busy()) fail("BROWSER_CONVERSATION_BUSY");
-      if (clean(composerValue(composer)) !== clean(prompt))
+      if (normalizeDraft(composerValue(composer)) !== normalizeDraft(prompt))
         fail("BROWSER_LAYOUT_CHANGED");
     } catch (error) {
       // Pre-dispatch failure: remove only our own proven draft.
-      if (filled && clean(composerValue(composer)) === clean(prompt)) {
+      if (filled && normalizeDraft(composerValue(composer)) === normalizeDraft(prompt)) {
         try { setComposerValue(composer, ""); } catch {}
       }
       throw error;
@@ -1130,6 +1548,7 @@
     let stableSince = null;
     let ambiguousSince = null;
     for (;;) {
+      guard(adapter, true);
       const busy = adapter.busy();
       if (busy) ctx.sawBusy = true;
       const currentComposer = unique(adapter.composerCandidates());
@@ -1144,10 +1563,14 @@
         if (stableKey !== candidate.key) {
           stableKey = candidate.key;
           stableSince = Date.now();
-        } else if (Date.now() - stableSince >= STABLE_MS) {
-          return { ok: true,
-            text: candidate.text.slice(0, MAX_TEXT_CHARS),
-            dispatched: true };
+        } else if (Date.now() - stableSince
+            >= (adapter.turnCandidate ? STABLE_MS : GENERIC_STABLE_MS)) {
+          // An over-bound answer fails precise (dispatched, never
+          // resent); truncating it would present a partial answer
+          // as the complete reply.
+          if (candidate.text.length > MAX_TEXT_CHARS)
+            fail("BROWSER_RESPONSE_TOO_LARGE", true);
+          return { ok: true, text: candidate.text, dispatched: true };
         }
       } else if (candidate.kind === "ambiguous" && !busy) {
         stableKey = null;
@@ -1179,9 +1602,11 @@
       }
       if (message.op === "chat-turn") {
         const model = {
-          label: clean(message.model?.label).slice(0, 200),
-          value: clean(message.model?.value).slice(0, 200)
+          label: clean(message.model?.label),
+          value: clean(message.model?.value)
         };
+        if (model.label.length > 200 || model.value.length > 200)
+          fail("BROWSER_REQUEST_INVALID");
         const prompt = typeof message.prompt === "string"
           ? message.prompt : "";
         if ((!model.label && !model.value) || !clean(prompt)
@@ -1196,7 +1621,15 @@
     }
   }
 
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    // Only this extension's own background worker may drive ops or
+    // probe state. A message from any other extension (or a web page
+    // if externally_connectable is ever added) is ignored entirely:
+    // no response, no dispatch. In a real extension runtime.id is
+    // always set; the guard only skips when it is absent (fixture).
+    const ownId = chrome.runtime.id;
+    if (typeof ownId === "string" && ownId && sender?.id !== ownId)
+      return false;
     if (message?.type === "maxrouter-op") {
       runOp(message).then(sendResponse, (error) => {
         sendResponse({
@@ -1215,8 +1648,13 @@
     // verification manually in this same already-open browser tab.
     const title = document.title || "";
     const text = (document.body?.innerText || "").slice(0, 4000);
-    const challenge = /just a moment|security verification|verify you are human|checking your browser/i.test(`${title}\n${text}`);
     const composer = document.querySelector("textarea, [contenteditable='true'], input[type='text']");
+    // Exact interstitial title shape, or bare-interstitial prose
+    // with no composer: a conversation title or quoted answer
+    // mentioning verification is not a challenge.
+    const challenge = INTERSTITIAL_TITLE.test(clean(title))
+      || (!composer
+        && /just a moment|security verification|verify you are human|checking your browser/i.test(text));
     const password = document.querySelector("input[type='password']");
     const loginControl = [...document.querySelectorAll("a, button")].some((el) =>
       /^(log in|sign in|continue with google|log in with google)$/i.test((el.innerText || el.getAttribute("aria-label") || "").trim()));

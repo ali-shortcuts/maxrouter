@@ -121,7 +121,19 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
   private routeContext(harness: HarnessLike, provider: string): RouteContext {
     const route = providerRoute(provider)
     const status = harness.listSites().find((item) => item.id === route.site) as
-      { mappingReady: boolean; candidateDriver?: string | null; connectionConfigured: boolean; accounts?: AccountEntry[] } | undefined
+      { mappingReady: boolean; candidateDriver?: string | null; connectionConfigured: boolean; existingBrowser?: boolean; accounts?: AccountEntry[] } | undefined
+    // Existing-browser mode uses the already-open tab's own session:
+    // the default route is unscoped even when a registry (the
+    // production harness shape) or an active account exists, and a
+    // per-account route refuses precisely instead of substituting
+    // the tab session for that account.
+    if (status?.existingBrowser === true) {
+      if (route.accountId)
+        return { site: route.site, accountId: route.accountId,
+          account: null, gate: "EXISTING_BROWSER_ACCOUNT_UNSUPPORTED" }
+      return { site: route.site, accountId: null, account: null,
+        gate: modelGateError(status) }
+    }
     const accounts = Array.isArray(status?.accounts) ? status.accounts : null
     if (route.accountId && !accounts)
       return { site: route.site, accountId: route.accountId, account: null,
@@ -174,7 +186,7 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
     const now = Date.now()
     for (const entry of catalog) {
       if (!entry?.id) continue
-      const decision = toolUseDecision(catalog, entry.id, now, context.site)
+      const decision = toolUseDecision(catalog, entry.id, now, context.site, context.accountId)
       if (!decision.allowed) continue
       const until = Math.min(
         now + TOOL_EVIDENCE_CACHE_MS, decision.expiresAt ?? now + TOOL_EVIDENCE_CACHE_MS)
@@ -206,7 +218,7 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
       throw failureOf(error, this.lastDiscoveryError(harness, context.site, context.accountId))
     }
     if (signal?.aborted) throw sanitizedAbortReason()
-    const decision = toolUseDecision(catalog, model, Date.now(), context.site)
+    const decision = toolUseDecision(catalog, model, Date.now(), context.site, context.accountId)
     if (!decision.allowed) throw failureOf(new Error(decision.code ?? "BROWSER_TOOL_OPT_IN_REQUIRED"))
   }
 
@@ -271,7 +283,7 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
     }
     if (signal?.aborted) throw sanitizedAbortReason()
     try {
-      return resolvedModelFromCatalog(provider, model, models)
+      return resolvedModelFromCatalog(provider, model, models, Date.now(), context.accountId)
     } catch (error) { throw failureOf(error) }
   }
 
@@ -298,7 +310,7 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
       // A coded discovery throw surfaces precisely with the recorded
       // lastDiscoveryError; the host's previous inventory is not
       // replaced by a silent empty list, and nothing is retried.
-      return listedModelInfos(provider, await this.catalogue(harness, context))
+      return listedModelInfos(provider, await this.catalogue(harness, context), Date.now(), context.accountId)
     } catch (error) {
       if (!this.lastDiscoveryError(harness, context.site, context.accountId))
         this.noteDiscoveryError(harness, context.site, error, context.accountId)

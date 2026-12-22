@@ -31,6 +31,7 @@ import {
 import { hostAccountNaming, sanitizeAccountLabel } from "../doctor.mjs"
 import { profilePath, profileRoot, validProfileId } from "./profiles.mjs"
 import { CheckpointStore, profileHashOf } from "./checkpoint.mjs"
+import { optionsForSite } from "./config.mjs"
 
 const fail = (code, detail) => {
   const error = new Error(detail ? `${code}: ${detail}` : code)
@@ -276,6 +277,12 @@ export class AccountManagement {
    * only — profileId never leaves through a public view.
    */
   async connectTarget(siteId, selector) {
+    siteById(siteId)
+    // Existing-browser mode has no per-account isolated profile to
+    // connect; never hand back an isolated connect command for it.
+    if (optionsForSite(siteId).existingBrowser === true)
+      throw fail("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED",
+        "existing-browser mode uses your already-open browser tab and its own session; remove existingBrowser for this site to connect an account profile")
     const registry = await this.#registry()
     const { account, view, profileId } = this.#resolve(registry, siteId, selector)
     if (!account.enabled)

@@ -11,8 +11,11 @@ profile — is not acceptable as the primary architecture.
    in the owner's Chrome/Edge. It creates the site tab in the
    existing window, attaches `chrome.debugger` only to tabs it
    created for the eight allowlisted site origins, and forwards
-   only `Accessibility/DOM/Emulation/Input/Page/Runtime` CDP
-   commands from the local native-messaging host. No `cookies`
+   only an exact allowlist of `Accessibility/DOM/Emulation/Input/Page`
+   CDP methods from the local native-messaging host (`Runtime.evaluate`
+   is refused: arbitrary page script could read cookies/storage
+   directly; `Page.navigate` is bound to the owned tab's own site
+   origin, and a tab that navigates away loses MaxRouter ownership). No `cookies`
    permission, no host permissions, no access to the owner's
    other tabs in code. Chrome shows its standard debugging
    banner on the attached tab. Trade-off: the tab runs in the
