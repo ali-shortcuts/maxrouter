@@ -5,10 +5,11 @@ import {
   ExistingBrowserRuntime
 } from "./existing-browser.mjs"
 export { ExistingBrowserRuntime }
-import { parseSiteCookies } from "./cookies.mjs"
+import { parseSiteCookies, siteCookieMap } from "./cookies.mjs"
 import { siteById } from "./sites.mjs"
 import { readBridgeBody } from "./request-body.mjs"
 import { optionsForSite } from "./config.mjs"
+import { existingBrowserEnabled } from "./options.mjs"
 import { conversationScope, stripScopeHeaders, CONVERSATION_HEADER, AGENT_HEADER, validConversationKey, digest, agentLabelOf } from "./conversations.mjs"
 import { createModelIdentity, legacyModelId, classifyModelId, matchesLegacyModelId, arenaToolClaimEligible, stripCapabilitySuffix, boundedDisplayText, KNOWN_SITE_IDS } from "./model-identity.mjs"
 import { validateCompactionRecord } from "./compaction.mjs"
@@ -248,11 +249,11 @@ const GUIDANCE = {
   BROWSER_ACCOUNT_NOT_CONNECTED: "This account is not connected yet; connect it explicitly (Connect website, or Paste own-site cookies through the masked prompt), then refresh models. Other accounts are not affected.",
   BROWSER_ACCOUNT_IDENTITY_REQUIRED: "Select the account-scoped ui3 model ID listed for this account; unscoped ui2 ids are migration data only and cannot select a model across accounts.",
   BROWSER_ACCOUNT_PROFILE_NOT_FRESH: "Cookie import could not replace this account's site session. Close that account's browser window and try Paste own-site cookies once more, or sign in via Connect website.",
-  EXISTING_BROWSER_NOT_SET_UP: "Existing-browser mode is not set up yet. Install the MaxRouter extension in your already-open Chrome/Edge and run the existing-browser setup, then reconnect. No cookie paste is used in this mode.",
+  EXISTING_BROWSER_NOT_SET_UP: "The MaxRouter extension bridge is not set up yet, so no second Chrome window was opened. One-time setup: load the extension folder unpacked in your already-open Chrome/Edge (chrome://extensions, Developer mode, Load unpacked), run the existing-browser setup (extension ID is pinned; --extension-id may be omitted), confirm the registry file once, restart the browser once, then reconnect. Exact steps: docs/EXISTING-BROWSER.md. No cookie paste is used in this mode.",
   EXISTING_BROWSER_NOT_CONNECTED: "The MaxRouter extension in your already-open Chrome/Edge is not connected. Open Chrome/Edge with the extension enabled, then reconnect. No cookie paste is used in this mode.",
   EXISTING_BROWSER_TIMEOUT: "The existing-browser tab did not answer in time. Check the website tab in your already-open browser; if a turn was dispatched it will not be resent automatically.",
-  EXISTING_BROWSER_SITE_UNSUPPORTED: "Existing-browser model discovery and chat are wired only for Duck.ai, Gemma AI, Arena and DeepSeek Chat. This site fails closed in existing-browser mode; remove existingBrowser for it to use the isolated browser instead.",
-  EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: "Existing-browser mode uses your already-open browser tab and its own session, so per-account entries do not apply. Use the site's main entry in existing-browser mode, or remove existingBrowser to use isolated account profiles.",
+  EXISTING_BROWSER_SITE_UNSUPPORTED: "Existing-browser model discovery and chat are wired only for Duck.ai, Gemma AI, Arena and DeepSeek Chat. This site fails closed in existing-browser mode; set existingBrowser to false for it to explicitly use the isolated browser instead.",
+  EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: "Existing-browser mode uses your already-open browser tab and its own session, so per-account entries do not apply. Use the site's main entry in existing-browser mode, or set existingBrowser to false to use isolated account profiles.",
   EXISTING_BROWSER_COOKIE_PASTE_NOT_USED: "Existing-browser mode never pastes or imports cookies. Sign in manually in the website tab in your already-open browser instead.",
   EXISTING_BROWSER_GOOGLE_NOT_AUTOMATED: "Sign in manually (including Continue with Google where the site offers it) in the website tab in your already-open browser; no isolated Google flow is started and no cookie paste is used.",
   EXISTING_BROWSER_EXTENSION_ID_INVALID: "The extension ID for existing-browser setup is invalid. Copy the exact 32-character ID from chrome://extensions or edge://extensions for the MaxRouter extension, then run the setup again.",
@@ -811,7 +812,14 @@ export function cookiePastePromptError(value, site) {
       ? ` Cookie row ${error.rowIndex + 1}: ${error.rule}. No cookie name or value is shown.`
       : ""
     if (error?.rule === "empty-paste") return "The cookie paste is empty. Paste your own selected-site cookie as name=value, or paste its JSON export. Nothing was opened or applied, and Google was not reached."
-    if (error?.message === "COOKIE_IMPORT_NAME_REQUIRED") return "The pasted value has no cookie name. Copy the selected site's cookie name too and use name=value, or paste its JSON export. Cookie names are not guessed for this site."
+    if (error?.message === "COOKIE_IMPORT_NAME_REQUIRED") {
+      const map = siteCookieMap(site)
+      const host = new URL(site.url).hostname
+      const prefixNote = map?.primaryCookieNamePrefix
+        ? ` ${site.label}'s session cookie name begins ${map.primaryCookieNamePrefix} and may be split across several rows, so paste every ${map.primaryCookieNamePrefix}* row together.`
+        : ""
+      return `The pasted value has no cookie name, and no exact primary cookie name is reviewed for ${site.label}, so it is not guessed.${prefixNote} Paste the full name=value (copy the name and value columns together from DevTools, tab-separated rows are accepted), several name=value pairs separated by ; or newlines, a Cookie: header, or a JSON/Netscape export of ${host} cookies. Google-domain rows in a multi-row export are dropped, never imported.`
+    }
     if (error?.message === "COOKIE_IMPORT_GOOGLE_NOT_ALLOWED") return `Google cookies are never accepted.${rowDetail}`
     if (error?.message === "COOKIE_IMPORT_WRONG_SITE") return `Cookies must belong to this site.${rowDetail}`
     if (error?.message === "COOKIE_IMPORT_EXPIRED") return `A cookie has expired.${rowDetail}`
@@ -926,20 +934,30 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
       delete pluginOptions.existingBrowserSender
     }
     const resolvedOptions = optionsForSite(siteId, pluginOptions)
-    const existingBrowser = resolvedOptions.existingBrowser === true
+    // Default (owner rule 2026-12-22): the main entry uses a tab in
+    // the already-open Chrome/Edge. Only explicit existingBrowser:
+    // false opts into the isolated profile. Account-slot entries
+    // (binding) are explicit isolated account profiles by
+    // construction and stay isolated unless existingBrowser: true
+    // was set explicitly, which then refuses precisely below.
+    const existingBrowser = !binding
+      && existingBrowserEnabled(resolvedOptions)
     if (existingBrowser && existingBrowserSender !== undefined
       && typeof existingBrowserSender !== "function")
       throw new Error("INVALID_BROWSER_OPTIONS: existingBrowserSender must be a function")
     // Existing-browser mode swaps the runtime only: the tab/session
     // live in the user's already-open Chrome/Edge, there is no
-    // isolated profile and no cookie paste. Isolated mode is
-    // unchanged when the option is absent/false.
+    // isolated profile, no cookie paste and no Confirm tab;
+    // discovery runs in the background after manual sign-in.
+    // Isolated mode runs only on explicit existingBrowser: false
+    // (or an account-slot entry).
     const runtime = existingBrowser
       ? new ExistingBrowserRuntime(siteId, resolvedOptions, existingBrowserSender)
       : new BrowserRuntime(siteId, resolvedOptions)
     const existingUnsupported = existingBrowser
       && !EXISTING_BROWSER_CHAT_SITES.includes(siteId)
-    const existingAccountUnsupported = existingBrowser && binding !== null
+    const existingAccountUnsupported = binding !== null
+      && resolvedOptions.existingBrowser === true
     // Credential profile for this entry: in existing-browser mode
     // only the sentinel access plus the mode refresh marker serve
     // (an isolated credential, or another site's, is a login
@@ -1220,7 +1238,7 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
           type: "oauth",
           label: existingBrowser
             ? existingUnsupported || existingAccountUnsupported
-              ? "Existing browser not available for this site · chat map missing"
+              ? "Open website tab · existing browser · chat map missing (fails closed)"
               : "Connect website · existing browser tab"
             : `${mappingRequired ? "Open website setup (chat map missing)" : runtime.arenaCandidate ? "Connect website (candidate driver, live proof pending)" : "Connect website"} · ${(site.id === "duckai" || site.id === "gemma") ? "Guest (no registration)" : "isolated browser"}${binding ? ` · ${binding.label}` : ""}`,
           // Manual sign-in (including the website's own Google
@@ -1234,9 +1252,11 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
           // entry is the same open-tab + discover flow, labelled so
           // nobody pastes a cookie into it. No prompts are declared.
           type: "oauth",
+          // Name the exact opt-in that reaches cookie paste, so
+          // the default entry never reads as a dead end.
           label: existingUnsupported || existingAccountUnsupported
-            ? "Existing browser not available for this site · no cookie paste"
-            : "Connect website · existing browser tab · no cookie paste",
+            ? "Open website tab · existing browser · chat map missing · no cookie paste (paste needs existingBrowser:false)"
+            : "Connect website · existing browser tab · no cookie paste (paste needs existingBrowser:false)",
           authorize: () => runtime.authorize("browser", undefined, boundTarget)
         } : {
           type: "oauth", label: `Paste own site cookies · empty local field${mappingRequired ? " · session first, chat map pending" : runtime.arenaCandidate ? " · candidate driver, live proof pending" : ""}${binding ? ` · ${binding.label}` : ""}`,

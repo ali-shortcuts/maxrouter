@@ -1,6 +1,6 @@
 # Install MaxRouter (experimental build) in Magpie
 
-This is an experimental browser-only build, not eight accepted live integrations. Current version is **0.4** and the latest published release is also **0.4**; the GitHub release carries the exact tarball (`maxrouter-0.4.tgz`) and SBOM, and npm publication is off unless explicitly enabled in the repository's release configuration — do not install by registry name. The `github:ali-shortcuts/maxrouter` install string exists, but that route has **not been verified in Magpie** and Magpie documents no stable on-disk plugin directory, so it gives no path to the bundled `extension/` folder, setup script or CLI. The documented routes are therefore the release tarball and the git clone below, which keep those files at a known path. For the already-open-Chrome/Edge mode, follow [EXISTING-BROWSER.md](EXISTING-BROWSER.md#install) after installing the plugin. Current evidence is in [READINESS.md](READINESS.md) and the [seven-site audit](SEVEN-SITE-COMPLETION-AUDIT.md).
+This is an experimental browser-only build, not eight accepted live integrations. Current version in preparation is **0.5** and the latest published release is **0.4**; the GitHub release carries the exact tarball (`maxrouter-0.4.tgz`) and SBOM, and npm publication is off unless explicitly enabled in the repository's release configuration — do not install by registry name, and do not look for `maxrouter-0.5.tgz` until v0.5 is released. The `github:ali-shortcuts/maxrouter` install string exists, but that route has **not been verified in Magpie** and Magpie documents no stable on-disk plugin directory, so it gives no path to the bundled `extension/` folder, setup script or CLI. The documented routes are therefore the release tarball and the git clone below, which keep those files at a known path. The already-open-Chrome/Edge tab mode is the default Connect path: after installing the plugin, do the one-time extension setup in [EXISTING-BROWSER.md](EXISTING-BROWSER.md#install) (works from a git clone, no release tarball needed). Current evidence is in [READINESS.md](READINESS.md) and the [seven-site audit](SEVEN-SITE-COMPLETION-AUDIT.md).
 
 ## Requirements and backup
 
@@ -32,10 +32,10 @@ npm run build
 npm run typecheck
 npm run test:unit
 npm pack
-mv maxrouter-*.tgz maxrouter-0.4.tgz
+mv maxrouter-*.tgz maxrouter-0.5.tgz
 ```
 
-`npm pack` writes the archive under npm's internal three-part filename; rename it to the two-number display name `maxrouter-0.4.tgz` before installing or sharing it (the release workflow performs this rename before attaching the tarball to a GitHub release). Run tests before packing; `npm pack` alone is not a complete regression check. The archive contains compiled output and must be kept outside tracked source control.
+`npm pack` writes the archive under npm's internal three-part filename; rename it to the two-number display name `maxrouter-0.5.tgz` before installing or sharing it (the release workflow performs this rename before attaching the tarball to a GitHub release). Run tests before packing; `npm pack` alone is not a complete regression check. The archive contains compiled output and must be kept outside tracked source control.
 
 ## Remove the old host registration, not unrelated data
 
@@ -102,8 +102,8 @@ checkout after packing, or replace `TARBALL` with the absolute
 downloaded archive path:
 
 ```sh
-TARBALL="$PWD/maxrouter-0.4.tgz"
-INSTALL_ROOT="$HOME/.local/share/maxrouter-0.4"
+TARBALL="$PWD/maxrouter-0.5.tgz"
+INSTALL_ROOT="$HOME/.local/share/maxrouter-0.5"
 mkdir -p "$INSTALL_ROOT"
 npm install --prefix "$INSTALL_ROOT" --omit=dev --ignore-scripts --no-audit --no-fund "$TARBALL"
 magpie plugin add "$INSTALL_ROOT/node_modules/maxrouter"
@@ -143,11 +143,11 @@ node "$INSTALL_ROOT/node_modules/maxrouter/bin/maxrouter.mjs" doctor --json
 ```
 
 - Exactly eight sites: `duckai`, `g4f`, `askai`, `t3-chat`, `gemma`, `infinall`, `arena`, `deepseek` — one legacy provider entry each (Account 1, registered only while slot 1 is enabled once an account registry exists; a legacy-only install with no registry keeps all eight), plus a per-account entry for each enabled account in slots 2–5 (predeclared slot exports; absent/disabled slots register nothing). Add accounts with `maxrouter accounts add <site> --label <label>`, then restart Magpie so the new entry appears; connect it from its own entry or `maxrouter connect <site> --account <slot>`. See [ACCOUNTS.md](ACCOUNTS.md).
-- Two host entries each: browser/permitted guest and **Paste own site cookies**. Where the host supports prompts, option two requests one masked own-site cookie value (name=value or bounded JSON) and validates it before launching the isolated website browser. If the host supplies no prompt value, it falls back to a nonce-protected local helper with an empty field. No Google flow or file picker is involved. For missing maps, cookie entry remains enabled as step 1 so a valid paste can open the authenticated page for observation; the attempt still returns `BROWSER_MAPPING_REQUIRED` and never connects or sends chat. Browser-mode confirmation and the separate legacy CLI cookie-file import remain blocked without a reviewed map.
+- Two host entries each. By default both are the existing-browser tab flow (no cookie paste, no Confirm tab): Connect opens the site as a tab in your already-open Chrome/Edge, you sign in manually there, and models are discovered in the background and listed automatically. Only with explicit `"existingBrowser": false` for a site (or an account-slot entry) do the entries become browser/permitted guest and **Paste own site cookies** on the isolated profile; where the host supports prompts, that option two requests one masked own-site cookie value (name=value or bounded JSON) and validates it before launching the isolated website browser, with a nonce-protected local-helper fallback. No Google flow or file picker is automated in either mode.
 - Live status (2026-12-21): Gemma guest (10 models, chat + follow-up + agent read/write/Done) and Duck.ai guest (6 models, one dispatch, exact reply, no 418) are live-proven in the Muse environment; Duck.ai on the owner's Windows/browser is still unproven. Arena/DeepSeek drivers are built pending the owner's manual sign-in; G4F/T3 candidate drivers fail closed; AskAI/Infinall are gated. See READINESS.md for per-site evidence and remaining gates.
-- Unmapped browser mode opens setup for inspection, but confirmation fails with `BROWSER_MAPPING_REQUIRED` until a reviewed chat map is configured and the connection restarted. The separate legacy CLI cookie compatibility mode navigates after import. Repeating login/import cannot supply a missing map.
+- Unmapped sites (G4F/AskAI/T3/Infinall) open their tab in the default mode and allow manual sign-in, then fail closed with `EXISTING_BROWSER_SITE_UNSUPPORTED` and zero models until a reviewed driver exists. Repeating login cannot supply a missing map.
 - A chat map without a reviewed model picker cannot discover models or confirm a session. Discovery fails with `BROWSER_CATALOGUE_UNAVAILABLE`; there is no synthetic `current` model.
-- `doctor` is offline; exit code 1 is expected while setup/mappings are incomplete. A present map does not prove browser installation, website access or live chat. All `liveChatVerified` values remain false.
+- `doctor` probes the extension bridge (`existing-browser-bridge` check) and otherwise stays offline; exit code 1 is expected while setup/mappings are incomplete. A present map does not prove browser installation, website access or live chat. All `liveChatVerified` values remain false.
 - Actual selectable model choices appear only after successful UI discovery; UI hashes are not provider/backend IDs or proof of model identity. There is no invented default list, price, limit or entitlement.
 - Google is manual where actually offered. The host's `oauth` name is an asynchronous browser contract, not a Google OAuth implementation or mandatory registration.
 

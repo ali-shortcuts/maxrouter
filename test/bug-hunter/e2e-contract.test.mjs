@@ -14,8 +14,12 @@ import { newProfileId } from "../../src/browser/profiles.mjs"
 import { modelIdFor } from "../../src/browser/model-identity.mjs"
 
 const url = "https://multiverse-browser.invalid/v1/chat/completions"
-async function loaderFor(siteId = "duckai", auth = true) {
-  const hooks = await defineBrowserProvider(siteId)({})
+// This contract stubs BrowserRuntime (the isolated-profile seam)
+// and exercises L4/mapping gates, so fixtures opt into the isolated
+// profile explicitly; the existing-browser default is asserted in
+// the incomplete-map test below and existing-browser-default tests.
+async function loaderFor(siteId = "duckai", auth = true, options = { existingBrowser: false }) {
+  const hooks = await defineBrowserProvider(siteId)({}, options)
   const loader = await hooks.auth.loader(async () =>
     auth ? { type: "oauth", access: newProfileId(), refresh: `browser:${siteId}` } : null)
   return { hooks, loader }
@@ -145,6 +149,18 @@ test("e2e: browser-hop failures map to status + guidance, never raw text", async
 })
 
 test("e2e: incomplete-map sites refuse chat precisely at the provider hop", async () => {
+  // Default existing-browser mode: the four unwired sites fail
+  // closed before any dispatch, never falling back to isolated.
+  for (const siteId of ["g4f", "askai", "t3-chat", "infinall"]) {
+    const { hooks, loader } = await loaderFor(siteId, true, {})
+    try {
+      const response = await post(loader, okBody)
+      const payload = await response.json()
+      expect(payload.error.code).toBe("EXISTING_BROWSER_SITE_UNSUPPORTED")
+      expect(payload.error.message).toContain("no automatic retry was sent")
+    } finally { await hooks.dispose() }
+  }
+  // Explicit isolated opt-in: the missing chat map refuses precisely.
   for (const siteId of ["g4f", "askai", "t3-chat", "infinall", "arena"]) {
     const { hooks, loader } = await loaderFor(siteId)
     try {

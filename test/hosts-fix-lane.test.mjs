@@ -1,12 +1,33 @@
 // Lane B host blockers: gateway enumeration after authorize,
 // explicit tool_call on every host projection, DSH contradiction
 // fail-closed. Fixtures only; no browser, no website traffic.
-import { test, expect } from "bun:test"
+import { test, expect, beforeAll, afterAll } from "bun:test"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { BrowserRuntime } from "../src/browser/runtime.mjs"
 import { BrowserHarness } from "../src/browser/harness.mjs"
 import { newProfileId } from "../src/browser/profiles.mjs"
 import { createModelIdentity } from "../src/browser/model-identity.mjs"
 import { toolUseDecision, modelInfosFromCatalog } from "../integrations/deepseek-harness/bridge.ts"
+
+
+// Isolated-profile behaviour is the subject here; existing-browser
+// is the default Connect path, so fixture sites opt in explicitly.
+let configRoot, previousConfigDir
+beforeAll(async () => {
+  previousConfigDir = process.env.MAXROUTER_CONFIG_DIR
+  configRoot = await mkdtemp(join(tmpdir(), "maxrouter-hosts-fix-"))
+  await writeFile(join(configRoot, "browser.json"), JSON.stringify({ sites:
+    Object.fromEntries(["gemma"]
+      .map((id) => [id, { existingBrowser: false }])) }))
+  process.env.MAXROUTER_CONFIG_DIR = configRoot
+})
+afterAll(async () => {
+  if (previousConfigDir === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+  else process.env.MAXROUTER_CONFIG_DIR = previousConfigDir
+  await rm(configRoot, { recursive: true, force: true })
+})
 
 const rows = (site, count = 2) => new Map(
   Array.from({ length: count }, (_, i) => {

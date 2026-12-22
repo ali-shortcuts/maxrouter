@@ -113,47 +113,12 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, validate,
       recovery(res, 409, `${running} is already in progress. Wait for it to finish before ${attempted}; nothing was started twice and no chat was sent.`)
       return
     }
-    checking = isImport ? "import" : "confirm"
-    try {
-      // A missing map is already known before looking at any uploaded file.
-      // Reject both methods before parsing or mutating a browser session —
-      // except the cookie-first paste flow, where a validated paste is
-      // step 1 toward observing the map from the authenticated page.
-      if (mappingRequired && !(pasteCookies && cookieFirst) && mappingObservation !== "browser") {
-        recovery(res, 409, "BROWSER_MAPPING_REQUIRED: No cookie input can repair a missing chat map. Cookie import and confirmation are unavailable until the site's reviewed chat map is configured. No cookie import or session validation was performed. Restart only after the map is implemented.", isImport ? null : new Error("BROWSER_MAPPING_REQUIRED"))
-        return
-      }
-      if (isImport) {
-        if (imported) { recovery(res, 409, "Already imported. Return to the connection page to confirm the existing session, or explicitly cancel this setup."); return }
-        const limit = pasteCookies ? MAX_COOKIE_BYTES * 3 + 1024 : MAX_COOKIE_BYTES + 4096
-        if (!(pasteCookies ? /^application\/x-www-form-urlencoded(?:;|$)/i.test(req.headers["content-type"] || "") : /^multipart\/form-data;\s*boundary=/i.test(req.headers["content-type"] || "")) || Number(req.headers["content-length"] || 0) > limit) {
-          recovery(res, 413, pasteCookies ? "Use one small own-site cookie paste" : "Use one small JSON cookie file"); return
-        }
-        const chunks = []
-        let bytes = 0
-        for await (const chunk of req) {
-          bytes += chunk.length
-          if (bytes > limit) { recovery(res, 413, "Cookie import too large"); return }
-          chunks.push(chunk)
-        }
-        const buffer = Buffer.concat(chunks)
-        try {
-          if (pasteCookies) {
-            const form = new URLSearchParams(buffer.toString("utf8"))
-            const values = form.getAll("cookies")
-            if ([...form.keys()].length !== 1 || values.length !== 1 || Buffer.byteLength(values[0]) > MAX_COOKIE_BYTES) throw new Error("COOKIE_IMPORT_INVALID")
-            await importCookies(values[0])
-          } else {
-            const form = await new Request(`${origin}${route}`, { method: "POST", headers: { "content-type": req.headers["content-type"] }, body: buffer }).formData()
-            const files = form.getAll("cookies")
-            if ([...form.keys()].length !== 1 || files.length !== 1 || typeof files[0]?.text !== "function" || files[0].size > MAX_COOKIE_BYTES) throw new Error("COOKIE_IMPORT_INVALID")
-            await importCookies(await files[0].text())
-          }
-          imported = true
-        } finally { buffer.fill(0); for (const chunk of chunks) chunk.fill(0) }
-        res.setHeader("Content-Type", "text/html; charset=utf-8")
-        res.end(`<!doctype html><meta charset="utf-8"><p>Imported into the local browser. Check the website, finish any required consent, then confirm. Import alone does not verify login.</p><a href="${route}">Back to confirmation</a>`)
-      } else {
+    // Post-import auto-discovery (owner rule 2026-12-22): a valid
+    // cookie import immediately runs the same signed-in detection
+    // + model discovery in the background; no Confirm-tab click is
+    // needed. The manual Confirm button remains only as a retry
+    // after finishing a consent/language screen the site shows.
+    const runConfirm = async (res) => {
         if (importCookies && !imported) { recovery(res, 409, "Import your site cookies first, or cancel this setup before choosing the browser/guest connection method."); return }
         const result = await validate()
         // Candidate-driver access stop (403/429 recorded at
@@ -220,6 +185,53 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, validate,
         // Finish only after the response flushes: finish() destroys
         // connections, which must not reset this success page.
         res.end(`Browser connected. Discovered ${modelCount} enabled model${modelCount === 1 ? "" : "s"}. Return to Magpie / OpenCode.`, () => finish())
+    }
+    checking = isImport ? "import" : "confirm"
+    try {
+      // A missing map is already known before looking at any uploaded file.
+      // Reject both methods before parsing or mutating a browser session —
+      // except the cookie-first paste flow, where a validated paste is
+      // step 1 toward observing the map from the authenticated page.
+      if (mappingRequired && !(pasteCookies && cookieFirst) && mappingObservation !== "browser") {
+        recovery(res, 409, "BROWSER_MAPPING_REQUIRED: No cookie input can repair a missing chat map. Cookie import and confirmation are unavailable until the site's reviewed chat map is configured. No cookie import or session validation was performed. Restart only after the map is implemented.", isImport ? null : new Error("BROWSER_MAPPING_REQUIRED"))
+        return
+      }
+      if (isImport) {
+        if (imported) { recovery(res, 409, "Already imported. Return to the connection page to confirm the existing session, or explicitly cancel this setup."); return }
+        const limit = pasteCookies ? MAX_COOKIE_BYTES * 3 + 1024 : MAX_COOKIE_BYTES + 4096
+        if (!(pasteCookies ? /^application\/x-www-form-urlencoded(?:;|$)/i.test(req.headers["content-type"] || "") : /^multipart\/form-data;\s*boundary=/i.test(req.headers["content-type"] || "")) || Number(req.headers["content-length"] || 0) > limit) {
+          recovery(res, 413, pasteCookies ? "Use one small own-site cookie paste" : "Use one small JSON cookie file"); return
+        }
+        const chunks = []
+        let bytes = 0
+        for await (const chunk of req) {
+          bytes += chunk.length
+          if (bytes > limit) { recovery(res, 413, "Cookie import too large"); return }
+          chunks.push(chunk)
+        }
+        const buffer = Buffer.concat(chunks)
+        try {
+          if (pasteCookies) {
+            const form = new URLSearchParams(buffer.toString("utf8"))
+            const values = form.getAll("cookies")
+            if ([...form.keys()].length !== 1 || values.length !== 1 || Buffer.byteLength(values[0]) > MAX_COOKIE_BYTES) throw new Error("COOKIE_IMPORT_INVALID")
+            await importCookies(values[0])
+          } else {
+            const form = await new Request(`${origin}${route}`, { method: "POST", headers: { "content-type": req.headers["content-type"] }, body: buffer }).formData()
+            const files = form.getAll("cookies")
+            if ([...form.keys()].length !== 1 || files.length !== 1 || typeof files[0]?.text !== "function" || files[0].size > MAX_COOKIE_BYTES) throw new Error("COOKIE_IMPORT_INVALID")
+            await importCookies(await files[0].text())
+          }
+          imported = true
+        } finally { buffer.fill(0); for (const chunk of chunks) chunk.fill(0) }
+        checking = "confirm"
+        // Auto-validate now: detect the signed-in surface and
+        // discover/list models without a Confirm click. A precise
+        // failure (login-required, challenge, mapping) is reported
+        // by runConfirm/recovery; nothing is dispatched.
+        await runConfirm(res)
+      } else {
+        await runConfirm(res)
       }
     } catch (error) {
       // Never echo a parser, browser error, filename, cookie or imported value.
@@ -246,10 +258,10 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, validate,
       const codeHead = typeof error?.code === "string" ? error.code
         : String(error?.message || "").split(":", 1)[0]
       const code = /^[A-Z][A-Z0-9_]{2,63}$/.test(codeHead) ? codeHead : null
-      const failureMessage = isImport
+      const failureMessage = isImport && checking === "import"
         ? pasteCookies
-          ? `Not ready.${rowDetail} The cookie paste was not accepted and no session was imported. Correct the paste (only your own ${label} cookie, as name=value or a JSON export; never Google cookies or another person's session), then apply the corrected paste again. Confirmation comes after a successful import. No raw error or credential is shown.`
-          : `Not ready.${rowDetail} The cookie file was not accepted and no session was imported. Choose a correct own-site JSON cookie file for ${label} (never Google cookies or another person's session), then import it again. Confirmation comes after a successful import. No raw error or credential is shown.`
+          ? `Not ready.${rowDetail} The cookie paste was not accepted and no session was imported. Correct the paste (only your own ${label} cookie, as name=value or a JSON export; never Google cookies or another person's session), then apply the corrected paste again. A successful import is validated and models are discovered automatically; no Confirm click is needed. No raw error or credential is shown.`
+          : `Not ready.${rowDetail} The cookie file was not accepted and no session was imported. Choose a correct own-site JSON cookie file for ${label} (never Google cookies or another person's session), then import it again. A successful import is validated and models are discovered automatically; no Confirm click is needed. No raw error or credential is shown.`
         : code === "BROWSER_LOGIN_REQUIRED" || code === "BROWSER_SESSION_EXPIRED"
           ? importCookies
             ? `${code}: Not ready — the imported session is not signed in on the website tab, or it has expired. Finish any sign-in or consent the website itself asks for there, open a usable text chat, then confirm again. A second import cannot be applied to this setup; if the website will not accept this session, cancel and start a new connection. No raw error or credential is shown.`

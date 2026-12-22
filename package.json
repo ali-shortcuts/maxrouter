@@ -1,6 +1,6 @@
 {
   "name": "maxrouter",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "MaxRouter — browser-only Magpie/OpenCode plugin for Duck.ai, G4F Chat, AskAI.free, T3 Chat, Gemma AI, Infinall, Arena and DeepSeek Chat. Local browser profiles; no upstream API adapters. (Formerly opencode-multiverse-auth.)",
   "type": "module",
   "main": "./opencode.mjs",
@@ -107,7 +107,7 @@
     "name": "MaxRouter · Browser only",
     "icon": "https://app.infinall.ai/favicon.ico",
     "summary": {
-      "en": "MaxRouter: eight browser-only website connections. Browser/guest or masked own-site cookie entry (local-helper fallback), lazy isolated profiles, live UI model discovery and bounded conversation-ID tab reuse. Selector setup required for five sites; DeepSeek Chat toggle modes list after owner sign-in."
+      "en": "MaxRouter: eight browser-only website connections. Default: each site opens as a tab in your already-open Chrome/Edge (one-time extension setup), manual sign-in there, then models are discovered in the background and listed automatically — no Confirm tab, no second Chrome window, no cookie paste. Isolated profiles only on explicit opt-in. Discovery/chat wired for Duck.ai, Gemma, Arena, DeepSeek; the other four open their tab and fail closed."
     },
     "maxConcurrency": 1
   },

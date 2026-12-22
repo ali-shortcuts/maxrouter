@@ -324,14 +324,14 @@ test("DSH adapter validates its provider list before constructing browser resour
 })
 
 
-test("v0.4 release metadata is aligned and latest G4F evidence stays fail-closed", () => {
+test("v0.5 release metadata is aligned and latest G4F evidence stays fail-closed", () => {
   const pkg = JSON.parse(read("package.json"))
   const lock = JSON.parse(read("package-lock.json"))
-  expect(pkg.version).toBe("0.4.0")
+  expect(pkg.version).toBe("0.5.0")
   expect(lock.version).toBe(pkg.version)
   expect(lock.packages[""].version).toBe(pkg.version)
-  expect(read("README.md")).toContain("Current version: 0.4**")
-  expect(read("CHANGELOG.md")).toContain("## [0.4] - 2026-12-21")
+  expect(read("README.md")).toContain("Current version: 0.5**")
+  expect(read("CHANGELOG.md")).toContain("## [0.5] - 2026-12-22")
 
   const readiness = read("docs/READINESS.md")
   expect(readiness).toContain("50481173035")

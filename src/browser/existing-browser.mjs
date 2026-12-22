@@ -102,6 +102,19 @@ export function existingBrowserVersionSkew({
       || extension !== client || host !== client
   })
 }
+// One-time setup guidance shown whenever the bridge is unreachable:
+// the default path must fail precisely here instead of silently
+// launching a second Chrome window/profile. Chrome/Edge cannot
+// silently install an extension, so Load unpacked is manual once.
+export const EXISTING_BROWSER_SETUP_GUIDANCE =
+  "no second Chrome window was opened. One-time setup: in your "
+  + "already-open Chrome/Edge open chrome://extensions "
+  + "(edge://extensions in Edge), turn on Developer mode, choose "
+  + "Load unpacked and select the MaxRouter extension folder, run "
+  + "the existing-browser setup (the extension ID is pinned; "
+  + "--extension-id may be omitted), confirm the "
+  + "registry file once (Windows), restart the browser once, then "
+  + "reconnect. Exact steps: docs/EXISTING-BROWSER.md"
 // Host credential profile sentinel: there is no isolated profile in
 // this mode, so the credential access field carries this fixed UUID
 // (a valid profile-id shape for hosts) and the refresh marker names
@@ -533,7 +546,7 @@ export async function readExistingBrowserToken(tokenFile) {
   let entry
   try { entry = await lstat(tokenFile) } catch (error) {
     if (error?.code === "ENOENT")
-      throw new Error("EXISTING_BROWSER_NOT_SET_UP: run maxrouter existing-browser setup first")
+      throw new Error(`EXISTING_BROWSER_NOT_SET_UP: ${EXISTING_BROWSER_SETUP_GUIDANCE}`)
     throw tokenRefusal()
   }
   if (!entry.isFile() || entry.isSymbolicLink()) throw tokenRefusal()
@@ -544,7 +557,7 @@ export async function readExistingBrowserToken(tokenFile) {
         | (fsConstants.O_NONBLOCK || 0))
   } catch (error) {
     if (error?.code === "ENOENT")
-      throw new Error("EXISTING_BROWSER_NOT_SET_UP: run maxrouter existing-browser setup first")
+      throw new Error(`EXISTING_BROWSER_NOT_SET_UP: ${EXISTING_BROWSER_SETUP_GUIDANCE}`)
     throw tokenRefusal()
   }
   try {
@@ -714,7 +727,7 @@ export async function sendExistingBrowserCommand(command, { paths = existingBrow
     })
     socket.on("error", (error) => finish(
       error?.code === "ENOENT" || error?.code === "ECONNREFUSED"
-        ? new Error("EXISTING_BROWSER_NOT_CONNECTED: open Chrome/Edge with the MaxRouter extension enabled, then try again")
+        ? new Error(`EXISTING_BROWSER_NOT_CONNECTED: the extension bridge is not reachable; ${EXISTING_BROWSER_SETUP_GUIDANCE}. If setup is already done, keep Chrome/Edge open with the MaxRouter extension enabled and try again`)
         : error))
     socket.on("end", () => finish(new Error(proven
       ? "EXISTING_BROWSER_RESPONSE_INVALID"
@@ -1301,7 +1314,11 @@ export class ExistingBrowserRuntime {
         ? `connect-${mode}` : "connect-invalid",
       retry: { dispatched: false } },
     async () => {
-    this.#assertUsable()
+    // Disposed-only here, deliberately not #assertUsable(): an
+    // unwired site must still open its tab and allow manual
+    // sign-in before failing closed below; #assertUsable would
+    // refuse it before the tab ever opens.
+    if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
     if (bound)
       throw new Error("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: existing-browser "
         + "mode uses your already-open browser tab and its own session; "
@@ -1317,7 +1334,7 @@ export class ExistingBrowserRuntime {
         + "no isolated Google flow is started")
     if (mode !== "browser") throw new Error("INVALID_BROWSER_AUTH_MODE")
     return this.#enqueue(async () => {
-      this.#assertUsable()
+      if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
       const opened = await this.#send({
         type: "open-site", requestId: randomUUID(), siteId: this.siteId
       })
@@ -1331,6 +1348,22 @@ export class ExistingBrowserRuntime {
       if (opened.state !== "ready")
         await this.#waitForHumanGate({ operation: "connect",
           initialState: opened.state ?? "unknown" })
+      // All eight sites open as a tab in the same browser and allow
+      // manual sign-in there. The four without a reviewed
+      // discover/chat driver then fail closed precisely, with zero
+      // invented models and zero dispatch; nothing is confirmed
+      // through a Confirm tab in this mode.
+      if (!this.supported)
+        throw codedError("EXISTING_BROWSER_SITE_UNSUPPORTED",
+          `${this.site.label} is open as a tab in your already-open `
+          + "browser and manual sign-in there is yours to complete, "
+          + "but existing-browser model discovery and chat are wired "
+          + "only for Duck.ai, Gemma AI, Arena and DeepSeek Chat; "
+          + "this site fails closed with zero models listed and "
+          + "nothing dispatched. Set existingBrowser to false for "
+          + "this site only if you explicitly want the isolated "
+          + "browser profile instead",
+          { dispatchAttempted: false, notDispatched: true })
       const models = await this.#discover()
       discovered = models.size
       const credential = {
@@ -1351,9 +1384,10 @@ export class ExistingBrowserRuntime {
         instructions: `${this.site.label} is open as a tab in your `
           + "already-open Chrome/Edge and "
           + `${models.size} model${models.size === 1 ? "" : "s"} `
-          + "were discovered there. Sign-in and any website check stay "
-          + "manual in that tab; no cookie paste is used and no cookie "
-          + "is read or stored.",
+          + "were discovered in the background and listed in the host "
+          + "automatically; there is no Confirm tab to click. "
+          + "Sign-in and any website check stay manual in that tab; "
+          + "no cookie paste is used and no cookie is read or stored.",
         callback: async () => ({ ...credential })
       }
     })

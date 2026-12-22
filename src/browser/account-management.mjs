@@ -282,7 +282,7 @@ export class AccountManagement {
     // connect; never hand back an isolated connect command for it.
     if (optionsForSite(siteId).existingBrowser === true)
       throw fail("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED",
-        "existing-browser mode uses your already-open browser tab and its own session; remove existingBrowser for this site to connect an account profile")
+        "existing-browser mode uses your already-open browser tab and its own session; set existingBrowser to false for this site to connect an account profile")
     const registry = await this.#registry()
     const { account, view, profileId } = this.#resolve(registry, siteId, selector)
     if (!account.enabled)

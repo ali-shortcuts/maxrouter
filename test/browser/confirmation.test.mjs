@@ -58,7 +58,7 @@ test("first Confirm succeeds only with a positive discovered model count", async
 })
 
 test("cookie rows name their failing row and rule without echoing cookie names or values", async () => {
-  const helper = await confirmationPage({ label: "Gemma AI", pasteCookies: true, importCookies: async (text) => parseSiteCookies(text, siteById("gemma")), validate: async () => {} })
+  const helper = await confirmationPage({ label: "Gemma AI", pasteCookies: true, importCookies: async (text) => parseSiteCookies(text, siteById("gemma")), validate: async () => 1 })
   const origin = new URL(helper.url).origin
   const send = (cookies) => fetch(`${helper.url}/cookies`, { method: "POST", headers: { origin }, body: new URLSearchParams({ cookies }) })
   try {
@@ -86,7 +86,7 @@ test("cookie rows name their failing row and rule without echoing cookie names o
     // Mixed export: unrelated row skipped, own-site row imported.
     expect(wrongSite.status).toBe(200)
     const wrongSiteText = await wrongSite.text()
-    expect(wrongSiteText).toContain("Imported into the local browser")
+    expect(wrongSiteText).toContain("Discovered 1 enabled model")
     expect(wrongSiteText).not.toContain("other-session")
     expect(wrongSiteText).not.toContain("synthetic-wrong-site")
     expect(wrongSiteText).not.toContain("example.com")
@@ -250,9 +250,8 @@ test("cookie-first entry for a missing map accepts the paste, then reports the o
     const early = await fetch(helper.url, { method: "POST", headers: { origin } })
     expect(early.status).toBe(409)
     expect(await early.text()).toContain("Import your site cookies first")
-    const imported = await fetch(`${helper.url}/cookies`, { method: "POST", headers: { origin }, body: new URLSearchParams({ cookies: "fixture-paste" }) })
-    expect(imported.status).toBe(200)
-    const observed = await fetch(helper.url, { method: "POST", headers: { origin } })
+    // Import auto-observes in the background: no Confirm click.
+    const observed = await fetch(`${helper.url}/cookies`, { method: "POST", headers: { origin }, body: new URLSearchParams({ cookies: "fixture-paste" }) })
     expect(observed.status).toBe(409)
     const text = await observed.text()
     expect(text).toContain("BROWSER_MAPPING_REQUIRED")
@@ -270,8 +269,7 @@ test("cookie-first confirmation settles as mapping-required, never as a connecti
     importCookies: async () => {}, validate: async () => 3 })
   const origin = new URL(helper.url).origin
   try {
-    expect((await fetch(`${helper.url}/cookies`, { method: "POST", headers: { origin }, body: new URLSearchParams({ cookies: "fixture-paste" }) })).status).toBe(200)
-    const response = await fetch(helper.url, { method: "POST", headers: { origin } })
+    const response = await fetch(`${helper.url}/cookies`, { method: "POST", headers: { origin }, body: new URLSearchParams({ cookies: "fixture-paste" }) })
     expect(response.status).toBe(409)
     expect(await response.text()).toContain("BROWSER_MAPPING_REQUIRED")
     await expect(helper.completion).rejects.toThrow("BROWSER_MAPPING_REQUIRED")
@@ -298,9 +296,7 @@ test("cookie paste is an empty same-origin field, accepts only one bounded value
     expect(result.status).toBe(200)
     expect(await result.text()).not.toContain("fixture-secret-not-reflected")
     expect(values).toEqual(["fixture-secret-not-reflected"])
-    expect((await send(new URLSearchParams({ cookies: "second" }))).status).toBe(409)
-    expect(await (await fetch(helper.url)).text()).not.toContain("fixture-secret-not-reflected")
-    expect((await fetch(helper.url, { method: "POST", headers: { origin } })).status).toBe(200)
+    // Import already auto-validated and completed; no Confirm click.
     await helper.completion
   } finally { helper.cancel() }
 })
@@ -378,7 +374,6 @@ test("rejected cookie paste 409 says correct and apply again, not confirm again"
     expect(text).not.toContain("cookie file")
     expect((await send("good")).status).toBe(200)
     expect(imported).toBe("good")
-    expect((await fetch(helper.url, { method: "POST", headers: { origin } })).status).toBe(200)
     await helper.completion
   } finally { helper.cancel() }
 })
@@ -392,8 +387,9 @@ test("concurrent 409 names the operation actually running and the one refused", 
     importCookies: async () => {}, validate: async () => { confirmingEntered.entered(); await confirmGate; return 1 } })
   const firstOrigin = new URL(first.url).origin
   try {
-    expect((await fetch(`${first.url}/cookies`, { method: "POST", headers: { origin: firstOrigin }, body: new URLSearchParams({ cookies: "x" }) })).status).toBe(200)
-    const confirming = fetch(first.url, { method: "POST", headers: { origin: firstOrigin } }); confirming.catch(() => {})
+    // Import auto-validates; the confirmation check runs in the
+    // background with no Confirm click.
+    const confirming = fetch(`${first.url}/cookies`, { method: "POST", headers: { origin: firstOrigin }, body: new URLSearchParams({ cookies: "x" }) }); confirming.catch(() => {})
     await confirmingEntered.promise
     const refusedImport = await fetch(`${first.url}/cookies`, { method: "POST", headers: { origin: firstOrigin }, body: new URLSearchParams({ cookies: "y" }) })
     expect(refusedImport.status).toBe(409)
@@ -422,7 +418,6 @@ test("concurrent 409 names the operation actually running and the one refused", 
     expect(confirmText).toContain("before confirming")
     releaseImport()
     expect((await importing).status).toBe(200)
-    expect((await fetch(second.url, { method: "POST", headers: { origin: secondOrigin } })).status).toBe(200)
     await second.completion
   } finally { releaseImport(); second.cancel() }
 })

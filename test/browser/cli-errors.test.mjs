@@ -5,6 +5,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { cliErrorCode, formatCliError } from "../../src/browser/cli-errors.mjs"
+import { EXISTING_BROWSER_SETUP_GUIDANCE }
+  from "../../src/browser/existing-browser.mjs"
 
 const cli = fileURLToPath(new URL("../../bin/maxrouter.mjs", import.meta.url))
 const generic = "command did not finish."
@@ -14,6 +16,14 @@ test("precise existing-browser guidance is surfaced, not flattened", () => {
     new Error("EXISTING_BROWSER_NOT_SET_UP: run maxrouter existing-browser setup first"),
     { fallbackCode: "EXISTING_BROWSER_STATE_UNKNOWN", generic })
   expect(text).toStartWith("EXISTING_BROWSER_NOT_SET_UP: run maxrouter existing-browser setup first.")
+  // The real one-time setup guidance (440 chars) must survive the
+  // precise-detail screen whole, not flatten to the generic line.
+  const real = formatCliError(
+    new Error(`EXISTING_BROWSER_NOT_SET_UP: ${EXISTING_BROWSER_SETUP_GUIDANCE}`),
+    { fallbackCode: "EXISTING_BROWSER_STATE_UNKNOWN", generic })
+  expect(real).toContain("Load unpacked")
+  expect(real).toContain("extension ID is pinned")
+  expect(real).not.toContain("command did not finish")
 })
 
 test("bare known codes gain a human next step", () => {
@@ -92,8 +102,9 @@ function runCli(args, env = {}) {
 test("CLI ping before setup names the setup step and exits 1", () => {
   const r = runCli(["existing-browser", "ping"])
   expect(r.status).toBe(1)
-  expect(r.err).toContain(
-    "EXISTING_BROWSER_NOT_SET_UP: run maxrouter existing-browser setup first.")
+  expect(r.err).toContain("EXISTING_BROWSER_NOT_SET_UP:")
+  expect(r.err).toContain("Load unpacked")
+  expect(r.err).toContain("extension ID is pinned")
   expect(r.err).not.toContain("command did not finish")
 }, 30_000)
 

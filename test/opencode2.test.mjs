@@ -150,13 +150,19 @@ test("each provider advertises valid OAuth host flow, no API/anonymous auth meth
       expect(hooks.auth.methods.every((method) => method.type === "oauth" && typeof method.authorize === "function")).toBe(true)
       expect(hooks.auth.methods[0].type).toBe("oauth")
       expect(typeof hooks.auth.methods[0].authorize).toBe("function")
-      // No selectable models while the chat map is missing: the
-      // mapping gate precedes login on every host face. DeepSeek's
-      // structural driver is ready, so signed-out it is precisely
-      // login-required with zero modes, never a fake list.
+      // Default is the existing-browser tab (owner rule 2026-12-22):
+      // both entries open that tab, neither pastes cookies nor
+      // declares a prompt.
+      expect(hooks.auth.methods.every((method) =>
+        method.label.includes("existing browser") && method.prompts === undefined)).toBe(true)
+      expect(hooks.auth.methods[1].label).toContain("no cookie paste")
+      // Wired sites signed-out are precisely login-required with
+      // zero models, never a fake list; the four unwired sites fail
+      // closed in existing-browser mode instead of falling back to
+      // an isolated profile.
       await expect(hooks.provider.models({}, {})).rejects.toThrow(
         ["duckai", "gemma", "deepseek-chat", "arena"].includes(hooks.auth.provider)
-          ? "BROWSER_LOGIN_REQUIRED" : "BROWSER_MAPPING_REQUIRED")
+          ? "BROWSER_LOGIN_REQUIRED" : "EXISTING_BROWSER_SITE_UNSUPPORTED")
       const config = {}
       await hooks.config(config)
       expect(config.provider[hooks.auth.provider].models).toEqual({})
@@ -166,7 +172,10 @@ test("each provider advertises valid OAuth host flow, no API/anonymous auth meth
 })
 test("2.x registers two methods per provider, routes requests locally, cleans up", async () => {
   const methods = [], providers = [], sdk = []
+  // Cookie-prompt registration is isolated-profile behaviour:
+  // explicit existingBrowser: false (flat options apply per site).
   const ctx = {
+    options: { existingBrowser: false },
     integration: {
       transform: async (fn) => fn({ update: (id, cb) => cb({ id, name: id }), method: { update: (method) => methods.push(method) } }),
       connection: { active: async () => undefined }
@@ -294,7 +303,9 @@ test("OpenCode 2.x local fetch wrapper forwards optional tool metadata to the te
     calls.push({ profile: seenProfile, request, scope })
     return { text: "", toolCall, conversationId: "conv-local-fixture", cached: false }
   }
+  // L4 tool forwarding is isolated-profile behaviour.
   const ctx = {
+    options: { existingBrowser: false },
     integration: {
       transform: async (fn) => fn({ update: (id, cb) => cb({ id, name: id }), method: { update() {} } }),
       connection: { active: async (id) => id === "duckai" && connected
@@ -476,7 +487,7 @@ test("bridge refuses conflicting identity aliases and invalid shadowed body IDs 
   const original = BrowserRuntime.prototype.chatTurn
   let calls = 0
   BrowserRuntime.prototype.chatTurn = async () => { calls++; throw new Error("must-not-dispatch") }
-  const hooks = await plugins.DuckAIPlugin({})
+  const hooks = await plugins.DuckAIPlugin({}, { existingBrowser: false })
   try {
     const loader = await hooks.auth.loader(async () => ({ type: "oauth", access: newProfileId(), refresh: "browser:duckai" }))
     for (const [headers, conversation_id] of [
@@ -503,7 +514,10 @@ test("bridge refuses conflicting identity aliases and invalid shadowed body IDs 
 function fakeCtx(overrides = {}) {
   const calls = { methods: [], providers: [], providerTransforms: [], integrations: [], hooks: [], reloads: 0, transforms: { provider: 0, integration: 0 } }
   const ctx = {
-    options: {},
+    // Host-contract fixtures present isolated-profile credentials
+    // (refresh "browser:<site>"), so opt out of the
+    // existing-browser default explicitly; host doubles ignore it.
+    options: { existingBrowser: false },
     location: { directory: "/tmp/fixture-work", project: { id: "p1", directory: "/tmp/fixture-work", canonical: "/tmp/fixture-work" } },
     integration: {
       transform: async (fn) => { calls.transforms.integration++; fn({
@@ -883,7 +897,7 @@ test("Magpie/V1 records get the same strict suffix, tools rule and scoped migrat
   BrowserRuntime.prototype.models = async () => new Map([[legacy, {
     id: legacy, name: "Model X", value: "model-x", identity: scope
   }]])
-  const hooks = await plugins.DuckAIPlugin({})
+  const hooks = await plugins.DuckAIPlugin({}, { existingBrowser: false })
   try {
     const auth = { type: "oauth", access: newProfileId(), refresh: "browser:duckai" }
     const records = await hooks.provider.models({}, { auth })

@@ -67,6 +67,17 @@ export function effectiveBrowser(options = {}) {
     configuredChannel: null, channelOverridden: false,
     bundledChromium: false, fallbackChannel: "msedge" })
 }
+// Owner rule (2026-12-22): a tab in the already-open Chrome/Edge is
+// the NORMAL/default Connect path for every site. existingBrowser
+// absent or true means existing-browser mode; only an explicit
+// false opts into the isolated profile (which opens a second
+// Chrome window/profile and a Confirm tab). Account-slot entries
+// are the one structural exception: they are explicit isolated
+// account profiles by construction, handled by their callers.
+export function existingBrowserEnabled(options) {
+  return !options || typeof options !== "object"
+    || options.existingBrowser !== false
+}
 export function validateOptions(options) {
   if (!options || typeof options !== "object" || Array.isArray(options)) throw new Error("INVALID_BROWSER_OPTIONS")
   if (options.selectors !== undefined && (!options.selectors || typeof options.selectors !== "object" || Array.isArray(options.selectors))) throw new Error("INVALID_SELECTORS")
@@ -82,10 +93,11 @@ export function validateOptions(options) {
   // configured value itself is never echoed.
   if (options.channel !== undefined && !["chrome", "msedge", "chromium"].includes(options.channel))
     throw new Error('INVALID_BROWSER_CHANNEL: channel must be exactly "chrome" (Google Chrome), "msedge" (Microsoft Edge, not "edge") or "chromium" (bundled Chromium); or remove channel and set an absolute executablePath instead (executablePath overrides channel). The configured value is not shown')
-  // Existing-browser mode is an explicit boolean opt-in per site:
-  // true routes connect/models/chat through the extension tab in
-  // the already-open Chrome/Edge (no cookie paste); absent/false
-  // keeps the isolated-profile mode unchanged. A truthy string or
+  // Existing-browser mode is the default per site (owner rule
+  // 2026-12-22): absent/true routes connect/models/chat through
+  // the extension tab in the already-open Chrome/Edge (no cookie
+  // paste, no Confirm tab); only explicit false opts into the
+  // isolated-profile mode (second Chrome window). A truthy string or
   // number from config never enables it silently. Site support
   // (Duck.ai/Gemma/Arena/DeepSeek initially) is enforced by the
   // existing-browser runtime/provider, which know the site. No
@@ -94,7 +106,7 @@ export function validateOptions(options) {
   // before this validation, and the same key in saved config is an
   // unsupported option.
   if (options.existingBrowser !== undefined && typeof options.existingBrowser !== "boolean")
-    throw new Error('INVALID_BROWSER_OPTIONS: existingBrowser must be exactly true or false (true uses a tab in your already-open Chrome/Edge with no cookie paste; false or absent keeps the isolated browser profile). The configured value is not shown')
+    throw new Error('INVALID_BROWSER_OPTIONS: existingBrowser must be exactly true or false (absent or true uses a tab in your already-open Chrome/Edge with no cookie paste and no Confirm tab; false explicitly opts into the isolated browser profile, a second Chrome window). The configured value is not shown')
   // Absolute only, at every layer: config loading trust-checks the
   // merged value, but a direct runtime/host construction must not
   // run a cwd-relative binary either. Control characters can never
