@@ -28,8 +28,8 @@ refused; wrong-site/expired rows in a multi-row export are dropped and
 counted in the bug monitor (`cookieRows` kept, `failures` dropped,
 dropped rows bucketed by rule family — `droppedExpired`,
 `droppedWrongSite`, `droppedGoogle`, `droppedPartitioned`,
-`droppedMissingDomain`, `droppedMalformed` — and `cookieRow` names a
-failing row), never imported.
+`droppedMissingDomain`, `droppedMalformed`, `droppedTooLarge` — and
+`cookieRow` names a failing row), never imported.
 
 | Site | Paste cookies for | Also accepted | After a valid paste |
 |---|---|---|---|
@@ -90,6 +90,11 @@ domain, ...). Rows without a domain belong to the selected site host.
 A bare value alone maps only where the map names an exact primary
 cookie (Infinall `refresh_token`), and only when it plausibly is a
 value — a cookie name copied alone never imports as the session.
+Chromium stores at most 4096 bytes of cookie name+value, so a larger
+row refuses at paste validation (`cookie-too-large`, row named)
+before any browser mutation — the profile's existing session is
+never cleared for a row Chromium cannot store. In a multi-row
+export such a row drops and counts as `droppedTooLarge`.
 Elsewhere the error names the exact accepted forms instead of
 guessing. After a valid import, model discovery runs automatically in
 the background and models list in the host — no Confirm-tab click.

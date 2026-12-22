@@ -46,14 +46,14 @@ describe("package: the declared surface exists", () => {
     "docs/COOKIES.md", "docs/DEEPSEEK-CHAT.md", "docs/DIAGNOSTICS.md",
     "docs/EXISTING-BROWSER.md", "docs/HOSTS-AND-AGENTS.md",
     "docs/INSTALL-DEEPSEEK-HARNESS.md", "docs/INSTALL-MAGPIE.md",
-    "docs/INSTALL-OPENCODE.md", "docs/ONE-BROWSER.md", "docs/QUICKSTART-FA.md",
-    "docs/SESSIONS.md",
+    "docs/INSTALL-OPENCODE.md", "docs/ONE-BROWSER.md",
+    "docs/QUICKSTART-FA.md", "docs/SESSIONS.md",
     "docs/SINGLE-TAB-MODEL-TESTS.md"
   ]
   const internalDocs = [
     "docs/ACCEPTANCE-MATRIX.md", "docs/ARENA-PUBLIC-CATALOGUE.md",
-    "docs/COMPLETION-PLAN.md", "docs/HANDOFF-2026-12-22-OWNER-CHANGES.md",
-    "docs/HARDENING-PATTERNS.md",
+    "docs/COMPLETION-PLAN.md",
+    "docs/HANDOFF-2026-12-22-OWNER-CHANGES.md", "docs/HARDENING-PATTERNS.md",
     "docs/OSS-HARNESS-RESEARCH.md", "docs/PUBLIC-UI-REVIEW.md",
     "docs/READINESS.md", "docs/SEVEN-SITE-COMPLETION-AUDIT.md",
     "docs/TESTING.md"
@@ -198,7 +198,8 @@ describe("package: existing-browser install docs install deps before CLI verify"
     // crashes with ERR_MODULE_NOT_FOUND unless deps are installed first.
     // (Native host + setup script are dep-free; only the CLI needs this.)
     const doc = readFileSync(new URL("docs/EXISTING-BROWSER.md", root), "utf8")
-    const winInstall = 'npm install --prefix "$env:USERPROFILE\\maxrouter-0.4\\package" --omit=dev --ignore-scripts --no-audit --no-fund'
+    const display = pkg.version.split(".").slice(0, 2).join(".")
+    const winInstall = `npm install --prefix "$env:USERPROFILE\\maxrouter-${display}\\package" --omit=dev --ignore-scripts --no-audit --no-fund`
     const ping = "existing-browser ping"
     expect(doc).toContain(winInstall)
     expect(doc.indexOf(winInstall)).toBeGreaterThan(-1)

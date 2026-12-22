@@ -275,15 +275,22 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
       // parseSiteCookies() in cookies.mjs; absent for other errors.
       // Only the parser's fixed rule vocabulary may be named; an
       // arbitrary rule string from a lower layer is never reflected.
-      const COOKIE_RULES = new Set(["ambiguous-expiry", "bad-expires-date",
-        "bad-expiry-type", "bad-flag-type", "bad-max-age", "bad-name",
-        "bad-path", "bad-samesite", "bad-value", "duplicate-attribute",
+      // Complete parser rule vocabulary (cookies.mjs): a rule
+      // missing here silently omitted the row detail the owner
+      // needs to fix the paste (ambiguous-path, bad-domain,
+      // curl-*, missing-domain, unmatched-quote were absent).
+      const COOKIE_RULES = new Set(["ambiguous-expiry", "ambiguous-path",
+        "bad-domain", "bad-expires-date", "bad-expiry-type",
+        "bad-flag-type", "bad-max-age", "bad-name", "bad-path",
+        "bad-samesite", "bad-value", "cookie-too-large",
+        "curl-cookie-file", "curl-no-cookie", "duplicate-attribute",
         "duplicate-cookie", "empty-paste", "empty-value", "expired",
-        "expiry-too-far", "google-domain", "malformed-json",
-        "malformed-netscape", "malformed-paste", "malformed-row",
-        "malformed-segment", "missing-name", "not-text",
-        "partitioned-cookie", "paste-too-large", "prefix-rule",
-        "too-many-cookies", "unknown-attribute", "wrong-site"])
+        "expiry-too-far", "google-domain", "json-object-map-metadata",
+        "malformed-json", "malformed-netscape", "malformed-paste",
+        "malformed-row", "malformed-segment", "missing-domain",
+        "missing-name", "not-text", "partitioned-cookie",
+        "paste-too-large", "prefix-rule", "too-many-cookies",
+        "unknown-attribute", "unmatched-quote", "wrong-site"])
       const rowDetail = Number.isInteger(error?.rowIndex)
         && error.rowIndex >= 0 && error.rowIndex < 100
         && COOKIE_RULES.has(error?.rule)

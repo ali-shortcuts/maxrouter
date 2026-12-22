@@ -126,11 +126,11 @@ conversation at a time (close it before starting another).
 
 Chrome/Edge cannot silently install an extension, so this one-time
 setup is manual. It works from a plain git clone — no release
-tarball is required. The published v0.4 release tarball
-(`maxrouter-0.4.tgz`, 2026-12-22) can be used the same way, with
+tarball is required. The published v0.5 release tarball
+(`maxrouter-0.5.tgz`) can be used the same way, with
 its `package\extension` folder in place of the clone's `extension`
-folder; note the tarball carries v0.4 behaviour, while the default
-tab mode in this document is v0.5. The unpacked extension ID is
+folder; the tarball carries the v0.5 default tab mode in this
+document. The unpacked extension ID is
 pinned by the manifest `key` (`ibpmmkagcnggbcpcfpabebjlmcnlfebj`),
 not derived from the folder path, so moving or re-extracting the
 folder keeps the same ID; the native host still points into that
@@ -161,13 +161,13 @@ those files at a known path.
    `%USERPROFILE%\maxrouter\scripts\setup-existing-browser.mjs` and
    the CLI is `%USERPROFILE%\maxrouter\bin\maxrouter.mjs`.
 
-**Route B — release tarball (latest release: 0.4).** Extract
-`maxrouter-0.4.tgz` to `%USERPROFILE%\maxrouter-0.4`, install its CLI
+**Route B — release tarball (latest release: 0.5).** Extract
+`maxrouter-0.5.tgz` to `%USERPROFILE%\maxrouter-0.5`, install its CLI
 dependencies before verifying:
-`npm install --prefix "$env:USERPROFILE\maxrouter-0.4\package" --omit=dev --ignore-scripts --no-audit --no-fund`,
-and substitute `%USERPROFILE%\maxrouter-0.4\package\extension`,
-`%USERPROFILE%\maxrouter-0.4\package\scripts\setup-existing-browser.mjs`
-and `%USERPROFILE%\maxrouter-0.4\package\bin\maxrouter.mjs` for the
+`npm install --prefix "$env:USERPROFILE\maxrouter-0.5\package" --omit=dev --ignore-scripts --no-audit --no-fund`,
+and substitute `%USERPROFILE%\maxrouter-0.5\package\extension`,
+`%USERPROFILE%\maxrouter-0.5\package\scripts\setup-existing-browser.mjs`
+and `%USERPROFILE%\maxrouter-0.5\package\bin\maxrouter.mjs` for the
 clone paths in steps 2-7 below.
 
 **One-time setup (both routes).**

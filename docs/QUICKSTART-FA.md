@@ -2,10 +2,8 @@
 
 این راهنما برای نسخهٔ **0.5** نوشته شده است: حالت عادی و پیش‌فرض، تب
 سایت در همان Chrome/Edge بازِ خودت است و پنجرهٔ مرورگر دومی باز نمی‌شود.
-آخرین نسخهٔ منتشرشده هنوز **0.4** است؛ فایل `maxrouter-0.4.tgz` رفتار
-قدیمی 0.4 را دارد (حالت تب در آن پیش‌فرض نیست و برای هر سایت جداگانه
-روشن می‌شود). برای رفتار 0.5 همین راهنما، راه «کپی کردن مخزن» (راه ب)
-را برو تا وقتی فایل نسخهٔ 0.5 منتشر شود.
+آخرین نسخهٔ منتشرشده **0.5** است؛ فایل `maxrouter-0.5.tgz` همین رفتار
+0.5 را دارد و راه الف (فایل نسخهٔ منتشرشده) پیشنهاد اصلی است.
 
 ## MaxRouter چیست؟
 
@@ -38,21 +36,21 @@ DeepSeek Chat.
 تا بعداً پوشهٔ `extension` و اسکریپت راه‌اندازی پیدا شوند. **آن پوشه را
 جابه‌جا یا حذف نکن**؛ دلیلش را در قدم ۲ می‌گویم.
 
-### راه الف ـ فایل نسخهٔ منتشرشده (فعلاً 0.4، رفتار قدیمی)
+### راه الف ـ فایل نسخهٔ منتشرشده (پیشنهاد اصلی)
 
-فایل `maxrouter-0.4.tgz` را از بخش Releases گیت‌هاب دانلود کن تا در پوشهٔ
+فایل `maxrouter-0.5.tgz` را از بخش Releases گیت‌هاب دانلود کن تا در پوشهٔ
 Downloads باشد، بعد در PowerShell این‌ها را اجرا کن:
 
 ```powershell
-New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.4" | Out-Null
-tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.4.tgz" -C "$env:USERPROFILE\maxrouter-0.4"
-npm install --prefix "$env:USERPROFILE\maxrouter-0.4\package" --omit=dev --ignore-scripts --no-audit --no-fund
-magpie plugin add "$env:USERPROFILE\maxrouter-0.4\package"
+New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.5" | Out-Null
+tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.5.tgz" -C "$env:USERPROFILE\maxrouter-0.5"
+npm install --prefix "$env:USERPROFILE\maxrouter-0.5\package" --omit=dev --ignore-scripts --no-audit --no-fund
+magpie plugin add "$env:USERPROFILE\maxrouter-0.5\package"
 ```
 
 بعد Magpie را ببند و دوباره باز کن.
 
-### راه ب ـ کپی کردن مخزن (git clone) ـ رفتار 0.5، پیشنهاد اصلی
+### راه ب ـ کپی کردن مخزن (git clone)
 
 ```powershell
 git clone https://github.com/ali-shortcuts/maxrouter.git "$env:USERPROFILE\maxrouter"
@@ -89,7 +87,7 @@ magpie plugin add "$env:USERPROFILE\maxrouter"
 را باز کن (در Edge: ‏`edge://extensions`). گزینهٔ **Developer mode** را
 روشن کن، روی **Load unpacked** بزن و پوشهٔ `extension` را انتخاب کن:
 
-- راه الف: `%USERPROFILE%\maxrouter-0.4\package\extension`
+- راه الف: `%USERPROFILE%\maxrouter-0.5\package\extension`
 - راه ب: `%USERPROFILE%\maxrouter\extension`
 
 روی کارتی که اسمش **MaxRouter Existing Browser** است، مقدار **ID** باید
@@ -109,7 +107,7 @@ node "$env:USERPROFILE\maxrouter\scripts\setup-existing-browser.mjs" --browser c
 ```
 
 در راه الف، مسیر اسکریپت این است:
-`%USERPROFILE%\maxrouter-0.4\package\scripts\setup-existing-browser.mjs`
+`%USERPROFILE%\maxrouter-0.5\package\scripts\setup-existing-browser.mjs`
 
 ۳. روی فایل
 `%USERPROFILE%\.config\maxrouter\maxrouter-existing-browser.reg`
@@ -122,7 +120,7 @@ Chrome/Edge این ثبت تازه را فقط هنگام شروع مرورگر 
 مگر این‌که پوشه یا ID افزونه عوض شده باشد.
 
 ۵. برای اطمینان، در PowerShell این‌ها را اجرا کن (راه الف: مسیر
-`%USERPROFILE%\maxrouter-0.4\package\bin\maxrouter.mjs`):
+`%USERPROFILE%\maxrouter-0.5\package\bin\maxrouter.mjs`):
 
 ```powershell
 node "$env:USERPROFILE\maxrouter\bin\maxrouter.mjs" existing-browser ping

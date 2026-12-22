@@ -4,8 +4,42 @@ All notable changes to this project are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5] - 2026-12-22
 
+- Cookie import size truth (synthetic-Chrome proof, every paste
+  shape x all eight sites): a cookie whose name+value exceeds
+  Chromium's 4096-byte storage limit now refuses at paste
+  validation (`cookie-too-large`, failing row named, counted as
+  `droppedTooLarge` in bulk) before any browser mutation.
+  Previously it passed validation, cleared the profile's existing
+  own-site session, then failed inside Chromium and misreported
+  `COOKIE_IMPORT_RESTART_REQUIRED`. The helper page now names
+  every parser rule (several row rules were silently omitted).
+- Cookie paste follow-ups: a long lowercase/hex Infinall
+  `refresh_token` value pasted bare imports (short word-shaped tokens
+  and pure-digit tokens still refuse), JSON object-map export-metadata
+  keys (`version` and friends) refuse precisely instead of importing
+  as cookies, a two-column tab-separated copy drops and counts an
+  empty-value row instead of voiding the paste, and curl
+  `--header=Cookie:` / `-H 'Cookie: ...'` fragments (and the
+  `--header=` token inside a whole curl command) import. Own-site
+  scope and fail-closed rules are unchanged; no cookie value is
+  logged or shown.
+- Persian quick-start for the owner, eight-site truth sweep across
+  the docs, and plain Persian/English Windows setup/doctor guidance
+  for the existing-browser bridge.
+- One-command bug bundle (`bugs bundle`) with canonical monitor
+  naming, so a failure report can be sent back whole.
+- Security: bound the confirmation helper's body upload and
+  connections.
+- CI hardening: node 24 unit leg, full-tree (incl. dev) dependency
+  audit, shard heartbeat/timeouts, SHA-pinned actions, and the
+  wave2 checkpoint-timeout / Duck.ai 418 profile-race root-cause
+  fixes. The release CI gate now requires all 24 checks on the
+  exact tagged commit.
+- Version-consistency test pinning manifests, README and changelog
+  to the two-number display version, and the restored `[0.3]`
+  changelog section.
 - Release tarball trimmed: internal working docs (completion plan,
   seven-site audit, readiness, acceptance matrix, public-UI review,
   OSS harness research, hardening patterns, testing notes, Arena
@@ -19,16 +53,9 @@ All notable changes to this project are documented here, following
   `lastDiscoveryError`, and is no longer erased by another account's
   successful discovery. The same account's later failure still
   invalidates its own cache, and the legacy site-level read still
-  names the latest recorded failure.- CLI errors keep their precise guidance: `existing-browser ping`- Cookie paste follow-ups: a long lowercase/hex Infinall
-  `refresh_token` value pasted bare imports (short word-shaped tokens
-  still refuse), JSON object-map export-metadata keys (`version` and
-  friends) refuse precisely instead of importing as cookies, a
-  two-column tab-separated copy drops and counts an empty-value row
-  instead of voiding the paste, and curl `--header=Cookie:` /
-  `-H 'Cookie: ...'` fragments import. Own-site scope and
-  fail-closed rules are unchanged; no cookie value is logged or shown.
-
-- CLI errors keep their precise guidance: `existing-browser ping`  before setup now prints the setup step instead of a generic line,
+  names the latest recorded failure.
+- CLI errors keep their precise guidance: `existing-browser ping`
+  before setup now prints the setup step instead of a generic line,
   and setup/connect/inspect/forget/bugs/doctor failures surface the
   fixed local next step for their error code (browser.json, extension
   ID, browser choice, site ID, account binding). Raw browser/site
@@ -40,9 +67,6 @@ All notable changes to this project are documented here, following
   capacity. Exact completed caches remain readable; the saturated pool
   requires a host/plugin restart. Add regression tests and a sanitized
   saturation diagnostic.
-
-## [0.5] - 2026-12-22
-
 - Existing-browser is now the normal/default Connect path for all
   eight sites (owner rule 2026-12-22): Connect opens or focuses the
   site as a tab in the already-open Chrome/Edge, the owner signs in

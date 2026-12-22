@@ -123,3 +123,34 @@ describe("cookie follow-ups: neighbouring shapes unchanged", () => {
     expect(rows.map((r) => r.name)).toEqual(["session"])
   })
 })
+
+describe("cookie follow-ups: remaining 6020c86 cases on main", () => {
+  test("whole curl --header= / attached -H import, other headers ignored", () => {
+    for (const paste of [
+      "curl 'https://arena.ai/' --header='Cookie: session=synthetic' --header='Accept: text/html'",
+      "curl 'https://arena.ai/' --header=Cookie:\\ session=synthetic",
+      "curl 'https://arena.ai/' -H'Cookie: session=synthetic'"
+    ]) {
+      const rows = parseSiteCookies(paste, siteById("arena"))
+      expect(rows.map((r) => r.name)).toEqual(["session"])
+    }
+    expect(ruleOf(() => parseSiteCookies(
+      "curl 'https://arena.ai/' --header='Accept: text/html'",
+      siteById("arena")))).toBe("curl-no-cookie")
+  })
+  test("trailing empty DevTools fields do not void the row", () => {
+    const rows = parseSiteCookies(
+      "session\tsynthetic\t\t\nother\tsynthetic2\tarena.ai\t/\tSession\t\t",
+      siteById("arena"))
+    expect(rows.map((r) => r.name)).toEqual(["session", "other"])
+    expect(ruleOf(() => parseSiteCookies("empty\t\t", siteById("arena"))))
+      .toBe("bad-value")
+  })
+  test("BOM before a tab-separated copy still parses", () => {
+    const rows = parseSiteCookies("\uFEFFsession\tsynthetic",
+      siteById("arena"))
+    expect(rows.map((r) => r.name)).toEqual(["session"])
+    expect(ruleOf(() => parseSiteCookies("\uFEFFempty\t", siteById("arena"))))
+      .toBe("bad-value")
+  })
+})

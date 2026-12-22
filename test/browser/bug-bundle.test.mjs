@@ -202,4 +202,4 @@ test("CLI: bugs bundle writes the file and prints the next step", async () => {
     // The canonical monitor files keep their established names.
     expect(bugMonitorPaths({ root }).events.endsWith("maxrouter-bugs.jsonl")).toBe(true)
   })
-})
+}, 30000) // spawns three CLI subprocesses; slow disks exceed the 5s default
