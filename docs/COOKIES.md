@@ -1,9 +1,20 @@
 # Cookie entry — per-site map
 
-Where: in the host, choose the site, then **Paste own site cookies**
+Where: cookie paste belongs to the isolated profile only. The default
+Connect path is the existing-browser tab, where there is no cookie
+paste entry at all — the signed-in tab session is used in place and no
+cookie is read. To reach **Paste own site cookies** for a site, first
+opt that site into the isolated profile: set `"existingBrowser": false`
+for it in `browser.json` (Windows:
+`%USERPROFILE%\.config\maxrouter\browser.json`), for example
+`{"sites":{"duckai":{"existingBrowser":false}}}`, then restart the host
+(Magpie/OpenCode) and choose the site, then **Paste own site cookies**
 (masked prompt; if the host passes nothing, the empty nonce-protected
-local helper field). In existing-browser mode there is no cookie paste:
-the signed-in tab session is used in place and no cookie is read.
+local helper field). An account-slot entry is already an isolated
+profile and shows the same paste entry without that setting. This also
+applies to the fail-closed sites: their cookie observation step 1 is
+reachable only through that isolated opt-in, never in the default tab
+mode.
 
 Rule for every site: export **all cookies for the site's own domain**
 (JSON array, `{cookies:[...]}`, Netscape cookies.txt, a `Cookie:` /
