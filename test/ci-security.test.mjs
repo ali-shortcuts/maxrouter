@@ -1,7 +1,12 @@
 import { test, expect } from "bun:test"
 import { readFileSync, readdirSync } from "node:fs"
 
-const workflow = readFileSync(new URL("../.github/workflows/dependency-review.yml", import.meta.url), "utf8")
+// Windows checkouts may use CRLF; normalize so multi-line
+// expectations match on every platform.
+const readText = (path) =>
+  readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n/g, "\n")
+
+const workflow = readText("../.github/workflows/dependency-review.yml")
 
 test("dependency security audit does not depend on optional GitHub Dependency Graph", () => {
   expect(workflow).toContain("npm ci --ignore-scripts --no-audit --no-fund")
@@ -15,7 +20,7 @@ test("dependency security audit does not depend on optional GitHub Dependency Gr
 })
 
 test("CI does not trigger on release-tag pushes", () => {
-  const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8")
+  const ci = readText("../.github/workflows/ci.yml")
   const trigger = ci.slice(ci.indexOf("\non:"), ci.indexOf("\npermissions:"))
   // Tag pushes would create skipped duplicates of every required
   // check on the tagged commit and break the release gate.
@@ -25,7 +30,7 @@ test("CI does not trigger on release-tag pushes", () => {
 })
 
 test("CI browser shards run every browser node test file", () => {
-  const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8")
+  const ci = readText("../.github/workflows/ci.yml")
   const files = readdirSync(new URL("./browser/", import.meta.url))
     .filter((name) => name.endsWith(".node.mjs")).sort()
   expect(files.length).toBeGreaterThan(0)
@@ -34,7 +39,7 @@ test("CI browser shards run every browser node test file", () => {
 })
 
 test("CI browser matrix shards are distinct and complete", () => {
-  const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8")
+  const ci = readText("../.github/workflows/ci.yml")
   const labels = [...ci.matchAll(/label: ((?:ui|files)-\d+\/8)/g)]
     .map((m) => m[1])
   expect(labels.sort()).toEqual([
@@ -54,8 +59,7 @@ test("CI browser matrix shards are distinct and complete", () => {
 })
 
 test("release workflow gates on exact-commit CI green", () => {
-  const release = readFileSync(
-    new URL("../.github/workflows/release.yml", import.meta.url), "utf8")
+  const release = readText("../.github/workflows/release.yml")
   const gate = release.slice(
     release.indexOf("- name: exact commit CI is green"),
     release.indexOf("- uses: actions/setup-node"))
@@ -63,8 +67,7 @@ test("release workflow gates on exact-commit CI green", () => {
   expect(gate).toContain("GH_TOKEN")
   expect(gate).toContain("node scripts/release-ci-gate.mjs")
   expect(release).toContain("checks: read")
-  const gateScript = readFileSync(
-    new URL("../scripts/release-ci-gate.mjs", import.meta.url), "utf8")
+  const gateScript = readText("../scripts/release-ci-gate.mjs")
   for (const required of ["unit (ubuntu-latest, node 20)",
     "unit (windows-latest, node 22)",
     "dependency audit (runtime, high+ fails)",
