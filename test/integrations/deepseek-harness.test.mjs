@@ -521,7 +521,7 @@ test.skipIf(!adapterModule)("DSH fixture loop: read, approved edit, command, cor
   }
   expect(harness.calls.filter((c) => c.models)).toHaveLength(0)
   expect(await adapter.listModels("multiverse-gemma")).toEqual([
-    { provider: "multiverse-gemma", id: "ui2-11111111111111111111111111111111", name: "Gemma UI (tools untested, owner enabled)", inputModalities: ["text"] },
+    { provider: "multiverse-gemma", id: "ui2-11111111111111111111111111111111", name: "Gemma UI", inputModalities: ["text"] },
   ])
   expect((await adapter.resolveModel("multiverse-gemma", "ui2-11111111111111111111111111111111")).id).toBe("ui2-11111111111111111111111111111111")
   // Model drift: a removed model id no longer resolves.
@@ -915,7 +915,8 @@ test("DSH adapter wires the pure failure/unsupported descriptors and README docu
   expect(adapter).toContain("unsupportedControlsMessage(options)")
   const readme = read("integrations/deepseek-harness/README.md")
   for (const phrase of [
-    "ui2-", "legacyId", "(untested)", "(L4 tool proven)", "(tool test failed)",
+    "ui2-", "legacyId", "clean exact site label", "never a name suffix",
+    "model-test-claims.json", "both guest and signed-in",
     "MAXROUTER_BROWSER_STALL_PAUSED_RESUMABLE", "checkpoint id",
     "compaction summary presented as system/developer/user text",
     "spill locator", "passes that text through verbatim",
@@ -1184,4 +1185,39 @@ test("DSH acceptance script agrees with shipped overlay timeout and Arena candid
     .toBeNull()
   expect(modelGateError({ mappingReady: false, connectionConfigured: true }))
     .toBe("BROWSER_MAPPING_REQUIRED")
+})
+
+test.skipIf(!adapterModule)("DSH existing-browser DeepSeek default route is unscoped despite registry accounts", async () => {
+  const calls = []
+  const accountId = "11111111-2222-4333-8444-555555555555"
+  const harness = {
+    listSites: () => [{ id: "deepseek", mappingReady: true,
+      connectionConfigured: true, existingBrowser: true,
+      accounts: [{ accountId, enabled: true, active: true,
+        state: "connected" }] }],
+    models: async (request) => { calls.push(request); return {
+      site: "deepseek", models: [{
+        id: "ui2-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        name: "DeepSeek Chat (Search on)", tool_call: false }] } },
+    chat: async () => ({ text: "hi" }),
+    lastDiscoveryError: () => null,
+    dispose: async () => {},
+  }
+  const adapter = new adapterModule.MaxRouterBrowserAdapter(harness)
+  expect(await adapter.listModels("maxrouter-deepseek")).toEqual([{
+    provider: "maxrouter-deepseek",
+    id: "ui2-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    name: "DeepSeek Chat (Search on)", inputModalities: ["text"] }])
+  expect(calls).toEqual([{ site: "deepseek" }])
+  // Per-account route never substitutes the tab session: listing
+  // returns no selectable models (the listModels gate contract)
+  // and explicit resolution throws the precise coded gate, both
+  // with zero further discovery calls.
+  expect(await adapter.listModels(`maxrouter-deepseek--${accountId}`))
+    .toEqual([])
+  const gated = await adapter
+    .resolveModel(`maxrouter-deepseek--${accountId}`,
+      "ui2-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").catch((e) => e)
+  expect(gated.code).toBe("MAXROUTER_EXISTING_BROWSER_ACCOUNT_UNSUPPORTED")
+  expect(calls).toHaveLength(1)
 })

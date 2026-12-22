@@ -220,7 +220,7 @@ test.skipIf(!adapterModule)("DSH per-account route lists ui3, selects that accou
   const route = `maxrouter-arena--${ACCOUNT}`
   expect(await adapter.listModels(route)).toEqual([{
     provider: route, id: identity.id,
-    name: "Arena Fixture (L4 tool proven)", inputModalities: ["text"]
+    name: "Arena Fixture", inputModalities: ["text"]
   }])
   expect(harness.calls.at(-1).models).toEqual({ site: "arena", account: ACCOUNT })
   const chunks = await collect(adapter, {
@@ -265,7 +265,7 @@ function hostCtx(captured) {
   }
 }
 
-test("OpenCode setup registers slot-2 account entries beside the slot-1 eight", async () => {
+test("OpenCode setup registers slot-2 account entries beside enabled slot-1 legacy entries", async () => {
   const profile1 = "11111111-1111-4111-8111-111111111111"
   const profile2 = "22222222-2222-4222-8222-222222222222"
   const profile3 = "33333333-3333-4333-8333-333333333333"
@@ -288,8 +288,13 @@ test("OpenCode setup registers slot-2 account entries beside the slot-1 eight", 
     const cleanup = await plugin.setup(hostCtx(captured))
     try {
       const ids = captured.providers.map((entry) => entry.info.id)
-      for (const site of ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena"])
+      // Only duckai/arena hold an enabled slot 1 in this registry;
+      // the other sites' legacy entries register nothing once a
+      // registry exists without their slot 1.
+      for (const site of ["duckai", "arena"])
         expect(ids).toContain(site)
+      for (const site of ["g4f", "askai", "t3-chat", "gemma", "infinall", "deepseek-chat"])
+        expect(ids).not.toContain(site)
       expect(ids).toContain(`maxrouter-duckai--${duckWork.id}`)
       expect(ids).toContain(`maxrouter-arena--${arenaWork.id}`)
       expect(captured.providers.find(

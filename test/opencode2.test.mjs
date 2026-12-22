@@ -275,9 +275,16 @@ test("OpenCode 2.x local fetch wrapper forwards optional tool metadata to the te
   // The request body is synthetic; this verifies wrapper routing, not the
   // payload emitted by a running OpenCode Agent.
   const original = BrowserRuntime.prototype.chatTurn
+  const originalModels = BrowserRuntime.prototype.models
   const profile = newProfileId()
   const calls = [], sdk = []
   let connected = false
+  // The provider fetch gate admits tool schemas only on L4 proof or a
+  // live owner opt-in: the catalogue double carries strict L4 flags
+  // for the legacy id this request presents.
+  BrowserRuntime.prototype.models = async () => new Map([[ui2("a"),
+    duckEntry("a", { value: "model-a",
+      tested: flagsAt(4), modelTestFlags: flagsAt(4) })]])
   const toolCall = {
     id: "call_host_fixture",
     type: "function",
@@ -307,7 +314,7 @@ test("OpenCode 2.x local fetch wrapper forwards optional tool metadata to the te
     await duck.hook({ options })
     expect(options.maxRetries).toBe(0)
     const body = {
-      model: "ui-model", messages: [{ role: "user", content: "hi" }],
+      model: ui2("a"), messages: [{ role: "user", content: "hi" }],
       tools: [{ type: "function", function: { name: "context7", parameters: { type: "object" } } }],
       tool_choice: "auto"
     }
@@ -333,6 +340,7 @@ test("OpenCode 2.x local fetch wrapper forwards optional tool metadata to the te
     expect(calls[0].request.tools[0].function.name).toBe("context7")
   } finally {
     BrowserRuntime.prototype.chatTurn = original
+    BrowserRuntime.prototype.models = originalModels
     await cleanup()
   }
 })

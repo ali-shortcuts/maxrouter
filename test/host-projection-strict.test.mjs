@@ -211,11 +211,16 @@ test("display names are the exact site label; hash stays in id only", () => {
     entryFor("raw", { name: `ui-${"a".repeat(32)}` }),
     entryFor("raw2", { name: `ui2-${"b".repeat(32)}` }),
     entryFor("noname", { name: "" }),
-    entryFor("trailing", { name: `Mistral Small 4 ui2-${"c".repeat(32)}` })
+    entryFor("trailing", { name: `Mistral Small 4 ui2-${"c".repeat(32)}` }),
+    // Any run of separators before the hash token strips the same
+    // (single-\s match + trim, no polynomial \s+ backtracking).
+    entryFor("trailing-spaces", { name: `Mistral Small 4${" ".repeat(2000)}ui2-${"d".repeat(32)}` }),
+    entryFor("trailing-tab", { name: `Mistral Small 4\tui3-${"e".repeat(32)}` })
   ]
   const records = projectModelRecords(listOf(...duck), "duckai")
   expect(records.map((r) => r.name)).toEqual([
-    "Claude Haiku 5.5", "GPT-6 Luna", "Gemma 4 31B", "Mistral Small 4"])
+    "Claude Haiku 5.5", "GPT-6 Luna", "Gemma 4 31B", "Mistral Small 4",
+    "Mistral Small 4", "Mistral Small 4"])
   for (const record of records) {
     expect(record.id).toMatch(/^ui2-[0-9a-f]{32}$/)
     expect(record.name).not.toContain("ui2-")

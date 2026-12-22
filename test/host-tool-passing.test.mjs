@@ -20,10 +20,14 @@ import {
 // follows validated unexpired L4+ flags, or a live owner tool opt-in
 // for the exact scoped identity (risk acceptance, labelled "tools
 // untested (owner enabled)", never a tier claim; a recorded marker
-// failure outranks it). No other switch flips it. OpenCode forwarding
-// below is capability-blind (the host gates its offer on the
-// advertised boolean); DSH has no such boolean, so its adapter gates
-// schemas on the same evidence before forwarding (hosts2 lane).
+// failure outranks it). No other switch flips it. The OpenCode 2.x
+// adapter forwarding below is capability-blind — it hands the host
+// body verbatim to the provider fetch, and the provider fetch gate
+// (Magpie's gateway drops toolcall, so advertisement alone cannot
+// gate) refuses tool-bearing turns for untested/marker-failed
+// identities before any schema or website turn is spent; DSH has no
+// capability boolean either, so its adapter gates schemas on the
+// same evidence before forwarding (hosts2 lane).
 
 const flagsAt = (level, extra = {}) => ({
   level, listed: level >= 0, selectable: level >= 1, answers: level >= 2,
@@ -180,7 +184,7 @@ const hostEvent = (kind, body) => ({
   })
 })
 
-test("OpenCode forwarding is capability-blind: untested and L4 models get host tools+system verbatim", async () => {
+test("OpenCode adapter forwarding is capability-blind to the provider fetch (which gates): untested and L4 bodies verbatim", async () => {
   for (const [label, extra, advertised] of [
     ["untested", {}, false],
     ["L4", { tool_call: true, tested: flagsAt(4) }, true]
@@ -299,21 +303,22 @@ test("DSH tool schemas align with the runtime contract (omitted type, duplicates
   // Malformed schemas fail closed in the adapter, before any harness
   // or browser work: non-object parameters, a non-object type,
   // duplicate names (ambiguous call target), a non-string description
-  // and more tools than the bridge bound (MAX_TOOL_COUNT = 64).
+  // and more tools than the bridge bound (MAX_TOOL_COUNT = 128, the
+  // shared bound every host face mirrors).
   const bad = [
     [{ name: "read", description: "", parameters: [] }],
     [{ name: "read", description: "", parameters: null }],
     [{ name: "read", description: "", parameters: { type: "string" } }],
     [{ name: "read", description: 42, parameters: { type: "object" } }],
     [dshBase.tools[0], dshBase.tools[0]],
-    Array.from({ length: 65 }, (_, i) =>
+    Array.from({ length: 129 }, (_, i) =>
       ({ name: `tool_${i}`, description: "", parameters: { type: "object" } }))
   ]
   for (const tools of bad)
     expect(() => browserChatRequest({ ...dshBase, tools })).toThrow("BROWSER_TOOL_SCHEMA_INVALID")
-  const atBound = browserChatRequest({ ...dshBase, tools: Array.from({ length: 64 }, (_, i) =>
+  const atBound = browserChatRequest({ ...dshBase, tools: Array.from({ length: 128 }, (_, i) =>
     ({ name: `tool_${i}`, description: "", parameters: { type: "object" } })) })
-  expect(atBound.tools).toHaveLength(64)
+  expect(atBound.tools).toHaveLength(128)
 })
 
 test("DSH tool-result framing: exact content, correlation id and is_error reach the bridge", () => {

@@ -15,6 +15,7 @@ const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8"))
 describe("package: the declared surface exists", () => {
   test("every entry in files exists on disk", () => {
     for (const entry of pkg.files) {
+      if (entry.startsWith("!")) continue // negation, not a path
       expect({ entry, exists: existsSync(new URL(entry, root)) }).toEqual({ entry, exists: true })
     }
   })
@@ -26,7 +27,10 @@ describe("package: the declared surface exists", () => {
   })
 
   test("the docs a user needs are shipped", () => {
-    for (const doc of ["README.md", "SECURITY.md"]) {
+    // CHANGELOG.md is the README's changelog link target and
+    // CONTRIBUTING.md carries the release rules; both must ship or
+    // the tarball's own docs point at missing files.
+    for (const doc of ["README.md", "SECURITY.md", "CHANGELOG.md", "CONTRIBUTING.md"]) {
       expect({ doc, shipped: pkg.files.includes(doc) }).toEqual({ doc, shipped: true })
     }
   })
@@ -38,6 +42,32 @@ describe("package: the declared surface exists", () => {
 
   test("runtime dependencies are the browser driver and local MCP protocol SDK", () => {
     expect(Object.keys(pkg.dependencies || {}).sort()).toEqual(["@modelcontextprotocol/sdk", "playwright-core"])
+  })
+
+  test("credential-shaped files are negated out of the tarball", () => {
+    for (const negation of ["!**/.env", "!**/.env.*", "!**/*.pem",
+      "!**/*.key", "!**/*.p12", "!**/*.pfx", "!**/id_rsa*",
+      "!**/id_ed25519*", "!**/*credential*", "!**/*secret*",
+      "!**/*.token", "!**/.npmrc"])
+      expect(pkg.files).toContain(negation)
+    // Negations come after every inclusion, or npm would re-include.
+    const firstNegation = pkg.files.findIndex((f) => f.startsWith("!"))
+    expect(pkg.files.slice(firstNegation).every((f) => f.startsWith("!")))
+      .toBe(true)
+  })
+
+  test("runtime dependencies are exact pins matching the lockfile", () => {
+    const lock = JSON.parse(readFileSync(new URL("package-lock.json", root), "utf8"))
+    for (const [name, range] of Object.entries(pkg.dependencies)) {
+      expect(range).toMatch(/^\d+\.\d+\.\d+$/)
+      expect(lock.packages[`node_modules/${name}`].version).toBe(range)
+      expect(lock.packages[""].dependencies[name]).toBe(range)
+    }
+  })
+
+  test("prepack builds dist before packing", () => {
+    expect(pkg.scripts.prepack).toContain("npm run build")
+    expect(pkg.scripts.prepack).toContain("scripts/build-version.mjs")
   })
 })
 
@@ -105,6 +135,24 @@ describe("package: visible version is two-number, internal version stays", () =>
     for (const doc of ["docs/INSTALL-MAGPIE.md", "docs/INSTALL-OPENCODE.md"]) {
       expect(readFileSync(new URL(doc, root), "utf8")).not.toContain(pkg.version)
     }
+  })
+})
+
+describe("package: existing-browser install docs install deps before CLI verify", () => {
+  test("extracted-tarball steps run npm install before existing-browser ping", () => {
+    // An extracted release tarball has no node_modules; the CLI imports
+    // playwright-core, so the documented ping/open/state verify step
+    // crashes with ERR_MODULE_NOT_FOUND unless deps are installed first.
+    // (Native host + setup script are dep-free; only the CLI needs this.)
+    const doc = readFileSync(new URL("docs/EXISTING-BROWSER.md", root), "utf8")
+    const winInstall = 'npm install --prefix "$env:USERPROFILE\\maxrouter-0.4\\package" --omit=dev --ignore-scripts --no-audit --no-fund'
+    const ping = "existing-browser ping"
+    expect(doc).toContain(winInstall)
+    expect(doc.indexOf(winInstall)).toBeGreaterThan(-1)
+    expect(doc.indexOf(winInstall)).toBeLessThan(doc.indexOf(ping))
+    // macOS/Linux paragraph carries the same deps step for the package root.
+    expect(doc).toContain(
+      "npm install --omit=dev --ignore-scripts --no-audit --no-fund")
   })
 })
 
