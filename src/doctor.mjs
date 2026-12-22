@@ -10,6 +10,7 @@ import { buildInfo } from "./core/version.mjs"
 import { MODEL_TEST_TIERS, activeToolOptIn, toolOptInGuidance } from "./browser/model-tests.mjs"
 import { testedFlagsOf } from "./browser/provider.mjs"
 import { bugMonitorSummary, siteBugMonitorSummary } from "./browser/bug-monitor.mjs"
+import { EXISTING_BROWSER_CHAT_SITES } from "./browser/existing-browser.mjs"
 
 // Security warnings are checks with ok:true and warning:true: they
 // never fail the report by themselves, but they are always shown.
@@ -177,7 +178,13 @@ export function modelReadiness({
   // attempted and fail closed on structural validation. Only when
   // no map error is recorded; a custom incomplete map stays missing.
   const candidate = Boolean(mapping?.candidateDriver) && !mapError && !chatReady
+  // Existing-browser mode on an unwired site (G4F/T3/AskAI/Infinall)
+  // is a missing map on that surface, not invalid options/selectors:
+  // the config is well-formed, the wiring does not exist there.
+  const existingUnsupported =
+    mapError === "EXISTING_BROWSER_SITE_UNSUPPORTED"
   const mapState = !mapping ? "unknown"
+    : existingUnsupported ? "missing"
     : mapError && mapError !== "BROWSER_MAPPING_REQUIRED" ? "invalid"
     : candidate ? "candidate"
     : !chatReady ? "missing" : !pickerReady ? "picker-missing" : "ready"
@@ -218,13 +225,22 @@ export function modelReadiness({
     toolCall = { advertised: false, reason: "map-missing",
       detail: mapState === "unknown"
         ? "site map state is unknown here, so no model or tool_call is advertised"
-        : `no reviewed chat map for ${siteId} (missing: ${missing.join(", ") || "chat selectors"}); chat and model discovery fail closed` }
-    nextAction = { id: "complete-reviewed-map",
-      summary: `Complete a reviewed selector map for ${siteId}; no model test can run before that`,
-      command: `maxrouter inspect ${siteId}`,
-      steps: [`Run: maxrouter inspect ${siteId} (signed-in/guest page observed manually; never bypass a challenge)`,
-        "Review the observed composer/send/assistant/picker controls and add only evidenced selectors to browser.json (docs/BROWSER-MAPPING.md)",
-        "Run: maxrouter doctor --json and confirm this site's map state is ready"] }
+        : existingUnsupported
+          ? `existing-browser mode is not wired for ${siteId} (no reviewed chat map on that surface); chat and model discovery fail closed there`
+          : `no reviewed chat map for ${siteId} (missing: ${missing.join(", ") || "chat selectors"}); chat and model discovery fail closed` }
+    nextAction = existingUnsupported
+      ? { id: "remove-existing-browser-or-complete-map",
+          summary: `Remove existingBrowser for ${siteId} in browser.json to use the isolated browser, or complete a reviewed selector map first; existing-browser discovery/chat fail closed until that wiring exists`,
+          command: "maxrouter doctor --json",
+          steps: [`Remove the existingBrowser option for ${siteId} in browser.json (or keep it and accept fail-closed on that surface)`,
+            "Run: maxrouter doctor --json",
+            `Only continue when ${siteId}'s map state is ready`] }
+      : { id: "complete-reviewed-map",
+          summary: `Complete a reviewed selector map for ${siteId}; no model test can run before that`,
+          command: `maxrouter inspect ${siteId}`,
+          steps: [`Run: maxrouter inspect ${siteId} (signed-in/guest page observed manually; never bypass a challenge)`,
+            "Review the observed composer/send/assistant/picker controls and add only evidenced selectors to browser.json (docs/BROWSER-MAPPING.md)",
+            "Run: maxrouter doctor --json and confirm this site's map state is ready"] }
   } else if (mapState === "picker-missing") {
     toolCall = { advertised: false, reason: "picker-missing",
       detail: "chat map is present but no reviewed model picker is configured, so no selectable model can be discovered or advertised" }
@@ -707,7 +723,8 @@ export async function runDoctor({
       executablePermissionSiteIds.push(site.id)
     // Unconfigured = valid options with no browser choice at all;
     // an invalid channel/executablePath already fails by name above.
-    if (optionsValid && !hasExecutable && !options.channel)
+    const existingBrowser = optionsValid && options.existingBrowser === true
+    if (optionsValid && !existingBrowser && !hasExecutable && !options.channel)
       unconfiguredSiteIds.push(site.id)
     // Explicit channel (no executablePath overriding it): presence of
     // exactly that browser is checked; it is never substituted.
@@ -716,6 +733,25 @@ export async function runDoctor({
     if (optionsValid && !hasExecutable && options.channel === "msedge")
       msedgeSiteIds.push(site.id)
     if (!optionsValid) mapping = unusableMapping(site, optionsError)
+    else if (existingBrowser) {
+      // Existing-browser mode needs no isolated selector map, channel
+      // or executable: the reviewed extension driver is the map for
+      // the four chat sites, and the other four fail closed.
+      const report = mappingReport(site, selectorMap(site, options.selectors))
+      mapping = EXISTING_BROWSER_CHAT_SITES.includes(site.id)
+        ? { ...report, chatReady: true, pickerReady: true, missing: [],
+            error: null, existingBrowser: true,
+            authModes: ["existing-browser"] }
+        : { ...report, chatReady: false, pickerReady: false,
+            missing: ["EXISTING_BROWSER_SITE_UNSUPPORTED"],
+            error: "EXISTING_BROWSER_SITE_UNSUPPORTED",
+            existingBrowser: true, authModes: ["existing-browser"] }
+      checks.push({ id: `${site.id}-existing-browser`, ok: true,
+        warning: true,
+        detail: EXISTING_BROWSER_CHAT_SITES.includes(site.id)
+          ? `${site.id} uses existing-browser mode: a tab in your already-open Chrome/Edge via the MaxRouter extension, no isolated profile and no cookie paste. Run maxrouter existing-browser setup once, keep the browser open, and verify with maxrouter existing-browser ping. Live proof in your signed-in browser is still required; doctor cannot prove it offline.`
+          : `${site.id} has existingBrowser set but existing-browser chat is wired only for Duck.ai, Gemma AI, Arena and DeepSeek Chat; this site fails closed. Remove existingBrowser for ${site.id} to use the isolated browser.` })
+    }
     else try {
       const report = mappingReport(site, selectorMap(site, options.selectors))
       // mapping.error is always present (null when chat-ready) so
@@ -764,7 +800,7 @@ export async function runDoctor({
     if (site.id === "deepseek" && mappingReady) checks.push({
       id: "deepseek-login-gated", ok: true, warning: true,
       detail: "deepseek: structural driver ready (DeepThink/Search toggle modes; no model selector), but login-gated with no guest chat and plugin live proof pending owner manual sign-in in the isolated profile. Terms bar robot/automatic capture-copying and account sharing, free chat has an unpublished daily quota (never unlimited), data is stored/processed in China: explicit opt-in at owner account risk. Signed-out listing fails closed with zero modes." })
-    sites.push({ id: site.id, url: site.url, bugMonitor, browser, readiness: accountReadiness({ site: site.id, account: { label: "Account 1", index: 1, enabled: true, state: "unknown" }, mapping, toolOptIns: optionsValid ? options.toolOptIns ?? [] : [] }), authModes: [...mapping.authModes], manualGoogleStatus: mapping.manualGoogleStatus, manualGoogleEvidence: mapping.manualGoogleEvidence, guestEligible: mapping.guestEligible, maxConversations: optionsValid ? options.maxConversations ?? 8 : 8, conversationIdleMs: optionsValid ? options.conversationIdleMs ?? 1200000 : 1200000, optionsValid, mappingReady, mapping, executableFound, channel: optionsValid ? options.channel ?? null : null, liveChatVerified: false })
+    sites.push({ id: site.id, url: site.url, bugMonitor, browser, existingBrowser, readiness: accountReadiness({ site: site.id, account: { label: "Account 1", index: 1, enabled: true, state: "unknown" }, mapping, toolOptIns: optionsValid && !existingBrowser ? options.toolOptIns ?? [] : [] }), authModes: [...mapping.authModes], manualGoogleStatus: mapping.manualGoogleStatus, manualGoogleEvidence: mapping.manualGoogleEvidence, guestEligible: mapping.guestEligible, maxConversations: optionsValid ? options.maxConversations ?? 8 : 8, conversationIdleMs: optionsValid ? options.conversationIdleMs ?? 1200000 : 1200000, optionsValid, mappingReady, mapping, executableFound, channel: optionsValid ? options.channel ?? null : null, liveChatVerified: false })
     // Every failure is named in detail; no priority order may hide
     // a mapping failure behind an executable/picker failure.
     // pickerReady blocks ok separately from mappingReady: without
@@ -781,6 +817,8 @@ export async function runDoctor({
         : `${optionsError}: Invalid site options; check browser.json locally. No raw option value is shown.`)
     else if (mapping.error === "BROWSER_MAPPING_REQUIRED")
       failures.push(`BROWSER_MAPPING_REQUIRED: configure ${mapping.missing.join(", ")}; follow docs/BROWSER-MAPPING.md`)
+    else if (mapping.error === "EXISTING_BROWSER_SITE_UNSUPPORTED")
+      failures.push(`EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser mode is not wired for ${site.id} (no reviewed chat map on that surface), so discovery/chat fail closed there; remove existingBrowser for ${site.id} in browser.json to use the isolated browser, or complete a reviewed selector map first (docs/BROWSER-MAPPING.md).`)
     else if (mapping.error)
       failures.push(`${mapping.error}: custom selectors are invalid; fix browser.json locally. Site defaults are not substituted.`)
     if (optionsValid && !mapping.pickerReady
@@ -820,7 +858,7 @@ export async function runDoctor({
 export function formatReport(report) {
   const bug = report.bugMonitor
   const bugLine = bug ? [bug.paths
-    ? `${bug.totals?.failures || bug.integrity?.droppedLines || bug.integrity?.oversized ? "WARN" : "OK"} bug-monitor: ${bug.paths.events} events=${bug.totals?.events ?? 0} failures=${bug.totals?.failures ?? 0}${bug.integrity?.droppedLines ? ` droppedLines=${bug.integrity.droppedLines}` : ""}${bug.integrity?.oversized ? " oversized=true" : ""} summary=${bug.paths.summary} export: maxrouter bugs export`
+    ? `${bug.totals?.failures || bug.integrity?.droppedLines || bug.integrity?.oversized || bug.integrity?.startedWithoutTerminal || bug.integrity?.duplicateGlobalSeq || bug.integrity?.missingGlobalSeq || bug.integrity?.outOfOrderGlobalSeq ? "WARN" : "OK"} bug-monitor: ${bug.paths.events} events=${bug.totals?.events ?? 0} failures=${bug.totals?.failures ?? 0}${bug.integrity?.droppedLines ? ` droppedLines=${bug.integrity.droppedLines}` : ""}${bug.integrity?.oversized ? " oversized=true" : ""}${bug.integrity?.startedWithoutTerminal ? ` startedWithoutTerminal=${bug.integrity.startedWithoutTerminal}` : ""}${bug.integrity?.duplicateGlobalSeq ? ` duplicateGlobalSeq=${bug.integrity.duplicateGlobalSeq}` : ""}${bug.integrity?.missingGlobalSeq ? ` missingGlobalSeq=${bug.integrity.missingGlobalSeq}` : ""}${bug.integrity?.outOfOrderGlobalSeq ? ` outOfOrderGlobalSeq=${bug.integrity.outOfOrderGlobalSeq}` : ""} summary=${bug.paths.summary} export: maxrouter bugs export`
     : `WARN bug-monitor: ${bug.error || "BROWSER_BUG_MONITOR_UNSAFE"} (file was not read)`] : []
   const bugSiteLines = (report.sites ?? [])
     .filter((site) => site.bugMonitor?.lastCode)

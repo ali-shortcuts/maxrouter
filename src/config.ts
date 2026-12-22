@@ -64,8 +64,9 @@ export interface BrowserSiteOptions {
   /**
    * Owner tool opt-ins: offer host tools to an exact scoped model
    * identity (ui2-…, or ui3-… on an account-bound entry) that has no L4 tool-marker proof. Risk
-   * acceptance only — the model is labelled "tools untested (owner
-   * enabled)", no tier is claimed, and expiry/revoke turn it off.
+   * acceptance only — structured toolOptIn state labels it tools
+   * untested (owner enabled), no tier is claimed, and expiry/revoke
+   * turn it off. Display names stay the exact site label.
    * `acknowledged` must be exactly "enable tools (untested)".
    */
   /**
@@ -76,6 +77,15 @@ export interface BrowserSiteOptions {
    * reviewed selector map is still required.
    */
   catalogueScope?: { mode: "Chat"; modality: "Text" | "Code" };
+  /**
+   * Existing-browser mode: open/focus a site tab in the already-open
+   * Chrome/Edge through the reviewed extension bridge (Duck.ai,
+   * Gemma AI, Arena and DeepSeek Chat only; other sites and
+   * per-account entries fail closed). No cookie paste is used and
+   * no cookie/session is read or copied. Absent/false keeps the
+   * isolated browser profile.
+   */
+  existingBrowser?: boolean;
   toolOptIns?: Array<{
     modelId: string;
     acknowledged: "enable tools (untested)";

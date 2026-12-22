@@ -137,6 +137,13 @@ const plainObject = (value) => {
   return proto === Object.prototype || proto === null
 }
 const utf8Size = (value) => Buffer.byteLength(value, "utf8")
+// Length-bound without splitting a surrogate pair at the cut.
+const boundedText = (text, max) => {
+  if (text.length <= max) return text
+  const cut = text.slice(0, max)
+  const last = cut.charCodeAt(cut.length - 1)
+  return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut
+}
 const forbiddenKeys = new Set(["__proto__", "prototype", "constructor"])
 
 function hasLoneSurrogate(text) {
@@ -346,7 +353,7 @@ export function normalizeToolRequest(request) {
         // Long host descriptions truncate for the site prompt
         // instead of refusing the whole agent turn.
         description: typeof fn.description === "string"
-          ? fn.description.slice(0, MAX_DESCRIPTION_CHARS) : "",
+          ? boundedText(fn.description, MAX_DESCRIPTION_CHARS) : "",
         parameters
       }
     }
@@ -361,9 +368,15 @@ export function normalizeToolRequest(request) {
   let forcedName = null
   if (choice !== undefined && choice !== null && choice !== "auto" && choice !== "required") {
     // Both the chat-completions shape {type,function:{name}} and the
-    // responses shape {type,name} name the same forced tool.
+    // responses shape {type,name} name the same forced tool. When
+    // both spellings ride one choice they must agree exactly:
+    // neither takes precedence, so a disagreeing pair fails closed
+    // instead of silently forcing the function.name tool.
     const name = plainObject(choice) && choice.type === "function"
-      ? plainObject(choice.function) ? choice.function.name : choice.name
+      ? plainObject(choice.function)
+        ? choice.name !== undefined && choice.name !== choice.function.name
+          ? undefined : choice.function.name
+        : choice.name
       : undefined
     if (typeof name !== "string" || !seen.has(name))
       throw toolError("BROWSER_TOOL_SCHEMA_INVALID")
@@ -446,7 +459,7 @@ function exampleToolCall(tools, forcedName = null) {
 }
 
 export function toolCallInstructions(policy) {
-  if (!policy?.enabled || !policy.tools?.length) return ""
+  if (!validatedPolicyTools(policy)) return ""
   return [
     "",
     "",
@@ -497,15 +510,41 @@ function validatedPolicyTools(policy) {
     throw toolError("BROWSER_TOOL_SCHEMA_INVALID")
   const seen = new Set()
   for (const tool of policy.tools) {
-    if (!plainObject(tool) || tool.type !== "function" || !plainObject(tool.function)
-      || typeof tool.function.name !== "string"
-      || !/^[A-Za-z0-9_-]{1,64}$/.test(tool.function.name)
-      || seen.has(tool.function.name)
-      || !plainObject(tool.function.parameters)
+    const fn = plainObject(tool) ? tool.function : null
+    const parameters = plainObject(fn) ? fn.parameters : null
+    if (!plainObject(tool) || tool.type !== "function" || !plainObject(fn)
+      || typeof fn.name !== "string"
+      || !/^[A-Za-z0-9_-]{1,64}$/.test(fn.name)
+      || seen.has(fn.name)
+      || (fn.description !== undefined
+        && (typeof fn.description !== "string"
+          || fn.description.length > MAX_DESCRIPTION_CHARS
+          || hasLoneSurrogate(fn.description)))
+      || !plainObject(parameters)
+      || (parameters.type !== undefined && parameters.type !== "object")
+      || (parameters.properties !== undefined
+        && !plainObject(parameters.properties))
+      || (parameters.required !== undefined
+        && (!Array.isArray(parameters.required)
+          || parameters.required.some((name) => typeof name !== "string")))
       || !safeJsonValue(tool))
       throw toolError("BROWSER_TOOL_SCHEMA_INVALID")
-    seen.add(tool.function.name)
+    seen.add(fn.name)
   }
+  // The same total bound normalizeToolRequest enforces: a policy
+  // assembled around it must not hash/remind/instruct past 256k.
+  if (utf8Size(JSON.stringify(policy.tools)) > MAX_TOOL_SCHEMA_BYTES)
+    throw toolError("BROWSER_TOOL_SCHEMA_INVALID", null,
+      { boundDetail: `schema-bytes:total>${MAX_TOOL_SCHEMA_BYTES}` })
+  // Required/forced state is part of the policy contract too: a
+  // hand-assembled policy naming an unlisted forced tool (or a
+  // non-boolean required) must fail closed here instead of
+  // instructing the model to call a tool classify will always
+  // refuse, burning every repair turn on an impossible call.
+  if ((policy.required !== undefined && typeof policy.required !== "boolean")
+    || (policy.forcedName !== undefined && policy.forcedName !== null
+      && (typeof policy.forcedName !== "string" || !seen.has(policy.forcedName))))
+    throw toolError("BROWSER_TOOL_SCHEMA_INVALID")
   return policy.tools
 }
 
@@ -662,6 +701,18 @@ function argumentIssues(definition, args) {
     for (const name of Object.keys(args))
       if (!Object.hasOwn(properties, name))
         issues.push(`unexpected:${/^[A-Za-z0-9_-]{1,64}$/.test(name) ? name : "(unnamed)"}`)
+  // A required field additionalProperties:false also forbids
+  // (undeclared in properties, no patternProperties) makes the
+  // schema unsatisfiable: name the conflict in the repair instead
+  // of alternating missing/unexpected blame on the model. The
+  // schema itself stays accepted (a prose final can still complete
+  // the turn); no call for this tool can ever dispatch.
+  if (parameters.additionalProperties === false
+    && !plainObject(parameters.patternProperties)
+    && Array.isArray(parameters.required))
+    for (const name of new Set(parameters.required))
+      if (typeof name === "string" && !Object.hasOwn(properties, name))
+        issues.push(`schema-conflict:${/^[A-Za-z0-9_-]{1,64}$/.test(name) ? name : "(unnamed)"}`)
   // A repair template placeholder copied verbatim ("<path>") is not
   // a value: dispatching it would run the tool on a literal
   // placeholder. Only the exact own-field placeholder is refused;
@@ -1095,8 +1146,26 @@ function classifyEnvelope(value, policy, family) {
   const inner = trimEnvelopeBoundary(
     value.slice(family.open.length, -family.close.length))
   if (!inner) return repair("malformed-envelope", "BROWSER_TOOL_CALL_INVALID")
-  if (utf8Size(inner) > MAX_TOOL_ARGUMENT_BYTES)
-    return repair("too-large", "BROWSER_TOOL_CALL_TOO_LARGE")
+  if (utf8Size(inner) > MAX_TOOL_ARGUMENT_BYTES) {
+    // Keep the listed tool name when it is provable from a bounded
+    // parse, so the repair turn resends that one schema and a
+    // filled template instead of a generic shape. Only a listed
+    // name is ever carried; an unparseable/unknown oversize body
+    // stays nameless. The parse attempt is capped at twice the
+    // argument bound so a giant answer is never parsed whole.
+    let toolName = null
+    if (inner.length <= MAX_TOOL_ARGUMENT_BYTES * 2) {
+      try {
+        const parsed = JSON.parse(inner)
+        const candidate = plainObject(parsed) && typeof parsed.name === "string"
+          ? parsed.name.trim() : null
+        if (candidate && Array.isArray(policy.tools) && policy.tools.some(
+          (tool) => tool?.function?.name === candidate)) toolName = candidate
+      } catch { /* nameless too-large repair */ }
+    }
+    return repair("too-large", "BROWSER_TOOL_CALL_TOO_LARGE",
+      toolName ? { toolName } : {})
+  }
   let call
   try { call = JSON.parse(inner) } catch {
     const prefix = jsonPrefixScan(inner)
@@ -1144,8 +1213,24 @@ function classifyEnvelope(value, policy, family) {
   if (!plainObject(args) || !safeJsonValue(args))
     return repair("malformed-envelope", "BROWSER_TOOL_CALL_INVALID")
 
-  const definition = (policy.tools || []).find((tool) => tool.function.name === name)
-  if (!definition) return repair("unknown-tool", "BROWSER_TOOL_CALL_NOT_ALLOWED", { toolName: name })
+  // A hand-assembled policy that bypassed normalizeToolRequest
+  // must meet the same contract before any call can dispatch:
+  // a non-array tool list names no listed tool (unknown-tool,
+  // the established broken-policy reading), while a duplicate,
+  // schemaless or otherwise malformed matching definition — or
+  // an unlisted forced name — fails closed as a schema-invalid
+  // repair, never a TypeError crash and never a call dispatched
+  // against no schema.
+  const tools = Array.isArray(policy.tools) ? policy.tools : []
+  const definitions = tools.filter(
+    (tool) => tool?.function?.name === name)
+  if (!definitions.length)
+    return repair("unknown-tool", "BROWSER_TOOL_CALL_NOT_ALLOWED", { toolName: name })
+  try { validatedPolicyTools(policy) } catch {
+    return repair("malformed-envelope", "BROWSER_TOOL_SCHEMA_INVALID",
+      { toolName: name })
+  }
+  const definition = definitions[0]
   if (policy.forcedName && name !== policy.forcedName)
     return repair("forced-tool-mismatch", "BROWSER_TOOL_CALL_NOT_ALLOWED", { toolName: name })
   const issues = argumentIssues(definition, args)
@@ -1154,7 +1239,7 @@ function classifyEnvelope(value, policy, family) {
 
   const argsText = JSON.stringify(args)
   if (utf8Size(argsText) > MAX_TOOL_ARGUMENT_BYTES)
-    return repair("too-large", "BROWSER_TOOL_CALL_TOO_LARGE")
+    return repair("too-large", "BROWSER_TOOL_CALL_TOO_LARGE", { toolName: name })
   return {
     kind: "tool-call",
     toolCall: {
@@ -1276,7 +1361,7 @@ function repairTemplate(classified, policy) {
   const wanted = policy?.forcedName
     || (typeof classified?.toolName === "string" ? classified.toolName : null)
   const tool = wanted && Array.isArray(policy?.tools)
-    ? policy.tools.find((candidate) => candidate.function.name === wanted)
+    ? policy.tools.find((candidate) => candidate?.function?.name === wanted)
     : null
   if (!tool) return '{"name":"EXACT_TOOL_NAME","arguments":{}}'
   const args = Object.create(null)
@@ -1311,15 +1396,26 @@ export function toolCallRepairPrompt(classified, policy, attempt = 1, options = 
     REPAIR_HINTS[classified.reason] || REPAIR_HINTS["malformed-envelope"]
   ]
   if (classified.reason === "arguments-invalid" && classified.issues?.length) {
+    // Only bounded, control-free field spellings are interpolated
+    // into the repair prompt sent to the site; a crafted issue or
+    // tool name carrying newlines/instructions is never echoed.
+    const safeField = (field) => typeof field === "string"
+      && field.length >= 1 && field.length <= 128
+      && !/[\u0000-\u001f\u007f]/.test(field)
+      ? field.replace(/\\/g, "\\\\").replace(/"/g, '\\"')
+      : "(unnamed)"
     const describe = (issue) => {
-      const [kind, field] = issue.split(/:(.*)/s)
+      const [kind, rawField] = String(issue).split(/:(.*)/s)
+      const field = safeField(rawField)
+      if (kind === "schema-conflict")
+        return `field "${field}" is required by the schema but also forbidden by it (schema conflict in the tool definition)`
       if (kind === "placeholder")
         return `field "${field}" still contains the placeholder "<${field}>" instead of a real value`
       if (kind === "missing") return `missing required field "${field}"`
       if (kind === "unexpected") return `unexpected field "${field}" (not in the schema)`
       return `field "${field}" has the wrong type`
     }
-    lines.push(`Fix the arguments for ${classified.toolName || "the tool"}: ${classified.issues.map(describe).join("; ")}. Fix only those fields. Do not invent values.`)
+    lines.push(`Fix the arguments for ${/^[A-Za-z0-9_-]{1,64}$/.test(classified.toolName ?? "") ? classified.toolName : "the tool"}: ${classified.issues.map(describe).join("; ")}. Fix only those fields. Do not invent values.`)
     // A field-name typo (unexpected "contnet", missing "content")
     // gets an exact-spelling suggestion; only strict identifiers
     // from the issues are interpolated.
@@ -1336,7 +1432,8 @@ export function toolCallRepairPrompt(classified, policy, attempt = 1, options = 
     && policy?.tools?.length) {
     // Suggest the closest listed tool for a name typo; only the
     // listed (trusted) spelling is interpolated, never the model's.
-    const closest = policy.tools.map((tool) => tool.function.name)
+    const closest = policy.tools.map((tool) => tool?.function?.name)
+      .filter((name) => typeof name === "string")
       .filter((name) => editDistance(classified.toolName, name) <= 2)
       .sort((a, b) => editDistance(classified.toolName, a)
         - editDistance(classified.toolName, b))[0]
@@ -1352,14 +1449,19 @@ export function toolCallRepairPrompt(classified, policy, attempt = 1, options = 
     lines.push(`Repair attempt ${attempt} of ${MAX_TOOL_CALL_REPAIRS}.`)
     return lines.join("\n")
   }
-  if (policy?.forcedName) lines.push(`The required tool for this turn is: ${policy.forcedName}.`)
-  if (policy?.tools?.length)
-    lines.push(`Available tools: ${policy.tools.map((tool) => {
-      const required = requiredFieldNames(tool)
-      return required.length
-        ? `${tool.function.name} (required: ${required.map(formatRequiredField).join(", ")})`
-        : tool.function.name
-    }).join("; ")}`)
+  if (/^[A-Za-z0-9_-]{1,64}$/.test(policy?.forcedName ?? "")
+    && Array.isArray(policy?.tools)
+    && policy.tools.some((tool) => tool?.function?.name === policy.forcedName))
+    lines.push(`The required tool for this turn is: ${policy.forcedName}.`)
+  if (Array.isArray(policy?.tools) && policy.tools.length)
+    lines.push(`Available tools: ${policy.tools
+      .filter((tool) => /^[A-Za-z0-9_-]{1,64}$/.test(tool?.function?.name ?? ""))
+      .map((tool) => {
+        const required = requiredFieldNames(tool)
+        return required.length
+          ? `${tool.function.name} (required: ${required.map(formatRequiredField).join(", ")})`
+          : tool.function.name
+      }).join("; ")}`)
   if (options?.includeToolSchema === true) {
     const schemaBlock = toolSchemaRepairInstructions(policy, classified)
     if (schemaBlock) lines.push(schemaBlock)
@@ -1425,7 +1527,11 @@ function validateToolResultMessage(messages, expectedCallId, expectedName) {
   return {
     content,
     name,
-    failed: message.is_error === true || message.status === "error",
+    // isError is the spelling the guard loop detector already
+    // accepts (observeGuardToolResult); the delivery prompt must
+    // agree, or an error result is framed as a success.
+    failed: message.is_error === true || message.isError === true
+      || message.status === "error",
     messageSpill: message.spill
   }
 }

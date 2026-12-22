@@ -230,7 +230,7 @@ async function arenaFixture(check, { status = 403, challenge = true } = {}) {
       isClosed: () => false,
       locator: () => ({ filter: () => ({ count: async () => 0 }) })
     }
-    return { pages: () => [page], newPage: async () => ({ goto: async () => ({ status: () => 200 }), bringToFront: async () => {}, close: async () => {}, once: () => {}, off: () => {} }), addCookies: async () => {}, close: async () => { seen.closed++ }, once: () => {}, off: () => {} }
+    return { pages: () => [page], newPage: async () => ({ goto: async () => ({ status: () => 200 }), bringToFront: async () => {}, close: async () => {}, once: () => {}, off: () => {} }), clearCookies: async () => {}, addCookies: async () => {}, close: async () => { seen.closed++ }, once: () => {}, off: () => {} }
   }
   try { await check(runtime, seen, root) }
   finally {
@@ -305,8 +305,10 @@ test("Arena empty cookie paste: rejected before launch, precise stage recorded, 
     await expect(runtime.authorize("cookie-paste", "")).rejects.toThrow("COOKIE_IMPORT_INVALID")
     expect(seen.opened).toBe(0)
     const doc = await readDoc(root)
-    expect(doc.events.findLast((e) => e.step === "cookie-paste")).toMatchObject({
-      step: "cookie-paste", outcome: "fail-closed",
+    // Inline validation failure is the cookie-validate particle
+    // (authPath still names the cookie-paste method).
+    expect(doc.events.findLast((e) => e.step === "cookie-validate")).toMatchObject({
+      step: "cookie-validate", outcome: "fail-closed",
       code: "COOKIE_IMPORT_INVALID", errorClass: "cookie-import",
       detailRule: "empty-paste", windowState: "not-opened"
     })
