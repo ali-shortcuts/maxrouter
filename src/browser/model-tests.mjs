@@ -439,7 +439,84 @@ export function modelTestCapabilityFlags(claimInput, { now = Date.now() } = {}) 
     listed: level >= 0, selectable: level >= 1, answers: level >= 2,
     continues: level >= 3, toolMarker: level >= 4, codingLoop: level >= 5,
     toolCallClaim: level >= 4, codingAgentClaim: level >= 5,
-    repairAssisted: summary.repairAssisted, expiresAt: summary.expiresAt
+    repairAssisted: summary.repairAssisted, expiresAt: summary.expiresAt,
+    // Recorded marker failure: the latest L4 attempt failed and no
+    // L4 pass has replaced it. This is the `failed: true` every host
+    // face already honors (it outranks an owner opt-in); without it
+    // a failed marker read as merely untested and an opt-in could
+    // silently re-enable tools the test just disproved.
+    ...(markerFailedOf(claimInput, { now }) ? { failed: true } : {})
+  }
+}
+
+/** True when the latest recorded L4 attempt failed below L4. */
+export function markerFailedOf(claimInput, { now = Date.now() } = {}) {
+  let claim
+  try { claim = validateClaim(claimInput, now) } catch { return false }
+  if (effectiveLevel(claim, now) >= 4) return false
+  const attempts = claim.history.filter((entry) => entry.level === 4)
+  return attempts.at(-1)?.status === "fail"
+}
+
+/**
+ * Capability flags for an auth-blind host face (Magpie/OpenCode
+ * provider, DSH catalogue): those faces cannot observe whether the
+ * current session is guest or signed-in, so a single-auth claim must
+ * never surface there (exact-auth MCP listing/status is its home).
+ * When BOTH auth states hold a claim for the exact identity, the
+ * current session is necessarily one of them, so the lower of the
+ * two proven levels is sound; expiry is the earlier of the two. A
+ * recorded marker failure in either auth state blocks tool offers
+ * (failed: true) until that exact identity re-passes L4 — an owner
+ * opt-in never overrides it. Anything else reads untested.
+ */
+export function combinedClaimFlags(claims, keySansAuth, { now = Date.now() } = {}) {
+  const untested = {
+    level: -1, listed: false, selectable: false, answers: false,
+    continues: false, toolMarker: false, codingLoop: false,
+    toolCallClaim: false, codingAgentClaim: false,
+    repairAssisted: false, expiresAt: null
+  }
+  if (!Array.isArray(claims) || !plainObject(keySansAuth)) return untested
+  let wanted
+  try {
+    wanted = ["guest", "signed-in"].map((auth) =>
+      normalizeClaimKey({ ...keySansAuth, auth }))
+  } catch { return untested }
+  // Mode/modality labels are case-insensitive surface names (the
+  // catalogue identity normalizes them lowercase, a model-test call
+  // may spell "Chat"/"Text"); site/model/provider stay exact.
+  const norm = (value) => String(value ?? "").trim().toLowerCase()
+    .replace(/[-_]+/g, " ").replace(/\s+/g, " ")
+  const pair = [null, null]
+  for (const claim of claims) {
+    let clean
+    try { clean = validateClaim(claim, now) } catch { continue }
+    const index = wanted.findIndex((key) =>
+      clean.key.site === key.site && clean.key.model === key.model
+      && clean.key.provider === key.provider
+      && clean.key.auth === key.auth
+      && norm(clean.key.mode) === norm(key.mode)
+      && norm(clean.key.modality) === norm(key.modality))
+    if (index >= 0 && !pair[index]) pair[index] = clean
+  }
+  const failed = pair.some((claim) => claim && markerFailedOf(claim, { now }))
+  if (!pair[0] || !pair[1])
+    return failed ? { ...untested, failed: true } : untested
+  const summaries = pair.map((claim) => claimSummary(claim, { now }))
+  const level = Math.min(summaries[0].level, summaries[1].level)
+  if (level < 0) return failed ? { ...untested, failed: true } : untested
+  const expiresAt = Math.min(
+    ...pair.map((claim) => claim.tiers[String(level)].expiresAt))
+  return {
+    level,
+    listed: level >= 0, selectable: level >= 1, answers: level >= 2,
+    continues: level >= 3, toolMarker: level >= 4, codingLoop: level >= 5,
+    toolCallClaim: level >= 4, codingAgentClaim: level >= 5,
+    repairAssisted: level >= 4
+      && summaries.some((summary) => summary.repairAssisted),
+    expiresAt,
+    ...(failed && level < 4 ? { failed: true } : {})
   }
 }
 
@@ -595,8 +672,12 @@ export function toolOptInGuidance({
     "{ site, model: modelId, auth, upTo: 4 }. L2-L4 dispatch real nonce " +
     "turns only on that explicit request, exactly one dispatch per probe " +
     "turn, never retried, resent or failed over; a challenge/login/rate " +
-    "limit is inconclusive, not a pass. An L4 pass labels the model " +
-    "'tool marker proven (L4)' and tools stay offered without any opt-in."
+    "limit is inconclusive, not a pass. Claims persist in " +
+    "model-test-claims.json in the shared config directory and reseed " +
+    "the shipped MCP/DSH harness; a single-auth L4 pass surfaces on " +
+    "exact-auth MCP listing/status, and proof in both auth states " +
+    "also unlocks the auth-blind Magpie/OpenCode/DSH faces without " +
+    "any opt-in. Display names stay the exact site label."
   if (failed === true && level < 4) return {
     state: "failed", toolsOffered: false, suffix: " · tool marker failed",
     configExample: null,
@@ -632,8 +713,9 @@ export function toolOptInGuidance({
       "the model can chat but cannot read or build the project. To accept " +
       "the risk explicitly, add the configExample entry (acknowledged: " +
       `"${TOOL_OPT_IN_ACK}") to browser.json or the plugin options for ` +
-      "this site; the model is then labelled 'tools untested (owner " +
-      "enabled)', the opt-in expires and can be revoked by deleting the " +
+      "this site; tools are then offered as structured tools-untested/" +
+      "owner-enabled state (display name unchanged), the opt-in expires " +
+      "and can be revoked by deleting the " +
       "entry, and it does not make the model tested. " + l4Path
   }
 }

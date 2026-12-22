@@ -122,7 +122,10 @@ test("documentation distinguishes mapping, fixture tests, live verification and 
   for (const text of ["magpie plugin add", "examples/", "BROWSER_MAPPING_REQUIRED", "not eight live-verified", "token streaming", "Remove those connections", "Google may refuse"]) expect(readme).toContain(text)
   expect(readme).toContain("live reply/continuation/cache acceptance still pending")
   expect(readme).toContain("two-turn guest runtime flows verified")
-  expect(readme).toContain("live chat/agent reply is **not proven**")
+  // Duck.ai guest dispatch is live-proven in the Muse environment;
+  // the owner's Windows/browser remains explicitly unproven.
+  expect(readme).toContain("one guest dispatch, exact reply, no HTTP 418")
+  expect(readme).toContain("**unproven on the owner's Windows/browser/network**")
   expect(readme).not.toContain("multi-model test sequence verified live as guest")
 })
 
@@ -162,7 +165,11 @@ test("DeepSeek Harness example uses the official stdio MCP client without claimi
 
 test("DeepSeek Harness native provider example ships the experimental DSH adapter", () => {
   const pkg = JSON.parse(read("package.json"))
-  expect(pkg.files).toContain("integrations")
+  expect(pkg.files).toContain("integrations/deepseek-harness")
+  // The prototype browser extension stays in the repo but must not
+  // ship; the shipped extension is extension/.
+  expect(pkg.files).not.toContain("integrations")
+  expect(pkg.files).not.toContain("integrations/browser-extension")
   const example = read("examples/deepseek-harness-provider.cordis.yml")
   expect(example).toContain("integrations/deepseek-harness/index.ts")
   for (const route of [
@@ -295,7 +302,7 @@ test("DSH readiness describes the eight routes, local coding boundary and unsupp
 test("DSH adapter explicitly overrides exact model resolution for text-only capability", () => {
   const adapter = read("integrations/deepseek-harness/index.ts")
   expect(adapter).toContain("async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo>")
-  expect(adapter).toContain("resolvedModelFromCatalog(provider, model, models)")
+  expect(adapter).toContain("resolvedModelFromCatalog(provider, model, models, Date.now(), context.accountId)")
   // Abort surfaces a coded AbortError stub, never the raw signal.reason.
   expect(adapter).toContain("if (signal?.aborted) throw sanitizedAbortReason()")
   expect(adapter).not.toContain("throw signal.reason")
@@ -317,14 +324,14 @@ test("DSH adapter validates its provider list before constructing browser resour
 })
 
 
-test("v0.3 release metadata is aligned and latest G4F evidence stays fail-closed", () => {
+test("v0.4 release metadata is aligned and latest G4F evidence stays fail-closed", () => {
   const pkg = JSON.parse(read("package.json"))
   const lock = JSON.parse(read("package-lock.json"))
-  expect(pkg.version).toBe("0.3.0")
+  expect(pkg.version).toBe("0.4.0")
   expect(lock.version).toBe(pkg.version)
   expect(lock.packages[""].version).toBe(pkg.version)
-  expect(read("README.md")).toContain("Current version: 0.3**")
-  expect(read("CHANGELOG.md")).toContain("## [0.3] - 2026-12-20")
+  expect(read("README.md")).toContain("Current version: 0.4**")
+  expect(read("CHANGELOG.md")).toContain("## [0.4] - 2026-12-21")
 
   const readiness = read("docs/READINESS.md")
   expect(readiness).toContain("50481173035")

@@ -14,7 +14,10 @@ const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url),
 describe("version: one source of truth", () => {
   test("display version is two numbers; internal semver stays internal", () => {
     // Owner rule: v0.2, v0.3, ..., v1.0 everywhere user-visible.
-    expect(buildInfo().internalVersion).toBe(pkg.version)
+    // The internal three-part form is not a public field at all:
+    // buildInfo is exported, so it must never carry it.
+    expect(Object.hasOwn(buildInfo(), "internalVersion")).toBe(false)
+    expect(JSON.stringify(buildInfo())).not.toContain(pkg.version)
     expect(buildInfo().version).toBe(displayVersion(pkg.version))
     expect(buildInfo().version).toMatch(/^\d+\.\d+$/)
     expect(buildInfo().version).not.toBe("unknown")

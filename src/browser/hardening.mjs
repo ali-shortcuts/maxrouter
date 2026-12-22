@@ -270,11 +270,20 @@ export function validateLocatorProposal(selectors, { uniqueSlots = [] } = {}) {
           ? String.fromCodePoint(code) : "\uFFFD"
       })
       .replace(/\\(.)/g, "$1")
-    if (/(^|[\s>+~,(])\*(?=$|[\s>+~,)])/.test(selector)) reject("locator-universal")
-    if (/^[a-z][a-z0-9]*$/i.test(selector)) reject("locator-bare-tag")
-    if (/:nth-(child|of-type|last-child|last-of-type)\b|:(first|last|only)-(child|of-type)\b|>>\s*nth=|:nth-match\b/i
+    // Namespace forms are the same shapes in disguise: *|button is
+    // universal-scoped and svg|a is a bare tag with a namespace.
+    if (/(^|[\s>+~,(])\*(?=$|[\s>+~,)|])/.test(selector)
+      || /(^|[\s>+~,(])\*\|/.test(selector)) reject("locator-universal")
+    if (/^[a-z][a-z0-9]*$/i.test(selector)
+      || /^(?:[a-z][a-z0-9-]*|\*)\|[a-z][a-z0-9]*$/i.test(selector)
+      || /^\|[a-z][a-z0-9]*$/i.test(selector)) reject("locator-bare-tag")
+    if (/:nth-(child|of-type|last-child|last-of-type)\b|:(first|last|only)-(child|of-type)\b|>>\s*nth\s*=|:nth-match\b/i
       .test(selector)) reject("locator-positional")
-    if (/^\s*(\/\/|xpath=|text=|css=|id=|data-testid=|role=|label=|placeholder=|alt=|title=)/i
+    // Playwright engines chain: "div >> text=Save" is a text-engine
+    // locator exactly like a leading "text=Save", and internal:
+    // engines name the same machinery. Chat text is never identity,
+    // wherever in the chain it appears.
+    if (/(^|>>)\s*(\/\/|xpath=|text=|css=|id=|data-testid=|role=|label=|placeholder=|alt=|title=|internal:)/i
       .test(selector) || /:has-text\(|:text(-is)?\(/i.test(selector))
       reject("locator-xpath-or-text-engine")
     if (/data-(model-id|value)\b/i.test(selector))
@@ -285,10 +294,30 @@ export function validateLocatorProposal(selectors, { uniqueSlots = [] } = {}) {
       reject("locator-credential-shaped")
     for (const match of selector.matchAll(HASHED_CLASS))
       if (looksHashedClass(match[1])) { reject("locator-hashed-class"); break }
+    // The same build hash spelled as an id or a class-attribute
+    // value drifts identically on redeploy; judge those spellings
+    // too instead of only the .class form.
+    const hashedAttrOrId = [
+      ...selector.matchAll(/#(-?[_a-zA-Z][_a-zA-Z0-9-]*)/g),
+      ...selector.matchAll(
+        /\[\s*(?:class|id)\s*[~|^$*]?=\s*["']?(-?[_a-zA-Z][_a-zA-Z0-9-]*)/gi)
+    ].some((match) => looksHashedClass(match[1]))
+    if (hashedAttrOrId) reject("locator-hashed-class")
     // A comma union on an exactly-one control is two identities
     // wearing one slot; counted slots (answers/options) may union.
-    if (unique.has(slot) && selector.includes(","))
-      reject("locator-ambiguous-union")
+    // A comma inside a quoted attribute value or a functional
+    // pseudo-class is one identity, not a union.
+    if (unique.has(slot)) {
+      let depth = 0, quote = null, union = false
+      for (const char of selector) {
+        if (quote) { if (char === quote) quote = null; continue }
+        if (char === '"' || char === "'") quote = char
+        else if (char === "[" || char === "(") depth++
+        else if (char === "]" || char === ")") depth = Math.max(0, depth - 1)
+        else if (char === "," && depth === 0) union = true
+      }
+      if (union) reject("locator-ambiguous-union")
+    }
   }
   return Object.freeze({ ok: issues.length === 0, issues: Object.freeze(issues) })
 }

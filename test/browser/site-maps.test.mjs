@@ -84,7 +84,10 @@ test("Gemma completes without a done or error selector: new element, Stop detach
   // the count stuck at 2, so stable last-assistant text alone is never
   // completion. Inventing a done/error selector here would be a fake.
   const map = selectorMap(siteById("gemma"))
-  expect(map.busy).toBe('button[aria-label^="Stop"]')
+  // Exact Stop labels only (adv-drivers): a prefix match reads a
+  // "Stopwatch"-style control as a live generation forever.
+  expect(map.busy).toContain('button[aria-label="Stop generating"]')
+  expect(map.busy).not.toContain("^=")
   expect(map.done).toBeUndefined()
   expect(map.error).toBeUndefined()
   expect(() => requireChatMapping(map)).not.toThrow()

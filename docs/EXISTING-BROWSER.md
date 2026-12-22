@@ -1,0 +1,198 @@
+# Existing-browser mode
+
+Owner requirement (2026-12-21): when Chrome/Edge is already open, MaxRouter
+must open the site as a tab in that same browser, not start a second browser
+window/profile. Arena human verification is completed manually in that tab.
+
+## Route evaluation
+
+| Route | Same already-open browser? | Control | Verdict |
+| --- | --- | --- | --- |
+| Extension + Native Messaging | Yes. The extension runs in the user's Chrome/Edge and creates/focuses a tab there. | Narrow extension APIs; host permissions can be limited to the eight sites. | **Chosen.** |
+| CDP attach | No for a normally opened default profile. Chrome 136+ ignores remote-debugging switches for the default data directory; they require a non-standard `--user-data-dir`, which is another profile/browser. Chrome 144+ has an opt-in inspect-page remote-debugging flow, but it is version-specific, permission-prompted, and exposes broad DevTools control. | Very broad. | Rejected for this mode. |
+| Launch default profile with a URL | Usually opens a tab in the running browser. | None: MaxRouter cannot reliably find the tab, read state, discover models, or dispatch/observe a turn. | Rejected except as a manual fallback. |
+| Isolated Playwright profile (current default) | No; this is the second Chrome icon the owner rejected. | Full reviewed runtime. | Keep only as the explicit isolated mode. |
+
+References: Chrome Native Messaging documentation
+<https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging>
+and Chrome remote-debugging change
+<https://developer.chrome.com/blog/remote-debugging-port>.
+
+## Implemented slice
+
+- `extension/` is a Manifest V3 extension for Chrome/Edge.
+- Permissions are only `nativeMessaging` and `tabs`; host permissions and
+  content-script matches are exactly Duck.ai, G4F Chat, AskAI.free, T3 Chat,
+  Gemma AI, Infinall, Arena, and DeepSeek Chat origins.
+- No `cookies`, `debugger`, `scripting`, or `webRequest` permission. The
+  extension cannot extract cookies or bypass a challenge. Its content
+  script reports tab state and, only for the four chat-wired sites and
+  only on an explicit MaxRouter command, runs the bounded reviewed
+  discover/select/chat/follow-up operations in that tab. It never reads
+  cookies/storage and never clicks a human-verification, login or
+  Terms control.
+- `open-site` focuses the existing tab for that exact origin when present;
+  otherwise it creates one tab in the already-open browser. It never closes
+  or navigates the user's other tabs.
+- The native host (`com.maxrouter.browser`) is started by the browser for
+  the one allowed extension ID. It bridges native messages to a local
+  Unix socket/Windows named pipe authenticated by a random token file in
+  the MaxRouter config directory. There is no TCP/HTTP listener. One
+  live native host owns the IPC endpoint: a second browser/profile
+  starting its own host finds the first host's live socket, exits, and
+  leaves it serving (it never unlinks or steals the socket); only a
+  stale socket left by a dead host is reclaimed. Close the first
+  browser/profile (or its extension) before expecting a second one to
+  take over the bridge.
+- CLI: `maxrouter existing-browser setup --extension-id <id>
+  [--browser chrome|edge]`, `ping`, `open <site-id>`, and
+  `state <site-id>`.
+
+## No cookie paste in this mode
+
+Existing-browser mode deliberately makes the cookie-paste method
+unnecessary. If the user is already signed in to a site in their open
+Chrome/Edge, that same tab/session is used in place by the browser. If not,
+the user signs in manually once in that tab (including Continue with Google
+and human verification where the site offers/requires them). MaxRouter and
+the extension never read, copy, export, import, or store the site's cookies,
+and the extension has no `cookies` permission. `state` reports
+`session: "browser-managed"` plus `guidance: "manual-sign-in"` or
+`"manual-verification"` when the user's own action in the tab is needed.
+Cookie paste remains only for the separate isolated-profile mode.
+
+Model discovery, exact select, chat and follow-up are wired through the
+extension for Duck.ai, Gemma AI, Arena and DeepSeek Chat and proven in
+Chromium fixtures plus a simulated-extension Magpie route test. Live
+evidence so far (2026-12-21, Muse environment): the extension installed
+in real Edge found the same-browser Duck.ai tab (`ping`/`open`/`state`).
+Live model discovery/chat through the extension is still fixture-only:
+do not claim any site works live through existing-browser mode until it
+is proven in Magpie against the owner's already-open signed-in browser
+on Windows. Human verification and
+sign-in remain manual in the tab. Enable per site in `browser.json` (exact Windows path and JSON in the
+Install section below), restart Magpie, then Connect website.
+The second connect entry is the same flow with no cookie paste. The
+same config is honored by Magpie/OpenCode, the MCP/local harness and
+the DeepSeek Harness adapter, and by `maxrouter connect <site>`:
+none of them silently substitutes the isolated profile, a cookie
+paste, or a per-account entry (accounts fail closed in this mode;
+remove `existingBrowser` to use account profiles). Existing-browser
+chat returns answer text only: host tools and routing metadata are
+refused precisely instead of being dropped, and one tab holds one
+conversation at a time (close it before starting another).
+
+## Install
+
+### Windows: exact steps after `magpie plugin add github:ali-shortcuts/maxrouter`
+
+Magpie does not document a stable on-disk plugin directory, so do not hunt
+for its internal copy. Use the version-matched release tarball instead; it
+contains the same `extension/`, setup script and CLI, and the native host
+will point into this folder, so keep it permanently (if you move or delete
+it, re-run setup and the `.reg` step below).
+
+1. Download `maxrouter-0.4.tgz` from the v0.4 GitHub release, then in
+   PowerShell extract it (Windows 10/11 ships `tar.exe`):
+
+   ```powershell
+   New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.4" | Out-Null
+   tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.4.tgz" -C "$env:USERPROFILE\maxrouter-0.4"
+   npm install --prefix "$env:USERPROFILE\maxrouter-0.4\package" --omit=dev --ignore-scripts --no-audit --no-fund
+   ```
+
+   The `npm install` line is required: an extracted tarball has no
+   `node_modules`, and the CLI verify step below imports
+   `playwright-core`, so without it `existing-browser ping` crashes
+   with `ERR_MODULE_NOT_FOUND`. (The setup script and native host are
+   dependency-free; only the CLI needs the installed dependencies.)
+
+   The extension folder is now exactly
+   `%USERPROFILE%\maxrouter-0.4\package\extension`.
+2. In the Chrome/Edge you already keep open, open `chrome://extensions`
+   (Edge: `edge://extensions`), turn on **Developer mode**, choose
+   **Load unpacked**, and select that `extension` folder. Copy the
+   **ID** shown on the "MaxRouter Existing Browser" card.
+3. Run setup with the full path (`maxrouter` need not be on `PATH`; use
+   `--browser chrome` for Chrome):
+
+   ```powershell
+   node "$env:USERPROFILE\maxrouter-0.4\package\scripts\setup-existing-browser.mjs" --extension-id <paste-the-ID> --browser edge
+   ```
+
+4. Double-click `%USERPROFILE%\.config\maxrouter\maxrouter-existing-browser.reg`
+   once and confirm **Yes**. This registers the native host for your user
+   only. (Setup prints this exact path; if `MAXROUTER_CONFIG_DIR` is set,
+   the file is in that directory instead.)
+5. Restart the browser **once** — Chrome/Edge only pick up a newly
+   registered native-messaging host at browser start — then keep it open.
+   Later MaxRouter updates do not need another browser restart unless the
+   extension ID or folder changes.
+6. Verify from PowerShell (full paths again):
+
+   ```powershell
+   node "$env:USERPROFILE\maxrouter-0.4\package\bin\maxrouter.mjs" existing-browser ping
+   node "$env:USERPROFILE\maxrouter-0.4\package\bin\maxrouter.mjs" existing-browser open arena
+   node "$env:USERPROFILE\maxrouter-0.4\package\bin\maxrouter.mjs" existing-browser state arena
+   ```
+
+   Arena must appear as a tab in that same browser. If it shows
+   `state: "challenge"`, complete **Verify you are human** yourself in
+   that tab; MaxRouter will not click it.
+7. Enable the mode per site in `%USERPROFILE%\.config\maxrouter\browser.json`
+   (create the file/folder if missing; merge into any existing `sites`
+   object instead of replacing your other settings). Chat is wired only
+   for `duckai`, `gemma`, `arena` and `deepseek`:
+
+   ```json
+   {
+     "sites": {
+       "arena": { "existingBrowser": true },
+       "deepseek": { "existingBrowser": true }
+     }
+   }
+   ```
+
+8. Restart **Magpie only** (not the browser), then Connect website for
+   that site. Sign in manually in the tab if asked; no cookie paste is
+   used in this mode.
+
+On macOS/Linux, load this package's `extension/` folder the same way,
+then from the package root first install the CLI's dependencies (an
+extracted tarball has no `node_modules`, so `existing-browser ping`
+would crash with `ERR_MODULE_NOT_FOUND`):
+`npm install --omit=dev --ignore-scripts --no-audit --no-fund`, then run
+`node scripts/setup-existing-browser.mjs --extension-id <id>
+--browser chrome|edge`; setup installs the
+native-host manifest in the browser's per-user directory (no `.reg`
+step). Invalid input is refused before anything is written; the token
+file is owner-only and setup never writes through a symlink.
+
+## Security boundaries
+
+- Commands are a closed set (`ping`, `open-site`, `site-state`,
+  `discover-models`, `chat-turn`) with a closed site allowlist (chat ops
+  only Duck.ai/Gemma/Arena/DeepSeek; the other four fail closed);
+  arbitrary URLs and script evaluation are rejected. Model label/value,
+  prompt, reply and timeout are bounded and shape-validated both ways.
+- State responses contain no page title, URL path/query, cookie, or
+  storage value. Chat responses carry only the proven reply text.
+- The local IPC token is setup-minted random hex, stored owner-only
+  where the platform supports it, and read back only in that exact
+  private form (a symlinked, loose-mode or planted token file is
+  refused/rotated, never honored). The token itself never crosses
+  the IPC socket/pipe: the client opens with a fresh nonce, the
+  native host proves token knowledge with an HMAC, and only then is
+  the command sent with its own nonce-bound HMAC, so a squatter on
+  the endpoint never receives a command or prompt. On Windows the
+  pipe name is additionally bound to the token by hash, so it
+  cannot be created first under a fixed known name.
+- Host history is never silently dropped: a first turn with
+  system/developer/prior messages seeds the tab with that transcript,
+  an exact continuation sends only the new user turn, an exact retry
+  of a completed turn returns the cached answer without dispatching,
+  and a divergent history fails closed instead of mixing into the
+  tab thread. Tool-role/tool-call history is refused in this mode.
+- Existing-browser mode uses the user's signed-in browser session in place.
+  Nothing is copied out of it. This is an explicit owner-selected mode and
+  does not replace the isolated-profile mode's account separation.

@@ -29,13 +29,14 @@
 // pending tool call, no stall): awaiting/paused/uncertain/corrupt
 // checkpoints are resume evidence and are never evicted.
 
-import { mkdir, chmod, lstat, realpath, readFile, rename, rm, readdir, open } from "node:fs/promises"
+import { mkdir, chmod, link, lstat, realpath, readFile, rename, rm, readdir, open } from "node:fs/promises"
 import { join, resolve, dirname, basename } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { siteById } from "./sites.mjs"
 import { profileRoot } from "./profiles.mjs"
 import { digest } from "./conversations.mjs"
+import { renameAtomic } from "./local-text.mjs"
 
 export const CHECKPOINT_VERSION = 1
 export const MAX_CHECKPOINT_BYTES = 96_000
@@ -592,10 +593,10 @@ export class CheckpointStore {
   // (never caller mutators), so a held lock means a live writer or a
   // crashed one; the latter is reclaimed only past the stale bound,
   // and contention past the wait bound fails closed as a conflict
-  // instead of overwriting. Residual: two processes reclaiming the
-  // same stale lock at the same instant can still race — the loser
-  // of that race is no worse than the unlocked sequence check, and
-  // the sequence check inside still rejects most stale writes.
+  // instead of overwriting. Stale reclaim is quarantine-verified
+  // (inode-checked) so two breakers cannot delete each other's
+  // fresh lock; the sequence check inside still rejects stale
+  // writes if a holder was merely stalled past the stale bound.
   async #withLock(siteId, lockName, fn) {
     const lockPath = join(this.directory(siteId), lockName)
     return withInProcessLock(lockPath, async () => {
@@ -623,7 +624,31 @@ export class CheckpointStore {
             throw checkpointError("BROWSER_CHECKPOINT_UNSAFE_DIRECTORY",
               "checkpoint lock is a symlink or not a regular file; it was not followed")
           if (Date.now() - stat.mtimeMs > this.lockStaleMs) {
-            await rm(lockPath, { force: true })
+            // Quarantine-verify before unlink: two processes
+            // reclaiming the same stale lock must not delete the
+            // fresh lock the other breaker just created.
+            const quarantine = `${lockPath}.${randomUUID()}.stale`
+            let reclaimed = false
+            try {
+              await rename(lockPath, quarantine)
+              const moved = await lstat(quarantine)
+              if (moved.isFile() && !moved.isSymbolicLink()
+                && moved.dev === stat.dev && moved.ino === stat.ino
+                && Date.now() - moved.mtimeMs > this.lockStaleMs) {
+                await rm(quarantine, { force: true })
+                reclaimed = true
+              } else {
+                // Someone else's fresh lock: restore without
+                // overwriting any newer lock.
+                await link(quarantine, lockPath)
+                await rm(quarantine, { force: true })
+              }
+            } catch { /* raced reclaim; loop re-evaluates */ }
+            if (reclaimed) continue
+            if (Date.now() >= deadline)
+              throw checkpointError("BROWSER_CHECKPOINT_CONFLICT",
+                "checkpoint is being written by another process; retry after it finishes, nothing was overwritten")
+            await sleep(Math.min(25, Math.max(1, deadline - Date.now())))
             continue
           }
           if (Date.now() >= deadline)
@@ -634,9 +659,12 @@ export class CheckpointStore {
       }
       try { return await fn() } finally {
         // Remove only our own lock; if it was reclaimed as stale,
-        // the file now belongs to another writer.
+        // the file now belongs to another writer. Bounded read: a
+        // planted oversized lock file must not be read whole.
         try {
-          if ((await readFile(lockPath, "utf8")).includes(token))
+          const stat = await lstat(lockPath)
+          if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 4096
+            && (await readFile(lockPath, "utf8")).includes(token))
             await rm(lockPath, { force: true })
         } catch { /* lock already gone */ }
       }
@@ -662,7 +690,7 @@ export class CheckpointStore {
         await handle.writeFile(text, "utf8")
         await handle.sync()
       } finally { await handle.close() }
-      await rename(temp, target)
+      await renameAtomic(temp, target, { renameImpl: rename })
       // Best-effort directory fsync so the rename itself is durable;
       // some platforms (Windows) refuse directory handles.
       try {

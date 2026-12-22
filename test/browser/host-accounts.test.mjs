@@ -18,7 +18,7 @@ import {
 } from "../../src/browser/host-accounts.mjs"
 import { BrowserHarness } from "../../src/browser/harness.mjs"
 import { createMcpServer, MCP_TOOLS } from "../../src/browser/mcp.mjs"
-import { defineBrowserProvider, modelRecords, safeFailure } from "../../src/browser/provider.mjs"
+import { defineBrowserProvider, modelRecords, safeFailure, UNTESTED_FLAGS } from "../../src/browser/provider.mjs"
 import { createModelIdentity } from "../../src/browser/model-identity.mjs"
 import { createAccountModelIdentity } from "../../src/browser/account-routing.mjs"
 import { projectModelRecords, accountSitePlugins } from "../../index.mjs"
@@ -486,7 +486,12 @@ test("host projection accepts ui3 only on its account route; accountSitePlugins 
   const projected = projectModelRecords(bound, route)
   expect(projected).toHaveLength(1)
   expect(projected[0].id).toMatch(/^ui3-/)
-  expect(projected[0].name).toContain("untested")
+  // Clean display name is the exact site label; untested state rides
+  // in the structured capability fields, never a name suffix.
+  expect(projected[0].name).toBe("Model X")
+  expect(projected[0].tool_call).toBe(false)
+  expect(projected[0].tested).toEqual({ ...UNTESTED_FLAGS })
+  expect(projected[0].modelTestFlags).toEqual({ ...UNTESTED_FLAGS })
   expect(projected[0].identity).toMatchObject({ accountId: work.id })
   expect(modelsFrom(bound, route)[0].providerID).toBe(route)
   // Same record on the legacy/site route or another account's route drops.

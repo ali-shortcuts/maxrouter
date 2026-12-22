@@ -47,17 +47,17 @@ describe("closed browser-only policy", () => {
       const page = { goto: async (url) => { navigations.push(url); return { status: () => 200 } } }
       runtime.context = async () => {
         opened++
-        return { pages: () => [page], close: async () => { closed++ } }
+        return { pages: () => [page], newPage: async () => ({ goto: async () => ({ status: () => 200 }), bringToFront: async () => {}, close: async () => {}, once: () => {}, off: () => {} }), close: async () => { closed++ } }
       }
       try {
         const flow = await runtime.authorize("browser")
         expect(opened).toBe(1)
         expect(navigations).toEqual([site.url])
         expect(flow.instructions).toContain("not configured")
-        const html = await (await fetch(flow.url)).text()
+        const html = await (await fetch([...runtime.helpers][0].url)).text()
         expect(html).toContain("BROWSER_MAPPING_REQUIRED")
         expect(html).toContain("not a successful plugin connection")
-        const response = await fetch(flow.url, { method: "POST", headers: { origin: new URL(flow.url).origin } })
+        const response = await fetch([...runtime.helpers][0].url, { method: "POST", headers: { origin: new URL([...runtime.helpers][0].url).origin } })
         expect(response.status).toBe(409)
         expect(await response.text()).toContain("BROWSER_MAPPING_REQUIRED")
         expect([...runtime.catalogues.keys()]).toEqual(catalogueKeysBefore)
@@ -78,7 +78,7 @@ describe("closed browser-only policy", () => {
       const page = { goto: async (url) => { navigations.push(url); return { status: () => 200 } } }
       runtime.context = async () => {
         opened++
-        return { pages: () => [page], close: async () => {} }
+        return { pages: () => [page], newPage: async () => ({ goto: async () => ({ status: () => 200 }), bringToFront: async () => {}, close: async () => {}, once: () => {}, off: () => {} }), close: async () => {} }
       }
       try {
         await expect(runtime.authorize("cookies")).rejects.toThrow("BROWSER_MAPPING_REQUIRED")
@@ -103,7 +103,7 @@ describe("closed browser-only policy", () => {
       locator: () => { throw new Error("unobservable") }, isClosed: () => false }
     runtime.context = async () => {
       opened++
-      return { pages: () => [page], close: async () => { closed++ }, addCookies: async () => {} }
+      return { pages: () => [page], newPage: async () => ({ goto: async () => ({ status: () => 200 }), bringToFront: async () => {}, close: async () => {}, once: () => {}, off: () => {} }), close: async () => { closed++ }, clearCookies: async () => {}, addCookies: async () => {} }
     }
     try {
       const flow = await runtime.authorize("browser")
@@ -111,10 +111,10 @@ describe("closed browser-only policy", () => {
       expect(navigations).toEqual([siteById("arena").url])
       expect(flow.instructions).toContain("Candidate driver")
       expect(flow.instructions).toContain("liveChatVerified is false")
-      const html = await (await fetch(flow.url)).text()
+      const html = await (await fetch([...runtime.helpers][0].url)).text()
       expect(html).toContain("Candidate driver")
       expect(html).toContain("liveChatVerified is false")
-      const response = await fetch(flow.url, { method: "POST", headers: { origin: new URL(flow.url).origin } })
+      const response = await fetch([...runtime.helpers][0].url, { method: "POST", headers: { origin: new URL([...runtime.helpers][0].url).origin } })
       expect(response.status).toBe(409)
       expect([...runtime.catalogues.keys()]).toEqual(catalogueKeysBefore)
       await runtime.dispose()
@@ -125,12 +125,12 @@ describe("closed browser-only policy", () => {
     // launching a browser before a valid import.
     const cookiesRuntime = new BrowserRuntime("arena")
     let cookieOpened = 0
-    cookiesRuntime.context = async () => { cookieOpened++; return { pages: () => [page], close: async () => {} } }
+    cookiesRuntime.context = async () => { cookieOpened++; return { pages: () => [page], newPage: async () => ({ goto: async () => ({ status: () => 200 }), bringToFront: async () => {}, close: async () => {}, once: () => {}, off: () => {} }), close: async () => {} } }
     try {
       const flow = await cookiesRuntime.authorize("cookies")
       expect(flow.instructions).toContain("Candidate driver")
       expect(cookieOpened).toBe(1) // fresh isolated window, blank until import
-      const html = await (await fetch(flow.url)).text()
+      const html = await (await fetch([...cookiesRuntime.helpers][0].url)).text()
       expect(html).toContain("Candidate driver")
     } finally { await cookiesRuntime.dispose() }
   })
@@ -324,7 +324,7 @@ test("cookie-paste method declares one password prompt for the inline paste", as
       const prompt = method.prompts[0]
       expect(prompt.key).toBe("cookies")
       expect(prompt.type).toBe("password")
-      expect(prompt.message).toContain("Paste your own selected-site cookie")
+      expect(prompt.message).toContain(site.id === "infinall" ? "refresh_token" : "export ALL cookies for that domain")
       expect(prompt.message).toContain("name=value")
       expect(prompt.message).not.toContain("Google")
       expect(prompt.placeholder).toContain(site.id === "infinall" ? "refresh_token=..." : "session=...")

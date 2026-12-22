@@ -302,7 +302,7 @@ test("bridge body bound rejects oversized payloads, including mid-stream", async
   // Streaming: the reader is cancelled as soon as the bound is
   // crossed, without draining the rest of the body.
   let pulled = 0
-  const chunk = new Uint8Array(100_000).fill(120)
+  const chunk = new Uint8Array(400_000).fill(120)
   const body = new ReadableStream({
     pull(controller) {
       pulled++
@@ -313,12 +313,12 @@ test("bridge body bound rejects oversized payloads, including mid-stream", async
   const [, elapsed] = await timed(async () => {
     await expect(readBridgeBody({ body }, undefined)).rejects.toThrow("INVALID_MESSAGES")
   })
-  // 512k bound / 100k chunks: rejection by the 6th chunk, not the 21st.
+  // 2MiB bound / 400k chunks: rejection by the 6th chunk, not the 21st.
   expect(pulled).toBeLessThanOrEqual(7)
   expect(elapsed).toBeLessThan(1_000)
 })
 
-test("tool policy bounds: at most 64 tools and 96k schema bytes", () => {
+test("tool policy bounds: at most 128 tools and 256k schema bytes", () => {
   const tool = (i) => ({
     type: "function",
     function: { name: `tool_${i}`, parameters: { type: "object", properties: {} } }
@@ -332,7 +332,7 @@ test("tool policy bounds: at most 64 tools and 96k schema bytes", () => {
   const fatSchema = {
     type: "object",
     properties: Object.fromEntries(Array.from({ length: 200 }, (_, i) =>
-      [`field_${i}`, { type: "string", description: "d".repeat(600) }]))
+      [`field_${i}`, { type: "string", description: "d".repeat(1600) }]))
   }
   expect(Buffer.byteLength(JSON.stringify(fatSchema))).toBeGreaterThan(MAX_TOOL_SCHEMA_BYTES)
   expect(() => normalizeToolRequest({
@@ -775,10 +775,11 @@ test("G4: accountBudget bails early on huge histories without rendering them", (
   const count = budget.violations.find((v) => v.bound === "message-count")
   expect(count.actual).toBe(100_000)
   expect(count.limit).toBe(MAX_MESSAGES)
-  // Byte/bridge violations provable from lower bounds are still named.
+  // Byte violations provable from lower bounds are still named.
+  // (The 2MiB bridge-body bound is not provable from the bounded
+  // prefix scan, so it is correctly absent here.)
   const bounds = budget.violations.map((v) => v.bound)
   expect(bounds).toContain("transcript-bytes")
-  expect(bounds).toContain("bridge-body-bytes")
   for (const violation of budget.violations)
     if (violation.bound !== "message-count")
       expect(violation.actualIsLowerBound).toBe(true)

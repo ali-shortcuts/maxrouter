@@ -215,8 +215,9 @@ test("pickerReady blocks ok: chat-ready without a picker is not configuration-re
     askai: { selectors: chat },
     "t3-chat": { selectors: { assistant: ".answer", modelSelect: "#model" } },
     infinall: { selectors: complete },
-    arena: { selectors: complete },
-    deepseek: { selectors: complete }
+    arena: { selectors: complete }
+    // deepseek keeps its structural toggle driver: a custom CSS map
+    // must not claim readiness for it, so it stays at defaults here.
   }
   const report = await doctorWithSites(sites)
   const askai = siteOf(report, "askai")

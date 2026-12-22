@@ -261,7 +261,82 @@ test("runtime: models, chat, follow-up, tool read/edit/final", async () => {
     assert.match(final.text ?? final.content ?? "",
       /note\.txt updated/)
     const bugText = JSON.stringify(bugs)
-    assert.ok(bugText.includes("section-switch"), bugText.slice(0, 500))
-    assert.ok(bugText.includes("chat-dispatch"), bugText.slice(0, 500))
+    assert.ok(bugText.includes("arena-validate"), bugText.slice(0, 500))
+    assert.ok(bugText.includes("\"stage\":\"dispatch\""), bugText.slice(0, 500))
   } finally { await browser.close() }
+})
+
+test("quota after dispatch beside parked Stop fails precise, never resent", async () => {
+  const { browser, page } = await launch({ quotaAfterDispatch: true })
+  try {
+    const driver = createArenaCandidateDriver()
+    driver.bindContext({ section: "text",
+      modelLabel: "claude-fixture-1", freshStart: true })
+    await driver.selectExact(page, "claude-fixture-1", "text")
+    const started = Date.now()
+    const error = await driver.sendTurn(page, {
+      prompt: "Reply with exactly: OK", expectedAnswers: 0,
+      section: "text", timeoutMs: 8000 }).then(() => null, (e) => e)
+    assert.match(error?.message ?? "", /BROWSER_SITE_ERROR/)
+    assert.equal(error?.quotaGate, "limit")
+    assert.equal(error?.notDispatched, false)
+    assert.ok(Date.now() - started < 6000, "quota must not burn the bound")
+    assert.equal(await dispatches(page), 1)
+  } finally { await browser.close() }
+})
+
+test("adversarial: prefix labels, duplicate rows, quota observe/stop codes", async () => {
+  // Single-word prefix/vendor labels must never select a different model.
+  for (const label of ["Max", "Anthropic", "Router"]) {
+    const { browser, page } = await launch()
+    try {
+      const driver = createArenaCandidateDriver()
+      await assert.rejects(driver.selectExact(page, label, "text"),
+        /BROWSER_MODEL_UNAVAILABLE/)
+      assert.equal(await page.evaluate(
+        () => window.__arena.selected.Text), "Max Router")
+      assert.equal(await dispatches(page), 0)
+    } finally { await browser.close() }
+  }
+  // Duplicate exact rows in one picker window: catalogue ambiguous,
+  // never advertised as selectable.
+  {
+    const { browser, page } = await launch()
+    try {
+      await page.evaluate(() => {
+        const list = document.getElementById("pickerList")
+        new MutationObserver(() => {
+          const rows = [...list.querySelectorAll("[role=option]")]
+          if (rows.length && !list.dataset.dup) {
+            list.dataset.dup = "1"
+            list.appendChild(rows[1].cloneNode(true))
+          }
+        }).observe(list, { childList: true })
+      })
+      const driver = createArenaCandidateDriver()
+      await assert.rejects(driver.discoverCatalogue(page,
+        { mode: "Chat", modality: "Text" }),
+        /BROWSER_CATALOGUE_AMBIGUOUS/)
+      assert.equal(await dispatches(page), 0)
+    } finally { await browser.close() }
+  }
+  // Quota surface: observe reports the rate-limit stop and select
+  // fails with the exact quota code, not a mapping failure.
+  {
+    const { browser, page } = await launch({ quota: true })
+    try {
+      const driver = createArenaCandidateDriver(
+        { resolvePage: async () => page })
+      driver.bindProfile("fixture-profile")
+      const obs = await driver.observe()
+      assert.equal(obs.rateLimited, true)
+      assert.equal(obs.picker, null)
+      const error = await driver.selectExact(page, "claude-fixture-1", "text")
+        .then(() => null, (e) => e)
+      assert.match(error?.message ?? "", /BROWSER_SITE_ERROR/)
+      assert.equal(error?.quotaGate, "limit")
+      assert.equal(error?.notDispatched, true)
+      assert.equal(await dispatches(page), 0)
+    } finally { await browser.close() }
+  }
 })

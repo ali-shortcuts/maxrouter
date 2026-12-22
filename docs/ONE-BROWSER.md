@@ -1,5 +1,31 @@
 # MaxRouter — one browser, one window per site
 
+## Primary architecture (owner decision, 2026-12-21): the already-open browser
+
+The primary surface is **the owner's already-open Chrome/Edge**: each
+site opens as **one tab in that browser**, beside one
+`MaxRouter Confirm — <site>` tab, and **MaxRouter never launches a
+second Chrome** for Connect, sign-in, security verification,
+discovery, or chat. Security verification and sign-in happen only
+in the site tab; the Confirm tab only confirms/cancels and never
+asks for a password.
+
+Driving a tab inside an already-running everyday browser requires a
+**MaxRouter browser extension** (per-site host permissions only,
+content script on the exact site origin, native-messaging/localhost
+bridge to the plugin). Playwright/CDP cannot attach to an
+ordinary already-open Chrome profile, and MaxRouter must not enable
+remote debugging on, copy cookies from, or read the everyday
+profile. The extension never exports cookies/passwords, never
+solves or bypasses a security check, and only acts on tabs the
+owner opened through MaxRouter. Until that extension ships, the
+fallback is the single isolated MaxRouter window below with the
+site tab and Confirm tab together in it — the host helper URL is
+never opened in personal Chrome. Account separation inside one
+everyday profile is one signed-in identity per site; simultaneous
+isolated accounts remain an explicit profile-switch exception, not
+a silently launched second Chrome.
+
 The window model, in one paragraph: there is **one MaxRouter
 browser**. Each **site** gets at most **one window** inside it, and
 all of that site's models live inside that one site window —
@@ -58,7 +84,7 @@ Chromium and Playwright set hard limits, and this design does not
 pretend otherwise:
 
 - **A browser profile is a directory with its own cookie jar.**
-  Playwright's `launchPersistentContext(userDataDir)` starts one
+  Starting Chrome/Edge on a profile directory starts one
   browser process for that profile, with its own window(s). Tabs
   from different profiles can never share one window or one tab
   strip, and Playwright has no API to merge profile windows.

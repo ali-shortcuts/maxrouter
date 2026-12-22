@@ -21,6 +21,7 @@ import { randomUUID } from "node:crypto"
 import { privateDirectory } from "./checkpoint.mjs"
 import { profileRoot } from "./profiles.mjs"
 import { ArenaSectionSwitcher } from "./arena-switcher.mjs"
+import { renameAtomic } from "./local-text.mjs"
 
 export const MAX_ARENA_SWITCH_BYTES = 16_000
 const PROFILE_HASH = /^[a-f0-9]{64}$/
@@ -110,7 +111,7 @@ export class ArenaSwitchStore {
           await handle.writeFile(text, "utf8")
           await handle.sync()
         } finally { await handle.close() }
-        await rename(temp, target)
+        await renameAtomic(temp, target, { renameImpl: rename })
         try {
           const dirHandle = await open(this.directory(), "r")
           try { await dirHandle.sync() } finally { await dirHandle.close() }

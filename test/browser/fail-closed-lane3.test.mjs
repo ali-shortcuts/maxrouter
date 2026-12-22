@@ -139,7 +139,7 @@ describe("cookie entry cannot repair a missing map, even when the page cannot be
         locator: () => { throw new Error("unobservable") }
       }
       runtime.context = async () => ({
-        pages: () => [page], addCookies: async () => {},
+        pages: () => [page], clearCookies: async () => {}, addCookies: async () => {},
         close: async () => { closed++ }, once: () => {}, off: () => {}
       })
       try {
@@ -167,7 +167,7 @@ describe("cookie entry cannot repair a missing map, even when the page cannot be
       locator: () => { throw new Error("unobservable") }
     }
     runtime.context = async () => ({
-      pages: () => [page], addCookies: async () => {},
+      pages: () => [page], clearCookies: async () => {}, addCookies: async () => {},
       close: async () => {}, once: () => {}, off: () => {}
     })
     try {

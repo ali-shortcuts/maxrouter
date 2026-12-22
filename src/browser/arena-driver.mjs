@@ -158,9 +158,19 @@ export function canonicalArenaModelLabel(rawName) {
 export function arenaLabelMatches(rawName, label) {
   if (typeof rawName !== "string" || typeof label !== "string") return false
   const raw = rawName.replace(/\s+/g, " ").trim()
-  return raw === label || raw.endsWith(` ${label}`)
-    || raw.startsWith(`${label} `)
-    || canonicalArenaModelLabel(raw) === label
+  const wanted = label.replace(/\s+/g, " ").trim()
+  if (!raw || !wanted) return false
+  if (raw === wanted || canonicalArenaModelLabel(raw) === wanted) return true
+  // No prefix/suffix word matching: extra words beside a multi-word
+  // label are a different row until proven otherwise ("Claude
+  // Sonnet 4.5" / "GPT 5 Mini" / "Max Router Pro" are variants of
+  // "Claude Sonnet" / "GPT 5" / "Max Router", and "Not Claude
+  // Sonnet" is not that model either). Discovery canonicalizes a
+  // vendor-prefixed ID token to the label itself, so the closed
+  // discovery->selection loop needs only exact/canonical equality;
+  // anything else fails closed instead of clicking a variant and
+  // then verifying it with the same loose match.
+  return false
 }
 
 // ---- in-page structural engine -------------------------------------
@@ -280,13 +290,15 @@ function arenaDom({ action, arg = {} } = {}) {
     || (roleOf(el) === "link" && nameOf(el) === "New chat"))
   const sendButtons = () => byRoleName(["button"], ["Send message"])
   const stopButtons = () => byRoleName(["button"], ["Stop"])
-  const answers = () => {
+  const answers = (knownLabels = []) => {
     // Assistant scope: the smallest ancestor of a Like button that
     // holds exactly one Like+Dislike+Copy trio. Copy buttons in user
     // messages have no Like sibling and never form an answer. DOM
     // order is newest-first; reverse into chronological order.
+    // Containers ride along (never serialized) so quota/Generating
+    // scoping can exclude quoted text inside answers.
     const likes = byRoleName(["button"], ["Like"])
-    const found = []
+    const found = [], containers = []
     for (const like of likes) {
       let node = like.parentElement, container = null
       while (node && node !== document.body) {
@@ -300,13 +312,62 @@ function arenaDom({ action, arg = {} } = {}) {
         node = node.parentElement
       }
       if (!container) continue
+      containers.push(container)
       const clone = container.cloneNode(true)
       for (const el of clone.querySelectorAll("*"))
         if (["button", "link"].includes(
           (el.getAttribute("role") || implicitRole(el) || "").toLowerCase()))
           el.remove()
+      // Strip a first line only when it is a proven model label:
+      // a separate non-semantic leaf element before the body (never
+      // a paragraph/heading/list/code first line, however short)
+      // whose text is model-shaped — an ID-shaped token, the known
+      // router label, or a label the caller bound as known for this
+      // turn. Anything else is answer text and is preserved; an
+      // unproven pretty name stays in the answer with modelLabel
+      // null rather than corrupting the reply or the identity.
+      let modelLabel = null
+      const semanticTags = new Set(["P", "LI", "PRE", "BLOCKQUOTE",
+        "H1", "H2", "H3", "H4", "H5", "H6", "UL", "OL", "TABLE", "TR"])
+      const idTokenOf = (text) => text.split(" ").find((token) =>
+        /^[A-Za-z][\w.]*[-.][\w.-]*\d[\w.-]*$/.test(token)
+        || /^[A-Za-z][\w-]*\d[\w.-]*$/.test(token)
+          && token.includes("-"))
+      const provenLabel = (text) => Boolean(text)
+        && text.length <= 80 && text.split(" ").length <= 4
+        && !/[.!?:;]$/.test(text)
+        && (Boolean(idTokenOf(text))
+          || text === "Max Router" || text === "MaxRouter"
+          || (knownLabels ?? []).some((known) => known
+            && (text === known || idTokenOf(text) === known
+              || (String(known).includes(" ")
+                && (text.endsWith(` ${known}`)
+                  || text.startsWith(`${known} `))))))
+      let labelNode = clone
+      for (let depth = 0; depth < 6; depth++) {
+        const kids = [...labelNode.children]
+          .filter((kid) => clean(kid.innerText ?? kid.textContent))
+        if (kids.length >= 2) {
+          const first = kids[0]
+          const firstText = clean(first.innerText ?? first.textContent)
+          const leaf = !semanticTags.has(first.tagName)
+            && ![...first.querySelectorAll("*")].some((el) =>
+              semanticTags.has(el.tagName) || el.tagName === "DIV")
+          if (leaf && provenLabel(firstText)) {
+            modelLabel = firstText
+            first.remove()
+          }
+          break
+        }
+        if (kids.length === 1
+            && ["DIV", "SECTION", "ARTICLE"].includes(kids[0].tagName)) {
+          labelNode = kids[0]
+          continue
+        }
+        break
+      }
       // Detached clone innerText loses block boundaries; walk text
-      // nodes with block markers so the model-name line stays apart.
+      // nodes with block markers so lines stay apart.
       const blockTags = new Set(["P","DIV","LI","PRE","BLOCKQUOTE",
         "H1","H2","H3","H4","TR","SECTION","ARTICLE"])
       let raw = ""
@@ -320,14 +381,6 @@ function arenaDom({ action, arg = {} } = {}) {
       walk(clone)
       const lines = raw.split("\n").map((line) => line.trim())
         .filter(Boolean)
-      // The routed model-name text precedes the assistant text.
-      let modelLabel = null
-      if (lines.length > 1 && lines[0].length <= 80
-        && !/[.!?:;]$/.test(lines[0])
-        && lines[0].split(" ").length <= 4) {
-        modelLabel = lines[0]
-        lines.shift()
-      }
       const actions = [...container.querySelectorAll("*")]
         .filter((el) => visible(el) && roleOf(el) === "button")
         .map((el) => nameOf(el))
@@ -337,7 +390,7 @@ function arenaDom({ action, arg = {} } = {}) {
           copy: actions.includes("Copy"),
           retry: actions.includes("Retry") } })
     }
-    return found.reverse()
+    return { list: found.reverse(), containers }
   }
   const pickerState = () => {
     const found = pickerDialog()
@@ -415,14 +468,72 @@ function arenaDom({ action, arg = {} } = {}) {
     const terms = dialogs().filter((el) =>
       clean(el.innerText).includes("Terms")
       && !pickerDialog().includes(el))
+    // Quota/Generating are scoped structural signals, never
+    // whole-body text: an answer (or prompt/history) quoting
+    // "usage limit ... upgrade" or "Generating..." must not read
+    // as a quota gate or a busy turn — the former blocked dispatch,
+    // the latter blocked completion of the very answer quoting it.
+    const answerData = answers(arg.knownLabels ?? [])
+    const inAnswer = (el) =>
+      answerData.containers.some((c) => c.contains(el))
+    const inComposer = (el) => composerList.some((c) => c.contains(el))
+    const scoped = (el) => visible(el) && !inAnswer(el)
+      && !answerData.containers.some((c) => el.contains(c))
+      && !inComposer(el) && !inPicker(el)
     const alerts = all().filter((el) =>
-      visible(el) && roleOf(el) === "alert")
-    const alertText = alerts.map((el) => clean(el.innerText)).join(" ")
-    const bodyText = clean(document.body?.innerText ?? "")
-    const quota = /quota|usage limit|limit reached|out of (?:free )?(?:messages|credits)/i
-      .test(alertText)
-      || (/quota|usage limit/i.test(bodyText)
-        && /upgrade|sign in/i.test(bodyText))
+      scoped(el) && roleOf(el) === "alert")
+    const composerRect = composerList.length === 1
+      ? composerList[0].getBoundingClientRect() : null
+    const banners = composerRect ? all().filter((el) => {
+      if (!scoped(el)) return false
+      const position = getComputedStyle(el).position
+      if (position !== "fixed" && position !== "sticky") return false
+      const text = clean(el.innerText)
+      if (text.length < 8 || text.length > 300) return false
+      const rect = el.getBoundingClientRect()
+      const near = rect.right >= composerRect.left - 40
+        && rect.left <= composerRect.right + 40
+        && rect.bottom >= composerRect.top - 180
+        && rect.top <= composerRect.bottom + 40
+      return near && ![...el.children]
+        .some((child) => clean(child.innerText) === text)
+    }) : []
+    const quotaTexts = [
+      ...alerts,
+      ...dialogs().filter((el) => scoped(el)
+        && !pickerDialog().includes(el)),
+      ...all().filter((el) => scoped(el)
+        && (roleOf(el) === "status"
+          || ["polite", "assertive"].includes(
+            el.getAttribute("aria-live")))),
+      ...banners
+    ].map((el) => clean(el.innerText))
+      .filter((text) => text && text.length <= 600)
+    const quota = quotaTexts.some((text) =>
+      /quota|usage limit|limit reached|out of (?:free )?(?:messages|credits)/i
+        .test(text))
+    // Generating... counts only as the exact text of a leaf-most
+    // status/live element, or in a short cluster with the Stop
+    // control — the generating UI shape — never quoted prose.
+    const stops = stopButtons()
+    const generatingText = all().some((el) => {
+      if (!scoped(el)) return false
+      if (dialogs().some((d) => d.contains(el))) return false
+      if (clean(el.innerText) !== "Generating...") return false
+      if ([...el.children].some(
+        (child) => clean(child.innerText) === "Generating..."))
+        return false
+      if (roleOf(el) === "status"
+          || ["polite", "assertive"].includes(
+            el.getAttribute("aria-live"))) return true
+      let node = el
+      for (let depth = 0; depth < 5 && node?.parentElement; depth++) {
+        node = node.parentElement
+        if (stops.some((stop) => node.contains(stop))
+            && clean(node.innerText).length <= 120) return true
+      }
+      return false
+    })
     const mentions = controls().filter((el) =>
       ["button", "link"].includes(roleOf(el)) && !inPicker(el)
       && /^@\S/.test(nameOf(el)))
@@ -448,8 +559,8 @@ function arenaDom({ action, arg = {} } = {}) {
         enabled: sendButtons().some((el) => !disabledOf(el)) },
       newChat: { count: newChats().length,
         kind: newChats().length === 1 ? roleOf(newChats()[0]) : null },
-      answers: answers(),
-      generatingText: bodyText.includes("Generating..."),
+      answers: answerData.list,
+      generatingText,
       stop: { count: stopButtons().length,
         enabled: stopButtons().some((el) => !disabledOf(el)) },
       termsDialog: terms.length > 0,
@@ -523,9 +634,10 @@ function arenaDom({ action, arg = {} } = {}) {
     const matches = [...dialog.querySelectorAll("*")].filter((el) => {
       if (!visible(el) || roleOf(el) !== "option") return false
       const raw = nameOf(el)
-      return raw === arg.label || raw.endsWith(` ${arg.label}`)
-        || raw.startsWith(`${arg.label} `)
-        || canonical(raw) === arg.label
+      // Exact/canonical only, mirroring arenaLabelMatches: a
+      // variant row ("Claude Sonnet 4.5") must never satisfy a
+      // selection for its prefix label ("Claude Sonnet").
+      return raw === arg.label || canonical(raw) === arg.label
     })
     return clickUnique(matches, `pickerRow:${arg.label}`)
   }
@@ -646,9 +758,14 @@ export class ArenaCandidateDriver {
   async #dom(page, action, arg = {}) {
     return page.evaluate(arenaDom, { action, arg })
   }
-  async snapshot(page = null) {
+  async snapshot(page = null, { knownLabels = [] } = {}) {
     const target = await this.#page(page)
-    const snap = await this.#dom(target, "snapshot")
+    // The bound context label is a proven model label for first-line
+    // stripping; unbound pretty names are never guessed.
+    const labels = [...knownLabels,
+      ...(this.#context?.modelLabel ? [this.#context.modelLabel] : [])]
+    const snap = await this.#dom(target, "snapshot",
+      { knownLabels: labels })
     snap.challenge = await hasVisibleChallenge(target,
       { timeoutMs: 1500 }).catch(() => false)
     return snap
@@ -718,10 +835,31 @@ export class ArenaCandidateDriver {
   }
   async #requireValid(page, options) {
     const verdict = await this.validate(page, options)
-    if (!verdict.enabled)
+    if (!verdict.enabled) {
+      // A named stop is never collapsed into a mapping failure:
+      // challenge/Terms/quota/login keep their exact code and
+      // human-action flags (classifyArenaStop priority order).
+      const failures = verdict.failures
+      if (failures.includes("challengeAbsent"))
+        throw arenaCandidateError("BROWSER_CAPTCHA_REQUIRED",
+          "Arena challenge is showing; solve it yourself in the browser window, nothing was dispatched",
+          { notDispatched: true, challengeWaiting: true })
+      if (failures.includes("termsDialogAbsent"))
+        throw arenaCandidateError("ARENA_TERMS_HUMAN_CHOICE_REQUIRED",
+          "Arena Terms dialog requires a human choice; never accepted automatically and nothing was dispatched",
+          { notDispatched: true, humanChoiceRequired: true })
+      if (failures.includes("quotaAbsent"))
+        throw arenaCandidateError("BROWSER_SITE_ERROR",
+          "Arena quota/limit gate is showing; nothing was dispatched or resent",
+          { notDispatched: true, quotaGate: "limit" })
+      if (failures.includes("loginAbsent"))
+        throw arenaCandidateError("BROWSER_LOGIN_REQUIRED",
+          "Arena sign-in is required; nothing was dispatched",
+          { notDispatched: true })
       throw arenaCandidateError("BROWSER_MAPPING_REQUIRED",
         `Arena candidate locators did not validate uniquely on the current page (${verdict.failures.join(", ")}); failing closed with zero dispatch. Live plugin proof is pending owner sign-in.`,
         { notDispatched: true })
+    }
     return verdict
   }
   // Open the Mention dialog and collect the complete picker for one
@@ -773,6 +911,20 @@ export class ArenaCandidateDriver {
       snap = await this.#dom(page, "snapshot")
       if (!snap.picker) break
       const before = byLabel.size
+      // Duplicate rows in ONE visible window are ambiguous identity
+      // (the same row re-seen across scroll windows is not): a
+      // catalogue that lists a label twice cannot be selected
+      // uniquely, so it must not be advertised as selectable.
+      const windowLabels = new Map()
+      for (const row of snap.picker.rows) {
+        const windowLabel = canonicalArenaModelLabel(row.rawName)
+        if (!windowLabel) continue
+        if (windowLabels.has(windowLabel))
+          throw arenaCandidateError("BROWSER_CATALOGUE_AMBIGUOUS",
+            `Arena picker label ${windowLabel} appears on duplicate rows; identity ambiguous, nothing was dispatched`,
+            { notDispatched: true })
+        windowLabels.set(windowLabel, row.rawName)
+      }
       for (const row of snap.picker.rows) {
         const label = canonicalArenaModelLabel(row.rawName)
         if (!label) continue
@@ -818,6 +970,15 @@ export class ArenaCandidateDriver {
   // only when the unfiltered collection cannot prove the row absent
   // do we search the first word (Max) and match the exact option.
   async selectExact(page, label, sectionId) {
+    // Battle/Battle Mode/Side-by-Side are surfaces, never picker
+    // model labels: selecting one fails closed before any click,
+    // even if a drifted picker row carries the name.
+    if (typeof label === "string"
+        && ["battle", "battle mode", "side-by-side", "side by side"]
+          .includes(label.replace(/\s+/g, " ").trim().toLowerCase()))
+      throw arenaCandidateError("BROWSER_MODEL_UNAVAILABLE",
+        `Arena ${label} is a surface, not a selectable model label; nothing was dispatched`,
+        { notDispatched: true })
     const target = await this.#page(page)
     await this.#requireValid(target, { section: sectionId })
     const collected = await this.#collectPicker(target, sectionId)
@@ -1086,7 +1247,7 @@ export class ArenaCandidateDriver {
       busy,
       draftPresent: Boolean(snap.composer.value?.trim()),
       challenge: snap.challenge === true,
-      rateLimited: false, httpStatus: null, locked: false,
+      rateLimited: Boolean(snap.quotaGate), httpStatus: null, locked: false,
       loginRequired: snap.loginCount > 0 && !signedIn,
       termsRequired: false,
       termsGate: snap.termsDialog === true,
@@ -1188,6 +1349,8 @@ export class ArenaCandidateDriver {
       section: sectionId = this.#context?.section ?? "text",
       onSubmit = null, beforeSubmit = null, onEvent = null,
       expectedDrafts = [] } = options
+    const knownLabels = [expectedModel?.name, expectedModel?.fullName,
+      expectedModel?.label].filter(Boolean)
     if (!["text", "code"].includes(sectionId))
       throw arenaCandidateError("BROWSER_ARENA_SECTION_LOCKED",
         `Arena section ${sectionId} is explicit-owner-choice only and not dispatchable by the candidate driver; nothing was dispatched`,
@@ -1198,7 +1361,7 @@ export class ArenaCandidateDriver {
     }
     signal?.throwIfAborted()
     await this.#ensureSection(target, sectionId)
-    let snap = await this.snapshot(target)
+    let snap = await this.snapshot(target, { knownLabels })
     if (snap.termsDialog)
       throw arenaCandidateError("ARENA_TERMS_HUMAN_CHOICE_REQUIRED",
         "Arena Terms dialog requires a human choice in the browser window; it is never accepted automatically and nothing was dispatched",
@@ -1252,7 +1415,7 @@ export class ArenaCandidateDriver {
     const filled = await this.#dom(target, "fillComposer", { text: prompt })
     if (!filled?.ok) throw ambiguous("composer", filled?.count ?? 0)
     await delay(250, signal)
-    snap = await this.snapshot(target)
+    snap = await this.snapshot(target, { knownLabels })
     if (normalize(snap.composer.value) !== normalize(prompt))
       throw arenaCandidateError("BROWSER_COMPOSER_MISMATCH",
         "The Arena composer altered the prompt; nothing was sent",
@@ -1262,7 +1425,7 @@ export class ArenaCandidateDriver {
     // full locator set in the draft phase immediately before dispatch.
     const sendDeadline = Date.now() + 5_000
     for (;;) {
-      snap = await this.snapshot(target)
+      snap = await this.snapshot(target, { knownLabels })
       if (snap.send.count === 1 && snap.send.enabled) break
       if (Date.now() > sendDeadline)
         throw arenaCandidateError("BROWSER_SEND_DISABLED",
@@ -1275,7 +1438,7 @@ export class ArenaCandidateDriver {
     if (beforeSubmit) {
       await beforeSubmit()
       signal?.throwIfAborted()
-      snap = await this.snapshot(target)
+      snap = await this.snapshot(target, { knownLabels })
       if (normalize(snap.composer.value) !== normalize(prompt)
         || snap.answers.length !== expectedAnswers
         || snap.termsDialog || snap.challenge)
@@ -1295,10 +1458,10 @@ export class ArenaCandidateDriver {
         "Arena Send click could not be proven unique at dispatch; the turn is recorded uncertain and will not be resent",
         { notDispatched: false })
     const deadline = Date.now() + timeoutMs
-    let lastText = null, stableSince = Date.now(), sawBusy = false
+    let lastText = null, stableSince = Date.now(), sawBusy = false, quotaSince = null
     for (;;) {
       await delay(300)
-      snap = await this.snapshot(target).catch(() => null)
+      snap = await this.snapshot(target, { knownLabels }).catch(() => null)
       if (!snap) {
         if (Date.now() > deadline)
           throw arenaCandidateError("BROWSER_TURN_UNCERTAIN",
@@ -1323,6 +1486,19 @@ export class ArenaCandidateDriver {
           { notDispatched: false, challengeWaiting: true })
       const busy = snap.generatingText && snap.stop.enabled
       if (busy && !sawBusy) { sawBusy = true; emit("busy-seen", {}) }
+      // Quota gate after dispatch with no new answer is terminal
+      // site-refused evidence even beside a parked Stop/Generating
+      // (busy must not veto it into an uncertain bound-length
+      // timeout). A short stability window keeps a transient banner
+      // flap from killing a recovering turn; an answer landing
+      // resets it and the landed-answer branch decides instead.
+      if (snap.quotaGate && snap.answers.length === expectedAnswers) {
+        quotaSince ??= Date.now()
+        if (Date.now() - quotaSince >= 1000)
+          throw arenaCandidateError("BROWSER_SITE_ERROR",
+            "Arena quota/limit gate refused the turn; never resent",
+            { notDispatched: false, quotaGate: snap.quotaGate })
+      } else quotaSince = null
       if (snap.answers.length > expectedAnswers + 1)
         throw arenaCandidateError("BROWSER_AMBIGUOUS_RESPONSE",
           "More than one new Arena assistant answer appeared in one turn; refusing to merge or guess, never resent",
@@ -1341,13 +1517,15 @@ export class ArenaCandidateDriver {
             throw arenaCandidateError("BROWSER_AMBIGUOUS_RESPONSE",
               "Arena completed answer is empty; refusing to serve it as a final answer",
               { notDispatched: false })
-          emit("completion", { outcome: "complete",
-            counts: { ans: snap.answers.length } })
+          emit("completion", { outcome: "complete", dispatchCount: 1,
+            counts: { ans: snap.answers.length,
+              expected: expectedAnswers,
+              ansTextLen: Math.min(100_000, latest.text.length) } })
           return latest.text
         }
-        if (snap.errorCount > 0 && !busy)
+        if ((snap.errorCount > 0 || snap.quotaGate) && !busy)
           throw arenaCandidateError("BROWSER_AMBIGUOUS_RESPONSE",
-            "Arena error surface beside a landed answer is ambiguous; never resent",
+            "Arena error/quota surface beside a landed answer is ambiguous; never resent",
             { notDispatched: false })
       } else if (!busy && snap.errorCount > 0
         && snap.answers.length === expectedAnswers) {

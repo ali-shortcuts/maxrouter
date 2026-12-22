@@ -27,7 +27,8 @@ export function validConversationKey(value) {
 }
 export function conversationScope(headers, body = {}) {
   const supplied = [headers.get(CONVERSATION_HEADER), headers.get(LEGACY_CONVERSATION_HEADER),
-    headers.get("x-opencode-session"), body.conversation_id]
+    headers.get("x-opencode-session"), headers.get("x-opencode-session-id"),
+    body.conversation_id]
     .filter((value) => value !== undefined && value !== null)
   const agents = [headers.get(AGENT_HEADER), headers.get(LEGACY_AGENT_HEADER)]
     .filter((value) => value !== undefined && value !== null)
@@ -39,6 +40,17 @@ export function conversationScope(headers, body = {}) {
   return { key: key ?? null, agent }
 }
 export function digest(text) { return createHash("sha256").update(text).digest("hex") }
+// Host agent shape: a label string, or an object carrying {name} /
+// {id}. The first non-empty string label wins — an empty name must
+// not shadow a valid id and degrade the turn into the shared
+// unscoped namespace. An object with no usable label is returned
+// unchanged so callers forward the invalid-agent sentinel (F11).
+export function agentLabelOf(agent) {
+  if (!agent || typeof agent !== "object" || Array.isArray(agent)) return agent
+  for (const candidate of [agent.name, agent.id])
+    if (typeof candidate === "string" && candidate !== "") return candidate
+  return agent
+}
 export function messageKeys(messages) {
   // Call transcriptOf first: it validates each text/tool message and bounds.
   return messages.map((message) => {
@@ -50,8 +62,17 @@ export function messageKeys(messages) {
     const text = typeof message.content === "string" ? message.content
       : Array.isArray(message.content) ? message.content.map((part) => part.text).join("\n")
         : ""
-    if (message.role === "tool")
-      return digest(JSON.stringify(["tool", message.tool_call_id, message.name ?? "", text]))
+    if (message.role === "tool") {
+      // Error state is rendered into the prompt (ERROR framing), so
+      // it is part of history identity: a success and a failure with
+      // identical text must never share one conversation key. The
+      // success form keeps the historical key shape.
+      const failed = message.is_error === true || message.isError === true
+        || message.status === "error"
+      return digest(JSON.stringify(failed
+        ? ["tool-error", message.tool_call_id, message.name ?? "", text]
+        : ["tool", message.tool_call_id, message.name ?? "", text]))
+    }
     return digest(JSON.stringify([message.role, text]))
   })
 }

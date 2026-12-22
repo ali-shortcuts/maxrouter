@@ -21,8 +21,9 @@ for (let i = 0; i < args.length; i++) {
     process.exit(2)
   }
 }
-if (!Number.isFinite(seed) || !Number.isInteger(iterations)) {
-  console.error("ACCEPTANCE_MATRIX_ARGUMENT_INVALID: --seed/--iterations need numbers")
+if (!Number.isFinite(seed) || !Number.isInteger(iterations) ||
+    iterations < 1 || iterations > 25) {
+  console.error("ACCEPTANCE_MATRIX_ARGUMENT_INVALID: --seed needs a number, --iterations must be an integer 1..25")
   process.exit(2)
 }
 const problems = matrixGroundingProblems()

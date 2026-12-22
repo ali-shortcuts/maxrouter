@@ -12,7 +12,7 @@ test("CLI help exposes the distinct manual Google connection flag", () => {
   expect(text).toContain("own-site cookies")
   expect(text).not.toContain("legacy")
   expect(text).not.toContain("cookie-paste commands")
-})
+}, 30_000) // spawns the CLI subprocess; slow disks/load exceed the 5s default
 
 test("CLI logs the chosen connection path before the helper instructions", async () => {
   const { runConnection } = await commandModule()

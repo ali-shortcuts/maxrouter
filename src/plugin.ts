@@ -1,13 +1,14 @@
 // The OpenCode 2.x adapter is the canonical runtime implementation.
-// Real 2.6.4 loads the package "./server" entrypoint (opencode.mjs),
-// which re-exports this same default {id, setup} next to the eight V1
-// provider functions; this build entry mirrors it for TS consumers.
+// Real 2.6.4 loads the package "./server" entrypoint (opencode2.mjs)
+// for its default {id, setup}; the root entry (opencode.mjs) carries
+// only the named V1/Magpie provider functions. This build entry
+// mirrors the 2.x default for TS consumers.
 // Keep this TypeScript build entry as a thin compatibility surface; do not
 // duplicate provider state. The runtime it re-exports carries the shared
 // host contract: scoped ui2- model ids on the legacy site entries
 // (legacy migrated once with verifiable scope; account-bound entries
 // from accountSitePlugins advertise ui3- ids on their account
-// route), capability-honest name suffixes with tool_call
+// route), exact site-label model names with tool_call
 // downgrade after >=2 marker failures, F11 sentinel headers for invalid
 // session/agent identity, stall form notification with checkpoint id,
 // and fail-closed auxiliary kinds (compaction is host-local, never a

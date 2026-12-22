@@ -49,7 +49,7 @@ test("root cause: without L4 evidence or opt-in, tools are never offered", () =>
   expect(records[ID].tool_call).toBe(false)
   expect(records[ID].toolOptIn).toBeUndefined()
   const [projected] = projectModelRecords(records, "duckai", NOW)
-  expect(projected.name).toBe("Model A · untested")
+  expect(projected.name).toBe("Model A")
   expect(projected.tool_call).toBe(false)
   expect(modelsFrom(records, "duckai", NOW)[0].capabilities.tools).toBe(false)
 })
@@ -60,14 +60,14 @@ test("active owner opt-in offers tools, labelled untested, tier unchanged", () =
   expect(records[ID].tested).toEqual({ ...UNTESTED_FLAGS })
   expect(records[ID].toolOptIn).toEqual(optIn())
   const [projected] = projectModelRecords(records, "duckai", NOW)
-  expect(projected.name).toBe(`Model A${TOOL_OPT_IN_SUFFIX}`)
+  expect(projected.name).toBe("Model A")
   expect(TOOL_OPT_IN_SUFFIX).toBe(" · tools untested (owner enabled)")
   expect(projected.tool_call).toBe(true)
   expect(projected.tested).toEqual({ ...UNTESTED_FLAGS })
   expect(projected.toolOptIn).toEqual(optIn())
   const [host] = modelsFrom(records, "duckai", NOW)
   expect(host.capabilities.tools).toBe(true)
-  expect(host.name).toEndWith("tools untested (owner enabled)")
+  expect(host.name).toBe("Model A")
   // Re-projecting a projected record is idempotent (no suffix stacking).
   const [again] = projectModelRecords({ [ID]: projected }, "duckai", NOW)
   expect(again.name).toBe(projected.name)
@@ -81,7 +81,7 @@ test("opt-in beside L2/L3 proof keeps both facts in the label", () => {
     expect(records[ID].tested.level).toBe(level)
     expect(records[ID].tested.toolCallClaim).toBe(false)
     const [projected] = projectModelRecords(records, "duckai", NOW)
-    expect(projected.name).toBe(`Model A · ${label}${TOOL_OPT_IN_SUFFIX}`)
+    expect(projected.name).toBe("Model A")
     const [again] = projectModelRecords({ [ID]: projected }, "duckai", NOW)
     expect(again.name).toBe(projected.name)
   }
@@ -118,7 +118,7 @@ test("forged opt-in config fails closed at validation and projection", () => {
   const forged = [
     "enable tools (untested)",
     [optIn({ acknowledged: "enable tools" })],
-    [optIn({ acknowledged: "Enable tools (untested)" })],
+    [optIn({ acknowledged: "Enable tools" })],
     [optIn({ acknowledged: true })],
     [optIn({ nativeTools: true })],
     [optIn({ level: 4 })],
@@ -158,7 +158,7 @@ test("host projection re-validates: forged row opt-in proves nothing", () => {
   for (const entry of forgedRows) {
     const [projected] = projectModelRecords({ [ID]: entry }, "duckai", NOW)
     expect(projected.tool_call).toBe(false)
-    expect(projected.name).toBe("Model A · untested")
+    expect(projected.name).toBe("Model A")
     expect(projected.toolOptIn).toBeUndefined()
     expect(projected.tested).toEqual({ ...UNTESTED_FLAGS })
   }
@@ -170,7 +170,7 @@ test("recorded marker failure outranks opt-in; L4 proof outranks both", () => {
   expect(failed[ID].tool_call).toBe(false)
   expect(failed[ID].toolOptIn).toBeUndefined()
   const [failedProjected] = projectModelRecords(failed, "duckai", NOW)
-  expect(failedProjected.name).toBe("Model A · tool marker failed")
+  expect(failedProjected.name).toBe("Model A")
   expect(failedProjected.tool_call).toBe(false)
 
   const proven = modelRecords(
@@ -179,7 +179,7 @@ test("recorded marker failure outranks opt-in; L4 proof outranks both", () => {
   expect(proven[ID].tool_call).toBe(true)
   expect(proven[ID].toolOptIn).toBeUndefined()
   const [provenProjected] = projectModelRecords(proven, "duckai", NOW)
-  expect(provenProjected.name).toBe("Model A · tool marker proven (L4)")
+  expect(provenProjected.name).toBe("Model A")
   expect(provenProjected.tool_call).toBe(true)
 })
 

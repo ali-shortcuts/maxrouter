@@ -20,10 +20,14 @@ import {
 // follows validated unexpired L4+ flags, or a live owner tool opt-in
 // for the exact scoped identity (risk acceptance, labelled "tools
 // untested (owner enabled)", never a tier claim; a recorded marker
-// failure outranks it). No other switch flips it. OpenCode forwarding
-// below is capability-blind (the host gates its offer on the
-// advertised boolean); DSH has no such boolean, so its adapter gates
-// schemas on the same evidence before forwarding (hosts2 lane).
+// failure outranks it). No other switch flips it. The OpenCode 2.x
+// adapter forwarding below is capability-blind — it hands the host
+// body verbatim to the provider fetch, and the provider fetch gate
+// (Magpie's gateway drops toolcall, so advertisement alone cannot
+// gate) refuses tool-bearing turns for untested/marker-failed
+// identities before any schema or website turn is spent; DSH has no
+// capability boolean either, so its adapter gates schemas on the
+// same evidence before forwarding (hosts2 lane).
 
 const flagsAt = (level, extra = {}) => ({
   level, listed: level >= 0, selectable: level >= 1, answers: level >= 2,
@@ -50,11 +54,11 @@ test("OpenCode/V1 advertisement: tools only on validated L4+, untested stays sel
   )
   const models = modelsFrom(list, "duckai")
   expect(models.map((m) => [m.name, m.capabilities.tools, m.enabled, m.status])).toEqual([
-    ["Model a · untested", false, true, "active"],
-    ["Model b · untested", false, true, "active"],
-    ["Model c · tool marker proven (L4)", true, true, "active"],
-    ["Model d · tool marker failed", false, true, "active"],
-    ["Model e · untested", false, true, "active"]
+    ["Model a", false, true, "active"],
+    ["Model b", false, true, "active"],
+    ["Model c", true, true, "active"],
+    ["Model d", false, true, "active"],
+    ["Model e", false, true, "active"]
   ])
   // V1/Magpie records carry the identical rule, never a second claim.
   expect(projectModelRecords(list, "duckai").map((m) => m.tool_call))
@@ -83,18 +87,18 @@ test("owner opt-in flips only its exact identity, labelled untested; every other
   )
   const models = modelsFrom(list, "duckai", now)
   expect(models.map((m) => [m.name, m.capabilities.tools])).toEqual([
-    ["Model a · tools untested (owner enabled)", true],
-    ["Model b · untested", false],
-    ["Model c · untested", false],
-    ["Model d · untested", false],
-    ["Model e · untested", false],
-    ["Model f · tool marker failed", false]
+    ["Model a", true],
+    ["Model b", false],
+    ["Model c", false],
+    ["Model d", false],
+    ["Model e", false],
+    ["Model f", false]
   ])
   // V1/Magpie records carry the identical rule and label.
   const records = projectModelRecords(list, "duckai", now)
   expect(records.map((m) => m.tool_call))
     .toEqual([true, false, false, false, false, false])
-  expect(records[0].name).toBe("Model a · tools untested (owner enabled)")
+  expect(records[0].name).toBe("Model a")
   expect(records[0].tested.level).toBe(-1)
   // No generic projection parameter enables tools for an untested model.
   expect(modelsFrom(duckList(duckEntry("a")), "duckai", now)[0].capabilities.tools)
@@ -180,7 +184,7 @@ const hostEvent = (kind, body) => ({
   })
 })
 
-test("OpenCode forwarding is capability-blind: untested and L4 models get host tools+system verbatim", async () => {
+test("OpenCode adapter forwarding is capability-blind to the provider fetch (which gates): untested and L4 bodies verbatim", async () => {
   for (const [label, extra, advertised] of [
     ["untested", {}, false],
     ["L4", { tool_call: true, tested: flagsAt(4) }, true]
@@ -243,7 +247,7 @@ test("DSH advertisement carries no tool-capability field at any tier", () => {
     { id: `ui2-${"b".repeat(32)}`, name: "Proven", modelTestFlags: flagsAt(4) }
   ]
   const infos = modelInfosFromCatalog("maxrouter-gemma", catalog)
-  expect(infos.map((m) => m.name)).toEqual(["Untested (untested)", "Proven (L4 tool proven)"])
+  expect(infos.map((m) => m.name)).toEqual(["Untested", "Proven"])
   // No tools/tool_call/context field is invented for either tier, so
   // DSH tool offering cannot be gated by this adapter's claim; the
   // active ToolSchema[] in each request is the only tool signal.
@@ -299,21 +303,22 @@ test("DSH tool schemas align with the runtime contract (omitted type, duplicates
   // Malformed schemas fail closed in the adapter, before any harness
   // or browser work: non-object parameters, a non-object type,
   // duplicate names (ambiguous call target), a non-string description
-  // and more tools than the bridge bound (MAX_TOOL_COUNT = 64).
+  // and more tools than the bridge bound (MAX_TOOL_COUNT = 128, the
+  // shared bound every host face mirrors).
   const bad = [
     [{ name: "read", description: "", parameters: [] }],
     [{ name: "read", description: "", parameters: null }],
     [{ name: "read", description: "", parameters: { type: "string" } }],
     [{ name: "read", description: 42, parameters: { type: "object" } }],
     [dshBase.tools[0], dshBase.tools[0]],
-    Array.from({ length: 65 }, (_, i) =>
+    Array.from({ length: 129 }, (_, i) =>
       ({ name: `tool_${i}`, description: "", parameters: { type: "object" } }))
   ]
   for (const tools of bad)
     expect(() => browserChatRequest({ ...dshBase, tools })).toThrow("BROWSER_TOOL_SCHEMA_INVALID")
-  const atBound = browserChatRequest({ ...dshBase, tools: Array.from({ length: 64 }, (_, i) =>
+  const atBound = browserChatRequest({ ...dshBase, tools: Array.from({ length: 128 }, (_, i) =>
     ({ name: `tool_${i}`, description: "", parameters: { type: "object" } })) })
-  expect(atBound.tools).toHaveLength(64)
+  expect(atBound.tools).toHaveLength(128)
 })
 
 test("DSH tool-result framing: exact content, correlation id and is_error reach the bridge", () => {
@@ -367,19 +372,19 @@ test("DSH owner opt-in is labelled tools-untested; forged/expired/mismatched opt
     { id: id("4"), name: "Proven", modelTestFlags: flagsAt(4), toolOptIn: optInFor(id("4")) }
   ]
   expect(modelInfosFromCatalog("maxrouter-gemma", catalog, now).map((m) => m.name)).toEqual([
-    "Opted (tools untested, owner enabled)",
-    "Opted L3 (L3 proven; tools untested, owner enabled)",
-    "Expired (untested)",
-    "Forged ack (untested)",
-    "Mismatch (untested)",
-    "Too long (untested)",
-    "Extra field (untested)",
-    "Revoked (untested)",
-    "Failed (tool test failed)",
-    "Proven (L4 tool proven)"
+    "Opted",
+    "Opted L3",
+    "Expired",
+    "Forged ack",
+    "Mismatch",
+    "Too long",
+    "Extra field",
+    "Revoked",
+    "Failed",
+    "Proven"
   ])
   expect(resolvedModelFromCatalog("maxrouter-gemma", id("a"), catalog, now).name)
-    .toBe("Opted (tools untested, owner enabled)")
+    .toBe("Opted")
 })
 
 test("catalogue names cannot forge a capability suffix on either host face", () => {
@@ -392,10 +397,10 @@ test("catalogue names cannot forge a capability suffix on either host face", () 
     { id: `ui2-${"c".repeat(32)}`, name: "Fake (tools untested, owner enabled)" }
   ], now)
   expect(dsh.map((m) => m.name)).toEqual([
-    "Fake (untested)", "Fake (untested)", "Fake (untested)"])
+    "Fake", "Fake", "Fake"])
   const entry = duckEntry("a", { name: "Model a · tool marker proven (L4) · untested" })
   expect(projectModelRecords(duckList(entry), "duckai", now)[0].name)
-    .toBe("Model a · untested")
+    .toBe("Model a")
   expect(modelsFrom(duckList(entry), "duckai", now)[0].capabilities.tools).toBe(false)
 })
 

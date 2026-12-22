@@ -1,5 +1,8 @@
 # Publishing a GitHub release runs this workflow at its tag. Pushing to
 # main alone never publishes anything.
+# NOTE (delivery): the GitHub connector used for the v0.4 snapshot has no
+# workflows permission, so this file must be uploaded via the signed-in
+# browser at delivery; do not assume a connector push carried it.
 name: release
 
 on:
@@ -8,6 +11,7 @@ on:
 
 permissions:
   contents: write # to attach the tarball + SBOM to the GitHub release
+  checks: read # to verify the exact commit's CI check runs are green
   id-token: write # OIDC for npm provenance
   actions: read
 
@@ -18,6 +22,59 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+
+      # CI-green gate: a release may only ship from the exact commit
+      # whose CI (unit matrix, audit, DSH types, all 16 browser
+      # shards, tarball smoke) completed green. The browser suite is
+      # deliberately not re-run in this job (see below), so this
+      # gate is what makes that safe: no green CI for this SHA, no
+      # release. Opt-in review jobs are not required checks.
+      - name: exact commit CI is green (browser shards included)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" \
+            --paginate \
+            --jq '.check_runs[] | [.id, .name, .status, (.conclusion // "")] | @tsv' \
+            > "$RUNNER_TEMP/check-runs.tsv"
+          node -e "
+          const fs = require('node:fs');
+          const latest = new Map();
+          for (const line of fs.readFileSync(process.env.RUNNER_TEMP + '/check-runs.tsv', 'utf8').split('\\n')) {
+            if (!line) continue;
+            const [id, name, status, conclusion] = line.split('\\t');
+            if (!latest.has(name) || Number(id) > latest.get(name).id)
+              latest.set(name, { id: Number(id), status, conclusion });
+          }
+          const required = [
+            'unit (ubuntu-latest, node 20)',
+            'unit (ubuntu-latest, node 22)',
+            'unit (windows-latest, node 22)',
+            'dependency audit (runtime, high+ fails)',
+            'DSH adapter types (0.3.0-rc.4)',
+            'installed tarball smoke',
+            ...Array.from({ length: 8 }, (_, i) =>
+              'real Chromium ui-' + (i + 1) + '/8, synthetic UI only'),
+            ...Array.from({ length: 8 }, (_, i) =>
+              'real Chromium files-' + (i + 1) + '/8, synthetic UI only'),
+          ];
+          const bad = required.filter((name) => {
+            const run = latest.get(name);
+            return !run || run.status !== 'completed'
+              || run.conclusion !== 'success';
+          });
+          if (bad.length) {
+            console.error('CI is not green for ' + process.env.GITHUB_SHA
+              + '; missing/not-successful required checks:');
+            for (const name of bad)
+              console.error(' - ' + name + ': '
+                + JSON.stringify(latest.get(name) || null));
+            process.exit(1);
+          }
+          console.log('CI green for ' + process.env.GITHUB_SHA + ': '
+            + required.length + ' required checks successful');
+          "
 
       - uses: actions/setup-node@v4
         with:
@@ -33,10 +90,21 @@ jobs:
           node -e "
           const p = require('./package.json');
           const tag = process.env.GITHUB_REF_NAME;
-          // Owner display version is two numbers (v0.2); package.json
-          // keeps the internal three-part semver form for npm tooling only.
+          // Owner display version is exactly two numbers (v0.4); a
+          // three-number tag (vX.Y.0) or any other shape is refused.
+          // package.json keeps the internal three-part semver form
+          // for npm tooling only, and it must be the X.Y.0 form of
+          // the tag.
+          if (!/^v\d+\.\d+$/.test(tag)) {
+            console.error('tag ' + tag + ' is not an exact two-number version tag (vX.Y)');
+            process.exit(1);
+          }
           const display = 'v' + p.version.replace(/\.0$/, '');
-          if (display !== tag && 'v' + p.version !== tag) {
+          if (p.version !== tag.slice(1) + '.0') {
+            console.error('package version ' + p.version + ' is not the internal form of tag ' + tag);
+            process.exit(1);
+          }
+          if (display !== tag) {
             console.error('tag ' + tag + ' does not match package version ' + p.version);
             process.exit(1);
           }
@@ -46,17 +114,16 @@ jobs:
       - name: install dependencies, build and test
         run: |
           npm ci --no-audit --no-fund
-          # npm test runs the browser UI suite too, so Chromium must be
-          # installed before it. Retry only the install step (apt mirror
-          # flakes); tests themselves never retry.
-          for attempt in 1 2 3; do
-            if npx playwright-core install --with-deps chromium; then break; fi
-            if [ "$attempt" = 3 ]; then exit 1; fi
-            sleep $((attempt * 15))
-          done
           npm run build
           npm run typecheck
-          npm test
+          npm run test:unit
+          # Deliberately NOT the whole `npm test` here: the Chromium
+          # browser suite takes ~33 minutes unsharded and would risk
+          # this job's timeout. It is not skipped silently — CI
+          # (ci.yml) runs it sharded (16 browser shards) on the exact
+          # commit, and a release must only be published from a commit
+          # whose CI, browser shards included, is green. This step
+          # re-proves build, types and the unit suite at the tag.
 
       - name: pack
         run: |
@@ -65,15 +132,18 @@ jobs:
           # three-part pack filename to the display name (for example
           # maxrouter-0.2.tgz) before smoke test, release attach and
           # any npm publish, so no three-number filename is presented.
-          packed=$(ls maxrouter-*.tgz | head -1)
+          version=$(node -p "require('./package.json').version")
+          packed="maxrouter-$version.tgz"
           display="maxrouter-${GITHUB_REF_NAME#v}.tgz"
+          test -f "$packed"
           if [ "$packed" != "$display" ]; then mv "$packed" "$display"; fi
           ls -l "$display"
 
       - name: package exports and doctor smoke test from the tarball
         run: |
           set -euo pipefail
-          TARBALL=$(ls *.tgz | head -1)
+          TARBALL="maxrouter-${GITHUB_REF_NAME#v}.tgz"
+          test -f "$GITHUB_WORKSPACE/$TARBALL"
           CONSUMER=$(mktemp -d)
           cd "$CONSUMER"
           npm init -y > /dev/null
@@ -83,14 +153,19 @@ jobs:
       - name: SBOM
         run: npm sbom --sbom-format cyclonedx --omit dev > sbom.cyclonedx.json
 
+      # Exact asset names only, no glob: a stray tarball in the
+      # workspace must never attach to the release. Uploading assets
+      # does not touch the release body (owner rule: body stays
+      # empty, title/tag/assets only).
       - name: attach the tarball and SBOM to the GitHub release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            *.tgz
-            sbom.cyclonedx.json
-          # Owner rule: release body stays empty (title/tag/assets only).
-          generate_release_notes: false
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tarball="maxrouter-${GITHUB_REF_NAME#v}.tgz"
+          test -f "$tarball"
+          test -f sbom.cyclonedx.json
+          gh release upload "$GITHUB_REF_NAME" "$tarball" sbom.cyclonedx.json --clobber
 
       - name: publish to npm if configured
         env:
@@ -98,10 +173,13 @@ jobs:
           NPM_PUBLISH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
-          mode="${NPM_PUBLISH_MODE:-auto}"
-          if [[ "$mode" == auto ]]; then
-            if [[ -n "$NPM_PUBLISH_TOKEN" ]]; then mode=token; else mode=off; fi
-          fi
+          # Fail-closed: npm publishing is OFF by default. Only an
+          # explicit NPM_PUBLISH_MODE=token publishes. Unset, empty,
+          # 'off' or 'auto' never publish — a stray NPM_TOKEN secret
+          # alone must not turn publication on. Any other value is
+          # an error, not a guess.
+          mode="${NPM_PUBLISH_MODE:-off}"
+          if [[ "$mode" == auto ]]; then mode=off; fi
           case "$mode" in
             off)
               echo 'npm publication skipped; use the GitHub tarball. See CONTRIBUTING.md to enable npm.' >> "$GITHUB_STEP_SUMMARY"
@@ -122,21 +200,15 @@ jobs:
               printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
               trap 'rm -f "$NPM_CONFIG_USERCONFIG"' EXIT
               ;;
-            trusted)
-              # Avoid inheriting a placeholder or passing the token secret to
-              # npm while exchanging the workflow's OIDC identity.
-              unset NODE_AUTH_TOKEN NPM_TOKEN NPM_PUBLISH_TOKEN
-              npm install --global npm@11 --no-audit --no-fund --registry https://registry.npmjs.org
-              ;;
             *)
-              echo '::error::NPM_PUBLISH_MODE must be auto, off, token or trusted.'
+              echo '::error::NPM_PUBLISH_MODE must be exactly token to publish, or off/unset to skip.'
               exit 1
               ;;
           esac
           unset NPM_PUBLISH_TOKEN
           tarball="./maxrouter-${GITHUB_REF_NAME#v}.tgz"
           test -f "$tarball"
-          version="${GITHUB_REF_NAME#v}"
+          version="$(node -p "require('./package.json').version")"
           tag=latest
           if [[ "$version" == *-* ]]; then tag=next; fi
           if ! npm publish "$tarball" --registry https://registry.npmjs.org --provenance --access public --tag "$tag"; then

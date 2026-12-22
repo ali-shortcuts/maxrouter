@@ -47,20 +47,22 @@ const LOGIN_LABELS = Object.freeze([
 export async function probeClearanceState(page, site) {
   let onSite = false
   try { onSite = isSitePage(site, page.url()) } catch { onSite = false }
-  const challenge = await hasVisibleChallengeState(page, { timeoutMs: 2000 })
-    .catch(() => null)
-  if (challenge !== false)
-    return { state: "challenge", challenge, observed: null, loginControls: 0, onSite }
-  // Cloudflare interstitial titles ("Just a moment...") mean the
-  // check is still running even if the widget frame already left.
+  // Interstitial title first: while the site's own check page is
+  // up, polling must not evaluate script inside it at all — the
+  // human is interacting there and observation stays title-only
+  // until the site itself moves the page on.
   let interstitialTitle = false
   try {
     const title = await page.title()
     interstitialTitle = typeof title === "string"
       && /just a moment|attention required|checking your browser/i.test(title)
-  } catch { interstitialTitle = true }
+  } catch { interstitialTitle = false }
   if (interstitialTitle)
     return { state: "challenge", challenge: true, observed: null, loginControls: 0, onSite }
+  const challenge = await hasVisibleChallengeState(page, { timeoutMs: 2000 })
+    .catch(() => null)
+  if (challenge !== false)
+    return { state: "challenge", challenge, observed: null, loginControls: 0, onSite }
   const observed = await observeAuthenticatedSession(page, site).catch(() => null)
   let loginControls = 0
   try {
@@ -136,12 +138,12 @@ export async function waitForHumanClearance(page, site, {
 export function clearanceInstructions(label) {
   return `${label} is showing a human check (HTTP 403, `
     + "BROWSER_ACCESS_DENIED) in the isolated "
-    + "browser window, which stays open in front. Click \"Verify you are "
+    + "browser window, which stays open in front. This is ONE MaxRouter window with TWO tabs: verify ONLY in the website tab, then switch to the MaxRouter Confirm tab in the same window. Your personal Chrome is not used. Click \"Verify you are "
     + "human\" yourself in that window and let the site finish; MaxRouter "
     + "never clicks, solves, reloads or retries the check. It watches "
     + "the page structure only: once the real site or its sign-in page "
     + "appears, sign in manually there (Continue with Google only if "
-    + "offered), then return here and confirm to discover models. "
+    + "offered), then switch to the MaxRouter Confirm tab in the same window and confirm to discover models. "
     + "Nothing was dispatched, and the isolated profile is preserved "
     + "if the check does not clear. "
 }

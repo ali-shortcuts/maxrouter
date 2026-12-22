@@ -143,15 +143,24 @@ jobs:
         run: >-
           node --test --test-concurrency=1
           --test-shard=${{ matrix.file_shard }}
+          test/browser/adv-drivers-content.node.mjs
+          test/browser/agent-proof-arena-deepseek.node.mjs
           test/browser/arena-driver.node.mjs
+          test/browser/cdp-launch.node.mjs
           test/browser/deepseek-driver.node.mjs
+          test/browser/deepseek-extension-audit.node.mjs
           test/browser/deepseek-login-wall.node.mjs
           test/browser/duck-busy-monitor.node.mjs
+          test/browser/duck-dispatch-ui.node.mjs
           test/browser/duck-gemma-reverify.node.mjs
           test/browser/duck-send-stall.node.mjs
           test/browser/duck-stall-diagnosis.node.mjs
+          test/browser/existing-browser-content.node.mjs
+          test/browser/final-drivers-lane.node.mjs
+          test/browser/final-ext-content.node.mjs
           test/browser/human-clearance.node.mjs
           test/browser/one-browser-chromium.node.mjs
+          test/browser/scan-arena-deepseek-ext.node.mjs
           test/browser/simulator.node.mjs
       # Bun Chromium-fixture tests that skip in the unit matrix.
       - if: matrix.label == 'files-1/8'
@@ -169,7 +178,7 @@ jobs:
           node-version: 22
       - run: npm ci --no-audit --no-fund
       - name: declared files exist
-        run: node -e "const fs=require('node:fs'); for (const f of require('./package.json').files) if (!fs.existsSync(f)) throw Error('Missing '+f)"
+        run: node -e "const fs=require('node:fs'); for (const f of require('./package.json').files) if (!f.startsWith('!') && !fs.existsSync(f)) throw Error('Missing '+f)"
       - name: pack, install and load all public entry points
         run: |
           set -euo pipefail

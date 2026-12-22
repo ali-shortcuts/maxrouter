@@ -1,12 +1,12 @@
-import { defineBrowserProvider, testedFlagsOf, capToolClaimFlags } from "./src/browser/provider.mjs"
+import { defineBrowserProvider, testedFlagsOf, capToolClaimFlags, hostModelCapabilities } from "./src/browser/provider.mjs"
 import { SITES, siteById, selectorMap, requireSiteChatMapping } from "./src/browser/sites.mjs"
 import { optionsForSite } from "./src/browser/config.mjs"
 import { buildInfo, banner } from "./src/core/version.mjs"
 import {
   classifyModelId, createModelIdentity, matchesLegacyModelId,
-  arenaToolClaimEligible
+  arenaToolClaimEligible, stripCapabilitySuffix, boundedDisplayText
 } from "./src/browser/model-identity.mjs"
-import { activeToolOptIn, TOOL_OPT_IN_SUFFIX } from "./src/browser/model-tests.mjs"
+import { activeToolOptIn } from "./src/browser/model-tests.mjs"
 import { hostProviderEntries, parseProviderRoute } from "./src/browser/host-accounts.mjs"
 import {
   profileIdForAccount, listAccounts, AccountRegistryStore
@@ -33,64 +33,40 @@ const record = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {})
 // claim TTL cap. The legacy {tier, marker, consecutiveMarkerFailures}
 // shape, evidence/capabilityEvidence aliases, an absent/null/string/
 // far-future expiry, and a raw tool_call:true all prove nothing: the
-// model is "untested" with tools off. Tools are advertised on exactly
+// model is untested with tools off. Tools are advertised on exactly
 // two bases: validated L4+ flags agreeing with tool_call, or a live
 // owner tool opt-in (model-tests.mjs) for this exact scoped identity
 // agreeing with tool_call — owner risk acceptance, never evidence,
-// labelled "tools untested (owner enabled)" with tested flags
-// untouched, and outranked by a recorded marker failure. A malformed,
-// expired, revoked or identity-mismatched opt-in proves nothing. The
-// suffix is applied only here, at host-projection time; the catalogue name used for website
-// selection is never mutated. Projected records carry the validated
+// with tested flags untouched, and outranked by a recorded marker
+// failure. Capability state rides in structured tested/toolOptIn/
+// tool_call fields only: the display name is the exact site label,
+// never a capability suffix or the internal ui2-/ui3- hash. A malformed,
+// expired, revoked or identity-mismatched opt-in proves nothing. No
+// suffix is applied at projection time; the catalogue name used for
+// website selection is never mutated. Projected records carry the validated
 // flags (never the raw evidence), the normalized identity scope, and
 // no limit/status/enabled/attachment/modality claim beyond this
 // bridge's text-only reality — invented limits are unknown (0 on the
 // OpenCode face), never forwarded.
-// Suffixes ever emitted, including retired ones (observed/retest),
-// so re-projecting an already-labelled name strips instead of stacks.
-const CAPABILITY_SUFFIXES = [
-  " · tool marker failed — retest to re-enable",
-  ` · continuation proven (L3)${TOOL_OPT_IN_SUFFIX}`,
-  ` · answers proven (L2)${TOOL_OPT_IN_SUFFIX}`,
-  TOOL_OPT_IN_SUFFIX,
-  " · tool marker proven (L4)",
-  " · tool marker observed (not L4-tested)",
-  " · tool marker failed",
-  " · continuation proven (L3)",
-  " · answers proven (L2)",
-  " · untested"
-]
+// Suffixes ever emitted by any host face (model-identity.mjs
+// CAPABILITY_SUFFIXES, both suffix families), so re-projecting an
+// already-labelled name strips instead of stacks, and a suffix from
+// another face cannot hide a router label here.
 // Website-controlled display names: control characters (newlines
 // included) and bidi overrides can forge a second line or reorder
-// the honest suffix in a host picker, and an unbounded name can bury
-// it. Collapse to one bounded line; a name that was only our own
+// text in a host picker, and an unbounded name can bury it. Collapse to one bounded line; a name that was only our own
 // suffix text reads as unnamed, never as the forged claim.
 const sanitizeDisplayName = (name) => {
-  const cleaned = name
+  const cleaned = boundedDisplayText(name
     .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ")
-    .replace(/\s+/g, " ").trim().slice(0, 200).trim()
+    .replace(/\s+/g, " ").trim(), 200).trim()
   return cleaned || "Unnamed model"
 }
-const stripCapabilitySuffix = (name) => {
-  // Repeatedly: a website-controlled catalogue name can stack our own
-  // suffix text ("… · tool marker proven (L4) · untested") to forge a
-  // claim inside the projected name; only the suffix added here, from
-  // validated evidence, may remain.
-  let stripped = name
-  for (;;) {
-    const suffix = CAPABILITY_SUFFIXES.find((candidate) =>
-      stripped.endsWith(candidate) || stripped === candidate.trim())
-    if (!suffix) return stripped
-    stripped = stripped === suffix.trim()
-      ? "" : stripped.slice(0, -suffix.length)
-  }
-}
-
-// Capability label + tools boolean from strict tested flags only. A
-// recorded marker failure (failed:true, valid only below L4) outranks
-// the level label: a model that failed the marker is labelled failed,
-// never proven. L0/L1 proof is not a tool/answer claim, so it still
-// reads "untested" here, matching the provider's tool_call rule.
+// Tools boolean from strict tested flags only. A recorded marker
+// failure (failed:true, valid only below L4) outranks any opt-in.
+// L0/L1 proof is not a tool/answer claim, matching tool_call rules.
+// Display names stay the exact site label; tested/optIn fields carry
+// capability state structurally.
 function capabilityOf(entry, id, now = Date.now(), scope = null) {
   // Arena: only a named Chat+Text/Code identity may carry a tool
   // claim (see arenaToolClaimEligible); other sections/router labels
@@ -106,16 +82,7 @@ function capabilityOf(entry, id, now = Date.now(), scope = null) {
     ? activeToolOptIn(entry.toolOptIn ? [entry.toolOptIn] : [], id, now)
     : null
   const tools = proven || optIn !== null
-  let suffix
-  if (tested.failed === true) suffix = " · tool marker failed"
-  else if (tested.level >= 4) suffix = " · tool marker proven (L4)"
-  else if (optIn) suffix = `${tested.level === 3
-    ? " · continuation proven (L3)"
-    : tested.level === 2 ? " · answers proven (L2)" : ""}${TOOL_OPT_IN_SUFFIX}`
-  else if (tested.level === 3) suffix = " · continuation proven (L3)"
-  else if (tested.level === 2) suffix = " · answers proven (L2)"
-  else suffix = " · untested"
-  return { tools, suffix, tested, optIn }
+  return { tools, tested, optIn }
 }
 
 // The verifiable scope a record carries, or null. The upstream
@@ -221,7 +188,7 @@ function advertisedId(entry, key, providerID, baseName, expectedAccountId = null
 }
 
 // Project a provider model list (record object or Map values array)
-// to advertised records: scoped/migrated id, capability-honest name,
+// to advertised records: scoped/migrated id, exact site-label name,
 // strict tool_call, validated tested flags and normalized identity.
 // Raw evidence aliases and invented limit/status/enabled claims are
 // stripped, attachment/modalities are this bridge's text-only truth,
@@ -237,14 +204,27 @@ export function projectModelRecords(list, providerID, now = Date.now(), expected
   const ambiguous = new Set()
   for (const [key, m] of entries) {
     const entry = record(m)
-    const rawName = typeof entry.name === "string" && entry.name.trim() ? entry.name : key
-    const baseName = stripCapabilitySuffix(String(rawName))
+    // Exact site label only: a missing name or a raw internal
+    // ui-/ui2-/ui3- hash as the name is not a displayable model row
+    // (stale host picks render those as hash-only "Other" rows).
+    // Never fall back to the list key/id as the name.
+    if (typeof entry.name !== "string" || !entry.name.trim()) continue
+    // One separator only, then trim() removes any earlier ones: a
+    // \s+ quantifier is polynomial on a website-controlled name
+    // full of spaces (CodeQL js/polynomial-redos).
+    const rawName = stripCapabilitySuffix(entry.name.trim()
+      .replace(/\sui[23]?-[0-9a-f]{32}$/i, "").trim())
+      .replace(/\sui[23]?-[0-9a-f]{32}$/i, "").trim()
+    if (!rawName || /^ui[23]?-[0-9a-f]{32}$/i.test(rawName)) continue
+    const baseName = stripCapabilitySuffix(rawName)
     // Scope verification reads the name only for router-label
     // detection; the sanitized bounded display name keeps control
     // characters or an overlong website name from dropping an
     // otherwise verifiable row (identity hashes never include it).
     const displayBase = sanitizeDisplayName(
       stripCapabilitySuffix(sanitizeDisplayName(baseName)))
+    if (displayBase === "Unnamed model"
+        || /^ui[23]?-[0-9a-f]{32}$/i.test(displayBase)) continue
     const resolved = advertisedId(entry, key, providerID,
       displayBase, expectedAccountId)
     if (!resolved) continue
@@ -257,8 +237,8 @@ export function projectModelRecords(list, providerID, now = Date.now(), expected
     // tested flags are an ambiguous catalogue, not a first-wins
     // race a forged L4 row could win: the id fails closed whole.
     if (existing && existing.scoped && migrated) continue
-    const { tools, suffix, tested, optIn } = capabilityOf(entry, id, now, scope)
-    const displayName = `${displayBase}${suffix}`
+    const { tools, tested, optIn } = capabilityOf(entry, id, now, scope)
+    const displayName = displayBase
     const signature = JSON.stringify([displayName, tools, tested,
       optIn?.modelId ?? null, optIn?.expiresAt ?? null,
       scope?.site ?? null, scope?.mode ?? null, scope?.modality ?? null,
@@ -273,7 +253,9 @@ export function projectModelRecords(list, providerID, now = Date.now(), expected
     if (existing && existing.scoped === !migrated) continue
     // Allowlist, never a spread: a row's capabilities/cost/context/
     // api/options/provider claims are website/host-double inventions
-    // this bridge cannot vouch for. baseModelId rides only on a
+    // this bridge cannot vouch for (capabilities below is derived
+    // from validated evidence, never the row's claim). baseModelId
+    // rides only on a
     // verified ui3 record (its ui2 base), legacyId only when it
     // hash-verifies against the scope value, and kind/
     // orchestratorChosen derive from the verified scope.
@@ -286,6 +268,14 @@ export function projectModelRecords(list, providerID, now = Date.now(), expected
       signature,
       record: {
         id, name: displayName, tool_call: tools,
+        // Explicit capabilities.toolcall/tools mirroring the same
+        // validated boolean, for hosts that read them. Magpie
+        // 0.1.6914's host summary drops toolcall, so its gateway
+        // still defaults tool_call:true (host limitation, not a
+        // MaxRouter claim). A row's own capabilities claim is
+        // never forwarded; this is derived here from validated
+        // L4+/opt-in evidence only.
+        capabilities: hostModelCapabilities(tools),
         ...(optIn ? { toolOptIn: { ...optIn } } : {}),
         ...(scope?.accountId ? { baseModelId: scope.id } : {}),
         ...(legacyId ? { legacyId } : {}),
@@ -308,14 +298,15 @@ export function projectModelRecords(list, providerID, now = Date.now(), expected
 // Magpie/V1 face: the provider's model records pass through the same
 // projection as OpenCode 2.x before any host sees them — scoped ui2-
 // ids (legacy migrated once with verifiable scope, otherwise dropped),
-// capability-honest name suffix, tool_call only on validated L4+
-// flags or a live exact-identity owner opt-in (labelled untested).
+// exact site-label name (hash stays in the id field only), tool_call
+// only on validated L4+ flags or a live exact-identity owner opt-in.
 // Records are re-keyed by advertised id.
 const projectRecordsObject = (list, providerID, accountId = null) => Object.fromEntries(
   projectModelRecords(list, providerID, Date.now(), accountId).map((entry) => [entry.id, {
     id: entry.id,
     name: entry.name,
     tool_call: entry.tool_call === true,
+    capabilities: hostModelCapabilities(entry.tool_call === true),
     ...(entry.toolOptIn ? { toolOptIn: entry.toolOptIn } : {}),
     ...(entry.baseModelId ? { baseModelId: entry.baseModelId } : {}),
     attachment: false,
@@ -341,12 +332,16 @@ const sitePlugin = (siteId, binding = null) => {
     // Magpie/V1 face refuses precisely instead of projecting a
     // catalogue-only picker list.
     let mappingRequired = false
-    const configuredSelectors = optionsForSite(siteId, options ?? {}).selectors
+    const { existingBrowserSender: _sender, ...siteOptions } = options ?? {}
+    const resolvedSiteOptions = optionsForSite(siteId, siteOptions)
+    const configuredSelectors = resolvedSiteOptions.selectors
+    const existingBrowser = resolvedSiteOptions.existingBrowser === true
     // Arena candidate structural driver is the production default
     // with no custom selector map: listing/refresh must reach the
     // runtime's validated discovery (signed-out still fails precise
     // BROWSER_LOGIN_REQUIRED there), matching harness/MCP/DSH.
-    if (!(siteId === "arena" && Object.keys(configuredSelectors ?? {}).length === 0)) {
+    if (!existingBrowser
+      && !(siteId === "arena" && Object.keys(configuredSelectors ?? {}).length === 0)) {
       try {
         requireSiteChatMapping(siteById(siteId), selectorMap(siteById(siteId),
           configuredSelectors))
@@ -387,9 +382,10 @@ const sitePlugin = (siteId, binding = null) => {
 // (docs/ACCOUNTS.md): slot 1 keeps the maxrouter-<site> route,
 // later accounts are suffixed with the account ID, and each entry
 // is bound to that account's isolated profile and ui3 identities.
-// OpenCode 2.x setup registers the slot>=2 entries beside the eight
-// legacy site entries (slot 1 keeps its shipped site-id route and
-// ui2 identities there, so existing selections keep working); DSH
+// OpenCode 2.x setup registers the slot>=2 entries beside the legacy
+// site entries whose slot 1 is enabled (slot 1 keeps its shipped
+// site-id route and ui2 identities there, so existing selections keep
+// working; a disabled/absent slot 1 registers no legacy entry); DSH
 // takes per-account routes from its provider config. Magpie/V1
 // gets the same entries through predeclared slot exports below.
 export function accountSitePlugins(registry) {
@@ -411,7 +407,9 @@ export function accountSitePlugins(registry) {
 // likewise registers no slot entry (precise code on stderr) and
 // never breaks the legacy eight. Registry changes apply on host
 // restart/reload, when the host calls the exports again. Slot 1
-// keeps the legacy eight exports/routes below, unchanged.
+// keeps the legacy eight exports/routes below, gated by
+// legacySitePlugin: once a registry exists, a disabled or removed
+// (absent) slot 1 registers no legacy entry either.
 export function accountSlotPlugin(siteId, slot) {
   siteById(siteId)
   if (!Number.isInteger(slot) || slot < 2 || slot > 5)
@@ -420,8 +418,9 @@ export function accountSlotPlugin(siteId, slot) {
     const { accountRegistry, accountRegistryStore, ...rest } = options ?? {}
     let registry
     try {
-      registry = accountRegistry
-        ?? await (accountRegistryStore ?? new AccountRegistryStore()).load()
+      registry = accountRegistry !== undefined ? accountRegistry
+        : await (accountRegistryStore ?? new AccountRegistryStore()).loadIfExists()
+      if (registry === null) return {}
       const account = listAccounts(registry, siteId)
         .find((entry) => entry.slot === slot) ?? null
       if (!account || !account.enabled) return {}
@@ -438,6 +437,64 @@ export function accountSlotPlugin(siteId, slot) {
     }
   }
   return Object.assign(wrapped, { siteId, slot })
+}
+// Legacy slot-1 entry, account-gated. On a legacy-only install (no
+// account registry file) it registers exactly as before. Once a
+// registry exists, slot 1 is the account this entry serves: if slot 1
+// is disabled, removed, or was never created for this site, the entry
+// registers nothing (empty hooks) instead of keeping the disabled or
+// removed account's profile reachable through the legacy route with a
+// stale host credential. Add/enable slot 1 (`maxrouter accounts add
+// <site>`) and restart the host to get the entry back. A corrupt or
+// unreadable registry keeps the documented legacy-preserving
+// behavior: per-account entries fail closed, the legacy eight still
+// register, and the precise code is logged. Existing-browser mode is
+// exempt: it uses the already-open browser's own session, never the
+// slot-1 isolated profile, and per-account entries already fail
+// closed in that mode.
+export function legacySitePlugin(siteId) {
+  siteById(siteId)
+  const inner = sitePlugin(siteId)
+  const wrapped = async (input, options = {}) => {
+    const { accountRegistry, accountRegistryStore, ...rest } = options ?? {}
+    let existingBrowser = false
+    try {
+      const { existingBrowserSender: _sender, ...siteOptions } = rest
+      existingBrowser = optionsForSite(siteId, siteOptions)
+        .existingBrowser === true
+    } catch { /* invalid options/config: the inner plugin refuses precisely */ }
+    if (!existingBrowser) {
+      let registry
+      try {
+        registry = accountRegistry !== undefined ? accountRegistry
+          : await (accountRegistryStore ?? new AccountRegistryStore())
+            .loadIfExists()
+      } catch (error) {
+        const code = /^[A-Z][A-Z0-9_]{2,63}/.exec(String(error?.message || ""))?.[0]
+          ?? "ACCOUNT_REGISTRY_UNAVAILABLE"
+        console.error(`maxrouter: ${siteId} account registry unreadable (${code}); per-account entries not registered, legacy provider remains; fix the account registry and restart the host`)
+        registry = null
+      }
+      if (registry !== null) {
+        let slot1 = null
+        try {
+          slot1 = listAccounts(registry, siteId)
+            .find((entry) => entry.slot === 1) ?? null
+        } catch (error) {
+          const code = /^[A-Z][A-Z0-9_]{2,63}/.exec(String(error?.message || ""))?.[0]
+            ?? "ACCOUNT_REGISTRY_UNAVAILABLE"
+          console.error(`maxrouter: ${siteId} account registry unreadable (${code}); per-account entries not registered, legacy provider remains; fix the account registry and restart the host`)
+          return inner(input, rest)
+        }
+        if (!slot1 || !slot1.enabled) {
+          console.error(`maxrouter: ${siteId} legacy provider not registered: account slot 1 is ${slot1 ? "disabled" : "absent"} in the account registry; enable or add slot 1 (maxrouter accounts add ${siteId}) and restart the host`)
+          return {}
+        }
+      }
+    }
+    return inner(input, rest)
+  }
+  return Object.assign(wrapped, { siteId })
 }
 export const DuckAIAccount2Plugin = accountSlotPlugin("duckai", 2)
 export const DuckAIAccount3Plugin = accountSlotPlugin("duckai", 3)
@@ -471,14 +528,14 @@ export const DeepSeekAccount2Plugin = accountSlotPlugin("deepseek", 2)
 export const DeepSeekAccount3Plugin = accountSlotPlugin("deepseek", 3)
 export const DeepSeekAccount4Plugin = accountSlotPlugin("deepseek", 4)
 export const DeepSeekAccount5Plugin = accountSlotPlugin("deepseek", 5)
-export const InfinallAuthPlugin = sitePlugin("infinall")
-export const ArenaAuthPlugin = sitePlugin("arena")
-export const G4FPlugin = sitePlugin("g4f")
-export const AskAIPlugin = sitePlugin("askai")
-export const DuckAIPlugin = sitePlugin("duckai")
-export const GemmaPlugin = sitePlugin("gemma")
-export const T3ChatPlugin = sitePlugin("t3-chat")
-export const DeepSeekChatPlugin = sitePlugin("deepseek")
+export const InfinallAuthPlugin = legacySitePlugin("infinall")
+export const ArenaAuthPlugin = legacySitePlugin("arena")
+export const G4FPlugin = legacySitePlugin("g4f")
+export const AskAIPlugin = legacySitePlugin("askai")
+export const DuckAIPlugin = legacySitePlugin("duckai")
+export const GemmaPlugin = legacySitePlugin("gemma")
+export const T3ChatPlugin = legacySitePlugin("t3-chat")
+export const DeepSeekChatPlugin = legacySitePlugin("deepseek")
 
 // Browser-only surface. The pre-browser-bridge direct-HTTP/token stack
 // (transport, session codecs, SSE protocol parsers, credential vaults)

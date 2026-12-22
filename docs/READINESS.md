@@ -1,6 +1,53 @@
-# MaxRouter — seven-site readiness report
+# MaxRouter — eight-site readiness report
 
-Date: 2026-12-19 (dated seven-site snapshot). DeepSeek Chat was added as the eighth site on 2026-12-21; its structural toggle-mode driver is ready from signed-in cloud evidence, login-gated with plugin live proof pending owner sign-in; see DEEPSEEK-CHAT.md. Counts below predate it. **This is an experimental build, not a completed seven-site integration.** Browser launch, a model menu, synthetic tests and green CI do not establish a completed live conversation.
+## Current status (2026-12-22, supersedes the dated sections below)
+
+Current version in preparation: **0.4** (latest release: **0.3**).
+Eight sites are registered. **This is an experimental build, not
+eight live-verified integrations:** every `liveChatVerified` flag
+remains false, and browser launch, a model menu, synthetic tests and
+green CI do not establish a completed live conversation.
+
+- **Duck.ai and Gemma AI** (guest, reviewed maps): live-proven in the
+  Muse environment 2026-12-21/22 — exact chat replies and
+  follow-ups in a real Magpie/browser, Gemma agent read/write/Done,
+  no Duck.ai HTTP 418 in those bounded runs. Still unproven on the
+  owner's Windows/browser/network, where Duck.ai earlier met
+  418/uncertain endings; the site can still return 418 on some
+  networks/profiles, which MaxRouter detects precisely and never
+  resends or bypasses.
+- **Arena and DeepSeek Chat** (sign-in): candidate/structural drivers
+  are built from signed-in cloud-browser evidence and fail closed on
+  any ambiguity, drift, Terms or challenge; live plugin proof is
+  pending the owner's manual sign-in in the isolated browser (and,
+  for existing-browser mode, in his already-open browser).
+- **G4F Chat and T3 Chat**: candidate drivers that fail closed with
+  zero models dispatched until their maps are reviewed live.
+- **AskAI.free and Infinall**: no chat map; fail closed, gated on
+  owner signup/Terms decisions. Cookie entry is step 1 (observe the
+  authenticated page) only and never enables chat by itself.
+- **Accounts**: up to five isolated-profile accounts per site;
+  slot 1 keeps the legacy provider entry only while it is enabled —
+  once an account registry exists, a disabled/removed/absent slot 1
+  registers no legacy entry (legacy-only installs with no registry
+  are unchanged). See ACCOUNTS.md.
+- **Existing-browser mode**: the extension finding/opening the
+  same-browser tab is live-proven in Edge; live model/chat through
+  the extension is fixture-proven only so far. See
+  EXISTING-BROWSER.md.
+- **Validation record (2026-12-22 overnight, local, not a release):**
+  full Bun suite 1993 pass / 5 skip / 0 fail; browser suite 236 pass /
+  0 fail / 1 skipped with the `ui.node.mjs` file still running at the
+  local time cap (CI's sharded browser run on the exact commit is
+  the authoritative full gate). Run `npm test` for present totals;
+  do not quote dated counts below as current.
+
+Everything after the Arena candidate update is a dated historical
+record (mostly the 2026-12-19 seven-site snapshot, before DeepSeek Chat was added as the eighth site
+on 2026-12-21). Historical statements —
+including "current" headings of their day, test counts, release
+versions and per-site blockers since superseded above — are kept as
+evidence of what was known then, not as current status.
 
 ## Arena candidate update (2026-12-21, supersedes the Arena lines below)
 
@@ -35,7 +82,7 @@ This round hardened mechanisms and re-probed the sites. **No site was promoted:*
 
 - Local rename is done in code/docs: package name `maxrouter`, display name, binaries, `maxrouter-<site>` routes, `maxrouter_*` MCP tools, `[[MAXROUTER_TOOL_CALL]]` marker, with legacy aliases and dual-read config/profile migration preserved.
 - **Not published:** an npm registry lookup for `maxrouter` returned HTTP 404 on 2026-12-19 — the name was unclaimed at check time, not reserved or guaranteed, and nothing has been published under it by this project.
-- **Repository renamed:** GitHub hosts `ali-shortcuts/maxrouter` (formerly `ali-shortcuts/opencode-multiverse-auth`); `github:ali-shortcuts/maxrouter` is the install string. Latest release is 0.2; 0.3 is in development and not yet released.
+- **Repository renamed:** GitHub hosts `ali-shortcuts/maxrouter` (formerly `ali-shortcuts/opencode-multiverse-auth`); `github:ali-shortcuts/maxrouter` is the install string. Latest release at that date was 0.2, with 0.3 in development (historical; see Current status at the top).
 
 ### Wiring status: wired, with honest limits
 
@@ -46,7 +93,7 @@ Wired into the shared runtime, and reachable from the provider/harness/MCP/DSH p
 - Stall/checkpoint/preflight: read-only preflight before dispatch, durable hash-only checkpoints for keyed/agent turns, pause/resume, explicit-only switching; provider surfaces precise codes plus a sanitized checkpoint ID.
 - `SITE_SURFACES` inventory with per-site `mappingReport` in `doctor`.
 - **Scoped model identity v2:** discovery emits `ui2-…` IDs binding site/mode/modality/provider/exact UI value; router labels (e.g. Arena's `MaxRouter`) are listed but flagged `kind: "router"`, never presented as a named backend model; incomplete/duplicate-identity catalogues fail instead of advertising a partial list; a stored legacy `ui-…` ID migrates only through a unique live catalogue match, and ambiguous/unmapped/malformed IDs fail closed with no substitution. Limit: identity proves the observed UI row in its scope, not the backend model, account, or that the site will not relabel/re-route the row.
-- **Tiered model tests L0–L5:** wired through harness `modelTest` / MCP `maxrouter_model_test` for one exact identity key (site/mode/modality/provider/model/guest-or-signed-in); no tier skipping or cross-identity inference, fresh-nonce evidence at L2+, blocked (challenge/login/rate limit) is inconclusive, claims expire and are in-memory unless the host persists them. Default run is dispatch-free (`upTo` L1); L2+ explicitly opts into probe turns. The built-in probe has no coding loop, so **L5 stays blocked/unproven** unless the host supplies its own probe factory. Advertised `tool_call` follows only a validated, unexpired, internally consistent **L4+** claim: untested/L3-or-below/expired/forged flags read as untested with `tool_call: false`, never hardcoded true.
+- **Tiered model tests L0–L5:** wired through harness `modelTest` / MCP `maxrouter_model_test` for one exact identity key (site/mode/modality/provider/model/guest-or-signed-in); no tier skipping or cross-identity inference, fresh-nonce evidence at L2+, blocked (challenge/login/rate limit) is inconclusive, claims expire; the shipped MCP/DSH harness persists them in `model-test-claims.json` in the shared private config directory and reseeds on restart — a single-auth claim surfaces only on exact-auth MCP listing/status, proof in both auth states for the exact identity also surfaces on the auth-blind Magpie/OpenCode/DSH faces, and a recorded marker failure outranks any owner opt-in there. The provider fetch gate refuses tool-bearing turns for untested/marker-failed identities before any schema or website turn is spent (plain chat ungated; explicit MCP tools unchanged), and the OpenCode 2.x inventory re-projects at evidence expiry so tools drop without a credential event. Default run is dispatch-free (`upTo` L1); L2+ explicitly opts into probe turns. The built-in probe has no coding loop, so **L5 stays blocked/unproven** unless the host supplies its own probe factory. Advertised `tool_call` follows only a validated, unexpired, internally consistent **L4+** claim: untested/L3-or-below/expired/forged flags read as untested with `tool_call: false`, never hardcoded true.
 - **Compaction (R7 — runtime wired, host wiring open):** budget-accounted turns; over-bound fresh/seeded history compacts only on explicit host request (`compaction_summary` + `compaction_explicit: true`), summary framed as untrusted user-role text, still-over-bound plans refused by bound name. The runtime safety half is fixture-proven (`test/browser/compaction-safety.test.mjs`): summary/plan validation runs before any stale retire or tab eviction, so a bad summary never destroys the old conversation; an explicit summary within bounds rolls over instead of being silently ignored (or refuses precisely when there is nothing to summarize); an explicit summary on a live exact continuation refuses with `BROWSER_CONVERSATION_CONFLICT` and the plain continuation still works; after a rollover, retries/continuations/tool results/uncertain reconciliation presented in the original host history alias onto the compacted conversation. Host reachability is the open half: the fields reach the runtime only if a host injects them into the provider primary request body (passed through whole to `chatTurn`); standard Magpie/OpenCode generates no such fields, OpenCode 2.x auxiliary compaction (`kind: "compaction"`) fails closed with `BROWSER_UNSUPPORTED_PARAMETER` and never becomes a website turn, the harness chat allowlist and MCP `maxrouter_chat` schema have no compaction fields, and the DSH adapter builds no such fields (DSH auxiliary calls carrying `maxTokens` fail with `UNSUPPORTED_OPTION`; a summary supplied as system/developer text in the presented history is ordinary seeded history within bounds, not a rollover). No summary is invented — every host that cannot opt in gets the bounds refusal.
 - **Tool-result chunking/spill (R6 — chunk-ack runtime wired, spill host wiring open):** oversized results deliver as ordered chunk parts, one website turn per part, per-part nonce framing with hashes and an exact-ack state machine (missing parts resent for at most two rounds with fresh nonces, ack repairs bounded, completed delivery deduped in memory, an uncertain ack never resent and never served as the host final; after a restart the checkpoint internal-phase marker makes a landed ack/repair fail closed). Chunk-ack needs no host opt-in: it runs automatically inside the runtime on every tool-continuation path that reaches it (provider/OpenCode primary, harness/MCP chat with tools, DSH adapter). Spill is narrower: an explicit descriptor (`spill` + optional `spill_summary`/`spill_read_tool`, or a tool-message `spill`) verified against the exact result reaches the runtime only via the provider primary body or a direct harness tool message; standard Magpie/OpenCode generates no descriptor, the MCP schema and the DSH adapter expose no spill fields (DSH core's spill locator text passes verbatim as ordinary tool-result content, not as a verified descriptor). Never silently truncated; beyond chunking bounds without a reachable descriptor still fails pre-dispatch with `BROWSER_TOOL_RESULT_SPILL_REQUIRED`. Limit: chunk parts enter the site's history/quota; an ack proves echo, not retention.
 - **Agent guards, fail-closed:** loop/prose-action-claim/marker-drift/deep-schema guards observe tool-enabled turns. A guard exception, malformed decision, missing tool definition or unprovable schema keyword (`$ref`, `format`, budget-exceeded, …) is a precise coded refusal (`BROWSER_AGENT_GUARD_INVALID_INPUT` / `BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED`) — the call is **not** handed to the host and prose is not silently accepted. Limits: guards are heuristic, do not run when tools are disabled, keep in-memory per-conversation state a restart loses, and are a sanity layer under host approval, never a substitute for it.
@@ -132,7 +179,7 @@ The website status is unchanged: Duck.ai and Gemma have reviewed offline maps, b
 
 Execution order, remaining TODOs and completion criteria are tracked in [COMPLETION-PLAN.md](COMPLETION-PLAN.md). That checklist does not promote unverified website or host paths to ready.
 
-## Current website evidence
+## Historical website evidence (2026-12-19 snapshot, superseded above)
 
 | Site | Observed in a real browser | Remaining acceptance / blocker |
 |---|---|---|
@@ -146,7 +193,7 @@ Execution order, remaining TODOs and completion criteria are tracked in [COMPLET
 
 UI model labels are not independent proof of underlying model identity, entitlement, price or quota. Disabled/Upgrade choices must not be advertised as usable models. A DeepSeek model label on another site is available only if that site's selectable UI actually offers it; the label itself is not a provider or an API fallback. (DeepSeek Chat the website became the eighth site on 2026-12-21; see the note at the top and DEEPSEEK-CHAT.md.)
 
-## Default maps and full-acceptance boundary
+## Historical default maps and full-acceptance boundary (2026-12-19)
 
 Two default maps pass the current offline `requireChatMapping` check: Duck.ai and Gemma. Duck.ai now has a reviewed assistant selector and role-based error selector; no explicit `done` marker was observed, so the driver uses Stop-detach plus stable-text completion. The assistant heading's behavior across older turns and a full runtime continuation remain unverified. G4F has reviewed composer/send/new-chat/busy/picker controls but no safe assistant selector and remains mapping-incomplete. AskAI has no selector defaults (stale IDs removed after the live re-check); T3 has a partial map without assistant/completion or a complete picker; Infinall and Arena have no chat map. Five chat maps therefore remain incomplete: G4F, AskAI, T3, Infinall and Arena. All seven offline `liveChatVerified` flags deliberately remain false: that flag represents full site acceptance, not the narrower verified Gemma guest flow or Duck.ai's map-only readiness.
 
@@ -163,7 +210,7 @@ See [PUBLIC-UI-REVIEW.md](PUBLIC-UI-REVIEW.md) for the chronological evidence an
 
 Diagnostics now write atomic phase checkpoints including before Send, bound observation and cancellation, and export network counts only: no endpoint URLs, headers, bodies, tokens, HAR or account data.
 
-## Shared implementation coverage
+## Historical shared implementation coverage (seven-site era)
 
 - Browser-only UI operations, fixed seven-site origins, manual Google where offered, permitted guest access and own-site cookie import into isolated profiles.
 - Single browser-mutation attempt per cookie connection; correction is allowed only for files rejected before mutation. Partial mutation/navigation failure requires a fresh profile.

@@ -1,16 +1,30 @@
 // Bounded local SDK compatibility input, never an upstream HTTP transport.
 // Count actual UTF-8 bytes before JSON parsing, including Request streams.
-export const MAX_BRIDGE_BODY_BYTES = 512_000
+// Agent hosts send system prompt + full tool schemas + history in
+// one body; 512k refused real agent turns pre-dispatch.
+export const MAX_BRIDGE_BODY_BYTES = 2_097_152
 export async function readBridgeBody(request, body, signal) {
   signal?.throwIfAborted()
   if (body !== undefined && body !== null) {
-    if (typeof body !== "string" || Buffer.byteLength(body) > MAX_BRIDGE_BODY_BYTES) throw new Error("INVALID_MESSAGES")
+    if (body instanceof Uint8Array) {
+      if (body.byteLength > MAX_BRIDGE_BODY_BYTES) throw new Error("INVALID_MESSAGES")
+      // Fatal decoding: invalid UTF-8 must refuse, never become
+      // replacement characters inside a prompt the host never sent
+      // (two different byte bodies would share one altered text).
+      try { return new TextDecoder("utf-8", { fatal: true }).decode(body) }
+      catch { throw new Error("INVALID_MESSAGES") }
+    }
+    // A lone surrogate re-encodes as U+FFFD downstream (hashing,
+    // byte counts, composer fill), so distinct prompts would
+    // collapse to one identity. Refuse instead of altering.
+    if (typeof body !== "string" || !body.isWellFormed()
+      || Buffer.byteLength(body) > MAX_BRIDGE_BODY_BYTES) throw new Error("INVALID_MESSAGES")
     return body
   }
   if (!request?.body) return ""
   const reader = request.body.getReader()
   const cancel = () => { void reader.cancel().catch(() => {}) }
-  const decoder = new TextDecoder()
+  const decoder = new TextDecoder("utf-8", { fatal: true })
   let bytes = 0, text = "", complete = false
   signal?.addEventListener("abort", cancel, { once: true })
   try {
@@ -18,11 +32,16 @@ export async function readBridgeBody(request, body, signal) {
     while (true) {
       const { done, value } = await reader.read()
       signal?.throwIfAborted()
-      if (done) { complete = true; return text + decoder.decode() }
+      if (done) {
+        complete = true
+        try { return text + decoder.decode() }
+        catch { throw new Error("INVALID_MESSAGES") }
+      }
       if (!(value instanceof Uint8Array)) throw new Error("INVALID_MESSAGES")
       bytes += value.byteLength
       if (bytes > MAX_BRIDGE_BODY_BYTES) throw new Error("INVALID_MESSAGES")
-      text += decoder.decode(value, { stream: true })
+      try { text += decoder.decode(value, { stream: true }) }
+      catch { throw new Error("INVALID_MESSAGES") }
     }
   } finally {
     signal?.removeEventListener("abort", cancel)

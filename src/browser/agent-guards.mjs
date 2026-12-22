@@ -567,7 +567,11 @@ export function observeToolResult(state, result = {}) {
   if (result.callHash !== undefined && result.callHash !== pending.hash)
     throw guardError("tool result does not match the pending call")
   pending.resultHash = resultHash
-  pending.isError = result.isError === true
+  // Every error spelling the delivery framing accepts counts here
+  // too, or a status:"error" host bypasses error-streak guidance
+  // while the model is told the tool failed.
+  pending.isError = result.isError === true || result.is_error === true
+    || result.status === "error"
   pending.completed = true
 
   const threshold = next.options.repeatThreshold

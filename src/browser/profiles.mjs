@@ -5,7 +5,7 @@ import { homedir } from "node:os"
 import { join, resolve, dirname, basename } from "node:path"
 import { randomUUID } from "node:crypto"
 import { siteById } from "./sites.mjs"
-import { absoluteEnvPath } from "./local-text.mjs"
+import { absoluteEnvPath, renameAtomic } from "./local-text.mjs"
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 export function newProfileId() { return randomUUID() }
@@ -105,6 +105,12 @@ const mappingMarkerPath = (siteId, root) => {
 }
 export async function readPreservedMappingProfile(siteId, { root = profileRoot() } = {}) {
   const marker = mappingMarkerPath(siteId, root)
+  // Verify the directory chain before reading through it: a
+  // symlinked site directory must not redirect the marker read.
+  try {
+    await privateDirectory(resolve(root), { create: false })
+    await privateDirectory(dirname(marker), { create: false })
+  } catch { return null }
   let text
   try {
     const stat = await lstat(marker)
@@ -143,7 +149,7 @@ export async function rememberPreservedMappingProfile(siteId, id, { root = profi
     const handle = await open(temporary, "wx", 0o600)
     try { await handle.writeFile(`${JSON.stringify({ version: 1, profileId: id })}\n`) }
     finally { await handle.close() }
-    await rename(temporary, marker)
+    await renameAtomic(temporary, marker, { renameImpl: rename })
   } catch (error) {
     try { await unlink(temporary) } catch { /* already gone */ }
     throw error
@@ -151,6 +157,18 @@ export async function rememberPreservedMappingProfile(siteId, id, { root = profi
 }
 export async function forgetPreservedMappingProfile(siteId, { root = profileRoot(), deleteProfile = false } = {}) {
   const id = await readPreservedMappingProfile(siteId, { root })
+  // Never unlink through an unverified directory: a symlinked site
+  // directory would redirect the delete onto another location's
+  // mapping-profile.json. A missing root/site directory means there
+  // is no marker to forget.
+  try {
+    await privateDirectory(resolve(root), { create: false })
+    await privateDirectory(dirname(mappingMarkerPath(siteId, root)),
+      { create: false })
+  } catch (error) {
+    if (error?.code === "ENOENT") return id
+    throw error
+  }
   try { await unlink(mappingMarkerPath(siteId, root)) }
   catch (error) { if (error?.code !== "ENOENT") throw error }
   if (deleteProfile && id) {

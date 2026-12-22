@@ -1,5 +1,5 @@
 import { homedir } from "node:os"
-import { isAbsolute, join } from "node:path"
+import { dirname, isAbsolute, join } from "node:path"
 import { lstatSync, statSync } from "node:fs"
 import { readBoundedLocalText, inspectLocalFileTrust, localFileTrustIssues, absoluteEnvPath } from "./local-text.mjs"
 import { validateOptions } from "./options.mjs"
@@ -155,6 +155,21 @@ export function executablePathIssues(value) {
     if (issue === "file-world-writable") issues.add("writable")
     if (issue === "file-group-writable") issues.add("group-writable")
   }
+  // The parent directory decides who can replace the binary: a
+  // world-writable (or foreign-owned) parent makes the file's own
+  // mode meaningless, because the file can be swapped wholesale.
+  // The resolved target's parent is checked, so a symlink in a
+  // trusted directory pointing into a writable one is still caught
+  // by the target checks above plus this one on its real parent
+  // only when the link itself lives there.
+  try {
+    const parent = lstatSync(dirname(value))
+    for (const issue of localFileTrustIssues({ dir: parent })) {
+      if (issue === "dir-owner") issues.add("owner")
+      if (issue === "dir-world-writable") issues.add("writable")
+      if (issue === "dir-group-writable") issues.add("group-writable")
+    }
+  } catch { /* missing parent: not-found is reported separately */ }
   return [...issues]
 }
 function validateExecutablePath(value) {

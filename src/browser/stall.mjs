@@ -476,8 +476,14 @@ export async function reconcileAfterStall({
         next.phase = "completed"
         next.stall = null
         next.lastErrorCode = null
+        const priorAnswerCount = next.history.answerCount
         next.history.answerCount = Math.max(next.history.answerCount, state.answers)
-        if (!next.history.answerHashes.includes(answerHash))
+        // The tail is a positional suffix: a repeated answer text
+        // is still a new tail entry. Deduplicating by value left a
+        // non-suffix tail that misaligns every later offset proof.
+        // Append exactly when this landing grows the recorded
+        // count, never twice for one landing reconciled again.
+        if (state.answers > priorAnswerCount)
           next.history.answerHashes = [...next.history.answerHashes, answerHash].slice(-128)
       })
       // internalPhase is preserved on the completed checkpoint:

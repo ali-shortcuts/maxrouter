@@ -57,6 +57,16 @@ test("canonical label strips inconsistent vendor prefixes", () => {
   expect(arenaLabelMatches("Max Router", "Max Router")).toBe(true)
   expect(arenaLabelMatches("minimax-fixture-2", "Max Router"))
     .toBe(false)
+  // Exactness: a single word never prefix/suffix-matches a different
+  // model ("Max" is not "Max Router", a vendor word is not its row,
+  // "Router" alone is not the router label).
+  expect(arenaLabelMatches("Max Router", "Max")).toBe(false)
+  expect(arenaLabelMatches("Max Router", "Router")).toBe(false)
+  expect(arenaLabelMatches("Anthropic claude-fixture-1", "Anthropic"))
+    .toBe(false)
+  expect(arenaLabelMatches("Anthropic claude-fixture-10",
+    "claude-fixture-1")).toBe(false)
+  expect(arenaLabelMatches("MaxRouter", "Max Router")).toBe(false)
 })
 
 test("harness gate: candidate Arena may attempt discovery, mappingReady stays false", async () => {

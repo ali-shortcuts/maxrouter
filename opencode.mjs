@@ -12,7 +12,9 @@
 // function reads the account registry when called and returns that
 // account's bound plugin, or empty hooks {} when the slot is absent
 // or disabled — no fake provider or sign-in is registered then.
-// Slot 1 keeps the legacy eight routes, unchanged.
+// Slot 1 keeps the legacy eight routes while it is enabled; once an
+// account registry exists, a disabled/removed/absent slot 1 registers
+// no legacy entry (legacy-only installs are unchanged).
 export {
   InfinallAuthPlugin, ArenaAuthPlugin, G4FPlugin, AskAIPlugin,
   DuckAIPlugin, GemmaPlugin, T3ChatPlugin, DeepSeekChatPlugin,

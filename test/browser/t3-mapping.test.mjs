@@ -96,7 +96,7 @@ describe("t3-chat two-path auth stays setup-only while the map is missing", () =
     const runtime = new BrowserRuntime("t3-chat")
     let calls = 0
     const page = { goto: async () => { calls++; return { status: () => 429 } }, url: () => "https://t3.chat/" }
-    runtime.context = async () => ({ pages: () => [page], close: async () => {}, once: () => {}, off: () => {} })
+    runtime.context = async () => ({ pages: () => [page], newPage: async () => ({ goto: async () => ({ status: () => 200 }), close: async () => {}, once: () => {} }), close: async () => {}, once: () => {}, off: () => {} })
     try {
       const flow = await runtime.authorize("browser")
       expect(flow.instructions).toContain("BROWSER_RATE_LIMITED")
@@ -117,7 +117,7 @@ describe("t3-chat two-path auth stays setup-only while the map is missing", () =
     }
     runtime.context = async () => {
       opened++
-      return { pages: () => [page], addCookies: async (rows) => { added.push(rows) }, close: async () => { closed++ }, once: () => {}, off: () => {} }
+      return { pages: () => [page], clearCookies: async () => {}, addCookies: async (rows) => { added.push(rows) }, close: async () => { closed++ }, once: () => {}, off: () => {} }
     }
     try {
       const flow = await runtime.authorize("cookie-paste")

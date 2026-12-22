@@ -26,6 +26,16 @@ import {
   SITE_WINDOW_IDLE_MS, HARD_MAX_TABS_PER_SITE
 } from "../../src/browser/one-browser.mjs"
 
+// Poll for the exact race state instead of assuming a fixed sleep
+// reaches it under load; the deadline only bounds failure.
+async function waitFor(predicate, label) {
+  const deadline = Date.now() + 15_000
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
+
 let root
 let previousBrowserDir
 let sequence = 0
@@ -401,11 +411,19 @@ test("Arena tab cap: concurrent conversation + catalogue opens cannot overshoot 
   // Two managed tab opens race for the last slot under the hard
   // cap (a conversation tab and the dedicated catalogue tab shape:
   // both go through the same budget gate). Exactly one may open.
-  const first = runtime.openConversationPage(profile, pool)
-    .then(() => "opened", (error) => error.message.split(":")[0])
-  const second = runtime.openConversationPage(profile, pool)
-    .then(() => "opened", (error) => error.message.split(":")[0])
-  await new Promise((resolve) => setTimeout(resolve, 30))
+  const settled = []
+  const track = (promise) => promise.then((outcome) => {
+    settled.push(outcome); return outcome
+  })
+  const first = track(runtime.openConversationPage(profile, pool)
+    .then(() => "opened", (error) => error.message.split(":")[0]))
+  const second = track(runtime.openConversationPage(profile, pool)
+    .then(() => "opened", (error) => error.message.split(":")[0]))
+  // Wait until the winner is parked at the new-page gate and the
+  // loser has been refused, however long scheduling takes.
+  await waitFor(() => context.newPageCalls >= 1 &&
+    settled.includes("ONE_BROWSER_TAB_BUDGET"),
+  "one open gated and the other refused at the tab cap")
   releaseNewPage()
   const outcomes = [await first, await second].sort()
   expect(outcomes).toEqual(["ONE_BROWSER_TAB_BUDGET", "opened"])

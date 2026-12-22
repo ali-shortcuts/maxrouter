@@ -3,6 +3,16 @@ import { confirmationPage } from "../../src/browser/confirmation.mjs"
 import { parseSiteCookies } from "../../src/browser/cookies.mjs"
 import { siteById } from "../../src/browser/sites.mjs"
 
+// Deterministic "operation is now running" signal: a fixed sleep
+// only assumes the first fetch reached the helper and set its
+// in-progress flag within 50 ms, which scheduler starvation breaks
+// (the second request then wins instead of being refused).
+function entrySignal() {
+  let entered
+  const promise = new Promise((resolve) => { entered = resolve })
+  return { entered, promise }
+}
+
 test("confirmation success states the discovered model count", async () => {
   for (const [count, text] of [[3, "Discovered 3 enabled models"], [1, "Discovered 1 enabled model"]]) {
     const helper = await confirmationPage({ label: "Gemma AI", validate: async () => count })
@@ -16,19 +26,50 @@ test("confirmation success states the discovered model count", async () => {
   }
 })
 
+test("first Confirm succeeds only with a positive discovered model count", async () => {
+  // Duck first-confirm readiness: a validation result that is not a
+  // positive model count (zero models, or no count at all) is not a
+  // connection, however it was produced. It stays retryable on the
+  // same helper; only a real catalogue settles the host flow.
+  const results = [0, undefined, 6]
+  let calls = 0
+  const helper = await confirmationPage({
+    label: "Duck.ai", guestOnly: true,
+    validate: async () => results[calls++]
+  })
+  const origin = new URL(helper.url).origin
+  let settled = false
+  helper.completion.then(() => { settled = true }, () => { settled = true })
+  try {
+    for (const expected of [409, 409]) {
+      const response = await fetch(helper.url, { method: "POST", headers: { origin } })
+      expect(response.status).toBe(expected)
+      const text = await response.text()
+      expect(text).toContain("Not ready")
+      expect(text).not.toContain("Browser connected")
+      expect(settled).toBe(false)
+    }
+    const response = await fetch(helper.url, { method: "POST", headers: { origin } })
+    expect(response.status).toBe(200)
+    expect(await response.text()).toContain("Discovered 6 enabled models")
+    await helper.completion
+    expect(calls).toBe(3)
+  } finally { helper.cancel() }
+})
+
 test("cookie rows name their failing row and rule without echoing cookie names or values", async () => {
   const helper = await confirmationPage({ label: "Gemma AI", pasteCookies: true, importCookies: async (text) => parseSiteCookies(text, siteById("gemma")), validate: async () => {} })
   const origin = new URL(helper.url).origin
   const send = (cookies) => fetch(`${helper.url}/cookies`, { method: "POST", headers: { origin }, body: new URLSearchParams({ cookies }) })
   try {
     const good = { name: "session", value: "synthetic-good", domain: "gemmaai.online", path: "/", secure: true, httpOnly: true, sameSite: "lax" }
-    const wrongSite = await send(JSON.stringify([good, { ...good, name: "other-session", value: "synthetic-wrong-site", domain: "example.com" }]))
-    expect(wrongSite.status).toBe(409)
-    const wrongSiteText = await wrongSite.text()
-    expect(wrongSiteText).toContain("Cookie row 2: wrong-site")
-    expect(wrongSiteText).not.toContain("other-session")
-    expect(wrongSiteText).not.toContain("synthetic-wrong-site")
-    expect(wrongSiteText).not.toContain("example.com")
+    const wrongSiteOnly = await send(JSON.stringify([{ ...good, name: "other-session", value: "synthetic-wrong-site", domain: "example.com" }]))
+    expect(wrongSiteOnly.status).toBe(409)
+    const wrongSiteOnlyText = await wrongSiteOnly.text()
+    expect(wrongSiteOnlyText).toContain("Cookie row 1: wrong-site")
+    expect(wrongSiteOnlyText).not.toContain("other-session")
+    expect(wrongSiteOnlyText).not.toContain("synthetic-wrong-site")
+    expect(wrongSiteOnlyText).not.toContain("example.com")
     const expired = await send(JSON.stringify([{ ...good, name: "old-session", value: "synthetic-expired", expires: 1 }]))
     expect(expired.status).toBe(409)
     const expiredText = await expired.text()
@@ -41,12 +82,20 @@ test("cookie rows name their failing row and rule without echoing cookie names o
     expect(googleText).toContain("Cookie row 1: google-domain")
     expect(googleText).not.toContain("google-session")
     expect(googleText).not.toContain("synthetic-google")
+    const wrongSite = await send(JSON.stringify([good, { ...good, name: "other-session", value: "synthetic-wrong-site", domain: "example.com" }]))
+    // Mixed export: unrelated row skipped, own-site row imported.
+    expect(wrongSite.status).toBe(200)
+    const wrongSiteText = await wrongSite.text()
+    expect(wrongSiteText).toContain("Imported into the local browser")
+    expect(wrongSiteText).not.toContain("other-session")
+    expect(wrongSiteText).not.toContain("synthetic-wrong-site")
+    expect(wrongSiteText).not.toContain("example.com")
   } finally { helper.cancel() }
 })
 
 test("confirmation is nonce-protected, loopback-only, no credential form", async () => {
   let validated = 0
-  const helper = await confirmationPage({ label: "Duck.ai", validate: async () => { validated++ } })
+  const helper = await confirmationPage({ label: "Duck.ai", validate: async () => { validated++; return 1 } })
   const origin = new URL(helper.url).origin
   try {
     const page = await fetch(helper.url)
@@ -66,7 +115,7 @@ test("confirmation is nonce-protected, loopback-only, no credential form", async
 })
 test("not-ready session can retry confirmation without leaking validation errors", async () => {
   let ready = false
-  const helper = await confirmationPage({ label: "Arena", validate: async () => { if (!ready) throw new Error("secret-cookie") } })
+  const helper = await confirmationPage({ label: "Arena", validate: async () => { if (!ready) throw new Error("secret-cookie"); return 1 } })
   const origin = new URL(helper.url).origin
   try {
     const denied = await fetch(helper.url, { method: "POST", headers: { origin } })
@@ -120,7 +169,7 @@ test("a local cancel button settles authorization but rejects cross-origin and n
 
 test("failed confirmation keeps a safe Back link and cancellation instead of a dead-end error page", async () => {
   let ready = false, calls = 0
-  const helper = await confirmationPage({ label: "Gemma AI", validate: async () => { calls++; if (!ready) throw new Error("private-url-token-and-selector") } })
+  const helper = await confirmationPage({ label: "Gemma AI", validate: async () => { calls++; if (!ready) throw new Error("private-url-token-and-selector"); return 1 } })
   const origin = new URL(helper.url).origin
   try {
     const response = await fetch(helper.url, { method: "POST", headers: { origin } })
@@ -231,7 +280,7 @@ test("cookie-first confirmation settles as mapping-required, never as a connecti
 
 test("cookie paste is an empty same-origin field, accepts only one bounded value and never reflects secrets", async () => {
   const values = []
-  const helper = await confirmationPage({ label: "Fixture site", pasteCookies: true, importCookies: async (text) => values.push(text), validate: async () => {} })
+  const helper = await confirmationPage({ label: "Fixture site", pasteCookies: true, importCookies: async (text) => values.push(text), validate: async () => 1 })
   const origin = new URL(helper.url).origin
   const send = (body, headers = {}) => fetch(`${helper.url}/cookies`, { method: "POST", headers: { origin, ...headers }, body })
   try {
@@ -259,11 +308,12 @@ test("cookie paste is an empty same-origin field, accepts only one bounded value
 test("cancel settles the helper even while validation is still running", async () => {
   let releaseValidate
   const gate = new Promise((resolve) => { releaseValidate = resolve })
-  const helper = await confirmationPage({ label: "Gemma AI", validate: async () => { await gate; return 1 } })
+  const validating = entrySignal()
+  const helper = await confirmationPage({ label: "Gemma AI", validate: async () => { validating.entered(); await gate; return 1 } })
   const origin = new URL(helper.url).origin
   try {
     const confirming = fetch(helper.url, { method: "POST", headers: { origin } })
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    await validating.promise
     const cancel = await fetch(`${helper.url}/cancel`, { method: "POST", headers: { origin } })
     expect(cancel.status).toBe(200)
     await expect(helper.completion).rejects.toThrow("BROWSER_SIGN_IN_CANCELLED")
@@ -285,3 +335,137 @@ test("confirmation helper HTML-escapes the site label on both helper pages", asy
     } finally { helper.cancel() }
   }
 })
+
+test("browser-mode confirm 409 names the real blocker, never a cookie file, and stays retryable", async () => {
+  let ready = false
+  const helper = await confirmationPage({ label: "Gemma AI", validate: async () => {
+    if (!ready) throw new Error("BROWSER_LOGIN_REQUIRED: private-detail-must-not-leak")
+    return 2
+  } })
+  const origin = new URL(helper.url).origin
+  try {
+    const denied = await fetch(helper.url, { method: "POST", headers: { origin } })
+    expect(denied.status).toBe(409)
+    const text = await denied.text()
+    expect(text).toContain("BROWSER_LOGIN_REQUIRED")
+    expect(text).toContain("sign in manually in the website tab")
+    expect(text).toContain("confirm again")
+    expect(text).not.toContain("cookie file")
+    expect(text).not.toContain("private-detail-must-not-leak")
+    ready = true
+    expect((await fetch(helper.url, { method: "POST", headers: { origin } })).status).toBe(200)
+    await helper.completion
+  } finally { helper.cancel() }
+})
+
+test("rejected cookie paste 409 says correct and apply again, not confirm again", async () => {
+  let imported = null
+  const helper = await confirmationPage({ label: "Gemma AI", pasteCookies: true,
+    importCookies: async (text) => {
+      if (text === "bad") { const e = new Error("COOKIE_IMPORT_INVALID"); e.rowIndex = 0; e.rule = "wrong-site"; throw e }
+      imported = text
+    },
+    validate: async () => 1 })
+  const origin = new URL(helper.url).origin
+  const send = (cookies) => fetch(`${helper.url}/cookies`, { method: "POST", headers: { origin }, body: new URLSearchParams({ cookies }) })
+  try {
+    const denied = await send("bad")
+    expect(denied.status).toBe(409)
+    const text = await denied.text()
+    expect(text).toContain("Cookie row 1: wrong-site")
+    expect(text).toContain("apply the corrected paste again")
+    expect(text).not.toContain("try confirmation again")
+    expect(text).not.toContain("cookie file")
+    expect((await send("good")).status).toBe(200)
+    expect(imported).toBe("good")
+    expect((await fetch(helper.url, { method: "POST", headers: { origin } })).status).toBe(200)
+    await helper.completion
+  } finally { helper.cancel() }
+})
+
+test("concurrent 409 names the operation actually running and the one refused", async () => {
+  // Import attempted while a confirmation check is running.
+  let releaseConfirm
+  const confirmGate = new Promise((resolve) => { releaseConfirm = resolve })
+  const confirmingEntered = entrySignal()
+  const first = await confirmationPage({ label: "Gemma AI", pasteCookies: true,
+    importCookies: async () => {}, validate: async () => { confirmingEntered.entered(); await confirmGate; return 1 } })
+  const firstOrigin = new URL(first.url).origin
+  try {
+    expect((await fetch(`${first.url}/cookies`, { method: "POST", headers: { origin: firstOrigin }, body: new URLSearchParams({ cookies: "x" }) })).status).toBe(200)
+    const confirming = fetch(first.url, { method: "POST", headers: { origin: firstOrigin } }); confirming.catch(() => {})
+    await confirmingEntered.promise
+    const refusedImport = await fetch(`${first.url}/cookies`, { method: "POST", headers: { origin: firstOrigin }, body: new URLSearchParams({ cookies: "y" }) })
+    expect(refusedImport.status).toBe(409)
+    const importText = await refusedImport.text()
+    expect(importText).toContain("confirmation check is already in progress")
+    expect(importText).toContain("before importing cookies")
+    expect(importText).not.toContain("before confirming again")
+    releaseConfirm()
+    expect((await confirming).status).toBe(200)
+    await first.completion
+  } finally { releaseConfirm(); first.cancel() }
+  // Confirm attempted while a cookie import is running.
+  let releaseImport
+  const importGate = new Promise((resolve) => { releaseImport = resolve })
+  const importingEntered = entrySignal()
+  const second = await confirmationPage({ label: "Gemma AI", pasteCookies: true,
+    importCookies: async () => { importingEntered.entered(); await importGate }, validate: async () => 1 })
+  const secondOrigin = new URL(second.url).origin
+  try {
+    const importing = fetch(`${second.url}/cookies`, { method: "POST", headers: { origin: secondOrigin }, body: new URLSearchParams({ cookies: "x" }) }); importing.catch(() => {})
+    await importingEntered.promise
+    const refusedConfirm = await fetch(second.url, { method: "POST", headers: { origin: secondOrigin } })
+    expect(refusedConfirm.status).toBe(409)
+    const confirmText = await refusedConfirm.text()
+    expect(confirmText).toContain("cookie import is already in progress")
+    expect(confirmText).toContain("before confirming")
+    releaseImport()
+    expect((await importing).status).toBe(200)
+    expect((await fetch(second.url, { method: "POST", headers: { origin: secondOrigin } })).status).toBe(200)
+    await second.completion
+  } finally { releaseImport(); second.cancel() }
+})
+
+test("failed confirm 409 records a connect-confirm monitor event with the real code", async () => {
+  const { BrowserRuntime } = await import("../../src/browser/runtime.mjs")
+  const { mkdir, mkdtemp, realpath, rm } = await import("node:fs/promises")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const previous = process.env.MULTIVERSE_BROWSER_DIR
+  const root = await realpath(await mkdtemp(join(tmpdir(), "maxrouter-confirm-409-")))
+  process.env.MULTIVERSE_BROWSER_DIR = root
+  const runtime = new BrowserRuntime("gemma")
+  const events = []
+  runtime.recordBug = async (record) => { events.push(record); return null }
+  runtime.discoverOnPage = async () => { throw new Error("BROWSER_LOGIN_REQUIRED: private-detail") }
+  runtime.context = async (profile) => {
+    await mkdir(join(root, "gemma", profile), { recursive: true })
+    const page = { url: () => siteById("gemma").url,
+      goto: async () => ({ status: () => 200 }),
+      locator: () => ({ filter: () => ({ count: async () => 0 }) }) }
+    return { pages: () => [page],
+      newPage: async () => ({ goto: async () => ({ status: () => 200 }), bringToFront: async () => {}, close: async () => {}, once: () => {}, off: () => {} }),
+      clearCookies: async () => {}, addCookies: async () => {}, close: async () => {}, once: () => {}, off: () => {} }
+  }
+  try {
+    const flow = await runtime.authorize("browser")
+    const helper = [...runtime.helpers][0]
+    const denied = await fetch(helper.url, { method: "POST", headers: { origin: new URL(helper.url).origin } })
+    expect(denied.status).toBe(409)
+    const text = await denied.text()
+    expect(text).toContain("BROWSER_LOGIN_REQUIRED")
+    expect(text).not.toContain("cookie file")
+    expect(text).not.toContain("private-detail")
+    expect(events).toContainEqual(expect.objectContaining({
+      step: "connect-confirm", authPath: "browser", outcome: "blocked",
+      code: "BROWSER_LOGIN_REQUIRED", dispatchCount: 0 }))
+    helper.cancel()
+    await expect(flow.callback()).rejects.toThrow("BROWSER_SIGN_IN_CANCELLED")
+  } finally {
+    await runtime.dispose().catch(() => {})
+    if (previous === undefined) delete process.env.MULTIVERSE_BROWSER_DIR
+    else process.env.MULTIVERSE_BROWSER_DIR = previous
+    await rm(root, { recursive: true, force: true })
+  }
+}, 20_000) // dynamic runtime import + authorize/dispose flow; load exceeds 5s

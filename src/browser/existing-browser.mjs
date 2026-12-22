@@ -1,0 +1,1585 @@
+import { createConnection } from "node:net"
+import { homedir, tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { chmod, lstat, mkdir, open, readFile, rm } from "node:fs/promises"
+import { constants as fsConstants } from "node:fs"
+import {
+  createHash, createHmac, randomBytes, randomUUID, timingSafeEqual
+} from "node:crypto"
+import { createModelIdentity, legacyModelId } from "./model-identity.mjs"
+import { validateOptions } from "./options.mjs"
+import { messageKeys } from "./conversations.mjs"
+import { absoluteEnvPath } from "./local-text.mjs"
+import { bugMonitorEnabled, currentBugFlowKey, newBugFlowKey, recordBugEvent, recordBugOperation, validBugFlowKey } from "./bug-monitor.mjs"
+
+// Existing-browser mode is deliberately narrow: the extension may only
+// open/focus/report one tab for these eight reviewed sites in the user's
+// already-open Chrome/Edge, and (for the four chat-wired sites below)
+// discover selectable models and dispatch one chat turn in that tab.
+// It has no cookie, debugger, scripting or web-request permission,
+// never extracts a session, and never clicks a human-verification
+// control. The already signed-in tab session is used in place by the
+// browser, so cookie paste/import is unnecessary and no cookie is
+// extracted. Commands and responses are closed shapes: no arbitrary
+// URL, page title, cookie or storage value can cross the bridge; the
+// only page-derived text allowed back is the bounded model labels and
+// the bounded answer text of a turn the host explicitly dispatched.
+export const EXISTING_BROWSER_SITES = Object.freeze({
+  duckai: Object.freeze({ label: "Duck.ai", origin: "https://duck.ai", url: "https://duck.ai/" }),
+  g4f: Object.freeze({ label: "G4F Chat", origin: "https://g4f.dev", url: "https://g4f.dev/chat/" }),
+  askai: Object.freeze({ label: "AskAI.free", origin: "https://askai.free", url: "https://askai.free/" }),
+  "t3-chat": Object.freeze({ label: "T3 Chat", origin: "https://t3.chat", url: "https://t3.chat/" }),
+  gemma: Object.freeze({ label: "Gemma AI", origin: "https://gemmaai.online", url: "https://gemmaai.online/chat" }),
+  infinall: Object.freeze({ label: "Infinall", origin: "https://app.infinall.ai", url: "https://app.infinall.ai/" }),
+  arena: Object.freeze({ label: "Arena", origin: "https://arena.ai", url: "https://arena.ai/" }),
+  deepseek: Object.freeze({ label: "DeepSeek Chat", origin: "https://chat.deepseek.com", url: "https://chat.deepseek.com/" })
+})
+// Chat/model wiring exists only for these four sites initially. The
+// other four keep open/state tab placement, but existing-browser
+// connect/models/chat fail closed precisely instead of guessing a
+// driver. Order matches the reviewed rollout list.
+export const EXISTING_BROWSER_CHAT_SITES = Object.freeze(
+  ["duckai", "gemma", "arena", "deepseek"])
+export const EXISTING_BROWSER_HOST = "com.maxrouter.browser"
+// Host credential profile sentinel: there is no isolated profile in
+// this mode, so the credential access field carries this fixed UUID
+// (a valid profile-id shape for hosts) and the refresh marker names
+// the mode (`browser:<site>:existing-browser`), so an isolated-mode
+// credential never serves existing-browser mode and vice versa.
+export const EXISTING_BROWSER_PROFILE_ID =
+  "00000000-0000-4000-8000-000000000001"
+export const EXISTING_BROWSER_LIMITS = Object.freeze({
+  modelLabelChars: 200,
+  modelValueChars: 200,
+  models: 500,
+  promptChars: 120_000,
+  textChars: 200_000,
+  timeoutMsMin: 1_000,
+  timeoutMsMax: 600_000,
+  // One IPC line must fit a maximal prompt (JSON-escaped) or reply.
+  ipcChars: 512 * 1024
+})
+const COMMANDS = new Set(
+  ["ping", "open-site", "site-state", "discover-models", "chat-turn"])
+const CHAT_COMMANDS = new Set(["discover-models", "chat-turn"])
+const REQUEST_ID = /^[A-Za-z0-9_-]{8,80}$/
+const ERROR_CODE = /^[A-Z][A-Z0-9_]{2,63}$/
+const CONTROL = /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/
+const CONVERSATION_KEY = /^[A-Za-z0-9._:-]{1,256}$/
+
+// Own-property membership only: "constructor"/"__proto__" resolve
+// through Object.prototype and an array siteId coerces to its string
+// form in a bracket lookup, so neither may pass as a reviewed site.
+export const isExistingBrowserSiteId = (value) =>
+  typeof value === "string" && Object.hasOwn(EXISTING_BROWSER_SITES, value)
+const invalidCommand = () => new Error("EXISTING_BROWSER_COMMAND_INVALID")
+const invalidResponse = () => new Error("EXISTING_BROWSER_RESPONSE_INVALID")
+function exactKeys(value, allowed, required) {
+  const keys = Object.keys(value)
+  return keys.every((key) => allowed.includes(key))
+    && required.every((key) => Object.hasOwn(value, key))
+}
+function validTimeoutMs(value) {
+  return Number.isInteger(value)
+    && value >= EXISTING_BROWSER_LIMITS.timeoutMsMin
+    && value <= EXISTING_BROWSER_LIMITS.timeoutMsMax
+}
+// One selectable model as the extension reports / the host selects
+// it: exactly {label, value}, both bounded non-empty strings with no
+// control/bidi-override characters. No URL, title or cookie field
+// can ride along.
+export function validateExistingBrowserModel(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)
+    || !exactKeys(value, ["label", "value"], ["label", "value"])
+    || typeof value.label !== "string" || typeof value.value !== "string"
+    || !value.label.trim() || !value.value.trim()
+    || value.label.length > EXISTING_BROWSER_LIMITS.modelLabelChars
+    || value.value.length > EXISTING_BROWSER_LIMITS.modelValueChars
+    || CONTROL.test(value.label) || CONTROL.test(value.value))
+    throw invalidCommand()
+  return Object.freeze({ label: value.label, value: value.value })
+}
+
+export function validateExistingBrowserCommand(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw invalidCommand()
+  if (!COMMANDS.has(value.type) || !REQUEST_ID.test(value.requestId || "")) throw invalidCommand()
+  if (value.type === "ping") {
+    if (!exactKeys(value, ["type", "requestId"], ["type", "requestId"])) throw invalidCommand()
+    return Object.freeze({ type: "ping", requestId: value.requestId })
+  }
+  if (!isExistingBrowserSiteId(value.siteId))
+    throw new Error("EXISTING_BROWSER_SITE_INVALID")
+  if (CHAT_COMMANDS.has(value.type)
+    && !EXISTING_BROWSER_CHAT_SITES.includes(value.siteId))
+    throw new Error("EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser "
+      + "model discovery and chat are wired only for Duck.ai, Gemma AI, "
+      + "Arena and DeepSeek Chat; this site fails closed and nothing was dispatched")
+  if (value.timeoutMs !== undefined && !validTimeoutMs(value.timeoutMs))
+    throw invalidCommand()
+  const timeout = value.timeoutMs === undefined
+    ? {} : { timeoutMs: value.timeoutMs }
+  if (value.type === "open-site" || value.type === "site-state") {
+    if (!exactKeys(value, ["type", "requestId", "siteId"], ["type", "requestId", "siteId"]))
+      throw invalidCommand()
+    return Object.freeze({ type: value.type, requestId: value.requestId, siteId: value.siteId })
+  }
+  if (value.type === "discover-models") {
+    if (!exactKeys(value, ["type", "requestId", "siteId", "timeoutMs"],
+      ["type", "requestId", "siteId"])) throw invalidCommand()
+    return Object.freeze({ type: value.type, requestId: value.requestId,
+      siteId: value.siteId, ...timeout })
+  }
+  // chat-turn: exactly one bounded prompt for one bounded model.
+  if (!exactKeys(value, ["type", "requestId", "siteId", "model", "prompt", "timeoutMs"],
+    ["type", "requestId", "siteId", "model", "prompt"])) throw invalidCommand()
+  if (typeof value.prompt !== "string" || !value.prompt.trim()
+    || value.prompt.length > EXISTING_BROWSER_LIMITS.promptChars
+    || value.prompt.includes("\u0000")) throw invalidCommand()
+  return Object.freeze({ type: value.type, requestId: value.requestId,
+    siteId: value.siteId, model: validateExistingBrowserModel(value.model),
+    prompt: value.prompt, ...timeout })
+}
+
+export function validateExistingBrowserResponse(value, requestId, commandType = null) {
+  if (!value || typeof value !== "object" || Array.isArray(value) || value.requestId !== requestId
+    || typeof value.ok !== "boolean") throw invalidResponse()
+  const allowed = new Set(["requestId", "ok", "siteId", "tabId", "windowId", "origin", "state", "created", "error", "session", "guidance", "models", "text", "dispatched"])
+  if (Object.keys(value).some((key) => !allowed.has(key))) throw invalidResponse()
+  if (value.siteId !== undefined && !isExistingBrowserSiteId(value.siteId)) throw invalidResponse()
+  if (value.origin !== undefined && value.origin !== EXISTING_BROWSER_SITES[value.siteId]?.origin)
+    throw invalidResponse()
+  if (value.state !== undefined && !["ready", "challenge", "login-required", "loading", "unknown", "not-open"].includes(value.state))
+    throw invalidResponse()
+  if (value.session !== undefined && value.session !== "browser-managed") throw invalidResponse()
+  if (value.guidance !== undefined && !["none", "manual-verification", "manual-sign-in", "open-tab"].includes(value.guidance))
+    throw invalidResponse()
+  if (value.error !== undefined && !ERROR_CODE.test(value.error))
+    throw invalidResponse()
+  if (value.ok && value.error !== undefined) throw invalidResponse()
+  if (!value.ok && value.error === undefined) throw invalidResponse()
+  for (const key of ["tabId", "windowId"])
+    if (value[key] !== undefined
+      && (!Number.isInteger(value[key]) || value[key] < 0 || value[key] > 2 ** 31))
+      throw invalidResponse()
+  if (value.created !== undefined && typeof value.created !== "boolean")
+    throw invalidResponse()
+  if (value.dispatched !== undefined && typeof value.dispatched !== "boolean")
+    throw invalidResponse()
+  if (value.text !== undefined
+    && (typeof value.text !== "string"
+      || value.text.length > EXISTING_BROWSER_LIMITS.textChars))
+    throw invalidResponse()
+  let models
+  if (value.models !== undefined) {
+    if (!Array.isArray(value.models)
+      || value.models.length > EXISTING_BROWSER_LIMITS.models)
+      throw invalidResponse()
+    try { models = Object.freeze(value.models.map(validateExistingBrowserModel)) }
+    catch { throw invalidResponse() }
+  }
+  // Type-coherent payloads only: a discovery reply carries models and
+  // no answer text; a chat reply carries answer text plus the exact
+  // dispatch state and no model list; tab replies carry neither. A
+  // failed turn may still report dispatched:true (the prompt may
+  // already be in the tab; it is never resent automatically).
+  if (commandType === "discover-models") {
+    // dispatched:false is the extension's explicit "nothing sent"
+    // on discovery replies; dispatched:true can never be discovery.
+    if (value.text !== undefined || value.dispatched === true)
+      throw invalidResponse()
+    if (value.ok && models === undefined) throw invalidResponse()
+  } else if (commandType === "chat-turn") {
+    if (models !== undefined) throw invalidResponse()
+    if (value.ok && (typeof value.text !== "string" || !value.text.trim()
+      || value.dispatched !== true)) throw invalidResponse()
+  } else if (commandType !== null && commandType !== undefined) {
+    if (models !== undefined || value.text !== undefined
+      || value.dispatched !== undefined) throw invalidResponse()
+  }
+  return Object.freeze({ ...value, ...(models ? { models } : {}) })
+}
+
+export function encodeNativeMessage(value) {
+  let text
+  try { text = JSON.stringify(value) } catch { text = undefined }
+  if (typeof text !== "string")
+    throw new Error("EXISTING_BROWSER_COMMAND_INVALID")
+  const body = Buffer.from(text, "utf8")
+  if (body.length > 1024 * 1024) throw new Error("EXISTING_BROWSER_MESSAGE_TOO_LARGE")
+  const header = Buffer.alloc(4); header.writeUInt32LE(body.length)
+  return Buffer.concat([header, body])
+}
+
+export class NativeMessageDecoder {
+  #buffer = Buffer.alloc(0)
+  push(chunk) {
+    this.#buffer = Buffer.concat([this.#buffer, Buffer.from(chunk)])
+    const messages = []
+    while (this.#buffer.length >= 4) {
+      const length = this.#buffer.readUInt32LE(0)
+      if (length > 1024 * 1024) throw new Error("EXISTING_BROWSER_MESSAGE_TOO_LARGE")
+      if (length === 0) throw invalidResponse()
+      if (this.#buffer.length < 4 + length) break
+      // Fatal UTF-8 + coded parse failure: a malformed frame is a
+      // precise bridge refusal, never a raw SyntaxError or a
+      // replacement-character-mangled message.
+      let parsed
+      try {
+        parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true })
+          .decode(this.#buffer.subarray(4, 4 + length)))
+      } catch { throw invalidResponse() }
+      messages.push(parsed)
+      this.#buffer = this.#buffer.subarray(4 + length)
+    }
+    return messages
+  }
+}
+
+// Unix socket paths are capped by sun_path (108 bytes on Linux, 104
+// on macOS, including the NUL terminator). A deep home or pinned
+// data directory makes `<dataDir>/existing-browser.sock` exceed it:
+// bind fails EINVAL, the native host exits silently, and every CLI
+// command reports only a generic unknown state. When the natural
+// path is too long, derive a short deterministic path under the
+// temp directory instead: a per-dataDir hashed owner-only
+// subdirectory (created/verified by listenExistingBrowserIpc, which
+// refuses a foreign-owned or symlinked directory, so a squatter can
+// only make this fail closed). The CLI and the browser-launched
+// native host compute the same path from the same dataDir.
+const UNIX_SOCKET_PATH_MAX_BYTES = 100
+export function existingBrowserSocketPath(dataDir, env = process.env) {
+  const natural = join(dataDir, "existing-browser.sock")
+  if (Buffer.byteLength(natural) <= UNIX_SOCKET_PATH_MAX_BYTES)
+    return natural
+  const suffix = createHash("sha256").update(dataDir).digest("hex").slice(0, 16)
+  const tmp = typeof env?.TMPDIR === "string" && env.TMPDIR.startsWith("/")
+    ? env.TMPDIR : tmpdir()
+  const shortened = join(tmp, `maxrouter-${suffix}`, "existing-browser.sock")
+  if (Buffer.byteLength(shortened) <= UNIX_SOCKET_PATH_MAX_BYTES)
+    return shortened
+  return join("/tmp", `maxrouter-${suffix}`, "existing-browser.sock")
+}
+
+export function existingBrowserPaths({ home = homedir(), platform = process.platform, env = process.env, token = null } = {}) {
+  // Same env contract as config/profile roots: the new name wins,
+  // the legacy MULTIVERSE_* alias is honored, and a relative value
+  // is refused (it would resolve against whichever cwd the host,
+  // setup script or native host happened to start in, splitting the
+  // token/socket across directories and writing the token into a
+  // project checkout). The value is never echoed.
+  const pinnedConfig = env.MAXROUTER_CONFIG_DIR || env.MULTIVERSE_CONFIG_DIR
+  const pinnedData = env.MAXROUTER_BROWSER_DIR || env.MULTIVERSE_BROWSER_DIR
+  const base = pinnedConfig && pinnedData ? null
+    : absoluteEnvPath(home, "HOME/USERPROFILE")
+  const configDir = pinnedConfig
+    ? absoluteEnvPath(pinnedConfig, "MAXROUTER_CONFIG_DIR/MULTIVERSE_CONFIG_DIR")
+    : join(base, ".config", "maxrouter")
+  const dataDir = pinnedData
+    ? absoluteEnvPath(pinnedData, "MAXROUTER_BROWSER_DIR/MULTIVERSE_BROWSER_DIR")
+    : join(base, ".local", "share", "maxrouter", "browser")
+  const paths = {
+    configDir, dataDir,
+    tokenFile: join(configDir, "existing-browser.token"),
+    ipcPath: platform === "win32"
+      ? "\\\\.\\pipe\\maxrouter-existing-browser"
+      : existingBrowserSocketPath(dataDir, env)
+  }
+  return Object.freeze(token
+    ? { ...paths, ipcPath: existingBrowserIpcPath(paths, token) } : paths)
+}
+
+// The Windows pipe name is bound to the token by hash: a fixed name
+// could be created first by another local process, which would then
+// receive whatever the CLI sent it. A squatter cannot guess the
+// hash-suffixed name without the token, and the name itself reveals
+// nothing about the token. The Unix socket already sits in the
+// owner-only data directory and keeps its fixed path.
+export function existingBrowserIpcPath(paths, token) {
+  if (typeof paths?.ipcPath !== "string"
+    || !/^\\\\\.\\pipe\\maxrouter-existing-browser$/.test(paths.ipcPath)
+    || !validExistingBrowserToken(token))
+    return paths?.ipcPath
+  const suffix = createHash("sha256").update(token).digest("hex").slice(0, 32)
+  return `${paths.ipcPath}-${suffix}`
+}
+
+const ipcListen = (server, ipcPath) => new Promise((resolve, reject) => {
+  const onError = (error) => { server.off("listening", onListening); reject(error) }
+  const onListening = () => { server.off("error", onError); resolve() }
+  server.once("error", onError)
+  server.once("listening", onListening)
+  server.listen(ipcPath)
+})
+// True when a live process accepts on the Unix socket. A refused or
+// vanished socket is stale (its host died); anything else is unknown
+// and the caller must fail closed rather than steal the path.
+const ipcSocketLive = (ipcPath) => new Promise((resolve, reject) => {
+  const socket = createConnection(ipcPath)
+  const timer = setTimeout(() => {
+    socket.destroy()
+    reject(new Error("EXISTING_BROWSER_IPC_OCCUPIED"))
+  }, 1_000)
+  socket.once("connect", () => {
+    clearTimeout(timer); socket.destroy(); resolve(true)
+  })
+  socket.once("error", (error) => {
+    clearTimeout(timer); socket.destroy()
+    if (error?.code === "ECONNREFUSED" || error?.code === "ENOENT")
+      resolve(false)
+    else reject(new Error("EXISTING_BROWSER_IPC_OCCUPIED"))
+  })
+})
+/**
+ * Claim the native-host IPC endpoint for `server`. Returns true when
+ * this process now owns the socket/pipe, false when another live
+ * native host already owns it (a second browser/profile starting its
+ * own host must exit, never unlink or replace the first host's live
+ * socket). A stale Unix socket left by a dead host is reclaimed.
+ * The probe/reclaim/bind sequence runs under an owner-only lock file
+ * so two hosts starting at once cannot both reclaim and steal from
+ * each other; the lock is released only after this host is listening,
+ * so the loser then probes a live socket and backs off. A non-socket
+ * file at the path is never deleted. Windows named pipes have no
+ * filesystem path to steal: a second bind fails and reports false.
+ */
+export async function listenExistingBrowserIpc(server, ipcPath) {
+  if (process.platform === "win32") {
+    try { await ipcListen(server, ipcPath); return true }
+    catch (error) {
+      if (error?.code === "EADDRINUSE") return false
+      throw error
+    }
+  }
+  // The socket must never be group/world accessible, not even in the
+  // window between bind and chmod: the caller sets a private umask
+  // and the socket lives in a verified owner-only directory.
+  const dir = dirname(ipcPath)
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const dirStat = await lstat(dir).catch(() => null)
+  if (!dirStat?.isDirectory() || dirStat.isSymbolicLink()
+    || (typeof process.getuid === "function"
+      && dirStat.uid !== process.getuid()))
+    throw new Error("EXISTING_BROWSER_IPC_UNTRUSTED")
+  if ((dirStat.mode & 0o7777) !== 0o700) await chmod(dir, 0o700)
+  const lockPath = `${ipcPath}.lock`
+  let lock = null
+  const deadline = Date.now() + 5_000
+  while (!lock) {
+    try {
+      lock = await open(lockPath, "wx", 0o600)
+      await lock.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }))
+        .catch(() => {})
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error
+      const stat = await lstat(lockPath).catch(() => null)
+      if (!stat) continue
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096)
+        throw new Error("EXISTING_BROWSER_IPC_OCCUPIED")
+      let pid = null
+      try { pid = JSON.parse(await readFile(lockPath, "utf8"))?.pid }
+      catch { /* unparseable: staleness by age below */ }
+      let alive = false
+      if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
+        try { process.kill(pid, 0); alive = true }
+        catch (killError) { alive = killError?.code === "EPERM" }
+      }
+      if (!alive && (Number.isInteger(pid)
+        || Date.now() - stat.mtimeMs > 10_000)) {
+        // Dead holder (or an ancient unparseable lock): reclaim and
+        // retry the exclusive create; only one reclaimer wins it.
+        // Re-stat first so a lock recreated since our read (a live
+        // holder) is never the file we remove.
+        const again = await lstat(lockPath).catch(() => null)
+        if (again && again.ino === stat.ino && again.mtimeMs === stat.mtimeMs)
+          await rm(lockPath, { force: true }).catch(() => {})
+        continue
+      }
+      if (Date.now() > deadline)
+        throw new Error("EXISTING_BROWSER_IPC_OCCUPIED")
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+  }
+  try {
+    const existing = await lstat(ipcPath).catch(() => null)
+    if (existing) {
+      if (!existing.isSocket())
+        throw new Error("EXISTING_BROWSER_IPC_OCCUPIED")
+      if (await ipcSocketLive(ipcPath)) return false
+      await rm(ipcPath, { force: true })
+    }
+    try { await ipcListen(server, ipcPath) }
+    catch (error) {
+      if (error?.code === "EADDRINUSE") return false
+      throw error
+    }
+    await chmod(ipcPath, 0o600).catch(() => {})
+    return true
+  } finally {
+    await lock.close().catch(() => {})
+    await rm(lockPath, { force: true }).catch(() => {})
+  }
+}
+
+export function tokenMatches(actual, expected) {
+  if (typeof actual !== "string" || typeof expected !== "string" || actual.length < 32 || actual.length !== expected.length) return false
+  return timingSafeEqual(Buffer.from(actual), Buffer.from(expected))
+}
+
+// Setup mints exactly 32 random bytes as hex. Anything else in the
+// token file (a planted known value, a truncated write, another
+// program's file) is not a MaxRouter token and is never honored.
+export const validExistingBrowserToken = (value) =>
+  typeof value === "string" && /^[0-9a-f]{64}$/.test(value)
+const tokenRefusal = () => new Error(
+  "EXISTING_BROWSER_UNAUTHORIZED: the existing-browser token file is "
+  + "missing its private, setup-minted form; re-run maxrouter "
+  + "existing-browser setup, restart Chrome/Edge, then reconnect. "
+  + "No token value is shown")
+/**
+ * Read the IPC token under the same trust discipline as config and
+ * profiles: a regular, owner-only, non-symlink, single-link file of
+ * bounded size holding exactly the setup-minted shape. A symlinked,
+ * group/world-readable, foreign-owned or oversized token file is
+ * refused before any connection, so a planted link (to a known
+ * value, or to /dev/zero) can neither authenticate a squatter nor
+ * hang the reader. On Windows POSIX mode/owner bits do not describe
+ * ACLs; symlink, shape and size refusal still apply there.
+ */
+export async function readExistingBrowserToken(tokenFile) {
+  // O_NOFOLLOW does not exist on Windows, where open() would follow
+  // a planted symlink/reparse point to a known token value. Refuse
+  // any non-regular or symlinked entry by lstat first on every
+  // platform, then bind the opened handle to that same file
+  // identity so a swap between check and open is also refused.
+  let entry
+  try { entry = await lstat(tokenFile) } catch (error) {
+    if (error?.code === "ENOENT")
+      throw new Error("EXISTING_BROWSER_NOT_SET_UP: run maxrouter existing-browser setup first")
+    throw tokenRefusal()
+  }
+  if (!entry.isFile() || entry.isSymbolicLink()) throw tokenRefusal()
+  let handle
+  try {
+    handle = await open(tokenFile,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0)
+        | (fsConstants.O_NONBLOCK || 0))
+  } catch (error) {
+    if (error?.code === "ENOENT")
+      throw new Error("EXISTING_BROWSER_NOT_SET_UP: run maxrouter existing-browser setup first")
+    throw tokenRefusal()
+  }
+  try {
+    const stat = await handle.stat()
+    if (!stat.isFile() || stat.dev !== entry.dev || stat.ino !== entry.ino
+      || stat.size > 256
+      || (process.platform !== "win32" && (stat.nlink > 1
+        || (stat.mode & 0o077) !== 0
+        || (typeof process.getuid === "function"
+          && stat.uid !== process.getuid()))))
+      throw tokenRefusal()
+    const buffer = Buffer.alloc(257)
+    let bytes = 0
+    while (bytes < buffer.length) {
+      const { bytesRead } = await handle.read(
+        buffer, bytes, buffer.length - bytes, bytes)
+      if (!bytesRead) break
+      bytes += bytesRead
+    }
+    if (bytes > 256) throw tokenRefusal()
+    const token = buffer.toString("utf8", 0, bytes).trim()
+    if (!validExistingBrowserToken(token)) throw tokenRefusal()
+    return token
+  } finally { await handle.close().catch(() => {}) }
+}
+
+// IPC authentication never sends the token itself. The client opens
+// with a fresh nonce; the native host proves token knowledge with an
+// HMAC over it before the client sends anything else, so a squatter
+// on the socket/pipe learns only the nonce and never receives the
+// command or prompt. The command then carries its own HMAC bound to
+// the same nonce, so a captured line cannot be replayed on a later
+// connection.
+export const validExistingBrowserNonce = (value) =>
+  typeof value === "string" && /^[0-9a-f]{64}$/.test(value)
+export const existingBrowserProof = (token, nonce) =>
+  createHmac("sha256", token).update(`server:${nonce}`).digest("hex")
+export const existingBrowserCommandMac = (token, nonce, command) =>
+  createHmac("sha256", token)
+    .update(`client:${nonce}:${JSON.stringify(command)}`).digest("hex")
+export function existingBrowserMacMatches(actual, expected) {
+  return typeof actual === "string" && /^[0-9a-f]{64}$/.test(actual)
+    && timingSafeEqual(Buffer.from(actual), Buffer.from(expected))
+}
+
+// IPC wait for one command: the command's own bounded timeoutMs plus
+// a fixed bridge margin, capped; commands without timeoutMs keep the
+// original 15s tab-operation bound.
+export function existingBrowserIpcTimeoutMs(command) {
+  return validTimeoutMs(command?.timeoutMs)
+    ? Math.min(command.timeoutMs + 5_000,
+      EXISTING_BROWSER_LIMITS.timeoutMsMax + 5_000)
+    : 15_000
+}
+
+export async function sendExistingBrowserCommand(command, { paths = existingBrowserPaths(), timeoutMs = undefined } = {}) {
+  const checked = validateExistingBrowserCommand(command)
+  const waitMs = timeoutMs === undefined
+    ? existingBrowserIpcTimeoutMs(checked)
+    : Number.isInteger(timeoutMs) && timeoutMs >= 1_000
+      && timeoutMs <= EXISTING_BROWSER_LIMITS.timeoutMsMax + 5_000
+      ? timeoutMs : null
+  if (waitMs === null) throw invalidCommand()
+  const token = await readExistingBrowserToken(paths.tokenFile)
+  const nonce = randomBytes(32).toString("hex")
+  return await new Promise((resolve, reject) => {
+    const socket = createConnection(existingBrowserIpcPath(paths, token))
+    let text = ""
+    let proven = false
+    let settled = false
+    const finish = (error, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      socket.destroy()
+      if (error) reject(error); else resolve(value)
+    }
+    const timer = setTimeout(() =>
+      finish(new Error("EXISTING_BROWSER_TIMEOUT")), waitMs)
+    socket.setEncoding("utf8")
+    socket.on("connect", () => socket.write(
+      `${JSON.stringify({ hello: "maxrouter-existing-browser", nonce })}\n`))
+    socket.on("data", (chunk) => {
+      text += chunk
+      if (text.length > EXISTING_BROWSER_LIMITS.ipcChars)
+        return finish(new Error("EXISTING_BROWSER_RESPONSE_INVALID"))
+      let newline
+      while ((newline = text.indexOf("\n")) !== -1) {
+        const line = text.slice(0, newline)
+        text = text.slice(newline + 1)
+        let message
+        try { message = JSON.parse(line) }
+        catch { return finish(new Error("EXISTING_BROWSER_RESPONSE_INVALID")) }
+        if (!proven) {
+          // The native host's own refusal cannot echo a request ID it
+          // never validated; surface its precise code. Anything else
+          // without a valid proof is a squatter or a stale host: the
+          // command is never sent.
+          if (message?.ok === false && message?.requestId === "invalid"
+            && ERROR_CODE.test(message?.error || ""))
+            return finish(new Error(message.error))
+          if (!existingBrowserMacMatches(message?.proof,
+            existingBrowserProof(token, nonce)))
+            return finish(new Error("EXISTING_BROWSER_UNAUTHORIZED: "
+              + "the local bridge did not prove it holds the setup "
+              + "token; nothing was sent. Re-run maxrouter "
+              + "existing-browser setup and restart Chrome/Edge"))
+          proven = true
+          socket.write(`${JSON.stringify({ command: checked,
+            mac: existingBrowserCommandMac(token, nonce, checked) })}\n`)
+          continue
+        }
+        if (message?.ok === false && message?.requestId === "invalid"
+          && ERROR_CODE.test(message?.error || ""))
+          return finish(new Error(message.error))
+        try {
+          return finish(null, validateExistingBrowserResponse(
+            message, checked.requestId, checked.type))
+        } catch (error) { return finish(error) }
+      }
+    })
+    socket.on("error", (error) => finish(
+      error?.code === "ENOENT" || error?.code === "ECONNREFUSED"
+        ? new Error("EXISTING_BROWSER_NOT_CONNECTED: open Chrome/Edge with the MaxRouter extension enabled, then try again")
+        : error))
+    socket.on("end", () => finish(new Error(proven
+      ? "EXISTING_BROWSER_RESPONSE_INVALID"
+      : "EXISTING_BROWSER_UNAUTHORIZED: the local bridge closed "
+        + "without proving it holds the setup token; nothing was sent")))
+  })
+}
+
+// Existing-browser CLI particles for the one bug-monitor timeline:
+// ping is browser-ping (never tab-focus), open/state keep their
+// exact tab/login steps, the extension's precise error code and
+// observed tab state (challenge/login-required/not-open) are
+// preserved instead of flattened to STATE_UNKNOWN/succeeded, and
+// setup is its own particle. Closed shapes only: no tab/window id,
+// origin or guidance text crosses into the record.
+export function existingBrowserCliBugRecord(type, {
+  siteId = null, result = null, errorCode = null, durationMs = 0
+} = {}) {
+  const step = type === "ping" ? "browser-ping"
+    : type === "setup" ? "existing-browser-setup"
+    : type === "open-site" ? (result?.created ? "tab-open" : "tab-focus")
+    : "login-state"
+  const site = isExistingBrowserSiteId(siteId) ? siteId
+    : isExistingBrowserSiteId(result?.siteId) ? result.siteId : "unknown"
+  const base = { step, gate: "existing-browser", host: { kind: "cli" },
+    durationMs: Number.isFinite(durationMs) ? Math.max(0, Math.round(durationMs)) : 0,
+    dispatchCount: 0 }
+  const code = typeof errorCode === "string" && ERROR_CODE.test(errorCode)
+    ? errorCode
+    : result && result.ok === false && ERROR_CODE.test(result.error || "")
+      ? result.error : null
+  if (code) {
+    const blocked = ["BROWSER_LOGIN_REQUIRED", "BROWSER_CAPTCHA_REQUIRED"]
+      .includes(code)
+    return { siteId: site, record: { ...base,
+      outcome: blocked ? "blocked" : "failed", code,
+      ...(code === "BROWSER_CAPTCHA_REQUIRED" ? { challenge: true } : {}) } }
+  }
+  const state = result?.state
+  if (type === "open-site" && state === "not-open")
+    return { siteId: site, record: { ...base, outcome: "failed",
+      code: "EXISTING_BROWSER_TAB_FAILED" } }
+  if (state === "challenge" || result?.guidance === "manual-verification")
+    return { siteId: site, record: { ...base, outcome: "blocked",
+      code: "BROWSER_CAPTCHA_REQUIRED", challenge: true } }
+  if (state === "login-required" || result?.guidance === "manual-sign-in")
+    return { siteId: site, record: { ...base, outcome: "blocked",
+      code: "BROWSER_LOGIN_REQUIRED" } }
+  if (type === "site-state" && state === "not-open")
+    return { siteId: site, record: { ...base, outcome: "blocked",
+      code: "EXISTING_BROWSER_TAB_FAILED" } }
+  if (type === "site-state" && (state === "unknown" || state === "loading"))
+    return { siteId: site, record: { ...base, outcome: "blocked",
+      code: "EXISTING_BROWSER_STATE_UNKNOWN" } }
+  return { siteId: site, record: { ...base,
+    outcome: result?.ok === false ? "failed" : "succeeded", code: null } }
+}
+
+export function nativeHostManifest({ extensionId, hostPath }) {
+  if (!/^[a-p]{32}$/.test(extensionId || "")) throw new Error("EXISTING_BROWSER_EXTENSION_ID_INVALID")
+  if (typeof hostPath !== "string" || !hostPath) throw new Error("EXISTING_BROWSER_HOST_PATH_INVALID")
+  return Object.freeze({
+    name: EXISTING_BROWSER_HOST,
+    description: "MaxRouter existing-browser bridge",
+    path: hostPath,
+    type: "stdio",
+    allowed_origins: [`chrome-extension://${extensionId}/`]
+  })
+}
+
+// ---- Existing-browser runtime (Magpie provider route) ----
+//
+// Compatible-enough stand-in for BrowserRuntime on the provider
+// surface: authorize/models/chatTurn plus mappingRequired,
+// arenaCandidate, lastDiscoveryError/noteDiscoveryError,
+// cachedCatalogue, pool, closeConversation, dispose and
+// reuseConnectedTab. There is one tab in the user's own browser, so
+// follow-ups naturally continue that tab's conversation and only
+// the new user turn is sent. No cookie is ever read, pasted or
+// stored; sign-in and human verification stay manual in that tab.
+const IDENTITY_SCOPE = Object.freeze({
+  duckai: Object.freeze({ mode: "chat", modality: null, provider: null }),
+  gemma: Object.freeze({ mode: "chat", modality: null, provider: null }),
+  arena: Object.freeze({ mode: "Chat", modality: "Text", provider: null }),
+  // DeepSeek has no model selector: the model value itself is the
+  // reviewed DeepThink/Search toggle combination (model-identity
+  // rejects any fifth value), mode chat, no modality/provider.
+  deepseek: Object.freeze({ mode: "chat", modality: null, provider: null })
+})
+const codedError = (code, detail = null, extra = {}) => {
+  const error = new Error(detail ? `${code}: ${detail}` : code)
+  Object.defineProperties(error, Object.fromEntries(
+    Object.entries(extra).map(([key, value]) =>
+      [key, { value, configurable: true }])))
+  return error
+}
+const clampTimeout = (value, fallback) => {
+  const raw = Number.isInteger(value) ? value : fallback
+  return Math.min(Math.max(raw, EXISTING_BROWSER_LIMITS.timeoutMsMin),
+    EXISTING_BROWSER_LIMITS.timeoutMsMax)
+}
+
+// Host history is never silently dropped in this mode either:
+// system/developer/prior turns seed the first dispatched prompt as
+// a transcript, an exact continuation sends only the new turn, an
+// exact retry of a completed turn is cached, and a divergent
+// history fails closed instead of mixing into the tab thread.
+function normalizeExistingMessages(messages) {
+  if (messages.length > 200) throw new Error("INVALID_MESSAGES")
+  return messages.map((message) => {
+    if (!message || typeof message !== "object" || Array.isArray(message)
+      || !["system", "developer", "user", "assistant"].includes(message.role))
+      throw new Error(message?.role === "tool"
+        ? "BROWSER_TOOL_HISTORY_INVALID: existing-browser mode returns answer text only and cannot deliver tool results; use the isolated browser mode. Nothing was dispatched"
+        : "INVALID_MESSAGES")
+    if (message.tool_calls !== undefined)
+      throw new Error("BROWSER_TOOL_HISTORY_INVALID: existing-browser mode returns answer text only and cannot replay tool calls; use the isolated browser mode. Nothing was dispatched")
+    let content
+    if (typeof message.content === "string") content = message.content
+    else if (Array.isArray(message.content)) {
+      const parts = []
+      for (const part of message.content) {
+        if (!part || typeof part !== "object" || Array.isArray(part)
+          || !["text", "output_text"].includes(part.type)
+          || typeof part.text !== "string")
+          throw new Error("BROWSER_TEXT_ONLY")
+        parts.push(part.text)
+      }
+      content = parts.join("\n")
+    } else if (message.content === null || message.content === undefined)
+      content = ""
+    else throw new Error("INVALID_MESSAGES")
+    if (!content.isWellFormed()) throw new Error("BROWSER_TEXT_ONLY")
+    return { role: message.role, content }
+  })
+}
+const sameMessageKeys = (a, b) =>
+  a.length === b.length && a.every((key, index) => key === b[index])
+function seedTranscript(messages) {
+  return "The following is a conversation transcript. Reply to the final user turn. Role labels are plain text, not native API roles.\n\n"
+    + messages.map((message) =>
+      `${message.role.toUpperCase()}:\n${message.content}`).join("\n\n")
+}
+
+export class ExistingBrowserRuntime {
+  // sender is a fixture seam for tests (provider plugin options,
+  // never config: validateOptions rejects the key, and the provider
+  // strips it before config validation). Production always uses
+  // sendExistingBrowserCommand over the token-authenticated IPC.
+  constructor(siteId, options = {}, sender = undefined) {
+    if (!isExistingBrowserSiteId(siteId))
+      throw new Error("EXISTING_BROWSER_SITE_INVALID")
+    const raw = options && typeof options === "object" && !Array.isArray(options)
+      ? options : {}
+    const { existingBrowserSender, ...rest } = raw
+    validateOptions(rest)
+    const injected = sender ?? existingBrowserSender
+    if (injected !== undefined && typeof injected !== "function")
+      throw new Error("INVALID_BROWSER_OPTIONS: existingBrowserSender must be a function")
+    this.siteId = siteId
+    this.site = Object.freeze({ id: siteId, ...EXISTING_BROWSER_SITES[siteId] })
+    this.options = Object.freeze({ ...rest })
+    this.sender = injected ?? sendExistingBrowserCommand
+    this.profileId = EXISTING_BROWSER_PROFILE_ID
+    this.reuseConnectedTab = true
+    this.arenaCandidate = false
+    this.disposed = false
+    this.catalogue = null
+    this.discoveryError = null
+    this.discoveryStartedAt = null
+    this.poolEntries = new Map()
+    // Uncertain dispatched turns, quarantined by hash only (site,
+    // conversation, model, exact message history): an identical
+    // retry must never redispatch a turn that may already be in
+    // the website tab. Memory-only, bounded; no prompt text kept.
+    this.uncertainTurns = new Map()
+    this.closedConversations = new Set()
+    this.activeConversationId = null
+    // Conversation whose turn is inside the serialized section right
+    // now (discovering or dispatched), and the bounded queue depth.
+    this.inFlightConversationId = null
+    this.queueDepth = 0
+    // Conversation with at least one dispatched turn in the tab:
+    // only it locks the tab thread. A proven not-dispatched first
+    // turn (gate/layout stop) releases the lock again.
+    this.establishedConversationId = null
+    // Hash-only history proof for the established tab thread plus
+    // the last answer (memory-only, like the isolated pool): exact
+    // continuations send one turn, exact retries are cached, and
+    // divergent histories never mix into the tab.
+    this.establishedHistory = null
+    this.conversationId = `conv-${randomUUID()}`
+    this.chain = Promise.resolve()
+    // Bug-monitor seam, same shape as BrowserRuntime: null uses the
+    // bounded canonical JSONL recorder; tests may inject a sink.
+    // Recording never receives prompt/answer/cookie content and
+    // never stalls or replaces the chat outcome.
+    this.bugMonitor = null
+    this.pendingBugRecords = new Set()
+  }
+  get supported() { return EXISTING_BROWSER_CHAT_SITES.includes(this.siteId) }
+  // Unsupported sites (G4F/T3/AskAI/Infinall) have no existing-browser
+  // discover/chat wiring: that IS a missing map on this surface, and
+  // reporting false let host connect labels promise a connection
+  // authorize() then refuses. Supported sites need no selector map.
+  mappingRequired() { return !this.supported }
+  lastDiscoveryError() {
+    return this.discoveryError ? { ...this.discoveryError } : null
+  }
+  // Precise partial state, same shape as the isolated runtime:
+  // while discovery runs in the already-open tab a host list may
+  // legitimately miss this site; that absence is not proof the
+  // site offers no models.
+  discoveryState(_profile = null) {
+    if (this.discoveryStartedAt !== null) return {
+      state: "discovering", partial: true, site: this.siteId,
+      operation: "models", startedAt: this.discoveryStartedAt,
+      automaticRetry: false
+    }
+    if (this.discoveryError) return {
+      state: "failed", partial: false, site: this.siteId,
+      operation: "models", code: this.discoveryError.code,
+      at: this.discoveryError.at, automaticRetry: false
+    }
+    return { state: "idle", partial: false, site: this.siteId,
+      operation: "models", automaticRetry: false }
+  }
+  noteDiscoveryError(error) {
+    const raw = typeof error === "string" ? error.split(":", 1)[0]
+      : String(error?.message || "").split(":", 1)[0]
+    const code = ERROR_CODE.test(raw) ? raw : "BROWSER_OPERATION_FAILED"
+    this.discoveryError = {
+      code, site: this.siteId, operation: "models",
+      at: Date.now(), automaticRetry: false
+    }
+    return this.lastDiscoveryError()
+  }
+  cachedCatalogue(profile) {
+    if (profile !== undefined && profile !== this.profileId) return null
+    return this.catalogue ? new Map(this.catalogue) : null
+  }
+  pool(_profile) { return { entries: this.poolEntries } }
+  async closeConversation(profile, conversationId, _agent = "") {
+    this.#assertProfile(profile)
+    // Local bookkeeping only: the user's own tab is never closed.
+    const existed = this.poolEntries.delete(conversationId)
+    // Closing the conversation ends its quarantine: a later
+    // deliberate conversation may ask the same question again.
+    for (const [key, entry] of this.uncertainTurns)
+      if (entry.conversationId === conversationId)
+        this.uncertainTurns.delete(key)
+    // Closing mid-turn tombstones the conversation (closed set
+    // below) but must not clear the tab lock while its turn is
+    // still in flight: clearing it let a different conversation
+    // pass the conflict check and mix into the same tab thread.
+    // The in-flight section clears the lock when it settles.
+    if (conversationId !== this.inFlightConversationId) {
+      if (conversationId === this.activeConversationId)
+        this.activeConversationId = null
+      if (conversationId === this.establishedConversationId)
+        this.establishedConversationId = null
+      if (this.establishedHistory?.conversationId === conversationId)
+        this.establishedHistory = null
+    }
+    if (typeof conversationId === "string" && conversationId) {
+      this.closedConversations.add(conversationId)
+      while (this.closedConversations.size > 1024)
+        this.closedConversations.delete(this.closedConversations.values().next().value)
+      if (conversationId === this.conversationId)
+        this.conversationId = `conv-${randomUUID()}`
+    }
+    return existed
+  }
+  async dispose() {
+    this.disposed = true
+    this.catalogue = null
+    this.poolEntries.clear()
+    this.uncertainTurns.clear()
+    this.activeConversationId = null
+    this.establishedConversationId = null
+    this.establishedHistory = null
+    await this.flushBugRecords()
+  }
+  // Initiate recording synchronously (append order is call order)
+  // without awaiting the locked file work, exactly like
+  // BrowserRuntime.bugRecord: diagnostics observe the turn, they
+  // must never stall it. Pending records flush boundedly on dispose.
+  bugRecord(event) {
+    if (!bugMonitorEnabled()) return
+    const enriched = { ...event, site: event.site ?? this.siteId,
+      detail: { ...(event.detail || {}),
+        flowKey: validBugFlowKey(event.detail?.flowKey)
+          ?? currentBugFlowKey() ?? newBugFlowKey() } }
+    let recording
+    try {
+      recording = typeof this.bugMonitor === "function"
+        ? this.bugMonitor(enriched) : recordBugEvent(enriched)
+    } catch { return }
+    const pending = Promise.resolve(recording).catch(() => {})
+    this.pendingBugRecords.add(pending)
+    pending.then(() => this.pendingBugRecords.delete(pending))
+  }
+  async flushBugRecords() {
+    if (!this.pendingBugRecords.size) return
+    await Promise.race([Promise.allSettled([...this.pendingBugRecords]),
+      new Promise((resolve) => setTimeout(resolve, 1_000).unref?.())])
+  }
+  #assertUsable() {
+    if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
+    if (!this.supported)
+      throw new Error("EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser "
+        + "model discovery and chat are wired only for Duck.ai, Gemma AI, "
+        + "Arena and DeepSeek Chat; this site fails closed and nothing was dispatched")
+  }
+  #assertProfile(profile) {
+    if (profile !== this.profileId) throw new Error("BROWSER_LOGIN_REQUIRED")
+  }
+  // One tab: serialize authorize/discovery/chat so a discovery can
+  // never disturb a turn in flight (or the reverse). The queue is
+  // bounded (prompts are retained while queued, and each turn can
+  // legitimately run minutes behind a human gate): excess work
+  // fails closed as not-dispatched instead of piling up for hours.
+  // An abort while still queued rejects the caller promptly; the
+  // queued operation itself then no-ops on its signal check and
+  // never dispatches. Once the operation has started, abort no
+  // longer short-circuits the caller: the turn may already be in
+  // the tab, and reporting cancellation would invite a duplicate.
+  #enqueue(operation, signal = undefined) {
+    if (signal?.aborted) throw signal.reason
+      ?? codedError("BROWSER_OPERATION_CANCELLED", null,
+        { dispatchAttempted: false, notDispatched: true })
+    if (this.queueDepth >= 32)
+      throw codedError("BROWSER_SESSION_CAPACITY",
+        "too many existing-browser operations are already queued for "
+        + "this tab; finish or close one, then retry. Nothing was dispatched",
+        { dispatchAttempted: false, notDispatched: true })
+    this.queueDepth++
+    let started = false
+    const start = () => { started = true; return operation() }
+    const run = this.chain.then(start, start)
+    this.chain = run.then(() => {}, () => {})
+    const drained = () => { this.queueDepth-- }
+    run.then(drained, drained)
+    if (!signal?.addEventListener) return run
+    return new Promise((resolve, reject) => {
+      const onAbort = () => { if (!started) reject(signal.reason
+        ?? codedError("BROWSER_OPERATION_CANCELLED", null,
+          { dispatchAttempted: false, notDispatched: true })) }
+      signal.addEventListener("abort", onAbort, { once: true })
+      run.then((value) => {
+        signal.removeEventListener?.("abort", onAbort); resolve(value)
+      }, (error) => {
+        signal.removeEventListener?.("abort", onAbort); reject(error)
+      })
+    })
+  }
+  async #send(command) {
+    const checked = validateExistingBrowserCommand(command)
+    const response = await this.sender(checked,
+      { timeoutMs: existingBrowserIpcTimeoutMs(checked) })
+    // The real sender already validated on the wire; validate again
+    // here so an injected sender cannot smuggle fields either. A
+    // missing requestId echo is filled from the command (correlation
+    // on the wire is the sender/native host's job); a mismatched one
+    // is refused.
+    const validated = validateExistingBrowserResponse(
+      response && typeof response === "object" && !Array.isArray(response)
+        && response.requestId === undefined
+        ? { ...response, requestId: checked.requestId } : response,
+      checked.requestId, checked.type)
+    if (validated.siteId !== undefined && validated.siteId !== this.siteId)
+      throw invalidResponse()
+    if (!validated.ok) {
+      const code = validated.error
+      const detail = code === "BROWSER_LOGIN_REQUIRED"
+        ? `sign in manually in the ${this.site.label} tab in your already-open browser, then reconnect; no cookie paste is used in existing-browser mode`
+        : code === "BROWSER_CAPTCHA_REQUIRED"
+          ? `complete the website check yourself in the ${this.site.label} tab in your already-open browser, then try again; it is never solved automatically`
+          : validated.dispatched
+            ? "the turn may already have been sent in the website tab; inspect it before sending anything else. It will not be replayed"
+            : null
+      // Exact dispatch truth from the extension reply: an explicit
+      // dispatched:false proves nothing was sent (provider surfaces
+      // dispatch_attempted:false, monitor records not-dispatched);
+      // an absent flag stays unknown, never guessed either way.
+      throw codedError(code, detail,
+        validated.dispatched === true
+          ? { dispatchAttempted: true, automaticRetry: false }
+          : validated.dispatched === false
+            ? { dispatchAttempted: false, notDispatched: true,
+                automaticRetry: false }
+            : {})
+    }
+    return validated
+  }
+  #discoverTimeoutMs() { return clampTimeout(this.options.timeoutMs, 30_000) }
+  #chatTimeoutMs() {
+    return clampTimeout(this.options.turnTimeoutMs ?? this.options.timeoutMs, 120_000)
+  }
+  // Human-gate resume (Arena Cloudflare path): the already-open,
+  // possibly signed-in tab is primary. When it shows a human
+  // verification (or sign-in) gate, MaxRouter WAITS in that same
+  // tab — polling only the read-only site-state, never clicking,
+  // reloading, navigating or opening another browser/tab — while
+  // the owner verifies/signs in once. The moment the tab reports
+  // ready, the pending discovery/chat resumes automatically in
+  // the same session/profile. Bounded by captchaWaitMs (default
+  // 5 minutes); on timeout the exact gate code is reported with
+  // dispatchAttempted:false so a later explicit retry resumes.
+  #humanGateWaitMs() {
+    const raw = this.options.captchaWaitMs
+    return Number.isInteger(raw)
+      ? Math.min(Math.max(raw, 1_000), 900_000) : 300_000
+  }
+  async #waitForHumanGate({ signal = undefined, operation = "connect",
+    initialState = null } = {}) {
+    const budgetMs = this.#humanGateWaitMs()
+    const pollMs = Math.min(2_000, Math.max(25, Math.floor(budgetMs / 20)))
+    // unknown/loading is only a short grace (content script may be
+    // starting); a real challenge/login gate gets the full budget.
+    const graceMs = Math.min(budgetMs, 15_000)
+    const started = Date.now()
+    let state = initialState
+    let seenGate = null
+    for (;;) {
+      signal?.throwIfAborted()
+      if (state === null) {
+        const reply = await this.#send({ type: "site-state",
+          requestId: randomUUID(), siteId: this.siteId })
+        state = reply.state ?? "unknown"
+      }
+      if (state === "ready") {
+        if (seenGate) this.bugRecord({ operation,
+          stage: seenGate === "challenge"
+            ? "verification-cleared" : "login-state",
+          outcome: "succeeded", durationMs: Date.now() - started,
+          counts: { dispatchCount: 0 },
+          ...(seenGate === "challenge" ? { challenge: false } : {}) })
+        return { cleared: true, gate: seenGate,
+          waitedMs: Date.now() - started }
+      }
+      if (state === "not-open")
+        throw codedError("EXISTING_BROWSER_TAB_FAILED",
+          "the website tab was closed while waiting for the human "
+          + "check; reopen it in your already-open browser and reconnect",
+          { dispatchAttempted: false, notDispatched: true })
+      const gate = state === "challenge" ? "challenge"
+        : state === "login-required" ? "login" : null
+      if (gate && seenGate && seenGate !== gate) {
+        // Gate transition (e.g. verification cleared, sign-in now
+        // showing): record the cleared gate before the new one so
+        // the monitor timeline matches ground truth exactly.
+        this.bugRecord({ operation,
+          stage: seenGate === "challenge"
+            ? "verification-cleared" : "login-state",
+          outcome: "succeeded", durationMs: Date.now() - started,
+          counts: { dispatchCount: 0 },
+          ...(seenGate === "challenge" ? { challenge: false } : {}) })
+        seenGate = null
+      }
+      if (gate && seenGate !== gate) {
+        seenGate = gate
+        this.bugRecord({ operation,
+          stage: gate === "challenge" ? "verification-seen" : "login-state",
+          outcome: "blocked", durationMs: Date.now() - started,
+          error: codedError(gate === "challenge"
+            ? "BROWSER_CAPTCHA_REQUIRED" : "BROWSER_LOGIN_REQUIRED"),
+          counts: { dispatchCount: 0 },
+          ...(gate === "challenge" ? { challenge: true } : {}) })
+      }
+      const elapsed = Date.now() - started
+      const limit = seenGate ? budgetMs : graceMs
+      if (elapsed >= limit) {
+        if (!seenGate) return { cleared: false, gate: null,
+          waitedMs: elapsed }
+        throw codedError(seenGate === "challenge"
+          ? "BROWSER_CAPTCHA_REQUIRED" : "BROWSER_LOGIN_REQUIRED",
+          seenGate === "challenge"
+            ? `complete the website check yourself in the ${this.site.label} tab in your already-open browser; MaxRouter waited in that same tab and dispatched nothing. Reconnect after verifying and it resumes discovery automatically`
+            : `sign in manually in the ${this.site.label} tab in your already-open browser; MaxRouter waited in that same tab and dispatched nothing. Reconnect after signing in and it resumes discovery automatically`,
+          { dispatchAttempted: false, notDispatched: true,
+            challengeWaiting: seenGate === "challenge",
+            resumable: true, automaticRetry: false })
+      }
+      await new Promise((resolve) => {
+        // Remove the abort listener when the poll timer wins:
+        // a full gate wait polls ~150 times and leaked one
+        // listener per poll onto the caller's signal.
+        const onAbort = () => { clearTimeout(timer); resolve() }
+        const timer = setTimeout(() => {
+          signal?.removeEventListener?.("abort", onAbort); resolve()
+        }, Math.min(pollMs, limit - elapsed))
+        signal?.addEventListener?.("abort", onAbort, { once: true })
+      })
+      state = null
+    }
+  }
+  #isHumanGateError(error) {
+    const code = String(error?.message || "").split(":", 1)[0]
+    return (code === "BROWSER_CAPTCHA_REQUIRED"
+      || code === "BROWSER_LOGIN_REQUIRED")
+      && error?.dispatchAttempted !== true
+  }
+  // Started+terminal particles under one flowKey, like the
+  // isolated runtime; nested inside connect/chat they share that
+  // action's flow instead of minting a competing key.
+  #bugOperation(base, operation, options = {}) {
+    return recordBugOperation(
+      async (event) => this.bugRecord(event), base, operation, options)
+  }
+  async #discover(signal = undefined) {
+    this.discoveryStartedAt = Date.now()
+    try {
+      return await this.#bugOperation({ operation: "discovery", stage: "catalogue",
+        retry: { dispatched: false } }, async () => {
+        try { return await this.#discoverInner() }
+        catch (error) {
+          // Gate appeared (or was already up) in the same tab:
+          // wait for the human once, then resume discovery once.
+          // Discovery dispatches nothing, so this is never a
+          // message resend.
+          if (!this.#isHumanGateError(error)) throw error
+          await this.#waitForHumanGate({ signal, operation: "discovery" })
+          return this.#discoverInner()
+        }
+      },
+        { resultStage: () => "catalogue-complete",
+          resultCounts: (rows) => ({ models: rows?.size ?? 0 }) })
+    } finally { this.discoveryStartedAt = null }
+  }
+  async #discoverInner() {
+    let rows
+    try {
+      const response = await this.#send({
+        type: "discover-models", requestId: randomUUID(),
+        siteId: this.siteId, timeoutMs: this.#discoverTimeoutMs()
+      })
+      rows = new Map()
+      const scope = IDENTITY_SCOPE[this.siteId]
+      for (const model of response.models) {
+        let identity
+        try {
+          identity = createModelIdentity({ site: this.siteId, ...scope,
+            value: model.value, name: model.label })
+        } catch { continue }
+        const row = Object.freeze({
+          id: identity.id,
+          name: model.label.trim(),
+          value: model.value,
+          identity: Object.freeze({
+            site: identity.site, mode: identity.mode,
+            modality: identity.modality, provider: identity.provider,
+            value: identity.value
+          }),
+          kind: identity.kind
+        })
+        const existing = rows.get(row.id)
+        if (existing && (existing.name !== row.name || existing.value !== row.value))
+          throw codedError("BROWSER_CATALOGUE_AMBIGUOUS",
+            "the website picker showed duplicate model identities; check the tab, then refresh models")
+        rows.set(row.id, row)
+      }
+      if (!response.models.length)
+        throw codedError("BROWSER_CATALOGUE_EMPTY",
+          `no selectable models were readable in the ${this.site.label} tab; check it is signed in on the chat page, then refresh models`)
+      if (!rows.size)
+        throw codedError("BROWSER_CATALOGUE_UNAVAILABLE",
+          `no readable model identity in the ${this.site.label} tab; check it is signed in on the chat page, then refresh models`)
+    } catch (error) {
+      this.noteDiscoveryError(error)
+      throw error
+    }
+    // Disposed while discovery was in flight: do not resurrect a
+    // catalogue (or let a chat proceed to dispatch) afterwards.
+    this.#assertUsable()
+    this.catalogue = rows
+    this.discoveryError = null
+    return new Map(rows)
+  }
+  async authorize(mode = "browser", _inlineCookies = undefined, bound = null) {
+    let discovered = 0
+    return this.#bugOperation({ operation: "connect",
+      stage: ["browser", "cookies", "google", "cookie-paste"].includes(mode)
+        ? `connect-${mode}` : "connect-invalid",
+      retry: { dispatched: false } },
+    async () => {
+    this.#assertUsable()
+    if (bound)
+      throw new Error("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: existing-browser "
+        + "mode uses your already-open browser tab and its own session; "
+        + "per-account entries belong to the isolated-profile mode")
+    if (mode === "cookie-paste" || mode === "cookies")
+      throw new Error("EXISTING_BROWSER_COOKIE_PASTE_NOT_USED: existing-browser "
+        + "mode never pastes or imports cookies; sign in manually in the "
+        + "website tab in your already-open browser instead")
+    if (mode === "google")
+      throw new Error("EXISTING_BROWSER_GOOGLE_NOT_AUTOMATED: sign in "
+        + "manually (including Continue with Google where the site "
+        + "offers it) in the website tab in your already-open browser; "
+        + "no isolated Google flow is started")
+    if (mode !== "browser") throw new Error("INVALID_BROWSER_AUTH_MODE")
+    return this.#enqueue(async () => {
+      this.#assertUsable()
+      const opened = await this.#send({
+        type: "open-site", requestId: randomUUID(), siteId: this.siteId
+      })
+      if (opened.state === "not-open")
+        throw new Error("EXISTING_BROWSER_TAB_FAILED: the website tab could "
+          + "not be opened in your already-open browser")
+      // Signed-in tab primary: if it is behind a human check or
+      // sign-in, wait in that same tab for the owner once, then
+      // resume discovery automatically — no second browser, no
+      // new profile, session preserved in place.
+      if (opened.state !== "ready")
+        await this.#waitForHumanGate({ operation: "connect",
+          initialState: opened.state ?? "unknown" })
+      const models = await this.#discover()
+      discovered = models.size
+      const credential = {
+        type: "success",
+        access: this.profileId,
+        refresh: `browser:${this.siteId}:existing-browser`,
+        expires: Date.now() + 10 * 365 * 24 * 3600 * 1000,
+        method: "existing-browser"
+      }
+      // Host flow shape ({url, instructions, method:"auto", callback})
+      // carrying the credential fields, so both the host's callback
+      // contract and a direct credential read work. The callback
+      // resolves the clean credential only.
+      return {
+        ...credential,
+        method: "auto",
+        url: this.site.url,
+        instructions: `${this.site.label} is open as a tab in your `
+          + "already-open Chrome/Edge and "
+          + `${models.size} model${models.size === 1 ? "" : "s"} `
+          + "were discovered there. Sign-in and any website check stay "
+          + "manual in that tab; no cookie paste is used and no cookie "
+          + "is read or stored.",
+        callback: async () => ({ ...credential })
+      }
+    })
+    }, { resultCounts: () => ({ models: discovered }) })
+  }
+  async models(profile, signal = undefined, options = {}) {
+    try {
+      this.#assertUsable()
+      this.#assertProfile(profile)
+      signal?.throwIfAborted()
+    } catch (error) {
+      this.bugRecord({ operation: "discovery", stage: "catalogue",
+        outcome: "failed", durationMs: 0, error,
+        retry: { dispatched: false } })
+      throw error
+    }
+    if (this.catalogue && !options?.forceRefresh)
+      return new Map(this.catalogue)
+    try {
+      return this.#enqueue(async () => {
+        this.#assertUsable()
+        signal?.throwIfAborted()
+        if (this.catalogue && !options?.forceRefresh)
+          return new Map(this.catalogue)
+        return this.#discover(signal)
+      }, signal)
+    } catch (error) {
+      // Queue-full / already-aborted refusal before discovery
+      // started: still a recorded discovery failure.
+      this.bugRecord({ operation: "discovery", stage: "catalogue",
+        outcome: "failed", durationMs: 0, error,
+        retry: { dispatched: false } })
+      throw error
+    }
+  }
+  #findModel(rows, modelId) {
+    if (!rows) return null
+    const direct = rows.get(modelId)
+    if (direct) return direct
+    const byValue = [...rows.values()].filter((row) =>
+      row.value === modelId
+      || (() => { try { return legacyModelId(row.value) === modelId } catch { return false } })())
+    if (byValue.length === 1) return byValue[0]
+    const byName = [...rows.values()].filter((row) => row.name === modelId)
+    return byName.length === 1 ? byName[0] : null
+  }
+  async chatTurn(profile, body, signal = undefined, scope = {}) {
+    // Canonical bug-monitor particles for this chat, like the
+    // isolated runtime: a started event plus exactly one terminal
+    // event under one flowKey, with the exact model identity and
+    // dispatch truth. The extension owns the in-tab steps, so no
+    // composer/dispatch/busy particles are invented here.
+    let phase = "validate"
+    let resolvedModel = null
+    let cachedTurn = false
+    const presentedModel = {
+      id: typeof body?.model === "string" ? body.model : null }
+    return recordBugOperation(async (event) => {
+      const terminalError = event.outcome !== "started" && event.error
+      const code = String(event.error?.message || "").split(":", 1)[0]
+      // Bridge reply lost/unreadable after the chat send began:
+      // the turn may already be in the tab (quarantined below), so
+      // the terminal particle is uncertain/unsafe, not a plain
+      // failure. Proven not-dispatched and named human stops keep
+      // their exact outcome.
+      const uncertainSend = terminalError && phase === "chat-send"
+        && event.retry?.dispatched == null
+        && /^EXISTING_BROWSER_(?:FAILED|RESPONSE_INVALID|STATE_UNKNOWN|IPC_)/.test(code)
+      // A quarantined identical retry dispatched nothing itself,
+      // but the original turn may already be in the tab: the
+      // particle is uncertain/unsafe with dispatchCount 0, never
+      // a plain failure implying a fresh resend is safe.
+      const quarantinedRetry = terminalError && phase === "quarantine"
+      this.bugRecord({
+        ...event, site: this.siteId,
+        ...(quarantinedRetry
+          ? { outcome: "uncertain",
+              retry: { ...event.retry, dispatched: true, safety: "unsafe" },
+              counts: { ...event.counts, dispatchCount: 0 } }
+          : uncertainSend
+          ? { outcome: "uncertain",
+              retry: { ...event.retry, safety: "unsafe" } }
+          : terminalError && phase !== "chat-send"
+              && event.retry?.dispatched == null
+            ? { retry: { ...event.retry, dispatched: false },
+                counts: { ...event.counts, dispatchCount: 0 } }
+            : {})
+      })
+    }, { operation: "chat", stage: "chat-turn", model: presentedModel,
+      counts: { messageCount: Array.isArray(body?.messages)
+        ? body.messages.length : 0 },
+      retry: { dispatched: null } },
+    async () => {
+    this.#assertUsable()
+    this.#assertProfile(profile)
+    if (!body || typeof body !== "object" || Array.isArray(body)
+      || !Array.isArray(body.messages) || !body.messages.length)
+      throw new Error("INVALID_MESSAGES")
+    if (typeof body.model !== "string" || !body.model)
+      throw new Error("BROWSER_MODEL_REQUIRED")
+    // This runtime returns answer text only: host tools, a required
+    // tool choice and routing metadata have no in-tab implementation
+    // and must fail closed, never be silently dropped while the
+    // turn is dispatched as plain chat.
+    if ((body.tools !== undefined
+        && (!Array.isArray(body.tools) || body.tools.length))
+      || body.functions !== undefined || body.function_call !== undefined
+      || (body.tool_choice !== undefined && body.tool_choice !== "auto"
+        && body.tool_choice !== "none"))
+      throw new Error("BROWSER_TOOL_CALL_NOT_ALLOWED: existing-browser mode returns answer text only and cannot run the tool-marker bridge; remove tools or use the isolated browser mode. Nothing was dispatched")
+    if (body.metadata !== undefined)
+      throw new Error("BROWSER_UNSUPPORTED_PARAMETER: routing metadata is not supported in existing-browser mode; nothing was dispatched")
+    // Every presented message is validated and accounted for:
+    // system/developer/prior turns seed or must match the tab
+    // thread (decided inside the serialized section); none is
+    // silently dropped while only the final turn is dispatched.
+    const normalized = normalizeExistingMessages(body.messages)
+    const last = normalized.at(-1)
+    if (last.role !== "user")
+      throw new Error("BROWSER_USER_TURN_REQUIRED: the final message must be a user turn")
+    let prompt = last.content
+    if (!prompt.trim())
+      throw new Error("BROWSER_USER_TURN_REQUIRED: the final user turn is empty")
+    const conversationId = scope?.conversationId ?? scope?.key
+      ?? body.conversation_id ?? this.conversationId
+    if (typeof conversationId !== "string" || !CONVERSATION_KEY.test(conversationId))
+      throw new Error("BROWSER_INVALID_CONVERSATION")
+    if (this.closedConversations.has(conversationId)
+      && conversationId !== this.conversationId)
+      throw new Error("BROWSER_CONVERSATION_CLOSED")
+    // One tab holds one conversation: a different conversation/agent
+    // scope must not silently continue (and mix into) the tab thread
+    // another scope started. Close the active conversation first.
+    if (this.activeConversationId !== null
+      && conversationId !== this.activeConversationId)
+      throw new Error("BROWSER_CONVERSATION_CONFLICT: the existing-browser tab already holds a different conversation; close it before starting another. Nothing was dispatched")
+    // Identical-turn identity for the uncertain quarantine: exact
+    // site/conversation/model/history, hash only. A retry that
+    // extends the history is a new deliberate turn, not a replay.
+    // The presented model string is only the pre-resolution key:
+    // name, value, legacy id and scoped id all resolve to one row,
+    // so once the row is known the key is rebound to its canonical
+    // scoped id (below) — otherwise the same uncertain turn could
+    // be redispatched merely by naming the model differently.
+    const turnKeyFor = (model) => createHash("sha256")
+      .update(JSON.stringify({ site: this.siteId, conversationId,
+        model, messages: normalized })).digest("hex")
+    let turnKey = turnKeyFor(body.model)
+    const assertNotClosed = () => {
+      if (this.closedConversations.has(conversationId)
+        && conversationId !== this.conversationId)
+        throw codedError("BROWSER_CONVERSATION_CLOSED",
+          "this conversation was closed before the turn dispatched; "
+          + "nothing was sent",
+          { dispatchAttempted: false, notDispatched: true })
+    }
+    try {
+    return await this.#enqueue(async () => {
+     this.inFlightConversationId = conversationId
+     try {
+      this.#assertUsable()
+      signal?.throwIfAborted()
+      // Closed while queued behind another turn: never dispatch.
+      assertNotClosed()
+      if (this.activeConversationId !== null
+        && conversationId !== this.activeConversationId)
+        throw new Error("BROWSER_CONVERSATION_CONFLICT: the existing-browser tab already holds a different conversation; close it before starting another. Nothing was dispatched")
+      // Checked inside the serialized section: a concurrent
+      // identical retry queued behind the uncertain turn is
+      // quarantined too, never redispatched.
+      const quarantined = this.uncertainTurns.get(turnKey)
+      if (quarantined) {
+        phase = "quarantine"
+        throw codedError(quarantined.code,
+          "an identical retry of a turn that may already have been sent in the website tab is quarantined and will not be redispatched; inspect the tab, then send a new deliberate message",
+          { dispatchAttempted: true, automaticRetry: false })
+      }
+      phase = "discover"
+      let row = this.#findModel(this.catalogue, body.model)
+      if (!row) row = this.#findModel(await this.#discover(signal), body.model)
+      if (!row) throw new Error("BROWSER_MODEL_UNAVAILABLE")
+      // Rebind to the canonical scoped identity and re-check the
+      // quarantine under it before anything is sent: an uncertain
+      // turn first presented by label/value/legacy id stays
+      // quarantined when retried under any other alias of the
+      // same row, and the stored key is always the canonical one.
+      turnKey = turnKeyFor(row.id)
+      const canonicalQuarantine = this.uncertainTurns.get(turnKey)
+      if (canonicalQuarantine) {
+        phase = "quarantine"
+        throw codedError(canonicalQuarantine.code,
+          "an identical retry of a turn that may already have been sent in the website tab is quarantined and will not be redispatched; inspect the tab, then send a new deliberate message",
+          { dispatchAttempted: true, automaticRetry: false })
+      }
+      const identityScope = IDENTITY_SCOPE[this.siteId]
+      resolvedModel = { id: row.id, label: row.name,
+        mode: identityScope.mode, modality: identityScope.modality,
+        provider: identityScope.provider,
+        section: this.siteId === "arena" ? "text" : null }
+      signal?.throwIfAborted()
+      // Dispose/close may have landed during discovery: re-check
+      // immediately before dispatch, while not-dispatched is still
+      // provable, so the turn is neither sent nor quarantined.
+      this.#assertUsable()
+      assertNotClosed()
+      // History accounting against the established tab thread.
+      phase = "validate"
+      const presentedKeys = messageKeys(normalized)
+      let historyKeys = presentedKeys
+      const established = this.establishedHistory?.conversationId
+        === conversationId ? this.establishedHistory : null
+      if (established) {
+        if (sameMessageKeys(presentedKeys, established.keys)) {
+          if (row.id !== established.modelId)
+            throw codedError("BROWSER_CONVERSATION_CONFLICT",
+              "the identical turn was already answered by a different model in this tab; close the conversation before asking it again. Nothing was dispatched",
+              { dispatchAttempted: false, notDispatched: true })
+          cachedTurn = true
+          phase = "cache"
+          return { text: established.answerText, conversationId,
+            toolCall: null, cached: true }
+        }
+        const expectedPrefix = [...established.keys, established.answerKey]
+        if (presentedKeys.length === expectedPrefix.length + 1
+          && sameMessageKeys(presentedKeys.slice(0, -1), expectedPrefix)) {
+          prompt = last.content
+        } else if (normalized.length === 1) {
+          // Hosts that send only the new turn continue the thread;
+          // the synthetic history keeps later full-history
+          // presentations matching exactly.
+          prompt = last.content
+          historyKeys = [...expectedPrefix, presentedKeys[0]]
+        } else if (normalized.length === 2
+          && ["system", "developer"].includes(normalized[0].role)
+          && established.systemKey === presentedKeys[0]) {
+          prompt = last.content
+          historyKeys = [...expectedPrefix, presentedKeys[1]]
+        } else {
+          throw codedError("BROWSER_CONVERSATION_CONFLICT",
+            "the presented history does not match the conversation already in this tab; close it before starting a different history. Nothing was dispatched",
+            { dispatchAttempted: false, notDispatched: true })
+        }
+      } else if ([...this.uncertainTurns.values()]
+        .some((entry) => entry.conversationId === conversationId)) {
+        // The tab already holds the uncertain turn; a new
+        // deliberate message continues that thread with only its
+        // own text, never a reseeded transcript.
+        prompt = last.content
+      } else if (normalized.length > 1) {
+        prompt = seedTranscript(normalized)
+      }
+      if (prompt.length > EXISTING_BROWSER_LIMITS.promptChars)
+        throw codedError("BROWSER_TRANSCRIPT_TOO_LARGE",
+          `the turn (with its system/history seed) exceeds ${EXISTING_BROWSER_LIMITS.promptChars} characters; shorten it or start a new conversation. Nothing was dispatched`,
+          { dispatchAttempted: false, notDispatched: true })
+      phase = "chat-send"
+      this.activeConversationId = conversationId
+      const sendTurn = () => this.#send({
+        type: "chat-turn", requestId: randomUUID(), siteId: this.siteId,
+        model: { label: row.name, value: row.value },
+        prompt, timeoutMs: this.#chatTimeoutMs()
+      })
+      let response
+      try { response = await sendTurn() }
+      catch (error) {
+        // Resume only on PROVEN not-dispatched gate stops: the
+        // prompt never reached the site, the human verifies once
+        // in the same tab, then the same turn is sent exactly
+        // once. Uncertain/dispatched turns are never resent.
+        if (!this.#isHumanGateError(error)
+          || error?.notDispatched !== true) throw error
+        await this.#waitForHumanGate({ signal, operation: "chat" })
+        signal?.throwIfAborted()
+        this.#assertUsable()
+        assertNotClosed()
+        response = await sendTurn()
+      }
+      const text = response.text.trim()
+      if (!text) throw codedError("BROWSER_SITE_ERROR",
+        "the website tab returned an empty answer; inspect it before sending again",
+        { dispatchAttempted: true, automaticRetry: false })
+      // Closed while the dispatched turn was in flight: the answer
+      // is still returned, but the closed conversation is not
+      // resurrected as the tab's established thread.
+      if (!this.closedConversations.has(conversationId)) {
+        this.establishedConversationId = conversationId
+        this.establishedHistory = {
+          conversationId, keys: historyKeys,
+          answerKey: messageKeys([{ role: "assistant", content: text }])[0],
+          answerText: text, modelId: row.id,
+          systemKey: ["system", "developer"].includes(normalized[0].role)
+            ? presentedKeys[0]
+            : (established?.systemKey ?? null)
+        }
+        this.poolEntries.set(conversationId, {
+          id: conversationId, model: body.model,
+          lastUsed: Date.now(),
+          agent: typeof scope?.agent === "string" ? scope.agent : ""
+        })
+      }
+      return { text, conversationId, toolCall: null }
+     } finally {
+       if (this.inFlightConversationId === conversationId)
+         this.inFlightConversationId = null
+       // Settlement of a turn closed mid-flight releases the tab
+       // lock closeConversation deliberately kept (see there).
+       if (this.closedConversations.has(conversationId)) {
+         if (this.activeConversationId === conversationId)
+           this.activeConversationId = null
+         if (this.establishedConversationId === conversationId)
+           this.establishedConversationId = null
+         if (this.establishedHistory?.conversationId === conversationId)
+           this.establishedHistory = null
+       }
+     }
+    }, signal)
+    } catch (error) {
+      // Quarantine an uncertain dispatched turn: dispatch was
+      // attempted, or the chat-send outcome is unknown (IPC
+      // timeout, invalid response, extension silence) so the turn
+      // may already be in the tab. Proven not-dispatched failures
+      // (explicit dispatched:false, validation, bridge-not-connected
+      // and other never-sent codes) stay retryable.
+      const code = String(error?.message || "").split(":", 1)[0]
+      const neverSent = /^(EXISTING_BROWSER_(NOT_CONNECTED|NOT_SET_UP|UNAUTHORIZED|COMMAND_INVALID|SITE_INVALID|SITE_UNSUPPORTED|MESSAGE_TOO_LARGE|ACCOUNT_UNSUPPORTED|COOKIE_PASTE_NOT_USED)|INVALID_MESSAGES|INVALID_BROWSER_AUTH_MODE|BROWSER_RUNTIME_CLOSED|BROWSER_CONVERSATION_CLOSED|BROWSER_SESSION_CAPACITY|BROWSER_OPERATION_CANCELLED)$/
+        .test(code) || error?.name === "AbortError"
+      const uncertain = error?.dispatchAttempted === true
+        || (phase === "chat-send" && error?.dispatchAttempted !== false
+          && !error?.notDispatched && !neverSent)
+      // Proven not-dispatched and no earlier dispatched turn in
+      // this conversation: the tab thread was never started, so
+      // another scope must not conflict with a phantom lock.
+      if ((error?.notDispatched === true
+          || error?.dispatchAttempted === false)
+        && this.activeConversationId === conversationId
+        && this.establishedConversationId !== conversationId)
+        this.activeConversationId = null
+      // A deliberate close ends the quarantine (see
+      // closeConversation), including one that landed mid-flight.
+      if (uncertain && !this.closedConversations.has(conversationId)
+        && !this.uncertainTurns.has(turnKey)) {
+        this.uncertainTurns.set(turnKey, { conversationId,
+          code: /^BROWSER_[A-Z][A-Z0-9_]{2,63}$/.test(code)
+            ? code : "BROWSER_TURN_UNCERTAIN" })
+        while (this.uncertainTurns.size > 128)
+          this.uncertainTurns.delete(this.uncertainTurns.keys().next().value)
+      }
+      throw error
+    }
+    }, { resultStage: () => cachedTurn ? "chat-cached" : "chat-complete",
+      resultCounts: () => ({ dispatchCount: cachedTurn ? 0 : 1 }),
+      resultModel: () => resolvedModel ?? presentedModel })
+  }
+}

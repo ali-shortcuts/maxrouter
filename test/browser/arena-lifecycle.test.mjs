@@ -217,8 +217,12 @@ test("bug monitor records every lifecycle phase, counts only", () => {
     outcome: "blocked", retry: { automaticRetry: false },
     counts: { answersBefore: 0, answersObserved: 0, expectedAnswers: 0 } })
   expect(event.error.code).toBe("ARENA_TERMS_HUMAN_CHOICE_REQUIRED")
+  // A Terms human-choice stop is a Terms stop, never a CAPTCHA:
+  // class, cause and next action all name the Terms step.
   expect(classifyBugError(new Error("ARENA_TERMS_HUMAN_CHOICE_REQUIRED")))
-    .toMatchObject({ class: "human-required", retrySafety: "manual" })
+    .toMatchObject({ class: "terms-required", retrySafety: "manual" })
+  expect(event.detail.cause).toBe("terms-required")
+  expect(event.detail.nextAction).toBe("accept-terms-manually-or-stop")
   expect(classifyBugCode("ARENA_TERMS_HUMAN_CHOICE_REQUIRED").errorClass)
     .toBe("terms-human-choice")
   expect(sanitizeTurnEvent({ site: "arena", step: "checkpoint-resume",

@@ -42,10 +42,11 @@
 import * as fs from "node:fs/promises"
 import { dirname, join, resolve } from "node:path"
 import { randomUUID } from "node:crypto"
+import { AsyncLocalStorage } from "node:async_hooks"
 import { SITES, siteById } from "./sites.mjs"
 import { newProfileId, profilePath, profileRoot, removeProfile, validProfileId } from "./profiles.mjs"
 import { configDir } from "./config.mjs"
-import { readBoundedLocalText, localFileTrustIssues, trustIssueRefuses } from "./local-text.mjs"
+import { readBoundedLocalText, localFileTrustIssues, trustIssueRefuses, renameAtomic } from "./local-text.mjs"
 
 export const ACCOUNT_REGISTRY_VERSION = 1
 export const MAX_ACCOUNTS_PER_SITE = 5
@@ -105,7 +106,29 @@ export function normalizeAccountLabel(label) {
       "use a short label (not an email address or credential), up to 40 characters")
   return normalized
 }
-const labelKey = (label) => label.normalize("NFC").toLowerCase()
+// Duplicate-label identity folds what a person cannot tell apart
+// in a picker: NFKC (fullwidth/ligature spellings), Cyrillic/Greek
+// confusables, and ZWNJ/ZWJ-only differences. Two accounts whose
+// labels render the same are an account-confusion hazard, so the
+// second is refused exactly like an exact duplicate. The stored
+// label itself is never rewritten.
+const LABEL_CONFUSABLES = {
+  "\u0410": "a", "\u0412": "b", "\u0421": "c", "\u0415": "e",
+  "\u041d": "h", "\u041a": "k", "\u041c": "m", "\u041e": "o",
+  "\u0420": "p", "\u0422": "t", "\u0425": "x", "\u0430": "a",
+  "\u0441": "c", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+  "\u0445": "x", "\u0443": "y", "\u0456": "i", "\u0458": "j",
+  "\u0455": "s", "\u04bb": "h",
+  "\u0391": "a", "\u0392": "b", "\u0395": "e", "\u0396": "z",
+  "\u0397": "h", "\u0399": "i", "\u039a": "k", "\u039c": "m",
+  "\u039d": "n", "\u039f": "o", "\u03a1": "p", "\u03a4": "t",
+  "\u03a7": "x", "\u03bf": "o", "\u03bd": "v", "\u03c1": "p",
+  "\u03c4": "t", "\u03c7": "x", "\u03c5": "u"
+}
+const labelKey = (label) => [...label.normalize("NFKC")
+  .replace(/[\u200c\u200d]/g, "")]
+  .map((char) => LABEL_CONFUSABLES[char] ?? char).join("")
+  .toLowerCase()
 
 export function createAccountRegistry() {
   return parseAccountRegistry({ version: ACCOUNT_REGISTRY_VERSION, sites: {} })
@@ -171,8 +194,13 @@ export function parseAccountRegistry(input) {
       .sort((a, b) => a.slot - b.slot)
     const slots = new Set(), labels = new Set()
     for (const account of accounts) {
+      // An account id equal to any profile id (its own or another
+      // account's, on any site) makes the two identifier spaces
+      // collide: a selector naming one could be read as the other.
       if (slots.has(account.slot) || labels.has(labelKey(account.label))
-        || seenIds.has(account.id) || seenProfiles.has(account.profileId))
+        || seenIds.has(account.id) || seenProfiles.has(account.profileId)
+        || seenProfiles.has(account.id) || seenIds.has(account.profileId)
+        || account.id === account.profileId)
         invalidRegistry("duplicate account slot, label, id or profile")
       slots.add(account.slot); labels.add(labelKey(account.label))
       seenIds.add(account.id); seenProfiles.add(account.profileId)
@@ -574,11 +602,71 @@ export function accountRegistryFile(env = process.env) {
 }
 
 const STALE_LOCK_MS = 10 * 60_000
+// Same-process mutations queue per registry file instead of
+// failing BUSY against each other (parallel flows adding accounts
+// for different sites lost all but one write). Cross-process
+// contention still fails closed as BUSY; callers retry explicitly.
+// A mutator re-entering the same registry fails precisely instead
+// of deadlocking on its own queue slot.
+const registryQueues = new Map()
+const registryContext = new AsyncLocalStorage()
+function serializedRegistry(file, operation) {
+  const key = resolve(file)
+  if (registryContext.getStore()?.has(key))
+    return Promise.reject(new AccountError("ACCOUNT_REGISTRY_BUSY",
+      "a registry mutation cannot re-enter the same registry; retry"))
+  const entry = registryQueues.get(key) ?? { tail: Promise.resolve(), depth: 0 }
+  if (entry.depth >= 64)
+    return Promise.reject(new AccountError("ACCOUNT_REGISTRY_BUSY",
+      "too many registry mutations are already queued; retry"))
+  entry.depth++
+  const run = entry.tail.catch(() => {}).then(() => {
+    const held = new Set(registryContext.getStore() ?? [])
+    held.add(key)
+    return registryContext.run(held, operation)
+  })
+  entry.tail = run
+  registryQueues.set(key, entry)
+  const drained = () => {
+    entry.depth--
+    if (entry.depth === 0 && registryQueues.get(key) === entry)
+      registryQueues.delete(key)
+  }
+  run.then(drained, drained)
+  return run
+}
+// Remove a lock only if it is still the exact file verified
+// stale: rename-to-quarantine is atomic (one breaker wins), the
+// quarantined inode is re-verified, and a fresh writer's lock is
+// restored with link(), which never overwrites a newer lock.
+async function removeStaleRegistryLock(file, observed) {
+  const quarantine = `${file}.lock.${randomUUID()}.stale`
+  try { await fs.rename(`${file}.lock`, quarantine) } catch { return false }
+  let verified = false
+  try {
+    const stat = await fs.lstat(quarantine)
+    verified = stat.isFile() && !stat.isSymbolicLink()
+      && stat.dev === observed.dev && stat.ino === observed.ino
+      && Date.now() - stat.mtimeMs > STALE_LOCK_MS
+  } catch { verified = false }
+  if (verified) {
+    try { await fs.unlink(quarantine) } catch { /* already gone */ }
+    return true
+  }
+  try {
+    await fs.link(quarantine, `${file}.lock`)
+    await fs.unlink(quarantine)
+  } catch { /* displaced lock left quarantined, never deleted */ }
+  return false
+}
 async function acquireRegistryLock(file) {
   try {
-    const lock = await fs.open(`${file}.lock`, "wx", 0o600)
-    try { await lock.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() })) } catch {}
-    return lock
+    const handle = await fs.open(`${file}.lock`, "wx", 0o600)
+    const token = randomUUID()
+    let recorded = true
+    try { await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now(), token })) }
+    catch { recorded = false }
+    return { handle, token, recorded }
   } catch (error) {
     if (error?.code !== "EEXIST")
       fail("ACCOUNT_REGISTRY_UNAVAILABLE", "check local directory permissions and disk space")
@@ -594,10 +682,9 @@ async function acquireRegistryLock(file) {
       let alive = true
       try { process.kill(owner.pid, 0) }
       catch (killError) { alive = killError?.code === "EPERM" }
-      if (!alive && Date.now() - stat.mtimeMs > STALE_LOCK_MS) {
-        await fs.unlink(`${file}.lock`)
+      if (!alive && Date.now() - stat.mtimeMs > STALE_LOCK_MS
+        && await removeStaleRegistryLock(file, stat))
         return acquireRegistryLock(file)
-      }
     } catch (error) { if (error instanceof AccountError) throw error }
     fail("ACCOUNT_REGISTRY_BUSY", "another MaxRouter process is updating accounts; retry")
   }
@@ -644,9 +731,18 @@ export class AccountRegistryStore {
       if (/^ACCOUNT_[A-Z_]+$/.test(code)) fail(code, "account registry could not be read safely")
       throw error
     }
-    return text === null ? createAccountRegistry() : parseAccountRegistry(text)
+    return text === null ? null : parseAccountRegistry(text)
   }
-  async load() { return this.#read() }
+  async load() { return this.#read() ?? createAccountRegistry() }
+  /**
+   * The registry when a registry file exists, or null on a
+   * legacy-only install (no file yet). Callers that must tell
+   * "no registry" apart from "registry exists but this site has no
+   * slot 1" use this; load() alone cannot, because it returns an
+   * empty registry for a missing file. A corrupt/untrusted file
+   * still refuses with its precise code.
+   */
+  async loadIfExists() { return this.#read() }
   /**
    * Locked read-modify-write. `update(registry)` returns either a new
    * registry or {registry, ...result}; unchanged registries are not
@@ -654,6 +750,9 @@ export class AccountRegistryStore {
    * cleanupPending}.
    */
   async mutate(update) {
+    return serializedRegistry(this.file, () => this.#mutateLocked(update))
+  }
+  async #mutateLocked(update) {
     const dir = dirname(this.file)
     try { await fs.mkdir(dir, { recursive: true, mode: 0o700 }) }
     catch { fail("ACCOUNT_REGISTRY_UNAVAILABLE", "check local directory permissions and disk space") }
@@ -665,7 +764,7 @@ export class AccountRegistryStore {
     const temporary = `${this.file}.${randomUUID()}.tmp`
     let result, persisted = false, cleanupPending = false, committed = false
     try {
-      const current = this.#read()
+      const current = this.#read() ?? createAccountRegistry()
       const outcome = await update(current)
       const next = parseAccountRegistry(outcome?.registry ?? outcome)
       result = outcome && typeof outcome === "object" && "registry" in outcome
@@ -677,7 +776,7 @@ export class AccountRegistryStore {
           const handle = await fs.open(temporary, "r")
           try { await handle.sync?.() } finally { await handle.close() }
         } catch {}
-        await fs.rename(temporary, this.file)
+        await renameAtomic(temporary, this.file, { renameImpl: fs.rename })
         committed = true
         persisted = true
         try {
@@ -695,10 +794,23 @@ export class AccountRegistryStore {
       try { await fs.unlink(temporary) }
       catch (error) { if (error.code !== "ENOENT") cleanupPending = true }
       let closed = false
-      try { await lock.close(); closed = true } catch { cleanupPending = true }
+      try { await lock.handle.close(); closed = true } catch { cleanupPending = true }
       if (closed) {
-        try { await fs.unlink(`${this.file}.lock`) }
-        catch (error) { if (error.code !== "ENOENT") cleanupPending = true }
+        // Remove only our own lock (token-verified; an unrecorded
+        // lock was still created exclusively by this writer and
+        // cannot be stale-broken while this process lives).
+        let ours = lock.recorded ? false : true
+        if (lock.recorded) {
+          try {
+            const stat = await fs.lstat(`${this.file}.lock`)
+            ours = stat.isFile() && !stat.isSymbolicLink() && stat.size <= 4096
+              && JSON.parse(await fs.readFile(`${this.file}.lock`, "utf8"))?.token === lock.token
+          } catch (error) { if (error?.code === "ENOENT") ours = null }
+        }
+        if (ours === true) {
+          try { await fs.unlink(`${this.file}.lock`) }
+          catch (error) { if (error.code !== "ENOENT") cleanupPending = true }
+        } else if (ours === false) cleanupPending = true
       }
     }
     return Object.freeze({ ...result, persisted, cleanupPending })

@@ -71,7 +71,7 @@ test("legacy function schema, duplicate names and unsafe schemas are rejected", 
     tools: [{ type: "function", function: { name: "unsafe", parameters: JSON.parse('{"type":"object","__proto__":{"polluted":true}}') } }]
   })).toThrow("BROWSER_TOOL_SCHEMA_INVALID")
   expect(() => normalizeToolRequest({
-    tools: Array.from({ length: 65 }, (_, i) => ({
+    tools: Array.from({ length: 129 }, (_, i) => ({
       type: "function", function: { name: `tool_${i}`, parameters: { type: "object" } }
     }))
   })).toThrow("BROWSER_TOOL_SCHEMA_INVALID")

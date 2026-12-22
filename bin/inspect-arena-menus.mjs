@@ -10,7 +10,7 @@ import { BrowserRuntime } from "../src/browser/runtime.mjs"
 import { optionsForSite } from "../src/browser/config.mjs"
 import { siteById, isSitePage } from "../src/browser/sites.mjs"
 import { newProfileId, removeProfile } from "../src/browser/profiles.mjs"
-import { appendBugRecord, bugMonitorPath } from "../src/browser/bug-monitor.mjs"
+import { appendBugRecord, bugMonitorPath, newBugFlowKey, withBugFlow } from "../src/browser/bug-monitor.mjs"
 import { hasVisibleChallenge, observeAuthenticatedSession } from "../src/browser/ui.mjs"
 import {
   ARENA_CAPTURE_PHASES, classifyArenaMenuCapture,
@@ -1867,6 +1867,11 @@ export async function captureArenaMenuSnapshot(page, { mentions = [] } = {}) {
 }
 
 export async function runArenaMenuInspection() {
+  // One inspector run is one user action: every stage particle
+  // (including runtime browser-launch) shares one flowKey.
+  return withBugFlow(newBugFlowKey(), () => runArenaMenuInspectionInner())
+}
+async function runArenaMenuInspectionInner() {
   const site = siteById("arena")
   const profile = newProfileId()
   const terminal = createInterface({ input: stdin, output: stdout })
@@ -1884,7 +1889,8 @@ export async function runArenaMenuInspection() {
   const recordBug = async (record) => {
     try {
       return await appendBugRecord("arena", arenaInspectorBugRecord({
-        authPath: "inspector", counts: { captures: captures.length }, ...record,
+        authPath: "inspector", host: { kind: "cli" },
+        counts: { captures: captures.length }, ...record,
         counts: { captures: captures.length, ...(record.counts ?? {}) }
       }))
     } catch { return null }

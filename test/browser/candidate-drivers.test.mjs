@@ -309,7 +309,8 @@ describe("challenge and entry gates stop the driver", () => {
     const perfect = evaluateCandidateDriverState("g4f", {
       composerCount: 1, sendCount: 1, newChatCount: 1,
       catalogueSelectable: 100, duplicateConflicting: 0,
-      providerValue: "auto", modelSource: "model" })
+      providerValue: "auto", modelSource: "model",
+      dialogPresent: false })
     expect(perfect.canDispatch).toBe(false)
     expect(perfect.action).toBe("await-reviewed-production-map")
     expect(perfect.resendAllowed).toBe(false)

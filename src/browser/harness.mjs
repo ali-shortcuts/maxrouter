@@ -33,17 +33,24 @@ import {
 import { AccountManagement, ACCOUNT_CONNECT_METHODS } from "./account-management.mjs"
 import { readBoundedLocalText } from "./local-text.mjs"
 import { BrowserRuntime } from "./runtime.mjs"
+import {
+  EXISTING_BROWSER_CHAT_SITES, EXISTING_BROWSER_PROFILE_ID,
+  ExistingBrowserRuntime
+} from "./existing-browser.mjs"
 import { SITES, siteById, selectorMap, mappingReport } from "./sites.mjs"
 import { modelReadiness, accountReadiness } from "../doctor.mjs"
 import { digest, validConversationKey } from "./conversations.mjs"
 import { CheckpointStore, CHECKPOINT_PHASES } from "./checkpoint.mjs"
 import { testedFlagsOf, sanitizedArenaRouting, capToolClaimFlags } from "./provider.mjs"
-import { createModelIdentity, arenaToolClaimEligible, classifyModelId } from "./model-identity.mjs"
+import { createModelIdentity, arenaToolClaimEligible, classifyModelId, stripCapabilitySuffix, boundedDisplayText } from "./model-identity.mjs"
 import {
   MODEL_TEST_TIERS, normalizeClaimKey, createClaim, createClaimStore,
-  canRunTier, claimSummary, modelTestCapabilityFlags,
+  canRunTier, claimSummary, modelTestCapabilityFlags, combinedClaimFlags,
   runModelTestTier, runModelTestProtocol, activeToolOptIn
 } from "./model-tests.mjs"
+import {
+  modelTestClaimsFile, readModelTestClaims, persistModelTestClaims
+} from "./claim-store.mjs"
 
 export { MODEL_TEST_TIERS }
 export const MAX_HARNESS_CALLS = 32
@@ -108,6 +115,34 @@ function discoveryErrorShape(raw, site, now) {
     at: Number.isFinite(raw.at) && raw.at >= 0 ? raw.at : now,
     automaticRetry: false
   }
+}
+/**
+ * The discoveryState shape, everywhere it surfaces:
+ * { state: "discovering"|"failed"|"idle", partial, site,
+ *   operation: "models", startedAt?/code?/at?, automaticRetry: false }.
+ * "discovering" is the precise partial state: a host list read
+ * while discovery runs may legitimately miss this site, and that
+ * absence is not proof the site offers no models. A runtime that
+ * cannot report it (or reports a forged shape) reads idle, never
+ * partial on unproven evidence.
+ */
+function discoveryStateShape(raw, site) {
+  const idle = { state: "idle", partial: false, site,
+    operation: "models", automaticRetry: false }
+  if (!plainObject(raw) || raw.site !== site) return idle
+  if (raw.state === "discovering" && raw.partial === true)
+    return { state: "discovering", partial: true, site,
+      operation: "models",
+      startedAt: Number.isFinite(raw.startedAt) && raw.startedAt >= 0
+        ? raw.startedAt : null,
+      automaticRetry: false }
+  if (raw.state === "failed" && raw.partial === false
+    && typeof raw.code === "string" && CODE_RE.test(raw.code))
+    return { state: "failed", partial: false, site,
+      operation: "models", code: raw.code,
+      at: Number.isFinite(raw.at) && raw.at >= 0 ? raw.at : null,
+      automaticRetry: false }
+  return idle
 }
 function finiteOrNull(value) { return Number.isFinite(value) ? value : null }
 function tokenOrNull(value, max = 256) {
@@ -261,8 +296,14 @@ function identityKeyFactory(input) {
 export class BrowserHarness {
   constructor({
     connections = readHarnessConnections(),
-    runtimeFactory = (site) => new BrowserRuntime(site, optionsForSite(site)),
-    modelTestClaims = [], modelTestProbeFactory = null,
+    runtimeFactory = (site) => {
+      const options = optionsForSite(site)
+      return options.existingBrowser === true
+        ? new ExistingBrowserRuntime(site, options)
+        : new BrowserRuntime(site, options)
+    },
+    modelTestClaims = [], modelTestClaimsFile = null,
+    modelTestProbeFactory = null,
     checkpointStore = null, now = Date.now,
     accountRegistry = null, accountLeases = null, accountConnected = null,
     accountStore = null
@@ -315,9 +356,21 @@ export class BrowserHarness {
     this.modelTestProbeFactory = modelTestProbeFactory
     this.checkpointStore = checkpointStore
     this.now = now
-    // In-memory claim store; hosts persist via exportModelTestClaims()
-    // and re-seed with modelTestClaims. Evidence is hashes/counts only.
-    this.claimStore = createClaimStore(modelTestClaims)
+    // Claim store seeded from explicit modelTestClaims plus, when a
+    // claims file is configured (the shipped MCP/DSH factory always
+    // configures the shared config-dir file), the durable claims on
+    // disk. A corrupt/untrusted file fails construction closed and
+    // is never overwritten. Direct construction without a file stays
+    // in-memory; exportModelTestClaims() remains the host seam.
+    if (modelTestClaimsFile !== null
+        && (typeof modelTestClaimsFile !== "string" || !modelTestClaimsFile))
+      throw new Error("MODEL_TEST_OPTION_INVALID: modelTestClaimsFile must be a path or null")
+    this.modelTestClaimsFile = modelTestClaimsFile
+    const seeded = modelTestClaimsFile
+      ? readModelTestClaims(modelTestClaimsFile, { now: this.now() })
+      : []
+    this.claimStore = createClaimStore([...seeded, ...modelTestClaims],
+      { now: this.now })
     this.discoveryErrors = new Map()
     this.modelTestsInFlight = new Set()
     this.runtimes = new Map()
@@ -339,7 +392,11 @@ export class BrowserHarness {
   lastDiscoveryError(site, selector = null) {
     siteById(site)
     let accountId = null
-    if (this.accountRegistry) {
+    // Existing-browser discovery is site-scoped (one tab session),
+    // never an account's: a registry existing for other sites must
+    // not hide it behind the active account's key.
+    if (this.accountRegistry
+      && !(selector == null && this.existingBrowserFor(site))) {
       try {
         accountId = resolveHostAccount(
           this.accountRegistry, site, selector ?? undefined,
@@ -359,6 +416,18 @@ export class BrowserHarness {
         ? runtime.lastDiscoveryError() : runtime.lastDiscoveryError
       return discoveryErrorShape(raw, site, this.now())
     } catch { return null }
+  }
+  // Precise partial discovery state for one site/profile, read
+  // from the already-created runtime only: reading this never
+  // creates a runtime/browser, and another profile's discovery
+  // never labels this one partial.
+  discoveryState(site, profile = null) {
+    siteById(site)
+    const runtime = this.runtimes.get(site)
+    if (!runtime || typeof runtime.discoveryState !== "function")
+      return discoveryStateShape(null, site)
+    try { return discoveryStateShape(runtime.discoveryState(profile), site) }
+    catch { return discoveryStateShape(null, site) }
   }
   recordDiscovery(site, error, accountId = null) {
     this.discoveryErrors.set(this.discoveryKey(site, accountId), error === null ? null
@@ -455,9 +524,27 @@ export class BrowserHarness {
   // Offline map facts for readiness/status. A broken local config
   // must not masquerade as "map missing": its code rides along as
   // configError and as the mapping error, defaults never substituted.
+  // Explicit existingBrowser config is honored on this surface too
+  // (MCP/DSH/local harness), never silently replaced by the isolated
+  // profile: supported sites route to the already-open tab, the
+  // other four and per-account entries fail closed precisely.
+  existingBrowserFor(siteId) {
+    return optionsForSite(siteId).existingBrowser === true
+  }
   siteMapping(site) {
     try {
       const options = optionsForSite(site.id)
+      if (options.existingBrowser === true) {
+        const mapping = mappingReport(site, selectorMap(site, options.selectors))
+        if (!EXISTING_BROWSER_CHAT_SITES.includes(site.id))
+          return { mappingReady: false, existingBrowser: true,
+            mapping: { ...mapping, chatReady: false,
+              missing: ["EXISTING_BROWSER_SITE_UNSUPPORTED"],
+              error: "EXISTING_BROWSER_SITE_UNSUPPORTED" } }
+        return { mappingReady: true, existingBrowser: true,
+          mapping: { ...mapping, chatReady: true, missing: [],
+            error: null, existingBrowser: true } }
+      }
       const mapping = mappingReport(site, selectorMap(site, options.selectors))
       // Candidate Arena (no custom selector map): no reviewed map
       // exists (chatReady stays false, liveChatVerified false), but
@@ -492,11 +579,16 @@ export class BrowserHarness {
   // Configured owner tool opt-ins for readiness; a broken config
   // reads as none here (siteMapping already names the config error).
   toolOptInsFor(siteId) {
-    try { return optionsForSite(siteId).toolOptIns ?? [] } catch { return [] }
+    try {
+      const options = optionsForSite(siteId)
+      // Existing-browser returns answer text only; never advertise tools.
+      return options.existingBrowser === true
+        ? [] : options.toolOptIns ?? []
+    } catch { return [] }
   }
   listSites() {
     return SITES.map((site) => {
-      const { mappingReady, candidateDriver, configError, mapping } = this.siteMapping(site)
+      const { mappingReady, candidateDriver, configError, mapping, existingBrowser } = this.siteMapping(site)
       const toolOptIns = this.toolOptInsFor(site.id)
       if (this.accountRegistry) {
         const accounts = accountsProjection(this.accountRegistry, site.id, {
@@ -507,23 +599,47 @@ export class BrowserHarness {
         const active = accounts.find((account) => account.active) ?? accounts[0] ?? null
         return {
           id: site.id, name: site.label,
-          connectionConfigured: accounts.some(
-            (account) => account.enabled && account.state === "connected"),
-          mappingReady, candidateDriver: candidateDriver ? "candidate-structural" : null,
+          // Existing-browser mode is the site's main (unscoped)
+          // entry even when a registry exists for isolated
+          // accounts: it is configured/mapping-ready exactly as in
+          // legacy mode, and only an explicit account selector
+          // refuses. Reporting it unconfigured/not-ready here made
+          // production MCP/DSH (always registry-backed) claim the
+          // wired DeepSeek tab route did not exist.
+          connectionConfigured: existingBrowser
+            ? mappingReady : accounts.some(
+              (account) => account.enabled && account.state === "connected"),
+          existingBrowser: existingBrowser === true,
+          mappingReady,
+          candidateDriver: candidateDriver ? "candidate-structural" : null,
           ...(configError ? { configError } : {}),
           // Site readiness is the active account's readiness; every
-          // account's own readiness rides in `accounts`.
-          readiness: active?.readiness ?? modelReadiness({
-            site: site.id, mapping, now: this.now(), toolOptIns }),
+          // account's own readiness rides in `accounts`. In
+          // existing-browser mode the site entry is unscoped, so
+          // its readiness is the site readiness, not an account's.
+          readiness: existingBrowser
+            ? modelReadiness({
+              site: site.id, mapping, now: this.now(), toolOptIns })
+            : active?.readiness ?? modelReadiness({
+              site: site.id, mapping, now: this.now(), toolOptIns }),
           accounts,
           liveChatVerified: false,
           capabilities: capabilities(),
-          lastDiscoveryError: active?.lastDiscoveryError ?? null
+          lastDiscoveryError: existingBrowser
+            ? this.lastDiscoveryError(site.id)
+            : active?.lastDiscoveryError ?? null,
+          discoveryState: this.discoveryState(site.id, existingBrowser
+            ? EXISTING_BROWSER_PROFILE_ID
+            : active
+              ? profileIdForAccount(this.accountRegistry, site.id, active.accountId)
+              : null)
         }
       }
       return {
         id: site.id, name: site.label,
-        connectionConfigured: Object.hasOwn(this.connections, site.id),
+        connectionConfigured: existingBrowser
+          ? mappingReady : Object.hasOwn(this.connections, site.id),
+        existingBrowser: existingBrowser === true,
         mappingReady, candidateDriver: candidateDriver ? "candidate-structural" : null,
           ...(configError ? { configError } : {}),
         // Per-site readiness (no exact model identity here): tier
@@ -533,7 +649,9 @@ export class BrowserHarness {
         // Site-level capability baseline: no exact model identity, so
         // no tested tier is claimed here.
         capabilities: capabilities(),
-        lastDiscoveryError: this.lastDiscoveryError(site.id)
+        lastDiscoveryError: this.lastDiscoveryError(site.id),
+        discoveryState: this.discoveryState(site.id,
+          this.connections[site.id] ?? null)
       }
     })
   }
@@ -544,6 +662,19 @@ export class BrowserHarness {
   connection(site, selector) {
     if (this.closed) throw new Error("BROWSER_RUNTIME_CLOSED")
     siteById(site)
+    if (this.existingBrowserFor(site)) {
+      // Only an explicit account selector is unsupported. The
+      // production MCP/DSH harness always carries a registry, so
+      // refusing on registry presence alone broke every
+      // existing-browser discovery/chat call there.
+      if (selector !== undefined && selector !== null)
+        throw new Error("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: existing-browser mode uses your already-open browser tab and its own session; per-account entries belong to the isolated-profile mode. Remove existingBrowser for this site to use account profiles")
+      if (!EXISTING_BROWSER_CHAT_SITES.includes(site))
+        throw new Error("EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser model discovery and chat are wired only for Duck.ai, Gemma AI, Arena and DeepSeek Chat; this site fails closed and nothing was dispatched")
+      if (!this.runtimes.has(site)) this.runtimes.set(site, this.runtimeFactory(site))
+      return { runtime: this.runtimes.get(site),
+        profile: EXISTING_BROWSER_PROFILE_ID, account: null, lease: null }
+    }
     const account = this.resolveAccount(site, selector)
     const profile = account
       ? profileIdForAccount(this.accountRegistry, site, account.id)
@@ -617,11 +748,17 @@ export class BrowserHarness {
           // control/bidi forgery; a nameless row is dropped, never
           // listed with an invented or non-string name.
           const name = typeof entry?.name === "string"
-            ? entry.name
+            ? boundedDisplayText(entry.name
               .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ")
-              .replace(/\s+/g, " ").trim().slice(0, 200).trim()
+              .replace(/\s+/g, " ").trim(), 200).trim()
             : ""
-          if (!name) return []
+          // Exact site label only: raw internal hash names, a
+          // trailing hash token and a capability suffix from any
+          // host face (either order) are never display names.
+          const cleanName = stripCapabilitySuffix(
+            name.replace(/\sui[23]?-[0-9a-f]{32}$/i, "").trim())
+            .replace(/\sui[23]?-[0-9a-f]{32}$/i, "").trim()
+          if (!cleanName || /^ui[23]?-[0-9a-f]{32}$/i.test(cleanName)) return []
           // Account mode advertises only ui3 identities minted from
           // this account's own catalogue rows; a row without a
           // verifiable scope is dropped, never listed unscoped.
@@ -668,8 +805,29 @@ export class BrowserHarness {
           // are capped below L4 and get no owner opt-in.
           const toolEligible = input.site !== "arena"
             || (identity !== null && arenaToolClaimEligible(identity))
+          // Auth-blind listing (DSH catalogue): a single-auth claim
+          // never surfaces, but proof in BOTH auth states for this
+          // exact identity is sound whichever session is current
+          // (combinedClaimFlags), and a recorded marker failure in
+          // either state blocks an opt-in. Exact-auth listing keeps
+          // its own claim; row flags are the last resort.
+          const combined = !keyFor && identity
+            ? combinedClaimFlags(this.claimStore.list(), {
+                site: input.site, model: id,
+                mode: identity.mode ?? undefined,
+                modality: identity.modality ?? undefined,
+                provider: identity.provider ?? undefined
+              }, { now: this.now() })
+            : null
+          // Existing-browser rows return answer text only from the
+          // user's own tab session: a stored L4 claim proven on the
+          // isolated profile never advertises tool_call here (the
+          // owner opt-in is already suppressed for this surface).
           const tested = capToolClaimFlags(
-            keyFor ? this.testedFor(keyFor(id)) : flags, toolEligible)
+            keyFor ? this.testedFor(keyFor(id))
+              : combined && (combined.level >= 0 || combined.failed)
+                ? combined : flags,
+            toolEligible && !this.existingBrowserFor(input.site))
           // Owner tool opt-in (model-tests.mjs): forwarded only from
           // this site's validated config for this exact scoped
           // identity, never from the catalogue row, and never over
@@ -683,7 +841,7 @@ export class BrowserHarness {
           const optIn = !toolEligible || tested.toolCallClaim === true
               || tested.failed === true
             ? null : activeToolOptIn(toolOptIns, id, this.now())
-          return [{ id, name,
+          return [{ id, name: cleanName,
             // Explicit on every row (never omitted for a host to
             // default true): false unless validated L4+ flags or
             // the labelled live owner opt-in below. A runtime row
@@ -839,8 +997,11 @@ export class BrowserHarness {
   async modelTest(input, signal) {
     fields(input, ["site", "account", "model", ...IDENTITY_FIELDS, "upTo", "level"])
     // Account mode claims bind to the ui3 identity; a ui2 selection
-    // is refused before any claim is read or created.
-    if (this.accountRegistry && !isAccountModelId(input.model))
+    // is refused before any claim is read or created. Existing-
+    // browser mode is unscoped (ui2) even with a registry present;
+    // an explicit account selector there refuses in connection().
+    if (this.accountRegistry && !isAccountModelId(input.model)
+      && !(input.account == null && this.existingBrowserFor(input.site)))
       throw new Error("BROWSER_ACCOUNT_IDENTITY_REQUIRED: select the account-scoped ui3 model ID from maxrouter_models for this account; unscoped ui2 ids are migration data only")
     if (input.upTo !== undefined && input.level !== undefined)
       throw new Error("MODEL_TEST_OPTION_INVALID: pass upTo or level, not both")
@@ -925,6 +1086,26 @@ export class BrowserHarness {
               return { claim: result.claim, results: [result] }
             })()
         this.claimStore.put(outcome.claim)
+        // Durable reseed: persist the merged claim list to the shared
+        // file so the proof (or recorded marker failure) survives
+        // restart and reaches the other shipped host. A persist
+        // failure never fakes durability: the result names it with a
+        // precise code and the claim stays in memory only.
+        let claimPersistence = { persisted: false, code: "MODEL_TEST_CLAIMS_NOT_CONFIGURED" }
+        if (this.modelTestClaimsFile) {
+          try {
+            const merged = await persistModelTestClaims(
+              this.claimStore.list(), this.modelTestClaimsFile,
+              { now: this.now() })
+            for (const claim of merged) this.claimStore.put(claim)
+            claimPersistence = { persisted: true }
+          } catch (error) {
+            const code = String(error?.message || "").split(":", 1)[0]
+            claimPersistence = { persisted: false,
+              code: /^[A-Z][A-Z0-9_]{2,63}$/.test(code)
+                ? code : "MODEL_TEST_CLAIMS_UNAVAILABLE" }
+          }
+        }
         // L0 is a discovery read: its outcome updates lastDiscoveryError.
         const listed = outcome.results.find((result) => result.level === 0)
         if (listed) {
@@ -944,7 +1125,7 @@ export class BrowserHarness {
           key, claim: outcome.claim, account,
           status: last?.status ?? "blocked", code: last?.code ?? null,
           dispatched: results.some((result) => result.dispatched),
-          results
+          results, extra: { claimPersistence }
         })
         } finally { lease?.release() }
       })
@@ -968,13 +1149,22 @@ export class BrowserHarness {
     fields(input, ["site", "account", "conversationId", "agent", "model", ...IDENTITY_FIELDS])
     siteById(input.site)
     if (this.closed) throw new Error("BROWSER_RUNTIME_CLOSED")
+    const existingBrowser = this.existingBrowserFor(input.site)
+    if (existingBrowser
+      && input.account !== undefined && input.account !== null)
+      throw new Error("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: existing-browser mode uses your already-open browser tab and its own session; per-account entries belong to the isolated-profile mode")
+    if (existingBrowser
+      && !EXISTING_BROWSER_CHAT_SITES.includes(input.site))
+      throw new Error("EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser model discovery and chat are wired only for Duck.ai, Gemma AI, Arena and DeepSeek Chat; this site fails closed")
     // Status is a read view: a disabled/not-connected account still
     // reports its readiness and exact next step instead of throwing.
-    const account = this.resolveAccount(input.site, input.account,
-      { requireEnabled: false, requireConnected: false })
-    const profile = account
-      ? profileIdForAccount(this.accountRegistry, input.site, account.id)
-      : this.connections[input.site]
+    const account = existingBrowser ? null
+      : this.resolveAccount(input.site, input.account,
+        { requireEnabled: false, requireConnected: false })
+    const profile = existingBrowser ? EXISTING_BROWSER_PROFILE_ID
+      : account
+        ? profileIdForAccount(this.accountRegistry, input.site, account.id)
+        : this.connections[input.site]
     if (!profile) throw new Error("BROWSER_LOGIN_REQUIRED")
     if (account && input.model !== undefined && !isAccountModelId(input.model))
       throw new Error("BROWSER_ACCOUNT_IDENTITY_REQUIRED: select the account-scoped ui3 model ID from maxrouter_models for this account; unscoped ui2 ids are migration data only")
@@ -993,12 +1183,16 @@ export class BrowserHarness {
         site: input.site, model: input.model, auth: input.auth,
         mode: input.mode, modality: input.modality, provider: input.provider
       })
-      tested = this.testedFor(identityKey)
+      // Same existing-browser cap as models(): status must not
+      // advertise tool_call from a stored isolated-profile claim.
+      tested = capToolClaimFlags(this.testedFor(identityKey),
+        !existingBrowser)
     }
     signal?.throwIfAborted()
     return this.run(async () => {
       const runtime = this.runtimes.get(input.site)
-      const store = this.checkpointStore
+      const store = existingBrowser ? { list: async () => [], load: async () => null }
+        : this.checkpointStore
         ?? (typeof runtime?.store === "function" ? runtime.store() : null)
         ?? new CheckpointStore()
       if (typeof store?.list !== "function" || typeof store?.load !== "function")
@@ -1068,6 +1262,7 @@ export class BrowserHarness {
         ...(account ? { account: this.accountView(account),
           accounts: site.accounts } : {}),
         mappingReady: site.mappingReady,
+        existingBrowser,
         candidateDriver: site.candidateDriver ?? null,
         ...(site.configError ? { configError: site.configError } : {}),
         // Per-model readiness: exact tier/tool_call reason/next action
@@ -1089,6 +1284,7 @@ export class BrowserHarness {
         capabilities: capabilities(tested), tested,
         toolBridge: { ...TOOL_BRIDGE },
         lastDiscoveryError: this.lastDiscoveryError(input.site, account?.id ?? null),
+        discoveryState: this.discoveryState(input.site, profile),
         checkpoint, stall, checkpoints
       }
     })
@@ -1211,6 +1407,13 @@ export class BrowserHarness {
  * (maxrouter_accounts / CLI) mutates the durable registry; changes
  * made through this harness apply immediately, changes made by
  * another process are picked up on host restart/reload.
+ *
+ * Model-test claims reseed from the shared durable claim file
+ * (model-test-claims.json in the config directory) unless the caller
+ * pins modelTestClaimsFile (null disables durability): an L4 proof
+ * or recorded marker failure earned through MCP survives restart
+ * and is visible to DSH, and vice versa. A corrupt claim file
+ * refuses precisely and is never overwritten.
  */
 export async function createAccountBrowserHarness(options = {}) {
   const connections = options.connections ?? readHarnessConnections()
@@ -1221,6 +1424,7 @@ export async function createAccountBrowserHarness(options = {}) {
   })
   const { accountRegistryStore: _store, ...rest } = options
   return new BrowserHarness({
+    modelTestClaimsFile: modelTestClaimsFile(),
     ...rest, connections, accountRegistry: registry, accountLeases: leases,
     accountStore: store
   })

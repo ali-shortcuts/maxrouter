@@ -100,7 +100,7 @@ test("DSH Arena labels need propagated section identity; absent/mismatched ident
   catalog[6] = { ...catalog[6], id: arenaRow("Side-by-Side", "Text", "other-3").id,
     toolOptIn: optInFor(arenaRow("Side-by-Side", "Text", "other-3").id) }
   const names = modelInfosFromCatalog("maxrouter-arena", catalog, NOW).map((m) => m.name)
-  expect(names[0]).toContain("(L4 tool proven)")
+  expect(names[0]).not.toContain("L4")
   for (const name of names.slice(1)) {
     expect(name).not.toContain("L4 tool proven")
     expect(name).not.toContain("tools untested, owner enabled")
@@ -137,7 +137,7 @@ test("Arena eligibility: a kind claim never overrides a router label in the same
   ], NOW).map((m) => m.name)
   for (const name of names.slice(0, 3))
     expect(name).not.toContain("L4 tool proven")
-  expect(names[3]).toContain("(L4 tool proven)")
+  expect(names[3]).not.toContain("L4")
 })
 
 test("harness/MCP models propagate verified Arena identity and cap ineligible claims", async () => {

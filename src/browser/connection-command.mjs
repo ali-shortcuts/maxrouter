@@ -1,4 +1,7 @@
 import { BrowserRuntime } from "./runtime.mjs"
+import {
+  EXISTING_BROWSER_CHAT_SITES, ExistingBrowserRuntime
+} from "./existing-browser.mjs"
 import { optionsForSite } from "./config.mjs"
 import { rememberConnection } from "./harness.mjs"
 import { removeProfile } from "./profiles.mjs"
@@ -36,7 +39,7 @@ export function connectionArgs(args) {
 // Dependency seams let offline tests exercise the actual CLI save/cleanup path.
 // Production defaults always use BrowserRuntime and the scoped local registry.
 export async function runConnection(siteId, mode, {
-  runtimeFactory = (id) => new BrowserRuntime(id, optionsForSite(id)),
+  runtimeFactory = null,
   saveConnection = rememberConnection,
   deleteProfile = removeProfile,
   log = (text) => console.log(text),
@@ -45,8 +48,23 @@ export async function runConnection(siteId, mode, {
   management = null
 } = {}) {
   let runtime, connectedProfile, failure, saved = false, bound = null, boundLabel = null
+  let existingBrowser = false
   try {
     if (!["browser", "google", "cookies"].includes(mode)) throw new Error("INVALID_BROWSER_AUTH_MODE")
+    // Explicit existingBrowser config wins on the CLI too: never
+    // launch the isolated browser or import cookies behind it.
+    const siteOptions = optionsForSite(siteId)
+    existingBrowser = siteOptions.existingBrowser === true
+    if (existingBrowser) {
+      if (account !== null && account !== undefined)
+        throw new Error("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: existing-browser mode uses your already-open browser tab and its own session; per-account entries belong to the isolated-profile mode")
+      if (!EXISTING_BROWSER_CHAT_SITES.includes(siteId))
+        throw new Error("EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser model discovery and chat are wired only for Duck.ai, Gemma AI, Arena and DeepSeek Chat; this site fails closed and nothing was dispatched")
+      if (mode === "cookies")
+        throw new Error("EXISTING_BROWSER_COOKIE_PASTE_NOT_USED: existing-browser mode never pastes or imports cookies; sign in manually in the website tab in your already-open browser instead")
+      if (mode === "google")
+        throw new Error("EXISTING_BROWSER_GOOGLE_NOT_AUTOMATED: sign in manually (including Continue with Google where the site offers it) in the website tab in your already-open browser; no isolated Google flow is started")
+    }
     if (account !== null && account !== undefined) {
       // Resolve the named account BEFORE any runtime/browser exists:
       // unknown/disabled accounts refuse precisely, and the flow is
@@ -57,17 +75,25 @@ export async function runConnection(siteId, mode, {
       bound = target.bound
       boundLabel = target.account.label
     }
-    runtime = runtimeFactory(siteId)
+    runtime = existingBrowser
+      ? new ExistingBrowserRuntime(siteId, siteOptions)
+      : runtimeFactory
+        ? runtimeFactory(siteId)
+        : new BrowserRuntime(siteId, siteOptions)
     if (runtime && typeof runtime === "object") runtime.bugMonitorHost = { kind: "cli" }
     const flow = await runtime.authorize(mode, undefined, bound)
     // Name the path that was actually chosen (Gap G9). The host and
     // the CLI must use the same path names: Path 1, Path 2, Browser.
     log(`Path: ${mode === "google" ? "Path 1 — Continue with Google (manual)" : mode === "cookies" ? "Path 2 — Paste own-site cookies" : "Browser / guest"}${bound ? ` · account ${boundLabel}` : ""}`)
     log(flow.instructions)
-    log(`Open this short-lived local confirmation page: ${flow.url}`)
+    log(flow.url ? `Open this short-lived local confirmation page: ${flow.url}` : "One MaxRouter window is open: website tab for verification/sign-in, MaxRouter Confirm tab in the same window to confirm.")
     const result = await flow.callback()
     connectedProfile = result.access
-    if (bound) {
+    if (existingBrowser) {
+      // No isolated connection reference is saved: the tab session
+      // stays in the user's browser and hosts route by config.
+      saved = true
+    } else if (bound) {
       // The registry already registers this profile to the account;
       // the legacy connection pointer is never overwritten, and a
       // credential for any other account/profile is refused.
@@ -84,7 +110,7 @@ export async function runConnection(siteId, mode, {
   // Cleanup failures must not escape as raw browser errors or replace a more
   // useful access/cancellation code. Never retry sign-in or saving here.
   try { await runtime?.dispose() } catch (error) { failure ??= error }
-  if (connectedProfile && !saved && !bound) {
+  if (connectedProfile && !saved && !bound && !existingBrowser) {
     try { await deleteProfile(siteId, connectedProfile) } catch (error) { failure ??= error }
   }
   if (failure) {
@@ -97,8 +123,10 @@ export async function runConnection(siteId, mode, {
     reportError(`${code === "BROWSER_OPERATION_FAILED" ? "BROWSER_CONNECT_FAILED" : code}: ${message} No automatic retry was attempted. No raw error or credential is shown.`)
     return 1
   }
-  log(bound
-    ? `Account ${boundLabel} connected on its isolated profile. Restart your host (or reload providers) so its entry picks up the session. No upstream credential was saved in configuration.`
-    : "Local harness connection saved. Close other hosts using this profile before starting the MCP bridge. No upstream credential was saved in configuration.")
+  log(existingBrowser
+    ? "Existing-browser tab is ready. Keep Chrome/Edge open with the MaxRouter extension enabled; no cookie was read or stored and no isolated profile was created."
+    : bound
+      ? `Account ${boundLabel} connected on its isolated profile. Restart your host (or reload providers) so its entry picks up the session. No upstream credential was saved in configuration.`
+      : "Local harness connection saved. Close other hosts using this profile before starting the MCP bridge. No upstream credential was saved in configuration.")
   return 0
 }

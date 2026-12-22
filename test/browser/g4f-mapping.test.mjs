@@ -96,14 +96,27 @@ describe("g4f cookie validation is site-only and refuses Google cookies by name"
       expect(() => parse([{ ...cookie, domain }])).toThrow("COOKIE_IMPORT_GOOGLE_NOT_ALLOWED")
     })
   }
-  test("rejects other sites as wrong-site, and expired/duplicate/partitioned/oversized exports", () => {
+  test("rejects other sites as wrong-site, and expired/partitioned/oversized exports; bulk duplicates dedupe", () => {
     expect(() => parse([{ ...cookie, domain: "duck.ai" }])).toThrow("COOKIE_IMPORT_WRONG_SITE")
     expect(() => parse([{ ...cookie, expires: 1 }])).toThrow("COOKIE_IMPORT_EXPIRED")
-    expect(() => parse([cookie, cookie])).toThrow("COOKIE_IMPORT_INVALID")
+    // Bulk-export duplicate policy: identical rows (common in merged
+    // real exports) dedupe to one; conflicting rows keep the later one.
+    expect(parse([cookie, cookie])).toHaveLength(1)
+    const conflicting = parse([cookie, { ...cookie, value: "synthetic-newer" }])
+    expect(conflicting).toHaveLength(1)
+    expect(conflicting[0].value).toBe("synthetic-newer")
+    // A strict plain paste stays precise: duplicate names reject.
+    expect(() => parseSiteCookies("session=a; session=b", siteById("g4f"))).toThrow("COOKIE_IMPORT_INVALID")
     expect(() => parse([{ ...cookie, partitioned: true }])).toThrow("COOKIE_IMPORT_INVALID")
     expect(() => parse([{ ...cookie, partitionKey: { topLevelSite: "https://g4f.dev" } }])).toThrow("COOKIE_IMPORT_INVALID")
     expect(() => parse(Array.from({ length: 101 }, (_, i) => ({ ...cookie, name: `session-${i}` })))).toThrow("COOKIE_IMPORT_INVALID")
     expect(() => parseSiteCookies("x".repeat(MAX_COOKIE_BYTES + 1), siteById("g4f"))).toThrow("COOKIE_IMPORT_INVALID")
+    // Rejections are coded and never echo the pasted value.
+    let caught
+    try { parse([{ ...cookie, value: "SECRET-MARKER-9f3c", partitioned: true }]) }
+    catch (error) { caught = error }
+    expect(caught.message).toMatch(/^COOKIE_IMPORT_[A-Z_]+$/)
+    expect(caught.message).not.toContain("SECRET-MARKER-9f3c")
   })
 })
 

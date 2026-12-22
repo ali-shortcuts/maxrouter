@@ -3,7 +3,7 @@
 // management, and reload visibility on OpenCode 2.x / harness (DSH
 // shares the harness). Fixture runtimes only: no live website, no
 // sign-in, no cookie value leaves the fixture.
-import { test, expect } from "bun:test"
+import { test, expect, afterAll } from "bun:test"
 import { mkdtemp, rm, mkdir, writeFile, readFile } from "node:fs/promises"
 import { existsSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -73,10 +73,30 @@ const FIXTURE_HTML = `<!doctype html><html><body>
 const { chromium: fixtureChromium } = await import("playwright-core")
 const CHROMIUM_AVAILABLE = existsSync(fixtureChromium.executablePath())
 const fixtureTest = test.skipIf(!CHROMIUM_AVAILABLE)
+// One shared fixture browser for the whole file: isolation lives in
+// the per-runtime browser contexts below, so launching a fresh
+// Chromium per test only multiplied the slowest, most load-sensitive
+// step (a launch stall consumed an entire 30 s test budget under
+// parallel load). Contexts/routes/cookies stay per-test.
+let sharedBrowserPromise = null
+function sharedBrowser() {
+  sharedBrowserPromise ??= import("playwright-core")
+    .then(({ chromium }) => chromium.launch({ headless: true }))
+  return sharedBrowserPromise
+}
+afterAll(async () => {
+  if (sharedBrowserPromise)
+    await (await sharedBrowserPromise).close().catch(() => {})
+})
 async function fixtureRuntime(siteId = "gemma") {
-  const { chromium } = await import("playwright-core")
-  const browser = await chromium.launch({ headless: true })
+  const browser = await sharedBrowser()
   const runtime = new BrowserRuntime(siteId)
+  // Fixture events must not write to (or queue on the lock of) the
+  // owner's real diagnostics file: under parallel test lanes that
+  // shared lock stalled bound authorize/confirm past the test
+  // timeout. Bug-monitor recording itself is covered by its own
+  // suite; these tests assert account binding only.
+  runtime.bugMonitor = async () => {}
   const seen = { profiles: [], added: [], closed: 0, navigations: [] }
   runtime.context = async (profile) => {
     seen.profiles.push(profile)
@@ -95,13 +115,14 @@ async function fixtureRuntime(siteId = "gemma") {
     context.close = async () => { seen.closed++; return close() }
     return context
   }
-  const dispose = runtime.dispose.bind(runtime)
-  runtime.dispose = async () => { await dispose(); await browser.close().catch(() => {}) }
+  // Dispose closes this runtime's contexts only; the shared fixture
+  // browser is closed once in afterAll.
   return { runtime, seen }
 }
 async function confirmHelper(runtime, flow) {
-  const response = await fetch(flow.url, {
-    method: "POST", headers: { origin: new URL(flow.url).origin }
+  const helperUrl = [...runtime.helpers][0].url
+  const response = await fetch(helperUrl, {
+    method: "POST", headers: { origin: new URL(helperUrl).origin }
   })
   if (!response.ok) throw new Error(`helper confirm failed: ${response.status}`)
   return flow.callback()
@@ -129,7 +150,7 @@ fixtureTest("bound authorize browser method opens only the account profile and m
   } finally { await runtime.dispose() }
 })
 
-test("bound cookie import refuses a nonempty account profile (fresh only)", async () => {
+fixtureTest("bound cookie import replaces the session in a nonempty account profile", { timeout: 30_000 }, async () => {
   await tmpRoot(async (root) => {
     const previous = process.env.MAXROUTER_BROWSER_DIR
     process.env.MAXROUTER_BROWSER_DIR = root
@@ -137,11 +158,14 @@ test("bound cookie import refuses a nonempty account profile (fresh only)", asyn
       const { work, profile2 } = fixtureRegistry()
       await mkdir(join(root, "gemma", profile2), { recursive: true })
       await writeFile(join(root, "gemma", profile2, "session"), "x")
-      const runtime = new BrowserRuntime("gemma")
+      const { runtime, seen } = await fixtureRuntime()
       try {
-        await expect(runtime.authorize("cookie-paste", "session=fixture-only",
-          { accountId: work.id, profileId: profile2 }))
-          .rejects.toThrow(/BROWSER_ACCOUNT_PROFILE_NOT_FRESH/)
+        const flow = await runtime.authorize("cookie-paste", "session=fixture-only",
+          { accountId: work.id, profileId: profile2 })
+        const result = await flow.callback()
+        expect(result.type).toBe("success")
+        expect(result.access).toBe(profile2)
+        expect(seen.added).toHaveLength(1)
       } finally { await runtime.dispose() }
     } finally {
       if (previous === undefined) delete process.env.MAXROUTER_BROWSER_DIR
@@ -531,7 +555,11 @@ test("newly added account appears on harness reload and OpenCode2 setup reload",
     try {
       const ids = providers.map((p) => p.info?.id ?? p.id)
       expect(ids).toContain(`maxrouter-gemma--${work.account.accountId}`)
-      expect(providers).toHaveLength(9) // eight legacy + the new account
+      // Gemma slot 1 (enabled) legacy entry + the slot-2 account.
+      // The other seven sites have no slot 1 in this registry, so
+      // their legacy entries register nothing once a registry exists.
+      expect(ids).toContain("gemma")
+      expect(providers).toHaveLength(2)
     } finally { await cleanup() }
   })
 })

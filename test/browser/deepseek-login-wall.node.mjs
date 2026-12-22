@@ -12,19 +12,8 @@ import { chromium } from "playwright-core"
 import { detectDeepSeekLoginWall, observeAuthenticatedSession }
   from "../../src/browser/ui.mjs"
 import { siteById } from "../../src/browser/sites.mjs"
-
-const SIGN_IN_HTML = `<!doctype html><html><body>
-  <label>Phone number / email address <input type="text"></label>
-  <label>Password <input type="password"></label>
-  <button aria-label=""></button>
-  <button>Log in</button>
-  <button>Log in with Google</button>
-  <button>Login with Apple</button>
-  <a href="#">Forgot password?</a>
-  <a href="#">Sign up</a>
-  <p>By continuing you agree to our <a href="#">Terms of Use</a>
-     and <a href="#">Privacy Policy</a>.</p>
-</body></html>`
+import { DEEPSEEK_SIGN_IN_HTML as SIGN_IN_HTML }
+  from "../fixtures/deepseek-signed-in-fixture.mjs"
 
 let browser
 before(async () => {

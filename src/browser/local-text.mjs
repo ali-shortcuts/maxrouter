@@ -1,5 +1,6 @@
 // Bound local configuration reads before buffering/decoding. Not a transport.
 import { openSync, closeSync, fstatSync, lstatSync, readSync, constants } from "node:fs"
+import { rename as fsRename } from "node:fs/promises"
 import { dirname, isAbsolute } from "node:path"
 
 // Environment-named local directories (config/profile roots, and the
@@ -14,6 +15,32 @@ export function absoluteEnvPath(value, names) {
     || /[\u0000-\u001f\u007f]/.test(value))
     throw new Error(`INVALID_BROWSER_ENV_PATH: ${names} must be an absolute path; relative paths are refused and the value is not shown`)
   return value
+}
+
+
+/**
+ * Atomic replace rename with bounded Windows retry. On Windows,
+ * rename-over-existing fails EPERM/EBUSY/EACCES while the target or
+ * temp file is briefly held open (a concurrent reader, antivirus
+ * scan, search indexer); POSIX rename has no such transient. The
+ * retry keeps the same temp->target atomic replace — it never
+ * deletes the target first, so a crash mid-retry still leaves
+ * either the old or the new complete file. Non-Windows and
+ * non-transient errors fail immediately.
+ */
+export async function renameAtomic(from, to, {
+  platform = process.platform, renameImpl = fsRename,
+  sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms))
+} = {}) {
+  const delays = [10, 25, 50, 100, 200, 400]
+  for (let attempt = 0; ; attempt++) {
+    try { return await renameImpl(from, to) } catch (error) {
+      if (platform !== "win32" || attempt >= delays.length
+        || !["EPERM", "EBUSY", "EACCES"].includes(error?.code))
+        throw error
+      await sleepImpl(delays[attempt])
+    }
+  }
 }
 
 // Config-trust verification (reaudit H1). browser.json can name an

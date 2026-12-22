@@ -287,8 +287,10 @@ test("same-account subagents stay isolated: one agent's failure neither blocks n
   expect(await sibling).toBe("sibling-ok")
   expect(await otherAccount).toBe("personal-ok")
   const snapshot = gate.snapshot()
-  expect(snapshot.work.agents).toEqual({ "agent-a": 0, "agent-b": 0 })
-  expect(snapshot.personal.agents).toEqual({ "agent-a": 0 })
+  // Drained scopes are deleted, not retained at zero: retaining
+  // them made the per-account scope bound a lifetime cap.
+  expect(snapshot.work.agents).toEqual({})
+  expect(snapshot.personal.agents).toEqual({})
   await expect(gate.run({ accountSlot: "work" }, async () => 1))
     .rejects.toThrow(/INVALID_AGENT_SCOPE/)
   await expect(gate.run({ agentScope: "agent-a" }, async () => 1))

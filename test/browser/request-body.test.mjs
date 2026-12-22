@@ -12,7 +12,7 @@ test("local bridge body limit counts UTF-8 bytes, not JavaScript characters", as
   const multibyte = "\u0622".repeat(LIMIT / 2 + 1)
   expect(multibyte.length).toBeLessThan(LIMIT)
   await expect(readBridgeBody(null, multibyte)).rejects.toThrow("INVALID_MESSAGES")
-  await expect(readBridgeBody(null, new Uint8Array([123, 125]))).rejects.toThrow("INVALID_MESSAGES")
+  expect(await readBridgeBody(null, new Uint8Array([123, 125]))).toBe("{}")
 })
 
 test("Request stream decoding preserves UTF-8 characters split across chunks", async () => {
@@ -32,7 +32,7 @@ test("oversized Request stream is cancelled at the bound instead of reading the 
   const request = requestFor(new ReadableStream({ pull(controller) {
     pulls++
     // Finite safety ceiling even if the reader's overflow guard regresses.
-    if (pulls <= 16) controller.enqueue(new Uint8Array(128_000))
+    if (pulls <= 16) controller.enqueue(new Uint8Array(524_288))
     else controller.close()
   }, cancel() { cancelled = true } }))
   await expect(readBridgeBody(request)).rejects.toThrow("INVALID_MESSAGES")
@@ -59,7 +59,7 @@ test("oversized local SDK bodies return a safe 400 before chatTurn is called", a
   const hooks = await defineBrowserProvider("duckai")({})
   try {
     const loader = await hooks.auth.loader(async () => ({ type: "oauth", access: newProfileId(), refresh: "browser:duckai" }))
-    const body = JSON.stringify({ model: "current", messages: [{ role: "user", content: "\u0622".repeat(260_000) }] })
+    const body = JSON.stringify({ model: "current", messages: [{ role: "user", content: "\u0622".repeat(1_100_000) }] })
     const first = await loader.fetch(url, { method: "POST", body })
     expect(first.status).toBe(400)
     expect((await first.json()).error.code).toBe("INVALID_MESSAGES")

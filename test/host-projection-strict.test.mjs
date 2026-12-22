@@ -47,7 +47,7 @@ test("M1: legacy {tier,marker} evidence proves nothing, however fresh", () => {
   const models = modelsFrom(listOf(...forged), "duckai")
   expect(models).toHaveLength(forged.length)
   for (const model of models) {
-    expect(model.name).toEndWith("· untested")
+    expect(model.name).not.toContain("untested")
     expect(model.capabilities.tools).toBe(false)
   }
   // The forged evidence itself does not ride through to the host face.
@@ -72,20 +72,20 @@ test("M1: strict flags label and enable tools exactly at their level", () => {
   ]
   const byName = Object.fromEntries(
     modelsFrom(listOf(...entries), "duckai").map((m) => [m.name.split(" · ")[0], m]))
-  expect(byName["Model l5"].name).toBe("Model l5 · tool marker proven (L4)")
+  expect(byName["Model l5"].name).toBe("Model l5")
   expect(byName["Model l5"].capabilities.tools).toBe(true)
-  expect(byName["Model l4"].name).toBe("Model l4 · tool marker proven (L4)")
+  expect(byName["Model l4"].name).toBe("Model l4")
   expect(byName["Model l4"].capabilities.tools).toBe(true)
-  expect(byName["Model l3"].name).toBe("Model l3 · continuation proven (L3)")
+  expect(byName["Model l3"].name).toBe("Model l3")
   expect(byName["Model l3"].capabilities.tools).toBe(false)
-  expect(byName["Model l2"].name).toBe("Model l2 · answers proven (L2)")
+  expect(byName["Model l2"].name).toBe("Model l2")
   expect(byName["Model l2"].capabilities.tools).toBe(false)
-  expect(byName["Model l1"].name).toBe("Model l1 · untested")
+  expect(byName["Model l1"].name).toBe("Model l1")
   expect(byName["Model l1"].capabilities.tools).toBe(false)
-  expect(byName["Model failed"].name).toBe("Model failed · tool marker failed")
+  expect(byName["Model failed"].name).toBe("Model failed")
   expect(byName["Model failed"].capabilities.tools).toBe(false)
   // Raw tool_call alone is not evidence.
-  expect(byName["Model plain"].name).toBe("Model plain · untested")
+  expect(byName["Model plain"].name).toBe("Model plain")
   expect(byName["Model plain"].capabilities.tools).toBe(false)
 })
 
@@ -107,13 +107,13 @@ test("M1: expired, far-future, inconsistent or extra-key flags read untested", (
       modelTestFlags: flagsAt(4, { expiresAt: Date.now() - 1 }) })
   ]
   for (const model of modelsFrom(listOf(...bad), "duckai")) {
-    expect(model.name).toEndWith("· untested")
+    expect(model.name).not.toContain("untested")
     expect(model.capabilities.tools).toBe(false)
   }
   // Valid L4 evidence with tool_call withheld: label stands, tools do not.
   const [withheld] = modelsFrom(listOf(
     entryFor("withheld", { tool_call: false, tested: flagsAt(4) })), "duckai")
-  expect(withheld.name).toBe("Model withheld · tool marker proven (L4)")
+  expect(withheld.name).toBe("Model withheld")
   expect(withheld.capabilities.tools).toBe(false)
 })
 
@@ -146,7 +146,7 @@ test("M1: scoped ui2- id on an eight site requires a recomputing scope", () => {
     [scopeless]: { id: scopeless, name: "Double", tool_call: true, tested: { tier: 4 } }
   }, "some-host-double")
   expect(generic.id).toBe(scopeless)
-  expect(generic.name).toBe("Double · untested")
+  expect(generic.name).toBe("Double")
   expect(generic.capabilities.tools).toBe(false)
 })
 
@@ -158,7 +158,7 @@ test("M1: legacy id migrates only with scope; strict flags survive migration", (
       tool_call: true, tested: flagsAt(4) }
   }, "duckai")
   expect(migrated.id).toBe(modelIdFor(identity))
-  expect(migrated.name).toBe("Legacy X · tool marker proven (L4)")
+  expect(migrated.name).toBe("Legacy X")
   expect(migrated.capabilities.tools).toBe(true)
 })
 
@@ -173,7 +173,8 @@ test("L3: invented limit/status/enabled never reach the OpenCode face", () => {
   expect(model.limit).toEqual({ context: 0, output: 0 })
   expect(model.status).toBe("active")
   expect(model.enabled).toBe(true)
-  expect(model.capabilities).toEqual({ tools: true, input: ["text"], output: ["text"] })
+  expect(model.capabilities).toEqual({ tools: true, toolcall: true, input: ["text"], output: ["text"] })
+  expect(model.tool_call).toBe(true)
   const [record] = projectModelRecords(listOf(entry), "duckai")
   expect(record.limit).toBeUndefined()
   expect(record.status).toBeUndefined()
@@ -197,6 +198,35 @@ test("M1: projection is idempotent across both host faces", () => {
   expect(twice.identity).toEqual({ site: "duckai", mode: null, modality: null,
     provider: null, value: "again" })
   const [model] = modelsFrom(listOf(once), "duckai")
-  expect(model.name).toBe("Model again · tool marker proven (L4)")
+  expect(model.name).toBe("Model again")
   expect(model.capabilities.tools).toBe(true)
+})
+
+test("display names are the exact site label; hash stays in id only", () => {
+  const duck = [
+    entryFor("claude-haiku", { name: "Claude Haiku 5.5" }),
+    entryFor("gpt-luna", { name: "GPT-6 Luna" }),
+    entryFor("gemma-31b", { name: "Gemma 4 31B" }),
+    // Raw internal-hash rows (stale host picks) are never listed.
+    entryFor("raw", { name: `ui-${"a".repeat(32)}` }),
+    entryFor("raw2", { name: `ui2-${"b".repeat(32)}` }),
+    entryFor("noname", { name: "" }),
+    entryFor("trailing", { name: `Mistral Small 4 ui2-${"c".repeat(32)}` }),
+    // Any run of separators before the hash token strips the same
+    // (single-\s match + trim, no polynomial \s+ backtracking).
+    entryFor("trailing-spaces", { name: `Mistral Small 4${" ".repeat(2000)}ui2-${"d".repeat(32)}` }),
+    entryFor("trailing-tab", { name: `Mistral Small 4\tui3-${"e".repeat(32)}` })
+  ]
+  const records = projectModelRecords(listOf(...duck), "duckai")
+  expect(records.map((r) => r.name)).toEqual([
+    "Claude Haiku 5.5", "GPT-6 Luna", "Gemma 4 31B", "Mistral Small 4",
+    "Mistral Small 4", "Mistral Small 4"])
+  for (const record of records) {
+    expect(record.id).toMatch(/^ui2-[0-9a-f]{32}$/)
+    expect(record.name).not.toContain("ui2-")
+    expect(record.name).not.toContain("untested")
+    expect(record.tested).toEqual({ ...UNTESTED_FLAGS })
+  }
+  expect(modelsFrom(listOf(...duck), "duckai").map((m) => m.name))
+    .toEqual(records.map((r) => r.name))
 })
