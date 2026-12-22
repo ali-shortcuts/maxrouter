@@ -2,7 +2,7 @@
 
 ## Current status (2026-12-22, supersedes the dated sections below)
 
-Current version in preparation: **0.4** (latest release: **0.3**).
+Current version: **0.4** (latest release: **0.4**).
 Eight sites are registered. **This is an experimental build, not
 eight live-verified integrations:** every `liveChatVerified` flag
 remains false, and browser launch, a model menu, synthetic tests and

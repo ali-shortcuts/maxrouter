@@ -1,6 +1,6 @@
 # MaxRouter — eight-site browser bridge for Magpie / OpenCode
 
-**Current version: 0.4** (latest release: 0.3) · Browser-only · No API keys · No direct-HTTP fallback
+**Current version: 0.4** (latest release: 0.4) · Browser-only · No API keys · No direct-HTTP fallback
 
 MaxRouter connects Magpie / OpenCode to eight AI chat websites through a
 **visible local browser window**. Every model list, message and answer goes
@@ -61,17 +61,42 @@ For an optional local inspection of your own Arena account, run `npm run inspect
 
 ## Install (Magpie)
 
-Install from GitHub — the repository rename is done
-(`ali-shortcuts/maxrouter`, formerly `ali-shortcuts/opencode-multiverse-auth`):
+The repository rename is done (`ali-shortcuts/maxrouter`, formerly
+`ali-shortcuts/opencode-multiverse-auth`). The latest release is **0.4**;
+its GitHub release carries `maxrouter-0.4.tgz` and the SBOM.
+
+The GitHub install string is:
 
 ```text
 github:ali-shortcuts/maxrouter
 ```
 
-Equivalently, from a local checkout or extracted release tarball:
+That route has **not been verified in Magpie**, and Magpie does not
+document a stable on-disk plugin directory, so it gives you no path to
+the bundled `extension/` folder, setup script or CLI. For the
+already-open-Chrome/Edge setup below, use the release-tarball or
+git-clone route instead, which keeps those files at a known path.
 
-```sh
-magpie plugin add /absolute/path/to/package
+From a local git checkout on Windows (PowerShell) — a fresh clone has
+no `dist/` or `node_modules/`, so the dependency install/build step is
+required before Magpie can load it:
+
+```powershell
+git clone https://github.com/ali-shortcuts/maxrouter.git "$env:USERPROFILE\maxrouter"
+Set-Location "$env:USERPROFILE\maxrouter"
+npm ci --no-audit --no-fund
+magpie plugin add "$env:USERPROFILE\maxrouter"
+```
+
+`npm ci` installs the dependencies and builds `dist/` (via the
+`prepare` script). From an extracted release tarball, install its
+runtime dependencies first, then add the extracted `package` folder:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.4" | Out-Null
+tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.4.tgz" -C "$env:USERPROFILE\maxrouter-0.4"
+npm install --prefix "$env:USERPROFILE\maxrouter-0.4\package" --omit=dev --ignore-scripts --no-audit --no-fund
+magpie plugin add "$env:USERPROFILE\maxrouter-0.4\package"
 ```
 
 Then restart Magpie.
@@ -80,14 +105,17 @@ Then restart Magpie.
 as a tab there, your existing sign-in is used in place, no cookie paste):
 install the bundled extension and enable it per site by following the
 exact Windows steps in
-[docs/EXISTING-BROWSER.md](docs/EXISTING-BROWSER.md#install) — download
-the `maxrouter-0.4.tgz` release asset, extract it, **Load unpacked** its
-`package\extension` folder, run the setup script by full path,
-double-click the generated `.reg` file once, restart the browser once,
-set `"existingBrowser": true` per site in
+[docs/EXISTING-BROWSER.md](docs/EXISTING-BROWSER.md#install) — either
+download the `maxrouter-0.4.tgz` release asset and extract it, or use a
+git clone after `npm ci`; **Load unpacked** that copy's `extension`
+folder, run the setup script by full path, double-click the generated
+`.reg` file once, restart the browser once, set
+`"existingBrowser": true` per site in
 `%USERPROFILE%\.config\maxrouter\browser.json`, then restart Magpie
-only. Live model/chat through the extension is still fixture-proven
-only; the extension finding the same-browser tab is live-proven in Edge
+only. Keep that folder where it is: the unpacked extension ID is
+derived from its path, so moving it breaks the bridge until setup is
+re-run and the browser restarted. Live model/chat through the
+extension is still fixture-proven only; the extension finding the same-browser tab is live-proven in Edge
 (2026-12-21).
 
 Updates arrive through Magpie's **Update** button: every

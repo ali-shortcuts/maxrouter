@@ -1,6 +1,6 @@
 # Install MaxRouter (experimental build) in Magpie
 
-This is an experimental browser-only build, not eight accepted live integrations. Current version is **0.4** (latest published release 0.3 until v0.4 ships); the GitHub release carries the exact tarball (`maxrouter-0.4.tgz`) and SBOM, and npm publication is off unless explicitly enabled in the repository's release configuration — install from GitHub (`github:ali-shortcuts/maxrouter`) or the release tarball, not by registry name. For the optional already-open-Chrome/Edge mode, follow [EXISTING-BROWSER.md](EXISTING-BROWSER.md#install) after installing the plugin. Current evidence is in [READINESS.md](READINESS.md) and the [seven-site audit](SEVEN-SITE-COMPLETION-AUDIT.md).
+This is an experimental browser-only build, not eight accepted live integrations. Current version is **0.4** and the latest published release is also **0.4**; the GitHub release carries the exact tarball (`maxrouter-0.4.tgz`) and SBOM, and npm publication is off unless explicitly enabled in the repository's release configuration — do not install by registry name. The `github:ali-shortcuts/maxrouter` install string exists, but that route has **not been verified in Magpie** and Magpie documents no stable on-disk plugin directory, so it gives no path to the bundled `extension/` folder, setup script or CLI. The documented routes are therefore the release tarball and the git clone below, which keep those files at a known path. For the already-open-Chrome/Edge mode, follow [EXISTING-BROWSER.md](EXISTING-BROWSER.md#install) after installing the plugin. Current evidence is in [READINESS.md](READINESS.md) and the [seven-site audit](SEVEN-SITE-COMPLETION-AUDIT.md).
 
 ## Requirements and backup
 
@@ -11,7 +11,20 @@ This is an experimental browser-only build, not eight accepted live integrations
 
 ## Build a local tarball
 
-From the source checkout:
+MaxRouter is a Windows-only product, so the PowerShell form comes
+first. From the source checkout:
+
+```powershell
+Set-Location "$env:USERPROFILE\maxrouter"
+npm ci --no-audit --no-fund
+npm run build
+npm run typecheck
+npm run test:unit
+npm pack
+Move-Item -Force (Get-ChildItem maxrouter-*.tgz | Select-Object -First 1).FullName maxrouter-0.4.tgz
+```
+
+POSIX-shell equivalent, for a source checkout on a POSIX host:
 
 ```sh
 npm ci
@@ -44,7 +57,48 @@ Choose only the command matching that installation; do not remove all plugins, u
 
 ## Install this tarball, not the registry release
 
-The following POSIX-shell commands use a permanent dedicated directory. Run from the source checkout after packing, or replace `TARBALL` with the absolute downloaded archive path:
+On Windows (PowerShell), download `maxrouter-0.4.tgz` from the v0.4
+GitHub release into Downloads, then extract it into a permanent
+dedicated directory, install its runtime dependencies (an extracted
+tarball has no `node_modules/`), and register that folder with Magpie:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.4" | Out-Null
+tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.4.tgz" -C "$env:USERPROFILE\maxrouter-0.4"
+npm install --prefix "$env:USERPROFILE\maxrouter-0.4\package" --omit=dev --ignore-scripts --no-audit --no-fund
+magpie plugin add "$env:USERPROFILE\maxrouter-0.4\package"
+```
+
+Keep that folder where it is: the already-open-browser extension is
+loaded from `package\extension` inside it, its unpacked extension ID
+is derived from that path, and the native host points into the same
+folder. Moving or deleting it breaks that bridge until setup is
+re-run and the browser restarted (see
+[EXISTING-BROWSER.md](EXISTING-BROWSER.md#install)).
+
+## Install from a local git checkout
+
+A fresh clone has no `dist/` and no `node_modules/` (both are
+gitignored), so the dependency install/build step is required before
+Magpie can load the checkout. On Windows (PowerShell):
+
+```powershell
+git clone https://github.com/ali-shortcuts/maxrouter.git "$env:USERPROFILE\maxrouter"
+Set-Location "$env:USERPROFILE\maxrouter"
+npm ci --no-audit --no-fund
+magpie plugin add "$env:USERPROFILE\maxrouter"
+```
+
+`npm ci` installs the dependencies and builds `dist/` (via the
+`prepare` script). This clone route is also a first-class route for
+the already-open-Chrome/Edge setup: the extension folder is
+`%USERPROFILE%\maxrouter\extension` and the setup script is
+`%USERPROFILE%\maxrouter\scripts\setup-existing-browser.mjs`.
+
+The following POSIX-shell commands are the tarball equivalent on a
+POSIX host, using a permanent dedicated directory. Run from the source
+checkout after packing, or replace `TARBALL` with the absolute
+downloaded archive path:
 
 ```sh
 TARBALL="$PWD/maxrouter-0.4.tgz"
@@ -72,7 +126,16 @@ After replacement, choose the intended provider and connection method in the act
 
 ## Offline check and expected status
 
-Run the installed CLI without a registry lookup:
+Run the installed CLI without a registry lookup. On Windows, for the
+extracted-tarball route above:
+
+```powershell
+node "$env:USERPROFILE\maxrouter-0.4\package\bin\maxrouter.mjs" doctor --json
+```
+
+For a git-clone install, use
+`node "$env:USERPROFILE\maxrouter\bin\maxrouter.mjs" doctor --json`.
+POSIX-host tarball equivalent:
 
 ```sh
 node "$INSTALL_ROOT/node_modules/maxrouter/bin/maxrouter.mjs" doctor --json
