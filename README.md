@@ -113,8 +113,10 @@ folder, run the setup script by full path, double-click the generated
 `"existingBrowser": true` per site in
 `%USERPROFILE%\.config\maxrouter\browser.json`, then restart Magpie
 only. Keep that folder where it is: the unpacked extension ID is
-derived from its path, so moving it breaks the bridge until setup is
-re-run and the browser restarted. Live model/chat through the
+pinned by the manifest key (`ibpmmkagcnggbcpcfpabebjlmcnlfebj`), not
+derived from its path, but the native host points into that folder,
+so moving it breaks the bridge until setup is re-run and the browser
+restarted. Live model/chat through the
 extension is still fixture-proven only; the extension finding the same-browser tab is live-proven in Edge
 (2026-12-21).
 

@@ -11,8 +11,8 @@ import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
-  EXISTING_BROWSER_HOST, existingBrowserPaths, nativeHostManifest,
-  readExistingBrowserToken
+  EXISTING_BROWSER_EXTENSION_ID, EXISTING_BROWSER_HOST,
+  existingBrowserPaths, nativeHostManifest, readExistingBrowserToken
 } from "./existing-browser.mjs"
 import { absoluteEnvPath } from "./local-text.mjs"
 
@@ -97,16 +97,45 @@ export function parseExistingBrowserSetupArgs(args) {
       && ["chrome", "edge"].includes(args[i + 1])) browser = args[++i]
     else return null
   }
-  return extensionId ? { extensionId, browser } : null
+  return { extensionId, browser }
 }
 
 export async function setupExistingBrowser({
-  extensionId, browser = "chrome",
+  extensionId = EXISTING_BROWSER_EXTENSION_ID, browser = "chrome",
   env = process.env, home = env.HOME || env.USERPROFILE || homedir(),
   platform = process.platform, execPath = process.execPath,
   packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..")
 } = {}) {
   // Validate everything before the first write.
+  // The extension identity is pinned by the manifest key, so the ID
+  // Chrome/Edge shows for a correctly loaded unpacked extension is
+  // always EXISTING_BROWSER_EXTENSION_ID, wherever the folder lives.
+  // A different ID means an old copy (pre-key, path-derived) or the
+  // wrong folder was loaded: installing allowed_origins for it would
+  // leave a silently dead bridge, so refuse precisely instead.
+  // Omitted ID (null from the arg parser) means the pinned identity.
+  if (extensionId === null || extensionId === undefined)
+    extensionId = EXISTING_BROWSER_EXTENSION_ID
+  if (extensionId !== EXISTING_BROWSER_EXTENSION_ID) {
+    if (!/^[a-p]{32}$/.test(extensionId || ""))
+      throw new Error("EXISTING_BROWSER_EXTENSION_ID_INVALID: "
+        + `--extension-id must be the 32-letter ID Chrome/Edge shows `
+        + `for MaxRouter Existing Browser (expected `
+        + `${EXISTING_BROWSER_EXTENSION_ID}); reload the extension `
+        + `folder from this package and run setup again. `
+        + `Nothing was written`)
+    // Keep this detail within the CLI formatter's precise-detail
+    // bound (src/browser/cli-errors.mjs) so the CLI surfaces it
+    // verbatim instead of flattening it to a generic line.
+    throw new Error("EXISTING_BROWSER_EXTENSION_ID_MISMATCH: "
+      + `this is an old or wrong extension copy (loaded ID `
+      + `${extensionId}, pinned ${EXISTING_BROWSER_EXTENSION_ID}). `
+      + `Remove it in chrome://extensions (edge://extensions on `
+      + `Edge), Load unpacked this package's extension folder, `
+      + `confirm the ID shown is ${EXISTING_BROWSER_EXTENSION_ID}, `
+      + `then run setup again and restart the browser once. `
+      + `Nothing was written`)
+  }
   if (!["chrome", "edge"].includes(browser))
     throw new Error("EXISTING_BROWSER_HOST_PATH_INVALID: --browser must be chrome or edge")
   const paths = existingBrowserPaths({ home, platform, env })
@@ -172,7 +201,7 @@ export async function setupExistingBrowser({
     await writePrivate(installedManifest, manifestBody, 0o600)
   }
   return Object.freeze({
-    browser, manifestPath, installedManifest, registryFile,
+    browser, extensionId, manifestPath, installedManifest, registryFile,
     nextStep: platform === "win32"
       ? `Double-click ${registryFile} once, restart ${browser}, then run: maxrouter existing-browser ping`
       : `Restart ${browser}, then run: maxrouter existing-browser ping`

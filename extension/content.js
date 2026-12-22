@@ -1663,7 +1663,8 @@
     // login-required. The browser keeps its own signed-in session; no
     // cookie is read/copied.
     const loginRequired = Boolean(password || (loginControl && !composer));
-    sendResponse({ state: challenge ? "challenge" : loginRequired ? "login-required" : composer ? "ready" : document.readyState === "complete" ? "unknown" : "loading" });
+    sendResponse({ state: challenge ? "challenge" : loginRequired ? "login-required" : composer ? "ready" : document.readyState === "complete" ? "unknown" : "loading",
+      extensionVersion: chrome.runtime.getManifest?.().version ?? "unknown" });
     return false;
   });
 })();

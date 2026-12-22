@@ -44,7 +44,31 @@ and Chrome remote-debugging change
   stale socket left by a dead host is reclaimed. Close the first
   browser/profile (or its extension) before expecting a second one to
   take over the bridge.
-- CLI: `maxrouter existing-browser setup --extension-id <id>
+- The extension identity is pinned by a `key` in
+  `extension/manifest.json`: Chrome/Edge derive the unpacked
+  extension ID from that key, not the folder path, so moving or
+  re-extracting the folder keeps ID `ibpmmkagcnggbcpcfpabebjlmcnlfebj`
+  and the native-host allowlist stays valid. Setup verifies a
+  supplied `--extension-id` against the pinned ID and refuses a
+  mismatch precisely (old/wrong copy) instead of installing a dead
+  bridge; the flag may be omitted. `ping` reports
+  `extensionId`/`extensionVersion`/`hostVersion` plus this client's
+  version, an `identityMismatch` verdict and a `versionSkew` flag,
+  so a stale second package copy is a named state, not a generic
+  failure. Identity is part of skew: a connected extension whose
+  reported ID is not the pinned ID (or an old copy reporting none)
+  fails ping closed with
+  `EXISTING_BROWSER_EXTENSION_ID_MISMATCH` and the exact next step,
+  even if its versions match. `open`/`state` replies carry
+  `contentExtensionVersion` (the version of the content script
+  actually running in that tab) plus `contentVersionSkew`, so a
+  stale content script left in an already-open tab after an
+  extension reload is visible; reload the tab to update it. The
+  pinned public key is identity stability, not authentication —
+  anyone can copy a public key — so the setup token/HMAC remains
+  the command authentication boundary; rotating identity means a
+  new key, a new ID, and re-running setup plus one browser restart.
+- CLI: `maxrouter existing-browser setup [--extension-id <id>]
   [--browser chrome|edge]`, `ping`, `open <site-id>`, and
   `state <site-id>`.
 
@@ -92,10 +116,12 @@ directory, so do not hunt for its internal copy: it gives no path to
 `extension/`, the setup script or the CLI. Use one of the two routes
 below instead; both keep those files at a known path, and the native
 host will point into that folder, so keep it permanently. The unpacked
-extension ID is derived from the folder path (the manifest carries no
-`key`), so moving or deleting the folder changes the ID and silently
-breaks the bridge until you re-run setup and the `.reg` step below and
-restart the browser once.
+extension ID is pinned by the manifest `key`
+(`ibpmmkagcnggbcpcfpabebjlmcnlfebj`), not derived from the folder
+path, so moving or re-extracting the folder keeps the same ID; the
+native host still points into that folder, though, so moving or
+deleting it breaks the bridge until you re-run setup and the `.reg`
+step below and restart the browser once.
 
 **Route A — release tarball (latest release: 0.4).**
 
@@ -142,12 +168,16 @@ substitute these clone paths for the tarball paths.
 
 2. In the Chrome/Edge you already keep open, open `chrome://extensions`
    (Edge: `edge://extensions`), turn on **Developer mode**, choose
-   **Load unpacked**, and select that `extension` folder. Copy the
-   **ID** shown on the "MaxRouter Existing Browser" card.
+   **Load unpacked**, and select that `extension` folder. The
+   **ID** on the "MaxRouter Existing Browser" card must read
+   `ibpmmkagcnggbcpcfpabebjlmcnlfebj` (pinned by the manifest key,
+   independent of the folder path); any other ID is an old copy —
+   remove it and load this package's folder instead.
 3. Run setup with the full path (`maxrouter` need not be on `PATH`).
    The `--browser` value must match the browser that holds the
    extension and that you restart in step 5 — Chrome first here; use
-   `--browser edge` only for Edge:
+   `--browser edge` only for Edge. `--extension-id` may be omitted
+   (the pinned ID is assumed); if you pass it, it must be that ID:
 
    ```powershell
    node "$env:USERPROFILE\maxrouter-0.4\package\scripts\setup-existing-browser.mjs" --extension-id <paste-the-ID> --browser chrome
@@ -198,7 +228,7 @@ then from the package root first install the CLI's dependencies (an
 extracted tarball has no `node_modules`, so `existing-browser ping`
 would crash with `ERR_MODULE_NOT_FOUND`):
 `npm install --omit=dev --ignore-scripts --no-audit --no-fund`, then run
-`node scripts/setup-existing-browser.mjs --extension-id <id>
+`node scripts/setup-existing-browser.mjs [--extension-id <id>]
 --browser chrome|edge`; setup installs the
 native-host manifest in the browser's per-user directory (no `.reg`
 step). Invalid input is refused before anything is written; the token
