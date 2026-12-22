@@ -330,3 +330,51 @@ test("host refusal state: closed metadata only, guidance fires, forged dropped",
   expect(sanitizedRefusalState(
     guestQuotaGateError("pre-submit", { kind: "guest" }))).toBeNull()
 })
+
+test("profile race: background durable refresh from another store never blocks this profile switch", async () => {
+  // Regression: refreshDurableActivity coalesced any in-flight
+  // refresh regardless of store, so a background refresh (kicked by
+  // oneBrowserWindows) against a previous runtime's checkpoint
+  // root answered the next profile's gate decision with that
+  // store's uncertain work — ONE_BROWSER_SWITCH_BLOCKED for a
+  // profile whose own store was empty (node24 CI flake). The gate
+  // must chain a fresh refresh against the acquiring runtime's
+  // store; same-store uncertain work must still block.
+  const fakeContext = () => {
+    const state = { closed: false }
+    return { state, pages: () => [],
+      newPage: async () => { throw new Error("no page") },
+      close: async () => { state.closed = true } }
+  }
+  const scenario = async (sameStore) => {
+    const rootA = await mkdtemp(join(tmpdir(), "maxrouter-duck418-race-a-"))
+    const rootB = await mkdtemp(join(tmpdir(), "maxrouter-duck418-race-b-"))
+    const storeA = new CheckpointStore({ root: rootA })
+    const storeB = sameStore ? storeA : new CheckpointStore({ root: rootB })
+    const profile1 = randomUUID(), profile2 = randomUUID()
+    await storeA.create({ siteId: "duckai", profileId: profile1,
+      modelId: "model-x", phase: "dispatched-uncertain", messageKeys: [] })
+    const r1 = new BrowserRuntime("duckai", {})
+    r1.checkpointStore = storeA
+    const ctx1 = fakeContext()
+    r1.contexts.set(profile1, ctx1)
+    const r2 = new BrowserRuntime("duckai", {})
+    r2.checkpointStore = storeB
+    const ctx2 = fakeContext()
+    r2.contexts.set(profile2, ctx2)
+    try {
+      r1.oneBrowserWindows() // kicks the background refresh vs storeA
+      const outcome = await r2.context(profile2).then(
+        (got) => ({ got, ctx2 }), (error) => ({ error, ctx2 }))
+      return { ...outcome, ctx1Closed: ctx1.state.closed }
+    } finally { await r2.dispose(); await r1.dispose() }
+  }
+  const other = await scenario(false)
+  expect(other.error).toBeUndefined()
+  expect(other.got).toBe(other.ctx2)
+  expect(other.ctx1Closed).toBe(true)
+  const same = await scenario(true)
+  expect(same.got).toBeUndefined()
+  expect(same.error?.message).toContain("ONE_BROWSER_SWITCH_BLOCKED")
+  expect(same.ctx1Closed).toBe(false)
+})
