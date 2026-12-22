@@ -15,6 +15,7 @@ import {
   existingBrowserPaths, nativeHostManifest, readExistingBrowserToken
 } from "./existing-browser.mjs"
 import { absoluteEnvPath } from "./local-text.mjs"
+import { existingBrowserSetupGuidance } from "./existing-browser-guidance.mjs"
 
 const unsafeTarget = async (path) => {
   try {
@@ -89,15 +90,28 @@ const shellQuote = (value) => `'${value.replaceAll("'", "'\\''")}'`
 
 export function parseExistingBrowserSetupArgs(args) {
   if (!Array.isArray(args)) return null
-  let extensionId = null, browser = "chrome"
+  // Accept the --flag=value form owners paste from docs, trim a
+  // pasted extension ID, and refuse duplicates: a repeated --browser
+  // used to silently take the last value, so setup could register
+  // Edge while the extension sat in Chrome (dead bridge, no error).
+  let extensionId = null, browser = null
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--extension-id" && extensionId === null
-      && typeof args[i + 1] === "string") extensionId = args[++i]
-    else if (args[i] === "--browser"
-      && ["chrome", "edge"].includes(args[i + 1])) browser = args[++i]
+    const arg = args[i]
+    const eq = typeof arg === "string" && arg.startsWith("--")
+      ? arg.indexOf("=") : -1
+    const flag = eq > 0 ? arg.slice(0, eq) : arg
+    const inline = eq > 0 ? arg.slice(eq + 1) : null
+    const value = inline ?? (typeof args[i + 1] === "string" ? args[++i] : null)
+    if (flag === "--extension-id" && extensionId === null && value !== null)
+      extensionId = value.trim()
+    else if (flag === "--browser" && browser === null
+      && ["chrome", "edge"].includes(value)) browser = value
     else return null
   }
-  return { extensionId, browser }
+  // --extension-id is optional: omitted (null) means the pinned
+  // extension identity; an explicitly empty ID is refused.
+  if (extensionId === "") return null
+  return { extensionId, browser: browser ?? "chrome" }
 }
 
 export async function setupExistingBrowser({
@@ -200,10 +214,18 @@ export async function setupExistingBrowser({
     await verifiedDirectory(installedDir)
     await writePrivate(installedManifest, manifestBody, 0o600)
   }
+  // Full-path ping command: the tarball/clone route does not put
+  // `maxrouter` on PATH, so the bare command in the old nextStep
+  // failed for exactly the owners following the documented route.
+  // PowerShell needs the call operator before a quoted path.
+  const cliPath = join(packageRoot, "bin", "maxrouter.mjs")
+  const pingCommand = platform === "win32"
+    ? `& "${execPath}" "${cliPath}" existing-browser ping`
+    : `"${execPath}" "${cliPath}" existing-browser ping`
   return Object.freeze({
     browser, extensionId, manifestPath, installedManifest, registryFile,
-    nextStep: platform === "win32"
-      ? `Double-click ${registryFile} once, restart ${browser}, then run: maxrouter existing-browser ping`
-      : `Restart ${browser}, then run: maxrouter existing-browser ping`
+    pingCommand,
+    nextStep: existingBrowserSetupGuidance(
+      { browser, platform, registryFile, pingCommand })
   })
 }
