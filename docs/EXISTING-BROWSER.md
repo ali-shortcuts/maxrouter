@@ -84,13 +84,20 @@ conversation at a time (close it before starting another).
 
 ## Install
 
-### Windows: exact steps after `magpie plugin add github:ali-shortcuts/maxrouter`
+### Windows: exact steps (release tarball or git clone)
 
-Magpie does not document a stable on-disk plugin directory, so do not hunt
-for its internal copy. Use the version-matched release tarball instead; it
-contains the same `extension/`, setup script and CLI, and the native host
-will point into this folder, so keep it permanently (if you move or delete
-it, re-run setup and the `.reg` step below).
+The `github:ali-shortcuts/maxrouter` Magpie route has not been verified
+in Magpie, and Magpie does not document a stable on-disk plugin
+directory, so do not hunt for its internal copy: it gives no path to
+`extension/`, the setup script or the CLI. Use one of the two routes
+below instead; both keep those files at a known path, and the native
+host will point into that folder, so keep it permanently. The unpacked
+extension ID is derived from the folder path (the manifest carries no
+`key`), so moving or deleting the folder changes the ID and silently
+breaks the bridge until you re-run setup and the `.reg` step below and
+restart the browser once.
+
+**Route A — release tarball (latest release: 0.4).**
 
 1. Download `maxrouter-0.4.tgz` from the v0.4 GitHub release, then in
    PowerShell extract it (Windows 10/11 ships `tar.exe`):
@@ -108,16 +115,42 @@ it, re-run setup and the `.reg` step below).
    dependency-free; only the CLI needs the installed dependencies.)
 
    The extension folder is now exactly
-   `%USERPROFILE%\maxrouter-0.4\package\extension`.
+   `%USERPROFILE%\maxrouter-0.4\package\extension`, the setup script is
+   `%USERPROFILE%\maxrouter-0.4\package\scripts\setup-existing-browser.mjs`
+   and the CLI is `%USERPROFILE%\maxrouter-0.4\package\bin\maxrouter.mjs`.
+
+**Route B — git clone.** Nothing in this setup needs the tarball; the
+setup script and native host are dependency-free and resolve their
+package root relative to themselves. A fresh clone has no `dist/` or
+`node_modules/`, so install dependencies first (that also builds
+`dist/` via `prepare`, which Magpie needs to load the checkout):
+
+```powershell
+git clone https://github.com/ali-shortcuts/maxrouter.git "$env:USERPROFILE\maxrouter"
+Set-Location "$env:USERPROFILE\maxrouter"
+npm ci --no-audit --no-fund
+magpie plugin add "$env:USERPROFILE\maxrouter"
+```
+
+The extension folder is then exactly `%USERPROFILE%\maxrouter\extension`,
+the setup script is
+`%USERPROFILE%\maxrouter\scripts\setup-existing-browser.mjs` and the CLI
+is `%USERPROFILE%\maxrouter\bin\maxrouter.mjs`. In steps 2-8 below,
+substitute these clone paths for the tarball paths.
+
+**One-time setup (both routes).**
+
 2. In the Chrome/Edge you already keep open, open `chrome://extensions`
    (Edge: `edge://extensions`), turn on **Developer mode**, choose
    **Load unpacked**, and select that `extension` folder. Copy the
    **ID** shown on the "MaxRouter Existing Browser" card.
-3. Run setup with the full path (`maxrouter` need not be on `PATH`; use
-   `--browser chrome` for Chrome):
+3. Run setup with the full path (`maxrouter` need not be on `PATH`).
+   The `--browser` value must match the browser that holds the
+   extension and that you restart in step 5 — Chrome first here; use
+   `--browser edge` only for Edge:
 
    ```powershell
-   node "$env:USERPROFILE\maxrouter-0.4\package\scripts\setup-existing-browser.mjs" --extension-id <paste-the-ID> --browser edge
+   node "$env:USERPROFILE\maxrouter-0.4\package\scripts\setup-existing-browser.mjs" --extension-id <paste-the-ID> --browser chrome
    ```
 
 4. Double-click `%USERPROFILE%\.config\maxrouter\maxrouter-existing-browser.reg`
@@ -155,7 +188,10 @@ it, re-run setup and the `.reg` step below).
 
 8. Restart **Magpie only** (not the browser), then Connect website for
    that site. Sign in manually in the tab if asked; no cookie paste is
-   used in this mode.
+   used in this mode. Per-account entries fail closed in this mode
+   (one signed-in identity per site in the already-open browser);
+   remove `existingBrowser` for a site to use its isolated account
+   profiles again.
 
 On macOS/Linux, load this package's `extension/` folder the same way,
 then from the package root first install the CLI's dependencies (an
