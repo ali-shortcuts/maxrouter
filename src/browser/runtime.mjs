@@ -289,7 +289,7 @@ function sharedState(siteId) {
       contexts: new Map(), starting: new Map(), queues: new Map(), queueDepths: new Map(),
       cataloguePages: new Map(), catalogues: new Map(), pools: new Map(),
       discoveryInFlight: new Map(), lastDiscoveryErrorByProfile: new Map(),
-      connectedPages: new Map(), closedContexts: new Set(), probeLanes: new Map(), challengeGates: new Map(), reconcileChains: new Map(), stallTrackers: new Map(), draftResumePages: new WeakMap(), pendingSignInProfiles: new Set(), gateClosing: new Map(), closingPromises: new Map(), workLeases: new Map(), lastDiscoveryError: null, refs: 0, reaper: null, checkpointStore: null, durableActivity: null, durableRefresh: null
+      connectedPages: new Map(), closedContexts: new Set(), probeLanes: new Map(), challengeGates: new Map(), reconcileChains: new Map(), stallTrackers: new Map(), draftResumePages: new WeakMap(), pendingSignInProfiles: new Set(), gateClosing: new Map(), closingPromises: new Map(), workLeases: new Map(), lastDiscoveryError: null, refs: 0, reaper: null, checkpointStore: null, durableActivity: null, durableRefresh: null, durableRefreshStore: null
     })
   }
   return sharedBySite.get(siteId)
@@ -395,11 +395,26 @@ function durableFlagsFor(entry) {
 }
 function refreshDurableActivity(siteId, shared, storeOverride = null) {
   if (storeOverride) shared.checkpointStore = storeOverride
-  if (shared.durableRefresh) return shared.durableRefresh
+  const requestedStore = storeOverride ?? shared.checkpointStore
+  if (shared.durableRefresh) {
+    // Coalesce only refreshes against the same store. A refresh
+    // already in flight against a different store (a background
+    // oneBrowserWindows/reaper refresh from another runtime whose
+    // checkpoint root differs — fixture seams, or a disposed
+    // runtime's store) must not answer this caller's gate decision:
+    // its durable-activity snapshot describes the other store's
+    // checkpoints and could block (or unblock) a profile switch
+    // with another profile's uncertain work. Chain a fresh refresh
+    // against the requested store instead.
+    if (shared.durableRefreshStore === requestedStore)
+      return shared.durableRefresh
+    return shared.durableRefresh.catch(() => {})
+      .then(() => refreshDurableActivity(siteId, shared, requestedStore))
+  }
   const run = (async () => {
     let entries
     try {
-      const store = shared.checkpointStore ?? new CheckpointStore()
+      const store = requestedStore ?? new CheckpointStore()
       entries = await store.list(siteId)
     } catch {
       shared.durableActivity = { at: Date.now(), siteBusy: true,
@@ -423,9 +438,13 @@ function refreshDurableActivity(siteId, shared, storeOverride = null) {
     }
     shared.durableActivity = { at: Date.now(), siteBusy, byProfileHash }
   })().finally(() => {
-    if (shared.durableRefresh === run) shared.durableRefresh = null
+    if (shared.durableRefresh === run) {
+      shared.durableRefresh = null
+      shared.durableRefreshStore = null
+    }
   })
   shared.durableRefresh = run
+  shared.durableRefreshStore = requestedStore
   return run
 }
 async function refreshDurableActivityForOpenSites(ownSiteId, ownStore) {
@@ -2397,7 +2416,7 @@ export class BrowserRuntime {
       let reuse = null
       await gateSerial(async () => {
         await refreshDurableActivityForOpenSites(this.site.id,
-          this.checkpointStore)
+          this.store())
         const exceptSignIn = signIn ? { site: this.site.id, profile } : null
         let snapshot = siteWindowSnapshot(exceptSignIn)
         const sameSite = snapshot.find((window) => window.site === this.site.id)
@@ -4282,7 +4301,7 @@ export class BrowserRuntime {
   // verdict. Returns whether a window was closed.
   async reapIdleSiteWindow(now = Date.now()) {
     return reapIdleSiteWindowFor(this.site.id, this.shared, now,
-      this.options.conversationIdleMs, this.checkpointStore)
+      this.options.conversationIdleMs, this.store())
   }
   // Sanitised one-browser window snapshot: site, open-profile count,
   // live blockers and last use only — never a profile ID or path.
@@ -4295,7 +4314,7 @@ export class BrowserRuntime {
         && (!shared.durableActivity
           || Date.now() - shared.durableActivity.at > 5_000))
         void refreshDurableActivity(siteId, shared,
-          siteId === this.site.id ? this.checkpointStore : null)
+          siteId === this.site.id ? this.store() : null)
     return siteWindowSnapshot()
       .sort((a, b) => a.site.localeCompare(b.site))
       .map((window) => ({
@@ -7559,6 +7578,8 @@ export class BrowserRuntime {
     for (const key of [...windowGate.lastUsed.keys()])
       if (key.startsWith(`${this.site.id}\0`)) windowGate.lastUsed.delete(key)
     this.shared.lastDiscoveryError = null
+    this.shared.checkpointStore = null
+    this.shared.durableActivity = null
     await this.flushBugRecords()
   }
 }
