@@ -12,6 +12,7 @@ import { testedFlagsOf } from "./browser/provider.mjs"
 import { bugMonitorSummary, siteBugMonitorSummary } from "./browser/bug-monitor.mjs"
 import { EXISTING_BROWSER_CHAT_SITES, sendExistingBrowserCommand } from "./browser/existing-browser.mjs"
 import { existingBrowserDoctorGuidance } from "./browser/existing-browser-guidance.mjs"
+
 // Security warnings are checks with ok:true and warning:true: they
 // never fail the report by themselves, but they are always shown.
 // Pure and exported so the Windows branch is fixture-testable.

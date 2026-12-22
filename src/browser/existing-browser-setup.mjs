@@ -102,12 +102,15 @@ export function parseExistingBrowserSetupArgs(args) {
     const flag = eq > 0 ? arg.slice(0, eq) : arg
     const inline = eq > 0 ? arg.slice(eq + 1) : null
     const value = inline ?? (typeof args[i + 1] === "string" ? args[++i] : null)
-    if (flag === "--extension-id" && extensionId === null && value !== null && value.trim() !== "")
+    if (flag === "--extension-id" && extensionId === null && value !== null)
       extensionId = value.trim()
     else if (flag === "--browser" && browser === null
       && ["chrome", "edge"].includes(value)) browser = value
     else return null
   }
+  // --extension-id is optional: omitted (null) means the pinned
+  // extension identity; an explicitly empty ID is refused.
+  if (extensionId === "") return null
   return { extensionId, browser: browser ?? "chrome" }
 }
 
@@ -223,5 +226,6 @@ export async function setupExistingBrowser({
     browser, extensionId, manifestPath, installedManifest, registryFile,
     pingCommand,
     nextStep: existingBrowserSetupGuidance(
-      { browser, platform, registryFile, pingCommand })  })
+      { browser, platform, registryFile, pingCommand })
+  })
 }

@@ -119,8 +119,12 @@ test("setup args: = form, trimmed id, duplicates refused", () => {
   expect(parseExistingBrowserSetupArgs(
     ["--extension-id", "abcdefghijklmnopabcdefghijklmnop",
      "--extension-id", "abcdefghijklmnopabcdefghijklmnop"])).toBeNull()
+  // --extension-id is optional since the identity is pinned:
+  // omitted parses as null (pinned), never a usage refusal.
   expect(parseExistingBrowserSetupArgs(["--browser=edge"]))
     .toEqual({ extensionId: null, browser: "edge" })
+  expect(parseExistingBrowserSetupArgs([]))
+    .toEqual({ extensionId: null, browser: "chrome" })
   expect(parseExistingBrowserSetupArgs(
     ["--extension-id=", "--browser", "chrome"])).toBeNull()
   expect(parseExistingBrowserSetupArgs(
