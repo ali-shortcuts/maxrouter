@@ -3,12 +3,15 @@
 // npx playwright-core install chromium. No Google account is used here.
 import { before, after, test as nodeTest } from "node:test"
 // CI shards this long file by registration order across runners
-// (MAXROUTER_UI_SHARD=i/8); unset runs every test locally.
-const uiShard = /^([1-8])\/8$/.exec(process.env.MAXROUTER_UI_SHARD || "")
+// (MAXROUTER_UI_SHARD=i/N); unset runs every test locally.
+const uiShardMatch = /^(\d+)\/(\d+)$/.exec(process.env.MAXROUTER_UI_SHARD || "")
+const uiShard = uiShardMatch && Number(uiShardMatch[1]) >= 1
+  && Number(uiShardMatch[1]) <= Number(uiShardMatch[2])
+  ? uiShardMatch : null
 let uiTestIndex = 0
 const test = (name, ...args) => {
   const index = uiTestIndex++
-  if (uiShard && index % 8 !== Number(uiShard[1]) - 1) return
+  if (uiShard && index % Number(uiShard[2]) !== Number(uiShard[1]) - 1) return
   return nodeTest(name, ...args)
 }
 import assert from "node:assert/strict"
