@@ -1,8 +1,8 @@
 # راهنمای سریع فارسی MaxRouter
 
-این راهنما برای نسخهٔ **0.5** نوشته شده است: حالت عادی و پیش‌فرض، تب
+این راهنما برای نسخهٔ **0.6** نوشته شده است: حالت عادی و پیش‌فرض، تب
 سایت در همان Chrome/Edge بازِ خودت است و پنجرهٔ مرورگر دومی باز نمی‌شود.
-آخرین نسخهٔ منتشرشده **0.5** است و فایل `maxrouter-0.5.tgz` همین
+آخرین نسخهٔ منتشرشده **0.6** است و فایل `maxrouter-0.6.tgz` همین
 رفتار پیش‌فرضِ تب در مرورگر باز را دارد؛ برای هر سایت تنظیم جداگانه‌ای
 لازم نیست.
 
@@ -37,16 +37,16 @@ DeepSeek Chat.
 تا بعداً پوشهٔ `extension` و اسکریپت راه‌اندازی پیدا شوند. **آن پوشه را
 جابه‌جا یا حذف نکن**؛ دلیلش را در قدم ۲ می‌گویم.
 
-### راه الف ـ فایل نسخهٔ منتشرشده (0.5)
+### راه الف ـ فایل نسخهٔ منتشرشده (0.6)
 
-فایل `maxrouter-0.5.tgz` را از بخش Releases گیت‌هاب دانلود کن تا در پوشهٔ
+فایل `maxrouter-0.6.tgz` را از بخش Releases گیت‌هاب دانلود کن تا در پوشهٔ
 Downloads باشد، بعد در PowerShell این‌ها را اجرا کن:
 
 ```powershell
-New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.5" | Out-Null
-tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.5.tgz" -C "$env:USERPROFILE\maxrouter-0.5"
-npm install --prefix "$env:USERPROFILE\maxrouter-0.5\package" --omit=dev --ignore-scripts --no-audit --no-fund
-magpie plugin add "$env:USERPROFILE\maxrouter-0.5\package"
+New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.6" | Out-Null
+tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.6.tgz" -C "$env:USERPROFILE\maxrouter-0.6"
+npm install --prefix "$env:USERPROFILE\maxrouter-0.6\package" --omit=dev --ignore-scripts --no-audit --no-fund
+magpie plugin add "$env:USERPROFILE\maxrouter-0.6\package"
 ```
 
 بعد Magpie را ببند و دوباره باز کن.
@@ -76,7 +76,7 @@ magpie plugin add "$env:USERPROFILE\maxrouter"
 
 ## قدم ۲ ـ استفاده از همان Chrome/Edge که از قبل باز است (یک بار)
 
-در 0.5 حالت عادی و پیش‌فرض همین است: سایت به‌صورت یک **تب (tab) در
+در 0.6 حالت عادی و پیش‌فرض همین است: سایت به‌صورت یک **تب (tab) در
 همان Chrome/Edge بازِ خودت** باز می‌شود، از ورود قبلی‌ات در همان مرورگر
 استفاده می‌شود، پنجرهٔ مرورگر دوم و تب **Confirm** وجود ندارد و بعد از
 ورود خودت، مدل‌ها خودکار در Magpie فهرست می‌شوند. این راه‌اندازی را فقط
@@ -88,7 +88,7 @@ magpie plugin add "$env:USERPROFILE\maxrouter"
 را باز کن (در Edge: ‏`edge://extensions`). گزینهٔ **Developer mode** را
 روشن کن، روی **Load unpacked** بزن و پوشهٔ `extension` را انتخاب کن:
 
-- راه الف: `%USERPROFILE%\maxrouter-0.5\package\extension`
+- راه الف: `%USERPROFILE%\maxrouter-0.6\package\extension`
 - راه ب: `%USERPROFILE%\maxrouter\extension`
 
 روی کارتی که اسمش **MaxRouter Existing Browser** است، مقدار **ID** باید
@@ -108,7 +108,7 @@ node "$env:USERPROFILE\maxrouter\scripts\setup-existing-browser.mjs" --browser c
 ```
 
 در راه الف، مسیر اسکریپت این است:
-`%USERPROFILE%\maxrouter-0.5\package\scripts\setup-existing-browser.mjs`
+`%USERPROFILE%\maxrouter-0.6\package\scripts\setup-existing-browser.mjs`
 
 ۳. روی فایل
 `%USERPROFILE%\.config\maxrouter\maxrouter-existing-browser.reg`
@@ -121,7 +121,7 @@ Chrome/Edge این ثبت تازه را فقط هنگام شروع مرورگر 
 مگر این‌که پوشه یا ID افزونه عوض شده باشد.
 
 ۵. برای اطمینان، در PowerShell این‌ها را اجرا کن (راه الف: مسیر
-`%USERPROFILE%\maxrouter-0.5\package\bin\maxrouter.mjs`):
+`%USERPROFILE%\maxrouter-0.6\package\bin\maxrouter.mjs`):
 
 ```powershell
 node "$env:USERPROFILE\maxrouter\bin\maxrouter.mjs" existing-browser ping
@@ -212,7 +212,7 @@ Duck.ai و Gemma مهمان‌اند و حساب نمی‌خواهند. برای
 دربارهٔ ثبت‌نام). MaxRouter در این حالت حدس نمی‌زند و دکمهٔ اشتباه را
 نمی‌زند؛ با کد دقیق می‌ایستد، مثلاً `BROWSER_MAPPING_REQUIRED`.
 
-وضعیت فعلی در نسخهٔ 0.5:
+وضعیت فعلی در نسخهٔ 0.6:
 
 | سایت | وضعیت |
 | --- | --- |
@@ -222,7 +222,7 @@ Duck.ai و Gemma مهمان‌اند و حساب نمی‌خواهند. برای
 | DeepSeek Chat | بدون مهمان؛ بعد از ورود خودت، ۴ حالت از ترکیب دکمه‌های DeepThink/Search |
 | G4F Chat، AskAI.free، T3 Chat، Infinall | بسته، ۰ مدل، هیچ ارسالی نیست تا قدم انسانی/نقشهٔ بررسی‌شده کامل شود |
 
-پس «۰ مدل» برای چهار سایت آخر در نسخهٔ 0.5 انتظار می‌رود و با دوباره
+پس «۰ مدل» برای چهار سایت آخر در نسخهٔ 0.6 انتظار می‌رود و با دوباره
 وارد شدن یا دوباره چسباندن کوکی درست نمی‌شود. برای سایتی که نقشه‌اش
 کامل نیست، چسباندن کوکی فقط قدم اولِ دیدن صفحهٔ واردشده است و چت را
 روشن نمی‌کند.
@@ -238,7 +238,7 @@ Duck.ai و Gemma مهمان‌اند و حساب نمی‌خواهند. برای
 اگر رمز، کوکی، ایمیل یا متن خصوصی در عکس هست، رویش را بپوشان یا عکس را
 نفرست و متن خطا را بنویس.
 
-۲. **نسخهٔ دقیق**: مثلاً `0.5`. اگر از راه clone نصب کرده‌ای و شمارهٔ
+۲. **نسخهٔ دقیق**: مثلاً `0.6`. اگر از راه clone نصب کرده‌ای و شمارهٔ
 کامیت (commit) را می‌دانی، آن را هم بنویس.
 
 ۳. **کدام سایت و کدام قدم**: اسم سایت، چه کار کردی، چه انتظاری داشتی و
@@ -264,7 +264,7 @@ Duck.ai و Gemma مهمان‌اند و حساب نمی‌خواهند. برای
 ## به‌روزرسانی و برگشت به نسخهٔ قبلی
 
 **به‌روزرسانی:** از دکمهٔ **Update** در Magpie انجام می‌شود؛ هر نسخهٔ
-تازه با شمارهٔ دونمره‌ای (0.5، بعد 0.6 و…) منتشر می‌شود. بعد از
+تازه با شمارهٔ دونمره‌ای (0.6، بعد 0.7 و…) منتشر می‌شود. بعد از
 به‌روزرسانی، Magpie را ببند و دوباره باز کن. پوشهٔ نصب را سر جایش نگه
 دار؛ جابه‌جا کردنش ارتباط افزونهٔ مرورگر را قطع می‌کند (قدم ۲).
 

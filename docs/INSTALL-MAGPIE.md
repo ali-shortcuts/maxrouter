@@ -1,6 +1,6 @@
 # Install MaxRouter (experimental build) in Magpie
 
-This is an experimental browser-only build, not eight accepted live integrations. Current version is **0.5** and the latest published release is **0.5**; the GitHub release carries the exact tarball (`maxrouter-0.5.tgz`) and SBOM, and npm publication is off unless explicitly enabled in the repository's release configuration — do not install by registry name. The `github:ali-shortcuts/maxrouter` install string exists, but that route has **not been verified in Magpie** and Magpie documents no stable on-disk plugin directory, so it gives no path to the bundled `extension/` folder, setup script or CLI. The documented routes are therefore the release tarball and the git clone below, which keep those files at a known path. The already-open-Chrome/Edge tab mode is the default Connect path: after installing the plugin, do the one-time extension setup in [EXISTING-BROWSER.md](EXISTING-BROWSER.md#install) (works from a git clone, no release tarball needed). Current evidence is in [READINESS.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/READINESS.md) and the [seven-site audit](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/SEVEN-SITE-COMPLETION-AUDIT.md).
+This is an experimental browser-only build, not eight accepted live integrations. Current version is **0.6** and the latest published release is **0.6**; the GitHub release carries the exact tarball (`maxrouter-0.6.tgz`) and SBOM, and npm publication is off unless explicitly enabled in the repository's release configuration — do not install by registry name. The `github:ali-shortcuts/maxrouter` install string exists, but that route has **not been verified in Magpie** and Magpie documents no stable on-disk plugin directory, so it gives no path to the bundled `extension/` folder, setup script or CLI. The documented routes are therefore the release tarball and the git clone below, which keep those files at a known path. The already-open-Chrome/Edge tab mode is the default Connect path: after installing the plugin, do the one-time extension setup in [EXISTING-BROWSER.md](EXISTING-BROWSER.md#install) (works from a git clone, no release tarball needed). Current evidence is in [READINESS.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/READINESS.md) and the [seven-site audit](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/SEVEN-SITE-COMPLETION-AUDIT.md).
 
 ## Requirements and backup
 
@@ -21,7 +21,7 @@ npm run build
 npm run typecheck
 npm run test:unit
 npm pack
-Move-Item -Force (Get-ChildItem maxrouter-*.tgz | Select-Object -First 1).FullName maxrouter-0.5.tgz
+Move-Item -Force (Get-ChildItem maxrouter-*.tgz | Select-Object -First 1).FullName maxrouter-0.6.tgz
 ```
 
 POSIX-shell equivalent, for a source checkout on a POSIX host:
@@ -32,10 +32,10 @@ npm run build
 npm run typecheck
 npm run test:unit
 npm pack
-mv maxrouter-*.tgz maxrouter-0.5.tgz
+mv maxrouter-*.tgz maxrouter-0.6.tgz
 ```
 
-`npm pack` writes the archive under npm's internal three-part filename; rename it to the two-number display name `maxrouter-0.5.tgz` before installing or sharing it (the release workflow performs this rename before attaching the tarball to a GitHub release). Run tests before packing; `npm pack` alone is not a complete regression check. The archive contains compiled output and must be kept outside tracked source control.
+`npm pack` writes the archive under npm's internal three-part filename; rename it to the two-number display name `maxrouter-0.6.tgz` before installing or sharing it (the release workflow performs this rename before attaching the tarball to a GitHub release). Run tests before packing; `npm pack` alone is not a complete regression check. The archive contains compiled output and must be kept outside tracked source control.
 
 ## Remove the old host registration, not unrelated data
 
@@ -57,16 +57,16 @@ Choose only the command matching that installation; do not remove all plugins, u
 
 ## Install this tarball, not the registry release
 
-On Windows (PowerShell), download `maxrouter-0.5.tgz` from the v0.5
+On Windows (PowerShell), download `maxrouter-0.6.tgz` from the v0.6
 GitHub release into Downloads, then extract it into a permanent
 dedicated directory, install its runtime dependencies (an extracted
 tarball has no `node_modules/`), and register that folder with Magpie:
 
 ```powershell
-New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.5" | Out-Null
-tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.5.tgz" -C "$env:USERPROFILE\maxrouter-0.5"
-npm install --prefix "$env:USERPROFILE\maxrouter-0.5\package" --omit=dev --ignore-scripts --no-audit --no-fund
-magpie plugin add "$env:USERPROFILE\maxrouter-0.5\package"
+New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.6" | Out-Null
+tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.6.tgz" -C "$env:USERPROFILE\maxrouter-0.6"
+npm install --prefix "$env:USERPROFILE\maxrouter-0.6\package" --omit=dev --ignore-scripts --no-audit --no-fund
+magpie plugin add "$env:USERPROFILE\maxrouter-0.6\package"
 ```
 
 Keep that folder where it is: the already-open-browser extension is
@@ -102,8 +102,8 @@ checkout after packing, or replace `TARBALL` with the absolute
 downloaded archive path:
 
 ```sh
-TARBALL="$PWD/maxrouter-0.5.tgz"
-INSTALL_ROOT="$HOME/.local/share/maxrouter-0.5"
+TARBALL="$PWD/maxrouter-0.6.tgz"
+INSTALL_ROOT="$HOME/.local/share/maxrouter-0.6"
 mkdir -p "$INSTALL_ROOT"
 npm install --prefix "$INSTALL_ROOT" --omit=dev --ignore-scripts --no-audit --no-fund "$TARBALL"
 magpie plugin add "$INSTALL_ROOT/node_modules/maxrouter"
@@ -131,7 +131,7 @@ Run the installed CLI without a registry lookup. On Windows, for the
 extracted-tarball route above:
 
 ```powershell
-node "$env:USERPROFILE\maxrouter-0.5\package\bin\maxrouter.mjs" doctor --json
+node "$env:USERPROFILE\maxrouter-0.6\package\bin\maxrouter.mjs" doctor --json
 ```
 
 For a git-clone install, use
