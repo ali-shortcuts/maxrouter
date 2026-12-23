@@ -254,8 +254,8 @@ silent updates, so MaxRouter updates itself honestly instead: the
 extension popup shows the version you are running, a **Check for
 updates** button, and — when a newer MaxRouter release exists — an
 **Update now** button plus a `NEW` badge on the toolbar icon. The
-extension checks on browser start, on install, when its worker
-restarts, and whenever the popup opens, so every future release
+extension checks on browser start, on install, and whenever the
+popup opens, so every future release
 appears there without any other step.
 
 Clicking **Update now** asks the native host (which knows the exact

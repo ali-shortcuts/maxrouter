@@ -712,7 +712,7 @@ async function applyUpdate() {
   }
   return state;
 }
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage?.addListener((message, _sender, sendResponse) => {
   if (message?.type === "maxrouter-update-check") {
     void checkForUpdate(true).then(sendResponse);
     return true;
@@ -729,8 +729,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return false;
 });
 connect();
-// Also check when the worker (re)starts, which is exactly what
-// happens after a self-update reload: the fresh worker re-checks
-// against the native host (now running the new files) and clears
-// the badge only when the running version is the latest release.
-void checkForUpdate();
+// No check on plain worker load: MV3 workers restart often, and
+// the install/startup/popup checks (plus the native host's 6-hour
+// cache) already surface every release. After a self-update the
+// apply reply itself clears the badge before the reload, and the
+// next popup open force-checks against the new native host.
