@@ -1,6 +1,6 @@
 # MaxRouter quick start
 
-Version **0.6**: the normal default is a site tab in your
+Version **0.7**: the normal default is a site tab in your
 already-open Chrome/Edge. No second browser window opens.
 
 MaxRouter connects Magpie to eight AI chat websites through your own
@@ -23,19 +23,19 @@ PowerShell.
 
 ## Step 1 - Install in Magpie (Windows)
 
-Download `maxrouter-0.6.tgz` from the GitHub release into Downloads,
+Download `maxrouter-0.7.tgz` from the GitHub release into Downloads,
 then in PowerShell:
 
 ```powershell
-New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.6" | Out-Null
-tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.6.tgz" -C "$env:USERPROFILE\maxrouter-0.6"
-npm.cmd install --prefix "$env:USERPROFILE\maxrouter-0.6\package" --omit=dev --ignore-scripts --no-audit --no-fund
-magpie plugin add "$env:USERPROFILE\maxrouter-0.6\package"
+New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.7" | Out-Null
+tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.7.tgz" -C "$env:USERPROFILE\maxrouter-0.7"
+npm.cmd install --prefix "$env:USERPROFILE\maxrouter-0.7\package" --omit=dev --ignore-scripts --no-audit --no-fund
+magpie plugin add "$env:USERPROFILE\maxrouter-0.7\package"
 ```
 
 Use `npm.cmd`, not `npm`: PowerShell execution policy can block
 `npm.ps1`. Then close and reopen Magpie. Do not move or delete the
-`maxrouter-0.6` folder afterwards; the browser extension loads from
+`maxrouter-0.7` folder afterwards; the browser extension loads from
 inside it. Full details: [INSTALL-MAGPIE.md](INSTALL-MAGPIE.md).
 
 ## Step 2 - One-time setup in your already-open browser
@@ -44,7 +44,7 @@ Run one guided command in PowerShell (use `-Browser edge` for Edge)
 and follow the steps it prints:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\maxrouter-0.6\package\scripts\setup-windows.ps1" -Browser chrome
+powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\maxrouter-0.7\package\scripts\setup-windows.ps1" -Browser chrome
 ```
 
 The helper installs dependencies if needed, copies the exact
@@ -62,10 +62,10 @@ If you only updated inside Magpie and have no known folder, download
 the release first:
 
 ```powershell
-Invoke-WebRequest "https://github.com/ali-shortcuts/maxrouter/releases/download/v0.6/maxrouter-0.6.tgz" -OutFile "$env:USERPROFILE\Downloads\maxrouter-0.6.tgz"
-New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.6" | Out-Null
-tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.6.tgz" -C "$env:USERPROFILE\maxrouter-0.6"
-powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\maxrouter-0.6\package\scripts\setup-windows.ps1" -Browser chrome
+Invoke-WebRequest "https://github.com/ali-shortcuts/maxrouter/releases/download/v0.7/maxrouter-0.7.tgz" -OutFile "$env:USERPROFILE\Downloads\maxrouter-0.7.tgz"
+New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.7" | Out-Null
+tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.7.tgz" -C "$env:USERPROFILE\maxrouter-0.7"
+powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\maxrouter-0.7\package\scripts\setup-windows.ps1" -Browser chrome
 ```
 
 Manual equivalent and security details:
@@ -89,10 +89,10 @@ complete; signing in again cannot fix that.
 Diagnostic commands (full paths):
 
 ```powershell
-node "$env:USERPROFILE\maxrouter-0.6\package\bin\maxrouter.mjs" existing-browser ping
-node "$env:USERPROFILE\maxrouter-0.6\package\bin\maxrouter.mjs" existing-browser state arena
-node "$env:USERPROFILE\maxrouter-0.6\package\bin\maxrouter.mjs" existing-browser discover arena
-node "$env:USERPROFILE\maxrouter-0.6\package\bin\maxrouter.mjs" doctor
+node "$env:USERPROFILE\maxrouter-0.7\package\bin\maxrouter.mjs" existing-browser ping
+node "$env:USERPROFILE\maxrouter-0.7\package\bin\maxrouter.mjs" existing-browser state arena
+node "$env:USERPROFILE\maxrouter-0.7\package\bin\maxrouter.mjs" existing-browser discover arena
+node "$env:USERPROFILE\maxrouter-0.7\package\bin\maxrouter.mjs" doctor
 ```
 
 ## Step 4 - Test models
