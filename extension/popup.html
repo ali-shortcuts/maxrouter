@@ -31,6 +31,7 @@
     font-family: ui-monospace, monospace; font-size: 11px; }
   #message { font-size: 12px; margin-top: 10px; min-height: 16px; }
 </style>
+<link rel="stylesheet" href="update.css">
 </head>
 <body>
 <h1>MaxRouter</h1>
@@ -58,6 +59,16 @@ passwords, tokens or page text are shown here.</p>
 <textarea id="fallback" readonly
   aria-label="Sanitized bug export (copy manually)"></textarea>
 
+<h2>Update</h2>
+<section id="maxrouter-update" aria-label="MaxRouter update">
+  <p id="maxrouter-update-status" class="note">Checking for updates...</p>
+  <p id="maxrouter-update-detail" class="note"></p>
+  <div class="buttons">
+    <button id="maxrouter-update-check" type="button">Check for updates</button>
+    <button id="maxrouter-update-apply" type="button" hidden>Update now</button>
+  </div>
+</section>
 <script src="popup.js"></script>
+<script src="update.js"></script>
 </body>
 </html>

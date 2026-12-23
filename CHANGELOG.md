@@ -53,6 +53,19 @@ All notable changes to this project are documented here, following
   `unknown`; a source-scanning coverage test enforces it), and
   failure particles carry extension/host/client versions where
   known.
+- Extension self-update: the extension popup shows the running
+  version, a Check for updates button, and an Update now button
+  (plus a toolbar `NEW` badge) when a newer MaxRouter release
+  exists. The native host checks the pinned GitHub repository,
+  downloads the release tarball and SBOM, verifies both SHA-256
+  digests against the GitHub API, extracts with a
+  traversal/symlink-proof parser, replaces the install files in
+  place with a rollback backup, and the extension reloads itself
+  and re-checks. No new extension permission; downgrades refuse;
+  a mid-update failure restores the previous version. An unpacked
+  extension cannot use Chrome Web Store silent updates — this is
+  the honest equivalent, and every future release appears in the
+  popup the same way.
 
 ## [0.6] - 2026-12-23
 

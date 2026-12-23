@@ -24,6 +24,9 @@
 // recorded, so a local squatter cannot flood the monitor.
 import { createServer } from "node:net"
 import { readFileSync, rmSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+import { handleSelfUpdateRequest } from "../src/browser/self-update.mjs"
 import {
   EXISTING_BROWSER_LIMITS, NativeMessageDecoder, encodeNativeMessage,
   existingBrowserCommandMac, existingBrowserIpcPath,
@@ -101,6 +104,17 @@ async function handlePopupRequest(message) {
   }
 }
 const decoder = new NativeMessageDecoder()
+// Self-update requests come from the extension popup (via the
+// background worker), not from the CLI IPC: this host owns them
+// because it knows the exact install folder it was started from
+// (the package root above bin/) and can check/download/verify/
+// replace those files. The request shape is closed
+// ({type, requestId} only — see self-update.mjs), so no URL,
+// version or path from the extension can influence the pinned
+// GitHub release download. Update state/backups live under the
+// owner-only config directory, never in the install folder.
+const installRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
+const updateStateDir = join(basePaths.configDir, "updates")
 process.stdin.on("data", (chunk) => {
   let messages
   try { messages = decoder.push(chunk) } catch { process.exit(1) }
@@ -108,6 +122,16 @@ process.stdin.on("data", (chunk) => {
     if (message?.type === "popup-status"
       || message?.type === "popup-export") {
       void handlePopupRequest(message)
+      continue
+    }
+    if (message?.type === "self-update-check"
+      || message?.type === "self-update-apply") {
+      void handleSelfUpdateRequest(message, {
+        installRoot, stateDir: updateStateDir
+      }).then((reply) => {
+        try { process.stdout.write(encodeNativeMessage(reply)) }
+        catch {}
+      })
       continue
     }
     const waiter = pending.get(message?.requestId)

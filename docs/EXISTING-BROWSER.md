@@ -247,6 +247,67 @@ step). Invalid input is refused before anything is written; the token
 file is owner-only and setup never writes through a symlink.
 
 ## Windows troubleshooting
+## Updating from the extension
+
+An unpacked (Load unpacked) extension cannot use Chrome Web Store
+silent updates, so MaxRouter updates itself honestly instead: the
+extension popup shows the version you are running, a **Check for
+updates** button, and — when a newer MaxRouter release exists — an
+**Update now** button plus a `NEW` badge on the toolbar icon. The
+extension checks on browser start, on install, when its worker
+restarts, and whenever the popup opens, so every future release
+appears there without any other step.
+
+Clicking **Update now** asks the native host (which knows the exact
+install folder it was started from) to do the work: it checks the
+pinned `ali-shortcuts/maxrouter` GitHub repository's latest
+release, downloads that release's `maxrouter-<version>.tgz` and
+`sbom.cyclonedx.json`, verifies both SHA-256 digests against the
+GitHub API asset digests, validates the archive (regular files
+under `package/` only; no links, no path traversal), confirms the
+package is MaxRouter at exactly the release version with the same
+pinned extension ID, then replaces the install files in place,
+keeping a backup of the previous version under
+`~/.config/maxrouter/updates/` (`%USERPROFILE%\.config\maxrouter\updates`
+on Windows). The extension then reloads itself and re-checks, so
+the popup shows the version actually running. Tabs, site sign-ins
+and the native-host registration are untouched; no browser restart
+and no new Load unpacked step is needed. Downgrades are refused,
+and a failure part-way restores the previous version automatically
+and says so in the popup.
+
+Boundaries, plainly: this updates the install folder the native
+host points into (the clone or extracted tarball folder from the
+install steps above). A separate plugin copy inside Magpie is
+Magpie's to update. Files that are not part of the release
+(`node_modules`, `.git`, your own files) are never touched. If the
+popup reports an update error, it names the exact stage that
+failed; nothing is changed unless the download verified.
+
+## Windows troubleshooting (plain Persian/English)
+
+راهنمای ساده — اگر وصل نشد، فقط یک مرورگر را باز نگه دارید (همان Chrome
+یا Edge که افزونه MaxRouter در آن است؛ مرورگر دوم باز نکنید) و به ترتیب
+بررسی کنید:
+
+1. افزونه در همان مرورگر فعال است (`chrome://extensions` یا
+   `edge://extensions`، Developer mode روشن، کارت «MaxRouter Existing
+   Browser» فعال).
+2. setup برای همان مرورگر اجرا شده (`--browser chrome` برای Chrome و
+   `--browser edge` برای Edge؛ هر دو را با هم ننویسید).
+3. فایل `maxrouter-existing-browser.reg` یک بار با دو کلیک و **Yes**
+   تأیید شده.
+4. مرورگر بعد از setup یک بار **کامل** بسته (همه پنجره‌ها) و دوباره باز
+   شده؛ بستن یک پنجره وقتی مرورگر در پس‌زمینه باز است کافی نیست.
+5. پوشه MaxRouter جابه‌جا یا حذف نشده؛ اگر شد، setup و قدم `.reg` را
+   دوباره انجام دهید.
+6. بعد اجرا کنید: `existing-browser ping` با مسیر کامل (setup همان دستور
+   آماده را چاپ می‌کند؛ `maxrouter` لازم نیست روی PATH باشد). خروجی JSON
+   است و زیر آن راهنمای ساده فارسی/انگلیسی قدم بعدی را می‌گوید.
+   `doctor` هم قدم اول را بالای گزارش می‌نویسد.
+
+ورود به سایت و «Verify you are human» همیشه با دست خودتان در همان تب
+است. هیچ کوکی، رمز یا توکنی را در چت، issue یا فایل نفرستید.
 
 Plain guide — if Connect fails, keep only one browser open (the Chrome
 or Edge that holds the MaxRouter extension; never a second browser)
@@ -333,6 +394,16 @@ duration and retry safety — allowlist only.
   and shape-validated both ways. Popup payloads are allowlist
   projections (enums, versions, timestamps, counts) validated again
   in the background worker before they reach the popup page.
+  `discover-models`, `chat-turn`) with a closed site allowlist (chat ops
+  only Duck.ai/Gemma/Arena/DeepSeek; the other four fail closed);
+  arbitrary URLs and script evaluation are rejected. Model label/value,
+  prompt, reply and timeout are bounded and shape-validated both ways.
+  Self-update requests from the popup are likewise a closed shape
+  (`self-update-check`/`self-update-apply` plus a request ID): the
+  extension cannot supply a URL, version or path, the download is
+  pinned to this repository's GitHub release assets, and digest
+  verification, archive validation, atomic replace and rollback
+  all happen in the native host (see Updating above).
 - State responses contain no page title, URL path/query, cookie, or
   storage value. Chat responses carry only the proven reply text.
 - The local IPC token is setup-minted random hex, stored owner-only
