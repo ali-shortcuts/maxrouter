@@ -496,20 +496,11 @@ export async function writeBugBundle({ root, out = null, doctor } = {}) {
   return { path, bundle }
 }
 
-// Persian next-step copy for the owner, kept as escaped Unicode
-// literals per the project language rule (AGENTS.md); the CLI prints
-// the decoded text. English line first, Persian second, same step.
-const FA_SEND_ONLY = "\u0641\u0642\u0637 \u0647\u0645\u06cc\u0646 \u06cc\u06a9 \u0641\u0627\u06cc\u0644 \u0631\u0627 \u0628\u0641\u0631\u0633\u062a\u06cc\u062f:"
-const FA_NO_SECRETS = "\u06a9\u0648\u06a9\u06cc\u060c \u0631\u0645\u0632 \u0639\u0628\u0648\u0631\u060c \u062a\u0648\u06a9\u0646 \u06cc\u0627 \u0645\u062a\u0646 \u067e\u06cc\u0627\u0645\u200c\u0647\u0627 \u0631\u0627 \u0646\u0641\u0631\u0633\u062a\u06cc\u062f\u061b \u0627\u06cc\u0646 \u0641\u0627\u06cc\u0644 \u0647\u06cc\u0686\u200c\u06a9\u062f\u0627\u0645 \u0631\u0627 \u0646\u062f\u0627\u0631\u062f."
-const FA_NOT_UPLOADED = "\u0647\u06cc\u0686 \u0686\u06cc\u0632\u06cc \u0628\u0647\u200c\u0635\u0648\u0631\u062a \u062e\u0648\u062f\u06a9\u0627\u0631 \u0627\u0631\u0633\u0627\u0644 \u0646\u0634\u062f\u0647 \u0627\u0633\u062a."
-
-/** Plain Persian/English next step naming exactly what to send. */
+/** Plain English next step naming exactly what to send. */
 export function bugBundleGuidance(path) {
   return [
     `Send only this one file: ${path}`,
     "Do not send cookies, passwords, tokens or message text; "
       + "this file contains none of them. Nothing was uploaded automatically.",
-    `${FA_SEND_ONLY} ${path}`,
-    `${FA_NO_SECRETS} ${FA_NOT_UPLOADED}`
   ].join("\n")
 }

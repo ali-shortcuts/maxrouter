@@ -516,7 +516,7 @@ Live status per site is recorded honestly in
 
 - [OpenCode provider plugin and MCP setup](docs/INSTALL-OPENCODE.md)
 - [Install in Magpie](docs/INSTALL-MAGPIE.md)
-- [Persian quick-start for the owner](docs/QUICKSTART-FA.md)
+- [Quick start](docs/QUICKSTART.md)
 - [Existing-browser mode: tab in your already-open Chrome/Edge](docs/EXISTING-BROWSER.md)
 - [Readiness and live evidence](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/READINESS.md)
 - [Browser mapping guide](docs/BROWSER-MAPPING.md)

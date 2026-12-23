@@ -161,12 +161,12 @@ test("writeBugBundle writes one private bundle file and refuses a symlinked targ
   })
 })
 
-test("guidance names exactly one file to send, in Persian and English", () => {
+test("guidance names exactly one file to send, plain English", () => {
   const guidance = bugBundleGuidance("/some/dir/maxrouter-bug-bundle.json")
   expect(guidance).toContain("/some/dir/maxrouter-bug-bundle.json")
   expect(guidance).toContain("Send only this one file")
   expect(guidance).toContain("Do not send cookies, passwords, tokens")
-  expect(guidance).toMatch(/[\u0600-\u06ff]/u)
+  expect(guidance).not.toMatch(/[\u0600-\u06ff]/u)
 })
 
 test("CLI: bugs bundle writes the file and prints the next step", async () => {
@@ -182,7 +182,7 @@ test("CLI: bugs bundle writes the file and prints the next step", async () => {
     const bundlePath = join(root, "diagnostics", BUG_BUNDLE_FILENAME)
     expect(stdout).toContain(bundlePath)
     expect(stdout).toContain("Send only this one file")
-    expect(stdout).toMatch(/[\u0600-\u06ff]/u)
+    expect(stdout).not.toMatch(/[\u0600-\u06ff]/u)
     const bundle = JSON.parse(await readFile(bundlePath, "utf8"))
     expect(bundle.monitor.summary.totals.events).toBe(1)
     expect(bundle.siteStatus.map((site) => site.id)).toEqual([

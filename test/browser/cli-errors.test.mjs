@@ -22,7 +22,9 @@ test("precise existing-browser guidance is surfaced, not flattened", () => {
     new Error(`EXISTING_BROWSER_NOT_SET_UP: ${EXISTING_BROWSER_SETUP_GUIDANCE}`),
     { fallbackCode: "EXISTING_BROWSER_STATE_UNKNOWN", generic })
   expect(real).toContain("Load unpacked")
-  expect(real).toContain("extension ID is pinned")
+  expect(real).toContain("setup-windows.ps1")
+  expect(real).toContain("One-time setup is not done")
+  expect(real).toContain("OpenJS.NodeJS.LTS")
   expect(real).not.toContain("command did not finish")
 })
 
@@ -104,7 +106,8 @@ test("CLI ping before setup names the setup step and exits 1", () => {
   expect(r.status).toBe(1)
   expect(r.err).toContain("EXISTING_BROWSER_NOT_SET_UP:")
   expect(r.err).toContain("Load unpacked")
-  expect(r.err).toContain("extension ID is pinned")
+  expect(r.err).toContain("setup-windows.ps1")
+  expect(r.err).toContain("OpenJS.NodeJS.LTS")
   expect(r.err).not.toContain("command did not finish")
 }, 30_000)
 

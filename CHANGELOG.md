@@ -4,6 +4,39 @@ All notable changes to this project are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Existing-browser Connect validation (owner live defect 2026-12-23:
+  Arena and Duck.ai tabs opened in the already-open Chrome, then
+  Magpie showed `EXISTING_BROWSER_RESPONSE_INVALID` instantly): the
+  command sender annotates open-site/site-state replies with
+  `clientVersion`/`contentVersionSkew`, and the runtime revalidator
+  rejected its own annotation fields. The validator now accepts the
+  strictly-shaped own-sender annotations (and ping verdict fields)
+  only on their commands, and every rejection names the failed field
+  (`field <name> failed validation`, no values); the bug monitor
+  records class `response-invalid` plus `validationField` instead of
+  `unknown`/null. Regression test replays the exact annotated
+  open-site reply into discover-models. New CLI diagnostic:
+  `existing-browser discover <site-id>`.
+- First-run existing-browser setup (owner live defect 2026-12-23:
+  every site showed a long `EXISTING_BROWSER_NOT_SET_UP` paragraph
+  with no folder path): the error is short plain English, names the
+  exact extension folder and helper script on this machine, and
+  points at one guided command, `scripts/setup-windows.ps1`
+  (shipped in the tarball), which covers missing Node.js (winget
+  offer + reopen PowerShell for stale PATH), `npm.cmd` instead of
+  execution-policy-blocked `npm.ps1`, dependencies, manual Load
+  unpacked with the path copied, setup, registry Yes, full browser
+  restart including background/tray exit, and ping verification.
+  `docs/QUICKSTART.md` gains the one-command route plus a bootstrap
+  for Magpie-only installs. No second-browser fallback.
+- English-only repository (owner rule 2026-12-23): all Persian text
+  removed (`QUICKSTART-FA.md` replaced by English `QUICKSTART.md`,
+  guidance/bug-bundle copy English-only) and the language test now
+  scans every project file for Arabic-script characters with no
+  allowlist, so it cannot return.
+
 ## [0.6] - 2026-12-23
 
 - Cookie import size truth (synthetic-Chrome proof, every paste
@@ -33,7 +66,7 @@ All notable changes to this project are documented here, following
   exactly which single file to send. It contains tallies, site status
   and doctor check IDs only — no cookie/token values, account labels,
   message text or local paths.
-- Persian owner guidance: `docs/QUICKSTART-FA.md` plus Persian/English
+- Persian owner guidance: `docs/QUICKSTART.md` plus Persian/English
   Windows setup, doctor and CLI error guidance. CLI failures keep
   their precise local next step (browser.json, extension ID, browser
   choice, site ID, account binding); raw browser/site error detail
