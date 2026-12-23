@@ -616,7 +616,7 @@ test("wave2 stall: pauseForChallenge persists first, notifies once sanitized, ne
     await store.remove("duckai", created.checkpointId)
   }
   expect(cases).toBe(30)
-})
+}, 25000) // 30 checkpoint fsync cycles; slow Windows disks exceed the 5s default
 
 test("wave2 stall: owner choice without explicit decision never switches (fuzz)", async () => {
   const rand = rng(0x57a4)

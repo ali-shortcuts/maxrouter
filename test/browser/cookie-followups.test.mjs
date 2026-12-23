@@ -100,6 +100,23 @@ describe("cookie follow-ups: curl header fragment forms", () => {
       siteById("arena"))
     expect(rows[0].name).toBe("session")
   })
+  test("whole curl attached -H and quoted --header= import, other headers ignored", () => {
+    for (const paste of [
+      "curl 'https://arena.ai/' -H 'Accept: text/html' -H'Cookie: session=synthetic'",
+      "curl 'https://arena.ai/' --header='Accept: text/html' --header='Cookie: session=synthetic'",
+      "curl 'https://arena.ai/' --header=Cookie:\\ session=synthetic"
+    ]) {
+      const rows = parseSiteCookies(paste, siteById("arena"))
+      expect(rows).toHaveLength(1)
+      expect(rows[0].name).toBe("session")
+    }
+  })
+  test("trailing empty TSV columns are copy artefacts, row still imports", () => {
+    const rows = parseSiteCookies(
+      "session\tsynthetic\t\nother\tsynthetic2\t\t", siteById("arena"))
+    expect(rows.map((r) => r.name)).toEqual(["session", "other"])
+    expect(rows.every((r) => r.url === "https://arena.ai/")).toBe(true)
+  })
   test("non-cookie header fragment refuses precisely, fail closed", () => {
     expect(ruleOf(() => parseSiteCookies(
       "--header=Accept: text/html", siteById("arena"))))

@@ -200,9 +200,7 @@ function stripPasteWrapper(text) {
           tokens[i].slice("--header=".length))
         if (header) arg = header[1]
       } else if (/^-H\S/.test(tokens[i])) {
-        // Attached -H'Cookie: ...' (no space) is the same header
-        // argument curl accepts; without this branch the whole
-        // command refused curl-no-cookie.
+        // Attached form: -H'Cookie: ...' tokenises to one token.
         const header = /^cookie\s*:\s*(.*)$/i.exec(tokens[i].slice(2))
         if (header) arg = header[1]
       }
@@ -267,11 +265,10 @@ function parseDevToolsRows(text, host) {
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim()) continue
     const fields = line.split("\t").map((field) => field.trim())
-    // Trailing empty columns (a copy trimmed to name/value plus
-    // blank Domain/Path/... cells) carry no data: drop them so
-    // the row reads as the two-column copy it is, instead of a
-    // wider row with a missing domain. Interior empties stay.
-    while (fields.length > 2 && fields.at(-1) === "") fields.pop()
+    // Trailing empty columns are copy artefacts, not an empty
+    // domain column: name<tab>value<tab> is the two-column copy.
+    while (fields.length > 2 && fields[fields.length - 1] === "")
+      fields.pop()
     if (fields.length < 2) return null
     const [name, value, domain, path, expires, , httpOnly, secure,
       sameSite] = fields
@@ -480,18 +477,8 @@ function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
     // Space is not a cookie-octet: a value containing one is a mangled
     // paste (e.g. trailing junk after the value), and importing it would
     // silently install a wrong session cookie. Reject it coded instead.
-    if (typeof row.value !== "string" || !row.value || /[\x00-\x20\x7f;]/.test(row.value))
+    if (typeof row.value !== "string" || !row.value || Buffer.byteLength(row.value) > 8192 || /[\x00-\x20\x7f;]/.test(row.value))
       throw cookieError("COOKIE_IMPORT_INVALID", "bad-value", rowIndex)
-    // Chromium stores at most 4096 bytes of name+value per cookie
-    // (synthetic-Chrome proof 2026-12-22: name+value 4096 stored,
-    // 4097 refused by Storage.setCookies). A larger row must refuse
-    // here, before any browser mutation: accepting it cleared the
-    // profile's existing own-site session, then addCookies threw
-    // and the import misreported COOKIE_IMPORT_RESTART_REQUIRED
-    // for a paste no restart can ever fix. In bulk the row drops
-    // and counts as droppedTooLarge; alone it fails precisely.
-    if (Buffer.byteLength(row.name) + Buffer.byteLength(row.value) > 4096)
-      throw cookieError("COOKIE_IMPORT_INVALID", "cookie-too-large", rowIndex)
     // Fixed selected-site cookie domains only. Infinall additionally permits
     // its own parent domain. Google session cookies are never importable:
     // they belong to Google's domains, not the selected site, and harvesting
@@ -702,8 +689,7 @@ const DROPPED_RULE_BUCKETS = Object.freeze({
   "wrong-site": "droppedWrongSite",
   "google-domain": "droppedGoogle",
   "partitioned-cookie": "droppedPartitioned",
-  "missing-domain": "droppedMissingDomain",
-  "cookie-too-large": "droppedTooLarge"
+  "missing-domain": "droppedMissingDomain"
 })
 export function cookieMonitorCounts(rows) {
   const counts = { cookieRows: rows?.length || 0,

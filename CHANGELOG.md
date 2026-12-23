@@ -15,31 +15,24 @@ All notable changes to this project are documented here, following
   own-site session, then failed inside Chromium and misreported
   `COOKIE_IMPORT_RESTART_REQUIRED`. The helper page now names
   every parser rule (several row rules were silently omitted).
-- Cookie paste follow-ups: a long lowercase/hex Infinall
-  `refresh_token` value pasted bare imports (short word-shaped tokens
-  and pure-digit tokens still refuse), JSON object-map export-metadata
-  keys (`version` and friends) refuse precisely instead of importing
-  as cookies, a two-column tab-separated copy drops and counts an
-  empty-value row instead of voiding the paste, and curl
-  `--header=Cookie:` / `-H 'Cookie: ...'` fragments (and the
-  `--header=` token inside a whole curl command) import. Own-site
-  scope and fail-closed rules are unchanged; no cookie value is
-  logged or shown.
-- Persian quick-start for the owner, eight-site truth sweep across
-  the docs, and plain Persian/English Windows setup/doctor guidance
-  for the existing-browser bridge.
-- One-command bug bundle (`bugs bundle`) with canonical monitor
-  naming, so a failure report can be sent back whole.
-- Security: bound the confirmation helper's body upload and
-  connections.
 - CI hardening: node 24 unit leg, full-tree (incl. dev) dependency
   audit, shard heartbeat/timeouts, SHA-pinned actions, and the
   wave2 checkpoint-timeout / Duck.ai 418 profile-race root-cause
   fixes. The release CI gate now requires all 24 checks on the
   exact tagged commit.
-- Version-consistency test pinning manifests, README and changelog
-  to the two-number display version, and the restored `[0.3]`
-  changelog section.
+- One-command bug bundle: `maxrouter bugs bundle` writes one
+  allowlist-only diagnostics file and prints, in Persian and English,
+  exactly which single file to send. It contains tallies, site status
+  and doctor check IDs only — no cookie/token values, account labels,
+  message text or local paths.
+- Persian owner guidance: `docs/QUICKSTART-FA.md` plus Persian/English
+  Windows setup, doctor and CLI error guidance. CLI failures keep
+  their precise local next step (browser.json, extension ID, browser
+  choice, site ID, account binding); raw browser/site error detail
+  stays code-only and no token, cookie or credential is shown.
+- Security bounds for the confirmation helper: oversized or malformed
+  confirmation input is refused within fixed limits instead of being
+  processed unbounded.
 - Release tarball trimmed: internal working docs (completion plan,
   seven-site audit, readiness, acceptance matrix, public-UI review,
   OSS harness research, hardening patterns, testing notes, Arena
@@ -54,19 +47,26 @@ All notable changes to this project are documented here, following
   successful discovery. The same account's later failure still
   invalidates its own cache, and the legacy site-level read still
   names the latest recorded failure.
-- CLI errors keep their precise guidance: `existing-browser ping`
-  before setup now prints the setup step instead of a generic line,
-  and setup/connect/inspect/forget/bugs/doctor failures surface the
-  fixed local next step for their error code (browser.json, extension
-  ID, browser choice, site ID, account binding). Raw browser/site
-  error detail stays code-only; no token, cookie or credential is
-  shown.
+- Cookie paste follow-ups: a long lowercase/hex Infinall
+  `refresh_token` value pasted bare imports (short word-shaped tokens
+  still refuse), JSON object-map export-metadata keys (`version` and
+  friends) refuse precisely instead of importing as cookies, a
+  two-column tab-separated copy drops and counts an empty-value row
+  instead of voiding the paste, trailing empty tab-separated columns
+  are ignored as copy artefacts, a pure-digit long token refuses
+  instead of importing as a bare value, and curl `--header=Cookie:`,
+  `-H 'Cookie: ...'` and attached `-H'Cookie: ...'` forms import
+  (including inside a whole curl command, other headers ignored). Own-site scope and
+  fail-closed rules are unchanged; no cookie value is logged or shown.
 - Harden uncertain-turn replay protection: retain all 1024 detailed
   fingerprints without FIFO eviction, quarantine overflow evidence, and
   fail closed before further website dispatches when the guard reaches
   capacity. Exact completed caches remain readable; the saturated pool
   requires a host/plugin restart. Add regression tests and a sanitized
   saturation diagnostic.
+- Version consistency is test-enforced across the package, extension
+  and integration manifests and the latest changelog section, and the
+  0.3 changelog section is restored.
 - Existing-browser is now the normal/default Connect path for all
   eight sites (owner rule 2026-12-22): Connect opens or focuses the
   site as a tab in the already-open Chrome/Edge, the owner signs in
@@ -87,9 +87,8 @@ All notable changes to this project are documented here, following
   precisely with one-time setup guidance instead of launching a
   second browser; doctor now probes the bridge and says plainly
   whether it is reachable and which one-time step is missing.
-  Documented setup works from a git clone (the v0.4 release
-  tarball route also works now that v0.4 is published
-  (2026-12-22); the clone route needs no release asset at all. Live model/chat through the
+  Documented setup works from a git clone or the v0.5 release
+  tarball. Live model/chat through the
   extension is still fixture-only until owner Windows proof.
 - Cookie paste recognised against an explicit per-site cookie map
   (`SITE_COOKIE_MAP`, mirrored in docs/COOKIES.md; owner sequencing

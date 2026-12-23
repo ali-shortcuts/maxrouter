@@ -198,8 +198,8 @@ describe("package: existing-browser install docs install deps before CLI verify"
     // crashes with ERR_MODULE_NOT_FOUND unless deps are installed first.
     // (Native host + setup script are dep-free; only the CLI needs this.)
     const doc = readFileSync(new URL("docs/EXISTING-BROWSER.md", root), "utf8")
-    const display = pkg.version.split(".").slice(0, 2).join(".")
-    const winInstall = `npm install --prefix "$env:USERPROFILE\\maxrouter-${display}\\package" --omit=dev --ignore-scripts --no-audit --no-fund`
+    const displayVersion = pkg.version.split(".").slice(0, 2).join(".")
+    const winInstall = `npm install --prefix "$env:USERPROFILE\\maxrouter-${displayVersion}\\package" --omit=dev --ignore-scripts --no-audit --no-fund`
     const ping = "existing-browser ping"
     expect(doc).toContain(winInstall)
     expect(doc.indexOf(winInstall)).toBeGreaterThan(-1)

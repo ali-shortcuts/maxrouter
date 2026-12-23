@@ -127,10 +127,9 @@ conversation at a time (close it before starting another).
 Chrome/Edge cannot silently install an extension, so this one-time
 setup is manual. It works from a plain git clone — no release
 tarball is required. The published v0.5 release tarball
-(`maxrouter-0.5.tgz`) can be used the same way, with
+(`maxrouter-0.5.tgz`, 2026-12-22) can be used the same way, with
 its `package\extension` folder in place of the clone's `extension`
-folder; the tarball carries the v0.5 default tab mode in this
-document. The unpacked extension ID is
+folder; it carries the same default tab mode described here. The unpacked extension ID is
 pinned by the manifest `key` (`ibpmmkagcnggbcpcfpabebjlmcnlfebj`),
 not derived from the folder path, so moving or re-extracting the
 folder keeps the same ID; the native host still points into that
@@ -145,7 +144,7 @@ those files at a known path.
 
 ### Windows: exact steps (git clone or release tarball)
 
-**Route A — git clone (recommended for v0.5).**
+**Route A — git clone.**
 
 1. In PowerShell, clone the repo and install the CLI dependencies
    (the setup script and native host are dependency-free; the CLI

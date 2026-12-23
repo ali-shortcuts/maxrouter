@@ -113,8 +113,8 @@ Then restart Magpie.
 Chrome/Edge cannot silently install an extension, so this is manual
 once. Follow the exact Windows steps in
 [docs/EXISTING-BROWSER.md](docs/EXISTING-BROWSER.md#install) — either
-download the `maxrouter-0.5.tgz` release asset and extract it,
-or use a git clone after `npm ci`;
+download the `maxrouter-0.5.tgz` release asset and extract it, or
+use a git clone after `npm ci`;
 **Load unpacked** that copy's `extension` folder, run the setup script
 by full path (`--extension-id` may be omitted: the ID is pinned by
 the manifest key, `ibpmmkagcnggbcpcfpabebjlmcnlfebj`, not derived from
