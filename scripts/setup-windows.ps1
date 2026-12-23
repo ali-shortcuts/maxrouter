@@ -1,0 +1,89 @@
+# MaxRouter one-time Windows setup helper (existing-browser mode).
+# Guided, step by step. Chrome/Edge cannot install an extension for
+# you: the Load unpacked click is manual, this script walks you
+# through it and does everything else. No cookie, token or password
+# is read or shown. Keep the MaxRouter folder where it is afterwards.
+param(
+  [ValidateSet("chrome", "edge")]
+  [string]$Browser = "chrome"
+)
+$ErrorActionPreference = "Stop"
+$PackageRoot = Split-Path -Parent $PSScriptRoot
+$ExtensionFolder = Join-Path $PackageRoot "extension"
+$ExtensionsPage = if ($Browser -eq "edge") { "edge://extensions" } else { "chrome://extensions" }
+$BrowserName = if ($Browser -eq "edge") { "Microsoft Edge" } else { "Google Chrome" }
+
+function Step($Text) { Write-Host ""; Write-Host $Text -ForegroundColor Cyan }
+function Pause-Step($Text) { Read-Host "$Text Press Enter when done" | Out-Null }
+
+Write-Host "MaxRouter one-time setup for $BrowserName"
+Write-Host "Extension folder: $ExtensionFolder"
+
+# 0. Node.js is required for setup and the native host.
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+  Write-Host "Node.js is not installed yet. MaxRouter needs Node.js 20 or newer (Magpie itself is fine; this is the missing piece outside Magpie)."
+  if (Get-Command winget -ErrorAction SilentlyContinue) {
+    $answer = Read-Host "Install Node.js LTS now with winget? Type Y and press Enter (anything else stops)"
+    if ($answer -match "^[Yy]") {
+      winget install --id OpenJS.NodeJS.LTS -e --accept-source-agreements --accept-package-agreements
+      $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
+    }
+  }
+  if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+    Write-Host "Node.js still not found. An already-open PowerShell keeps the old PATH: close it, open a NEW PowerShell, then run this script again. Or install first:"
+    Write-Host "  winget install --id OpenJS.NodeJS.LTS -e"
+    Write-Host "Or install Node.js LTS from https://nodejs.org"
+    exit 1
+  }
+}
+# Runtime dependencies (extracted tarball has no node_modules).
+if (-not (Test-Path (Join-Path $PackageRoot "node_modules"))) {
+  Step "Installing MaxRouter runtime dependencies (one time)..."
+  npm.cmd install --prefix $PackageRoot --omit=dev --ignore-scripts --no-audit --no-fund
+  if ($LASTEXITCODE -ne 0) { Write-Host "npm install failed. Check your internet and run this script again."; exit 1 }
+}
+
+# 1. Manual Load unpacked: copy the exact folder path, open Explorer
+# on it, and tell the owner exactly what to click.
+Step "STEP 1 of 4 - Load the extension in your already-open $BrowserName"
+Write-Host "1. In $BrowserName open: $ExtensionsPage"
+Write-Host "2. Turn ON 'Developer mode' (top right)."
+Write-Host "3. Click 'Load unpacked'."
+Write-Host "4. Select this folder (already copied to your clipboard):"
+Write-Host "   $ExtensionFolder"
+Set-Clipboard -Value $ExtensionFolder
+Start-Process explorer.exe $ExtensionFolder
+Write-Host "The card must say 'MaxRouter Existing Browser' with ID ibpmmkagcnggbcpcfpabebjlmcnlfebj. If there is no such card, the extension is not loaded yet: repeat Load unpacked with the folder above."
+Pause-Step "Done loading the extension?"
+
+# 2. Native-host setup for the same browser.
+Step "STEP 2 of 4 - Registering the connection for $BrowserName..."
+node (Join-Path $PackageRoot "scripts\setup-existing-browser.mjs") --browser $Browser
+if ($LASTEXITCODE -ne 0) { Write-Host "Setup did not finish. Read the message above and run this script again."; exit 1 }
+
+# 3. Registry confirmation (Windows, once).
+$RegFile = Join-Path $env:USERPROFILE ".config\maxrouter\maxrouter-existing-browser.reg"
+Step "STEP 3 of 4 - Confirm the registry file"
+if (Test-Path $RegFile) {
+  Write-Host "A confirmation window opens for: $RegFile"
+  Write-Host "Click Yes. This registers only for your own Windows user."
+  Start-Process $RegFile
+  Pause-Step "Clicked Yes?"
+} else {
+  Write-Host "Registry file not found at $RegFile - setup output above names the exact file; double-click it and click Yes."
+  Pause-Step "Done?"
+}
+
+# 4. Full browser restart, then verify with ping.
+Step "STEP 4 of 4 - Restart $BrowserName fully, then verify"
+Write-Host "Close ALL $BrowserName windows completely, reopen it, and keep that one browser open."
+Write-Host "If $BrowserName keeps running in the background (system tray icon), right-click that icon and choose Exit first; closing one window is not a full restart."
+Pause-Step "Browser reopened?"
+node (Join-Path $PackageRoot "bin\maxrouter.mjs") existing-browser ping
+if ($LASTEXITCODE -ne 0) {
+  Write-Host "Ping did not connect yet. Keep $BrowserName open, check the extension is enabled on $ExtensionsPage, then run this script again."
+  exit 1
+}
+Write-Host ""
+Write-Host "Connected. Now close and reopen Magpie (not the browser), then Connect a site." -ForegroundColor Green
+Write-Host "Do not move or delete this folder: $PackageRoot"

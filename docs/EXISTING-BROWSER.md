@@ -171,6 +171,21 @@ clone paths in steps 2-7 below.
 
 **One-time setup (both routes).**
 
+Recommended: run the guided helper shipped in the package; it does
+dependencies, walks through the manual Load unpacked click (Chrome/
+Edge cannot install an extension by themselves), runs setup, opens
+the `.reg` confirmation, prompts the full browser restart and
+verifies with ping:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\maxrouter\scripts\setup-windows.ps1" -Browser chrome
+```
+
+Tarball route: use
+`%USERPROFILE%\maxrouter-0.6\package\scripts\setup-windows.ps1`.
+Use `-Browser edge` for Edge. The manual steps below are the same
+sequence if you prefer doing them yourself.
+
 2. In the Chrome/Edge you already keep open, open `chrome://extensions`
    (Edge: `edge://extensions`), turn on **Developer mode**, choose
    **Load unpacked**, and select that `extension` folder. The
@@ -231,30 +246,7 @@ native-host manifest in the browser's per-user directory (no `.reg`
 step). Invalid input is refused before anything is written; the token
 file is owner-only and setup never writes through a symlink.
 
-## Windows troubleshooting (plain Persian/English)
-
-راهنمای ساده — اگر وصل نشد، فقط یک مرورگر را باز نگه دارید (همان Chrome
-یا Edge که افزونه MaxRouter در آن است؛ مرورگر دوم باز نکنید) و به ترتیب
-بررسی کنید:
-
-1. افزونه در همان مرورگر فعال است (`chrome://extensions` یا
-   `edge://extensions`، Developer mode روشن، کارت «MaxRouter Existing
-   Browser» فعال).
-2. setup برای همان مرورگر اجرا شده (`--browser chrome` برای Chrome و
-   `--browser edge` برای Edge؛ هر دو را با هم ننویسید).
-3. فایل `maxrouter-existing-browser.reg` یک بار با دو کلیک و **Yes**
-   تأیید شده.
-4. مرورگر بعد از setup یک بار **کامل** بسته (همه پنجره‌ها) و دوباره باز
-   شده؛ بستن یک پنجره وقتی مرورگر در پس‌زمینه باز است کافی نیست.
-5. پوشه MaxRouter جابه‌جا یا حذف نشده؛ اگر شد، setup و قدم `.reg` را
-   دوباره انجام دهید.
-6. بعد اجرا کنید: `existing-browser ping` با مسیر کامل (setup همان دستور
-   آماده را چاپ می‌کند؛ `maxrouter` لازم نیست روی PATH باشد). خروجی JSON
-   است و زیر آن راهنمای ساده فارسی/انگلیسی قدم بعدی را می‌گوید.
-   `doctor` هم قدم اول را بالای گزارش می‌نویسد.
-
-ورود به سایت و «Verify you are human» همیشه با دست خودتان در همان تب
-است. هیچ کوکی، رمز یا توکنی را در چت، issue یا فایل نفرستید.
+## Windows troubleshooting
 
 Plain guide — if Connect fails, keep only one browser open (the Chrome
 or Edge that holds the MaxRouter extension; never a second browser)
@@ -274,7 +266,7 @@ and check in order:
    setup and the `.reg` step.
 6. Then run `existing-browser ping` with the full path (setup prints
    the ready command; `maxrouter` need not be on PATH). The output is
-   JSON with a plain Persian/English next step under it, and `doctor`
+   JSON with a plain English next step under it, and `doctor`
    prints the first step at the top of its report.
 
 Sign-in and "Verify you are human" are always yours to do in that

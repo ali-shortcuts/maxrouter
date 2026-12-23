@@ -30,7 +30,7 @@ Commands:
   accounts list|add|rename|enable|disable|set-active|remove ...  (up to five accounts per site; see below)
   inspect <site-id>  (local graphical desktop and interactive terminal)
   existing-browser setup [--extension-id <id>] [--browser chrome|edge]
-  existing-browser ping|open <site-id>|state <site-id>  (tab in already-open Chrome/Edge via extension; plain Persian/English next step printed after the JSON)
+  existing-browser ping|open <site-id>|state <site-id>|discover <site-id>  (tab in already-open Chrome/Edge via extension; plain English next step printed after the JSON)
   forget <site-id> <profile-uuid> --confirm
   forget <site-id> --mapping-profile --confirm  (delete the preserved mapping profile reused by Connect while the chat map is missing)
 
@@ -162,9 +162,10 @@ if (bundleArgs) {
       process.exitCode = 1
     }
   }
-} else if (command === "existing-browser" && ["ping", "open", "state"].includes(siteId)
+} else if (command === "existing-browser" && ["ping", "open", "state", "discover"].includes(siteId)
   && (siteId === "ping" ? rest.length === 0 : rest.length === 1)) {
-  const type = siteId === "ping" ? "ping" : siteId === "open" ? "open-site" : "site-state"
+  const type = siteId === "ping" ? "ping" : siteId === "open" ? "open-site"
+    : siteId === "discover" ? "discover-models" : "site-state"
   const started = Date.now()
   try {
     const result = await sendExistingBrowserCommand({ type, requestId: randomUUID(), ...(type === "ping" ? {} : { siteId: rest[0] }) })

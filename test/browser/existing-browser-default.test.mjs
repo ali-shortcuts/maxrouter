@@ -89,7 +89,7 @@ describe("existing-browser is the default path", () => {
         { type: "ping", requestId: "request-1" },
         { paths: { tokenFile: join(dir, "missing.token"),
           ipcPath: join(dir, "missing.sock") } }))
-        .rejects.toThrow(/EXISTING_BROWSER_NOT_SET_UP: no second Chrome window was opened\. One-time setup:.*Load unpacked/)
+        .rejects.toThrow(/EXISTING_BROWSER_NOT_SET_UP: [\s\S]*setup-windows\.ps1[\s\S]*Load unpacked/)
     } finally { await rm(dir, { recursive: true, force: true }) }
     // And through the provider default path: the sender is the only
     // route tried; authorize refuses with the bridge code instead
@@ -181,5 +181,34 @@ describe("existing-browser is the default path", () => {
       else process.env.MAXROUTER_CONFIG_DIR = old
       await rm(dir, { recursive: true, force: true })
     }
+  })
+})
+
+// Owner live defect 2026-12-23: CLI state arena was ready with
+// contentExtensionVersion 0.6, but Magpie Connect Arena failed
+// EXISTING_BROWSER_RESPONSE_INVALID. The real sender annotates
+// open-site/site-state replies with clientVersion +
+// contentVersionSkew; runtime revalidation must accept its own
+// closed annotation shapes, not reject the live Arena reply.
+describe("annotated tab-state replies survive runtime revalidation", () => {
+  test("arena connect: annotated open-site then discover lists models", async () => {
+    const sender = async (command) => {
+      if (command.type === "open-site")
+        return { requestId: command.requestId, ok: true, siteId: "arena",
+          origin: "https://arena.ai", state: "ready", created: true,
+          session: "browser-managed", guidance: "none",
+          contentExtensionVersion: "0.6", clientVersion: "0.6",
+          contentVersionSkew: false }
+      if (command.type === "discover-models")
+        return { requestId: command.requestId, ok: true, dispatched: false,
+          models: [{ label: "GPT-5.2", value: "GPT-5.2" }] }
+      throw new Error(`unexpected command ${command.type}`)
+    }
+    const runtime = new ExistingBrowserRuntime("arena", {}, sender)
+    const flow = await runtime.authorize("browser")
+    const credential = await flow.callback()
+    const models = await runtime.models(credential.access)
+    expect([...models.values()].map((row) => row.name)).toEqual(["GPT-5.2"])
+    await runtime.dispose()
   })
 })

@@ -360,6 +360,12 @@ export function classifyBugError(error) {
     errorClass = "invalid-request"; retrySafety = "manual"
   } else if (CONNECTIONS_CODE.test(code)) {
     errorClass = "not-connected"; retrySafety = "manual"
+  } else if (code === "EXISTING_BROWSER_RESPONSE_INVALID"
+      || code === "BROWSER_RESPONSE_INVALID") {
+    // A bridge reply failed closed-shape validation; the rejected
+    // field name rides along (validationField) so the particle says
+    // exactly what was refused, never "unknown".
+    errorClass = "response-invalid"; retrySafety = "manual"
   } else if (UNKNOWN_BRIDGE_CODE.test(code) || MONITOR_UNSAFE_CODE.test(code)) {
     errorClass = "unknown"; retrySafety = "unknown"
   } else if (STATE_UNPROVEN_CODE.test(code)) {
@@ -461,7 +467,11 @@ export function classifyBugError(error) {
   } else if (code.startsWith("INVALID_") || code.includes("UNSUPPORTED")) {
     errorClass = "invalid-request"; retrySafety = "manual"
   }
-  return { class: errorClass, code, name, retrySafety }
+  const validationField = typeof source.validationField === "string"
+    && /^[A-Za-z][A-Za-z0-9]{0,40}$/.test(source.validationField)
+    ? source.validationField : null
+  return { class: errorClass, code, name, retrySafety,
+    ...(validationField ? { validationField } : {}) }
 }
 function pageOf(value, error) {
   const snapshot = plain(error?.snifferSnapshot) ? error.snifferSnapshot : {}
@@ -1278,7 +1288,8 @@ export function sanitizeBugEvent(input = {}) {
     durationMs: boundedInt(source.durationMs, 7 * 24 * 3600_000) ?? 0,
     host: hostOf(source.host),
     model: modelOf(source.model, source.site),
-    error: error ? { class: error.class, code: error.code, name: error.name } : null,
+    error: error ? { class: error.class, code: error.code, name: error.name,
+      ...(error.validationField ? { validationField: error.validationField } : {}) } : null,
     page: pageOf(source.page, source.error),
     retry: {
       safety,

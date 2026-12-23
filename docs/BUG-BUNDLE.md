@@ -10,7 +10,7 @@ maxrouter bugs bundle
 
 This writes `maxrouter-bug-bundle.json` next to the bug-monitor
 files (see [DIAGNOSTICS.md](DIAGNOSTICS.md)) and prints the exact
-path plus the next step in English and Persian: **send only this
+path plus the next step in plain English: **send only this
 one file**. Nothing is uploaded automatically.
 
 Options:

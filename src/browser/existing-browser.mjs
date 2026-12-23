@@ -1,6 +1,8 @@
 import { createConnection } from "node:net"
 import { homedir, tmpdir } from "node:os"
 import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { existingBrowserNotSetUpGuidance } from "./existing-browser-guidance.mjs"
 import { chmod, lstat, mkdir, open, readFile, rm } from "node:fs/promises"
 import { constants as fsConstants } from "node:fs"
 import {
@@ -106,15 +108,17 @@ export function existingBrowserVersionSkew({
 // the default path must fail precisely here instead of silently
 // launching a second Chrome window/profile. Chrome/Edge cannot
 // silently install an extension, so Load unpacked is manual once.
+// The plugin knows where it is installed even when Magpie does not
+// show a path: derive the exact extension folder + helper script
+// from this file's location so first-run guidance names real paths
+// on the owner's machine instead of "the MaxRouter extension folder".
+const PACKAGE_ROOT = dirname(dirname(dirname(
+  fileURLToPath(import.meta.url))))
 export const EXISTING_BROWSER_SETUP_GUIDANCE =
-  "no second Chrome window was opened. One-time setup: in your "
-  + "already-open Chrome/Edge open chrome://extensions "
-  + "(edge://extensions in Edge), turn on Developer mode, choose "
-  + "Load unpacked and select the MaxRouter extension folder, run "
-  + "the existing-browser setup (the extension ID is pinned; "
-  + "--extension-id may be omitted), confirm the "
-  + "registry file once (Windows), restart the browser once, then "
-  + "reconnect. Exact steps: docs/EXISTING-BROWSER.md"
+  existingBrowserNotSetUpGuidance({
+    extensionFolder: join(PACKAGE_ROOT, "extension"),
+    helperScript: join(PACKAGE_ROOT, "scripts", "setup-windows.ps1")
+  })
 // Host credential profile sentinel: there is no isolated profile in
 // this mode, so the credential access field carries this fixed UUID
 // (a valid profile-id shape for hosts) and the refresh marker names
@@ -147,7 +151,14 @@ const CONVERSATION_KEY = /^[A-Za-z0-9._:-]{1,256}$/
 export const isExistingBrowserSiteId = (value) =>
   typeof value === "string" && Object.hasOwn(EXISTING_BROWSER_SITES, value)
 const invalidCommand = () => new Error("EXISTING_BROWSER_COMMAND_INVALID")
-const invalidResponse = () => new Error("EXISTING_BROWSER_RESPONSE_INVALID")
+// Field-naming diagnostic (no values): owner evidence must say
+// WHICH field failed validation, never page content or secrets.
+const invalidResponse = (field = null) => Object.assign(new Error(
+  "EXISTING_BROWSER_RESPONSE_INVALID"
+  + (field && /^[A-Za-z][A-Za-z0-9]{0,40}$/.test(field)
+    ? `: field ${field} failed validation; nothing was trusted` : "")),
+  field && /^[A-Za-z][A-Za-z0-9]{0,40}$/.test(field)
+    ? { validationField: field } : {})
 function exactKeys(value, allowed, required) {
   const keys = Object.keys(value)
   return keys.every((key) => allowed.includes(key))
@@ -217,8 +228,16 @@ export function validateExistingBrowserCommand(value) {
 export function validateExistingBrowserResponse(value, requestId, commandType = null) {
   if (!value || typeof value !== "object" || Array.isArray(value) || value.requestId !== requestId
     || typeof value.ok !== "boolean") throw invalidResponse()
-  const allowed = new Set(["requestId", "ok", "siteId", "tabId", "windowId", "origin", "state", "created", "error", "session", "guidance", "models", "text", "dispatched", "extensionId", "extensionVersion", "hostVersion", "contentExtensionVersion"])
-  if (Object.keys(value).some((key) => !allowed.has(key))) throw invalidResponse()
+  const allowed = new Set(["requestId", "ok", "siteId", "tabId", "windowId", "origin", "state", "created", "error", "session", "guidance", "models", "text", "dispatched", "extensionId", "extensionVersion", "hostVersion", "contentExtensionVersion",
+    // Own-sender annotations (sendExistingBrowserCommand): ping
+    // verdict + tab-state content-version skew. Closed shapes
+    // below; runtime revalidation must accept its own annotations
+    // (owner live defect 2026-12-23: annotated Arena open-site
+    // reply was rejected as malformed in Magpie Connect).
+    "clientVersion", "contentVersionSkew", "expectedExtensionId",
+    "identityMismatch", "versionSkew"])
+  const unknownKey = Object.keys(value).find((key) => !allowed.has(key))
+  if (unknownKey) throw invalidResponse(unknownKey)
   if (value.siteId !== undefined && !isExistingBrowserSiteId(value.siteId)) throw invalidResponse()
   if (value.origin !== undefined && value.origin !== EXISTING_BROWSER_SITES[value.siteId]?.origin)
     throw invalidResponse()
@@ -242,6 +261,15 @@ export function validateExistingBrowserResponse(value, requestId, commandType = 
     if (value[key] !== undefined
       && !validExistingBrowserVersion(value[key]))
       throw invalidResponse()
+  if (value.clientVersion !== undefined
+    && !validExistingBrowserVersion(value.clientVersion))
+    throw invalidResponse("clientVersion")
+  for (const key of ["contentVersionSkew", "identityMismatch", "versionSkew"])
+    if (value[key] !== undefined && typeof value[key] !== "boolean")
+      throw invalidResponse(key)
+  if (value.expectedExtensionId !== undefined
+    && !/^[a-p]{32}$/.test(value.expectedExtensionId))
+    throw invalidResponse("expectedExtensionId")
   if (value.created !== undefined && typeof value.created !== "boolean")
     throw invalidResponse()
   if (value.dispatched !== undefined && typeof value.dispatched !== "boolean")
@@ -286,7 +314,17 @@ export function validateExistingBrowserResponse(value, requestId, commandType = 
     // reload is then visible instead of dead data.
     if (commandType !== "open-site" && commandType !== "site-state"
       && value.contentExtensionVersion !== undefined)
-      throw invalidResponse()
+      throw invalidResponse("contentExtensionVersion")
+    if (commandType !== "open-site" && commandType !== "site-state"
+      && commandType !== "ping"
+      && (value.clientVersion !== undefined
+        || value.contentVersionSkew !== undefined))
+      throw invalidResponse("clientVersion")
+    if (commandType !== "ping"
+      && (value.expectedExtensionId !== undefined
+        || value.identityMismatch !== undefined
+        || value.versionSkew !== undefined))
+      throw invalidResponse("versionSkew")
   }
   return Object.freeze({ ...value, ...(models ? { models } : {}) })
 }

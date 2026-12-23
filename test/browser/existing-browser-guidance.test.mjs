@@ -6,10 +6,10 @@ import {
 import { parseExistingBrowserSetupArgs } from "../../src/browser/existing-browser-setup.mjs"
 import { formatReport } from "../../src/doctor.mjs"
 
-// Lane E: Windows existing-browser usability. The owner reads Persian;
-// every exact failure point must name the one next step in plain
-// Persian and English, keep the one already-open browser, and never
-// show a cookie, token, password or private URL.
+// Windows existing-browser usability: every exact failure point
+// names the one next step in plain English (repo is English-only,
+// owner rule 2026-12-23), keeps the one already-open browser, and
+// never shows a cookie, token, password or private URL.
 
 test("setup guidance: full-path ping, registry Yes, full restart, one browser", () => {
   const text = existingBrowserSetupGuidance({
@@ -17,8 +17,7 @@ test("setup guidance: full-path ping, registry Yes, full restart, one browser", 
     registryFile: "C:\\Users\\Ali\\.config\\maxrouter\\maxrouter-existing-browser.reg",
     pingCommand: '& "C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\Ali\\maxrouter\\bin\\maxrouter.mjs" existing-browser ping'
   })
-  // Persian and English, plain steps.
-  expect(text).toContain("راهنمای ساده")
+  expect(text).not.toMatch(/[\u0600-\u06ff]/u)
   expect(text).toContain("Plain guide")
   // The exact registry file and the Yes confirmation.
   expect(text).toContain("maxrouter-existing-browser.reg")
@@ -31,7 +30,6 @@ test("setup guidance: full-path ping, registry Yes, full restart, one browser", 
   expect(text).toContain("Microsoft Edge")
   expect(text.toLowerCase()).toContain("fully close")
   expect(text.toLowerCase()).toContain("one browser")
-  expect(text).toContain("یک مرورگر")
   // Moving the folder breaks the bridge: say so before it happens.
   expect(text.toLowerCase()).toContain("do not move")
 })
@@ -48,7 +46,7 @@ test("setup guidance: chrome named, no registry step off Windows", () => {
 
 test("result guidance: ping ok, challenge, login, not-open, unknown", () => {
   const ping = existingBrowserResultGuidance("ping", { ok: true, state: "ready" })
-  expect(ping).toContain("راهنمای ساده")
+  expect(ping).toContain("Plain guide")
   expect(ping.toLowerCase()).toContain("connected")
   expect(ping.toLowerCase()).toContain("keep")
   const challenge = existingBrowserResultGuidance("state",
@@ -82,7 +80,7 @@ test("failure guidance: not-set-up / not-connected checklist, no secrets", () =>
   for (const code of ["EXISTING_BROWSER_NOT_SET_UP", "EXISTING_BROWSER_NOT_CONNECTED",
     "EXISTING_BROWSER_UNAUTHORIZED", "EXISTING_BROWSER_TIMEOUT"]) {
     const text = existingBrowserFailureGuidance(code)
-    expect(text).toContain("راهنمای ساده")
+    expect(text).toContain("Plain guide")
     expect(text.toLowerCase()).toContain("one browser")
     expect(text).not.toMatch(/cookie value|token is|password is/i)
   }
@@ -93,15 +91,15 @@ test("failure guidance: not-set-up / not-connected checklist, no secrets", () =>
 test("doctor guidance names the first step only for existing-browser sites", () => {
   const text = existingBrowserDoctorGuidance(["arena", "duckai"])
   expect(text).toContain("arena")
-  expect(text).toContain("راهنمای ساده")
+  expect(text).toContain("Plain guide")
   expect(text).toContain("existing-browser ping")
   expect(existingBrowserDoctorGuidance([])).toBe("")
   const report = formatReport({ ok: false, checks: [], bugMonitor: null,
     sites: [{ id: "arena", existingBrowser: true }] })
   expect(report).toStartWith("MaxRouter doctor:")
-  expect(report).toContain("راهنمای ساده")
+  expect(report).toContain("Plain guide")
   const plain = formatReport({ ok: true, checks: [], bugMonitor: null, sites: [] })
-  expect(plain).not.toContain("راهنمای ساده")
+  expect(plain).not.toContain("Plain guide")
 })
 
 test("setup args: = form, trimmed id, duplicates refused", () => {
@@ -130,4 +128,37 @@ test("setup args: = form, trimmed id, duplicates refused", () => {
   expect(parseExistingBrowserSetupArgs(
     ["--extension-id", "abcdefghijklmnopabcdefghijklmnop", "--browser=opera"]))
     .toBeNull()
+})
+
+test("not-set-up guidance: plain English, exact folder, one helper command", async () => {
+  const { existingBrowserNotSetUpGuidance } =
+    await import("../../src/browser/existing-browser-guidance.mjs")
+  const text = existingBrowserNotSetUpGuidance({
+    extensionFolder: "C:\\Users\\Ali\\maxrouter-0.6\\package\\extension",
+    helperScript: "C:\\Users\\Ali\\maxrouter-0.6\\package\\scripts\\setup-windows.ps1"
+  })
+  expect(text).toContain("One-time setup is not done")
+  expect(text).not.toMatch(/[\u0600-\u06ff]/u)
+  expect(text).toContain("C:\\Users\\Ali\\maxrouter-0.6\\package\\extension")
+  expect(text).toContain("setup-windows.ps1")
+  expect(text).toContain("-Browser chrome")
+  expect(text.toLowerCase()).toContain("load unpacked")
+  expect(text.toLowerCase()).toContain("cannot install")
+  // Short: the owner was stuck on a long English paragraph.
+  expect(text).toContain("OpenJS.NodeJS.LTS")
+  expect(text.length).toBeLessThan(1200)
+})
+
+test("windows helper ships in tarball and guides manual load-unpacked", async () => {
+  const { readFileSync, existsSync } = await import("node:fs")
+  const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"))
+  expect(pkg.files).toContain("scripts/setup-windows.ps1")
+  const scriptUrl = new URL("../../scripts/setup-windows.ps1", import.meta.url)
+  expect(existsSync(scriptUrl)).toBe(true)
+  const script = readFileSync(scriptUrl, "utf8")
+  for (const needle of ["Load unpacked", "chrome://extensions", "edge://extensions",
+    "setup-existing-browser.mjs", "existing-browser ping", "Set-Clipboard",
+    "Developer mode", ".reg", "OpenJS.NodeJS.LTS", "winget install", "npm.cmd", "system tray", "NEW PowerShell"])
+    expect(script).toContain(needle)
+  expect(script.toLowerCase()).not.toContain("silently install")
 })

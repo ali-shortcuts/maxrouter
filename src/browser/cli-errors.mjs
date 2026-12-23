@@ -108,14 +108,22 @@ function safeDetail(code, error) {
   if (!message.startsWith(prefix)) return null
   const detail = message.slice(prefix.length).replace(/\s+/g, " ").trim()
   // Bound covers this project's longest fixed guidance string (the
-  // existing-browser one-time setup guidance, 440 chars); anything
-  // longer is not a fixed local string and stays code-only.
-  if (!detail || detail.length > 600) return null
+  // existing-browser first-run guidance with this machine's exact
+  // extension/helper paths); anything longer is not a fixed local
+  // string and stays code-only.
+  if (!detail || detail.length > 1400) return null
   if (/https?:\/\/|www\./i.test(detail)) return null
   if (/[^\s@]+@[^\s@]+\.[^\s@]+/.test(detail)) return null
   if (/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(detail)) return null
-  if (/(^|\s)(\/home\/|\/Users\/|\/tmp\/|\/var\/|[A-Za-z]:\\)/.test(detail)) return null
-  if (/[A-Za-z0-9+/=_-]{40,}/.test(detail)) return null
+  // Absolute paths stay hidden except the owner's own MaxRouter
+  // extension/helper paths in the first-run setup guidance, which
+  // are exactly what he must click/run (owner defect 2026-12-23).
+  const ownSetupPaths = (code === "EXISTING_BROWSER_NOT_SET_UP"
+    || code === "EXISTING_BROWSER_NOT_CONNECTED")
+    && detail.includes("setup-windows.ps1")
+  if (!ownSetupPaths
+    && /(^|\s)(\/home\/|\/Users\/|\/tmp\/|\/var\/|[A-Za-z]:\\)/.test(detail)) return null
+  if (!ownSetupPaths && /[A-Za-z0-9+/=_-]{40,}/.test(detail)) return null
   if (/[\u0000-\u001f\u007f]/.test(detail)) return null
   return detail
 }
