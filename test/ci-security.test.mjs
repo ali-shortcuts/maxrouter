@@ -40,16 +40,22 @@ test("CI browser shards run every browser node test file", () => {
 
 test("CI browser matrix shards are distinct and complete", () => {
   const ci = readText("../.github/workflows/ci.yml")
-  const labels = [...ci.matchAll(/label: ((?:ui|files)-\d+\/8)/g)]
+  const labels = [...ci.matchAll(/label: ((?:ui|files)-\d+\/(?:9|3))/g)]
     .map((m) => m[1])
   expect(labels.sort()).toEqual([
-    ...Array.from({ length: 8 }, (_, i) => `files-${i + 1}/8`),
-    ...Array.from({ length: 8 }, (_, i) => `ui-${i + 1}/8`)
-  ])
-  const uiShards = [...ci.matchAll(/ui_shard: "(\d+)\/8"/g)].map((m) => m[1])
-  const fileShards = [...ci.matchAll(/file_shard: "(\d+)\/8"/g)].map((m) => m[1])
-  expect(uiShards.sort()).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"])
-  expect(fileShards.sort()).toEqual(["1", "2", "3", "4", "5", "6", "7", "8"])
+    ...Array.from({ length: 3 }, (_, i) => `files-${i + 1}/3`),
+    ...Array.from({ length: 9 }, (_, i) => `ui-${i + 1}/9`)
+  ].sort())
+  const uiShards = [...ci.matchAll(/ui_shard: "(\d+)\/9"/g)].map((m) => m[1])
+  const fileShards = [...ci.matchAll(/file_shard: "(\d+)\/3"/g)].map((m) => m[1])
+  expect(uiShards.sort((a, b) => a - b))
+    .toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"])
+  expect(fileShards.sort()).toEqual(["1", "2", "3"])
+  // Heavy jobs fit the 20-concurrent free-plan ceiling exactly:
+  // 4 unit + 2 audit + DSH types + 12 browser + package = 20, so
+  // long shards never queue behind short ones on a single PR.
+  expect(ci).toContain("docs_only")
+  expect(ci).toContain("docs gate (version, package, CI truth)")
   // Every browser node file is listed exactly once in the file shards
   // (ui.node.mjs runs in its own ui shards, exactly once there).
   const files = readdirSync(new URL("./browser/", import.meta.url))
