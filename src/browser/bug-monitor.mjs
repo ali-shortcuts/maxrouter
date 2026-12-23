@@ -81,6 +81,7 @@ const COUNT_KEYS = ["models", "tools", "dispatchCount", "repairCount", "answerCo
   // Cookie rows dropped by rule family (counts only, never names).
   "droppedExpired", "droppedWrongSite", "droppedGoogle",
   "droppedPartitioned", "droppedMissingDomain", "droppedMalformed",
+  "droppedTooLarge",
   // Turn particles dropped by the per-turn cap/heartbeat sub-cap,
   // named on the next recorded particle instead of vanishing.
   "droppedParticles"]

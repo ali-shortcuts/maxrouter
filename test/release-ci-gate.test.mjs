@@ -12,7 +12,7 @@ const skippedDuplicates = (startId) => REQUIRED_CHECKS.map((name, i) => ({
 
 test("release gate: green main checks pass", () => {
   expect(evaluateCheckRuns(green()).ok).toBe(true)
-  expect(REQUIRED_CHECKS.length).toBe(22)
+  expect(REQUIRED_CHECKS.length).toBe(24)
 })
 
 test("release gate: skipped tag duplicates do not supersede green main checks", () => {
