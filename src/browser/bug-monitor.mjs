@@ -555,7 +555,7 @@ export const BUG_CAUSES = Object.freeze(["none", "human-verification",
   "cookie-rejected", "model-unavailable", "uncertain-dispatch",
   "tool-guard", "timeout", "launch-failed", "terms-required",
   "cancelled", "invalid-request", "site-error", "not-connected",
-  "one-browser-blocked", "owner-choice-required", "state-unproven",
+  "one-browser-blocked", "owner-choice-required", "state-unproven", "response-invalid",
   "unknown"])
 export const BUG_NEXT_ACTIONS = Object.freeze(["none",
   "solve-verification-in-site-tab", "sign-in-manually-in-site-tab",
@@ -670,10 +670,12 @@ function causeNextOf({ errorClass, code, gate, outcome, dispatched, stage,
     return { cause: "invalid-request", nextAction: "fix-request-and-retry" }
   if (code === "EXISTING_BROWSER_TIMEOUT")
     return { cause: "timeout", nextAction: "check-site-tab-manually" }
+  if (code === "EXISTING_BROWSER_RESPONSE_INVALID")
+    return { cause: "response-invalid", nextAction: "send-bug-monitor-file" }
   if (/EXISTING_BROWSER_/.test(code || ""))
     return { cause: "unknown", nextAction: "check-site-tab-manually" }
   if (/^BROWSER_RESPONSE_(?:INVALID|TOO_LARGE)$/.test(code || ""))
-    return { cause: "unknown", nextAction: "check-site-tab-manually" }
+    return { cause: "response-invalid", nextAction: "send-bug-monitor-file" }
   // An unmapped Arena section is a mapping stop, not a tool guard;
   // a router label that needs the owner's explicit choice is an
   // owner-choice stop, never an inferred section/model.
@@ -972,6 +974,9 @@ export function classifyBugCode(code) {
     return { errorClass: "uncertain", httpStatus: null }
   if (/PROSE_ACTION_CLAIM|MARKER_DRIFT|AGENT_LOOP|AGENT_GUARD|AGENT_STEP/.test(code))
     return { errorClass: "guard", httpStatus: http }
+  if (code === "EXISTING_BROWSER_RESPONSE_INVALID"
+      || code === "BROWSER_RESPONSE_INVALID")
+    return { errorClass: "response-invalid", httpStatus: null }
   if (code.startsWith("MODEL_TEST_")) return { errorClass: "model-test", httpStatus: http }
   if (/(LOGIN_REQUIRED|HTTP_401|ARENA_ORIGIN_REQUIRED|SESSION_EXPIRED)/.test(code))
     return { errorClass: "login-required", httpStatus: /(HTTP_401|^BROWSER_LOGIN_REQUIRED$)/.test(code) ? 401 : null }
