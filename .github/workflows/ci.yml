@@ -330,7 +330,7 @@ jobs:
           MULTIVERSE_PUBLIC_UI_REVIEW: 'yes'
           MULTIVERSE_GUEST_CHAT_REVIEW: ${{ contains(github.event.head_commit.message, '[guest-chat-review]') && 'yes' || 'no' }}
         run: xvfb-run --auto-servernum node scripts/review-public-ui.mjs
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: public-ui-${{ github.sha }}
@@ -356,7 +356,7 @@ jobs:
           MULTIVERSE_PUBLIC_UI_REVIEW: 'yes'
           MULTIVERSE_ARENA_SURFACE_REVIEW: 'yes'
         run: xvfb-run --auto-servernum node scripts/review-public-ui.mjs
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: arena-public-ui-${{ github.sha }}
@@ -381,7 +381,7 @@ jobs:
           CI: 'true'
           MULTIVERSE_GUEST_DOM_REVIEW: 'yes'
         run: xvfb-run --auto-servernum node scripts/review-guest-dom.mjs
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: guest-dom-${{ github.sha }}
@@ -406,7 +406,7 @@ jobs:
           CI: 'true'
           MULTIVERSE_GEMMA_BRIDGE_REVIEW: ${{ contains(github.event.head_commit.message, '[gemma-prepare-review]') && 'prepare' || 'yes' }}
         run: xvfb-run --auto-servernum node scripts/review-gemma-bridge.mjs
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: gemma-bridge-${{ github.sha }}
@@ -431,7 +431,7 @@ jobs:
           CI: 'true'
           MULTIVERSE_GEMMA_SECOND_MODEL_REVIEW: 'yes'
         run: xvfb-run --auto-servernum node scripts/review-gemma-second-model.mjs
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: gemma-second-model-${{ github.sha }}
@@ -456,7 +456,7 @@ jobs:
           CI: 'true'
           MULTIVERSE_DUCKAI_UI_REVIEW: 'yes'
         run: xvfb-run --auto-servernum node scripts/review-duckai-ui.mjs
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: duckai-ui-${{ github.sha }}
@@ -481,7 +481,7 @@ jobs:
           CI: 'true'
           MULTIVERSE_NEW_LIVE_FLOW: ${{ contains(github.event.head_commit.message, '[prepare-flow-review]') && 'prepare' || contains(github.event.head_commit.message, '[gemma-runtime-flow]') && 'gemma' || 'yes' }}
         run: xvfb-run --auto-servernum node scripts/review-live-flow.mjs
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: live-flow-${{ github.sha }}
@@ -506,7 +506,7 @@ jobs:
           CI: 'true'
           MULTIVERSE_ACCESS_GATE_REVIEW: ${{ contains(github.event.head_commit.message, '[arena-send-review]') && 'arena' || 'yes' }}
         run: xvfb-run --auto-servernum node scripts/review-access-gates.mjs
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: access-gates-${{ github.sha }}
@@ -531,7 +531,7 @@ jobs:
           CI: 'true'
           MULTIVERSE_DUCK_DIAGNOSTIC: ${{ contains(github.event.head_commit.message, '[duckai-diagnostic-prepare]') && 'prepare' || 'yes' }}
         run: timeout --signal=TERM --kill-after=5s 240s xvfb-run --auto-servernum node scripts/review-duckai-diagnostic.mjs
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: duckai-diagnostic-${{ github.sha }}
