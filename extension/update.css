@@ -1,0 +1,22 @@
+body {
+  font-family: system-ui, sans-serif;
+  margin: 12px;
+  min-width: 280px;
+  color: #1a1a1a;
+}
+h1 { font-size: 15px; margin: 0 0 8px; }
+h2 { font-size: 13px; margin: 0 0 6px; }
+#maxrouter-update {
+  border-top: 1px solid #ccc;
+  padding-top: 10px;
+}
+#maxrouter-update-status { margin: 0 0 4px; font-size: 13px; }
+#maxrouter-update-detail {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: #555;
+  white-space: pre-line;
+}
+button { font-size: 13px; padding: 5px 10px; margin-right: 6px; }
+button:disabled { opacity: 0.55; }
+#maxrouter-update-apply { font-weight: 600; }

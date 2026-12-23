@@ -56,6 +56,9 @@ function connect() {
     for (const waiter of popupPending.values())
       waiter.reject(new Error("EXISTING_BROWSER_NOT_CONNECTED"));
     popupPending.clear();
+    for (const waiter of updateWaiters.values())
+      waiter({ ok: false, error: "SELF_UPDATE_FAILED" });
+    updateWaiters.clear();
   });
   port.onMessage.addListener((message) => {
     if (message?.type === "popup-result") {
@@ -66,6 +69,12 @@ function connect() {
       else waiter.reject(new Error(
         /^[A-Z][A-Z0-9_]{2,63}$/.test(message.error || "")
           ? message.error : "EXISTING_BROWSER_POPUP_FAILED"));
+      return;
+    }
+    const updateWaiter = updateWaiters.get(message?.requestId);
+    if (updateWaiter) {
+      updateWaiters.delete(message.requestId);
+      updateWaiter(message);
       return;
     }
     void handle(message);
@@ -618,4 +627,110 @@ chrome.runtime.onMessage?.addListener((message, sender, sendResponse) => {
 });
 chrome.runtime.onInstalled.addListener(connect);
 chrome.runtime.onStartup.addListener(connect);
+chrome.runtime.onInstalled.addListener(() => {
+  connect();
+  void checkForUpdate();
+});
+chrome.runtime.onStartup.addListener(() => {
+  connect();
+  void checkForUpdate();
+});
+// connect() + the startup update check run at the end of this
+// file, after the update section's state is initialized.
+
+// --- Self-update -------------------------------------------------
+// The popup (update.js) sends maxrouter-update-check /
+// maxrouter-update-apply here; this worker forwards the closed
+// {type, requestId} shape to the native host, which owns the
+// pinned GitHub check/download/verify/replace (see
+// src/browser/self-update.mjs). The extension itself never
+// fetches the network and needs no extra permission: the badge
+// and popup come from the manifest action. An unpacked extension
+// cannot use Chrome Web Store silent updates, so after a
+// successful apply this worker reloads the extension and the
+// fresh worker's startup check above is the re-ping verify.
+const updateWaiters = new Map();
+let updateState = null;
+let updateInFlight = null;
+let updateInFlightType = null;
+function setUpdateBadge(state) {
+  try {
+    const available = state?.ok === true
+      && state.state === "update-available";
+    void chrome.action?.setBadgeText({ text: available ? "NEW" : "" });
+    if (available)
+      void chrome.action?.setBadgeBackgroundColor({ color: "#b3261e" });
+  } catch {}
+}
+function requestUpdate(type, timeoutMs, force = false) {
+  // One request at a time, but an apply must never silently
+  // resolve as the check that happened to be in flight (or the
+  // reverse): a different type queues behind the current one.
+  if (updateInFlight) {
+    if (updateInFlightType === type) return updateInFlight;
+    return updateInFlight.then(() => requestUpdate(type, timeoutMs, force));
+  }
+  updateInFlightType = type;
+  const requestId = `upd-${Date.now().toString(36)}-`
+    + Math.random().toString(36).slice(2, 10);
+  updateInFlight = new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      updateWaiters.delete(requestId);
+      resolve({ ok: false, error: "SELF_UPDATE_CHECK_FAILED" });
+    }, timeoutMs);
+    updateWaiters.set(requestId, (message) => {
+      clearTimeout(timer);
+      resolve(message && typeof message === "object"
+        ? message : { ok: false, error: "SELF_UPDATE_FAILED" });
+    });
+    try {
+      connect().postMessage({ type, requestId, ...(force ? { force: true } : {}) });
+    } catch {
+      clearTimeout(timer);
+      updateWaiters.delete(requestId);
+      resolve({ ok: false, error: "SELF_UPDATE_FAILED" });
+    }
+  }).then((state) => {
+    updateInFlight = null;
+    updateInFlightType = null;
+    updateState = state;
+    setUpdateBadge(state);
+    return state;
+  });
+  return updateInFlight;
+}
+function checkForUpdate(force = false) {
+  return requestUpdate("self-update-check", 45000, force);
+}
+async function applyUpdate() {
+  const state = await requestUpdate("self-update-apply", 240000);
+  if (state?.ok === true && state.state === "updated") {
+    // Let the popup render the result, then reload so Chrome
+    // picks up the replaced extension files. Tabs, sign-ins and
+    // the native-host registration are untouched by a reload.
+    setTimeout(() => chrome.runtime.reload(), 1000);
+  }
+  return state;
+}
+chrome.runtime.onMessage?.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "maxrouter-update-check") {
+    void checkForUpdate(true).then(sendResponse);
+    return true;
+  }
+  if (message?.type === "maxrouter-update-apply") {
+    void applyUpdate().then(sendResponse);
+    return true;
+  }
+  if (message?.type === "maxrouter-update-state") {
+    sendResponse(updateState
+      ?? { ok: false, error: "SELF_UPDATE_CHECK_FAILED" });
+    return false;
+  }
+  return false;
+});
 connect();
+// No check on plain worker load: MV3 workers restart often, and
+// the install/startup/popup checks (plus the native host's 6-hour
+// cache) already surface every release. After a self-update the
+// apply reply itself clears the badge before the reload, and the
+// next popup open force-checks against the new native host.
