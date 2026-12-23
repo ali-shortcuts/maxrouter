@@ -126,8 +126,8 @@ conversation at a time (close it before starting another).
 
 Chrome/Edge cannot silently install an extension, so this one-time
 setup is manual. It works from a plain git clone — no release
-tarball is required. The published v0.6 release tarball
-(`maxrouter-0.6.tgz`, 2026-12-23) can be used the same way, with
+tarball is required. The published v0.7 release tarball
+(`maxrouter-0.7.tgz`, 2026-12-23) can be used the same way, with
 its `package\extension` folder in place of the clone's `extension`
 folder; it carries the same default tab mode described here. The unpacked extension ID is
 pinned by the manifest `key` (`ibpmmkagcnggbcpcfpabebjlmcnlfebj`),
@@ -160,13 +160,13 @@ those files at a known path.
    `%USERPROFILE%\maxrouter\scripts\setup-existing-browser.mjs` and
    the CLI is `%USERPROFILE%\maxrouter\bin\maxrouter.mjs`.
 
-**Route B — release tarball (latest release: 0.6).** Extract
-`maxrouter-0.6.tgz` to `%USERPROFILE%\maxrouter-0.6`, install its CLI
+**Route B — release tarball (latest release: 0.7).** Extract
+`maxrouter-0.7.tgz` to `%USERPROFILE%\maxrouter-0.7`, install its CLI
 dependencies before verifying:
-`npm install --prefix "$env:USERPROFILE\maxrouter-0.6\package" --omit=dev --ignore-scripts --no-audit --no-fund`,
-and substitute `%USERPROFILE%\maxrouter-0.6\package\extension`,
-`%USERPROFILE%\maxrouter-0.6\package\scripts\setup-existing-browser.mjs`
-and `%USERPROFILE%\maxrouter-0.6\package\bin\maxrouter.mjs` for the
+`npm install --prefix "$env:USERPROFILE\maxrouter-0.7\package" --omit=dev --ignore-scripts --no-audit --no-fund`,
+and substitute `%USERPROFILE%\maxrouter-0.7\package\extension`,
+`%USERPROFILE%\maxrouter-0.7\package\scripts\setup-existing-browser.mjs`
+and `%USERPROFILE%\maxrouter-0.7\package\bin\maxrouter.mjs` for the
 clone paths in steps 2-7 below.
 
 **One-time setup (both routes).**
@@ -182,7 +182,7 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\maxrouter\scripts\set
 ```
 
 Tarball route: use
-`%USERPROFILE%\maxrouter-0.6\package\scripts\setup-windows.ps1`.
+`%USERPROFILE%\maxrouter-0.7\package\scripts\setup-windows.ps1`.
 Use `-Browser edge` for Edge. The manual steps below are the same
 sequence if you prefer doing them yourself.
 

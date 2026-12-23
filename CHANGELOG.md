@@ -4,7 +4,7 @@ All notable changes to this project are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7] - 2026-12-23
 
 - Existing-browser Connect validation (owner live defect 2026-12-23:
   Arena and Duck.ai tabs opened in the already-open Chrome, then

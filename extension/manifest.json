@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "MaxRouter Existing Browser",
-  "version": "0.6",
+  "version": "0.7",
   "description": "Opens one MaxRouter site tab in your already-open Chrome or Edge. No cookie access.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA8zMviUbqclEO3eB1kkQ/gQPmoQoDkWRvpJeIFgAzAIe4L/kYwmp/DdCJ9TmOu+hgc8PwpOzyX4bX+clsWftee86v5p4uyBNAPr7DqK+QlIzlwOnUTdE9TtQ424F3QrtVwUftx/9TMrt1AdssAKk+iTP14TpEYchI+n4WaGV6F6yml8TJ+zw1jouhIKdOwQDmAfmwMmQg3pBhH0erW7pQ0wbJS+LafOqktaUX64H0UuCjpUq0uT0nuyGwLeEX0hyT/Rpul9xi6zCfAjDs7kndchK9J3mevqGWn03+fZIXH55IHE9BNlwI29Yh1UYiSd52KLqC0fL+zz2VUafL1UnjtwIDAQAB",
   "background": {
