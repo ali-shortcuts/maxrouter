@@ -4,7 +4,7 @@ All notable changes to this project are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5] - 2026-12-22
+## [0.6] - 2026-12-23
 
 - Cookie import size truth (synthetic-Chrome proof, every paste
   shape x all eight sites): a cookie whose name+value exceeds
@@ -20,6 +20,14 @@ All notable changes to this project are documented here, following
   wave2 checkpoint-timeout / Duck.ai 418 profile-race root-cause
   fixes. The release CI gate now requires all 24 checks on the
   exact tagged commit.
+- CI speed and maintenance: browser shards rebalanced to the
+  20-job ceiling (9 UI + 3 files) with a docs-only fast path, and
+  GitHub Actions updated (CodeQL init+analyze together,
+  setup-node, checkout, upload-artifact), each merged only on
+  exact-head green CI.
+
+## [0.5] - 2026-12-22
+
 - One-command bug bundle: `maxrouter bugs bundle` writes one
   allowlist-only diagnostics file and prints, in Persian and English,
   exactly which single file to send. It contains tallies, site status
