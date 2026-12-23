@@ -17,8 +17,10 @@
 export const REQUIRED_CHECKS = [
   "unit (ubuntu-latest, node 20)",
   "unit (ubuntu-latest, node 22)",
+  "unit (ubuntu-latest, node 24)",
   "unit (windows-latest, node 22)",
   "dependency audit (runtime, high+ fails)",
+  "dependency audit (full tree incl. dev, high+ fails)",
   "DSH adapter types (0.3.0-rc.4)",
   "installed tarball smoke",
   ...Array.from({ length: 8 }, (_, i) =>

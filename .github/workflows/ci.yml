@@ -201,6 +201,7 @@ jobs:
             test/browser/agent-proof-arena-deepseek.node.mjs \
             test/browser/arena-driver.node.mjs \
             test/browser/cdp-launch.node.mjs \
+            test/browser/cookie-synthetic-chrome.node.mjs \
             test/browser/deepseek-driver.node.mjs \
             test/browser/deepseek-extension-audit.node.mjs \
             test/browser/deepseek-login-wall.node.mjs \

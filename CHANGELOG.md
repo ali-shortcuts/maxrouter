@@ -6,6 +6,20 @@ All notable changes to this project are documented here, following
 
 ## [0.5] - 2026-12-22
 
+- Cookie import size truth (synthetic-Chrome proof, every paste
+  shape x all eight sites): a cookie whose name+value exceeds
+  Chromium's 4096-byte storage limit now refuses at paste
+  validation (`cookie-too-large`, failing row named, counted as
+  `droppedTooLarge` in bulk) before any browser mutation.
+  Previously it passed validation, cleared the profile's existing
+  own-site session, then failed inside Chromium and misreported
+  `COOKIE_IMPORT_RESTART_REQUIRED`. The helper page now names
+  every parser rule (several row rules were silently omitted).
+- CI hardening: node 24 unit leg, full-tree (incl. dev) dependency
+  audit, shard heartbeat/timeouts, SHA-pinned actions, and the
+  wave2 checkpoint-timeout / Duck.ai 418 profile-race root-cause
+  fixes. The release CI gate now requires all 24 checks on the
+  exact tagged commit.
 - One-command bug bundle: `maxrouter bugs bundle` writes one
   allowlist-only diagnostics file and prints, in Persian and English,
   exactly which single file to send. It contains tallies, site status

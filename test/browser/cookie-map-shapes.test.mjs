@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import {
-  parseSiteCookies, SITE_COOKIE_MAP, COOKIE_PASTE_SHAPES
+  cookieMonitorCounts, parseSiteCookies, SITE_COOKIE_MAP,
+  COOKIE_PASTE_SHAPES
 } from "../../src/browser/cookies.mjs"
 import { SITES, siteById } from "../../src/browser/sites.mjs"
 import { cookiePastePromptError } from "../../src/browser/provider.mjs"
@@ -153,6 +154,37 @@ describe("per-site cookie map", () => {
     expect(bulk.droppedCount).toBe(1)
   })
 
+
+  test("oversize name+value refuses at parse time, never in Chromium", () => {
+    // Chromium stores at most 4096 bytes of name+value per cookie
+    // (synthetic-Chrome proof in cookie-synthetic-chrome.node.mjs).
+    // Accepting more cleared the existing session in the importer
+    // and then misreported COOKIE_IMPORT_RESTART_REQUIRED.
+    const arena = siteById("arena")
+    const atLimit = parseSiteCookies(
+      `syn_big=${"x".repeat(4096 - "syn_big".length)}`, arena)
+    expect(atLimit).toHaveLength(1)
+    let caught = null
+    try {
+      parseSiteCookies(`syn_big=${"x".repeat(4097 - "syn_big".length)}`, arena)
+    } catch (error) { caught = error }
+    expect(caught?.message).toBe("COOKIE_IMPORT_INVALID")
+    expect(caught?.rule).toBe("cookie-too-large")
+    expect(caught?.rowIndex).toBe(0)
+    // Bulk: the oversize row drops and counts, the session row stays.
+    const bulk = parseSiteCookies(JSON.stringify([
+      { name: "syn_a", value: "1", domain: "arena.ai" },
+      { name: "syn_big", value: "x".repeat(8000), domain: "arena.ai" }
+    ]), arena)
+    expect(bulk.map((row) => row.name)).toEqual(["syn_a"])
+    expect(bulk.droppedRules).toEqual(["cookie-too-large"])
+    expect(cookieMonitorCounts(bulk)).toEqual(
+      { cookieRows: 1, failures: 1, droppedTooLarge: 1 })
+    // Bare Infinall value obeys the same bound (refresh_token + value).
+    expect(() => parseSiteCookies("Synthetic-" + "x".repeat(5000), siteById("infinall")))
+      .toThrow("COOKIE_IMPORT_INVALID")
+  })
+
   test("far-future expiry clamps instead of rejecting the session", () => {
     const now = 1_800_000_000
     const rows = parseSiteCookies(JSON.stringify([
@@ -186,6 +218,29 @@ describe("post-import auto-discovery (helper page)", () => {
     expect(validated).toBe(1)
     expect(body).toContain("Discovered 3 enabled models")
     await helper.completion
+  })
+
+
+  test("oversize paste reports its row rule on the helper page", async () => {
+    const arena = siteById("arena")
+    const helper = await confirmationPage({
+      label: "Arena", pasteCookies: true,
+      importCookies: async (text) => { parseSiteCookies(text, arena) },
+      validate: async () => 0
+    })
+    await fetch(helper.url)
+    const response = await fetch(`${helper.url}/cookies`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded",
+        origin: new URL(helper.url).origin },
+      body: new URLSearchParams({
+        cookies: `syn_big=${"x".repeat(8000)}` }).toString()
+    })
+    const body = await response.text()
+    expect(body).toContain("Cookie row 1: cookie-too-large")
+    expect(body).not.toContain("x".repeat(64))
+    helper.cancel()
+    await expect(helper.completion).rejects.toThrow()
   })
 
   test("imported session not signed in fails precisely, zero dispatch", async () => {
