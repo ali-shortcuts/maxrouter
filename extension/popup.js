@@ -1,0 +1,238 @@
+// MaxRouter extension popup.
+//
+// Data flow: popup -> background worker (runtime message, popup
+// sender only) -> native host (bounded popup-status / popup-export
+// native messages) for the sanitized bug-monitor summary, plus a
+// read-only per-site tab-state probe in the background worker. The
+// extension never reads local files, cookies, storage or page text;
+// everything rendered here is a closed enum, a two-number version, a
+// timestamp or a count, written with textContent only.
+"use strict";
+
+const SITE_LABELS = {
+  duckai: "Duck.ai", g4f: "G4F Chat", askai: "AskAI.free",
+  "t3-chat": "T3 Chat", gemma: "Gemma AI", infinall: "Infinall",
+  arena: "Arena", deepseek: "DeepSeek Chat"
+};
+const STATE_LABELS = {
+  ready: "Ready", challenge: "Human check in tab",
+  "login-required": "Sign-in needed in tab", loading: "Loading",
+  unknown: "Unknown", "not-open": "Tab not open"
+};
+const VERSION = /^(?:\d+\.\d+|unknown)$/;
+const CODE = /^[A-Z][A-Z0-9_]{2,63}$/;
+const STAGE = /^[a-z][a-z0-9-]{0,63}$/;
+const FIELD = /^[A-Za-z][A-Za-z0-9-]{0,63}$/;
+
+const versionOf = (value) =>
+  typeof value === "string" && VERSION.test(value) ? value : "unknown";
+const codeOf = (value) =>
+  typeof value === "string" && CODE.test(value) ? value : null;
+const stageOf = (value) =>
+  typeof value === "string" && STAGE.test(value) ? value : null;
+const fieldOf = (value) =>
+  typeof value === "string" && FIELD.test(value) ? value : null;
+const countOf = (value) => Number.isInteger(value) && value >= 0
+  && value <= 1000000 ? value : 0;
+const timeOf = (value) => typeof value === "string"
+  && !Number.isNaN(Date.parse(value))
+  ? new Date(value).toLocaleString() : null;
+
+// Exact last-error line: stage and rejected field are named when
+// the bridge/monitor recorded them, never guessed.
+function lastErrorText(error) {
+  if (!error || typeof error !== "object") return null;
+  const code = codeOf(error.errorCode) || codeOf(error.code);
+  if (!code) return null;
+  const parts = [code];
+  const site = SITE_LABELS[error.site] || SITE_LABELS[error.siteId];
+  if (site) parts.push(`site: ${site}`);
+  const stage = stageOf(error.stage);
+  if (stage) parts.push(`stage: ${stage}`);
+  const field = fieldOf(error.bridgeField) || fieldOf(error.field);
+  if (field) parts.push(`field: ${field}`);
+  if (error.dispatched === true)
+    parts.push("the turn may already be in the tab; do not resend");
+  else if (error.dispatched === false)
+    parts.push("nothing was dispatched");
+  const at = timeOf(error.timestamp) || timeOf(error.at);
+  if (at) parts.push(at);
+  return parts.join(" - ");
+}
+
+function versionSkew(status) {
+  const versions = [status?.extensionVersion, status?.bridge?.hostVersion,
+    status?.bridge?.clientVersion].map(versionOf);
+  const known = versions.filter((value) => value !== "unknown");
+  return known.length > 1 && new Set(known).size > 1;
+}
+
+if (typeof document !== "undefined"
+  && typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+  const el = (id) => document.getElementById(id);
+  const row = (key, value, cls) => {
+    const div = document.createElement("div");
+    div.className = "row";
+    const k = document.createElement("span");
+    k.className = "k"; k.textContent = key;
+    const v = document.createElement("span");
+    v.className = cls ? `v ${cls}` : "v"; v.textContent = value;
+    div.append(k, v);
+    return div;
+  };
+  const note = (text) => {
+    const p = document.createElement("p");
+    p.className = "note"; p.textContent = text;
+    return p;
+  };
+  const setMessage = (text) => { el("message").textContent = text; };
+
+  function render(status) {
+    const bridge = el("bridge");
+    bridge.replaceChildren();
+    const connected = status?.bridge?.connected === true;
+    bridge.append(
+      row("Native host", connected ? "Connected" : "Not connected",
+        connected ? "ok" : "bad"),
+      row("Extension version", versionOf(status?.extensionVersion)),
+      row("Native host version", versionOf(status?.bridge?.hostVersion)),
+      row("Client version", versionOf(status?.bridge?.clientVersion)));
+    if (!connected) {
+      bridge.append(note(
+        "Keep this browser open with the extension enabled, run the "
+        + "existing-browser setup once, restart the browser once, "
+        + "then Refresh. Exact steps: docs/EXISTING-BROWSER.md"));
+    } else if (versionOf(status?.bridge?.clientVersion) === "unknown") {
+      bridge.append(note(
+        "Client version is unknown until MaxRouter connects to this "
+        + "native host once (Connect a site or run existing-browser "
+        + "ping)."));
+    }
+    if (versionSkew(status)) {
+      bridge.append(row("Version skew",
+        "Copies differ - update every copy to the same version", "warn"));
+    }
+
+    const sites = el("sites");
+    sites.replaceChildren();
+    const rows = Array.isArray(status?.sites) ? status.sites : [];
+    if (!rows.length) sites.append(note("Site state unavailable."));
+    for (const site of rows) {
+      const li = document.createElement("li");
+      const name = document.createElement("span");
+      name.textContent = SITE_LABELS[site?.siteId] || "Unknown site";
+      const state = document.createElement("span");
+      state.className = "state "
+        + (site?.state === "ready" ? "ok"
+          : site?.state === "not-open" ? "" : "warn");
+      state.textContent = STATE_LABELS[site?.state] || "Unknown";
+      li.append(name, state);
+      sites.append(li);
+    }
+
+    const lastError = el("last-error");
+    lastError.replaceChildren();
+    const text = lastErrorText(status?.lastError);
+    if (text) {
+      const p = document.createElement("p");
+      p.className = "mono bad"; p.textContent = text;
+      lastError.append(p);
+    } else {
+      lastError.append(note("No recorded error."));
+    }
+
+    const monitor = el("monitor");
+    monitor.replaceChildren();
+    const summary = status?.monitor;
+    if (!summary || typeof summary !== "object") {
+      monitor.append(note(connected
+        ? "Bug monitor summary unavailable."
+        : "Bug monitor summary needs the native host connection."));
+    } else {
+      const totals = summary.totals || {};
+      monitor.append(
+        row("Recording", status.recordingEnabled === false
+          ? "Off (MAXROUTER_BUG_MONITOR)" : "On"),
+        row("Events", String(countOf(totals.events))),
+        row("Failures", String(countOf(totals.failures))),
+        row("Successes", String(countOf(totals.successes))));
+      const lastAt = timeOf(summary.lastAt);
+      if (lastAt) monitor.append(row("Last event", lastAt));
+      const recent = Array.isArray(summary.recent) ? summary.recent : [];
+      const last = recent.at(-1);
+      if (last) {
+        monitor.append(row("Latest stage",
+          stageOf(last.stage) || "unknown"));
+      }
+    }
+  }
+
+  async function refresh() {
+    setMessage("");
+    try {
+      const status = await chrome.runtime.sendMessage(
+        { type: "maxrouter-popup-status" });
+      render(status);
+    } catch {
+      render(null);
+      setMessage("Could not reach the MaxRouter background worker. "
+        + "Reload the extension, then Refresh.");
+    }
+  }
+
+  async function exportText() {
+    const bundle = await chrome.runtime.sendMessage(
+      { type: "maxrouter-popup-export" });
+    if (!bundle || bundle.ok !== true || !bundle.export)
+      throw new Error(codeOf(bundle?.error)
+        || "EXISTING_BROWSER_POPUP_EXPORT_FAILED");
+    return JSON.stringify(bundle.export, null, 2);
+  }
+
+  el("refresh").addEventListener("click", () => { void refresh(); });
+  el("copy").addEventListener("click", async () => {
+    try {
+      const text = await exportText();
+      try {
+        await navigator.clipboard.writeText(text);
+        setMessage("Sanitized bug export copied. Send only that text; "
+          + "it contains no cookies, tokens or message text.");
+      } catch {
+        // No clipboard permission is requested: show the exact text
+        // for a manual copy instead.
+        const fallback = el("fallback");
+        fallback.value = text;
+        fallback.style.display = "block";
+        fallback.select();
+        setMessage("Copy the selected sanitized bug export manually.");
+      }
+    } catch (error) {
+      setMessage(`Bug export failed: ${codeOf(error?.message)
+        || "EXISTING_BROWSER_POPUP_EXPORT_FAILED"}. Check the bridge `
+        + "status above, then try again.");
+    }
+  });
+  el("download").addEventListener("click", async () => {
+    try {
+      const text = await exportText();
+      const url = URL.createObjectURL(
+        new Blob([text], { type: "application/json" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "maxrouter-popup-bug-export.json";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setMessage("Sanitized bug export downloaded. Send only that "
+        + "file; it contains no cookies, tokens or message text.");
+    } catch (error) {
+      setMessage(`Bug export failed: ${codeOf(error?.message)
+        || "EXISTING_BROWSER_POPUP_EXPORT_FAILED"}. Check the bridge `
+        + "status above, then try again.");
+    }
+  });
+
+  void refresh();
+}
+
+// Fixture seam for unit tests; the popup page ignores it.
+globalThis.MaxRouterPopup = { lastErrorText, versionSkew, versionOf };

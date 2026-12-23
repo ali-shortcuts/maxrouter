@@ -17,6 +17,15 @@
 // create duplicate tabs; a repeated in-flight requestId never
 // dispatches twice, and an op that waited in the queue past its
 // deadline is dropped before dispatch, never sent late.
+//
+// Extension popup (popup.html, this extension only): runtime
+// messages { type: "maxrouter-popup-status" | "maxrouter-popup-export" }
+// are answered here with bridge status, a read-only per-site tab
+// probe (never creates/focuses/pins a tab) and the last bridge
+// error; the sanitized bug-monitor summary/export is served by the
+// native host over bounded { type: "popup-status" | "popup-export",
+// requestId } native messages, because the extension cannot read
+// local files. No new permission: nativeMessaging + tabs only.
 const SITES = {
   duckai: { origin: "https://duck.ai", url: "https://duck.ai/" },
   g4f: { origin: "https://g4f.dev", url: "https://g4f.dev/chat/" },
@@ -34,14 +43,79 @@ const MAX_PROMPT_CHARS = 120000;
 const MAX_TEXT_CHARS = 200000;
 const MAX_MODELS = 500;
 let port = null;
+// Popup requests multiplexed over the same native port: the host
+// answers { type: "popup-result", requestId, ok, payload | error };
+// every other native message is a host command for handle().
+const popupPending = new Map();
+let popupSeq = 0;
 function connect() {
   if (port) return port;
   port = chrome.runtime.connectNative("com.maxrouter.browser");
-  port.onDisconnect.addListener(() => { port = null; });
-  port.onMessage.addListener((message) => { void handle(message); });
+  port.onDisconnect.addListener(() => {
+    port = null;
+    for (const waiter of popupPending.values())
+      waiter.reject(new Error("EXISTING_BROWSER_NOT_CONNECTED"));
+    popupPending.clear();
+  });
+  port.onMessage.addListener((message) => {
+    if (message?.type === "popup-result") {
+      const waiter = popupPending.get(message.requestId);
+      if (!waiter) return;
+      popupPending.delete(message.requestId);
+      if (message.ok === true) waiter.resolve(message.payload);
+      else waiter.reject(new Error(
+        /^[A-Z][A-Z0-9_]{2,63}$/.test(message.error || "")
+          ? message.error : "EXISTING_BROWSER_POPUP_FAILED"));
+      return;
+    }
+    void handle(message);
+  });
   return port;
 }
 function reply(value) { try { connect().postMessage(value); } catch {} }
+function popupNativeRequest(type) {
+  const requestId = `popup-${Date.now().toString(36)}-${++popupSeq}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      popupPending.delete(requestId);
+      reject(new Error("EXISTING_BROWSER_POPUP_TIMEOUT"));
+    }, 8000);
+    popupPending.set(requestId, {
+      resolve: (value) => { clearTimeout(timer); resolve(value); },
+      reject: (error) => { clearTimeout(timer); reject(error); }
+    });
+    try { connect().postMessage({ type, requestId }); }
+    catch {
+      popupPending.delete(requestId);
+      clearTimeout(timer);
+      reject(new Error("EXISTING_BROWSER_NOT_CONNECTED"));
+    }
+  });
+}
+// Last bridge error seen by this worker, for the popup: exact code,
+// stage (bridge-<command>) and rejected field when known. Closed
+// shapes only; cleared on worker restart, where the monitor's last
+// error (served by the host) takes over.
+const BRIDGE_FIELDS = new Set(["type", "requestId", "ok", "siteId",
+  "tabId", "windowId", "origin", "state", "created", "error",
+  "session", "guidance", "models", "text", "dispatched",
+  "extensionId", "extensionVersion", "hostVersion",
+  "contentExtensionVersion", "clientVersion", "contentVersionSkew",
+  "versionSkew", "identityMismatch", "expectedExtensionId", "model",
+  "label", "value", "prompt", "timeoutMs", "field", "unknown-field"]);
+let lastBridgeError = null;
+function noteBridgeError(commandType, siteId, code, field, dispatched) {
+  if (!/^[A-Z][A-Z0-9_]{2,63}$/.test(code || "")) return;
+  lastBridgeError = {
+    errorCode: code,
+    stage: `bridge-${commandType}`,
+    site: typeof siteId === "string" && Object.hasOwn(SITES, siteId)
+      ? siteId : "unknown",
+    ...(BRIDGE_FIELDS.has(field) ? { bridgeField: field } : {}),
+    ...(typeof dispatched === "boolean" ? { dispatched } : {}),
+    timestamp: new Date().toISOString()
+  };
+}
 // Exact interstitial title shapes only: a user conversation
 // titled "Security verification help" is not a challenge page.
 const INTERSTITIAL_TITLE = /^(just a moment|attention required|checking your browser|security verification)([.!\u2026]+)?(\s*[|\u00b7-]\s*cloudflare)?$/i;
@@ -193,8 +267,15 @@ function validateOpResult(result, op) {
   if (result.ok === false
     && /^BROWSER_[A-Z][A-Z0-9_]{2,63}$/.test(result.error || "")
     && typeof result.dispatched === "boolean")
-    return { ok: false, error: result.error, dispatched: result.dispatched };
-  return { ok: false, error: "BROWSER_RESPONSE_INVALID", dispatched };
+    // The exact failing field rides only to this worker's popup
+    // last-error (handle strips it before the native reply, whose
+    // closed shape has no field entry).
+    return { ok: false, error: result.error,
+      dispatched: result.dispatched,
+      ...(BRIDGE_FIELDS.has(result.field)
+        ? { field: result.field } : {}) };
+  return { ok: false, error: "BROWSER_RESPONSE_INVALID", dispatched,
+    ...(BRIDGE_FIELDS.has(result.field) ? { field: result.field } : {}) };
 }
 async function runOp(command) {
   // The deadline starts when the op is queued, not when it reaches
@@ -335,20 +416,31 @@ async function handle(message) {
       extensionVersion: chrome.runtime.getManifest?.().version ?? "unknown" });
     if (message?.type === "discover-models" || message?.type === "chat-turn") {
       const command = validateOp(message);
-      if (!command)
-        return reply({ requestId, ok: false,
-          error: OP_SITES.has(message.siteId)
-            ? "BROWSER_REQUEST_INVALID" : "BROWSER_MAPPING_REQUIRED",
-          dispatched: false });
+      if (!command) {
+        const error = OP_SITES.has(message.siteId)
+          ? "BROWSER_REQUEST_INVALID" : "BROWSER_MAPPING_REQUIRED";
+        noteBridgeError(message.type, message.siteId, error,
+          BRIDGE_FIELDS.has(message.field) ? message.field : null, false);
+        return reply({ requestId, ok: false, error, dispatched: false });
+      }
       const result = await enqueueOp(requestId, command);
-      return reply({ requestId, ...result });
+      if (result.ok === false)
+        noteBridgeError(message.type, message.siteId, result.error,
+          result.field, result.dispatched);
+      const { field: _localField, ...wire } = result;
+      return reply({ requestId, ...wire });
     }
     // Own-property lookup only: "constructor"/"__proto__" must not
     // resolve through Object.prototype as a reviewed site.
     const site = typeof message?.siteId === "string"
       && Object.hasOwn(SITES, message.siteId) ? SITES[message.siteId] : null;
-    if (!site || !["open-site", "site-state"].includes(message.type))
+    if (!site || !["open-site", "site-state"].includes(message.type)) {
+      noteBridgeError(
+        ["open-site", "site-state"].includes(message?.type)
+          ? message.type : "ping",
+        message?.siteId, "EXISTING_BROWSER_SITE_INVALID", "siteId", false);
       return reply({ requestId, ok: false, error: "EXISTING_BROWSER_SITE_INVALID" });
+    }
     if (message.type === "open-site") {
       // Serialized with ops for this site: the find-then-create
       // check is atomic against other opens/ops, so no duplicate
@@ -362,9 +454,168 @@ async function handle(message) {
     if (!tab) return reply({ requestId, ok: true, siteId: message.siteId, origin: site.origin, state: "not-open", created: false, session: "browser-managed", guidance: "open-tab" });
     reply({ requestId, ok: true, siteId: message.siteId, created: false, ...(await tabState(tab, message.siteId)) });
   } catch {
+    noteBridgeError(
+      ["ping", "open-site", "site-state", "discover-models", "chat-turn"]
+        .includes(message?.type) ? message.type : "ping",
+      message?.siteId, "EXISTING_BROWSER_TAB_FAILED", null,
+      message?.type === "chat-turn" ? null : false);
     reply({ requestId, ok: false, error: "EXISTING_BROWSER_TAB_FAILED" });
   }
 }
+// ---- Extension popup ----
+// Read-only per-site probe: pinned tab first, else any existing tab
+// for the origin. Never creates, focuses or pins a tab, and never
+// reads page text: state comes from the same closed tabState shape
+// site-state uses.
+async function probeSite(siteId) {
+  try {
+    let tab = await pinnedTab(siteId);
+    if (!tab) {
+      const tabs = await chrome.tabs.query(
+        { url: `${SITES[siteId].origin}/*` });
+      tab = tabs.find((entry) => entry.active)
+        || [...tabs].sort(
+          (a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0]
+        || null;
+    }
+    if (!tab) return { siteId, state: "not-open", guidance: "open-tab" };
+    const state = await tabState(tab, siteId);
+    return { siteId, state: state.state, guidance: state.guidance,
+      ...(state.contentExtensionVersion !== undefined
+        ? { contentExtensionVersion: state.contentExtensionVersion }
+        : {}) };
+  } catch {
+    return { siteId, state: "unknown", guidance: "none" };
+  }
+}
+const POPUP_VERSION = /^(?:\d+\.\d+|unknown)$/;
+const popupVersion = (value) =>
+  typeof value === "string" && POPUP_VERSION.test(value)
+    ? value : "unknown";
+// Closed-shape projection of the host's popup payload before it
+// reaches the popup page: enums, versions, timestamps and counts
+// only, rebuilt field by field.
+function sanitizeMonitorEvent(event) {
+  if (!event || typeof event !== "object" || Array.isArray(event))
+    return null;
+  const token = (value, pattern) =>
+    typeof value === "string" && pattern.test(value) ? value : null;
+  return {
+    timestamp: typeof event.timestamp === "string"
+      && !Number.isNaN(Date.parse(event.timestamp))
+      ? event.timestamp : null,
+    site: Object.hasOwn(SITES, event.site) || event.site === "unknown"
+      ? event.site : "unknown",
+    operation: token(event.operation, /^[a-z][a-z0-9-]{0,63}$/),
+    stage: token(event.stage, /^[a-z][a-z0-9-]{0,63}$/),
+    outcome: token(event.outcome, /^[a-z][a-z0-9-]{0,63}$/),
+    errorCode: token(event.errorCode, /^[A-Z][A-Z0-9_]{2,63}$/),
+    bridgeCommand: token(event.bridgeCommand, /^[a-z][a-z0-9-]{0,63}$/),
+    bridgeField: BRIDGE_FIELDS.has(event.bridgeField)
+      ? event.bridgeField : null,
+    cause: token(event.cause, /^[a-z][a-z0-9-]{0,63}$/),
+    nextAction: token(event.nextAction, /^[a-z][a-z0-9-]{0,63}$/),
+    dispatched: typeof event.dispatched === "boolean"
+      ? event.dispatched : null
+  };
+}
+function sanitizeMonitor(monitor, recentLimit) {
+  if (!monitor || typeof monitor !== "object" || Array.isArray(monitor))
+    return null;
+  const count = (value) => Number.isInteger(value) && value >= 0
+    && value <= 1000000 ? value : 0;
+  const totals = monitor.totals || {};
+  return {
+    totals: { events: count(totals.events),
+      failures: count(totals.failures),
+      successes: count(totals.successes) },
+    lastAt: typeof monitor.lastAt === "string"
+      && !Number.isNaN(Date.parse(monitor.lastAt))
+      ? monitor.lastAt : null,
+    lastError: sanitizeMonitorEvent(monitor.lastError),
+    recent: (Array.isArray(monitor.recent) ? monitor.recent : [])
+      .slice(-recentLimit).map(sanitizeMonitorEvent).filter(Boolean)
+  };
+}
+async function popupStatus() {
+  const extensionVersion = popupVersion(
+    chrome.runtime.getManifest?.().version);
+  const [sites, host] = await Promise.all([
+    Promise.all(Object.keys(SITES).map(probeSite)),
+    popupNativeRequest("popup-status").catch((error) => ({ error }))
+  ]);
+  if (host?.error || host?.schema !== "maxrouter-extension-popup-v1") {
+    const code = /^[A-Z][A-Z0-9_]{2,63}$/.test(host?.error?.message || "")
+      ? host.error.message : "EXISTING_BROWSER_NOT_CONNECTED";
+    // The probe's own failure is bridge status, not the last
+    // operation error: it must not overwrite a real recorded error.
+    return { ok: true, extensionVersion,
+      bridge: { connected: false, hostVersion: "unknown",
+        clientVersion: "unknown", clientSeenAt: null, error: code },
+      sites, lastError: lastBridgeError, monitor: null,
+      recordingEnabled: null };
+  }
+  const monitor = sanitizeMonitor(host.monitor, 20);
+  return { ok: true, extensionVersion,
+    bridge: { connected: true,
+      hostVersion: popupVersion(host.hostVersion),
+      clientVersion: popupVersion(host.clientVersion),
+      clientSeenAt: typeof host.clientSeenAt === "string"
+        && !Number.isNaN(Date.parse(host.clientSeenAt))
+        ? host.clientSeenAt : null },
+    sites,
+    // The worker's own last error is fresher than the monitor's;
+    // after a worker restart the monitor's last error stands.
+    lastError: lastBridgeError ?? monitor?.lastError ?? null,
+    monitor,
+    recordingEnabled: host.recordingEnabled === true };
+}
+async function popupExport() {
+  const extensionVersion = popupVersion(
+    chrome.runtime.getManifest?.().version);
+  const [sites, host] = await Promise.all([
+    Promise.all(Object.keys(SITES).map(probeSite)),
+    popupNativeRequest("popup-export")
+  ]);
+  if (host?.schema !== "maxrouter-popup-bug-export-v1")
+    throw new Error("EXISTING_BROWSER_POPUP_EXPORT_FAILED");
+  const monitor = sanitizeMonitor(
+    { ...host.monitor, recent: host.events }, 100);
+  return { ok: true, export: {
+    schema: host.schema,
+    generatedAt: typeof host.generatedAt === "string"
+      && !Number.isNaN(Date.parse(host.generatedAt))
+      ? host.generatedAt : new Date().toISOString(),
+    versions: { extension: extensionVersion,
+      host: popupVersion(host.versions?.host),
+      client: popupVersion(host.versions?.client) },
+    sites,
+    lastError: lastBridgeError ?? monitor?.lastError ?? null,
+    monitor: monitor ? { totals: monitor.totals,
+      lastAt: monitor.lastAt, lastError: monitor.lastError } : null,
+    events: monitor?.recent ?? [],
+    privacy: "Allowlist only: no prompt/reply content, cookies, "
+      + "tokens, passwords, page text, profile/conversation IDs, "
+      + "URLs or local paths. Nothing was uploaded."
+  } };
+}
+chrome.runtime.onMessage?.addListener((message, sender, sendResponse) => {
+  // Popup page of this extension only: content scripts and other
+  // extensions can never drive the popup channel.
+  if (sender.id !== chrome.runtime.id
+    || sender.url !== chrome.runtime.getURL?.("popup.html")) return;
+  if (message?.type === "maxrouter-popup-status") {
+    popupStatus().then(sendResponse, () => sendResponse(null));
+    return true;
+  }
+  if (message?.type === "maxrouter-popup-export") {
+    popupExport().then(sendResponse, (error) => sendResponse({
+      ok: false,
+      error: /^[A-Z][A-Z0-9_]{2,63}$/.test(error?.message || "")
+        ? error.message : "EXISTING_BROWSER_POPUP_EXPORT_FAILED" }));
+    return true;
+  }
+});
 chrome.runtime.onInstalled.addListener(connect);
 chrome.runtime.onStartup.addListener(connect);
 connect();

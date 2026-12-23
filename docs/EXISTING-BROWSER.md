@@ -273,13 +273,66 @@ Sign-in and "Verify you are human" are always yours to do in that
 tab. Never send a cookie, password or token in chat, an issue or a
 file.
 
+## Extension popup and bug monitor
+
+Click the MaxRouter toolbar button to open the extension popup. It
+shows, in one place:
+
+- **Bridge**: whether the native host is connected, plus the
+  extension, native-host and client versions (two numbers each).
+  Client version reads `unknown` until a MaxRouter client has
+  connected to that native-host process once and reported its
+  version; differing known versions are named as version skew.
+- **Sites**: the state of all eight sites (`Ready`, `Tab not open`,
+  `Sign-in needed in tab`, `Human check in tab`, `Loading`,
+  `Unknown`). This probe is read-only: it never creates, focuses or
+  pins a tab, and it never reads page text.
+- **Last error**: the exact error code with its site, stage (for
+  example `bridge-discover-models`) and the exact rejected field
+  when the bridge recorded one (for example `field: clientVersion`),
+  plus whether a turn may already be in the tab.
+- **Bug monitor**: recording on/off, event/failure/success counts,
+  last event time and latest stage.
+- **Copy bug export** / **Download bug export**: one click produces
+  a bounded, sanitized JSON export (versions, site states, monitor
+  tallies and the latest 100 projected events) to send for support.
+  It is an allowlist projection: no prompt/reply content, cookies,
+  tokens, passwords, page text, profile/conversation IDs, URLs or
+  local paths. Nothing is uploaded. The full one-file bundle remains
+  `maxrouter bugs bundle` (docs/BUG-BUNDLE.md).
+
+How it works: the extension cannot read local files, so the popup
+asks the background worker, which asks the native host over bounded
+`popup-status` / `popup-export` native messages; the host serves the
+sanitized bug-monitor summary. The popup adds **no new permission**
+(still only `nativeMessaging` and `tabs`; no `cookies`, `debugger`,
+`scripting` or `webRequest`), and only this extension's own popup
+page can use the popup channel.
+
+Bridge failures that only the native host can name exactly — a
+reply refused by validation, an IPC timeout, a malformed
+authenticated command — are recorded in the bug monitor as
+`bridge-<command>` particles with the exact rejected field, next to
+the existing connect/discovery/chat and CLI ping/open/state
+particles. Unauthenticated handshake refusals are not recorded, so
+a local squatter cannot flood the monitor. Every known error code
+classifies to a named class, cause and next action (a coverage test
+scans the source tree and fails on any unnamed code), and failure
+particles carry site, stage, code, cause, next action,
+host/runtime/version, extension/host/client versions where known,
+duration and retry safety — allowlist only.
+
 ## Security boundaries
 
 - Commands are a closed set (`ping`, `open-site`, `site-state`,
-  `discover-models`, `chat-turn`) with a closed site allowlist (chat ops
-  only Duck.ai/Gemma/Arena/DeepSeek; the other four fail closed);
-  arbitrary URLs and script evaluation are rejected. Model label/value,
-  prompt, reply and timeout are bounded and shape-validated both ways.
+  `discover-models`, `chat-turn`, plus the extension-initiated
+  `popup-status`/`popup-export` summary requests) with a closed site
+  allowlist (chat ops only Duck.ai/Gemma/Arena/DeepSeek; the other
+  four fail closed); arbitrary URLs and script evaluation are
+  rejected. Model label/value, prompt, reply and timeout are bounded
+  and shape-validated both ways. Popup payloads are allowlist
+  projections (enums, versions, timestamps, counts) validated again
+  in the background worker before they reach the popup page.
 - State responses contain no page title, URL path/query, cookie, or
   storage value. Chat responses carry only the proven reply text.
 - The local IPC token is setup-minted random hex, stored owner-only
