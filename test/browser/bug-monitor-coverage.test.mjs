@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import {
   BUG_NEXT_ACTIONS, classifyBugCode, recordBugOperation,
   sanitizeBugEvent
@@ -28,7 +29,7 @@ import {
 //   Magpie loader/auth/  provider hook particles; inside the Magpie
 //   provider hooks       host itself is not coverable from here
 //   agent turns          chat/tool-loop particles above
-const ROOT = new URL("../../", import.meta.url).pathname
+const ROOT = fileURLToPath(new URL("../../", import.meta.url))
 const CODE_PREFIX = /^(BROWSER|EXISTING|ARENA|INVALID|MODEL|COOKIE|ONE)_/
 // Literals that are not failure codes: success markers and the
 // monitor's own success codes ride succeeded particles.
