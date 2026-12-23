@@ -21,7 +21,7 @@ test("existing-browser failures get exact cause/next action, not unknown", () =>
   expect(e.detail.cause).toBe("not-connected")
   expect(e.detail.nextAction).toBe("open-browser-with-extension")
   const u=sanitizedBugRecord("arena",{step:"login-state",outcome:"blocked",code:"EXISTING_BROWSER_STATE_UNKNOWN",gate:"existing-browser",dispatchCount:0})
-  expect(u.detail.cause).toBe("unknown")
+  expect(u.detail.cause).toBe("state-unproven")
   expect(u.detail.nextAction).toBe("check-site-tab-manually")
 })
 

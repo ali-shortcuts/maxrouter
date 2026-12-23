@@ -599,11 +599,11 @@ async function popupExport() {
       + "URLs or local paths. Nothing was uploaded."
   } };
 }
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+chrome.runtime.onMessage?.addListener((message, sender, sendResponse) => {
   // Popup page of this extension only: content scripts and other
   // extensions can never drive the popup channel.
   if (sender.id !== chrome.runtime.id
-    || sender.url !== chrome.runtime.getURL("popup.html")) return;
+    || sender.url !== chrome.runtime.getURL?.("popup.html")) return;
   if (message?.type === "maxrouter-popup-status") {
     popupStatus().then(sendResponse, () => sendResponse(null));
     return true;
