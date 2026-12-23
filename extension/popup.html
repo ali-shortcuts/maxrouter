@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MaxRouter</title>
+<style>
+  body { font-family: system-ui, sans-serif; width: 340px; margin: 0;
+    padding: 12px 14px; color: #1a1a1a; background: #fff; }
+  h1 { font-size: 15px; margin: 0 0 2px; }
+  h2 { font-size: 12px; margin: 14px 0 6px; text-transform: uppercase;
+    letter-spacing: .04em; color: #555; }
+  .sub { font-size: 12px; color: #555; margin: 0 0 8px; }
+  .row { display: flex; justify-content: space-between; gap: 12px;
+    font-size: 13px; padding: 3px 0; }
+  .row .k { color: #555; }
+  .row .v { font-weight: 600; text-align: right; word-break: break-word; }
+  .ok { color: #137333; } .warn { color: #b06000; } .bad { color: #b3261e; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { display: flex; justify-content: space-between; font-size: 13px;
+    padding: 3px 0; border-top: 1px solid #eee; }
+  .state { font-weight: 600; }
+  .mono { font-family: ui-monospace, monospace; font-size: 12px;
+    word-break: break-word; }
+  .note { font-size: 12px; color: #555; }
+  .buttons { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+  button { font-size: 13px; padding: 6px 10px; border: 1px solid #bbb;
+    border-radius: 6px; background: #f7f7f7; cursor: pointer; }
+  button:hover { background: #eee; }
+  button:disabled { opacity: .5; cursor: default; }
+  textarea { width: 100%; height: 90px; margin-top: 10px; display: none;
+    font-family: ui-monospace, monospace; font-size: 11px; }
+  #message { font-size: 12px; margin-top: 10px; min-height: 16px; }
+</style>
+</head>
+<body>
+<h1>MaxRouter</h1>
+<p class="sub">Existing-browser bridge and bug monitor. No cookies,
+passwords, tokens or page text are shown here.</p>
+
+<h2>Bridge</h2>
+<div id="bridge"><p class="note">Checking...</p></div>
+
+<h2>Sites</h2>
+<ul id="sites"><li><span>Checking...</span></li></ul>
+
+<h2>Last error</h2>
+<div id="last-error"><p class="note">Checking...</p></div>
+
+<h2>Bug monitor</h2>
+<div id="monitor"><p class="note">Checking...</p></div>
+
+<div class="buttons">
+  <button id="refresh" type="button">Refresh</button>
+  <button id="copy" type="button">Copy bug export</button>
+  <button id="download" type="button">Download bug export</button>
+</div>
+<p id="message" role="status"></p>
+<textarea id="fallback" readonly
+  aria-label="Sanitized bug export (copy manually)"></textarea>
+
+<script src="popup.js"></script>
+</body>
+</html>

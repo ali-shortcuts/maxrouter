@@ -36,6 +36,23 @@ All notable changes to this project are documented here, following
   guidance/bug-bundle copy English-only) and the language test now
   scans every project file for Arabic-script characters with no
   allowlist, so it cannot return.
+- Extension popup and bug monitor: clicking the MaxRouter toolbar
+  button now shows native-host bridge status, extension/host/client
+  versions (with version skew named), read-only state for all eight
+  sites, the last error with its exact stage and rejected field, and
+  a bug-monitor summary, plus one-click copy/download of a bounded
+  sanitized bug export. The native host serves the summary over
+  bounded `popup-status`/`popup-export` native messages (the
+  extension still cannot read local files, cookies or page text, and
+  no new permission was added). Bridge-level failures only the host
+  can name exactly (reply refused by validation, IPC timeout,
+  malformed authenticated command) are now recorded as
+  `bridge-<command>` bug-monitor particles with the exact field.
+  Bug-monitor coverage audit: every known error code now classifies
+  to a named class, cause and next action (no known code is
+  `unknown`; a source-scanning coverage test enforces it), and
+  failure particles carry extension/host/client versions where
+  known.
 
 ## [0.6] - 2026-12-23
 

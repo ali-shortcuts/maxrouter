@@ -12,6 +12,16 @@
 // nonce-bound HMAC (see existing-browser.mjs). A squatter on the
 // socket/pipe therefore never receives a command or prompt, and the
 // Windows pipe name itself is bound to the token by hash.
+//
+// Extension popup: the extension cannot read local files, so this
+// host also answers bounded extension-initiated popup-status /
+// popup-export native messages with the sanitized bug-monitor
+// summary/export (extension-popup.mjs, allowlist only). Bridge-level
+// failures only this host can name exactly (reply refused by
+// validation, IPC timeout, malformed authenticated command) are
+// recorded as bug-monitor particles naming the exact stage and
+// rejected field; unauthenticated handshake refusals are not
+// recorded, so a local squatter cannot flood the monitor.
 import { createServer } from "node:net"
 import { readFileSync, rmSync } from "node:fs"
 import {
@@ -23,6 +33,11 @@ import {
   readExistingBrowserToken, validExistingBrowserNonce,
   validateExistingBrowserCommand, validateExistingBrowserResponse
 } from "../src/browser/existing-browser.mjs"
+import {
+  bridgeBugParticle, bridgeResponseField, collectPopupExport,
+  collectPopupStatus, validatePopupRequest
+} from "../src/browser/extension-popup.mjs"
+import { recordBugEvent } from "../src/browser/bug-monitor.mjs"
 
 const basePaths = existingBrowserPaths()
 // This host's own package version (two-number display form), reported
@@ -37,16 +52,82 @@ const hostVersion = (() => {
   } catch { return "unknown" }
 })()
 const pending = new Map()
+// Last authenticated client's reported version (two-number shape
+// only), for the popup. Unknown until a client reports one on its
+// command; never guessed from this host's own package version.
+let lastClientVersion = "unknown"
+let lastClientSeenAt = null
+let lastExtensionVersion = "unknown"
+// Fire-and-forget: recording observes the bridge, never stalls or
+// breaks it.
+function recordBridgeFailure(fields) {
+  try {
+    void Promise.resolve(recordBugEvent(bridgeBugParticle({
+      extensionVersion: lastExtensionVersion, hostVersion,
+      clientVersion: lastClientVersion, ...fields })))
+      .catch(() => {})
+  } catch {}
+}
+function sendNative(value) {
+  try { process.stdout.write(encodeNativeMessage(value)) } catch {}
+}
+async function handlePopupRequest(message) {
+  let request
+  try { request = validatePopupRequest(message) }
+  catch {
+    recordBridgeFailure({ commandType: "popup-status",
+      code: "EXISTING_BROWSER_POPUP_REQUEST_INVALID",
+      field: "type", dispatched: false })
+    return
+  }
+  try {
+    const payload = request.type === "popup-status"
+      ? await collectPopupStatus({ hostVersion,
+          clientVersion: lastClientVersion,
+          clientSeenAt: lastClientSeenAt })
+      : await collectPopupExport({ hostVersion,
+          clientVersion: lastClientVersion })
+    sendNative({ type: "popup-result", requestId: request.requestId,
+      ok: true, payload })
+  } catch (error) {
+    const code = /^[A-Z][A-Z0-9_]{2,63}$/
+      .test(String(error?.message || "").split(":", 1)[0])
+      ? String(error.message).split(":", 1)[0]
+      : "EXISTING_BROWSER_POPUP_FAILED"
+    recordBridgeFailure({ commandType: request.type, code,
+      dispatched: false })
+    sendNative({ type: "popup-result", requestId: request.requestId,
+      ok: false, error: code })
+  }
+}
 const decoder = new NativeMessageDecoder()
 process.stdin.on("data", (chunk) => {
   let messages
   try { messages = decoder.push(chunk) } catch { process.exit(1) }
   for (const message of messages) {
+    if (message?.type === "popup-status"
+      || message?.type === "popup-export") {
+      void handlePopupRequest(message)
+      continue
+    }
     const waiter = pending.get(message?.requestId)
     if (!waiter) continue
     pending.delete(message.requestId)
-    try { waiter.resolve(validateExistingBrowserResponse(message, message.requestId, waiter.type)) }
-    catch (error) { waiter.reject(error) }
+    try {
+      const validated = validateExistingBrowserResponse(
+        message, message.requestId, waiter.type)
+      if (/^\d+\.\d+$/.test(validated.extensionVersion || ""))
+        lastExtensionVersion = validated.extensionVersion
+      waiter.resolve(validated)
+    } catch (error) {
+      // Name the exact rejected field on the error so the IPC
+      // handler records it in the monitor particle.
+      try {
+        error.field = bridgeResponseField(message, waiter.type)
+        error.validationField = error.field
+      } catch {}
+      waiter.reject(error)
+    }
   }
 })
 // Set once this host owns the IPC socket; only the owner removes it.
@@ -110,12 +191,41 @@ const server = createServer((socket) => {
       }
       handled = true
       socket.setTimeout(0)
+      const startedAt = Date.now()
+      let commandType = "ping"
+      let commandSiteId = null
       try {
         if (!existingBrowserMacMatches(request?.mac,
           existingBrowserCommandMac(token, nonce, request?.command)))
           throw new Error("EXISTING_BROWSER_UNAUTHORIZED")
-        const command = validateExistingBrowserCommand(request.command)
-        if (pending.has(command.requestId)) throw new Error("EXISTING_BROWSER_COMMAND_INVALID")
+        // Authenticated client identity for the popup: a client may
+        // report its two-number version on the command. The MAC
+        // above covers the command exactly as sent; the annotation
+        // is recorded here and stripped before validation/forward,
+        // whose closed shapes have no clientVersion entry.
+        const rawCommand = request.command
+        let wireCommand = rawCommand
+        if (rawCommand && typeof rawCommand === "object"
+          && !Array.isArray(rawCommand)
+          && Object.hasOwn(rawCommand, "clientVersion")) {
+          if (/^\d+\.\d+$/.test(rawCommand.clientVersion || ""))
+            lastClientVersion = rawCommand.clientVersion
+          const { clientVersion: _annotation, ...rest } = rawCommand
+          wireCommand = rest
+        }
+        lastClientSeenAt = new Date().toISOString()
+        if (typeof wireCommand?.type === "string")
+          commandType = wireCommand.type
+        if (typeof wireCommand?.siteId === "string")
+          commandSiteId = wireCommand.siteId
+        const command = validateExistingBrowserCommand(wireCommand)
+        commandType = command.type
+        commandSiteId = command.siteId ?? null
+        if (pending.has(command.requestId)) {
+          const duplicate = new Error("EXISTING_BROWSER_COMMAND_INVALID")
+          duplicate.field = "requestId"
+          throw duplicate
+        }
         const response = await new Promise((resolve, reject) => {
           // The command's own bounded timeoutMs plus the bridge
           // margin (capped); tab commands keep the 15s bound.
@@ -134,6 +244,19 @@ const server = createServer((socket) => {
           ? { ...response, hostVersion } : response)}\n`)
       } catch (error) {
         const code = /^[A-Z][A-Z0-9_]+$/.test(String(error?.message || "").split(":", 1)[0]) ? String(error.message).split(":", 1)[0] : "EXISTING_BROWSER_FAILED"
+        // Bridge particle for authenticated failures the client
+        // cannot name exactly (reply validation, timeout, malformed
+        // command). Unauthorized is unauthenticated by definition
+        // and is never recorded (squatter flood guard).
+        if (code !== "EXISTING_BROWSER_UNAUTHORIZED")
+          recordBridgeFailure({ commandType, siteId: commandSiteId,
+            code, field: error?.field ?? null,
+            durationMs: Date.now() - startedAt,
+            dispatched: commandType === "chat-turn"
+              && code !== "EXISTING_BROWSER_COMMAND_INVALID"
+              && code !== "EXISTING_BROWSER_SITE_INVALID"
+              && code !== "EXISTING_BROWSER_SITE_UNSUPPORTED"
+              ? null : false })
         socket.end(`${JSON.stringify({ requestId: "invalid", ok: false, error: code })}\n`)
       }
     }

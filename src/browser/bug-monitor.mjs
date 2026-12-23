@@ -124,10 +124,18 @@ const EXISTING_INVALID_CODE = /^EXISTING_BROWSER_(?:ACCOUNT_UNSUPPORTED|COOKIE_P
 const CHECKPOINT_CODE = /^BROWSER_CHECKPOINT_/
 const COMPACTION_CODE = /^BROWSER_COMPACTION_/
 const CONNECTIONS_CODE = /^BROWSER_CONNECTIONS_(?:UNAVAILABLE|UNREADABLE|UNTRUSTED|CLEANUP_PENDING)$/
-const UNKNOWN_BRIDGE_CODE = /^(?:EXISTING_BROWSER_(?:FAILED|RESPONSE_INVALID|STATE_UNKNOWN)|BROWSER_RESPONSE_(?:INVALID|TOO_LARGE))$/
+// Coverage audit (2026-12-23): no known code may classify unknown.
+// Every family below names its class/cause/next action in both
+// classifiers and causeNextOf; the coverage test scans the source
+// tree for error-code literals and fails on any unnamed code.
+const RESPONSE_INVALID_CODE = /^(?:EXISTING_BROWSER_RESPONSE_INVALID|BROWSER_RESPONSE_(?:INVALID|TOO_LARGE))$/
+const BRIDGE_CODE = /^EXISTING_BROWSER_(?:FAILED|POPUP_(?:FAILED|EXPORT_FAILED|REQUEST_INVALID))$/
+const MONITOR_UNSAFE_CODE = /^(?:BROWSER_(?:BUG_MONITOR_UNSAFE|BUG_MONITOR_LOCK_TIMEOUT|DIAGNOSTICS_UNSAFE)|ARENA_STOP_CAPTURE_FAILED)$/
+const OPERATION_FAILED_CODE = /^BROWSER_OPERATION_FAILED$/
+const LAUNCH_ENV_CODE = /^BROWSER_(?:DISPLAY_UNAVAILABLE|EXECUTABLE_MISSING|SANDBOX_UNAVAILABLE)$/
+const INSPECTOR_CODE = /^BROWSER_(?:FLOW_(?:FAILED|NOT_EMPTY_IDLE)|RESEARCH_(?:GATE_STOP|NOT_EMPTY_IDLE|NO_DISPATCH)|REVIEW_(?:FAILED|STARTUP_FAILED)|INSPECTION_FAILED|PUBLIC_ACCESS_STOP|SITE_ALERT_STOP|UNEXPECTED_RESEARCH_REPLY)$/
 const STATE_UNPROVEN_CODE = /^BROWSER_(?:ARENA_(?:COMPOSER_SIDE_BY_SIDE|ROUTE_REFUSED)|WINDOW_(?:ACCOUNT_JAR_CONFLICT|CHECKPOINT_REQUIRED))$/
 const ARENA_INVALID_CODE = /^BROWSER_ARENA_(?:DRIVER|OBSERVATION|SNAPSHOT)_INVALID$/
-const MONITOR_UNSAFE_CODE = /^(?:BROWSER_(?:BUG_MONITOR_UNSAFE|BUG_MONITOR_LOCK_TIMEOUT|DIAGNOSTICS_UNSAFE|OPERATION_FAILED)|ARENA_STOP_CAPTURE_FAILED)$/
 // Error names are an allowlist, not a shape: an arbitrary
 // alphanumeric name (a person, project or workspace concatenated
 // into a custom error class) has no field to leak through in a
@@ -366,8 +374,30 @@ export function classifyBugError(error) {
     // field name rides along (validationField) so the particle says
     // exactly what was refused, never "unknown".
     errorClass = "response-invalid"; retrySafety = "manual"
-  } else if (UNKNOWN_BRIDGE_CODE.test(code) || MONITOR_UNSAFE_CODE.test(code)) {
-    errorClass = "unknown"; retrySafety = "unknown"
+  } else if (RESPONSE_INVALID_CODE.test(code)) {
+    errorClass = "response-invalid"; retrySafety = "manual"
+  } else if (BRIDGE_CODE.test(code)) {
+    errorClass = "bridge"; retrySafety = "manual"
+  } else if (code === "EXISTING_BROWSER_STATE_UNKNOWN") {
+    errorClass = "conversation-state"; retrySafety = "manual"
+  } else if (MONITOR_UNSAFE_CODE.test(code)) {
+    errorClass = "monitor"; retrySafety = "manual"
+  } else if (OPERATION_FAILED_CODE.test(code)) {
+    errorClass = "operation-failed"; retrySafety = "unknown"
+  } else if (LAUNCH_ENV_CODE.test(code)) {
+    errorClass = "launch"; retrySafety = "manual"
+  } else if (INSPECTOR_CODE.test(code)) {
+    errorClass = "inspector"; retrySafety = "manual"
+  } else if (code === "BROWSER_FLOW_SITE_NOT_REVIEWED") {
+    errorClass = "discovery"; retrySafety = "manual"
+  } else if (code === "BROWSER_CURRENT_MODEL_AMBIGUOUS") {
+    errorClass = "identity"; retrySafety = "manual"
+  } else if (code === "BROWSER_DIAGNOSTIC_DEADLINE") {
+    errorClass = "transient"; retrySafety = "manual"
+  } else if (code === "BROWSER_DOCTOR_FAILED") {
+    errorClass = "doctor"; retrySafety = "manual"
+  } else if (code === "MODEL_CAPABILITIES_MISMATCH") {
+    errorClass = "model-unavailable"; retrySafety = "manual"
   } else if (STATE_UNPROVEN_CODE.test(code)) {
     errorClass = "conversation-state"; retrySafety = "manual"
   } else if (ARENA_INVALID_CODE.test(code)) {
@@ -555,8 +585,9 @@ export const BUG_CAUSES = Object.freeze(["none", "human-verification",
   "cookie-rejected", "model-unavailable", "uncertain-dispatch",
   "tool-guard", "timeout", "launch-failed", "terms-required",
   "cancelled", "invalid-request", "site-error", "not-connected",
-  "one-browser-blocked", "owner-choice-required", "state-unproven", "response-invalid",
-  "unknown"])
+  "one-browser-blocked", "owner-choice-required", "state-unproven",
+  "response-invalid", "bridge-failed", "local-files-untrusted",
+  "diagnostics-failed", "inspector-stop", "unknown"])
 export const BUG_NEXT_ACTIONS = Object.freeze(["none",
   "solve-verification-in-site-tab", "sign-in-manually-in-site-tab",
   "wait-then-retry-manually", "check-network-or-proxy",
@@ -566,7 +597,8 @@ export const BUG_NEXT_ACTIONS = Object.freeze(["none",
   "fix-request-and-retry", "send-bug-monitor-file",
   "open-browser-with-extension", "check-site-tab-manually",
   "finish-or-close-tab-manually", "choose-section-or-model-manually",
-  "let-invisible-check-run-or-stop"])
+  "let-invisible-check-run-or-stop", "fix-local-file-permissions",
+  "reload-extension-and-retry"])
 function causeNextOf({ errorClass, code, gate, outcome, dispatched, stage,
   quotaGate, challengeKind = null, challengeObserved = null,
   gateSignal = null, termsGate = null }) {
@@ -668,14 +700,48 @@ function causeNextOf({ errorClass, code, gate, outcome, dispatched, stage,
     return { cause: "invalid-request", nextAction: "reconnect-website" }
   if (/EXISTING_BROWSER_(COMMAND_INVALID|SITE_INVALID|EXTENSION_ID_INVALID|HOST_PATH_INVALID)/.test(code || ""))
     return { cause: "invalid-request", nextAction: "fix-request-and-retry" }
-  if (code === "EXISTING_BROWSER_TIMEOUT")
+  if (code === "EXISTING_BROWSER_TIMEOUT"
+    || code === "EXISTING_BROWSER_POPUP_TIMEOUT")
     return { cause: "timeout", nextAction: "check-site-tab-manually" }
-  if (code === "EXISTING_BROWSER_RESPONSE_INVALID")
-    return { cause: "response-invalid", nextAction: "send-bug-monitor-file" }
+  // Coverage audit: bridge/monitor/inspector families name their
+  // cause and next step; only a code this build has never seen may
+  // fall through to unknown below.
+  if (RESPONSE_INVALID_CODE.test(code || ""))
+    return { cause: "response-invalid",
+      nextAction: "reload-extension-and-retry" }
+  if (BRIDGE_CODE.test(code || ""))
+    return { cause: "bridge-failed",
+      nextAction: "open-browser-with-extension" }
+  if (code === "EXISTING_BROWSER_STATE_UNKNOWN")
+    return { cause: "state-unproven",
+      nextAction: "check-site-tab-manually" }
+  if (MONITOR_UNSAFE_CODE.test(code || ""))
+    return { cause: "local-files-untrusted",
+      nextAction: "fix-local-file-permissions" }
+  if (OPERATION_FAILED_CODE.test(code || ""))
+    return { cause: "diagnostics-failed",
+      nextAction: "send-bug-monitor-file" }
+  if (LAUNCH_ENV_CODE.test(code || ""))
+    return { cause: "launch-failed",
+      nextAction: "install-or-configure-browser" }
+  if (INSPECTOR_CODE.test(code || ""))
+    return { cause: "inspector-stop",
+      nextAction: "check-site-tab-manually" }
+  if (code === "BROWSER_FLOW_SITE_NOT_REVIEWED")
+    return { cause: "mapping-missing", nextAction: "update-site-mapping" }
+  if (code === "BROWSER_CURRENT_MODEL_AMBIGUOUS")
+    return { cause: "state-unproven", nextAction: "choose-another-model" }
+  if (code === "BROWSER_DIAGNOSTIC_DEADLINE")
+    return { cause: "timeout", nextAction: "wait-then-retry-manually" }
+  if (code === "BROWSER_DOCTOR_FAILED")
+    return { cause: "diagnostics-failed",
+      nextAction: "send-bug-monitor-file" }
+  if (code === "MODEL_CAPABILITIES_MISMATCH")
+    return { cause: "model-unavailable",
+      nextAction: "choose-another-model" }
   if (/EXISTING_BROWSER_/.test(code || ""))
-    return { cause: "unknown", nextAction: "check-site-tab-manually" }
-  if (/^BROWSER_RESPONSE_(?:INVALID|TOO_LARGE)$/.test(code || ""))
-    return { cause: "response-invalid", nextAction: "send-bug-monitor-file" }
+    return { cause: "bridge-failed",
+      nextAction: "check-site-tab-manually" }
   // An unmapped Arena section is a mapping stop, not a tool guard;
   // a router label that needs the owner's explicit choice is an
   // owner-choice stop, never an inferred section/model.
@@ -940,6 +1006,26 @@ const INSPECTOR_PHASES = new Set([
 const WINDOW_STATES = new Set(["not-opened", "open-preserved", "closed", "unknown"])
 const PROFILE_STATES = new Set(["not-created", "preserved", "removed", "unknown"])
 const SEVERITIES = new Set(["info", "warning", "error"])
+// Existing-browser bridge diagnosis (extension popup lane): when a
+// bridge command/reply is refused, the exact command and the exact
+// rejected field are closed enums, never free text. The field list
+// is every field a bridge command/reply may legitimately carry plus
+// the client annotation fields; anything else records only
+// "unknown-field", so a hostile or secret-shaped key name has no
+// field to leak through.
+export const BUG_BRIDGE_COMMANDS = Object.freeze([
+  "ping", "open-site", "site-state", "discover-models", "chat-turn",
+  "popup-status", "popup-export"])
+export const BUG_BRIDGE_FIELDS = Object.freeze([
+  "type", "requestId", "ok", "siteId", "tabId", "windowId", "origin",
+  "state", "created", "error", "session", "guidance", "models",
+  "text", "dispatched", "extensionId", "extensionVersion",
+  "hostVersion", "contentExtensionVersion", "clientVersion",
+  "contentVersionSkew", "versionSkew", "identityMismatch",
+  "expectedExtensionId", "model", "label", "value", "prompt",
+  "timeoutMs", "field", "unknown-field"])
+const BRIDGE_COMMANDS = new Set(BUG_BRIDGE_COMMANDS)
+const BRIDGE_FIELDS = new Set(BUG_BRIDGE_FIELDS)
 const BUTTON_TOKEN = /^[\p{L}\p{N}][\p{L}\p{N} ._+/-]{0,39}$/u
 const boolOrNull = (value) => typeof value === "boolean" ? value : null
 const intOrNull = (value, max) => Number.isInteger(value) && value >= 0 && value <= max ? value : null
@@ -997,8 +1083,30 @@ export function classifyBugCode(code) {
     return { errorClass: "invalid-request", httpStatus: null }
   if (CONNECTIONS_CODE.test(code))
     return { errorClass: "not-connected", httpStatus: null }
-  if (UNKNOWN_BRIDGE_CODE.test(code) || MONITOR_UNSAFE_CODE.test(code))
-    return { errorClass: "unknown", httpStatus: null }
+  if (RESPONSE_INVALID_CODE.test(code))
+    return { errorClass: "response-invalid", httpStatus: null }
+  if (BRIDGE_CODE.test(code))
+    return { errorClass: "bridge", httpStatus: null }
+  if (code === "EXISTING_BROWSER_STATE_UNKNOWN")
+    return { errorClass: "conversation-state", httpStatus: null }
+  if (MONITOR_UNSAFE_CODE.test(code))
+    return { errorClass: "monitor", httpStatus: null }
+  if (OPERATION_FAILED_CODE.test(code))
+    return { errorClass: "operation-failed", httpStatus: null }
+  if (LAUNCH_ENV_CODE.test(code))
+    return { errorClass: "launch", httpStatus: null }
+  if (INSPECTOR_CODE.test(code))
+    return { errorClass: "inspector", httpStatus: null }
+  if (code === "BROWSER_FLOW_SITE_NOT_REVIEWED")
+    return { errorClass: "discovery", httpStatus: null }
+  if (code === "BROWSER_CURRENT_MODEL_AMBIGUOUS")
+    return { errorClass: "identity", httpStatus: null }
+  if (code === "BROWSER_DIAGNOSTIC_DEADLINE")
+    return { errorClass: "transient", httpStatus: null }
+  if (code === "BROWSER_DOCTOR_FAILED")
+    return { errorClass: "doctor", httpStatus: null }
+  if (code === "MODEL_CAPABILITIES_MISMATCH")
+    return { errorClass: "model-unavailable", httpStatus: null }
   if (STATE_UNPROVEN_CODE.test(code))
     return { errorClass: "conversation-state", httpStatus: null }
   if (ARENA_INVALID_CODE.test(code))
@@ -1039,6 +1147,10 @@ export function classifyBugCode(code) {
     return { errorClass: "discovery", httpStatus: null }
   if (code.startsWith("INVALID_") || code.includes("UNSUPPORTED"))
     return { errorClass: "invalid-request", httpStatus: null }
+  // Align classifyBugError: Arena guide/capture/surface outcome
+  // codes are arena-section particles, never unknown.
+  if (code.includes("ARENA") || code.includes("SECTION"))
+    return { errorClass: "arena-section", httpStatus: null }
   return { errorClass: "unknown", httpStatus: null }
 }
 function detailOf(value, error, errorCode = null, context = {}) {
@@ -1217,7 +1329,27 @@ function detailOf(value, error, errorCode = null, context = {}) {
         && ["connect", "discovery"].includes(context.operation)
         && (errorCode ?? code) === "BROWSER_LOGIN_REQUIRED"
         && !GATES.has(source.gate) ? "blocked" : null,
-    guard: guardOf(source, error)
+    guard: guardOf(source, error),
+    // Bridge command + exact rejected field (closed enums above);
+    // an error object carrying the validator's field is read the
+    // same way, so either caller shape names the same field.
+    bridgeCommand: BRIDGE_COMMANDS.has(source.bridgeCommand)
+      ? source.bridgeCommand : null,
+    bridgeField: BRIDGE_FIELDS.has(source.bridgeField)
+      ? source.bridgeField
+      : BRIDGE_FIELDS.has(error?.validationField)
+        ? error.validationField
+        : BRIDGE_FIELDS.has(error?.field) ? error.field : null,
+    // Peer versions where known (two-number or "unknown" only), so
+    // a version-skew failure names every copy in the particle.
+    extensionVersion: VERSION.test(source.extensionVersion || "")
+      || source.extensionVersion === "unknown"
+      ? source.extensionVersion : null,
+    hostVersion: VERSION.test(source.hostVersion || "")
+      || source.hostVersion === "unknown" ? source.hostVersion : null,
+    clientVersion: VERSION.test(source.clientVersion || "")
+      || source.clientVersion === "unknown"
+      ? source.clientVersion : null
   }
   const detail = {}
   for (const [key, value] of Object.entries(full)) {
@@ -1713,6 +1845,8 @@ function summaryOf(events, paths, integrity = { droppedLines: 0, oversized: fals
             flowKey: event.detail?.flowKey ?? null,
             cause: event.detail?.cause ?? null,
             nextAction: event.detail?.nextAction ?? null,
+            bridgeCommand: event.detail?.bridgeCommand ?? null,
+            bridgeField: event.detail?.bridgeField ?? null,
             durationMs: event.durationMs ?? null
           }]
         })),
@@ -2420,6 +2554,8 @@ export function siteBugMonitorSummary(summary, siteId) {
     lastGateOutcome: last?.gateOutcome ?? null,
     lastCause: last?.cause ?? null,
     lastNextAction: last?.nextAction ?? null,
+    lastBridgeCommand: last?.bridgeCommand ?? null,
+    lastBridgeField: last?.bridgeField ?? null,
     lastGlobalSeq: last?.globalSeq ?? null,
     detail: summary?.bySiteDetail?.[siteId] ?? null,
     lastAt: last?.timestamp ?? null }

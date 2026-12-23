@@ -1,0 +1,278 @@
+// Extension popup data flow (owner directive 2026-12-23): the
+// extension popup cannot read local files, so the native host serves
+// a sanitized bug-monitor summary over native messaging. This module
+// is the host side of that channel: a closed two-command request
+// shape, an allowlist projection of the monitor summary/events, and
+// the bridge-failure particle that names the exact command, stage
+// and rejected field. No cookie, token, password, page text, prompt
+// or reply content, local path or flow key has a field to ride in:
+// every projected value is a closed enum, a two-number version, a
+// timestamp, or a bounded count.
+import {
+  BUG_BRIDGE_COMMANDS, BUG_BRIDGE_FIELDS, bugMonitorEnabled,
+  bugMonitorSummary, readBugEvents
+} from "./bug-monitor.mjs"
+
+export const POPUP_STATUS_SCHEMA = "maxrouter-extension-popup-v1"
+export const POPUP_EXPORT_SCHEMA = "maxrouter-popup-bug-export-v1"
+export const POPUP_RECENT_EVENTS = 20
+export const POPUP_EXPORT_EVENTS = 100
+
+const POPUP_TYPES = new Set(["popup-status", "popup-export"])
+const POPUP_REQUEST_ID = /^popup-[A-Za-z0-9_-]{8,64}$/
+const VERSION = /^(?:\d+\.\d+|unknown)$/
+const CODE = /^[A-Z][A-Z0-9_]{2,63}$/
+const STAGE = /^[a-z][a-z0-9-]{0,63}$/
+const TOKEN = /^[a-z][a-z0-9-]{0,63}$/
+const SITES = new Set(["duckai", "g4f", "askai", "t3-chat", "gemma",
+  "infinall", "arena", "deepseek", "unknown"])
+const OPERATIONS = new Set(["connect", "discovery", "chat", "tool-loop",
+  "arena-section", "runtime", "doctor", "test"])
+const OUTCOMES = new Set(["started", "succeeded", "failed", "blocked",
+  "cancelled", "uncertain"])
+const BRIDGE_COMMANDS = new Set(BUG_BRIDGE_COMMANDS)
+const BRIDGE_FIELDS = new Set(BUG_BRIDGE_FIELDS)
+const plain = (value) => value !== null && typeof value === "object"
+  && !Array.isArray(value)
+const versionOf = (value) =>
+  typeof value === "string" && VERSION.test(value) ? value : "unknown"
+const timestampOf = (value) => typeof value === "string"
+  && !Number.isNaN(Date.parse(value))
+  ? new Date(value).toISOString() : null
+const countOf = (value) => Number.isInteger(value) && value >= 0
+  && value <= 1_000_000 ? value : 0
+const tokenOf = (value, allowed) =>
+  typeof value === "string" && allowed.has(value) ? value : null
+
+/** Closed popup request: exactly {type, requestId}, nothing else. */
+export function validatePopupRequest(value) {
+  if (!plain(value) || !POPUP_TYPES.has(value.type)
+    || typeof value.requestId !== "string"
+    || !POPUP_REQUEST_ID.test(value.requestId)
+    || Object.keys(value).length !== 2)
+    throw new Error("EXISTING_BROWSER_POPUP_REQUEST_INVALID")
+  return Object.freeze({ type: value.type, requestId: value.requestId })
+}
+
+function tallyOf(value, allowedKeys = null) {
+  const tally = {}
+  if (!plain(value)) return tally
+  for (const [key, count] of Object.entries(value).slice(0, 32)) {
+    if (allowedKeys ? !allowedKeys.has(key)
+      : !CODE.test(key) && !TOKEN.test(key)) continue
+    tally[key] = countOf(count)
+  }
+  return tally
+}
+
+// One monitor event, projected field by field. Model identity,
+// page counts, flow keys and every other stored field stay local.
+function eventOf(event) {
+  if (!plain(event)) return null
+  const detail = plain(event.detail) ? event.detail : {}
+  return {
+    timestamp: timestampOf(event.timestamp),
+    site: tokenOf(event.site, SITES) ?? "unknown",
+    operation: tokenOf(event.operation, OPERATIONS) ?? "runtime",
+    stage: typeof event.stage === "string" && STAGE.test(event.stage)
+      ? event.stage : "unknown",
+    outcome: tokenOf(event.outcome, OUTCOMES) ?? "failed",
+    durationMs: Number.isInteger(event.durationMs)
+      && event.durationMs >= 0 && event.durationMs <= 604_800_000
+      ? event.durationMs : 0,
+    errorCode: typeof event.error?.code === "string"
+      && CODE.test(event.error.code) ? event.error.code : null,
+    errorClass: typeof event.error?.class === "string"
+      && TOKEN.test(event.error.class) ? event.error.class : null,
+    bridgeCommand: tokenOf(detail.bridgeCommand, BRIDGE_COMMANDS),
+    bridgeField: tokenOf(detail.bridgeField, BRIDGE_FIELDS)
+      ?? tokenOf(event.error?.validationField, BRIDGE_FIELDS),
+    extensionVersion: versionOf(detail.extensionVersion),
+    hostVersion: versionOf(detail.hostVersion),
+    clientVersion: versionOf(detail.clientVersion),
+    cause: typeof detail.cause === "string" && TOKEN.test(detail.cause)
+      ? detail.cause : null,
+    nextAction: typeof detail.nextAction === "string"
+      && TOKEN.test(detail.nextAction) ? detail.nextAction : null,
+    dispatched: typeof event.retry?.dispatched === "boolean"
+      ? event.retry.dispatched : null,
+    globalSeq: Number.isInteger(detail.globalSeq)
+      && detail.globalSeq >= 0 && detail.globalSeq <= 1_000_000_000
+      ? detail.globalSeq : null
+  }
+}
+
+function monitorOf(summary, events, recentLimit) {
+  const source = plain(summary) ? summary : {}
+  const totals = plain(source.totals) ? source.totals : {}
+  const projected = (Array.isArray(events) ? events : [])
+    .map(eventOf).filter(Boolean)
+  const failures = projected.filter((event) =>
+    ["failed", "blocked", "uncertain"].includes(event.outcome))
+  return {
+    totals: {
+      events: countOf(totals.events),
+      failures: countOf(totals.failures),
+      successes: countOf(totals.successes)
+    },
+    lastAt: timestampOf(source.lastAt),
+    bySite: tallyOf(source.bySite, SITES),
+    byOutcome: tallyOf(source.byOutcome, OUTCOMES),
+    byErrorCode: tallyOf(source.byErrorCode),
+    lastError: failures.at(-1) ?? null,
+    recent: projected.slice(-recentLimit)
+  }
+}
+
+/**
+ * Popup status payload served by the native host. `clientVersion`
+ * is "unknown" until a MaxRouter client has connected to this host
+ * process and reported one; the host never guesses it from its own
+ * package version (the two copies can differ, which is exactly the
+ * skew the popup exists to show).
+ */
+export function projectPopupStatus({
+  summary, events, hostVersion, clientVersion, clientSeenAt,
+  recordingEnabled
+} = {}) {
+  return {
+    schema: POPUP_STATUS_SCHEMA,
+    hostVersion: versionOf(hostVersion),
+    clientVersion: versionOf(clientVersion),
+    clientSeenAt: timestampOf(clientSeenAt),
+    recordingEnabled: recordingEnabled === true,
+    monitor: monitorOf(summary, events, POPUP_RECENT_EVENTS)
+  }
+}
+
+/** Bounded sanitized export the popup copies/downloads in one click. */
+export function projectPopupExport({
+  summary, events, hostVersion, clientVersion, extensionVersion,
+  generatedAt
+} = {}) {
+  const monitor = monitorOf(summary, events, POPUP_EXPORT_EVENTS)
+  return {
+    schema: POPUP_EXPORT_SCHEMA,
+    generatedAt: timestampOf(generatedAt) ?? new Date().toISOString(),
+    versions: {
+      extension: versionOf(extensionVersion),
+      host: versionOf(hostVersion),
+      client: versionOf(clientVersion)
+    },
+    monitor: {
+      totals: monitor.totals,
+      lastAt: monitor.lastAt,
+      bySite: monitor.bySite,
+      byOutcome: monitor.byOutcome,
+      byErrorCode: monitor.byErrorCode,
+      lastError: monitor.lastError
+    },
+    events: monitor.recent,
+    privacy: "Allowlist only: no prompt/reply content, cookies, "
+      + "tokens, passwords, page text, profile/conversation IDs, "
+      + "URLs or local paths. Nothing was uploaded."
+  }
+}
+
+export async function collectPopupStatus({
+  root, hostVersion, clientVersion, clientSeenAt
+} = {}) {
+  const [summary, read] = await Promise.all([
+    bugMonitorSummary(root ? { root } : {}),
+    readBugEvents({ ...(root ? { root } : {}), limit: 300 })
+  ])
+  return projectPopupStatus({
+    summary, events: read.events, hostVersion, clientVersion,
+    clientSeenAt, recordingEnabled: bugMonitorEnabled() })
+}
+
+export async function collectPopupExport({
+  root, hostVersion, clientVersion, extensionVersion
+} = {}) {
+  const [summary, read] = await Promise.all([
+    bugMonitorSummary(root ? { root } : {}),
+    readBugEvents({ ...(root ? { root } : {}), limit: 300 })
+  ])
+  return projectPopupExport({
+    summary, events: read.events, hostVersion, clientVersion,
+    extensionVersion, generatedAt: new Date().toISOString() })
+}
+
+// Fields a bridge reply may legitimately carry today. A reply
+// carrying anything else is refused by the response validator; this
+// names that exact field for the popup/monitor without echoing an
+// arbitrary key name (unknown keys record only "unknown-field").
+const REPLY_FIELDS = new Set([
+  "requestId", "ok", "siteId", "tabId", "windowId", "origin", "state",
+  "created", "error", "session", "guidance", "models", "text",
+  "dispatched", "extensionId", "extensionVersion", "hostVersion",
+  "contentExtensionVersion"])
+
+/**
+ * Exact rejected field of a bridge reply, or null when no single
+ * field can be named honestly. Annotation fields a client adds
+ * after validation (clientVersion, contentVersionSkew, ...) are
+ * named exactly: that is the owner-visible RESPONSE_INVALID shape.
+ */
+export function bridgeResponseField(message, commandType) {
+  if (!plain(message)) return null
+  for (const key of Object.keys(message)) {
+    if (!REPLY_FIELDS.has(key))
+      return BRIDGE_FIELDS.has(key) ? key : "unknown-field"
+  }
+  if (typeof message.requestId !== "string" || !message.requestId)
+    return "requestId"
+  if (typeof message.ok !== "boolean") return "ok"
+  if (message.ok && message.error !== undefined) return "error"
+  if (!message.ok && message.error === undefined) return "error"
+  if (message.error !== undefined
+    && (typeof message.error !== "string" || !CODE.test(message.error)))
+    return "error"
+  if (commandType === "discover-models" && message.ok
+    && !Array.isArray(message.models)) return "models"
+  if (commandType === "chat-turn" && message.ok
+    && typeof message.text !== "string") return "text"
+  return null
+}
+
+const OPERATION_OF_COMMAND = {
+  ping: "connect", "open-site": "connect", "site-state": "connect",
+  "discover-models": "discovery", "chat-turn": "chat",
+  "popup-status": "runtime", "popup-export": "runtime"
+}
+
+/**
+ * Bridge-failure particle for the one monitor timeline. The runtime
+ * and CLI already record connect/discovery/chat outcomes; the
+ * native host records only the bridge-level failures they cannot
+ * name exactly (reply refused by validation, IPC timeout,
+ * unauthorized or malformed command), with the exact stage
+ * (`bridge-<command>`) and rejected field. Closed shapes only.
+ */
+export function bridgeBugParticle({
+  commandType, siteId, code, field, durationMs, dispatched,
+  extensionVersion, hostVersion, clientVersion
+} = {}) {
+  const command = BRIDGE_COMMANDS.has(commandType)
+    ? commandType : "ping"
+  return {
+    site: SITES.has(siteId) ? siteId : "unknown",
+    operation: OPERATION_OF_COMMAND[command],
+    stage: `bridge-${command}`,
+    outcome: "failed",
+    durationMs: Number.isFinite(durationMs)
+      ? Math.max(0, Math.round(durationMs)) : 0,
+    error: new Error(typeof code === "string" && CODE.test(code)
+      ? code : "EXISTING_BROWSER_FAILED"),
+    retry: { dispatched: typeof dispatched === "boolean"
+      ? dispatched : null },
+    detail: {
+      gate: "existing-browser",
+      bridgeCommand: command,
+      ...(BRIDGE_FIELDS.has(field) ? { bridgeField: field } : {}),
+      extensionVersion: versionOf(extensionVersion),
+      hostVersion: versionOf(hostVersion),
+      clientVersion: versionOf(clientVersion)
+    }
+  }
+}
