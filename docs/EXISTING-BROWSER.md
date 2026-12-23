@@ -284,30 +284,7 @@ Magpie's to update. Files that are not part of the release
 popup reports an update error, it names the exact stage that
 failed; nothing is changed unless the download verified.
 
-## Windows troubleshooting (plain Persian/English)
-
-راهنمای ساده — اگر وصل نشد، فقط یک مرورگر را باز نگه دارید (همان Chrome
-یا Edge که افزونه MaxRouter در آن است؛ مرورگر دوم باز نکنید) و به ترتیب
-بررسی کنید:
-
-1. افزونه در همان مرورگر فعال است (`chrome://extensions` یا
-   `edge://extensions`، Developer mode روشن، کارت «MaxRouter Existing
-   Browser» فعال).
-2. setup برای همان مرورگر اجرا شده (`--browser chrome` برای Chrome و
-   `--browser edge` برای Edge؛ هر دو را با هم ننویسید).
-3. فایل `maxrouter-existing-browser.reg` یک بار با دو کلیک و **Yes**
-   تأیید شده.
-4. مرورگر بعد از setup یک بار **کامل** بسته (همه پنجره‌ها) و دوباره باز
-   شده؛ بستن یک پنجره وقتی مرورگر در پس‌زمینه باز است کافی نیست.
-5. پوشه MaxRouter جابه‌جا یا حذف نشده؛ اگر شد، setup و قدم `.reg` را
-   دوباره انجام دهید.
-6. بعد اجرا کنید: `existing-browser ping` با مسیر کامل (setup همان دستور
-   آماده را چاپ می‌کند؛ `maxrouter` لازم نیست روی PATH باشد). خروجی JSON
-   است و زیر آن راهنمای ساده فارسی/انگلیسی قدم بعدی را می‌گوید.
-   `doctor` هم قدم اول را بالای گزارش می‌نویسد.
-
-ورود به سایت و «Verify you are human» همیشه با دست خودتان در همان تب
-است. هیچ کوکی، رمز یا توکنی را در چت، issue یا فایل نفرستید.
+## Windows troubleshooting
 
 Plain guide — if Connect fails, keep only one browser open (the Chrome
 or Edge that holds the MaxRouter extension; never a second browser)
