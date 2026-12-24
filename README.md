@@ -574,7 +574,14 @@ that executable check reads the real ACLs of the target and both
 parents (mode bits do not describe ACLs there): a target or parent
 writable by other users, or owned by another user, is refused, and an
 ACL that cannot be verified warns in `doctor` as `acl-unverified`
-instead of being claimed trusted. Config/profile/checkpoint ACLs are
+instead of being claimed trusted. The probe reads SIDs directly
+from .NET (`GetOwner`/`GetAccessRules` with `SecurityIdentifier`,
+never account-name translation), travels as an encoded command to
+the absolute SystemRoot `powershell.exe`, and falls back to
+`icacls` grant parsing when PowerShell cannot run — the fallback
+can prove a broad writable-by-others grant but never claims a
+clean ACL, so it stays `acl-unverified` alongside any proven
+grant. Config/profile/checkpoint ACLs are
 still not set or verified on Windows (symlinked config files and
 directories still are refused), so keep the config owner-only
 yourself. Hardlinked bug-monitor/diagnostics files are likewise

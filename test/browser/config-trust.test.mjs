@@ -389,3 +389,87 @@ test("windows ACL classification: writable-by-others and foreign owner, simulate
     expect(acl.detail).toContain("executablePath")
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+test("windows ACL probe shapes: Get-Acl serialization variants classify identically", async () => {
+  const { classifyWindowsAcl, windowsAclIssues, parseIcaclsAcl,
+    windowsAclProbeCandidates, windowsAclEncodedCommand,
+    normalizeWindowsAclRule } =
+    await import("../../src/browser/local-text.mjs")
+  const me = "S-1-5-21-1000-2000-3000-1001"
+  const base = { ownerSid: me, currentUserSid: me }
+  // Access as a single object, AccessControlType numeric 0/1,
+  // IdentityReference as { Value }, rights as a bare number and
+  // PropagationFlags numeric: every shape the probe or a fixture
+  // can plausibly emit must classify like the canonical form.
+  expect(classifyWindowsAcl({ ...base, rules:
+    { sid: "S-1-1-0", type: "Allow", rights: "Write", propagation: "None" } }))
+    .toEqual(["acl-writable-by-others"])
+  expect(classifyWindowsAcl({ ...base, rules: [
+    { IdentityReference: { Value: "S-1-1-0" }, AccessControlType: 0,
+      FileSystemRights: 2032127, PropagationFlags: 0 }] }))
+    .toEqual(["acl-writable-by-others"])
+  expect(classifyWindowsAcl({ ...base, rules: [
+    { IdentityReference: { Value: "S-1-1-0" }, AccessControlType: 1,
+      FileSystemRights: "FullControl", PropagationFlags: 0 }] }))
+    .toEqual([])
+  // Numeric InheritOnly bit (2) does not apply to the object.
+  expect(classifyWindowsAcl({ ...base, rules: [
+    { sid: "S-1-3-0", type: 0, rights: "FullControl", propagation: 2 }] }))
+    .toEqual([])
+  // Clean owner-only ACL: no issue, so doctor stays silent.
+  expect(classifyWindowsAcl({ ...base, rules: [
+    { sid: me, type: "Allow", rights: "FullControl", propagation: "None" },
+    { sid: "S-1-5-18", type: "Allow", rights: "FullControl", propagation: "None" }
+  ] })).toEqual([])
+  // Unknown owner never masks a proven Everyone-write grant, and
+  // never claims trust either.
+  expect(classifyWindowsAcl({ ownerSid: null, currentUserSid: me, rules: [
+    { sid: "S-1-1-0", type: "Allow", rights: "Write", propagation: "None" }] }))
+    .toEqual(["acl-unverified", "acl-writable-by-others"])
+  expect(normalizeWindowsAclRule(null)).toBeNull()
+  expect(normalizeWindowsAclRule({ sid: 42 })).toMatchObject({ sid: null })
+
+  // icacls fallback parsing: SID-form Everyone write grant is
+  // proven writable; read-only, deny and inherit-only lines are
+  // not; named identities stay unverified, never trusted.
+  const writable = parseIcaclsAcl([
+    "C:\\Temp\\writable NT AUTHORITY\\SYSTEM:(OI)(CI)(F)",
+    "                  BUILTIN\\Administrators:(OI)(CI)(F)",
+    "                  *S-1-1-0:(OI)(CI)(W)",
+    "Successfully processed 1 files; Failed processing 0 files"
+  ].join("\r\n"), "C:\\Temp\\writable")
+  expect(writable.partial).toBe(true)
+  expect(writable.rules).toEqual([
+    { sid: "NT AUTHORITY\\SYSTEM", type: "Allow", rights: "Write", propagation: "None" },
+    { sid: "BUILTIN\\Administrators", type: "Allow", rights: "Write", propagation: "None" },
+    { sid: "S-1-1-0", type: "Allow", rights: "Write", propagation: "None" }])
+  const partial = windowsAclIssues(["C:\\Temp\\writable"], {
+    platform: "win32", runImpl: () => [writable] })
+  expect(partial.get("C:\\Temp\\writable"))
+    .toEqual(["acl-unverified", "acl-writable-by-others"])
+  const readOnly = parseIcaclsAcl(
+    "C:\\Temp\\clean *S-1-1-0:(OI)(CI)(RX)\r\n"
+    + "                  *S-1-1-0:(DENY)(W)\r\n"
+    + "                  *S-1-3-0:(OI)(CI)(IO)(F)",
+    "C:\\Temp\\clean")
+  expect(readOnly.rules).toEqual([
+    { sid: "S-1-1-0", type: "Deny", rights: "Write", propagation: "None" },
+    { sid: "S-1-3-0", type: "Allow", rights: "Write", propagation: "InheritOnly" }])
+  const partialClean = windowsAclIssues(["C:\\Temp\\clean"], {
+    platform: "win32", runImpl: () => [readOnly] })
+  expect(partialClean.get("C:\\Temp\\clean")).toEqual(["acl-unverified"])
+
+  // Probe invocation hardening: absolute SystemRoot candidates
+  // precede PATH names, and the script travels EncodedCommand so
+  // spawn quoting cannot mangle it.
+  expect(windowsAclProbeCandidates({ SystemRoot: "C:\\Windows" })).toEqual([
+    "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    "C:\\Windows\\System32\\icacls.exe",
+    "powershell.exe", "icacls.exe"])
+  expect(windowsAclProbeCandidates({})).toEqual(
+    ["powershell.exe", "icacls.exe"])
+  const decoded = Buffer.from(
+    windowsAclEncodedCommand("Get-Acl $env:X | ConvertTo-Json"),
+    "base64").toString("utf16le")
+  expect(decoded).toBe("Get-Acl $env:X | ConvertTo-Json")
+})
