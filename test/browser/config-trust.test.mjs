@@ -5,7 +5,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { runDoctor, securityWarnings } from "../../src/doctor.mjs"
 import { readBrowserConfig, optionsForSite, executablePathIssues } from "../../src/browser/config.mjs"
-import { readBoundedLocalText, localFileTrustIssues } from "../../src/browser/local-text.mjs"
+import { readBoundedLocalText, localFileTrustIssues,
+  windowsAclProbeFailure, windowsAclProbeSummary } from "../../src/browser/local-text.mjs"
 
 // WAVE5-13 (reaudit H1): executablePath/selectors in the legacy config
 // are code-adjacent and were honored with no owner/mode/symlink check,
@@ -105,9 +106,12 @@ test("trusted legacy executablePath/selectors warn in doctor even when shadowed 
     else { tightenWindowsAcl(home, true); tightenWindowsAcl(exe, false) }
     // Trusted means verified-clean on every platform; name the
     // exact issue codes if not (writable vs acl-unverified vs
-    // owner), so a Windows failure is diagnosable from the log.
+    // owner) and the ACL probe failure kind, so a Windows failure
+    // is diagnosable from the log alone.
     expect(executablePathIssues(exe),
-      `trusted fixture issues: ${executablePathIssues(exe).join(",")}`)
+      `trusted fixture issues: ${executablePathIssues(exe).join(",")}`
+      + ` probe-failure: ${windowsAclProbeFailure()}`
+      + ` probe-summary: ${JSON.stringify(windowsAclProbeSummary())}`)
       .toEqual([])
     await writeConfig(legacyDir(home), {
       gemma: { executablePath: exe, selectors: { composer: "#private-selector-value" } },
@@ -328,6 +332,12 @@ test("windows ACL classification: writable-by-others and foreign owner, simulate
   })
   expect(probed.get("C:\\trusted\\browser.exe"))
     .toEqual(["acl-writable-by-others"])
+  // Diagnostic summary: counts/SID-shape booleans only, so one CI
+  // log line separates probe-threw / error-entries / unmatched /
+  // bad-shape branches without echoing paths or SIDs.
+  expect(windowsAclProbeSummary()).toEqual({ wanted: 1, entries: 1,
+    errorEntries: 0, matched: 1, partial: 0, meSidShape: true,
+    ownerSidShape: true, rules: 1, ruleSidShapes: 1 })
   const failed = windowsAclIssues(["C:\\trusted\\browser.exe"], {
     platform: "win32", runImpl: () => { throw new Error("no powershell") }
   })
@@ -424,7 +434,7 @@ test("windows ACL classification: writable-by-others and foreign owner, simulate
 test("windows ACL probe shapes: Get-Acl serialization variants classify identically", async () => {
   const { classifyWindowsAcl, windowsAclIssues, parseIcaclsAcl,
     windowsAclProbeCandidates, windowsAclEncodedCommand,
-    normalizeWindowsAclRule } =
+    normalizeWindowsAclRule, WINDOWS_ACL_SCRIPT, runWindowsAclProbe } =
     await import("../../src/browser/local-text.mjs")
   const me = "S-1-5-21-1000-2000-3000-1001"
   const base = { ownerSid: me, currentUserSid: me }
@@ -503,6 +513,65 @@ test("windows ACL probe shapes: Get-Acl serialization variants classify identica
     windowsAclEncodedCommand("Get-Acl $env:X | ConvertTo-Json"),
     "base64").toString("utf16le")
   expect(decoded).toBe("Get-Acl $env:X | ConvertTo-Json")
+  expect(Buffer.from(windowsAclEncodedCommand(), "base64")
+    .toString("utf16le")).toBe(WINDOWS_ACL_SCRIPT)
+
+  // Regression (PR #108 windows unit root cause): Windows
+  // PowerShell 5.1 ConvertFrom-Json returns a top-level JSON array
+  // as one Object[], so @($env:... | ConvertFrom-Json) nests it,
+  // foreach iterates once with the whole array, entry.path is an
+  // array, nothing matches, and every ACL is acl-unverified. The
+  // script must parse assignment-first, then @() the variable.
+  expect(WINDOWS_ACL_SCRIPT).not.toMatch(/@\([^)]*ConvertFrom-Json/)
+  expect(WINDOWS_ACL_SCRIPT).toContain(
+    "$parsed = $env:MAXROUTER_ACL_PATHS | ConvertFrom-Json\n"
+    + "$paths = @($parsed)")
+
+  // Empty-rules shapes: ConvertTo-Json may emit rules as null or
+  // []; with valid owner/current-user SIDs both are a clean ACL
+  // granting nobody write access, never acl-unverified. A garbage
+  // rules shape still fails closed.
+  expect(classifyWindowsAcl({ ...base, rules: null })).toEqual([])
+  expect(classifyWindowsAcl({ ...base, rules: [] })).toEqual([])
+  expect(classifyWindowsAcl({ ...base, rules: "garbage" }))
+    .toEqual(["acl-unverified"])
+  const nullRules = windowsAclIssues(["C:\\trusted\\browser.exe"], {
+    platform: "win32",
+    runImpl: (paths) => paths.map((path) =>
+      ({ path, me, owner: me, rules: null }))
+  })
+  expect(nullRules.get("C:\\trusted\\browser.exe")).toEqual([])
+
+  // Zero matched entries is a probe failure, not a verdict: the
+  // nested-array shape (entry.path an array) must fall through to
+  // the icacls fallback with the failure kind named, instead of
+  // silently reporting every path acl-unverified.
+  const nestedShape = runWindowsAclProbe(["C:\\Temp\\writable"], {
+    env: { SystemRoot: "C:\\Windows" },
+    spawnImpl: (exe) => /powershell\.exe$/i.test(exe)
+      ? { status: 0, stdout: JSON.stringify(
+          [{ path: ["C:\\Temp\\writable"], error: true }]) }
+      : { status: 0, stdout:
+          "C:\\Temp\\writable *S-1-1-0:(OI)(CI)(W)\r\n" }
+  })
+  expect(nestedShape).toHaveLength(1)
+  expect(nestedShape[0].partial).toBe(true)
+  expect(nestedShape[0].rules.map((rule) => rule.sid))
+    .toContain("S-1-1-0")
+  expect(windowsAclProbeFailure()).toBe("no-matched-entries")
+  // A matched PowerShell entry returns directly and clears the
+  // failure kind; icacls is never spawned.
+  const matchedProbe = runWindowsAclProbe(["C:\\trusted\\browser.exe"], {
+    env: { SystemRoot: "C:\\Windows" },
+    spawnImpl: (exe) => {
+      expect(exe).toMatch(/powershell\.exe$/i)
+      return { status: 0, stdout: JSON.stringify(
+        [{ path: "C:\\trusted\\browser.exe", me, owner: me,
+          rules: null }]) }
+    }
+  })
+  expect(matchedProbe).toHaveLength(1)
+  expect(windowsAclProbeFailure()).toBeNull()
 
   // Extended-length paths from realpathSync (\\?\C:\...) are
   // rejected by Get-Acl/icacls, so they are probed in plain form;

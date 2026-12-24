@@ -14,6 +14,7 @@ import {
 import { verifyArenaCaptureScope, planArenaToolTurnSection }
   from "../../src/browser/arena-evidence.mjs"
 import { executablePathIssues } from "../../src/browser/config.mjs"
+import { windowsAclProbeFailure, windowsAclProbeSummary } from "../../src/browser/local-text.mjs"
 import {
   createClaim, applyTierResult, runModelTestTier, effectiveLevel,
   markerFailedOf
@@ -146,7 +147,13 @@ test("A3-5 executable trust checks the resolved target parent", () => {
       throw new Error(`icacls grant failed: ${grant.stderr || grant.stdout}`)
   } else chmodSync(writable, 0o777)
   try {
-    expect(executablePathIssues(link)).toContain("writable")
+    // Name the issue codes and ACL probe failure kind so a Windows
+    // failure is diagnosable from the CI log alone.
+    const issues = executablePathIssues(link)
+    expect(issues,
+      `issues: ${issues.join(",")} probe-failure: ${windowsAclProbeFailure()}`
+      + ` probe-summary: ${JSON.stringify(windowsAclProbeSummary())}`)
+      .toContain("writable")
   } finally {
     if (win32) spawnSync("icacls",
       [writable, "/remove:g", "*S-1-1-0"], { encoding: "utf8" })

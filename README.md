@@ -577,7 +577,12 @@ ACL that cannot be verified warns in `doctor` as `acl-unverified`
 instead of being claimed trusted. The probe reads SIDs directly
 from .NET (`GetOwner`/`GetAccessRules` with `SecurityIdentifier`,
 never account-name translation), travels as an encoded command to
-the absolute SystemRoot `powershell.exe`, and falls back to
+the absolute SystemRoot `powershell.exe`, parses the paths JSON
+assignment-first (Windows PowerShell 5.1 `ConvertFrom-Json` returns
+a top-level array as one object, so wrapping the pipeline in `@()`
+nests it and no entry ever matches), treats a probe result with
+zero entries matching a wanted path as a probe failure rather than
+a verdict, and falls back to
 `icacls` grant parsing when PowerShell cannot run — the fallback
 can prove a broad writable-by-others grant but never claims a
 clean ACL, so it stays `acl-unverified` alongside any proven

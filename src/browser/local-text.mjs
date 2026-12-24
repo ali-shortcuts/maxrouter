@@ -193,7 +193,13 @@ export function normalizeWindowsAclRule(rule) {
 }
 export function classifyWindowsAcl({ ownerSid = null, currentUserSid = null,
   rules = [] } = {}) {
+  // ConvertTo-Json can serialize an empty rules array as null
+  // (PowerShell version/shape dependent); with a valid owner and
+  // current-user SID that is an ACL granting nobody write access,
+  // i.e. clean, not unverified. A scalar rule object is the
+  // one-rule shape. Any other non-array shape stays unverified.
   const ruleList = Array.isArray(rules) ? rules
+    : rules === null ? []
     : rules && typeof rules === "object" ? [rules] : null
   if (!SID_SHAPE.test(currentUserSid || "") || ruleList === null)
     return ["acl-unverified"]
@@ -237,12 +243,21 @@ export function classifyWindowsAcl({ ownerSid = null, currentUserSid = null,
 // on Windows can mangle its $, pipes or quotes, and paths still
 // arrive via the environment, never interpolated. Output encoding
 // is pinned to UTF-8 and the JSON is single-line (-Compress).
-const WINDOWS_ACL_SCRIPT = [
+export const WINDOWS_ACL_SCRIPT = [
   // Setting OutputEncoding can throw when stdout is redirected
   // with no console handle; that must never kill the probe.
   "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}",
   "$ErrorActionPreference = 'Stop'",
-  "$paths = @($env:MAXROUTER_ACL_PATHS | ConvertFrom-Json)",
+  // Assignment-first parse, never @(... | ConvertFrom-Json):
+  // Windows PowerShell 5.1 returns a top-level JSON array as one
+  // Object[], so @() around the pipeline nests it -- foreach then
+  // iterates once with the whole array, entry.path is an array,
+  // no entry matches a wanted path, and every ACL classified
+  // acl-unverified (the PR #108 windows-unit root cause, present
+  // since the probe was written). Assigning first, then @() on
+  // the variable, flattens identically on 5.1 and PowerShell 7.
+  "$parsed = $env:MAXROUTER_ACL_PATHS | ConvertFrom-Json",
+  "$paths = @($parsed)",
   "$sidType = [System.Security.Principal.SecurityIdentifier]",
   "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
   "$out = @()",
@@ -336,10 +351,21 @@ export function parseIcaclsAcl(stdout, path) {
 // Failure kinds are classified for doctor/tests without ever
 // echoing a path, stderr text or the script: spawn-enoent,
 // spawn-error, timeout, exit-nonzero, empty-stdout, parse-error,
-// icacls-failed. The last kind is retained in-process only.
+// no-matched-entries, icacls-failed. The last kind is retained
+// in-process only.
 let lastWindowsAclProbeFailure = null
 export function windowsAclProbeFailure() {
   return lastWindowsAclProbeFailure
+}
+// Entry-shape summary of the last probe, for tests/diagnostics
+// only: counts and SID-shape booleans, never paths, SIDs or stderr.
+// It separates the failure branches one CI log line at a time --
+// probe threw vs entries returned but errored/unmatched vs entries
+// matched but me/owner/rules shapes classify unverified -- instead
+// of guessing which stage produced acl-unverified.
+let lastWindowsAclProbeSummary = null
+export function windowsAclProbeSummary() {
+  return lastWindowsAclProbeSummary
 }
 function probeFailureKind(result) {
   if (result?.error?.code === "ENOENT") return "spawn-enoent"
@@ -350,7 +376,7 @@ function probeFailureKind(result) {
   if (!result?.stdout?.trim()) return "empty-stdout"
   return "parse-error"
 }
-function runWindowsAclProbe(paths, {
+export function runWindowsAclProbe(paths, {
   env = process.env, spawnImpl = spawnSync
 } = {}) {
   // 30s, not 10s: a cold powershell.exe plus Get-Acl under parallel
@@ -377,8 +403,21 @@ function runWindowsAclProbe(paths, {
     if (!result.error && result.status === 0 && result.stdout?.trim()) {
       try {
         const entries = parseWindowsAclProbeOutput(result.stdout)
-        lastWindowsAclProbeFailure = null
-        return entries
+        // Zero entries matching a wanted path is a probe failure,
+        // not a verdict: it is exactly the shape the nested-array
+        // ConvertFrom-Json bug produced (entry.path an array), and
+        // accepting it silently disabled the icacls fallback while
+        // every path reported acl-unverified. Fall through to
+        // icacls with the failure kind named.
+        const wanted = new Set(paths)
+        const matched = entries.filter((entry) =>
+          entry && !entry.error && wanted.has(entry.path)).length
+        if (matched > 0) {
+          lastWindowsAclProbeFailure = null
+          return entries
+        }
+        failure = "no-matched-entries"
+        break
       } catch { failure = "parse-error"; continue }
     }
     failure = probeFailureKind(result)
@@ -435,6 +474,7 @@ export function windowsAclIssues(paths, {
   let entries
   try { entries = (runImpl || runWindowsAclProbe)(wanted) }
   catch {
+    lastWindowsAclProbeSummary = { wanted: wanted.length, threw: true }
     // Cache the unverified verdict for the same TTL: without this,
     // doctor re-spawns the slow probe per site and each spawn makes
     // the next timeout more likely. It still warns, never trusts.
@@ -442,7 +482,34 @@ export function windowsAclIssues(paths, {
       { at: now, issues: new Map(issues) })
     return issues
   }
-  if (!Array.isArray(entries)) return issues
+  if (!Array.isArray(entries)) {
+    lastWindowsAclProbeSummary = { wanted: wanted.length,
+      entriesNotArray: true }
+    return issues
+  }
+  lastWindowsAclProbeSummary = {
+    wanted: wanted.length,
+    entries: entries.length,
+    errorEntries: entries.filter((entry) => entry?.error).length,
+    matched: entries.filter((entry) =>
+      entry && !entry.error && issues.has(entry.path)).length,
+    partial: entries.filter((entry) => entry?.partial).length,
+    meSidShape: entries.some((entry) =>
+      SID_SHAPE.test(entry?.me || "")),
+    ownerSidShape: entries.some((entry) =>
+      SID_SHAPE.test(entry?.owner || "")),
+    rules: entries.reduce((count, entry) => count
+      + (Array.isArray(entry?.rules) ? entry.rules.length : 0), 0),
+    ruleSidShapes: entries.reduce((count, entry) => count
+      + (Array.isArray(entry?.rules)
+        ? entry.rules.filter((rule) =>
+          SID_SHAPE.test(normalizeWindowsAclRule(rule)?.sid || "")).length
+        : 0), 0)
+  }
+  if (lastWindowsAclProbeSummary.matched === 0)
+    lastWindowsAclProbeFailure = "no-matched-entries"
+  else if (lastWindowsAclProbeSummary.partial === 0)
+    lastWindowsAclProbeFailure = null
   for (const entry of entries) {
     if (!entry || entry.error || !issues.has(entry.path)) continue
     const classified = classifyWindowsAcl({
