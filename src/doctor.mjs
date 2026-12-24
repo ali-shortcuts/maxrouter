@@ -2,7 +2,7 @@ import { access, lstat, stat } from "node:fs/promises"
 import { constants } from "node:fs"
 import { SITES, selectorMap, mappingReport } from "./browser/sites.mjs"
 import { readBrowserConfig, configTrustReport, executablePathIssues } from "./browser/config.mjs"
-import { profileRoot } from "./browser/profiles.mjs"
+import { profileRoot, ensureProfileRootMigrated } from "./browser/profiles.mjs"
 import { validateOptions } from "./browser/runtime.mjs"
 import { effectiveBrowser, existingBrowserEnabled } from "./browser/options.mjs"
 import { browserCandidates, executableFile } from "./browser/browser-executable.mjs"
@@ -658,6 +658,12 @@ export async function runDoctor({
   // is named: report it as the config check (code only, value never
   // echoed) instead of crashing doctor or probing the cwd.
   let trust, profileDirMode = null
+  // Owner revision 2026-12-23: doctor is an entry point for the
+  // one-time legacy -> maxrouter root migration, and always reports
+  // which root is active. A blocked migration (running isolated
+  // browser, another migrator, unsafe legacy root) is a warning
+  // check with the precise code; the legacy root stays in use.
+  let rootMigration = null
   try {
     trust = configTrustReport()
     profileDirMode = await modeOf(profileRoot(), "directory")
@@ -692,9 +698,27 @@ export async function runDoctor({
           executableSiteIds: union("executableSiteIds"),
           selectorSiteIds: union("selectorSiteIds") })] }
   }
+  // Migrate only after the trust scan and config read above, so a
+  // broken/untrusted old config is reported exactly as found instead
+  // of being silently moved first; a clean config then migrates and
+  // the bug summary below reads the new bug-monitor folder.
+  try { rootMigration = await ensureProfileRootMigrated() } catch { /* state reported as null */ }
+  profileDirMode = await modeOf(profileRoot(), "directory").catch(() => profileDirMode)
   const bugSummary = await bugMonitorReport()
   const nodeOk = Number(process.versions.node.split(".")[0]) >= 20
   checks.push({ id: "node", ok: nodeOk, ...(nodeOk ? {} : { detail: `Node ${process.versions.node} found; Node >= 20 is required` }) })
+  if (rootMigration) {
+    // State and root kind only: doctor output never echoes local
+    // paths (the MCP maxrouter_bug_bundle tool and `bugs bundle`
+    // return the exact bundle path to the owner locally).
+    const blocked = rootMigration.code !== null && rootMigration.code !== undefined
+    checks.push({ id: "profile-root", ok: true, ...(blocked || rootMigration.state === "both-exist" ? { warning: true } : {}),
+      detail: blocked
+        ? `${rootMigration.code}: profile/diagnostics root is still the legacy opencode-multiverse-auth root because migration to the new maxrouter root could not run yet (close the isolated MaxRouter browser windows and Magpie, then run doctor again; nothing was moved or deleted).`
+        : rootMigration.state === "both-exist"
+          ? "Active profile root is the new maxrouter root (~/.local/share/maxrouter/browser); all bug-monitor output lives in the one folder ~/.local/share/maxrouter/bug-monitor/ (maxrouter-bug-bundle.json inside it). A legacy opencode-multiverse-auth profile root also exists and is no longer used (left untouched; its old diagnostics folder was migrated out and deleted)."
+          : `Active profile root is ${rootMigration.rootKind === "pinned" ? "the pinned root" : "the new maxrouter root (~/.local/share/maxrouter/browser)"}${rootMigration.migratedNow ? " (migrated from the legacy opencode-multiverse-auth root just now)" : ""}; all bug-monitor output for all sites lives in the one folder ~/.local/share/maxrouter/bug-monitor/ (timeline, summary, bundle, per-site logs; old diagnostics folders migrated there and deleted). No Node needed for the bundle: ask the host/agent to call the maxrouter_bug_bundle tool for the exact path.` })
+  }
   const sites = []
   const executableSiteIds = []
   const selectorSiteIds = []
@@ -823,6 +847,7 @@ export async function runDoctor({
     // was actually determined (valid options and selectors); a
     // broken selector map already names its own error.
     const failures = []
+    const warnings = []
     if (!optionsValid) failures.push(optionsError === "INVALID_BROWSER_CHANNEL"
       ? 'INVALID_BROWSER_CHANNEL: channel must be exactly "chrome" (Google Chrome), "msedge" (Microsoft Edge, not "edge") or "chromium" (bundled Chromium); or remove channel and set an absolute executablePath instead (executablePath overrides channel). Check browser.json locally; no raw option value is shown.'
       : optionsError === "INVALID_BROWSER_EXECUTABLE"
@@ -831,7 +856,10 @@ export async function runDoctor({
     else if (mapping.error === "BROWSER_MAPPING_REQUIRED")
       failures.push(`BROWSER_MAPPING_REQUIRED: configure ${mapping.missing.join(", ")}; follow docs/BROWSER-MAPPING.md`)
     else if (mapping.error === "EXISTING_BROWSER_SITE_UNSUPPORTED")
-      failures.push(`EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser mode is not wired for ${site.id} (no reviewed chat map on that surface), so discovery/chat fail closed there; set existingBrowser to false for ${site.id} in browser.json to explicitly use the isolated browser, or complete a reviewed selector map first (docs/BROWSER-MAPPING.md).`)
+      // By-design fail-closed, not a broken install: a warning, so
+      // a correctly set-up machine can reach a green doctor. The
+      // runtime still refuses discovery/chat for this site.
+      warnings.push(`EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser mode is not wired for ${site.id} (no reviewed chat map on that surface), so discovery/chat fail closed there; set existingBrowser to false for ${site.id} in browser.json to explicitly use the isolated browser, or complete a reviewed selector map first (docs/BROWSER-MAPPING.md).`)
     else if (mapping.error)
       failures.push(`${mapping.error}: custom selectors are invalid; fix browser.json locally. Site defaults are not substituted.`)
     if (optionsValid && !mapping.pickerReady
@@ -844,7 +872,9 @@ export async function runDoctor({
     if (executableFound === false && !executableIssues.includes("relative"))
       failures.push('INVALID_BROWSER_EXECUTABLE: the configured executablePath was not found or is not an executable file, and no browser was substituted. Fix the absolute path locally (the value is not shown), or remove executablePath and set "channel": "msedge" for Microsoft Edge ("chrome" for Google Chrome) so the standard install is used; executablePath overrides channel when both are set.')
     checks.push({ id: site.id, ok: failures.length === 0,
-      detail: failures.length ? failures.join(" | ")
+      ...(failures.length === 0 && warnings.length ? { warning: true } : {}),
+      detail: failures.length ? [...failures, ...warnings].join(" | ")
+        : warnings.length ? warnings.join(" | ")
         : "Mapping and model picker present, not live-verified. Browser/site access must be checked locally." })
   }
   if (unconfiguredSiteIds.length || chromeSiteIds.length || msedgeSiteIds.length) {
@@ -898,6 +928,11 @@ export async function runDoctor({
   }
   return { ok: checks.every((check) => check.ok), version: buildInfo().version, transport: "browser-ui-only", sites, checks,
     existingBrowserBridge,
+    profileRoot: rootMigration ? { state: rootMigration.state,
+      rootKind: rootMigration.rootKind,
+      legacyExists: rootMigration.legacyExists === true,
+      migratedNow: rootMigration.migratedNow === true,
+      code: rootMigration.code ?? null } : null,
     bugMonitor: bugSummary }
 }
 export function formatReport(report) {
@@ -922,7 +957,19 @@ export function formatReport(report) {
   const ebGuidance = existingBrowserDoctorGuidance(
     (report.sites ?? []).filter((site) => site.existingBrowser)
       .map((site) => site.id))
+  // One precise ordered setup path on a clean machine, directly
+  // under the headline — never buried under per-site blocks.
+  const setupPath = report.existingBrowserBridge?.reachable === false
+    ? ["Setup path (in order):",
+      "1) Open your one Chrome/Edge and load the extension: chrome://extensions (Edge: edge://extensions), Developer mode on, Load unpacked, choose the extension folder from this MaxRouter package.",
+      "2) Run the one-time setup: maxrouter existing-browser setup --browser chrome (use --browser edge for Edge; the extension ID is pinned and may be omitted).",
+      "3) On Windows, double-click the generated .reg file once and confirm Yes.",
+      "4) Fully close that browser, reopen it once, and keep it open.",
+      "5) Verify: maxrouter existing-browser ping, then maxrouter doctor again.",
+      "6) In Magpie/OpenCode, Connect a site: its tab opens in that same browser, sign in manually there (including Continue with Google), and models are discovered and listed automatically."]
+    : []
   return [`MaxRouter doctor: ${report.ok ? "configuration ready (not a live test)" : "setup required"}`,
+    ...setupPath,
     ...(ebGuidance ? [ebGuidance] : []),
     ...report.checks.map((check) => `${check.warning ? "WARN" : check.ok ? "OK" : "FAIL"} ${check.id}${check.detail ? `: ${check.detail}` : ""}`),
     ...bugLine,

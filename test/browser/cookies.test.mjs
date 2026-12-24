@@ -544,3 +544,25 @@ test("secure:false is forced to Secure for the site's own cookies", () => {
   expect(parseSiteCookies(netscape, siteById("duckai"))[0].secure).toBe(true)
   expect(plain("session=fixture-only; Path=/")[0].secure).toBe(true)
 })
+
+test("importer refuses a recorded access stop before any cookie mutation (hunter High 10)", async () => {
+  const { createSiteCookieImporter } = await import("../../src/browser/cookies.mjs")
+  const { navigateSite } = await import("../../src/browser/navigation.mjs")
+  const calls = []
+  const page = { goto: async () => { calls.push("goto"); return { status: () => 403 } } }
+  // Record the access stop on this exact page first.
+  await expect(navigateSite(page, siteById("duckai")))
+    .rejects.toThrow("BROWSER_ACCESS_DENIED")
+  calls.length = 0
+  const importer = createSiteCookieImporter({
+    clearCookies: async () => { calls.push("clear") },
+    addCookies: async () => { calls.push("add") }
+  }, page, siteById("duckai"))
+  const error = await importer("session=fixture-only")
+    .then(() => null, (e) => e)
+  expect(error?.message).toBe("COOKIE_IMPORT_RESTART_REQUIRED")
+  expect(error?.browserAccessCode).toBe("BROWSER_ACCESS_DENIED")
+  // The existing session must survive untouched: no clear, no add,
+  // no navigation around the access stop.
+  expect(calls).toEqual([])
+})

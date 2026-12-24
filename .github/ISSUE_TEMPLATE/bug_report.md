@@ -24,7 +24,7 @@ Anything pasted here is public and cannot be unpublished.
 
 ## Environment
 
-- Plugin version: <!-- from your local checkout / installed package directory: `node bin/maxrouter.mjs doctor --json`, or the version in package.json. Rename pending: the GitHub repository is still `ali-shortcuts/opencode-multiverse-auth` and the package is not published to npm, so never fetch/run a `maxrouter` package by name (for example via npx) — it would not be this project. -->
+- Plugin version: <!-- from your local checkout / installed package directory: `node bin/maxrouter.mjs doctor --json`, or the version in package.json. The GitHub repository is `ali-shortcuts/maxrouter` and the package is not published to npm, so never fetch/run a `maxrouter` package by name (for example via npx) — it would not be this project. -->
 - Host: <!-- magpie / OpenCode 1.x / OpenCode 2.x, and its version -->
 - Node version: <!-- `node --version` -->
 - OS: <!-- Windows 10 / Windows 11 -->

@@ -18,7 +18,7 @@ import { DEEPSEEK_SIGNED_IN_HTML as HTML }
 let browser
 before(async () => {
   browser = await chromium.launch({ headless: true,
-    executablePath: process.env.MULTIVERSE_TEST_CHROMIUM
+    executablePath: process.env.MAXROUTER_TEST_CHROMIUM
       || chromium.executablePath(),
     args: ["--disable-dev-shm-usage"] })
 })

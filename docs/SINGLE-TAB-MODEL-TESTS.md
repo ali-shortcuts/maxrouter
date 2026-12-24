@@ -36,7 +36,7 @@ Before the fix, both new ten-model tests failed on forbidden `newPage()`; the sh
 - Gemma production custom picker: all ten enabled fixture choices selected correctly on the original tab, with exact synthetic replies. Duck production checked custom picker: each enabled fixture identity is verified per Send on the original tab.
 - Continuation/cache, archived-agent rejection, three-turn history, model drift, LRU/idle metadata and exactly-once safeguards remain tested.
 - Timeout, cancellation, closed-tab handling and retained 403/429 navigation stops are tested without replay or new pages.
-- Current local result: `npm run check` passes (**399 tests across 39 files, 25,936 assertions; typecheck and build pass**) and `npm run test:browser` passes (**201/201 intercepted Chromium tests**). The browser suite used a temporary sandbox Chromium binary via `MULTIVERSE_TEST_CHROMIUM`; it made no live-provider requests.
+- Current local result: `npm run check` passes (**399 tests across 39 files, 25,936 assertions; typecheck and build pass**) and `npm run test:browser` passes (**201/201 intercepted Chromium tests**). The browser suite used a temporary sandbox Chromium binary via `MAXROUTER_TEST_CHROMIUM`; it made no live-provider requests.
 
 Synthetic results do not certify real desktop Magpie acceptance or that all advertised website models are entitled/operational. Live selectors were not changed or inferred from these fixtures. No user browser session, token or real model request was used for this change.
 

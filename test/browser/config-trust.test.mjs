@@ -12,8 +12,8 @@ import { readBoundedLocalText, localFileTrustIssues } from "../../src/browser/lo
 // pin refusal at read time plus doctor warnings for BOTH files, with
 // no config path or value ever echoed.
 const posix = process.platform !== "win32"
-const ENV_KEYS = ["HOME", "USERPROFILE", "MAXROUTER_CONFIG_DIR", "MULTIVERSE_CONFIG_DIR",
-  "MAXROUTER_BROWSER_DIR", "MULTIVERSE_BROWSER_DIR"]
+const ENV_KEYS = ["HOME", "USERPROFILE", "MAXROUTER_CONFIG_DIR", "MAXROUTER_CONFIG_DIR",
+  "MAXROUTER_BROWSER_DIR", "MAXROUTER_BROWSER_DIR"]
 
 async function withHome(fn) {
   const home = await mkdtemp(join(tmpdir(), "maxrouter-config-trust-"))
@@ -21,7 +21,7 @@ async function withHome(fn) {
   for (const key of ENV_KEYS) { saved[key] = process.env[key]; delete process.env[key] }
   process.env.HOME = home
   process.env.USERPROFILE = home
-  process.env.MULTIVERSE_BROWSER_DIR = join(home, "profiles")
+  process.env.MAXROUTER_BROWSER_DIR = join(home, "profiles")
   try { return await fn(home) } finally {
     for (const [key, value] of Object.entries(saved)) {
       if (value === undefined) delete process.env[key]
@@ -31,7 +31,7 @@ async function withHome(fn) {
   }
 }
 const legacyDir = (home) => join(home, ".config", "opencode-multiverse-auth")
-const currentDir = (home) => join(home, ".config", "maxrouter")
+const currentDir = (home) => join(home, ".local", "share", "maxrouter", "config")
 async function writeConfig(dir, sites, { dirMode = 0o700, fileMode = 0o600 } = {}) {
   await mkdir(dir, { recursive: true })
   const file = join(dir, "browser.json")

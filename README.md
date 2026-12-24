@@ -1,6 +1,6 @@
 # MaxRouter — eight-site browser bridge for Magpie / OpenCode
 
-**Current version: 0.7** (latest release: 0.7) · Browser-only · No API keys · No direct-HTTP fallback
+**Current version: 0.8** (latest release: 0.7) · Browser-only · No API keys · No direct-HTTP fallback
 
 MaxRouter connects Magpie / OpenCode to eight AI chat websites through a
 **tab in your already-open Chrome/Edge** (the normal/default path since
@@ -138,87 +138,155 @@ reinstall from the string above; after that, Update works normally.
 Remove those connections from the old install before reconnecting sites, so
 no stale registration survives the upgrade.
 
-## Renamed from Multiverse Auth (compatibility)
+## Names, paths and legacy removal (source of truth)
 
-This project was formerly **Multiverse Auth** (`opencode-multiverse-auth`).
-The display name and local package name are now **MaxRouter** / `maxrouter`,
-and the install string is `github:ali-shortcuts/maxrouter`. The package is
-**not published to npm** (npm publishing is off) — a
-registry lookup for `maxrouter` returned HTTP 404 on 2026-12-19, meaning
-the name was unclaimed at check time, not reserved or guaranteed. Do not
-`npm install maxrouter` expecting this project. Existing installs keep
-working without losing profiles, cookies or settings:
+This README is the complete English source of truth for MaxRouter:
+upgrades, paths, fixes and completed work are recorded here. The
+project, package, repository and install string are **MaxRouter** /
+`maxrouter` / `ali-shortcuts/maxrouter` /
+`github:ali-shortcuts/maxrouter`. The package is **not published to
+npm**; do not `npm install maxrouter` expecting this project.
 
-- **Config directory:** reads merge `~/.config/opencode-multiverse-auth`
-  under the new `~/.config/maxrouter` (new wins per site); writes go to
-  the new directory only, carrying saved connection references over.
-  `MAXROUTER_CONFIG_DIR` supersedes `MULTIVERSE_CONFIG_DIR` (either pins
-  the directory; the new name wins if both are set).
-- **Browser profiles:** `MAXROUTER_BROWSER_DIR` supersedes
-  `MULTIVERSE_BROWSER_DIR`. An existing
-  `~/.local/share/opencode-multiverse-auth/browser` profile root keeps
-  being used in place until a `~/.local/share/maxrouter/browser` root
-  exists, so signed-in sessions are never moved under a running browser.
-- **Provider routes (DeepSeek Harness):** `maxrouter-<site>` is primary;
-  `multiverse-<site>` remains an accepted alias. Registering both aliases
-  of one site is rejected. Switching alias starts a new scoped
-  conversation; histories are never mixed.
-- **MCP tools:** `maxrouter_sites`, `maxrouter_models`, `maxrouter_chat`,
-  `maxrouter_close_conversation`, `maxrouter_model_test` and
-  `maxrouter_status` are primary; the six `multiverse_*` names remain
-  registered aliases with identical schemas.
-- **Binaries:** `maxrouter`, `maxrouter-doctor` and `maxrouter-mcp` are
-  primary; `opencode-multiverse-auth`, `opencode-multiverse-auth-doctor`
-  and `opencode-multiverse-mcp` remain working aliases, as do the old
-  `bin/opencode-multiverse-auth.mjs` and `bin/multiverse-mcp.mjs` paths.
-- **Tool-call marker:** prompts now instruct `[[MAXROUTER_TOOL_CALL]]`;
-  the parser still accepts an exact legacy `[[MULTIVERSE_TOOL_CALL]]`
-  envelope so in-flight conversations keep working. Mixed marker pairs
-  are malformed and never execute.
-- **Error codes:** the brand-neutral `BROWSER_*` / `COOKIE_IMPORT_*` codes
-  are unchanged. The DeepSeek Harness wrapper prefix changed from
-  `MULTIVERSE_<code>` to `MAXROUTER_<code>`; update any log matching.
-- **Plugin identity:** the OpenCode/Magpie plugin id follows the package
-  name (`maxrouter`), so remove the old registration once and reinstall
-  from the new string instead of loading both copies. Site provider IDs
-  (`duckai`, `gemma`, …) are unchanged.
-- **Conversation/agent headers:** `x-maxrouter-conversation-id` and
-  `x-maxrouter-agent-scope` are the only spellings emitted (set/stripped
-  by the OpenCode and OpenCode 2.x hooks, and the conversation header on
-  responses). The legacy `x-multiverse-conversation-id` and
-  `x-multiverse-agent-scope` spellings remain accepted on read for
-  in-flight conversations and legacy hosts, never emitted. When both
-  spellings are present they must agree exactly — neither takes
-  precedence, and a disagreeing, invalid or empty alias fails with
-  `BROWSER_INVALID_CONVERSATION` instead of hiding behind a valid
-  counterpart (agreement also spans `x-opencode-session` and body
-  `conversation_id`). Emit paths strip both spellings, any casing,
-  before setting the MaxRouter spelling, so a stale or spoofed legacy
-  value never rides alongside the fresh identity.
-- **Legacy-only internal names (deliberate decision, no MaxRouter alias):**
-  a few identifiers were intentionally **not** renamed and have no
-  `maxrouter`/`MAXROUTER_` counterpart, because both ends of each are this
-  package (or an in-flight conversation/snapshot), so a cosmetic alias
-  would add a second spelling to keep consistent without helping any
-  existing install. External tooling must match these exact legacy
-  strings; do not substitute a guessed MaxRouter form:
-  - Dummy provider base `https://multiverse-browser.invalid/v1`. It is a
-    placeholder identity that is never resolved or fetched; changing it
-    would break saved host configuration and fetch interception that match
-    on it, so there is no `maxrouter-browser.invalid` alias.
-  - Tool-result chunk markers are the exception where a MaxRouter alias
-    was safe to add: chunk prompts now instruct
-    `[[MAXROUTER_TOOL_RESULT_ACK]]` and
-    `[[MAXROUTER_TOOL_RESULT_MISSING]]`, and the exact legacy
-    `[[MULTIVERSE_TOOL_RESULT_ACK]]` / `[[MULTIVERSE_TOOL_RESULT_MISSING]]`
-    forms remain dual-accepted so in-flight chunked deliveries already in
-    a site's history keep working. A model must echo the instructed marker
-    verbatim; only these exact spellings are recognised.
-  - Inspector output format tags `multiverse-arena-model-inventory-v1`,
-    `multiverse-arena-menu-snapshot-v1` and `multiverse-controls-v2`.
-    These tag local inspection snapshots; renaming a tag would break
-    snapshot consumers and imply a schema change where none occurred, so
-    they change only with a real schema-version bump.
+Pre-rename Multiverse identifiers have been removed, not kept as
+aliases:
+
+- **Binaries:** only `maxrouter`, `maxrouter-doctor` and
+  `maxrouter-mcp` (`bin/maxrouter.mjs`, `bin/maxrouter-mcp.mjs`).
+  The old binary names and `bin/opencode-multiverse-auth.mjs` /
+  `bin/multiverse-mcp.mjs` files are deleted.
+- **MCP tools:** only the eight `maxrouter_*` tools are registered
+  (`maxrouter_sites`, `maxrouter_models`, `maxrouter_chat`,
+  `maxrouter_close_conversation`, `maxrouter_model_test`,
+  `maxrouter_accounts`, `maxrouter_bug_bundle`, `maxrouter_status`).
+  The `multiverse_*` aliases are deleted; a host config still naming
+  them must be updated to the `maxrouter_*` names.
+  `maxrouter_bug_bundle` writes the one shareable bug bundle into the
+  `bug-monitor/` folder and returns its exact path, so a Magpie-only
+  install with no Node on PATH and no clone folder can still produce
+  it without the CLI.
+- **Environment:** only `MAXROUTER_CONFIG_DIR` and
+  `MAXROUTER_BROWSER_DIR` pin directories. The `MULTIVERSE_*` env
+  aliases are deleted and ignored. CI review gates use
+  `MAXROUTER_*_REVIEW` names.
+- **Headers:** only `x-maxrouter-conversation-id` and
+  `x-maxrouter-agent-scope` are read or emitted. Pre-rename
+  `x-multiverse-*` headers carry no identity and are stripped on
+  emit so a stale value cannot ride alongside the fresh one.
+  Identity agreement still spans `x-opencode-session` and body
+  `conversation_id`; disagreement fails `BROWSER_INVALID_CONVERSATION`.
+- **Tool markers:** only `[[MAXROUTER_TOOL_CALL]]` executes, and only
+  `[[MAXROUTER_TOOL_RESULT_ACK]]` /
+  `[[MAXROUTER_TOOL_RESULT_MISSING]]` chunk replies parse. The legacy
+  MULTIVERSE envelope is recognised only as drift/refusal material
+  by the guards; it never executes.
+- **Inspector/review format tags** are `maxrouter-*`
+  (`maxrouter-arena-model-inventory-v1`,
+  `maxrouter-arena-menu-snapshot-v1`, `maxrouter-controls-v2`,
+  `maxrouter-guest-dom-v1`, `maxrouter-public-ui-review-v1`).
+- **Error codes:** brand-neutral `BROWSER_*` / `COOKIE_IMPORT_*`;
+  the DeepSeek Harness wrapper prefix is `MAXROUTER_<code>`.
+- **Plugin identity:** the OpenCode/Magpie plugin id is `maxrouter`;
+  remove any old registration once instead of loading both copies.
+  Site provider IDs (`duckai`, `gemma`, ...) are unchanged.
+
+Paths (Windows shown; same layout under the home directory elsewhere).
+Everything MaxRouter owns lives under the **one root**
+`%USERPROFILE%\.local\share\maxrouter\`:
+
+- Config: `%USERPROFILE%\.local\share\maxrouter\config\`
+  (`browser.json`, `connections.json`, native-host manifest/wrapper/
+  token, updates); `MAXROUTER_CONFIG_DIR` pins another directory.
+  The previous `%USERPROFILE%\.config\maxrouter\` and legacy
+  `%USERPROFILE%\.config\opencode-multiverse-auth\` folders are
+  merged/migrated into the root config on first use and then deleted.
+- Browser profiles: `%USERPROFILE%\.local\share\maxrouter\browser\`;
+  `MAXROUTER_BROWSER_DIR` pins another root (a pinned root is never
+  migrated). A legacy-only profile root migrates once, automatically,
+  by rename on first profile/bug-monitor/doctor use; migration never
+  runs under a running isolated browser
+  (`BROWSER_PROFILE_MIGRATION_BROWSER_RUNNING`) and the legacy root
+  stays authoritative and untouched until it succeeds.
+- Bug monitor: `%USERPROFILE%\.local\share\maxrouter\bug-monitor\`
+  holds **all** bug output for all eight sites — the one canonical
+  timeline, per-site diagnostics, summary and the one-file bug
+  bundle; nothing bug/log-related is written anywhere else. Run
+  `maxrouter bugs` for the exact paths on the current machine,
+  `maxrouter bugs timeline --limit 50` for recent events, and
+  `maxrouter bugs bundle` to write the single shareable
+  `maxrouter-bug-bundle.json` (sanitized: no cookies, tokens,
+  prompts or answers; nothing is uploaded automatically). See
+  [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md) and
+  [docs/BUG-BUNDLE.md](docs/BUG-BUNDLE.md).
+
+Still read for data survival (owner-decision keeps, each with its
+reason): the legacy config directory
+`~/.config/opencode-multiverse-auth` is dual-read under the root
+config until migration moves it, so existing settings are not lost;
+the dummy provider base
+`https://multiverse-browser.invalid/v1` is a never-fetched
+placeholder that saved host configuration and fetch interception
+match on; DeepSeek Harness `multiverse-<site>` route aliases remain
+accepted so saved DSH configs keep working (registering both
+spellings of one site is rejected). Everything else with the old
+name is gone.
+
+Bug-monitor hardening in this upgrade: every failure event names a
+precise closed-enum cause and exact next action (extension not set
+up, bridge token refused, IPC occupied, site tab open failed,
+catalogue empty/ambiguous/incomplete, answer too large, monitor lock
+contended, account disabled/not found, checkpoint corrupt/expired,
+conversation closed, composer draft present, network/proxy) instead
+of a generic bucket. Secret-shaped values with underscore prefixes
+(for example `sk_live_`, `whsec_`, `rk_live_`, `npm_`) are refused in
+every monitor/diagnostics field, including error codes and structural
+tokens. `MAXROUTER_BUG_MONITOR=off` stops diagnostics recording too.
+Planted sequence/repeat counts, duplicate-key lines and ancient
+timestamps are not trusted; dedupe only merges particles with the
+same stage, outcome and error code; summary first/last times are
+chronological and started-without-terminal counts only real
+terminals. Diagnostics refuse hardlinks, fsync before rename, and a
+one-entry limit keeps exactly one entry.
+
+Extension self-update: opening the extension popup checks the
+pinned GitHub release through the native host (the extension itself
+never fetches the network); a new version shows a NEW toolbar badge
+whose title names the version, and Update now downloads, verifies
+the published checksum, installs with rollback backup, then reloads
+the extension so the popup shows the version actually running. A
+failed recheck never erases a known available update or its badge.
+Every update failure names its exact cause and next step in the
+popup and in the bug monitor (`update-failed` cause), including
+download-refused and apply-timeout (do not click Update again;
+reopen the popup). The popup always shows the installed extension
+version (from the manifest even when the bridge is down), native
+host and client versions, version skew naming all three copies,
+bridge connection, per-site tab state, last error with stage/field,
+and bug-monitor recording/counts.
+
+What 0.8 fixes (integrated locally; not yet released, live Windows
+proof still owed): a host sending an empty session ID (Magpie's
+no-session requests) is absent identity, not invalid, so guest chat
+dispatches instead of dying pre-dispatch with
+`BROWSER_INVALID_CONVERSATION`, and that refusal now names the exact
+identity field; guest sites report not-connected instead of demanding
+login, hourly discovery polling notes coalesce, and bridge response
+refusals name the rejected field; the one-root layout, `bug-monitor/`
+folder, automatic migration and complete uninstall above; the legacy
+purge, bug-monitor hardening and precise cause/next-action naming
+above; layout/catalogue failures record the exact inner control stage
+(`detail.innerStage`); doctor on a clean machine prints the ordered
+setup path and no longer fails forever on the four by-design
+fail-closed sites; extension update integrity (no mid-replacement
+kill, timeouts that cover the host worst case, late replies still
+reload, orphaned content scripts named `reload-required` with
+reload-tab guidance, pinned-tab re-pin, tab-state timeout, bounded
+native-host reconnect); fail-closed correctness (Arena challenge probe
+unknown means stop, cookie import checks access stops before mutating
+the session, Arena Terms/continuation identity, expired checkpoints
+refused, confirmation cancel stops in-flight import); test files run
+isolated (`bun test --isolate`) so full-suite results are
+deterministic. Full record:
+`docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md` in the repository.
 
 Requirements: Windows 10/11, Node.js 20+, a local graphical desktop, and
 installed Chrome or Edge. The package depends on `playwright-core` and does
@@ -265,7 +333,7 @@ See [the OpenCode provider setup](docs/INSTALL-OPENCODE.md#mode-a-opencode-provi
 
 **Wired agent mechanisms (fixture/synthetic evidence, not live acceptance):** scoped model identity v2 is in discovery — models are emitted as `ui2-…` IDs binding site/mode/modality/provider/exact UI value, router labels such as Arena's `MaxRouter` are listed but flagged `kind: "router"` (never a named backend model), and a stored legacy `ui-…` ID migrates only through a unique live catalogue match, otherwise it fails closed with no substitution. The tiered model-test protocol (L0 Listed → L1 Selectable → L2 Answers → L3 Continues → L4 Tool marker → L5 Coding loop, fresh-nonce evidence, no tier skipping) is wired through the harness/MCP `maxrouter_model_test`: the default run is dispatch-free (`upTo` L1), L2+ explicitly opts into probe turns, claims expire; the shipped MCP/DSH harness persists them in `model-test-claims.json` in the shared private config directory and reseeds on restart (a single-auth claim surfaces only on exact-auth MCP listing/status; proof in both auth states also surfaces on the auth-blind Magpie/OpenCode/DSH faces), and L5 stays blocked/unproven unless the host supplies its own coding-loop probe — it is never faked. Advertised `tool_call` follows only a validated, unexpired L4+ claim for that exact identity; untested, L3-or-below, expired or forged/inconsistent flags read as untested with `tool_call: false`. Long-session compaction rollover is wired in the runtime but only on explicit host request (`compaction_summary` + `compaction_explicit: true`; no summary is invented, otherwise the bounds refusal stands), and oversized tool results are delivered by ordered chunk parts with exact acknowledgements or an explicit verified spill descriptor (never silent truncation). Host reachability is narrower than the runtime mechanism, and reaudit **R6 (chunk-ack/spill host wiring) and R7 (compaction host wiring) remain open** on exactly that point: chunk-ack delivery itself is automatic inside the runtime on every tool-continuation path that reaches it (provider/OpenCode primary, harness/MCP chat with tools, DSH adapter), but a spill descriptor (`spill` / `spill_summary` / `spill_read_tool`, or a tool-message `spill`) and the compaction fields only reach the runtime when a host puts them in the provider primary request body (passed through whole) or, for message-level `spill` only, in a direct harness tool message — standard Magpie/OpenCode generates none of these fields, OpenCode's auxiliary compaction request fails closed instead of becoming a website turn, and the harness top-level allowlist, the MCP `maxrouter_chat` schema and the DSH adapter expose no spill/compaction fields at all (DSH core's spill locator text and a DSH summary in presented history pass through as ordinary message text, not as a verified descriptor or a rollover). Beyond chunking bounds on those hosts the result still fails pre-dispatch with `BROWSER_TOOL_RESULT_SPILL_REQUIRED`, and an over-bound history still gets the bounds refusal. Agent loop/prose/marker-drift/deep-schema guards observe tool turns and **fail closed**: a guard exception, malformed decision or unprovable schema keyword (`$ref`, `format`, …) refuses with a precise code (`BROWSER_AGENT_GUARD_INVALID_INPUT` / `BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED`) instead of handing the call to the host. Stall/checkpoint/preflight handling is likewise wired (above). Honest limits: identity proves only the observed UI row in its scope, not the backend model or account; chunk parts are real website turns that enter the site's history/quota; guards are heuristic, run only when tools are enabled, and keep in-memory state a restart loses; none of this promotes any site — five maps still fail closed, Arena remains candidate-only, and all `liveChatVerified` flags remain false.
 
-**MCP companion mode:** connect the local MCP server for `maxrouter_sites`, `maxrouter_models`, `maxrouter_chat`, `maxrouter_close_conversation`, `maxrouter_model_test` and `maxrouter_status` (the `multiverse_*` aliases remain registered). It exposes site answers as tools to a separate primary model: text advice by default, or a host-executed read/search/edit/shell loop when the primary explicitly passes its tool schemas to `maxrouter_chat` (the server itself executes no local tool and refuses unlisted/malformed returned calls). The official DSH MCP-client setup remains in [the DSH guide](docs/INSTALL-DEEPSEEK-HARNESS.md#mcp-companion-mode).
+**MCP companion mode:** connect the local MCP server for `maxrouter_sites`, `maxrouter_models`, `maxrouter_chat`, `maxrouter_close_conversation`, `maxrouter_model_test` and `maxrouter_status`. It exposes site answers as tools to a separate primary model: text advice by default, or a host-executed read/search/edit/shell loop when the primary explicitly passes its tool schemas to `maxrouter_chat` (the server itself executes no local tool and refuses unlisted/malformed returned calls). The official DSH MCP-client setup remains in [the DSH guide](docs/INSTALL-DEEPSEEK-HARNESS.md#mcp-companion-mode).
 
 ## Connect a site
 
@@ -388,7 +456,7 @@ present, and a persistent challenge fails precisely instead of stalling.
 
 ## Configuration
 
-Optional `~/.config/maxrouter/browser.json` (or
+Optional `~/.local/share/maxrouter/config/browser.json` (or
 `MAXROUTER_CONFIG_DIR`). Only the eight fixed site IDs are allowed; options
 are restricted to `selectors`, `channel`, `executablePath`, `timeoutMs`,
 `turnTimeoutMs`, `maxConversations`, `conversationIdleMs`, `captchaWaitMs`, `toolOptIns`, `existingBrowser` (absent/true = the default:
@@ -450,27 +518,146 @@ terminal marker on the site a long text-silence window must hold
 before an answer may be read as final, so a burst pause is not a
 completion.
 
-## Diagnostics
+## Diagnostics, bug monitor and local paths
+
+All bug-hunter/monitor output for **all eight sites** lives in **one
+single folder** under the new MaxRouter root — nothing bug/log-related
+is written anywhere else:
+
+```text
+~/.local/share/maxrouter/bug-monitor/
+Windows: %USERPROFILE%\.local\share\maxrouter\bug-monitor\
+```
+
+| File in `bug-monitor/` | Contents |
+| --- | --- |
+| `maxrouter-bugs.jsonl` | The one canonical bug-monitor timeline for all sites (bounded, allowlist-only particles: site, operation, stage, outcome, cause, next action, retry/resend safety; never prompt/reply content, cookies, tokens, passwords, URLs or error messages) |
+| `maxrouter-bugs-summary.json` | Derived summary of the same timeline (totals, tallies, latest per site) |
+| `maxrouter-bug-bundle.json` | The one shareable support bundle: summary + retained events + per-site diagnostics + site status + version/commit, allowlist-only |
+| `<site>.jsonl` (for example `duckai.jsonl`, `arena.jsonl`) | Per-site structural diagnostics log (counts/enums only) |
+
+Local paths at a glance (defaults; `MAXROUTER_BROWSER_DIR` /
+`MAXROUTER_CONFIG_DIR` pin their roots; the pre-rename `MULTIVERSE_*`
+env aliases are deleted and ignored):
+
+| What | Path |
+| --- | --- |
+| Browser profiles, checkpoints, accounts | `~/.local/share/maxrouter/browser/` |
+| Bug monitor, diagnostics, bundle | `~/.local/share/maxrouter/bug-monitor/` |
+| Configuration (`browser.json`, connections) | `~/.local/share/maxrouter/config/` (legacy `~/.config/opencode-multiverse-auth/` is dual-read, writes go to the new directory) |
+
+**Migration from old paths (automatic, one time).** A legacy-only
+`~/.local/share/opencode-multiverse-auth/browser/` root migrates to
+`~/.local/share/maxrouter/browser/` by rename on the first profile
+use, bug-monitor write/export, diagnostics write, `bugs`/`doctor`
+run, or bug-bundle write, so signed-in profiles and sessions move
+with it. Every old diagnostics folder — legacy
+`opencode-multiverse-auth/browser/diagnostics/` and
+`maxrouter/browser/diagnostics/` — then moves into
+`maxrouter/bug-monitor/`, is verified file by file (JSONL timelines
+merge by append, nothing is lost), and the old folders are deleted.
+Browser profiles, cookies and sessions are never deleted by bug-file
+migration. Migration never runs under a running isolated browser:
+it reports `BROWSER_PROFILE_MIGRATION_BROWSER_RUNNING`, leaves the
+legacy root authoritative and untouched, and retries on the next
+run — close the isolated browser windows and Magpie, then run
+doctor again. Other precise states:
+`BROWSER_PROFILE_MIGRATION_IN_PROGRESS`,
+`BROWSER_PROFILE_MIGRATION_FAILED`,
+`UNSAFE_BROWSER_PROFILE_DIRECTORY` (symlinked/foreign-owned root,
+refused and left in place). An env-pinned root is never migrated
+(a pin ending in `browser` still gets the sibling `bug-monitor/`
+folder). Doctor's `profile-root` check names the active root and
+migration state; doctor output never echoes local paths.
+
+**Display and copy the bugs.** With Node and a checkout:
 
 ```sh
-node bin/maxrouter.mjs doctor
-node bin/maxrouter.mjs bugs export
+node bin/maxrouter.mjs doctor                 # includes profile-root + bug-monitor totals
+node bin/maxrouter.mjs bugs                   # bug-monitor path + summary
+node bin/maxrouter.mjs bugs timeline --limit 50
+node bin/maxrouter.mjs bugs --site arena      # per-site view of the one timeline
+node bin/maxrouter.mjs bugs export            # rewrite summary JSON
+node bin/maxrouter.mjs bugs bundle            # write maxrouter-bug-bundle.json, print its path
+node bin/maxrouter.mjs bugs bundle --out <path>
 node bin/maxrouter.mjs inspect duckai
 ```
 
-`doctor` reports each site's map state with precise codes, including a per-site `mappingReport` derived from the declared `SITE_SURFACES` inventory, so missing surfaces are named rather than implied. It also surfaces the bug monitor (`diagnostics/maxrouter-bugs.jsonl` + `maxrouter-bugs-summary.json`): bounded, allowlist-only connect/discovery/chat/tool-loop/Arena events with stage, timing, model identity, error code, structural fingerprint and retry/resend safety — never prompt/reply content or credentials. `bugs export` rewrites the summary JSON for support (see [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md)). `inspect` opens a
-temporary isolated profile for selector mapping and deletes it on exit; never
-use real conversations while mapping.
+`doctor` also reports each site's map state with precise codes,
+including a per-site `mappingReport` derived from the declared
+`SITE_SURFACES` inventory, so missing surfaces are named rather than
+implied. `inspect` opens a temporary isolated profile for selector
+mapping and deletes it on exit; never use real conversations while
+mapping. Full detail: [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md) and
+[docs/BUG-BUNDLE.md](docs/BUG-BUNDLE.md).
 
-Arena failures are recorded automatically in the local bug monitor
-`~/.local/share/maxrouter/browser/diagnostics/maxrouter-bugs.jsonl` (the one canonical
-JSONL monitor, schema 1, capped and deduped): structured
-site/step/section/model-label/timing/error-class/page-fingerprint/outcome
-events for connect, Google-path, cookie, inspector, routing and
-section-switch stages — for example a Cloudflare HTTP 403 before Continue
-with Google. No credentials, cookies, personal data or prompt/page content
-are recorded, and nothing is uploaded. Send that file complete with an
-Arena bug report; see [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md).
+**No Node, no clone folder (Magpie-only install).** The CLI above is
+unreachable when Node is not on PATH, so ask the host or agent to
+call the **`maxrouter_bug_bundle`** MCP tool: it migrates old paths first when it safely
+can, writes `maxrouter-bug-bundle.json` into `bug-monitor/`, and
+returns the exact local path plus totals and the plain next step.
+Send only that one file for support; it contains no cookies, tokens,
+passwords, prompt/reply text, URLs or local paths, and nothing is
+uploaded automatically. To copy the raw monitor files by hand on
+Windows instead:
+
+```powershell
+Copy-Item "$env:USERPROFILE\.local\share\maxrouter\bug-monitor\maxrouter-bugs.jsonl", "$env:USERPROFILE\.local\share\maxrouter\bug-monitor\maxrouter-bugs-summary.json" "$env:USERPROFILE\Desktop\"
+```
+
+Arena failures are recorded automatically in the same canonical
+timeline — structured site/step/section/model-label/timing/
+error-class/page-fingerprint/outcome events for connect, Google-path,
+cookie, inspector, routing and section-switch stages, for example a
+Cloudflare HTTP 403 before Continue with Google. Send the bundle (or
+the JSONL complete) with an Arena bug report.
+
+## Uninstall (complete removal)
+
+Everything MaxRouter owns on disk lives under the **one root folder**
+`~/.local/share/maxrouter/` (Windows
+`%USERPROFILE%\.local\share\maxrouter\`): `browser/` (isolated
+profiles, checkpoints, accounts), `bug-monitor/` (all bug output),
+and `config/` (browser.json, connections, native-host manifest,
+wrapper and token, updates). Deleting that folder removes all of it.
+
+Exactly two things cannot live inside the folder:
+
+1. **Chrome/Edge's own extension registration** — it lives in the
+   browser profile; only you can remove the extension in
+   `chrome://extensions` (`edge://extensions` on Edge).
+2. **The native-messaging registration** the browser requires in its
+   own location — the Windows registry key
+   `HKCU\SOFTWARE\Google\Chrome\NativeMessagingHosts\com.maxrouter.browser`
+   (Edge: `HKCU\SOFTWARE\Microsoft\Edge\NativeMessagingHosts\com.maxrouter.browser`),
+   or on Linux/macOS the manifest copy in the browser's
+   `NativeMessagingHosts` folder. Uninstall deletes these for you.
+   The Magpie/OpenCode plugin registration likewise lives in the
+   host's own config: remove the plugin in the host.
+
+Uninstall path (dry run by default; `--confirm` deletes):
+
+```sh
+node bin/maxrouter.mjs uninstall            # print the exact plan
+node bin/maxrouter.mjs uninstall --confirm  # delete root + legacy/previous folders + manifest copies + registry keys
+```
+
+No Node on Windows? Use the shipped PowerShell script instead:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\uninstall-windows.ps1          # dry run
+powershell -ExecutionPolicy Bypass -File scripts\uninstall-windows.ps1 -Confirm # delete
+```
+
+Both remove `~/.local/share/maxrouter/`, the legacy
+`~/.local/share/opencode-multiverse-auth/`, and the previous config
+folders `~/.config/maxrouter/` and
+`~/.config/opencode-multiverse-auth/` when present, plus the
+registry keys / manifest copies above, then name the manual steps:
+remove the extension, remove the Magpie/OpenCode plugin (and any
+extracted package/clone folder), restart Chrome/Edge once. A
+symlinked target is refused and named, never deleted through.
+Uninstall does not revoke any website's server-side session.
 
 ## Testing
 

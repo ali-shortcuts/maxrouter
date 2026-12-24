@@ -30,8 +30,7 @@ terms. Which contract failed, if the test suite names one. -->
 
 <!-- `node bin/maxrouter.mjs doctor`, run from your local checkout /
 installed package directory — it never prints a credential, so it is
-safe to paste. Rename pending: the GitHub repository is still
-`ali-shortcuts/opencode-multiverse-auth` and the package is not
+safe to paste. The GitHub repository is `ali-shortcuts/maxrouter` and the package is not
 published to npm, so never fetch/run a `maxrouter` package by name
 (for example via npx) — it would not be this project. -->
 

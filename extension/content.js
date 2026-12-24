@@ -41,14 +41,21 @@
   // partial may final — the isolated driver requires 2.5 s there.
   const GENERIC_STABLE_MS = 2500;
 
+  // Closed stage enum: a layout/catalogue failure names WHICH
+  // control broke, so one bug bundle is enough to fix the map
+  // (owner evidence 2026-12-23: bare codes, no stage, no fix).
+  const ERROR_STAGES = new Set(["click-target", "click-forbidden", "composer-fill", "picker-already-open", "picker-trigger", "picker-open", "picker-discover", "picker-select", "picker-select-settle", "arena-mode-trigger", "arena-mode-value", "arena-mode-option", "arena-mode-settle", "arena-modality-trigger", "arena-modality-option", "arena-modality-settle", "arena-picker-dialog", "arena-picker-trigger", "arena-picker-open", "arena-picker-search", "arena-discover", "arena-select", "arena-picker-close", "arena-prepare", "deepseek-composer", "deepseek-toggles", "deepseek-unnamed-buttons", "deepseek-verify-selection", "deepseek-toggle-settle", "deepseek-toggle-state", "deepseek-select-state", "composer", "catalogue-validate", "send"]);
   class OpError extends Error {
-    constructor(code, dispatched = false) {
+    constructor(code, dispatched = false, stage = null) {
       super(code);
       this.code = code;
       this.dispatched = dispatched === true;
+      this.stage = ERROR_STAGES.has(stage) ? stage : null;
     }
   }
-  const fail = (code, dispatched = false) => { throw new OpError(code, dispatched); };
+  const fail = (code, dispatched = false, stage = null) => {
+    throw new OpError(code, dispatched, stage);
+  };
 
   // ---- small DOM helpers (fixture-friendly: no layout is required) ----
   const clean = (value) => String(value ?? "")
@@ -138,9 +145,9 @@
   // Never click a human-choice control, whatever a caller resolved.
   const FORBIDDEN_CLICK = /^(log in|sign in|sign up|continue with google|log in with google|login with apple|verify( you are human| your account)?|i am human|accept( all)?|i accept|accept (&|and) continue|agree|i agree|agree (&|and) continue|terms( of service)?)$/i;
   function clickEl(el, { allowName = false } = {}) {
-    if (!el || disabledOf(el)) fail("BROWSER_LAYOUT_CHANGED");
+    if (!el || disabledOf(el)) fail("BROWSER_LAYOUT_CHANGED", false, "click-target");
     if (!allowName && FORBIDDEN_CLICK.test(nameOf(el)))
-      fail("BROWSER_LAYOUT_CHANGED");
+      fail("BROWSER_LAYOUT_CHANGED", false, "click-forbidden");
     try { el.scrollIntoView?.({ block: "center", inline: "nearest" }); } catch {}
     try { el.focus?.(); } catch {}
     el.click();
@@ -465,7 +472,7 @@
       if (proven) return;
       if (clean(composerValue(el))) break; // transformed, not wiped
     }
-    fail("BROWSER_LAYOUT_CHANGED");
+    fail("BROWSER_LAYOUT_CHANGED", false, "composer-fill");
   }
 
   // ---- picker option parsing (badge/locked rules from ui.mjs) ----
@@ -549,13 +556,13 @@
       pressEscape();
       await waitFor(() => (options().length ? null : true),
         deadline, guardFn, 600);
-      if (options().length) fail("BROWSER_LAYOUT_CHANGED");
+      if (options().length) fail("BROWSER_LAYOUT_CHANGED", false, "picker-already-open");
     }
-    if (!trigger) fail("BROWSER_LAYOUT_CHANGED");
+    if (!trigger) fail("BROWSER_LAYOUT_CHANGED", false, "picker-trigger");
     clickEl(trigger);
     const opened = await waitFor(
       () => (options().length ? true : null), deadline, guardFn, 5000);
-    if (!opened) fail("BROWSER_LAYOUT_CHANGED");
+    if (!opened) fail("BROWSER_LAYOUT_CHANGED", false, "picker-open");
   }
 
   // Assistant texts for selector-mapped sites; nested matches collapse
@@ -582,7 +589,7 @@
         // rows (virtualized double-render) still collapse.
         if (seen.has(row.value)) {
           if (seen.get(row.value) !== row.label)
-            fail("BROWSER_CATALOGUE_AMBIGUOUS");
+            fail("BROWSER_CATALOGUE_AMBIGUOUS", false, "picker-discover");
           continue;
         }
         seen.set(row.value, row.label);
@@ -591,7 +598,7 @@
         // an incomplete catalogue instead of silently truncating.
         if (models.length > MAX_MODELS) break;
       }
-      if (!models.length) fail("BROWSER_CATALOGUE_UNAVAILABLE");
+      if (!models.length) fail("BROWSER_CATALOGUE_UNAVAILABLE", false, "picker-discover");
       return models;
     } finally {
       await closePicker(() => options().length > 0, currentTrigger(), deadline);
@@ -623,7 +630,7 @@
         (!model.value || row.value === model.value)
         && (!model.label || row.label === model.label));
       if (!matches.length) fail("BROWSER_MODEL_UNAVAILABLE");
-      if (matches.length > 1) fail("BROWSER_CATALOGUE_AMBIGUOUS");
+      if (matches.length > 1) fail("BROWSER_CATALOGUE_AMBIGUOUS", false, "picker-select");
       const target = matches[0];
       const checkedProves = () => rows().some((row) => !row.locked
         && row.value === target.value && row.label === target.label
@@ -637,13 +644,13 @@
       const settled = await waitFor(() => (checkedProves()
         || triggerProves() || !options().length) ? true : null,
         deadline, guardFn, 5000);
-      if (!settled) fail("BROWSER_LAYOUT_CHANGED");
+      if (!settled) fail("BROWSER_LAYOUT_CHANGED", false, "picker-select-settle");
       if (checkedProves() || triggerProves()) return;
       // The menu closed without proof; reopen once and verify the
       // checked row there (checked state is unreadable while closed).
       await openPicker({ trigger: currentTrigger(), options, deadline, guardFn });
       if (checkedProves() || triggerProves()) return;
-      fail("BROWSER_LAYOUT_CHANGED");
+      fail("BROWSER_LAYOUT_CHANGED", false, "picker-select");
     } finally {
       await closePicker(() => options().length > 0, currentTrigger(), deadline);
     }
@@ -883,10 +890,10 @@
     async function ensureModeChat(deadline, guardFn) {
       const trigger = await waitFor(() => unique(modeTriggers()),
         deadline, guardFn, 10000);
-      if (!trigger) fail("BROWSER_LAYOUT_CHANGED");
+      if (!trigger) fail("BROWSER_LAYOUT_CHANGED", false, "arena-mode-trigger");
       const current = modeValue(trigger);
       if (current === "Chat") return;
-      if (current !== "Agent") fail("BROWSER_LAYOUT_CHANGED");
+      if (current !== "Agent") fail("BROWSER_LAYOUT_CHANGED", false, "arena-mode-value");
       clickEl(trigger);
       const option = await waitFor(() => {
         const matches = controls().filter((el) =>
@@ -894,18 +901,18 @@
           && (nameOf(el) === "Chat" || nameOf(el).startsWith("Chat ")));
         return matches.length === 1 ? matches[0] : null;
       }, deadline, guardFn, 5000);
-      if (!option) fail("BROWSER_LAYOUT_CHANGED");
+      if (!option) fail("BROWSER_LAYOUT_CHANGED", false, "arena-mode-option");
       clickEl(option, { allowName: true });
       const settled = await waitFor(() => {
         const next = unique(modeTriggers());
         return next && modeValue(next) === "Chat" ? true : null;
       }, deadline, guardFn, 5000);
-      if (!settled) fail("BROWSER_LAYOUT_CHANGED");
+      if (!settled) fail("BROWSER_LAYOUT_CHANGED", false, "arena-mode-settle");
     }
     async function ensureModalityText(deadline, guardFn) {
       const trigger = await waitFor(() => unique(modalityTriggers()),
         deadline, guardFn, 10000);
-      if (!trigger) fail("BROWSER_LAYOUT_CHANGED");
+      if (!trigger) fail("BROWSER_LAYOUT_CHANGED", false, "arena-modality-trigger");
       if (nameOf(trigger) === "Modality: Text") return;
       clickEl(trigger);
       try {
@@ -918,13 +925,13 @@
                 && !/[a-z0-9-]/.test(nameOf(el)[4] || ""))));
           return matches.length === 1 ? matches[0] : null;
         }, deadline, guardFn, 5000);
-        if (!option) fail("BROWSER_LAYOUT_CHANGED");
+        if (!option) fail("BROWSER_LAYOUT_CHANGED", false, "arena-modality-option");
         clickEl(option, { allowName: true });
         const settled = await waitFor(() => {
           const next = unique(modalityTriggers());
           return next && nameOf(next) === "Modality: Text" ? true : null;
         }, deadline, guardFn, 5000);
-        if (!settled) fail("BROWSER_LAYOUT_CHANGED");
+        if (!settled) fail("BROWSER_LAYOUT_CHANGED", false, "arena-modality-settle");
       } catch (error) {
         pressEscape();
         throw error;
@@ -932,18 +939,18 @@
     }
     async function openPickerDialog(deadline, guardFn) {
       if (pickerDialogs().length === 1) return pickerDialogs()[0];
-      if (pickerDialogs().length > 1) fail("BROWSER_LAYOUT_CHANGED");
+      if (pickerDialogs().length > 1) fail("BROWSER_LAYOUT_CHANGED", false, "arena-picker-dialog");
       const trigger = unique(modelTriggers());
-      if (!trigger) fail("BROWSER_LAYOUT_CHANGED");
+      if (!trigger) fail("BROWSER_LAYOUT_CHANGED", false, "arena-picker-trigger");
       clickEl(trigger);
       const dialog = await waitFor(
         () => unique(pickerDialogs()), deadline, guardFn, 5000);
-      if (!dialog) fail("BROWSER_LAYOUT_CHANGED");
+      if (!dialog) fail("BROWSER_LAYOUT_CHANGED", false, "arena-picker-open");
       const search = byRoleName(["combobox", "textbox"],
         ["Search models"], dialog);
       if (search.length === 1
         && clean(search[0].value ?? rawText(search[0])))
-        fail("BROWSER_CATALOGUE_INCOMPLETE"); // narrowed list proves nothing
+        fail("BROWSER_CATALOGUE_INCOMPLETE", false, "arena-picker-search"); // narrowed list proves nothing
       return dialog;
     }
     const pickerOptions = (dialog) => all("*", dialog)
@@ -1011,7 +1018,7 @@
             for (const label of snapshot)
               counts.set(label, (counts.get(label) || 0) + 1);
             if ([...counts.values()].some((count) => count > 1))
-              fail("BROWSER_CATALOGUE_AMBIGUOUS");
+              fail("BROWSER_CATALOGUE_AMBIGUOUS", false, "arena-discover");
             for (const label of snapshot)
               if (!models.has(label))
                 models.set(label, { label, value: label });
@@ -1019,7 +1026,7 @@
             if (!scrollPicker(dialog)) break;
             await sleep(120);
           }
-          if (!models.size) fail("BROWSER_CATALOGUE_UNAVAILABLE");
+          if (!models.size) fail("BROWSER_CATALOGUE_UNAVAILABLE", false, "arena-discover");
           return [...models.values()];
         } finally {
           await closePicker(() => pickerDialogs().length > 0,
@@ -1044,7 +1051,7 @@
             guardFn();
             const matches = pickerOptions(dialog).filter((el) =>
               optionName(el) === label);
-            if (matches.length > 1) fail("BROWSER_CATALOGUE_AMBIGUOUS");
+            if (matches.length > 1) fail("BROWSER_CATALOGUE_AMBIGUOUS", false, "arena-select");
             if (matches.length === 1) {
               if (disabledOf(matches[0]) || rowLocked(matches[0]))
                 fail("BROWSER_ARENA_SECTION_LOCKED");
@@ -1054,7 +1061,7 @@
               const closed = await waitFor(
                 () => (pickerDialogs().length ? null : true),
                 deadline, guardFn, 5000);
-              if (!closed) fail("BROWSER_LAYOUT_CHANGED");
+              if (!closed) fail("BROWSER_LAYOUT_CHANGED", false, "arena-picker-close");
               clicked = true;
               break;
             }
@@ -1095,10 +1102,10 @@
         requireNoMentions();
         const trigger = unique(modeTriggers());
         if (!trigger || modeValue(trigger) !== "Chat")
-          fail("BROWSER_LAYOUT_CHANGED");
+          fail("BROWSER_LAYOUT_CHANGED", false, "arena-prepare");
         const modality = unique(modalityTriggers());
         if (!modality || nameOf(modality) !== "Modality: Text")
-          fail("BROWSER_LAYOUT_CHANGED");
+          fail("BROWSER_LAYOUT_CHANGED", false, "arena-prepare");
       },
       // Done needs a new Like/Dislike/Copy trio plus the follow-up
       // composer; anything else is still generating or ambiguous.
@@ -1322,16 +1329,16 @@
     function requireSurface() {
       const { composer, deepThink, search } = surface();
       if (!composer || disabledOf(composer) || composer.readOnly === true)
-        fail("BROWSER_LAYOUT_CHANGED");
+        fail("BROWSER_LAYOUT_CHANGED", false, "deepseek-composer");
       if (deepThink.count !== 1 || search.count !== 1
         || deepThink.state === "ambiguous" || search.state === "ambiguous")
-        fail("BROWSER_LAYOUT_CHANGED");
+        fail("BROWSER_LAYOUT_CHANGED", false, "deepseek-toggles");
       // Same surface proof as the isolated driver: exactly
       // attachment+send unnamed buttons and an unambiguous answer
       // action-row shape. Listing/selecting on a drifted shape
       // claimed four selectable modes the tab could not dispatch.
       if (unnamedButtons().length !== 2)
-        fail("BROWSER_LAYOUT_CHANGED");
+        fail("BROWSER_LAYOUT_CHANGED", false, "deepseek-unnamed-buttons");
       if (answers().ambiguous) fail("BROWSER_AMBIGUOUS_RESPONSE");
       return { composer, deepThink, search };
     }
@@ -1376,7 +1383,7 @@
         const { deepThink, search } = requireSurface();
         if ((deepThink.state === "on") !== desired.deepThink
           || (search.state === "on") !== desired.search)
-          fail("BROWSER_LAYOUT_CHANGED");
+          fail("BROWSER_LAYOUT_CHANGED", false, "deepseek-verify-selection");
       },
       async select(model, deadline, guardFn) {
         // Label and value must name the same toggle combination;
@@ -1399,15 +1406,15 @@
             return next.count === 1 && next.state !== "ambiguous"
               && (next.state === "on") === want ? true : null;
           }, deadline, guardFn, 3000);
-          if (!settled) fail("BROWSER_LAYOUT_CHANGED");
+          if (!settled) fail("BROWSER_LAYOUT_CHANGED", false, "deepseek-toggle-settle");
           current = requireSurface()[key];
           if ((current.state === "on") !== want)
-            fail("BROWSER_LAYOUT_CHANGED");
+            fail("BROWSER_LAYOUT_CHANGED", false, "deepseek-toggle-state");
         }
         const { deepThink, search } = requireSurface();
         if ((deepThink.state === "on") !== desired.deepThink
           || (search.state === "on") !== desired.search)
-          fail("BROWSER_LAYOUT_CHANGED");
+          fail("BROWSER_LAYOUT_CHANGED", false, "deepseek-select-state");
       },
       // Done is exactly one new Read aloud + Usage cost pair.
       turnCandidate(baseline) {
@@ -1441,25 +1448,25 @@
         .filter((el) => !disabledOf(el) && el.readOnly !== true);
       return candidates.length === 1 ? candidates[0] : null;
     }, deadline, guardFn, 15000);
-    if (!composer) fail("BROWSER_LAYOUT_CHANGED");
+    if (!composer) fail("BROWSER_LAYOUT_CHANGED", false, "composer");
     return composer;
   }
   function validateModels(models) {
     if (!Array.isArray(models) || !models.length)
-      fail("BROWSER_CATALOGUE_UNAVAILABLE");
+      fail("BROWSER_CATALOGUE_UNAVAILABLE", false, "catalogue-validate");
     // Never truncate identity: a catalogue over the bound is
     // incomplete, and a label/value over the bound would collide
     // with every other identity sharing its truncated prefix.
     if (models.length > MAX_MODELS)
-      fail("BROWSER_CATALOGUE_INCOMPLETE");
+      fail("BROWSER_CATALOGUE_INCOMPLETE", false, "catalogue-validate");
     const cleanModels = models.map((model) => ({
       label: clean(model?.label),
       value: clean(model?.value)
     })).filter((model) => model.label && model.value);
     if (cleanModels.some((model) => model.label.length > 200
       || model.value.length > 200))
-      fail("BROWSER_CATALOGUE_INCOMPLETE");
-    if (!cleanModels.length) fail("BROWSER_CATALOGUE_UNAVAILABLE");
+      fail("BROWSER_CATALOGUE_INCOMPLETE", false, "catalogue-validate");
+    if (!cleanModels.length) fail("BROWSER_CATALOGUE_UNAVAILABLE", false, "catalogue-validate");
     return cleanModels;
   }
   async function discoverModels(adapter, timeoutMs) {
@@ -1528,10 +1535,10 @@
         const candidates = adapter.sendCandidates();
         return candidates.length === 1 ? candidates[0] : null;
       }, deadline, guardFn, 5000);
-      if (!send) fail("BROWSER_LAYOUT_CHANGED");
+      if (!send) fail("BROWSER_LAYOUT_CHANGED", false, "send");
       if (adapter.busy()) fail("BROWSER_CONVERSATION_BUSY");
       if (normalizeDraft(composerValue(composer)) !== normalizeDraft(prompt))
-        fail("BROWSER_LAYOUT_CHANGED");
+        fail("BROWSER_LAYOUT_CHANGED", false, "send");
     } catch (error) {
       // Pre-dispatch failure: remove only our own proven draft.
       if (filled && normalizeDraft(composerValue(composer)) === normalizeDraft(prompt)) {
@@ -1637,7 +1644,9 @@
           error: error instanceof OpError ? error.code
             : "BROWSER_LAYOUT_CHANGED",
           dispatched: error instanceof OpError
-            ? error.dispatched : false
+            ? error.dispatched : false,
+          ...(error instanceof OpError && error.stage
+            ? { errorStage: error.stage } : {})
         });
       });
       return true; // async response

@@ -6,7 +6,7 @@ import {
 } from "./existing-browser.mjs"
 export { ExistingBrowserRuntime }
 import { parseSiteCookies, siteCookieMap } from "./cookies.mjs"
-import { siteById } from "./sites.mjs"
+import { siteById, SITE_SURFACES } from "./sites.mjs"
 import { readBridgeBody } from "./request-body.mjs"
 import { optionsForSite } from "./config.mjs"
 import { existingBrowserEnabled } from "./options.mjs"
@@ -136,7 +136,8 @@ const CODES = new Set([
   "EXISTING_BROWSER_HOST_PATH_INVALID",
   // Extension-side precise states (existing-browser content script).
   "BROWSER_RESPONSE_INVALID", "BROWSER_REQUEST_INVALID",
-  "BROWSER_TAB_UNAVAILABLE", "BROWSER_TERMS_REQUIRED"
+  "BROWSER_TAB_UNAVAILABLE", "BROWSER_TAB_RELOAD_REQUIRED",
+  "BROWSER_TERMS_REQUIRED"
 ])
 // Precise next-step guidance per allowlisted code. Fixed local strings
 // only; never page text, selectors, URLs or raw browser messages.
@@ -267,6 +268,7 @@ const GUIDANCE = {
   EXISTING_BROWSER_RESPONSE_INVALID: "The existing-browser extension returned a malformed response and nothing from it was trusted. Update/reload the MaxRouter extension, then reconnect.",
   BROWSER_RESPONSE_INVALID: "The existing-browser extension returned a malformed response and nothing from it was trusted. Update/reload the MaxRouter extension, then reconnect.",
   BROWSER_TAB_UNAVAILABLE: "The website tab in your already-open browser was unavailable (closed, still loading, or the extension was reloaded). Open the site tab there, then reconnect; nothing was dispatched.",
+  BROWSER_TAB_RELOAD_REQUIRED: "The website tab was open while the MaxRouter extension updated or reloaded, so its content script is orphaned. Reload that one tab in your already-open browser, then reconnect; nothing was dispatched.",
   BROWSER_TERMS_REQUIRED: "The website is showing its Terms dialog in your browser tab; make that choice yourself there, then send again. It is never accepted automatically and nothing was dispatched.",
   BROWSER_ACCOUNT_MODEL_MISMATCH: "This model identity belongs to a different account; it was not rerouted and the same-named model on this account was not substituted. Refresh models on the selected account and pick its listed ID.",
 }
@@ -1088,6 +1090,15 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
     // discovery validates uniquely on the signed-in page, and fails
     // closed with zero dispatch otherwise (runtime.mappingRequired).
     const mappingRequired = runtime.mappingRequired()
+    // No presented profile means "not connected yet", which is a
+    // login demand only on login-gated sites. Guest-mapped sites
+    // (Duck.ai, Gemma) need no sign-in: naming LOGIN_REQUIRED there
+    // sent the owner to sign in for a guest catalogue and filled
+    // the bug monitor with a false cause on every host poll.
+    const notConnectedCode = () => SITE_SURFACES[siteId]?.auth.guestChat === "mapped"
+      ? existingBrowser ? "EXISTING_BROWSER_NOT_CONNECTED"
+        : "BROWSER_ACCOUNT_NOT_CONNECTED"
+      : "BROWSER_LOGIN_REQUIRED"
     const refreshActions = [
       { id: "refresh-models", label: "Refresh models from connected session" },
       { id: "list-conversations", label: "List managed conversation IDs" },
@@ -1104,7 +1115,7 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
         : errorClass === "uncertain" ? "uncertain"
         : ["human-required", "rate-limit", "access-denied",
             "login-required", "quota-login", "terms-required",
-            "site-refused", "network"].includes(errorClass)
+            "not-connected", "site-refused", "network"].includes(errorClass)
           ? "blocked" : "failed"
       let recording
       try {
@@ -1150,17 +1161,24 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
         // session or agent identity is forwarded as an invalid scope
         // the bridge refuses, never silently dropped into the shared
         // unscoped namespace where agents would merge.
+        // Magpie's plugin host always sends sessionID as a string
+        // (`sessionID: session ?? ""`), so "" is its no-session
+        // shape (model test / gateway probe), identical to an absent
+        // sessionID. Poisoning it with the sentinel refused every
+        // such chat pre-dispatch. Any other present-but-invalid
+        // session still fails closed below.
         if (input?.sessionID !== undefined && input?.sessionID !== null
+          && input.sessionID !== ""
           && !validConversationKey(input.sessionID)) {
           output.headers[CONVERSATION_HEADER] = "invalid-conversation-identity!"
           if (agentInvalid) output.headers[AGENT_HEADER] = "invalid-agent-identity"
           return
         }
-        if (!validConversationKey(input?.sessionID)) {
-          if (agentInvalid) output.headers[AGENT_HEADER] = "invalid-agent-identity"
-          return
-        }
-        output.headers[CONVERSATION_HEADER] = input.sessionID
+        // Absent/empty session: no conversation header, but the
+        // agent scope still rides the request; dropping it would
+        // merge distinct agents into the shared unscoped namespace.
+        if (validConversationKey(input?.sessionID))
+          output.headers[CONVERSATION_HEADER] = input.sessionID
         if (agentInvalid) output.headers[AGENT_HEADER] = "invalid-agent-identity"
         else if (typeof agent === "string" && agent.trim()) output.headers[AGENT_HEADER] = digest(agent.trim())
       },
@@ -1221,9 +1239,9 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
               lastDiscoveryError: runtime.lastDiscoveryError(errorProfile) }
           }
           if (!profile) {
-            runtime.noteDiscoveryError?.("BROWSER_LOGIN_REQUIRED",
-              { profile: errorProfile })
-            return { ok: false, message: "BROWSER_LOGIN_REQUIRED",
+            const code = notConnectedCode()
+            runtime.noteDiscoveryError?.(code, { profile: errorProfile })
+            return { ok: false, message: code,
               lastDiscoveryError: runtime.lastDiscoveryError(errorProfile) }
           }
           try {
@@ -1340,7 +1358,7 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
                 // failure first.
                 if (mappingRequired && !(binding && liveAuth?.access && !profile))
                   throw new Error("BROWSER_MAPPING_REQUIRED")
-                if (!profile) throw new Error("BROWSER_LOGIN_REQUIRED")
+                if (!profile) throw new Error(notConnectedCode())
                 const signal = init.signal ?? request?.signal
                 const raw = await readBridgeBody(request, init.body, signal)
                 let body
@@ -1438,7 +1456,11 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
                 const boundDetail = typeof error?.boundDetail === "string"
                   && /^[a-z-]+(?::[A-Za-z0-9_.-]+)?(?:>\d+)?$/.test(error.boundDetail)
                   ? `bound ${error.boundDetail}` : null
-                const detail = [uiStage, boundDetail, browserStage ? `stage ${browserStage}` : null,
+                const identityDetail = code === "BROWSER_INVALID_CONVERSATION"
+                  && typeof error?.identityField === "string"
+                  && /^[a-z0-9_-]{1,64}$/.test(error.identityField)
+                  ? `identity field ${error.identityField}` : null
+                const detail = [identityDetail, uiStage, boundDetail, browserStage ? `stage ${browserStage}` : null,
                   innerStage && innerStage !== browserStage ? `inner ${innerStage}` : null,
                   error?.challengeWaiting ? "challenge-waiting" : null,
                   layoutDetail, snifferDetail, stateDetail].filter(Boolean).join(" ")
@@ -1485,7 +1507,7 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
                   // Paused/conflict/switch/checkpoint states are 409:
                   // the request conflicts with durable task state and
                   // resumes after the owner action, not a server fault.
-                  status: code === "BROWSER_LOGIN_REQUIRED" || code === "BROWSER_SESSION_EXPIRED" ? 502 : code === "BROWSER_CANCELLED" ? 499 : code === "INVALID_MESSAGES" || code === "BROWSER_TEXT_ONLY" || code.startsWith("BROWSER_TOOL_") || code.startsWith("MODEL_TEST_CLAIM") || code === "BROWSER_UNSUPPORTED_PARAMETER" || code === "BROWSER_INVALID_CONVERSATION" || code === "BROWSER_BOUNDS_EXCEEDED" || code.startsWith("BROWSER_COMPACTION_") || code.startsWith("BROWSER_AGENT_") || code === "BROWSER_ACCOUNT_IDENTITY_REQUIRED" || code === "BROWSER_ACCOUNT_INVALID" ? 400 : code.startsWith("BROWSER_CONVERSATION_") || code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_SESSION_CAPACITY" || code === "BROWSER_CONTROL_OBSTRUCTED" || code.startsWith("BROWSER_STALL_") || code.startsWith("BROWSER_SWITCH_") || code === "BROWSER_HANDOFF_INVALID" || code.startsWith("BROWSER_CHECKPOINT_") || code === "BROWSER_PREFLIGHT_MODEL_MISMATCH" || code === "BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY" || code === "BROWSER_DISCOVERY_WOULD_DISTURB" || code.startsWith("BROWSER_ACCOUNT_") || code === "ARENA_TERMS_HUMAN_CHOICE_REQUIRED" || code === "BROWSER_ARENA_TERMS_REQUIRED" ? 409 : 502
+                  status: code === "BROWSER_LOGIN_REQUIRED" || code === "BROWSER_SESSION_EXPIRED" || code === "BROWSER_ACCOUNT_NOT_CONNECTED" || code === "EXISTING_BROWSER_NOT_CONNECTED" ? 502 : code === "BROWSER_CANCELLED" ? 499 : code === "INVALID_MESSAGES" || code === "BROWSER_TEXT_ONLY" || code.startsWith("BROWSER_TOOL_") || code.startsWith("MODEL_TEST_CLAIM") || code === "BROWSER_UNSUPPORTED_PARAMETER" || code === "BROWSER_INVALID_CONVERSATION" || code === "BROWSER_BOUNDS_EXCEEDED" || code.startsWith("BROWSER_COMPACTION_") || code.startsWith("BROWSER_AGENT_") || code === "BROWSER_ACCOUNT_IDENTITY_REQUIRED" || code === "BROWSER_ACCOUNT_INVALID" ? 400 : code.startsWith("BROWSER_CONVERSATION_") || code === "BROWSER_TURN_UNCERTAIN" || code === "BROWSER_SESSION_CAPACITY" || code === "BROWSER_CONTROL_OBSTRUCTED" || code.startsWith("BROWSER_STALL_") || code.startsWith("BROWSER_SWITCH_") || code === "BROWSER_HANDOFF_INVALID" || code.startsWith("BROWSER_CHECKPOINT_") || code === "BROWSER_PREFLIGHT_MODEL_MISMATCH" || code === "BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY" || code === "BROWSER_DISCOVERY_WOULD_DISTURB" || code.startsWith("BROWSER_ACCOUNT_") || code === "ARENA_TERMS_HUMAN_CHOICE_REQUIRED" || code === "BROWSER_ARENA_TERMS_REQUIRED" ? 409 : 502
                 })
               }
             }
@@ -1517,9 +1539,10 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
             throw new Error("BROWSER_MAPPING_REQUIRED")
           }
           if (!profile) {
-            runtime.noteDiscoveryError?.("BROWSER_LOGIN_REQUIRED",
+            const code = notConnectedCode()
+            runtime.noteDiscoveryError?.(code,
               { profile: binding?.profileId ?? null })
-            throw new Error("BROWSER_LOGIN_REQUIRED")
+            throw new Error(code)
           }
           // No cross-account disk catalogue or hardcoded model names.
           // Enumeration may serve this profile's authorize-time live

@@ -284,3 +284,29 @@ test("simulator challenge/error mid-turn stop coded and never resend", () => {
       resendAllowed: false, automaticRetry: false })
   expect(failed.grade().grade).toBe("blocked")
 })
+
+test("terms gate never downgrades claimed dispatch state (hunter High 11)", () => {
+  // Draft retained + no increment is observed not-dispatched evidence,
+  // but a claimed dispatched/uncertain turn stays at least that severe:
+  // downgrading it would make an uncertain turn resendable.
+  for (const [claimed, expected] of [
+    ["not-dispatched", "not-dispatched"],
+    ["dispatched", "dispatched"],
+    ["uncertain", "uncertain"],
+    ["bogus-state", "uncertain"]]) {
+    const verdict = evaluateArenaLifecycle(obs({
+      termsDialog: true, dispatchState: claimed, draftRetained: true }))
+    expect(verdict.state).toBe("terms-gate")
+    expect(verdict.dispatchState).toBe(expected)
+    expect(verdict.resumeAction).toBe(expected === "not-dispatched"
+      ? "wait-for-human-choice" : "reconcile-only")
+    expect(verdict.resendAllowed).toBe(false)
+  }
+  // A landed increment under the Terms dialog is uncertain even when
+  // the caller claims nothing was dispatched.
+  const landed = evaluateArenaLifecycle(obs({
+    termsDialog: true, dispatchState: "not-dispatched",
+    assistantBefore: 0, assistantCount: 1, draftRetained: true }))
+  expect(landed.dispatchState).toBe("uncertain")
+  expect(landed.resumeAction).toBe("reconcile-only")
+})

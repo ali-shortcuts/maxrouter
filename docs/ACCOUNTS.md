@@ -45,7 +45,7 @@ fails precisely.
 > **Management is implemented** in the CLI (`maxrouter accounts
 > list|add|rename|enable|disable|set-active|remove`,
 > `maxrouter connect <site> --account <slot> [--google|--cookies]`)
-> and MCP (`maxrouter_accounts` / `multiverse_accounts` with
+> and MCP (`maxrouter_accounts` with
 > list/add/rename/enable/disable/set-active/remove/connect;
 > connect returns the exact CLI/host next step instead of launching
 > an interactive sign-in or accepting a cookie through MCP).
@@ -249,9 +249,8 @@ site holds at most five accounts.
 MCP tool names do not change per account. The same
 `maxrouter_sites` / `maxrouter_models` / `maxrouter_chat` /
 `maxrouter_status` / `maxrouter_model_test` /
-`maxrouter_close_conversation` tools (and their `multiverse_*`
-aliases) take an optional `account` argument, and
-`maxrouter_accounts` (alias `multiverse_accounts`) manages the
+`maxrouter_close_conversation` tools take an optional `account` argument, and
+`maxrouter_accounts` manages the
 accounts themselves holding the stable
 account ID; omitting it selects the active account (Account 1 until
 you change it), so existing MCP calls are unchanged. Internally the

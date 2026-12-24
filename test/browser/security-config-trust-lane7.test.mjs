@@ -113,7 +113,7 @@ test("browser.json prototype keys are refused on every read path, never merged",
     const file = join(dir, "browser.json")
     await writeFile(file, '{"sites":{"__proto__":{"duckai":{"executablePath":"/tmp/evil"}}}}')
     if (posix) await chmod(file, 0o600)
-    await withEnv({ MAXROUTER_CONFIG_DIR: dir, MULTIVERSE_CONFIG_DIR: undefined }, async () => {
+    await withEnv({ MAXROUTER_CONFIG_DIR: dir }, async () => {
       expect(() => readBrowserConfig({ validateSiteIds: false }))
         .toThrow("BROWSER_CONFIG_INVALID_SITES")
       expect(() => optionsForSite("duckai")).toThrow("BROWSER_CONFIG_INVALID_SITES")
@@ -161,8 +161,7 @@ test("relative or control-char env directories are refused without echoing the v
   expect(configDir({ MAXROUTER_CONFIG_DIR: "/pinned" }, "/home/u")).toBe("/pinned")
 
   // Doctor reports the refusal as a check instead of crashing or echoing.
-  await withEnv({ MAXROUTER_CONFIG_DIR: "relative-secret-dir",
-    MULTIVERSE_CONFIG_DIR: undefined }, async () => {
+  await withEnv({ MAXROUTER_CONFIG_DIR: "relative-secret-dir" }, async () => {
     const report = await runDoctor()
     expect(report.ok).toBe(false)
     expect(JSON.stringify(report)).toContain("INVALID_BROWSER_ENV_PATH")

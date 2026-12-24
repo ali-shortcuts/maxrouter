@@ -5,24 +5,35 @@ import { readBoundedLocalText, inspectLocalFileTrust, localFileTrustIssues, abso
 import { validateOptions } from "./options.mjs"
 import { SITES, siteById, mergeSelectorMaps } from "./sites.mjs"
 
-// MaxRouter rename migration (2026-12-19): the default config directory
-// moved from ~/.config/opencode-multiverse-auth to ~/.config/maxrouter
-// and MAXROUTER_CONFIG_DIR supersedes MULTIVERSE_CONFIG_DIR. Reads merge
-// the legacy directory under the new one (new wins per site) so existing
-// settings survive untouched; every write goes to the new directory
-// only. An explicitly set env dir (either name) is pinned: it is the
-// sole directory read or written, exactly as before the rename. When
-// both env names are set, MAXROUTER_CONFIG_DIR wins.
+// One-root layout (owner design 2026-12-23): EVERYTHING MaxRouter
+// owns on disk lives under ~/.local/share/maxrouter/ (browser/,
+// bug-monitor/, config/), so deleting that one folder plus removing
+// the Chrome extension and the native-messaging registry entry
+// uninstalls the project. The default config directory is therefore
+// ~/.local/share/maxrouter/config. Reads merge the two previous
+// locations (~/.config/opencode-multiverse-auth, then
+// ~/.config/maxrouter; new wins per site) under it so existing
+// settings survive, migration moves/merges the known config files
+// into the root and deletes the old folders, and every write goes to
+// the root config directory only. An explicitly set MAXROUTER_CONFIG_DIR
+// is pinned and is the sole directory read or written.
 const defaultHome = (env) => env.HOME || env.USERPROFILE || homedir()
 const pinnedConfigDir = (env) => {
-  const value = env.MAXROUTER_CONFIG_DIR || env.MULTIVERSE_CONFIG_DIR
+  const value = env.MAXROUTER_CONFIG_DIR
   return value
-    ? absoluteEnvPath(value, "MAXROUTER_CONFIG_DIR/MULTIVERSE_CONFIG_DIR")
+    ? absoluteEnvPath(value, "MAXROUTER_CONFIG_DIR")
     : null
 }
 export function configDir(env = process.env, home = defaultHome(env)) {
   return pinnedConfigDir(env)
-    || join(absoluteEnvPath(home, "HOME/USERPROFILE"), ".config", "maxrouter")
+    || join(absoluteEnvPath(home, "HOME/USERPROFILE"),
+      ".local", "share", "maxrouter", "config")
+}
+/** Previous default config dir (pre one-root layout), read-only. */
+export function previousConfigDir(env = process.env, home = defaultHome(env)) {
+  return pinnedConfigDir(env)
+    ? null
+    : join(absoluteEnvPath(home, "HOME/USERPROFILE"), ".config", "maxrouter")
 }
 export function legacyConfigDir(env = process.env, home = defaultHome(env)) {
   return pinnedConfigDir(env)
@@ -37,10 +48,13 @@ export function legacyConfigFile(env = process.env, home = defaultHome(env)) {
   const dir = legacyConfigDir(env, home)
   return dir ? join(dir, "browser.json") : null
 }
-/** Read candidates, lowest precedence first: legacy, then new. */
+/** Read candidates, lowest precedence first: legacy, previous, root. */
 export function configFilesForRead(env = process.env, home = defaultHome(env)) {
   const legacy = legacyConfigFile(env, home)
-  return legacy ? [legacy, configFile(env, home)] : [configFile(env, home)]
+  const previous = previousConfigDir(env, home)
+  return legacy
+    ? [legacy, join(previous, "browser.json"), configFile(env, home)]
+    : [configFile(env, home)]
 }
 function parseBrowserConfig(text, validateSiteIds) {
   let config
@@ -95,7 +109,11 @@ export function readBrowserConfig({ validateSiteIds = true } = {}) {
 export function configTrustReport() {
   const candidates = []
   const legacy = legacyConfigFile()
-  if (legacy) candidates.push({ kind: "legacy", file: legacy })
+  if (legacy) {
+    candidates.push({ kind: "legacy", file: legacy })
+    candidates.push({ kind: "legacy",
+      file: join(previousConfigDir(), "browser.json") })
+  }
   candidates.push({ kind: "current", file: configFile() })
   const sources = candidates.map(({ kind, file }) => {
     const inspection = inspectLocalFileTrust(file)

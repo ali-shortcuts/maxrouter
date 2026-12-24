@@ -24,7 +24,7 @@ const line = (seq, attempts, repeatCount) => JSON.stringify(sanitizeBugEvent({
   outcome: "failed", error: new Error("BROWSER_SITE_ERROR"),
   counts: { attempts },
   detail: { globalSeq: seq, flowKey: "0123456789abcdef",
-    ...(repeatCount ? { repeatCount } : {}) } }))
+    ...(repeatCount ? { repeatCount, dedupe: true } : {}) } }))
 async function plant(root, lines) {
   const paths = bugMonitorPaths({ root })
   await mkdir(dirname(paths.events), { recursive: true, mode: 0o700 })

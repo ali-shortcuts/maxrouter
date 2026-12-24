@@ -142,11 +142,17 @@ export function evaluateArenaLifecycle(observation) {
     return verdict("challenge", { ...counts, dispatchState: claimed,
       resumeAction: "wait-for-human-choice" })
   if (observation.termsDialog === true) {
-    // Draft retained + no increment proves the send never left; any
-    // other shape is uncertain and reconciles, never resends.
-    const dispatchState = claimed === "not-dispatched"
-      || (delta === 0 && observation.draftRetained === true)
+    // Draft retained + no increment is observed not-dispatched
+    // evidence; any other observed shape is uncertain. The verdict
+    // is the most severe of claimed and observed: observed evidence
+    // never downgrades a claimed dispatched/uncertain turn into a
+    // resendable not-dispatched one.
+    const observedState = delta === 0
+      && observation.draftRetained === true
       ? "not-dispatched" : "uncertain"
+    const severity = { "not-dispatched": 0, dispatched: 1, uncertain: 2 }
+    const dispatchState = severity[claimed] >= severity[observedState]
+      ? claimed : observedState
     return verdict("terms-gate", { ...counts, dispatchState,
       resumeAction: dispatchState === "not-dispatched"
         ? "wait-for-human-choice" : "reconcile-only" })

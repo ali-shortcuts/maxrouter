@@ -383,7 +383,7 @@ function fixturePage({ url, selectors, onSend }) {
       if (selector === selectors.error) return control({ count: async () => 0 })
       if (selector === selectors.composer) return control({
         fill: async (text) => { state.composerValue = text } })
-      if (selector === selectors.send || selector.startsWith("[data-multiverse-send="))
+      if (selector === selectors.send || selector.startsWith("[data-maxrouter-send="))
         return control({ click: async () => {
           state.sent++; state.sentAt = Date.now()
           const prompt = state.composerValue

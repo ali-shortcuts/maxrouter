@@ -653,7 +653,7 @@ test("store: rename/enable/active round-trip through disk", async () => {
 
 test("accountRegistryFile lives in the MaxRouter config directory", () => {
   expect(accountRegistryFile({ MAXROUTER_CONFIG_DIR: "/cfg" })).toBe(join("/cfg", "accounts.json"))
-  expect(accountRegistryFile({ MULTIVERSE_CONFIG_DIR: "/legacy" }))
+  expect(accountRegistryFile({ MAXROUTER_CONFIG_DIR: "/legacy" }))
     .toBe(join("/legacy", "accounts.json"))
 })
 

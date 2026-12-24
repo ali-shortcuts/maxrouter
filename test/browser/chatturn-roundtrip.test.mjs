@@ -729,7 +729,7 @@ test("R3 landed internal ack without state machine fails closed, never final", a
     const m1 = [{ role: "user", content: "read big" }]
     const r1 = await f.turn(m1, { tools: TOOLS })
     const entry = f.entries()[0]
-    const ack = "[[MULTIVERSE_TOOL_RESULT_ACK]] delivery=0123456789abcdef part=1/3 bytes=0-10 check=0123456789ab"
+    const ack = "[[MAXROUTER_TOOL_RESULT_ACK]] delivery=0123456789abcdef part=1/3 bytes=0-10 check=0123456789ab"
     expect(() => f.runtime.completeLandedTurn(f.pool(), entry, ["k-ack"], {
       text: ack, checkpoint: { checkpointId: "cp-1", history: { answerCount: 2 } }
     }, { enabled: true, tools: TOOLS })).toThrow("BROWSER_TURN_UNCERTAIN")

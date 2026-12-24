@@ -146,7 +146,7 @@ function mockStallDuck() {
           parentElement: null, getRootNode: () => ({}) }] : []) })
       if (selector === SELECTORS.composer) return control({
         fill: async (text) => { state.composerValue = text } })
-      if (selector === SELECTORS.send || selector.startsWith("[data-multiverse-send="))
+      if (selector === SELECTORS.send || selector.startsWith("[data-maxrouter-send="))
         return control({ click: async () => { state.sent++ } })
       return control()
     }

@@ -6,15 +6,15 @@ import { optionsForSite } from "../../src/browser/config.mjs"
 import { SITES, selectorMap } from "../../src/browser/sites.mjs"
 
 async function configured(options, check) {
-  const previous = process.env.MULTIVERSE_CONFIG_DIR
+  const previous = process.env.MAXROUTER_CONFIG_DIR
   const root = await mkdtemp(join(tmpdir(), "multiverse-picker-merge-"))
-  process.env.MULTIVERSE_CONFIG_DIR = root
+  process.env.MAXROUTER_CONFIG_DIR = root
   try {
     await writeFile(join(root, "browser.json"), JSON.stringify({ sites: Object.fromEntries(SITES.map(({ id }) => [id, options])) }))
     await check()
   } finally {
-    if (previous === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
-    else process.env.MULTIVERSE_CONFIG_DIR = previous
+    if (previous === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    else process.env.MAXROUTER_CONFIG_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
 }

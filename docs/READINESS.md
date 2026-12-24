@@ -2,7 +2,7 @@
 
 ## Current status (2026-12-22, supersedes the dated sections below)
 
-Current version: **0.6** (latest release: **0.6**, published 2026-12-23).
+Current version: **0.8** (latest release: **0.7**, published 2026-12-23; 0.8 integrated locally, not yet released).
 Eight sites are registered. **This is an experimental build, not
 eight live-verified integrations:** every `liveChatVerified` flag
 remains false, and browser launch, a model menu, synthetic tests and
@@ -164,7 +164,7 @@ The repository also ships `examples/deepseek-harness-coding.cordis.yml`, a stati
 The OpenCode 2.x package-root provider adapter includes an experimental sequential marker bridge, but advertised host-tool capability is **L4-gated, not discovery-based**: `tool_call` is advertised only for a model with a validated, unexpired L4+ tool-marker claim for its exact identity, while discovered, untested or L3-or-below models advertise `tool_call: false` (the bridge machinery existing does not itself claim a model can use it):
 
 1. OpenCode supplies its usual OpenAI-compatible `tools` definitions and `tool_choice`.
-2. The website model is instructed to request at most one tool by returning the exact `[[MAXROUTER_TOOL_CALL]]` JSON marker (the parser still accepts an exact legacy `[[MULTIVERSE_TOOL_CALL]]` envelope; mixed pairs are malformed).
+2. The website model is instructed to request at most one tool by returning the exact `[[MAXROUTER_TOOL_CALL]]` JSON marker (legacy MULTIVERSE envelopes never execute).
 3. The browser adapter parses the marker only when the name matches a tool in the current host request, then returns an assistant `tool_calls` item using the host's standard response shape.
 4. OpenCode decides whether and how to execute the tool using its own registered tool implementation, workspace rules and permissions.
 5. The host sends the correlated `tool` result on the same conversation. The result is framed as untrusted data before the website model is asked to continue.

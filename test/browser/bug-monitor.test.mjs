@@ -63,7 +63,7 @@ test("bug event schema is exact, timed, identified and deeply redacted", () => {
   expect(event).toMatchObject({
     schemaVersion: 1,
     timestamp: "2026-12-20T12:00:00.000Z",
-    version: "0.7",
+    version: "0.8",
     site: "arena",
     operation: "arena-section",
     stage: "section-switch",
@@ -82,7 +82,8 @@ test("bug event schema is exact, timed, identified and deeply redacted", () => {
     error: { class: "layout", code: "BROWSER_LAYOUT_CHANGED", name: "LayoutError" },
     page: { fingerprint, challenge: true, counts: { composer: 1, send: 0, assistant: 2 } },
     retry: { safety: "unsafe", dispatched: true, automaticRetry: false, attempt: 2 },
-    counts: { models: 3, tools: 1, dispatchCount: 1 }
+    counts: { models: 3, tools: 1, dispatchCount: 1 },
+    detail: { cause: "layout-changed", nextAction: "update-site-mapping" }
   })
   expect(JSON.stringify(event)).not.toContain(SECRET)
   expect(JSON.stringify(event)).not.toContain("x.invalid")
@@ -110,7 +111,7 @@ test("redaction fuzz: arbitrary secret-shaped strings never survive allowlisted 
     })
     const text = JSON.stringify(event)
     for (const fragment of fragments) expect(text).not.toContain(fragment)
-    expect(event.version).toBe("0.7")
+    expect(event.version).toBe("0.8")
     expect(event.site).toBe("unknown")
   }
 })
@@ -143,16 +144,16 @@ test("JSONL append is bounded, concurrent-safe, private and summary/export agree
     expect(lines.length).toBeGreaterThan(BUG_MONITOR_MAX_ENTRIES - 100)
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(BUG_MONITOR_MAX_BYTES)
     expect(text).not.toContain(SECRET)
-    expect(lines.every((line) => JSON.parse(line).version === "0.7")).toBe(true)
+    expect(lines.every((line) => JSON.parse(line).version === "0.8")).toBe(true)
     if (process.platform !== "win32") {
       expect((await stat(paths.events)).mode & 0o777).toBe(0o600)
       expect((await stat(join(root, "diagnostics"))).mode & 0o777).toBe(0o700)
     }
     const summary = await bugMonitorSummary({ root })
     expect(summary).toMatchObject({
-      schemaVersion: 1, version: "0.7",
-      paths: { events: "diagnostics/maxrouter-bugs.jsonl",
-        summary: "diagnostics/maxrouter-bugs-summary.json" },
+      schemaVersion: 1, version: "0.8",
+      paths: { events: "bug-monitor/maxrouter-bugs.jsonl",
+        summary: "bug-monitor/maxrouter-bugs-summary.json" },
       totals: { events: lines.length }
     })
     expect(JSON.stringify(summary)).not.toContain(root)
@@ -250,7 +251,7 @@ test("runtime integration records connect/discovery/chat/tool/Arena boundaries v
   expect(events.filter((event) => event.stage === "chat-routing")).toHaveLength(1)
   expect(events.map((event) => event.operation)).toContain("tool-loop")
   expect(events.map((event) => event.operation)).toContain("arena-section")
-  expect(events.every((event) => event.version === "0.7" && Number.isInteger(event.durationMs))).toBe(true)
+  expect(events.every((event) => event.version === "0.8" && Number.isInteger(event.durationMs))).toBe(true)
   expect(JSON.stringify(events)).not.toContain(SECRET)
 })
 
@@ -261,11 +262,11 @@ test("doctor and CLI surface bug file path plus summary; export writes summary J
     try {
       await appendBugEvent({ site: "duckai", operation: "chat", stage: "send-and-wait", outcome: "failed", error: new Error("BROWSER_LAYOUT_CHANGED") }, { root })
       const report = await runDoctor()
-      expect(report.bugMonitor.paths.events).toBe("diagnostics/maxrouter-bugs.jsonl")
+      expect(report.bugMonitor.paths.events).toBe("bug-monitor/maxrouter-bugs.jsonl")
       expect(JSON.stringify(report.bugMonitor)).not.toContain(root)
       expect(report.bugMonitor.totals.events).toBe(1)
       expect(formatReport(report)).toContain("bug-monitor")
-      expect(formatReport(report)).toContain("diagnostics/maxrouter-bugs.jsonl")
+      expect(formatReport(report)).toContain("bug-monitor/maxrouter-bugs.jsonl")
       expect(formatReport(report)).toContain("maxrouter bugs export")
     } finally {
       if (previous === undefined) delete process.env.MAXROUTER_BROWSER_DIR
@@ -340,4 +341,22 @@ test("hot-path record drops promptly under a held lock instead of stalling the o
       else process.env.MAXROUTER_BUG_MONITOR = previous
     }
   })
+})
+
+test("layout failure records the exact inner control stage beside the outer stage", () => {
+  const error = new Error("BROWSER_LAYOUT_CHANGED: deepseek-composer")
+  Object.defineProperties(error, {
+    innerStage: { value: "deepseek-composer", configurable: true } })
+  const event = sanitizeBugEvent({
+    site: "deepseek", operation: "connect", stage: "connect-browser",
+    outcome: "failed", error })
+  expect(event.stage).toBe("connect-browser")
+  expect(event.detail.innerStage).toBe("deepseek-composer")
+  expect(event.detail.cause).toBe("layout-changed")
+  // Planted stage names outside the closed enum never record.
+  const planted = sanitizeBugEvent({
+    site: "deepseek", operation: "connect", stage: "connect-browser",
+    outcome: "failed", innerStage: "secret prompt text",
+    error: new Error("BROWSER_LAYOUT_CHANGED") })
+  expect(planted.detail.innerStage).toBeUndefined()
 })

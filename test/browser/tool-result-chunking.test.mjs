@@ -198,13 +198,13 @@ test("ack and missing-parts replies parse exactly and fail closed otherwise", ()
     .toThrow("BROWSER_TOOL_RESULT_ACK_INVALID")
   expect(() => parseToolResultChunkAck("ok received", manifest))
     .toThrow("BROWSER_TOOL_RESULT_ACK_INVALID")
-  const missing = `[[MULTIVERSE_TOOL_RESULT_MISSING]] delivery=${manifest.deliveryId} parts=2`
+  const missing = `[[MAXROUTER_TOOL_RESULT_MISSING]] delivery=${manifest.deliveryId} parts=2`
   expect(parseToolResultChunkAck(missing, manifest)).toEqual({ kind: "missing", parts: [2] })
   expect(() => parseToolResultChunkAck(
-    `[[MULTIVERSE_TOOL_RESULT_MISSING]] delivery=${manifest.deliveryId} parts=99`, manifest))
+    `[[MAXROUTER_TOOL_RESULT_MISSING]] delivery=${manifest.deliveryId} parts=99`, manifest))
     .toThrow("BROWSER_TOOL_RESULT_ACK_INVALID")
   expect(() => parseToolResultChunkAck(
-    `[[MULTIVERSE_TOOL_RESULT_MISSING]] delivery=deadbeefdeadbeef parts=2`, manifest))
+    `[[MAXROUTER_TOOL_RESULT_MISSING]] delivery=deadbeefdeadbeef parts=2`, manifest))
     .toThrow("BROWSER_TOOL_RESULT_ACK_INVALID")
 })
 
@@ -341,14 +341,14 @@ test("ack and missing-parts numeric fields must be canonical", () => {
   ]) expect(() => parseToolResultChunkAck(bad, manifest))
     .toThrow("BROWSER_TOOL_RESULT_ACK_INVALID")
   const missing = (parts) =>
-    `[[MULTIVERSE_TOOL_RESULT_MISSING]] delivery=${manifest.deliveryId} parts=${parts}`
+    `[[MAXROUTER_TOOL_RESULT_MISSING]] delivery=${manifest.deliveryId} parts=${parts}`
   expect(parseToolResultChunkAck(missing("1,2"), manifest).kind).toBe("missing")
   for (const bad of ["01", "1,02", "00"])
     expect(() => parseToolResultChunkAck(missing(bad), manifest))
       .toThrow("BROWSER_TOOL_RESULT_ACK_INVALID")
 })
 
-test("chunk ack/missing markers: MAXROUTER primary, exact legacy dual-accepted", () => {
+test("chunk ack/missing markers: MAXROUTER only, legacy spelling refused", () => {
   const { manifest, prompts } = chunkToolResult("a".repeat(9000),
     { ...base, maxPromptBytes: 4096, nonceFactory: fixedNonces() })
   const line = toolResultChunkAckLine(manifest, 1)
@@ -366,11 +366,9 @@ test("chunk ack/missing markers: MAXROUTER primary, exact legacy dual-accepted",
   // In-flight deliveries instructed under the legacy spelling still parse,
   // byte-exact apart from the brand token, with identical value checks.
   const legacyAck = line.replace("MAXROUTER", "MULTIVERSE")
-  expect(parseToolResultChunkAck(legacyAck, manifest)).toEqual({ kind: "ack", part: 1 })
-  expect(() => parseToolResultChunkAck(
-    legacyAck.replace("part=1", "part=2"), manifest))
+  expect(() => parseToolResultChunkAck(legacyAck, manifest))
     .toThrow("BROWSER_TOOL_RESULT_ACK_INVALID")
-  for (const brand of ["MAXROUTER", "MULTIVERSE"]) {
+  for (const brand of ["MAXROUTER"]) {
     const missing = `[[${brand}_TOOL_RESULT_MISSING]] delivery=${manifest.deliveryId} parts=2`
     expect(parseToolResultChunkAck(missing, manifest))
       .toEqual({ kind: "missing", parts: [2] })

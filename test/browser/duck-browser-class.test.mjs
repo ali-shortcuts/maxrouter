@@ -56,9 +56,9 @@ test("effective browser: default/explicit/bundled/override classes, no path leak
 })
 
 test("doctor: bundled Chromium + channel override warn by class, never by path", async () => {
-  const old = process.env.MULTIVERSE_CONFIG_DIR
+  const old = process.env.MAXROUTER_CONFIG_DIR
   const dir = await mkdtemp(join(tmpdir(), "maxrouter-browser-class-"))
-  process.env.MULTIVERSE_CONFIG_DIR = dir
+  process.env.MAXROUTER_CONFIG_DIR = dir
   const secretPath =
     "/home/secret-owner/.cache/ms-playwright/chromium-1234/chrome-linux/chrome"
   try {
@@ -87,8 +87,8 @@ test("doctor: bundled Chromium + channel override warn by class, never by path",
     expect(JSON.stringify(report)).not.toContain("secret-owner")
     expect(text).not.toContain(secretPath)
   } finally {
-    if (old === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
-    else process.env.MULTIVERSE_CONFIG_DIR = old
+    if (old === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    else process.env.MAXROUTER_CONFIG_DIR = old
     await rm(dir, { recursive: true, force: true })
   }
 })

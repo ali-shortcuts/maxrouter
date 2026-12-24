@@ -115,7 +115,7 @@ Four sites fail closed with zero models: G4F, AskAI, T3 and Infinall. Arena has 
 
 ## Mode B: MCP companion (advice, or host-executed tool loop)
 
-This mode is separate from Mode A. OpenCode's primary model performs coding and owns its local file, search, edit and shell tools. MaxRouter's local MCP server exposes only `maxrouter_sites`, `maxrouter_models`, `maxrouter_chat`, `maxrouter_close_conversation`, `maxrouter_model_test`, `maxrouter_accounts` and `maxrouter_status` (plus their `multiverse_*` compatibility aliases); it does not expose site models as OpenCode providers and does not itself read/write project files or run shell commands.
+This mode is separate from Mode A. OpenCode's primary model performs coding and owns its local file, search, edit and shell tools. MaxRouter's local MCP server exposes only `maxrouter_sites`, `maxrouter_models`, `maxrouter_chat`, `maxrouter_close_conversation`, `maxrouter_model_test`, `maxrouter_accounts` and `maxrouter_status`; it does not expose site models as OpenCode providers and does not itself read/write project files or run shell commands.
 
 ### 1. Build or install the package locally
 
@@ -173,7 +173,7 @@ The cookie file is selected in the local helper, validated, and imported into th
 
 ### 4. Use the MCP tools
 
-In OpenCode, keep the primary provider tool-capable and enable only the local tools you intend (for example, file read/edit and a permission-controlled shell). Confirm that the MCP server appears with the seven `maxrouter_*` tools (plus their `multiverse_*` aliases).
+In OpenCode, keep the primary provider tool-capable and enable only the local tools you intend (for example, file read/edit and a permission-controlled shell). Confirm that the MCP server appears with the seven `maxrouter_*` tools.
 
 A coding prompt should be handled by the primary model through OpenCode's own tools. It may call `maxrouter_chat` when website text advice is useful; without a `tools` argument that is all it gets. When the trusted primary explicitly passes its tool schemas (`tools` + `toolChoice`), `maxrouter_chat` becomes a host-executed agent loop instead: the site model may return one `toolCall`, the primary executes it under OpenCode's own permissions (read/search/edit/shell), and sends the correlated tool result back as the next message. Supplying the schemas is the host's explicit per-call decision to enable that loop for an untested identity — unlike Mode A/DSH, where tool offers follow L4 proof or a configured owner opt-in. The MCP server itself still executes no local tool, is not the primary model, and refuses a returned call naming a tool the call did not offer (`BROWSER_TOOL_CALL_NOT_ALLOWED`) or with malformed arguments (`BROWSER_TOOL_CALL_INVALID`). A response from `maxrouter_chat` is untrusted website text; it cannot itself authorize a shell command, file edit, permission change or cookie import. Verify that OpenCode actually displays its local tool calls—do not treat a text answer claiming to have read files as evidence.
 

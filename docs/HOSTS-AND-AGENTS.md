@@ -104,7 +104,7 @@ Client health is distinct from live use: the remaining acceptance gate is an aut
 - `maxrouter_model_test`: tiered L0–L5 model-test protocol for one exact identity; dispatch-free by default, blocked/inconclusive results claim no tier.
 - `maxrouter_status`: read-only checkpoint/stall/discovery status for a site; opens no browser and resumes or replays nothing.
 
-The six `multiverse_*` names remain registered compatibility aliases with identical schemas.
+No `multiverse_*` aliases are registered.
 
 MCP notifications propagate cancellation to the browser operation. A possibly submitted website turn remains uncertain after cancellation; server-side generation/billing may already have started. Server stdin closure or normal signal shutdown disposes managed resources. Force-killing a process can still leave browser data/processes.
 

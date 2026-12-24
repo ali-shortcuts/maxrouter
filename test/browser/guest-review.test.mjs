@@ -5,12 +5,12 @@ import { selectorMap, siteById } from "../../src/browser/sites.mjs"
 import { reviewGuestDOM, GUEST_CONTROLS, inspectOneGuestTurn } from "../../scripts/review-guest-dom.mjs"
 
 test("guest DOM research requires explicit opt-in and cannot run on unreviewed sites", async () => {
-  const previous = process.env.MULTIVERSE_GUEST_DOM_REVIEW
-  delete process.env.MULTIVERSE_GUEST_DOM_REVIEW
+  const previous = process.env.MAXROUTER_GUEST_DOM_REVIEW
+  delete process.env.MAXROUTER_GUEST_DOM_REVIEW
   try { await expect(reviewGuestDOM()).rejects.toThrow("GUEST_DOM_REVIEW_OPT_IN_REQUIRED") }
   finally {
-    if (previous === undefined) delete process.env.MULTIVERSE_GUEST_DOM_REVIEW
-    else process.env.MULTIVERSE_GUEST_DOM_REVIEW = previous
+    if (previous === undefined) delete process.env.MAXROUTER_GUEST_DOM_REVIEW
+    else process.env.MAXROUTER_GUEST_DOM_REVIEW = previous
   }
   expect(Object.keys(GUEST_CONTROLS).sort()).toEqual(["duckai", "gemma"])
   await expect(inspectOneGuestTurn({}, "infinall")).rejects.toThrow("GUEST_SITE_NOT_REVIEWED")
@@ -27,12 +27,12 @@ test("guest DOM probe has exactly one conservative dispatch attempt and no accou
 })
 
 test("full Gemma bridge research requires separate opt-in; text identity is an explicit mapping mode", async () => {
-  const previous = process.env.MULTIVERSE_GEMMA_BRIDGE_REVIEW
-  delete process.env.MULTIVERSE_GEMMA_BRIDGE_REVIEW
+  const previous = process.env.MAXROUTER_GEMMA_BRIDGE_REVIEW
+  delete process.env.MAXROUTER_GEMMA_BRIDGE_REVIEW
   try { await expect(reviewGemmaBridge()).rejects.toThrow("GEMMA_BRIDGE_OPT_IN_REQUIRED") }
   finally {
-    if (previous === undefined) delete process.env.MULTIVERSE_GEMMA_BRIDGE_REVIEW
-    else process.env.MULTIVERSE_GEMMA_BRIDGE_REVIEW = previous
+    if (previous === undefined) delete process.env.MAXROUTER_GEMMA_BRIDGE_REVIEW
+    else process.env.MAXROUTER_GEMMA_BRIDGE_REVIEW = previous
   }
   expect(() => selectorMap(siteById("gemma"), { modelTrigger: "#picker", modelOptions: '[role="menuitem"]', modelIdAttribute: "text" })).not.toThrow()
   expect(() => selectorMap(siteById("gemma"), { modelTrigger: "#picker", modelOptions: '[role="menuitem"]', modelIdAttribute: "onclick" })).toThrow("INVALID_MODEL_ATTRIBUTE")
@@ -50,12 +50,12 @@ test("Gemma preparation mode has no guest dispatch path", async () => {
 
 test("Duck.ai no-dispatch review has independent opt-in and the live assistant map", async () => {
   const { reviewDuckAIUI, DUCKAI_UI } = await import("../../scripts/review-duckai-ui.mjs")
-  const previous = process.env.MULTIVERSE_DUCKAI_UI_REVIEW
-  delete process.env.MULTIVERSE_DUCKAI_UI_REVIEW
+  const previous = process.env.MAXROUTER_DUCKAI_UI_REVIEW
+  delete process.env.MAXROUTER_DUCKAI_UI_REVIEW
   try { await expect(reviewDuckAIUI()).rejects.toThrow("DUCKAI_UI_OPT_IN_REQUIRED") }
   finally {
-    if (previous === undefined) delete process.env.MULTIVERSE_DUCKAI_UI_REVIEW
-    else process.env.MULTIVERSE_DUCKAI_UI_REVIEW = previous
+    if (previous === undefined) delete process.env.MAXROUTER_DUCKAI_UI_REVIEW
+    else process.env.MAXROUTER_DUCKAI_UI_REVIEW = previous
   }
   expect(DUCKAI_UI.modelIdAttribute).toBe("data-testid")
   expect(DUCKAI_UI.assistant).toBe('h3[data-response-heading="active"] ~ div div.space-y-4.whitespace-normal')
@@ -67,12 +67,12 @@ test("Duck.ai no-dispatch review has independent opt-in and the live assistant m
 
 test("new live flow cannot run accidentally or replay the old guest prompt", async () => {
   const { reviewLiveFlow, runLiveFlow, LIVE_FLOW_SITES, LIVE_FLOW_PROMPT } = await import("../../scripts/review-live-flow.mjs")
-  const previous = process.env.MULTIVERSE_NEW_LIVE_FLOW
-  delete process.env.MULTIVERSE_NEW_LIVE_FLOW
+  const previous = process.env.MAXROUTER_NEW_LIVE_FLOW
+  delete process.env.MAXROUTER_NEW_LIVE_FLOW
   try { await expect(reviewLiveFlow()).rejects.toThrow("LIVE_FLOW_OPT_IN_REQUIRED") }
   finally {
-    if (previous === undefined) delete process.env.MULTIVERSE_NEW_LIVE_FLOW
-    else process.env.MULTIVERSE_NEW_LIVE_FLOW = previous
+    if (previous === undefined) delete process.env.MAXROUTER_NEW_LIVE_FLOW
+    else process.env.MAXROUTER_NEW_LIVE_FLOW = previous
   }
   expect(LIVE_FLOW_SITES).toEqual(["gemma", "g4f", "duckai"])
   expect(LIVE_FLOW_PROMPT).not.toBe("Reply with the single word OK.")
@@ -85,12 +85,12 @@ test("new live flow cannot run accidentally or replay the old guest prompt", asy
 
 test("public access-gate review cannot launch accidentally, sign in or submit an unreviewed site", async () => {
   const { reviewAccessGates, inspectAccessGate, ACCESS_GATE_SITES } = await import("../../scripts/review-access-gates.mjs")
-  const previous = process.env.MULTIVERSE_ACCESS_GATE_REVIEW
-  delete process.env.MULTIVERSE_ACCESS_GATE_REVIEW
+  const previous = process.env.MAXROUTER_ACCESS_GATE_REVIEW
+  delete process.env.MAXROUTER_ACCESS_GATE_REVIEW
   try { await expect(reviewAccessGates()).rejects.toThrow("ACCESS_GATE_OPT_IN_REQUIRED") }
   finally {
-    if (previous === undefined) delete process.env.MULTIVERSE_ACCESS_GATE_REVIEW
-    else process.env.MULTIVERSE_ACCESS_GATE_REVIEW = previous
+    if (previous === undefined) delete process.env.MAXROUTER_ACCESS_GATE_REVIEW
+    else process.env.MAXROUTER_ACCESS_GATE_REVIEW = previous
   }
   expect(ACCESS_GATE_SITES).toEqual(["askai", "arena", "infinall"])
   await expect(inspectAccessGate({}, "t3-chat")).rejects.toThrow("ACCESS_SITE_NOT_REVIEWED")
@@ -115,12 +115,12 @@ test("Gemma guest-validated production map is the same one exercised by research
 
 test("focused Duck diagnostic has its own opt-in, one explicit choice and no transport or credential access", async () => {
   const { reviewDuckDiagnostic, inspectDuckDiagnostic, DUCK_DIAGNOSTIC_CHOICE } = await import("../../scripts/review-duckai-diagnostic.mjs")
-  const previous = process.env.MULTIVERSE_DUCK_DIAGNOSTIC
-  delete process.env.MULTIVERSE_DUCK_DIAGNOSTIC
+  const previous = process.env.MAXROUTER_DUCK_DIAGNOSTIC
+  delete process.env.MAXROUTER_DUCK_DIAGNOSTIC
   try { await expect(reviewDuckDiagnostic()).rejects.toThrow("DUCK_DIAGNOSTIC_OPT_IN_REQUIRED") }
   finally {
-    if (previous === undefined) delete process.env.MULTIVERSE_DUCK_DIAGNOSTIC
-    else process.env.MULTIVERSE_DUCK_DIAGNOSTIC = previous
+    if (previous === undefined) delete process.env.MAXROUTER_DUCK_DIAGNOSTIC
+    else process.env.MAXROUTER_DUCK_DIAGNOSTIC = previous
   }
   expect(DUCK_DIAGNOSTIC_CHOICE).toBe("model-picker-row-mistral-small-2603")
   await expect(inspectDuckDiagnostic({ url: () => "https://evil.test/" })).rejects.toThrow("BROWSER_LOGIN_REQUIRED")
@@ -145,7 +145,7 @@ test("a stalled browser diagnostic observation has a bounded deadline", async ()
 
 test("independent Gemma second-model research requires explicit first-attempt CI opt-in and cannot rerun old scenarios", async () => {
   const { reviewGemmaSecondModel, SECOND_MODEL_PROMPT } = await import("../../scripts/review-gemma-second-model.mjs")
-  const keys = ["CI", "MULTIVERSE_GEMMA_SECOND_MODEL_REVIEW", "GITHUB_RUN_ATTEMPT"]
+  const keys = ["CI", "MAXROUTER_GEMMA_SECOND_MODEL_REVIEW", "GITHUB_RUN_ATTEMPT"]
   const previous = keys.map((key) => process.env[key])
   try {
     for (const [ci, enabled, attempt] of [["true", "no", "1"], ["false", "yes", "1"], ["true", "yes", "2"], ["true", "yes", undefined]]) {

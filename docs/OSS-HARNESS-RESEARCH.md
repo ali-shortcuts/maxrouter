@@ -74,8 +74,8 @@ in the package), driven through the real `sendChat`/`assertReady` by
 ```sh
 bun test test/browser/simulator.test.mjs
 node scripts/simulator-report.mjs --seed 42
-MULTIVERSE_TEST_CHROMIUM=<chrome> node --test test/browser/simulator.node.mjs
-# Root VMs only, additionally: MULTIVERSE_TEST_NO_SANDBOX=1
+MAXROUTER_TEST_CHROMIUM=<chrome> node --test test/browser/simulator.node.mjs
+# Root VMs only, additionally: MAXROUTER_TEST_NO_SANDBOX=1
 ```
 
 ## Sources

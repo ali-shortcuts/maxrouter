@@ -53,6 +53,10 @@ describe("package: the declared surface exists", () => {
   const internalDocs = [
     "docs/ACCEPTANCE-MATRIX.md", "docs/ARENA-PUBLIC-CATALOGUE.md",
     "docs/COMPLETION-PLAN.md", "docs/HANDOFF-2026-12-22-OWNER-CHANGES.md",
+    "docs/HANDOFF-2026-12-24-DISCOVERY-LANE.md",
+    "docs/HANDOFF-2026-12-24-FIXER-LANE.md",
+    "docs/HANDOFF-2026-12-24-LEGACY-MONITOR-LANE.md",
+    "docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md",
     "docs/HARDENING-PATTERNS.md",
     "docs/OSS-HARNESS-RESEARCH.md", "docs/PUBLIC-UI-REVIEW.md",
     "docs/READINESS.md", "docs/SEVEN-SITE-COMPLETION-AUDIT.md",

@@ -1535,7 +1535,7 @@ test("wave2 chunking: malformed inputs and manifests fail coded, never echo", ()
   throwsCoded(() => planToolResultDelivery(42), /^BROWSER_TOOL_RESULT_CHUNK_INVALID/)
   // Missing-parts reports must be in-range and strictly increasing.
   const missing = (parts) =>
-    `[[MULTIVERSE_TOOL_RESULT_MISSING]] delivery=${manifest.deliveryId} parts=${parts}`
+    `[[MAXROUTER_TOOL_RESULT_MISSING]] delivery=${manifest.deliveryId} parts=${parts}`
   expect(parseToolResultChunkAck(missing("1,3"), manifest).kind).toBe("missing")
   for (const bad of ["0", "3,1", "1,1", "99", "1,,2", "a"])
     throwsCoded(() => parseToolResultChunkAck(missing(bad), manifest),

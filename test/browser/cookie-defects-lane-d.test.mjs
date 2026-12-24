@@ -188,9 +188,9 @@ describe("monitor dropped-rule buckets", () => {
 
 test("inline paste records import-OK and confirm-failure particles, precise code", async () => {
   const runtime = new BrowserRuntime("gemma")
-  const previous = process.env.MULTIVERSE_BROWSER_DIR
+  const previous = process.env.MAXROUTER_BROWSER_DIR
   const root = await realpath(await mkdtemp(join(tmpdir(), "mr-lane-d-")))
-  process.env.MULTIVERSE_BROWSER_DIR = root
+  process.env.MAXROUTER_BROWSER_DIR = root
   const events = []
   runtime.recordBug = async (record) => { events.push(record); return null }
   runtime.context = async (profile) => {
@@ -225,8 +225,8 @@ test("inline paste records import-OK and confirm-failure particles, precise code
     expect(JSON.stringify(events)).not.toContain("fixture-google")
   } finally {
     await runtime.dispose()
-    if (previous === undefined) delete process.env.MULTIVERSE_BROWSER_DIR
-    else process.env.MULTIVERSE_BROWSER_DIR = previous
+    if (previous === undefined) delete process.env.MAXROUTER_BROWSER_DIR
+    else process.env.MAXROUTER_BROWSER_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
 })

@@ -1706,7 +1706,7 @@ export function arenaModelInventory(snapshots, options = {}) {
   }
 
   const inventory = {
-    format: "multiverse-arena-model-inventory-v1",
+    format: "maxrouter-arena-model-inventory-v1",
     site: "arena",
     generatedAt: new Date().toISOString(),
     source: "visible-ui-menu-labels",
@@ -1840,7 +1840,7 @@ export async function captureArenaMenuSnapshot(page, { mentions = [] } = {}) {
     Array.isArray(menu?.filters) ? menu.filters : [])
     .find((filter) => filter?.selected === true)?.label ?? null
   return {
-    format: "multiverse-arena-menu-snapshot-v1",
+    format: "maxrouter-arena-menu-snapshot-v1",
     site: "arena",
     view,
     routeTemplate,

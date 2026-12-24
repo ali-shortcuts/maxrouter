@@ -496,7 +496,7 @@ test("dispose closes the one window exactly once and rejects queued work", async
   const wm = manager(host, { maxTabs: 1 })
   const lease = await wm.acquire(arena())
   const queued = wm.acquire({ siteId: "duckai", accountSlot: "guest" })
-  await tick()
+  await tick(); await tick(); await tick()
   await wm.dispose()
   await expect(queued).rejects.toThrow(/BROWSER_WINDOW_CLOSED/)
   expect(host.liveWindows()).toBe(0)
@@ -611,3 +611,53 @@ test("playwright adapter: one persistent context, CDP window state, title labels
   await lease.release()
   await wm.dispose()
 })
+
+// --- Hunter High 7/8 regressions -------------------------------------------
+
+test("catalogue reuse records the cookie-jar owner for the relabeled site", async () => {
+  const host = fakeHost()
+  const wm = manager(host)
+  const cat1 = await wm.acquireCatalogue({ siteId: "duckai", accountSlot: "guest" })
+  await cat1.release()
+  const cat2 = await wm.acquireCatalogue(arena()) // reuse, relabel arena/work
+  expect(cat2.tab).toBe(cat1.tab)
+  await cat2.release()
+  await expect(wm.acquire({ siteId: "arena", accountSlot: "personal" }))
+    .rejects.toThrow(/BROWSER_WINDOW_ACCOUNT_JAR_CONFLICT/)
+})
+
+test("account switch closes the catalogue tab bound to the old account", async () => {
+  const host = fakeHost()
+  const wm = manager(host)
+  const chat = await wm.acquire(arena({ conversationKey: "conv-a" }))
+  const cat = await wm.acquireCatalogue(arena())
+  await chat.release(); await cat.release()
+  await wm.switchAccount("arena", "personal", { checkpoint: async () => "cp-1" })
+  expect(cat.tab.closed).toBe(true)
+  const cat2 = await wm.acquireCatalogue({ siteId: "arena", accountSlot: "personal" })
+  expect(cat2.tab).not.toBe(cat.tab)
+  await cat2.release()
+})
+
+test("dispose during in-flight launch closes the late window and rejects the waiter", async () => {
+  let resolveLaunch
+  const win = {
+    tabs: [], closed: false,
+    async newTab() { throw new Error("must not open a tab after dispose") },
+    onClose() {}, onUnmanagedTab() {},
+    async setState() {}, async focus() {},
+    async close() { win.closed = true }
+  }
+  const host = { launch: () => new Promise((r) => { resolveLaunch = () => r(win) }) }
+  const wm = manager(host)
+  const pending = wm.acquire(arena())
+  let rejection = null
+  pending.catch((error) => { rejection = error })
+  for (let i = 0; i < 100 && !resolveLaunch; i++) await tick()
+  await wm.dispose()
+  resolveLaunch()
+  for (let i = 0; i < 100 && (!rejection || !win.closed); i++) await tick()
+  expect(rejection?.message).toMatch(/BROWSER_WINDOW_CLOSED/)
+  expect(win.closed).toBe(true)
+  expect(wm.snapshot().windowCount).toBe(0)
+}, 30_000)

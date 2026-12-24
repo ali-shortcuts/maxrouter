@@ -1,7 +1,7 @@
 // Real Chromium fixture for the one-browser gate: persistent
 // profile isolation across an account switch and crash recovery.
 // Local fixture only — no website, no login, no live claim. Set
-// MULTIVERSE_TEST_CHROMIUM or install with
+// MAXROUTER_TEST_CHROMIUM or install with
 // npx playwright-core install chromium.
 import { test, before, after } from "node:test"
 import assert from "node:assert/strict"
@@ -19,7 +19,7 @@ function makeRuntime(site) {
   const runtime = new BrowserRuntime(site)
   runtime.contextLauncher = (path) => chromium.launchPersistentContext(path, {
     headless: true,
-    executablePath: process.env.MULTIVERSE_TEST_CHROMIUM
+    executablePath: process.env.MAXROUTER_TEST_CHROMIUM
       || chromium.executablePath(),
     args: ["--disable-dev-shm-usage"]
   })

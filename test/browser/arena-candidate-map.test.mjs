@@ -72,9 +72,8 @@ test("canonical label strips inconsistent vendor prefixes", () => {
 test("harness gate: candidate Arena may attempt discovery, mappingReady stays false", async () => {
   const root = await mkdtemp(join(tmpdir(), "maxrouter-candidate-"))
   const previous = [process.env.MAXROUTER_CONFIG_DIR,
-    process.env.MULTIVERSE_CONFIG_DIR]
+    process.env.MAXROUTER_CONFIG_DIR]
   process.env.MAXROUTER_CONFIG_DIR = root
-  delete process.env.MULTIVERSE_CONFIG_DIR
   // Candidate-driver mapping honesty is isolated-profile
   // behaviour; existing-browser is the default, so opt in.
   await writeFile(join(root, "browser.json"), JSON.stringify({
@@ -102,9 +101,9 @@ test("harness gate: candidate Arena may attempt discovery, mappingReady stays fa
   } finally {
     await harness.dispose()
     ;[process.env.MAXROUTER_CONFIG_DIR,
-      process.env.MULTIVERSE_CONFIG_DIR] = previous
+      process.env.MAXROUTER_CONFIG_DIR] = previous
     if (previous[0] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
-    if (previous[1] === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
+    if (previous[1] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
     await rm(root, { recursive: true, force: true })
   }
 })

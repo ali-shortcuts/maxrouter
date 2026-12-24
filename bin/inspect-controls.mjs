@@ -131,7 +131,7 @@ export async function runInspection(siteId) {
       if (command.seconds) console.log(`Capture in ${command.seconds} seconds. Switch to the browser, open the menu, and stay there until the delay has passed.`)
       try {
         const report = await captureControls(page, site, command.seconds)
-        console.log(JSON.stringify({ format: "multiverse-controls-v2", site: site.id, snapshot: ++snapshot, structuralPathsOnly: true, ...report }, null, 2))
+        console.log(JSON.stringify({ format: "maxrouter-controls-v2", site: site.id, snapshot: ++snapshot, structuralPathsOnly: true, ...report }, null, 2))
       } catch (error) {
         if (error.message !== "BROWSER_LOGIN_REQUIRED") throw error
         console.log("BROWSER_LOGIN_REQUIRED: return to the original site before inspecting.")

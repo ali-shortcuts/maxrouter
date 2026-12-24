@@ -96,7 +96,7 @@ async function runAgentLoop(runtime, profile, modelId, dir, ask, tokens) {
 
 async function launchFixture(url, html) {
   const browser = await chromium.launch({ headless: true,
-    executablePath: process.env.MULTIVERSE_TEST_CHROMIUM
+    executablePath: process.env.MAXROUTER_TEST_CHROMIUM
       || chromium.executablePath(),
     args: ["--disable-dev-shm-usage"] })
   const context = await browser.newContext(

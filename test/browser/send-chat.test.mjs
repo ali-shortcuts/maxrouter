@@ -76,7 +76,7 @@ function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill
         (busyAfterFill && state.filledAt && !state.sentAt) || (busyUntilMs && state.sentAt && Date.now() - state.sentAt < busyUntilMs)
           ? [{ matches: () => false, getAttribute: () => null, parentElement: null, getRootNode: () => ({}) }] : []) })
       if (selector === SELECTORS.composer) return control({ fill: async (text) => { state.composerValue = fillTransform(text); state.filledAt = Date.now() } })
-      if (selector === SELECTORS.send || selector.startsWith("[data-multiverse-send=")) return control({
+      if (selector === SELECTORS.send || selector.startsWith("[data-maxrouter-send=")) return control({
         isEnabled: async () => !sendEnableDelayMs || (state.filledAt && Date.now() - state.filledAt >= sendEnableDelayMs),
         click: async (options) => {
           if (options?.trial) return

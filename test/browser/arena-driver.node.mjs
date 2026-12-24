@@ -340,3 +340,56 @@ test("adversarial: prefix labels, duplicate rows, quota observe/stop codes", asy
     } finally { await browser.close() }
   }
 })
+
+test("challenge probe failure is unknown and stops, never no-challenge (hunter High 9)",
+  async () => {
+    // The structural snapshot read succeeds; the challenge probe then
+    // throws outside its bounded read. Unknown must read as challenge
+    // present so every dispatch gate stops, not as proven absent.
+    let accesses = 0
+    const page = {
+      isClosed: () => false,
+      url: () => "https://arena.ai/text",
+      get evaluate() {
+        accesses++
+        if (accesses > 1) throw new Error("probe wedged")
+        return async () => ({})
+      }
+    }
+    const driver = createArenaCandidateDriver()
+    const snap = await driver.snapshot(page)
+    assert.equal(snap.challenge, true)
+  })
+
+test("continuation requires a present matching routed label (hunter High 12)",
+  async () => {
+    const { browser, page } = await launch()
+    try {
+      const driver = createArenaCandidateDriver()
+      driver.bindContext({ section: "text",
+        modelLabel: "claude-fixture-1", freshStart: true })
+      await driver.selectExact(page, "claude-fixture-1", "text")
+      assert.equal(await driver.sendTurn(page, {
+        prompt: "Reply with exactly: OK", expectedAnswers: 0,
+        section: "text", timeoutMs: 15_000,
+        expectedModel: { name: "claude-fixture-1" } }), "OK")
+      // Present matching routed attribution: continuation proceeds.
+      assert.equal(await driver.sendTurn(page, {
+        prompt: "second question", expectedAnswers: 1,
+        section: "text", timeoutMs: 15_000,
+        expectedModel: { name: "claude-fixture-1" } }), "Second answer.")
+      assert.equal(await dispatches(page), 2)
+      // Strip the routed attribution labels: model identity is now
+      // unproven, so the continuation must fail closed, zero dispatch.
+      await page.evaluate(() => {
+        for (const msg of document.querySelectorAll(".msg.assistant"))
+          msg.firstElementChild?.remove()
+      })
+      await assert.rejects(driver.sendTurn(page, {
+        prompt: "third question", expectedAnswers: 2,
+        section: "text", timeoutMs: 5000,
+        expectedModel: { name: "claude-fixture-1" } }),
+        /BROWSER_ARENA_IDENTITY_DRIFT/)
+      assert.equal(await dispatches(page), 2)
+    } finally { await browser.close() }
+  })

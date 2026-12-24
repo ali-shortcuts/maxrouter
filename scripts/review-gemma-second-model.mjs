@@ -77,7 +77,7 @@ function checkpoint(report) {
   renameSync(`${path}.tmp`, path)
 }
 export async function reviewGemmaSecondModel() {
-  if (process.env.CI !== "true" || process.env.MULTIVERSE_GEMMA_SECOND_MODEL_REVIEW !== "yes" || process.env.GITHUB_RUN_ATTEMPT !== "1") throw new Error("GEMMA_SECOND_MODEL_OPT_IN_REQUIRED_NO_RERUN")
+  if (process.env.CI !== "true" || process.env.MAXROUTER_GEMMA_SECOND_MODEL_REVIEW !== "yes" || process.env.GITHUB_RUN_ATTEMPT !== "1") throw new Error("GEMMA_SECOND_MODEL_OPT_IN_REQUIRED_NO_RERUN")
   const report = { id: "gemma", liveChatVerified: false, secondModelGuestFlowPassed: false, dispatchAttempts: 0, turnUncertain: false, stage: "launch", automaticRetry: false }
   let browser, context
   checkpoint(report)

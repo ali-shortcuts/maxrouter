@@ -34,9 +34,8 @@ const duckRow = (ch, extra = {}) => [duckId(ch), {
 
 async function withConfigDir(fn) {
   const root = await mkdtemp(join(tmpdir(), "maxrouter-final-hosts-"))
-  const previous = [process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR]
+  const previous = [process.env.MAXROUTER_CONFIG_DIR, process.env.MAXROUTER_CONFIG_DIR]
   process.env.MAXROUTER_CONFIG_DIR = root
-  delete process.env.MULTIVERSE_CONFIG_DIR
   // This lane's subject is isolated-profile behaviour (L4 claims,
   // tool opt-ins, account mode): opt duckai out of the
   // existing-browser default explicitly in config.
@@ -45,8 +44,8 @@ async function withConfigDir(fn) {
   try { return await fn(root) } finally {
     if (previous[0] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
     else process.env.MAXROUTER_CONFIG_DIR = previous[0]
-    if (previous[1] === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
-    else process.env.MULTIVERSE_CONFIG_DIR = previous[1]
+    if (previous[1] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    else process.env.MAXROUTER_CONFIG_DIR = previous[1]
     await rm(root, { recursive: true, force: true })
   }
 }

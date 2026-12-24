@@ -14,8 +14,8 @@ import { publicControlMetadata } from "./review-public-ui.mjs"
 export const GEMMA_CANDIDATE = siteById("gemma").selectors
 
 export async function reviewGemmaBridge() {
-  const preparationOnly = process.env.MULTIVERSE_GEMMA_BRIDGE_REVIEW === "prepare"
-  if (process.env.CI !== "true" || !["yes", "prepare"].includes(process.env.MULTIVERSE_GEMMA_BRIDGE_REVIEW)) throw new Error("GEMMA_BRIDGE_OPT_IN_REQUIRED")
+  const preparationOnly = process.env.MAXROUTER_GEMMA_BRIDGE_REVIEW === "prepare"
+  if (process.env.CI !== "true" || !["yes", "prepare"].includes(process.env.MAXROUTER_GEMMA_BRIDGE_REVIEW)) throw new Error("GEMMA_BRIDGE_OPT_IN_REQUIRED")
   const report = { id: "gemma", timestamp: new Date().toISOString(), liveChatVerified: false, stage: "launch", firstCompleted: false, secondCompleted: false }
   const browser = await chromium.launch({ headless: false, chromiumSandbox: false })
   const context = await browser.newContext({ acceptDownloads: false })

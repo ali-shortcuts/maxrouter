@@ -252,7 +252,7 @@ establish access or generation support.
    Connect website / this inspector as the signed-in mapping route;
    that is not a Google sign-in failure and starts no fallback.
    Every stage above is recorded in the local bug monitor
-   `~/.local/share/maxrouter/browser/diagnostics/maxrouter-bugs.jsonl`
+   `~/.local/share/maxrouter/bug-monitor/maxrouter-bugs.jsonl`
    (structured site/step/section/model-label/timing/error-class/
    page-fingerprint/outcome only; no credentials, cookies, personal
    data or prompt/page content). Send that file complete with the
@@ -537,11 +537,11 @@ Arena capture packet
 ```
 
 Also send, complete and after review: the bug monitor file
-`~/.local/share/maxrouter/browser/diagnostics/maxrouter-bugs.jsonl`
+`~/.local/share/maxrouter/bug-monitor/maxrouter-bugs.jsonl`
 (structured stage/outcome/error-class/timing/page-fingerprint events;
 no credentials, cookies, personal data or prompt/page content; see
 [DIAGNOSTICS.md](DIAGNOSTICS.md)). Also acceptable: the sanitized
-diagnostics file `~/.local/share/maxrouter/browser/diagnostics/arena.jsonl`
+diagnostics file `~/.local/share/maxrouter/bug-monitor/arena.jsonl`
 (structural counts and allowlisted control labels only), and
 screenshots cropped tightly to the
 picker or controls with sidebar, account area, chat text, and URL bar

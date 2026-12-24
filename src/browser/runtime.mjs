@@ -7,7 +7,7 @@ import { assertReady, freshChat, waitForIdle, discoverModels, selectModel, sendC
 import { confirmationPage } from "./confirmation.mjs"
 import { discoverDeepSeekModels, selectDeepSeekMode, freshDeepSeekChat, assertDeepSeekReady, assertDeepSeekAnswerHistory, inspectDeepSeekTurnState, sendDeepSeekChat } from "./deepseek-driver.mjs"
 import { cookieMonitorCounts, createSiteCookieImporter, parseSiteCookies } from "./cookies.mjs"
-import { ConversationPool, messageKeys, validConversationKey, digest, appendAnswerHash } from "./conversations.mjs"
+import { ConversationPool, messageKeys, validConversationKey, digest, appendAnswerHash, invalidConversationError } from "./conversations.mjs"
 import { normalizeToolRequest, toolCallInstructionsFor, classifySiteToolResponse, toolCallRepairPrompt, MAX_TOOL_CALL_REPAIRS, toolResultPrompt, toolResultDelivery, hostAssistantMessage, TOOL_CALL_OPEN, TOOL_CALL_CLOSE } from "./tool-calls.mjs"
 import { createModelIdentity, classifyModelId, legacyModelId, matchesLegacyModelId, modelScopeKey } from "./model-identity.mjs"
 import { accountBudget, assessExactContinuation, planCompaction, compactionError, MAX_SUMMARY_BYTES } from "./compaction.mjs"
@@ -146,11 +146,11 @@ export function timeoutIgnoringSignal(signal) {
 
 // Internal protocol answers (chunk acknowledgement / missing-parts
 // lines) are never a host final answer. Exact-line match only: a
-// model quoting the marker inside prose is ordinary text. Both the
-// primary MAXROUTER spelling and the exact legacy MULTIVERSE spelling
-// are internal, so a landed legacy ack is never served as a final.
+// model quoting the marker inside prose is ordinary text. Only the
+// MAXROUTER spelling is internal; the pre-rename spelling no longer
+// parses (legacy purge).
 const INTERNAL_PROTOCOL_LINE =
-  /^\[\[(?:MAXROUTER|MULTIVERSE)_TOOL_RESULT_(?:ACK|MISSING)\]\] delivery=[0-9a-f]{16}(?: part=\d+\/\d+ bytes=\d+-\d+ check=[0-9a-f]{12}| parts=\d+(?:,\d+)*)$/
+  /^\[\[MAXROUTER_TOOL_RESULT_(?:ACK|MISSING)\]\] delivery=[0-9a-f]{16}(?: part=\d+\/\d+ bytes=\d+-\d+ check=[0-9a-f]{12}| parts=\d+(?:,\d+)*)$/
 export function internalProtocolText(text) {
   return typeof text === "string" && INTERNAL_PROTOCOL_LINE.test(text.trim())
 }
@@ -1142,7 +1142,7 @@ export class BrowserRuntime {
   }
   // Bug monitor (OMNIX-style): every site's stages append one
   // sanitized, structured event under its OWN site id to the
-  // canonical diagnostics/maxrouter-bugs.jsonl, so a 403/429, a
+  // canonical bug-monitor/maxrouter-bugs.jsonl, so a 403/429, a
   // Google path that never reached Google, an empty cookie paste, a
   // missing chat map (with its closed-enum missing controls) or a
   // section-switch refusal can be read exactly, without credentials,
@@ -1388,11 +1388,16 @@ export class BrowserRuntime {
     // poll filled the bounded monitor and evicted real failures.
     // Internal callers whose wrapper records the terminal event
     // pass record:false; provider-face notes (the only record on
-    // that path) record at most once per code per minute.
+    // that path) record at most once per code per six hours: host
+    // model polling is hourly, so a one-minute window still wrote
+    // one identical failure per poll per site (owner monitor:
+    // 22 identical notes per site) and evicted real failures from
+    // the bounded file. A changed code records immediately, and
+    // lastDiscoveryError state still updates on every note.
     if (record) {
       const now = this.catalogueNow()
       const last = this.lastDiscoveryBugNote
-      if (!last || last.code !== code || now - last.at >= 60_000) {
+      if (!last || last.code !== code || now - last.at >= 6 * 3_600_000) {
         this.lastDiscoveryBugNote = { code, at: now }
         void this.recordBug({ step: "model-discovery", outcome: "failed", code,
           dispatchCount: 0 })
@@ -1679,7 +1684,7 @@ export class BrowserRuntime {
     return verifyResume(checkpoint, {
       siteId: this.site.id, profileId: profile, modelId: identity.model,
       messageKeys: keys, tailRole: tail?.role ?? null,
-      tailToolCallId: tail?.tool_call_id ?? null
+      tailToolCallId: tail?.tool_call_id ?? null, now: this.stallNow()
     })
   }
   checkpointRequiresReconciliation(checkpoint, profile, identity, keys, messages) {
@@ -2830,7 +2835,8 @@ export class BrowserRuntime {
     }
     helper = await confirmationPage({
       label: this.site.label, mappingRequired, pasteCookies: true, cookieFirst: mappingRequired, candidateNotice: this.arenaCandidate,
-      importCookies: async (text) => {
+      importCookies: async (text, signal) => {
+        signal?.throwIfAborted()
         if (attempted) throw new Error("COOKIE_IMPORT_RESTART_REQUIRED")
         // Validate the entire bounded own-site export before starting Chrome.
         // Invalid text may be corrected; launch/mutation is a single attempt.
@@ -2851,13 +2857,16 @@ export class BrowserRuntime {
           counts: cookieMonitorCounts(validatedRows),
           windowState: "not-opened", profileState: "preserved", dispatchCount: 0 })
         if (finished || this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
+        // Cancel/timeout before launch: no browser, no cookie mutation.
+        signal?.throwIfAborted()
         attempted = true
         try {
           context = await this.context(profile, { create: true, signIn: true })
-          if (finished || this.disposed) { await cleanup(); throw new Error("BROWSER_RUNTIME_CLOSED") }
+          if (finished || this.disposed || signal?.aborted) { await cleanup(); throw new Error("BROWSER_RUNTIME_CLOSED") }
           context.once?.("close", browserClosed)
           const page = context.pages()[0] || await openManagedTab(context)
-          await createSiteCookieImporter(context, page, this.site)(text)
+          signal?.throwIfAborted()
+          await createSiteCookieImporter(context, page, this.site)(text, { signal })
           await this.recordBug({ step: "cookie-import", authPath: "cookie-paste",
             outcome: "succeeded", code: "COOKIE_IMPORT_OK",
             // Duck.ai/Gemma discovery can succeed as guest: an
@@ -2868,6 +2877,7 @@ export class BrowserRuntime {
             windowState: "open-preserved", profileState: "preserved", dispatchCount: 0 })
           if (finished || this.disposed) { await cleanup(); throw new Error("BROWSER_RUNTIME_CLOSED") }
         } catch (error) {
+          if (signal?.aborted) throw signal.reason
           await this.recordBug({ step: "cookie-paste", authPath: "cookie-paste",
             outcome: "blocked",
             code: error?.browserAccessCode || "COOKIE_IMPORT_RESTART_REQUIRED",
@@ -2878,11 +2888,13 @@ export class BrowserRuntime {
           throw new Error("COOKIE_IMPORT_RESTART_REQUIRED")
         }
       },
-      validate: async () => {
+      validate: async (signal) => {
         const validateStarted = Date.now()
         let confirmFailureRecorded = false, lastConfirmError = null
+        signal?.throwIfAborted()
         if (!context || finished || this.disposed) throw new Error("BROWSER_NOT_READY")
         for (const page of context.pages()) {
+          signal?.throwIfAborted()
           let pageUrl = null
           try { pageUrl = page.url() } catch { continue }
           if (!isSitePage(this.site, pageUrl)) continue
@@ -2935,11 +2947,15 @@ export class BrowserRuntime {
             }
           }
           try {
+            signal?.throwIfAborted()
             const models = this.arenaCandidate ? await this.arenaCandidateDiscover(page, profile) : await this.discoverOnPage(page)
+            // Cancelled during discovery: cache nothing, connect nothing.
+            signal?.throwIfAborted()
             this.cataloguePages.set(profile, page)
             if (!this.arenaCandidate) this.cacheCatalogue(profile, models)
             return models.size
           } catch (error) {
+            if (signal?.aborted) throw signal.reason
             confirmFailureRecorded = true
             lastConfirmError = error
             await this.recordConfirmFailure("cookie-paste", "cookie-paste",
@@ -3201,7 +3217,8 @@ export class BrowserRuntime {
         // Cookie-file import stays refused in this state.
         ...(mappingRequired && mode !== "cookies" ? { mappingObservation: "browser" } : {}),
         ...(navigationNote ? { accessNotice: navigationNote.trim() } : {}),
-        ...(mode === "cookies" ? { importCookies: async (text) => {
+        ...(mode === "cookies" ? { importCookies: async (text, signal) => {
+          signal?.throwIfAborted()
           let rows
           try { rows = parseSiteCookies(text, this.site) }
           catch (error) {
@@ -3217,7 +3234,8 @@ export class BrowserRuntime {
             outcome: "succeeded", code: "COOKIE_VALIDATE_OK",
             counts: cookieMonitorCounts(rows),
             windowState: "open-preserved", profileState: "preserved", dispatchCount: 0 })
-          await cookieImporter(text)
+          signal?.throwIfAborted()
+          await cookieImporter(text, { signal })
           await this.recordBug({ step: "cookie-import", authPath: "cookies",
             outcome: "succeeded", code: "COOKIE_IMPORT_OK",
             ...(this.site.id === "duckai" || this.site.id === "gemma"
@@ -3225,10 +3243,12 @@ export class BrowserRuntime {
             counts: cookieMonitorCounts(rows),
             windowState: "open-preserved", profileState: "preserved", dispatchCount: 0 })
         } } : {}),
-        validate: async () => {
+        validate: async (signal) => {
+          signal?.throwIfAborted()
           const validateStarted = Date.now()
           let confirmFailureRecorded = false, lastConfirmError = null
           for (const candidate of context.pages()) {
+            signal?.throwIfAborted()
             let candidateUrl = null
             try { candidateUrl = candidate.url() } catch { continue }
             if (!isSitePage(this.site, candidateUrl)) continue
@@ -3288,11 +3308,14 @@ export class BrowserRuntime {
               }
             }
             try {
+              signal?.throwIfAborted()
               const models = this.arenaCandidate ? await this.arenaCandidateDiscover(candidate, profile) : await this.discoverOnPage(candidate)
+              signal?.throwIfAborted()
               this.cataloguePages.set(profile, candidate)
               if (!this.arenaCandidate) this.cacheCatalogue(profile, models)
               return models.size
             } catch (error) {
+              if (signal?.aborted) throw signal.reason
               confirmFailureRecorded = true
               lastConfirmError = error
               await this.recordConfirmFailure("connect-confirm", mode,
@@ -4814,7 +4837,10 @@ export class BrowserRuntime {
     // continuations keep every guard, and uncertain submissions are
     // still never replayed.
     identity.freshStart = !request.messages.some((message) => message.role === "assistant")
-    if (identity.key !== null && !validConversationKey(identity.key) || identity.agent && !/^[a-f0-9]{64}$/.test(identity.agent)) throw new Error("BROWSER_INVALID_CONVERSATION")
+    if (identity.key !== null && !validConversationKey(identity.key))
+      throw invalidConversationError("conversation_id")
+    if (identity.agent && !/^[a-f0-9]{64}$/.test(identity.agent))
+      throw invalidConversationError("x-maxrouter-agent-scope")
     // Arena dispatch boundary: routing decision over real mapped /
     // locked / challenge state before any claim, catalogue or tab
     // work. Fail-closed decisions dispatch nothing and carry the
@@ -5943,7 +5969,7 @@ export class BrowserRuntime {
           phase: "preflight", checkpointId: checkpoint?.checkpointId ?? null
         })
         // Bug monitor (bug-monitor.mjs): one structured JSON event
-        // per turn step in diagnostics/maxrouter-bugs.jsonl — site,
+        // per turn step in bug-monitor/maxrouter-bugs.jsonl — site,
         // step, model identity hash, timing, error class, page-state
         // fingerprint/counts, outcome; never prompt/answer content,
         // credentials or personal data. Best-effort: a monitor write

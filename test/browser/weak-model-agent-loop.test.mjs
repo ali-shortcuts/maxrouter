@@ -107,11 +107,11 @@ test("discussed typo markers and quoted examples stay text", () => {
   }
 })
 
-test("exact dual-accept preserved; mixed families never execute", () => {
+test("exact MAXROUTER executes; legacy and mixed families never execute", () => {
   const p = policy()
   expect(classifySiteToolResponse(exact(), p).kind).toBe("tool-call")
   expect(classifySiteToolResponse(env(LEGACY_TOOL_CALL_OPEN, LEGACY_TOOL_CALL_CLOSE), p).kind)
-    .toBe("tool-call")
+    .not.toBe("tool-call")
   for (const mixed of [
     env(TOOL_CALL_OPEN, LEGACY_TOOL_CALL_CLOSE),
     env(LEGACY_TOOL_CALL_OPEN, TOOL_CALL_CLOSE)
@@ -157,7 +157,6 @@ test("parallel attempts execute nothing and classify as multiple-calls", () => {
     exact() + "\n" + exact(),
     exact() + exact(),
     exact() + ";" + exact(),
-    exact() + "\n" + env(LEGACY_TOOL_CALL_OPEN, LEGACY_TOOL_CALL_CLOSE),
     exact() + "\n```\n" + exact() + "\n```",
     exact(JSON.stringify([
       { name: "run_shell", arguments: { command: "ls" } },

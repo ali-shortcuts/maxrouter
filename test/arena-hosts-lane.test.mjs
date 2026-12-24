@@ -146,10 +146,9 @@ test("harness/MCP models propagate verified Arena identity and cap ineligible cl
   // No selectable models while the chat map is missing (other-sites
   // rule): the identity-propagation double runs under a synthetic
   // reviewed map in local config, never by bypassing the gate.
-  const previous = [process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR]
+  const previous = [process.env.MAXROUTER_CONFIG_DIR, process.env.MAXROUTER_CONFIG_DIR]
   const root = await mkdtemp(join(process.cwd(), ".arena-hosts-"))
   process.env.MAXROUTER_CONFIG_DIR = root
-  delete process.env.MULTIVERSE_CONFIG_DIR
   await writeFile(join(root, "browser.json"), JSON.stringify({ sites: { arena: { existingBrowser: false,
     catalogueScope: { mode: "Chat", modality: "Code" },
     selectors: { composer: "textarea", send: "#send", newChat: "#new",
@@ -174,9 +173,9 @@ test("harness/MCP models propagate verified Arena identity and cap ineligible cl
     expect(arena.mappingReady).toBe(true)
   } finally {
     await harness.dispose()
-    ;[process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR] = previous
+    ;[process.env.MAXROUTER_CONFIG_DIR, process.env.MAXROUTER_CONFIG_DIR] = previous
     if (previous[0] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
-    if (previous[1] === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
+    if (previous[1] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
     await rm(root, { recursive: true, force: true })
   }
 })

@@ -544,17 +544,20 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
     const agent = event.agent
     const agentInvalid = agent !== undefined && agent !== null && agent !== ""
       && (typeof agent !== "string" || !agent.trim() || agent.length > 256)
+    // "" is Magpie's no-session shape (`sessionID: session ?? ""`
+    // in its plugin host), identical to absent; any other
+    // present-but-invalid session still fails closed.
     if (event.sessionID !== undefined && event.sessionID !== null
+        && event.sessionID !== ""
         && !validConversationKey(event.sessionID)) {
       event.headers[CONVERSATION_HEADER] = "invalid-conversation-identity!"
       if (agentInvalid) event.headers[AGENT_HEADER] = "invalid-agent-identity"
       return
     }
-    if (!validConversationKey(event.sessionID)) {
-      if (agentInvalid) event.headers[AGENT_HEADER] = "invalid-agent-identity"
-      return
-    }
-    event.headers[CONVERSATION_HEADER] = event.sessionID
+    // Absent/empty session: no conversation header, but the agent
+    // scope still rides the request (never merge agents unscoped).
+    if (validConversationKey(event.sessionID))
+      event.headers[CONVERSATION_HEADER] = event.sessionID
     if (agentInvalid) event.headers[AGENT_HEADER] = "invalid-agent-identity"
     else if (typeof agent === "string" && agent.trim())
       event.headers[AGENT_HEADER] = digest(agent.trim())

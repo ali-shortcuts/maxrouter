@@ -222,14 +222,16 @@ test("provider gemma chat refusal before runtime is recorded once", async () => 
       const loader = await hooks.auth.loader(async () => null)
       const response = await chatFetch(loader, MODEL_ID)
       expect(response.status).toBe(502)
+      // Gemma is guest-mapped: no credential is not-connected,
+      // never a login demand.
       expect((await response.json()).error.code)
-        .toBe("BROWSER_LOGIN_REQUIRED")
+        .toBe("EXISTING_BROWSER_NOT_CONNECTED")
       await hooks.dispose()
       const { events } = await readBugEvents({ root, site: "gemma" })
       const chat = events.filter((event) => event.operation === "chat")
       expect(chat).toHaveLength(1)
       expect(chat[0].outcome).toBe("blocked")
-      expect(chat[0].error.code).toBe("BROWSER_LOGIN_REQUIRED")
+      expect(chat[0].error.code).toBe("EXISTING_BROWSER_NOT_CONNECTED")
       expect(chat[0].retry.dispatched).toBe(false)
       expect(chat[0].model.id).toBe(MODEL_ID)
       expect(JSON.stringify(events)).not.toContain("SECRET-PROMPT")

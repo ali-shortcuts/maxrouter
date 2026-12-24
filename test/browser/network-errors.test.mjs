@@ -177,15 +177,15 @@ test("explicit msedge/chrome channel checks name presence and the exact fix", ()
 })
 
 async function doctorWithSites(sites, options) {
-  const previous = process.env.MULTIVERSE_CONFIG_DIR
+  const previous = process.env.MAXROUTER_CONFIG_DIR
   const root = await mkdtemp(join(tmpdir(), "maxrouter-lane-a-"))
-  process.env.MULTIVERSE_CONFIG_DIR = root
+  process.env.MAXROUTER_CONFIG_DIR = root
   try {
     await writeFile(join(root, "browser.json"), JSON.stringify({ sites }))
     return await runDoctor(options)
   } finally {
-    if (previous === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
-    else process.env.MULTIVERSE_CONFIG_DIR = previous
+    if (previous === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    else process.env.MAXROUTER_CONFIG_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
 }

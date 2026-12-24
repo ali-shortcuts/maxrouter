@@ -11,15 +11,15 @@ import {
   redactAriaSnapshot, buildSimulatorReport
 } from "../simulator/simulator.mjs"
 
-process.env.MULTIVERSE_BROWSER_DIR ||= "/tmp/oma-simulator-diagnostics"
+process.env.MAXROUTER_BROWSER_DIR ||= "/tmp/oma-simulator-diagnostics"
 const site = siteById("duckai")
 const byId = Object.fromEntries(SIMULATOR_SCENARIOS.map((s) => [s.id, s]))
 let browser
 before(async () => {
   browser = await chromium.launch({
     headless: true,
-    ...(process.env.MULTIVERSE_TEST_CHROMIUM
-      ? { executablePath: process.env.MULTIVERSE_TEST_CHROMIUM } : {}),
+    ...(process.env.MAXROUTER_TEST_CHROMIUM
+      ? { executablePath: process.env.MAXROUTER_TEST_CHROMIUM } : {}),
     // Root VMs only: MULTIVERSE_TEST_NO_SANDBOX=1. Production never does this.
     args: ["--disable-dev-shm-usage",
       ...(process.env.MULTIVERSE_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])]

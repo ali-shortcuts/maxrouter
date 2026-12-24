@@ -37,6 +37,10 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
   const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char])
   const safeLabel = escapeHtml(label)
   const recovery = (res, status, message, settleError = null, finished = false) => {
+    // A late result after cancel/timeout settles nothing and writes
+    // nothing: the setup is already finished and its connections
+    // are closed.
+    if (settled) return
     // Only fixed application messages are supplied; never reflect raw errors.
     const text = escapeHtml(message)
     res.writeHead(status, { "Content-Type": "text/html; charset=utf-8" })
@@ -51,12 +55,18 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
     else res.end(body)
   }
   let settle, fail, settled = false, checking = null, imported = false, timer, origin
+  // Cancel/timeout aborts in-flight import/validation handlers.
+  // Handlers receive this signal and must check it before every
+  // mutation; settled checks below also gate starting the import,
+  // auto-validation, and any late settlement in this module.
+  const aborter = new AbortController()
   const completion = new Promise((resolve, reject) => { settle = resolve; fail = reject })
   completion.catch(() => {})
   const close = () => { clearTimeout(timer); server.close(); server.closeAllConnections() }
   const finish = (error) => {
     if (settled) return
     settled = true
+    if (error) aborter.abort(error)
     close()
     if (error) fail(error)
     else settle()
@@ -128,8 +138,10 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
     // needed. The manual Confirm button remains only as a retry
     // after finishing a consent/language screen the site shows.
     const runConfirm = async (res) => {
+        if (settled) return
         if (importCookies && !imported) { recovery(res, 409, "Import your site cookies first, or cancel this setup before choosing the browser/guest connection method."); return }
-        const result = await validate()
+        const result = await validate(aborter.signal)
+        if (settled) return
         // Candidate-driver access stop (403/429 recorded at
         // navigation): settle promptly with the precise code even
         // though no chat map is missing; nothing was dispatched and
@@ -232,6 +244,10 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
               recovery(res, 408, "The cookie upload did not finish in time, so nothing was imported. Return to the connection page and apply the paste or file again; confirming or cancelling also still work.")
               return
             }
+            if (settled) {
+              for (const chunk of chunks) chunk.fill(0)
+              return
+            }
             if (next.done) break
             bytes += next.value.length
             if (bytes > limit) {
@@ -245,19 +261,23 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
         } finally { clearTimeout(bodyTimer) }
         const buffer = Buffer.concat(chunks)
         try {
+          // Cancel/timeout during the upload: the import handler is
+          // never called, so no session mutation can start late.
+          if (settled) return
           if (pasteCookies) {
             const form = new URLSearchParams(buffer.toString("utf8"))
             const values = form.getAll("cookies")
             if ([...form.keys()].length !== 1 || values.length !== 1 || Buffer.byteLength(values[0]) > MAX_COOKIE_BYTES) throw new Error("COOKIE_IMPORT_INVALID")
-            await importCookies(values[0])
+            await importCookies(values[0], aborter.signal)
           } else {
             const form = await new Request(`${origin}${route}`, { method: "POST", headers: { "content-type": req.headers["content-type"] }, body: buffer }).formData()
             const files = form.getAll("cookies")
             if ([...form.keys()].length !== 1 || files.length !== 1 || typeof files[0]?.text !== "function" || files[0].size > MAX_COOKIE_BYTES) throw new Error("COOKIE_IMPORT_INVALID")
-            await importCookies(await files[0].text())
+            await importCookies(await files[0].text(), aborter.signal)
           }
-          imported = true
+          if (!settled) imported = true
         } finally { buffer.fill(0); for (const chunk of chunks) chunk.fill(0) }
+        if (settled) return
         checking = "confirm"
         // Auto-validate now: detect the signed-in surface and
         // discover/list models without a Confirm click. A precise
@@ -268,6 +288,9 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
         await runConfirm(res)
       }
     } catch (error) {
+      // Late handler failure after cancel/timeout: already settled,
+      // nothing to report and nothing further may start.
+      if (settled) return
       // Never echo a parser, browser error, filename, cookie or imported value.
       const access = error?.message === "COOKIE_IMPORT_RESTART_REQUIRED" ? navigationFailureMessage(error.browserAccessCode) : null
       // Row-level cookie detail only: row index + rule name, never a

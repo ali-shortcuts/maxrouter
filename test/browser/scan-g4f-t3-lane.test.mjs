@@ -287,7 +287,7 @@ describe("monitor ground truth for g4f/t3 stops", () => {
       error: new Error("EXISTING_BROWSER_SITE_UNSUPPORTED"),
       counts: { dispatchCount: 0 }, retry: { dispatched: false } })
     expect(event.detail).toMatchObject({ cause: "mapping-missing",
-      nextAction: "update-site-mapping" })
+      nextAction: "use-isolated-browser-mode-or-wait-for-map" })
     expect(event.retry).toMatchObject({ dispatched: false,
       automaticRetry: false })
   })
@@ -391,14 +391,14 @@ describe("cycle 2: gate coherence, locator identity, readiness honesty", () => {
         .not.toContain("Fix the invalid")
     }
   })
-  test("doctor failure text for existing-unsupported is exact", async () => {
+  test("doctor warning text for existing-unsupported is exact", async () => {
     const { mkdtemp, writeFile, rm } = await import("node:fs/promises")
     const { tmpdir } = await import("node:os")
     const { join } = await import("node:path")
     const { runDoctor } = await import("../../src/doctor.mjs")
-    const old = process.env.MULTIVERSE_CONFIG_DIR
+    const old = process.env.MAXROUTER_CONFIG_DIR
     const dir = await mkdtemp(join(tmpdir(), "scan-g4f-t3-doctor-"))
-    process.env.MULTIVERSE_CONFIG_DIR = dir
+    process.env.MAXROUTER_CONFIG_DIR = dir
     try {
       await writeFile(join(dir, "browser.json"), JSON.stringify({
         sites: { g4f: { existingBrowser: true },
@@ -406,7 +406,10 @@ describe("cycle 2: gate coherence, locator identity, readiness honesty", () => {
       const report = await runDoctor()
       for (const site of ["g4f", "t3-chat"]) {
         const check = report.checks.find((entry) => entry.id === site)
-        expect(check.ok, site).toBe(false)
+        // By-design fail-closed is a warning, not a broken install:
+        // doctor must be able to go green on a correct setup.
+        expect(check.ok, site).toBe(true)
+        expect(check.warning, site).toBe(true)
         expect(check.detail, site)
           .toContain("EXISTING_BROWSER_SITE_UNSUPPORTED")
         expect(check.detail, site).toContain("existingBrowser")
@@ -418,8 +421,8 @@ describe("cycle 2: gate coherence, locator identity, readiness honesty", () => {
         expect(row.readiness.map.state, site).toBe("missing")
       }
     } finally {
-      if (old === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
-      else process.env.MULTIVERSE_CONFIG_DIR = old
+      if (old === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+      else process.env.MAXROUTER_CONFIG_DIR = old
       await rm(dir, { recursive: true, force: true })
     }
   })

@@ -8,6 +8,15 @@ node bin/maxrouter.mjs bugs bundle
 maxrouter bugs bundle
 ```
 
+No Node and no clone folder (Magpie-only install)? Ask the host or
+agent to call the `maxrouter_bug_bundle` MCP tool instead: it writes
+the same file into the one bug-monitor folder
+(`~/.local/share/maxrouter/bug-monitor/`, Windows
+`%USERPROFILE%\.local\share\maxrouter\bug-monitor\`; old
+`browser/diagnostics/` and legacy diagnostics folders migrate there
+first and are deleted) and returns the exact path to send. Doctor's
+`profile-root` check also names the active root and that folder.
+
 This writes `maxrouter-bug-bundle.json` next to the bug-monitor
 files (see [DIAGNOSTICS.md](DIAGNOSTICS.md)) and prints the exact
 path plus the next step in plain English: **send only this
@@ -27,8 +36,8 @@ through the link.
 
 ## Canonical monitor file names
 
-One timeline, one folder (`diagnostics/` under the MaxRouter
-browser directory; `MAXROUTER_BROWSER_DIR` moves it):
+One timeline, one folder for all sites
+(`~/.local/share/maxrouter/bug-monitor/`):
 
 | File | Contents |
 | --- | --- |

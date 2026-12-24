@@ -8,6 +8,7 @@ param(
   [string]$Browser = "chrome"
 )
 $ErrorActionPreference = "Stop"
+$Browser = $Browser.ToLowerInvariant()
 $PackageRoot = Split-Path -Parent $PSScriptRoot
 $ExtensionFolder = Join-Path $PackageRoot "extension"
 $ExtensionsPage = if ($Browser -eq "edge") { "edge://extensions" } else { "chrome://extensions" }
@@ -62,7 +63,8 @@ node (Join-Path $PackageRoot "scripts\setup-existing-browser.mjs") --browser $Br
 if ($LASTEXITCODE -ne 0) { Write-Host "Setup did not finish. Read the message above and run this script again."; exit 1 }
 
 # 3. Registry confirmation (Windows, once).
-$RegFile = Join-Path $env:USERPROFILE ".config\maxrouter\maxrouter-existing-browser.reg"
+$ConfigDir = if ($env:MAXROUTER_CONFIG_DIR) { $env:MAXROUTER_CONFIG_DIR } else { Join-Path $env:USERPROFILE ".config\maxrouter" }
+$RegFile = Join-Path $ConfigDir "maxrouter-existing-browser.reg"
 Step "STEP 3 of 4 - Confirm the registry file"
 if (Test-Path $RegFile) {
   Write-Host "A confirmation window opens for: $RegFile"

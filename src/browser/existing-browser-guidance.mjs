@@ -65,6 +65,9 @@ export function existingBrowserResultGuidance(command, result) {
     en = `Complete "Verify you are human" yourself in the ${site} tab. MaxRouter never clicks it; then Connect again.`
   } else if (state === "login-required" || result?.guidance === "manual-sign-in") {
     en = `Sign in yourself in the ${site} tab (the site's own Google button too, by hand). No cookie is needed or read; then Connect again.`
+  } else if (state === "reload-required"
+    || result?.guidance === "reload-tab") {
+    en = `Reload the ${site} tab once in the same browser (it was open while the MaxRouter extension updated), then Connect again; nothing was dispatched.`
   } else if (state === "not-open" || result?.guidance === "open-tab") {
     en = siteId
       ? `The ${site} tab is not open yet. Run: maxrouter existing-browser open ${siteId}`

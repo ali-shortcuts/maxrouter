@@ -70,7 +70,7 @@ export async function inspectDuckAIUI(page) {
   return result
 }
 export async function reviewDuckAIUI() {
-  if (process.env.CI !== "true" || process.env.MULTIVERSE_DUCKAI_UI_REVIEW !== "yes") throw new Error("DUCKAI_UI_OPT_IN_REQUIRED")
+  if (process.env.CI !== "true" || process.env.MAXROUTER_DUCKAI_UI_REVIEW !== "yes") throw new Error("DUCKAI_UI_OPT_IN_REQUIRED")
   const report = { id: "duckai", liveChatVerified: false, dispatchAttempted: false, stage: "launch", timestamp: new Date().toISOString() }
   const browser = await chromium.launch({ headless: false, chromiumSandbox: false })
   const context = await browser.newContext({ acceptDownloads: false })

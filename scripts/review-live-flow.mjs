@@ -164,12 +164,12 @@ export async function runLiveFlow(context, id, { preparationOnly = false } = {})
   return report
 }
 export async function reviewLiveFlow() {
-  const preparationOnly = process.env.MULTIVERSE_NEW_LIVE_FLOW === "prepare"
-  if (process.env.CI !== "true" || !["yes", "prepare", "gemma"].includes(process.env.MULTIVERSE_NEW_LIVE_FLOW)) throw new Error("LIVE_FLOW_OPT_IN_REQUIRED")
+  const preparationOnly = process.env.MAXROUTER_NEW_LIVE_FLOW === "prepare"
+  if (process.env.CI !== "true" || !["yes", "prepare", "gemma"].includes(process.env.MAXROUTER_NEW_LIVE_FLOW)) throw new Error("LIVE_FLOW_OPT_IN_REQUIRED")
   const browser = await chromium.launch({ headless: false, chromiumSandbox: false })
   const report = { timestamp: new Date().toISOString(), scenario: "new-DONE-final-answer-selection-not-replay", sites: [] }
   try {
-    for (const id of process.env.MULTIVERSE_NEW_LIVE_FLOW === "gemma" ? ["gemma"] : preparationOnly ? ["gemma", "g4f"] : LIVE_FLOW_SITES) {
+    for (const id of process.env.MAXROUTER_NEW_LIVE_FLOW === "gemma" ? ["gemma"] : preparationOnly ? ["gemma", "g4f"] : LIVE_FLOW_SITES) {
       const context = await browser.newContext({ acceptDownloads: false })
       try {
         const result = await runLiveFlow(context, id, { preparationOnly })

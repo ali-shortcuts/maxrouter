@@ -121,8 +121,8 @@ describe("existing-browser paths and chat contract", () => {
     })).toThrow("INVALID_BROWSER_ENV_PATH")
     const legacy = existingBrowserPaths({
       home: "/home/example", platform: "linux",
-      env: { MULTIVERSE_CONFIG_DIR: "/tmp/legacy-config",
-        MULTIVERSE_BROWSER_DIR: "/tmp/legacy-browser" }
+      env: { MAXROUTER_CONFIG_DIR: "/tmp/legacy-config",
+        MAXROUTER_BROWSER_DIR: "/tmp/legacy-browser" }
     })
     expect(legacy.configDir).toBe("/tmp/legacy-config")
     expect(legacy.dataDir).toBe("/tmp/legacy-browser")
