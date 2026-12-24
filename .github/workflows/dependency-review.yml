@@ -28,6 +28,6 @@ jobs:
         run: npm audit --audit-level=moderate
       - name: Additional native GitHub dependency-diff review
         if: vars.ENABLE_GITHUB_DEPENDENCY_REVIEW == 'true'
-        uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4.9.0
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: moderate
