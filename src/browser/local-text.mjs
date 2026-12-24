@@ -163,13 +163,28 @@ export function classifyWindowsAcl({ ownerSid = null, currentUserSid = null,
     if (String(rule.propagation || "").includes("InheritOnly")) continue
     const rights = String(rule.rights || "").split(",")
       .map((right) => right.trim())
-    if (!rights.some((right) => WINDOWS_WRITE_RIGHTS.has(right))) continue
+    // FileSystemRights.ToString() yields a bare number when the ACE
+    // mask is not an exact named combination; decode the write bits
+    // instead of treating a numeric mask as read-only.
+    const numeric = /^\d+$/.test(rights[0] || "")
+      ? Number(rights[0]) : null
+    const writeMask = 2 | 4 | 16 | 64 | 256 | 65536 | 262144 | 524288
+    if (numeric === null
+      ? !rights.some((right) => WINDOWS_WRITE_RIGHTS.has(right))
+      : (numeric & writeMask) === 0) continue
     if (!SID_SHAPE.test(rule.sid || "")) { issues.add("acl-unverified"); continue }
     if (!trusted(rule.sid)) issues.add("acl-writable-by-others")
   }
   return [...issues]
 }
+// The script stays minimal because PowerShell cold start plus the
+// Get-Acl module load is the slow part on a loaded CI runner: only
+// Allow rules with write-like rights need their identity translated
+// to a SID (classification ignores every other rule), so read-only
+// ACEs skip the Translate call entirely. Output encoding is pinned
+// to UTF-8 so a non-ASCII owner name cannot corrupt the JSON.
 const WINDOWS_ACL_SCRIPT = [
+  "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
   "$paths = @($env:MAXROUTER_ACL_PATHS | ConvertFrom-Json)",
   "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
   "$out = @()",
@@ -177,29 +192,49 @@ const WINDOWS_ACL_SCRIPT = [
   "  try {",
   "    $acl = Get-Acl -LiteralPath $p -ErrorAction Stop",
   "    $owner = $acl.Owner",
-  "    try { $owner = (New-Object System.Security.Principal.NTAccount($acl.Owner)).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}",
+  "    if ($owner -notmatch '^S-\\d+(-\\d+)+$') { try { $owner = (New-Object System.Security.Principal.NTAccount($acl.Owner)).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {} }",
   "    $rules = @()",
   "    foreach ($r in $acl.Access) {",
+  "      $rights = $r.FileSystemRights.ToString()",
   "      $sid = $r.IdentityReference.Value",
-  "      try { $sid = $r.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}",
-  "      $rules += [pscustomobject]@{ sid = $sid; type = $r.AccessControlType.ToString(); rights = $r.FileSystemRights.ToString(); propagation = $r.PropagationFlags.ToString() }",
+  "      if ($r.AccessControlType.ToString() -eq 'Allow' -and $sid -notmatch '^S-\\d+(-\\d+)+$' -and $rights -match 'FullControl|Modify|Write|Delete|ChangePermissions|TakeOwnership|AppendData|^\\d+$') { try { $sid = $r.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {} }",
+  "      $rules += [pscustomobject]@{ sid = $sid; type = $r.AccessControlType.ToString(); rights = $rights; propagation = $r.PropagationFlags.ToString() }",
   "    }",
   "    $out += [pscustomobject]@{ path = $p; me = $me; owner = $owner; rules = @($rules) }",
   "  } catch { $out += [pscustomobject]@{ path = $p; error = $true } }",
   "}",
-  "@($out) | ConvertTo-Json -Depth 5 -Compress"
+  "ConvertTo-Json -InputObject @($out) -Depth 5 -Compress"
 ].join("\n")
+// PowerShell may precede the JSON with a BOM or host noise on some
+// runners; the payload is the first JSON value in stdout. Anything
+// else is a failed probe, never a guessed classification.
+export function parseWindowsAclProbeOutput(stdout) {
+  const text = String(stdout || "").replace(/^\uFEFF/, "")
+  const start = Math.min(...["[", "{"].map((mark) => {
+    const at = text.indexOf(mark)
+    return at === -1 ? Infinity : at
+  }))
+  if (!Number.isFinite(start)) throw new Error("windows acl probe failed")
+  const parsed = JSON.parse(text.slice(start).trim())
+  return Array.isArray(parsed) ? parsed : [parsed]
+}
 function runWindowsAclProbe(paths) {
+  // 30s, not 10s: a cold powershell.exe plus Get-Acl under parallel
+  // test/CI load regularly exceeds 10s, and a killed probe reports
+  // every path acl-unverified -- honest, but it made a trusted
+  // executable warn and a writable-by-Everyone parent look merely
+  // unverified on windows-latest. The result is cached (below), so
+  // the bound is paid at most once per TTL, not per site.
   const result = spawnSync("powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_ACL_SCRIPT], {
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+      "-Command", WINDOWS_ACL_SCRIPT], {
       env: { ...process.env, MAXROUTER_ACL_PATHS: JSON.stringify(paths) },
-      encoding: "utf8", timeout: 10_000, windowsHide: true,
+      encoding: "utf8", timeout: 30_000, windowsHide: true,
       maxBuffer: 1024 * 1024
     })
   if (result.error || result.status !== 0 || !result.stdout?.trim())
     throw new Error("windows acl probe failed")
-  const parsed = JSON.parse(result.stdout)
-  return Array.isArray(parsed) ? parsed : [parsed]
+  return parseWindowsAclProbeOutput(result.stdout)
 }
 // Doctor checks every site in one process and optionsForSite runs
 // per connect; cache the default probe briefly so one executable
@@ -224,7 +259,14 @@ export function windowsAclIssues(paths, {
   }
   let entries
   try { entries = (runImpl || runWindowsAclProbe)(wanted) }
-  catch { return issues }
+  catch {
+    // Cache the unverified verdict for the same TTL: without this,
+    // doctor re-spawns the slow probe per site and each spawn makes
+    // the next timeout more likely. It still warns, never trusts.
+    if (!runImpl) windowsAclCache.set(cacheKey,
+      { at: now, issues: new Map(issues) })
+    return issues
+  }
   if (!Array.isArray(entries)) return issues
   for (const entry of entries) {
     if (!entry || entry.error || !issues.has(entry.path)) continue

@@ -54,11 +54,16 @@ describe("complete setup A", () => {
       env: {}, home: "/home/ali", platform: "linux" }).root)
       .toBe("/home/ali/.local/share/maxrouter")
   })
+  // Real temp homes below run under the HOST platform: simulating
+  // "linux" with a real Windows temp home (C:\\...) is refused by
+  // absoluteEnvPath, correctly -- absoluteness follows the platform
+  // parameter. Simulated-platform shapes are covered above with
+  // fake homes; real-filesystem behaviour is covered here per host.
   test("M15/M17 setup refuses symlinked ancestor and writes nothing", async () => {
     const root = await mkdtemp(join(tmpdir(), "mr-a-"))
     const real = join(root, "real"); await mkdir(real)
     const home = join(root, "home"); await symlink(real, home)
-    await expect(setupExistingBrowser({ env: {}, home, platform: "linux" }))
+    await expect(setupExistingBrowser({ env: {}, home, platform: process.platform }))
       .rejects.toThrow(/symlink/)
   })
   test("M16 hardlinked target refused, other file intact", async () => {
@@ -67,13 +72,13 @@ describe("complete setup A", () => {
     await mkdir(cfg, { recursive: true })
     const victim = join(home, "victim.txt"); await writeFile(victim, "keep me")
     await link(victim, join(cfg, "existing-browser.token"))
-    await expect(setupExistingBrowser({ env: {}, home, platform: "linux" }))
+    await expect(setupExistingBrowser({ env: {}, home, platform: process.platform }))
       .rejects.toThrow(/symlink or not a regular file/)
     expect(await readFile(victim, "utf8")).toBe("keep me")
   })
   test("setup succeeds and ping command is paste-safe quoted", async () => {
     const home = await mkdtemp(join(tmpdir(), "mr-a-"))
-    const result = await setupExistingBrowser({ env: {}, home, platform: "linux" })
+    const result = await setupExistingBrowser({ env: {}, home, platform: process.platform })
     expect(result.pingCommand).toContain("'")
     expect(result.pingCommand).not.toContain('"')
     expect((await stat(result.manifestPath)).isFile()).toBe(true)

@@ -303,14 +303,14 @@ test("uninstall: dry run deletes nothing; confirm removes root, legacy, manifest
       await mkdir(dir, { recursive: true })
     await writeFile(join(home, ".config", "google-chrome",
       "NativeMessagingHosts", "com.maxrouter.browser.json"), "{}\n")
-    const plan = uninstallPlan({ env: {}, home, platform: "linux" })
+    const plan = uninstallPlan({ env: {}, home, platform: process.platform })
     expect(plan.root).toBe(root)
     expect(plan.manualSteps.join(" ")).toContain("chrome://extensions")
-    const dry = await runUninstall({ env: {}, home, platform: "linux" })
+    const dry = await runUninstall({ env: {}, home, platform: process.platform })
     expect(dry.dryRun).toBe(true)
     expect(existsSync(root)).toBe(true)
     const done = await runUninstall(
-      { confirm: true, env: {}, home, platform: "linux" })
+      { confirm: true, env: {}, home, platform: process.platform })
     expect(done.dryRun).toBe(false)
     for (const dir of plan.removeDirs) expect(existsSync(dir)).toBe(false)
     for (const file of plan.manifestFiles)

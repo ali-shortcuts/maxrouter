@@ -242,7 +242,8 @@ test.skipIf(!posix)("group-writable config is honored with a doctor warning, not
 })
 
 test("windows ACL classification: writable-by-others and foreign owner, simulated on POSIX", async () => {
-  const { classifyWindowsAcl, windowsAclIssues, isHardlinked } =
+  const { classifyWindowsAcl, windowsAclIssues, isHardlinked,
+    parseWindowsAclProbeOutput, absoluteEnvPath } =
     await import("../../src/browser/local-text.mjs")
   const { executablePathIssues } = await import("../../src/browser/config.mjs")
   const me = "S-1-5-21-1000-2000-3000-1001"
@@ -306,6 +307,37 @@ test("windows ACL classification: writable-by-others and foreign owner, simulate
   expect(missing.get("C:\\trusted\\browser.exe")).toEqual(["acl-unverified"])
   expect(windowsAclIssues(["/usr/bin/browser"], { platform: "linux" })
     .get("/usr/bin/browser")).toEqual([])
+
+  // Probe stdout shapes from real PowerShell: BOM/host noise before
+  // the JSON, a single entry object, and garbage that must fail the
+  // probe instead of classifying anything.
+  const entry = { path: "C:\\trusted\\browser.exe", me, owner: me, rules: [] }
+  expect(parseWindowsAclProbeOutput(JSON.stringify([entry]))).toEqual([entry])
+  expect(parseWindowsAclProbeOutput("\uFEFF" + JSON.stringify(entry)))
+    .toEqual([entry])
+  expect(parseWindowsAclProbeOutput("host noise\n" + JSON.stringify([entry])))
+    .toEqual([entry])
+  expect(() => parseWindowsAclProbeOutput("no json here")).toThrow()
+  expect(() => parseWindowsAclProbeOutput("")).toThrow()
+  // Numeric FileSystemRights masks (no exact named combination)
+  // still classify by their write bits: 2032127 is FullControl's
+  // mask, 131209 is ReadAndExecute's.
+  expect(classifyWindowsAcl({ ...base,
+    rules: [allow("S-1-1-0", "2032127")] }))
+    .toEqual(["acl-writable-by-others"])
+  expect(classifyWindowsAcl({ ...base,
+    rules: [allow("S-1-1-0", "131209")] })).toEqual([])
+  // Env-path absoluteness follows the platform parameter exactly:
+  // a drive-letter path simulated as linux is refused (on POSIX it
+  // would resolve against the cwd), a POSIX home simulated as
+  // linux is accepted, and relative values refuse under both.
+  expect(() => absoluteEnvPath("C:\\Users\\Ali", "HOME", "linux"))
+    .toThrow("INVALID_BROWSER_ENV_PATH")
+  expect(absoluteEnvPath("/home/ali", "HOME", "linux")).toBe("/home/ali")
+  expect(absoluteEnvPath("C:\\Users\\Ali", "HOME", "win32"))
+    .toBe("C:\\Users\\Ali")
+  expect(() => absoluteEnvPath("relative/home", "HOME", "win32"))
+    .toThrow("INVALID_BROWSER_ENV_PATH")
 
   // Hardlink detection is platform-independent.
   expect(isHardlinked({ nlink: 2 })).toBe(true)

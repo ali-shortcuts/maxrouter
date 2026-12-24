@@ -216,16 +216,19 @@ describe("existing-browser setup and doctor", () => {
       const home = join(dir, "home")
       await expect(setupExistingBrowser({
         extensionId: "not-an-id", browser: "chrome",
-        env: { ...process.env }, home, platform: "linux",
+        env: { ...process.env }, home, platform: process.platform,
         execPath: process.execPath, packageRoot: process.cwd()
       })).rejects.toThrow("EXISTING_BROWSER_EXTENSION_ID_INVALID")
       expect(await readdir(dir)).toEqual(["browser.json"])
       const first = await setupExistingBrowser({
         extensionId: "ibpmmkagcnggbcpcfpabebjlmcnlfebj", browser: "chrome",
-        env: { ...process.env }, home, platform: "linux",
+        env: { ...process.env }, home, platform: process.platform,
         execPath: process.execPath, packageRoot: process.cwd()
       })
-      expect(first.installedManifest).toContain("NativeMessagingHosts")
+      if (process.platform === "win32") {
+        expect(first.installedManifest).toBeNull()
+        expect(first.registryFile).toContain(".reg")
+      } else expect(first.installedManifest).toContain("NativeMessagingHosts")
       if (process.platform !== "win32") {
         const tokenMode = (await stat(join(dir, "existing-browser.token"))).mode & 0o777
         expect(tokenMode).toBe(0o600)
@@ -233,7 +236,7 @@ describe("existing-browser setup and doctor", () => {
       const token = await readFile(join(dir, "existing-browser.token"), "utf8")
       await setupExistingBrowser({
         extensionId: "ibpmmkagcnggbcpcfpabebjlmcnlfebj", browser: "edge",
-        env: { ...process.env }, home, platform: "linux",
+        env: { ...process.env }, home, platform: process.platform,
         execPath: process.execPath, packageRoot: process.cwd()
       })
       expect(await readFile(join(dir, "existing-browser.token"), "utf8"))

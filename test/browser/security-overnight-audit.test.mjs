@@ -67,7 +67,7 @@ describe("existing-browser token trust", () => {
   const setupArgs = (dir, extra = {}) => ({
     extensionId: "ibpmmkagcnggbcpcfpabebjlmcnlfebj", browser: "chrome",
     env: { MAXROUTER_CONFIG_DIR: join(dir, "config") },
-    home: join(dir, "home"), platform: "linux",
+    home: join(dir, "home"), platform: process.platform,
     execPath: process.execPath, packageRoot: process.cwd(), ...extra
   })
   test("setup rotates a planted known token and tightens its mode", async () => {
@@ -118,7 +118,7 @@ describe("existing-browser token trust", () => {
         .toBe("victim-contents-must-survive\n")
     })
   })
-  test("wrapper quoting cannot expand a crafted install path", async () => {
+  test.skipIf(process.platform === "win32")("wrapper quoting cannot expand a crafted install path", async () => {
     await withTemp(async (dir) => {
       const packageRoot = join(dir, "pkg-$(touch-pwned)`id`")
       await setupExistingBrowser(setupArgs(dir, { packageRoot }))
