@@ -31,6 +31,12 @@ const FORBIDDEN = [
   "multiverse-controls-", "data-multiverse-send",
   "MultiversePlugin", "LEGACY_CONVERSATION_HEADER", "LEGACY_AGENT_HEADER"
 ]
+// Windows join()/readdir paths use backslashes; every skip/allowlist
+// entry below is written with forward slashes, so relative paths are
+// normalized before any comparison or the guard flags allowed files.
+function relativePosix(file, rootPath = root) {
+  return file.slice(rootPath.length).replaceAll("\\", "/").replace(/^\//, "")
+}
 async function walk(dir, out = []) {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     if (SKIP_DIRS.has(entry.name)) continue
@@ -45,7 +51,7 @@ test("legacy Multiverse aliases stay deleted", async () => {
     await expect(access(join(root, gone))).rejects.toThrow()
   const offenders = []
   for (const file of await walk(root)) {
-    const rel = file.slice(root.length)
+    const rel = relativePosix(file)
     if (SKIP_FILES.has(rel) || rel.startsWith("test/") || rel === "README.md") continue
     if (!/\.(mjs|ts|js|json|md|yml|yaml|html|ps1)$/.test(rel)) continue
     const text = await readFile(file, "utf8")
@@ -69,4 +75,22 @@ test("README is the English source of truth for names and paths", async () => {
   expect(readme).toContain(".config\\maxrouter")
   // No Persian/Arabic script in README.
   expect(/[\u0600-\u06FF]/.test(readme)).toBe(false)
+})
+
+test("legacy purge path matching is Windows-separator safe", () => {
+  // Simulated Windows paths: backslash separators must normalize to
+  // the forward-slash forms used by SKIP_FILES and the allowlist.
+  const winRoot = "C:\\repo\\"
+  expect(relativePosix("C:\\repo\\docs\\HANDOFF-2026-12-24-V0.8-INTEGRATION.md", winRoot))
+    .toBe("docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md")
+  expect(SKIP_FILES.has(relativePosix("C:\\repo\\docs\\COMPLETION-PLAN.md", winRoot))).toBe(true)
+  expect(relativePosix("C:\\repo\\test\\legacy-purge.test.mjs", winRoot).startsWith("test/")).toBe(true)
+  expect(["src/browser/config.mjs", "src/browser/profiles.mjs"]
+    .includes(relativePosix("C:\\repo\\src\\browser\\config.mjs", winRoot))).toBe(true)
+  // A real offender path is not skipped or allowlisted after
+  // normalization: the guard still bites on Windows.
+  const offender = relativePosix("C:\\repo\\src\\browser\\evil.mjs", winRoot)
+  expect(offender).toBe("src/browser/evil.mjs")
+  expect(SKIP_FILES.has(offender)).toBe(false)
+  expect(offender.startsWith("test/")).toBe(false)
 })
