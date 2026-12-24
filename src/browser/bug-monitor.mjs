@@ -170,7 +170,15 @@ const taxonomyValue = (value, allowed) => typeof value === "string"
 const VERSION = /^\d+\.\d+$/
 const RUNTIME_VERSION = /^\d+(?:\.\d+){0,3}(?:[-+][A-Za-z0-9.-]{1,24})?$/
 const MODEL_ID = /^ui[23]-[0-9a-f]{32}$|^ui-[0-9a-f]{16,64}$/
-const SECRETISH = /(?:bearer|cookie|token|password|passwd|secret|api[-_ ]?key|authorization|credential|session|prompt|reply|https?:|www\.|@|(?-i:(?:sk|rk|pk|whsec|npm|pypi|dapi)[_-][A-Za-z0-9]|(?:SK|RK|WHSEC)_(?:LIVE|TEST))|\bsk-[A-Za-z0-9]|\bghp_[A-Za-z0-9]|\bgithub_pat_|\bglpat-|\bAIza[0-9A-Za-z_-]{10,}|\bxai-[A-Za-z0-9]{8,}|\bhf_[A-Za-z0-9]{8,}|\b(?:AKIA|ASIA)[A-Z0-9]{12,}|\bxox[baprs]-|\beyJ[A-Za-z0-9_-]{8,}|\b(?:sk|hf|ghp|glpat|xai|auth)[- ][A-Za-z0-9][A-Za-z0-9_-]{7,})/i
+// Split in two: the word pattern is case-insensitive, the secret
+// prefix pattern is case-SENSITIVE (lowercase sk_live_/whsec_/npm_
+// and uppercase SK_LIVE shapes are secrets; an uppercase error code
+// that merely contains those letters, e.g. a *_CONNECT_FAILED code,
+// is not). Inline flag modifier groups are ES2025 syntax that
+// Node 20/22 reject at load, so the distinction lives in two regexes.
+const SECRETISH_WORDS = /(?:bearer|cookie|token|password|passwd|secret|api[-_ ]?key|authorization|credential|session|prompt|reply|https?:|www\.|@|\bsk-[A-Za-z0-9]|\bghp_[A-Za-z0-9]|\bgithub_pat_|\bglpat-|\bAIza[0-9A-Za-z_-]{10,}|\bxai-[A-Za-z0-9]{8,}|\bhf_[A-Za-z0-9]{8,}|\b(?:AKIA|ASIA)[A-Z0-9]{12,}|\bxox[baprs]-|\beyJ[A-Za-z0-9_-]{8,}|\b(?:sk|hf|ghp|glpat|xai|auth)[- ][A-Za-z0-9][A-Za-z0-9_-]{7,})/i
+const SECRETISH_PREFIX = /(?:(?:sk|rk|pk|whsec|npm|pypi|dapi)[_-][A-Za-z0-9]|(?:SK|RK|WHSEC)_(?:LIVE|TEST))/
+const SECRETISH = { test: (value) => SECRETISH_WORDS.test(value) || SECRETISH_PREFIX.test(value) }
 const plain = (value) => value !== null && typeof value === "object" && !Array.isArray(value)
 const boundedInt = (value, max) => Number.isFinite(value)
   ? Math.min(max, Math.max(0, Math.round(value))) : null

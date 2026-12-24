@@ -197,8 +197,8 @@ test("workflows/package-smoke follow MaxRouter rename; CI guard is maxrouter-onl
   expect(ci).not.toContain("MULTIVERSE_")
 
   const smoke = await read("scripts/package-smoke.mjs")
-  expect(smoke).toContain("assert.equal(tools.tools.length, 7)")
-  expect(smoke).toContain("seven maxrouter tools, no legacy aliases")
+  expect(smoke).toContain("assert.equal(tools.tools.length, 8)")
+  expect(smoke).toContain("eight maxrouter tools, no legacy aliases")
 })
 
 test("doctor bins run doctor with no command instead of printing help", async () => {

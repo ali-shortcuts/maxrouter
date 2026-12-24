@@ -33,7 +33,7 @@ async function connect(harness) {
   await client.connect(b)
   return { client, server }
 }
-test("MCP initializes through the standard SDK and advertises seven maxrouter tools and no legacy aliases", async () => {
+test("MCP initializes through the standard SDK and advertises eight maxrouter tools and no legacy aliases", async () => {
   const harness = new BrowserHarness({ connections: {} })
   const { client, server } = await connect(harness)
   try {

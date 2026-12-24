@@ -61,7 +61,15 @@ const token = (value) => {
 // secret-shaped word, a phone/card digit run or a long opaque
 // mixed alphanumeric run is never a control label, even when it
 // fits the token shape.
-const SECRETISH_LABEL = /(?:bearer|cookie|token|password|passwd|secret|api[-_ ]?key|authorization|credential|session|prompt|reply|https?:|www\.|@|\b(?-i:(?:sk|rk|pk|whsec|npm|pypi|dapi)[_-][A-Za-z0-9]|(?:SK|RK|WHSEC)_(?:LIVE|TEST))|\bsk-[A-Za-z0-9])/i
+// Split in two: the word pattern is case-insensitive, the secret
+// prefix pattern is case-SENSITIVE (lowercase sk_live_/whsec_/npm_
+// and uppercase SK_LIVE shapes are secrets; an uppercase error code
+// that merely contains those letters, e.g. a *_CONNECT_FAILED code,
+// is not). Inline flag modifier groups are ES2025 syntax that
+// Node 20/22 reject at load, so the distinction lives in two regexes.
+const SECRETISH_LABEL_WORDS = /(?:bearer|cookie|token|password|passwd|secret|api[-_ ]?key|authorization|credential|session|prompt|reply|https?:|www\.|@|\bsk-[A-Za-z0-9])/i
+const SECRETISH_LABEL_PREFIX = /\b(?:(?:sk|rk|pk|whsec|npm|pypi|dapi)[_-][A-Za-z0-9]|(?:SK|RK|WHSEC)_(?:LIVE|TEST))/
+const SECRETISH_LABEL = { test: (value) => SECRETISH_LABEL_WORDS.test(value) || SECRETISH_LABEL_PREFIX.test(value) }
 const labelToken = (value) => {
   const trimmed = token(value)
   if (!trimmed || SECRETISH_LABEL.test(trimmed)) return null

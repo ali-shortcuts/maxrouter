@@ -285,7 +285,11 @@ unknown means stop, cookie import checks access stops before mutating
 the session, Arena Terms/continuation identity, expired checkpoints
 refused, confirmation cancel stops in-flight import); test files run
 isolated (`bun test --isolate`) so full-suite results are
-deterministic. Full record:
+deterministic; secret-prefix label matching uses split
+case-sensitive/case-insensitive regexes instead of ES2025 inline
+flag groups, so every module loads on Node 20/22 as well as Node 24
+(a guard test keeps inline flag groups out of shipped source).
+Full record:
 `docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md` in the repository.
 
 Requirements: Windows 10/11, Node.js 20+, a local graphical desktop, and
