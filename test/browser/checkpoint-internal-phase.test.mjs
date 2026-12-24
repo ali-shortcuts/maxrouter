@@ -34,7 +34,7 @@ const TOOLS = [{
   }
 }]
 const envelope = (args) =>
-  `[[MULTIVERSE_TOOL_CALL]]\n${JSON.stringify({ name: "read_file", arguments: args })}\n[[/MULTIVERSE_TOOL_CALL]]`
+  `[[MAXROUTER_TOOL_CALL]]\n${JSON.stringify({ name: "read_file", arguments: args })}\n[[/MAXROUTER_TOOL_CALL]]`
 const markerPhase = (overrides = {}) => ({
   kind: "marker-repair", markerRepairs: 1, guardRepairs: 0, ackRepairs: 0,
   sends: 2, part: null, partCount: null,
@@ -298,7 +298,7 @@ test("restart landed marker-repair fails closed, never final/tool call, exact re
   let runtime2, runtime3
   try {
     const { messages, checkpoint } = await repairUncertain(f,
-      "[[MULTIVERSE_TOOL_CALL]]\n{bad json\n[[/MULTIVERSE_TOOL_CALL]]")
+      "[[MAXROUTER_TOOL_CALL]]\n{bad json\n[[/MAXROUTER_TOOL_CALL]]")
     expect(checkpoint.internalPhase).toMatchObject({
       kind: "marker-repair", markerRepairs: 1, guardRepairs: 0, sends: 2
     })
@@ -386,7 +386,7 @@ test("restart exact retry at ready internal phase refuses; host landed still com
       f.sends.push({ prompt: options.prompt })
       if (calls === 1) {
         options.onSubmit?.()
-        const text = "[[MULTIVERSE_TOOL_CALL]]\n{bad json\n[[/MULTIVERSE_TOOL_CALL]]"
+        const text = "[[MAXROUTER_TOOL_CALL]]\n{bad json\n[[/MAXROUTER_TOOL_CALL]]"
         f.state.answers.push(text)
         return text
       }
@@ -447,7 +447,7 @@ test("restart exact retry at ready internal phase refuses; host landed still com
   const h = await fixture()
   try {
     h.scriptSend(async (n) => n === 1
-      ? "[[MULTIVERSE_TOOL_CALL]]\n{bad json\n[[/MULTIVERSE_TOOL_CALL]]"
+      ? "[[MAXROUTER_TOOL_CALL]]\n{bad json\n[[/MAXROUTER_TOOL_CALL]]"
       : envelope({ path: "repaired.txt" }))
     const result = await h.turn([{ role: "user", content: "repair me" }], { tools: TOOLS })
     expect(result.toolCall.function.name).toBe("read_file")

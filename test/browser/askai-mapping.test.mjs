@@ -88,9 +88,9 @@ describe("askai cookie validation stays site-only while the map is missing", () 
 
 async function withRuntime(check) {
   const runtime = new BrowserRuntime("askai")
-  const previous = process.env.MULTIVERSE_BROWSER_DIR
+  const previous = process.env.MAXROUTER_BROWSER_DIR
   const root = await realpath(await mkdtemp(join(tmpdir(), "multiverse-askai-")))
-  process.env.MULTIVERSE_BROWSER_DIR = root
+  process.env.MAXROUTER_BROWSER_DIR = root
   const seen = { opened: 0, closed: 0, navigations: [], added: [] }
   const counts = { textarea: 1, 'button[type="submit"]': 1, 'button:has-text("New Chat"), a:has-text("New Chat")': 1, "select, button[aria-haspopup='menu'], button[aria-haspopup='listbox'], [role='combobox']": 1 }
   const page = {
@@ -105,8 +105,8 @@ async function withRuntime(check) {
   try { await check(runtime, seen) }
   finally {
     await runtime.dispose()
-    if (previous === undefined) delete process.env.MULTIVERSE_BROWSER_DIR
-    else process.env.MULTIVERSE_BROWSER_DIR = previous
+    if (previous === undefined) delete process.env.MAXROUTER_BROWSER_DIR
+    else process.env.MAXROUTER_BROWSER_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
 }

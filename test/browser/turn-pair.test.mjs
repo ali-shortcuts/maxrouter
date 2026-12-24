@@ -85,7 +85,7 @@ function mockPage({ onSend, busyMs = 300, challenge = false } = {}) {
       if (selector === TP.composer) return control({
         fill: async (text) => { state.composerValue = text }
       })
-      if (selector === TP.send || selector.startsWith("[data-multiverse-send=")) return control({
+      if (selector === TP.send || selector.startsWith("[data-maxrouter-send=")) return control({
         click: async () => {
           state.sent++; state.sentAt = Date.now()
           const prompt = state.composerValue

@@ -217,7 +217,7 @@ function g4fMockPage({ onSend = () => {}, busyMs = 300 } = {}) {
       if (selector === selectors.composer) return control({
         fill: async (text) => { state.composerValue = text }
       })
-      if (selector === selectors.send || selector.startsWith("[data-multiverse-send=")) return control({
+      if (selector === selectors.send || selector.startsWith("[data-maxrouter-send=")) return control({
         click: async () => {
           state.sent++; state.sentAt = Date.now()
           const prompt = state.composerValue

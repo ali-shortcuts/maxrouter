@@ -84,8 +84,8 @@ export async function inspectOneGuestTurn(page, siteId) {
 }
 
 export async function reviewGuestDOM() {
-  if (process.env.CI !== "true" || process.env.MULTIVERSE_GUEST_DOM_REVIEW !== "yes") throw new Error("GUEST_DOM_REVIEW_OPT_IN_REQUIRED")
-  const report = { format: "multiverse-guest-dom-v1", timestamp: new Date().toISOString(), scope: "one message per reviewed guest site; no retry; no accounts; not seven-site acceptance", sites: [] }
+  if (process.env.CI !== "true" || process.env.MAXROUTER_GUEST_DOM_REVIEW !== "yes") throw new Error("GUEST_DOM_REVIEW_OPT_IN_REQUIRED")
+  const report = { format: "maxrouter-guest-dom-v1", timestamp: new Date().toISOString(), scope: "one message per reviewed guest site; no retry; no accounts; not seven-site acceptance", sites: [] }
   const browser = await chromium.launch({ headless: false, chromiumSandbox: false })
   try {
     for (const id of Object.keys(GUEST_CONTROLS)) {

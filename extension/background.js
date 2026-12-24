@@ -48,10 +48,42 @@ let port = null;
 // every other native message is a host command for handle().
 const popupPending = new Map();
 let popupSeq = 0;
-function connect() {
+// Bounded reconnect after a native-host disconnect (host crash,
+// update replacing its files, browser restarting it): without it
+// the bridge stayed dead until a popup open or browser restart
+// happened to call connect() again. Backoff is capped and the
+// attempt budget is finite, so a host that can never claim the
+// IPC endpoint (another profile's host owns it) is not respawned
+// forever; any explicit connect() (popup, update, startup) and
+// any message actually received from the host reset the budget.
+const RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10000, 30000];
+const RECONNECT_MAX_ATTEMPTS = 10;
+let reconnectAttempts = 0;
+let reconnectTimer = null;
+function scheduleReconnect() {
+  if (reconnectTimer !== null
+    || reconnectAttempts >= RECONNECT_MAX_ATTEMPTS) return;
+  const delay = RECONNECT_DELAYS_MS[
+    Math.min(reconnectAttempts, RECONNECT_DELAYS_MS.length - 1)];
+  reconnectAttempts++;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    try { connect(); } catch { scheduleReconnect(); }
+  }, delay);
+}
+function connect(explicit = false) {
+  if (explicit) reconnectAttempts = 0;
   if (port) return port;
-  port = chrome.runtime.connectNative("com.maxrouter.browser");
-  port.onDisconnect.addListener(() => {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  const connected = chrome.runtime.connectNative("com.maxrouter.browser");
+  port = connected;
+  connected.onDisconnect.addListener(() => {
+    // A stale port disconnecting after a reconnect must not tear
+    // down the live replacement or its waiters.
+    if (port !== connected) return;
     port = null;
     for (const waiter of popupPending.values())
       waiter.reject(new Error("EXISTING_BROWSER_NOT_CONNECTED"));
@@ -59,8 +91,12 @@ function connect() {
     for (const waiter of updateWaiters.values())
       waiter({ ok: false, error: "SELF_UPDATE_FAILED" });
     updateWaiters.clear();
+    scheduleReconnect();
   });
-  port.onMessage.addListener((message) => {
+  connected.onMessage.addListener((message) => {
+    // A message from the host proves this connection works; the
+    // next disconnect starts its backoff from the beginning.
+    reconnectAttempts = 0;
     if (message?.type === "popup-result") {
       const waiter = popupPending.get(message.requestId);
       if (!waiter) return;
@@ -81,7 +117,13 @@ function connect() {
   });
   return port;
 }
-function reply(value) { try { connect().postMessage(value); } catch {} }
+function reply(value) {
+  // Never create a port here: a reply that lands after the host
+  // disconnected would spawn a fresh native host process with no
+  // waiter on the other end. Reconnect is scheduleReconnect's job.
+  if (!port) return;
+  try { port.postMessage(value); } catch {}
+}
 function popupNativeRequest(type) {
   const requestId = `popup-${Date.now().toString(36)}-${++popupSeq}`;
   return new Promise((resolve, reject) => {
@@ -93,7 +135,7 @@ function popupNativeRequest(type) {
       resolve: (value) => { clearTimeout(timer); resolve(value); },
       reject: (error) => { clearTimeout(timer); reject(error); }
     });
-    try { connect().postMessage({ type, requestId }); }
+    try { connect(true).postMessage({ type, requestId }); }
     catch {
       popupPending.delete(requestId);
       clearTimeout(timer);
@@ -111,7 +153,8 @@ const BRIDGE_FIELDS = new Set(["type", "requestId", "ok", "siteId",
   "extensionId", "extensionVersion", "hostVersion",
   "contentExtensionVersion", "clientVersion", "contentVersionSkew",
   "versionSkew", "identityMismatch", "expectedExtensionId", "model",
-  "label", "value", "prompt", "timeoutMs", "field", "unknown-field"]);
+  "label", "value", "prompt", "timeoutMs", "field", "unknown-field", "errorStage"]);
+const ERROR_STAGES = new Set(["click-target", "click-forbidden", "composer-fill", "picker-already-open", "picker-trigger", "picker-open", "picker-discover", "picker-select", "picker-select-settle", "arena-mode-trigger", "arena-mode-value", "arena-mode-option", "arena-mode-settle", "arena-modality-trigger", "arena-modality-option", "arena-modality-settle", "arena-picker-dialog", "arena-picker-trigger", "arena-picker-open", "arena-picker-search", "arena-discover", "arena-select", "arena-picker-close", "arena-prepare", "deepseek-composer", "deepseek-toggles", "deepseek-unnamed-buttons", "deepseek-verify-selection", "deepseek-toggle-settle", "deepseek-toggle-state", "deepseek-select-state", "composer", "catalogue-validate", "send"]);
 let lastBridgeError = null;
 function noteBridgeError(commandType, siteId, code, field, dispatched) {
   if (!/^[A-Z][A-Z0-9_]{2,63}$/.test(code || "")) return;
@@ -134,6 +177,22 @@ const tabOnSite = (tab, siteId) => {
   return url === origin || url.startsWith(origin + "/")
     || url.startsWith(origin + "?") || url.startsWith(origin + "#");
 };
+const TAB_STATE_TIMEOUT_MS = 3000;
+// Chrome/Edge wording when no content script is listening in the
+// tab (orphaned by an extension update/reload, or never injected).
+const isNoReceiverError = (error) =>
+  /receiving end does not exist|could not establish connection/i
+    .test(error?.message || "");
+function sendTabMessage(tabId, message, timeoutMs) {
+  let timer = null;
+  return Promise.race([
+    chrome.tabs.sendMessage(tabId, message),
+    new Promise((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error("tab-state-timeout")), timeoutMs);
+    })
+  ]).finally(() => { if (timer) clearTimeout(timer); });
+}
 async function tabState(tab, siteId) {
   // Pinned tab off-origin (Continue-with-Google redirect): the
   // extension has no host permission there, so URL/title may be
@@ -154,8 +213,12 @@ async function tabState(tab, siteId) {
       session: "browser-managed", guidance: "manual-verification" };
   let state = tab.status === "loading" ? "loading" : "unknown";
   let contentExtensionVersion;
+  let guidance = "none";
   try {
-    const result = await chrome.tabs.sendMessage(tab.id, { type: "maxrouter-state" });
+    // Bounded: a hung renderer must not poison the per-site queue
+    // or the popup probe waiting on this state reply.
+    const result = await sendTabMessage(tab.id,
+      { type: "maxrouter-state" }, TAB_STATE_TIMEOUT_MS);
     if (["ready", "challenge", "login-required", "loading", "unknown"].includes(result?.state)) state = result.state;
     // Forward only the closed two-number display-version shape (or
     // "unknown"); a stale content script left in this already-open
@@ -164,19 +227,43 @@ async function tabState(tab, siteId) {
     if (typeof result?.extensionVersion === "string"
       && /^(?:\d+\.\d+|unknown)$/.test(result.extensionVersion))
       contentExtensionVersion = result.extensionVersion;
-  } catch {}
+  } catch (error) {
+    // No receiver in a finished-loading tab: the content script
+    // was orphaned by an extension update/reload (or the tab
+    // predates the extension). That is a distinct, recoverable
+    // state — reloading the tab re-injects the current script —
+    // not a generic unknown the gate waits on forever. While the
+    // tab is still loading, no receiver is expected, not orphaned.
+    if (isNoReceiverError(error) && tab.status !== "loading") {
+      state = "reload-required";
+      guidance = "reload-tab";
+    }
+  }
   return { tabId: tab.id, windowId: tab.windowId, origin: SITES[siteId].origin, state,
     ...(contentExtensionVersion !== undefined
       ? { contentExtensionVersion } : {}),
     session: "browser-managed",
-    guidance: state === "challenge" ? "manual-verification" : state === "login-required" ? "manual-sign-in" : "none" };
+    guidance: state === "challenge" ? "manual-verification" : state === "login-required" ? "manual-sign-in" : guidance };
 }
 // One pinned tab per site: the tab an op/open first used is the
 // conversation identity. Focus moving to another same-site tab
 // must not silently continue the follow-up in a different thread,
 // and a login redirect in the pinned tab must not spawn a
-// duplicate. The pin clears only when that tab is closed.
+// duplicate. The pin clears when that tab is closed — or, if the
+// pinned tab has been observed off-origin past the sign-in grace
+// below while another on-origin tab exists, the pin moves to that
+// tab: a pinned tab the user navigated away for good otherwise
+// bricks the site forever, with a healthy site tab never
+// considered. The grace keeps a genuine Continue-with-Google
+// redirect (minutes, same tab) from losing its pin to a stray
+// second tab mid-sign-in.
+const PIN_OFF_ORIGIN_GRACE_MS = 5 * 60 * 1000;
 const pinnedTabs = new Map();
+const pinnedOffOriginSince = new Map();
+function pinTab(siteId, tabId) {
+  pinnedTabs.set(siteId, tabId);
+  pinnedOffOriginSince.delete(siteId);
+}
 async function pinnedTab(siteId) {
   const tabId = pinnedTabs.get(siteId);
   if (tabId === undefined) return null;
@@ -185,23 +272,55 @@ async function pinnedTab(siteId) {
     if (tab) return tab;
   } catch {}
   pinnedTabs.delete(siteId);
+  pinnedOffOriginSince.delete(siteId);
   return null;
 }
-async function findTab(siteId) {
-  const pinned = await pinnedTab(siteId);
-  if (pinned) return pinned;
-  const tabs = await chrome.tabs.query({ url: `${SITES[siteId].origin}/*` });
-  if (!tabs.length) return null;
-  // Prefer the tab the user is looking at: active tab of the focused
-  // window, then any active tab, then most recently used.
+// Prefer the tab the user is looking at: active tab of the focused
+// window, then any active tab, then most recently used.
+async function preferredTab(tabs) {
   try {
     const focused = await chrome.windows.getLastFocused();
     const inFocused = tabs.find((tab) => tab.active && tab.windowId === focused?.id);
-    if (inFocused) { pinnedTabs.set(siteId, inFocused.id); return inFocused; }
+    if (inFocused) return inFocused;
   } catch {}
-  const found = tabs.find((tab) => tab.active)
-    || [...tabs].sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0];
-  if (found) pinnedTabs.set(siteId, found.id);
+  return tabs.find((tab) => tab.active)
+    || [...tabs].sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0]
+    || null;
+}
+async function otherOnOriginTab(siteId, excludeTabId) {
+  const tabs = await chrome.tabs.query({ url: `${SITES[siteId].origin}/*` });
+  return preferredTab(tabs.filter((tab) => tab.id !== excludeTabId
+    && tabOnSite(tab, siteId)));
+}
+// The pinned tab to use, or null. An off-origin pin inside its
+// grace (or with no on-origin alternative) is still returned, so
+// sign-in waits in that same tab and no duplicate is created.
+async function usablePinnedTab(siteId, { repin }) {
+  const pinned = await pinnedTab(siteId);
+  if (!pinned) return null;
+  if (tabOnSite(pinned, siteId)) {
+    pinnedOffOriginSince.delete(siteId);
+    return pinned;
+  }
+  const since = pinnedOffOriginSince.get(siteId);
+  if (since === undefined) {
+    pinnedOffOriginSince.set(siteId, Date.now());
+    return pinned;
+  }
+  if (Date.now() - since < PIN_OFF_ORIGIN_GRACE_MS) return pinned;
+  const other = await otherOnOriginTab(siteId, pinned.id)
+    .catch(() => null);
+  if (!other) return pinned;
+  if (repin) pinTab(siteId, other.id);
+  return other;
+}
+async function findTab(siteId) {
+  const pinned = await usablePinnedTab(siteId, { repin: true });
+  if (pinned) return pinned;
+  const tabs = await chrome.tabs.query({ url: `${SITES[siteId].origin}/*` });
+  if (!tabs.length) return null;
+  const found = await preferredTab(tabs);
+  if (found) pinTab(siteId, found.id);
   return found;
 }
 async function focusTab(tab) {
@@ -281,6 +400,8 @@ function validateOpResult(result, op) {
     // closed shape has no field entry).
     return { ok: false, error: result.error,
       dispatched: result.dispatched,
+      ...(ERROR_STAGES.has(result.errorStage)
+        ? { errorStage: result.errorStage } : {}),
       ...(BRIDGE_FIELDS.has(result.field)
         ? { field: result.field } : {}) };
   return { ok: false, error: "BROWSER_RESPONSE_INVALID", dispatched,
@@ -302,7 +423,7 @@ async function runOp(command) {
       // Create only when absent, in the existing browser window.
       tab = await chrome.tabs.create(
         { url: SITES[command.siteId].url, active: true });
-      pinnedTabs.set(command.siteId, tab.id);
+      pinTab(command.siteId, tab.id);
     }
     if (!tabOnSite(tab, command.siteId)) {
       // Pinned tab is mid-sign-in off-origin: proven not dispatched,
@@ -364,6 +485,14 @@ async function runOp(command) {
       && /message port closed/i.test(error?.message || ""))
       return { result: { ok: false,
         error: "BROWSER_TURN_UNCERTAIN", dispatched: true }, settled };
+    // No receiver at all: the tab's content script was orphaned
+    // by an extension update/reload, so nothing was dispatched
+    // and reloading that tab is the exact next step — name it
+    // instead of a generic tab-unavailable.
+    if (isNoReceiverError(error))
+      return { result: { ok: false,
+        error: "BROWSER_TAB_RELOAD_REQUIRED", dispatched: false },
+        settled };
     return { result: { ok: false,
       error: "BROWSER_TAB_UNAVAILABLE", dispatched: false }, settled };
   } finally {
@@ -411,7 +540,7 @@ async function openSite(siteId, site) {
   let created = false;
   if (!tab) {
     tab = await chrome.tabs.create({ url: site.url, active: true });
-    pinnedTabs.set(siteId, tab.id);
+    pinTab(siteId, tab.id);
     created = true;
   }
   await focusTab(tab);
@@ -478,7 +607,7 @@ async function handle(message) {
 // site-state uses.
 async function probeSite(siteId) {
   try {
-    let tab = await pinnedTab(siteId);
+    let tab = await usablePinnedTab(siteId, { repin: false });
     if (!tab) {
       const tabs = await chrome.tabs.query(
         { url: `${SITES[siteId].origin}/*` });
@@ -658,9 +787,33 @@ function setUpdateBadge(state) {
     const available = state?.ok === true
       && state.state === "update-available";
     void chrome.action?.setBadgeText({ text: available ? "NEW" : "" });
+    void chrome.action?.setTitle({ title: available
+      ? `MaxRouter update available: ${state.latestVersion || "new version"}`
+      : "MaxRouter" });
     if (available)
       void chrome.action?.setBadgeBackgroundColor({ color: "#b3261e" });
   } catch {}
+}
+// Timeouts cover the native host's own worst case
+// (src/browser/self-update.mjs SELF_UPDATE_LIMITS): every fetch
+// hop gets its own timeout and up to 5 redirects are followed,
+// so one fetch can take 6 hops. Check = release fetch
+// 6 x 30s = 180s. Apply = release fetch 180s + tarball download
+// 6 x 120s + SBOM download 6 x 120s = 1620s, plus local
+// extract/verify/replace. The old 45s/240s bounds fired first on
+// a slow connection: the user was told the update failed while
+// the host went on to replace the files, leaving new files under
+// a still-running old extension.
+const UPDATE_CHECK_TIMEOUT_MS = 210000;
+const UPDATE_APPLY_TIMEOUT_MS = 1800000;
+let updateSeq = 0;
+function scheduleExtensionReload() {
+  // Let the popup render the result, then reload so Chrome picks
+  // up the replaced extension files. Sign-ins and the
+  // native-host registration are untouched by a reload; open
+  // site tabs keep an orphaned content script until reloaded,
+  // which tabState now names as reload-required/reload-tab.
+  setTimeout(() => chrome.runtime.reload(), 1000);
 }
 function requestUpdate(type, timeoutMs, force = false) {
   // One request at a time, but an apply must never silently
@@ -671,20 +824,37 @@ function requestUpdate(type, timeoutMs, force = false) {
     return updateInFlight.then(() => requestUpdate(type, timeoutMs, force));
   }
   updateInFlightType = type;
+  const seq = ++updateSeq;
   const requestId = `upd-${Date.now().toString(36)}-`
     + Math.random().toString(36).slice(2, 10);
   updateInFlight = new Promise((resolve) => {
+    let timedOut = false;
     const timer = setTimeout(() => {
-      updateWaiters.delete(requestId);
-      resolve({ ok: false, error: "SELF_UPDATE_CHECK_FAILED" });
+      timedOut = true;
+      // The waiter stays registered: if the host still answers
+      // late, a late "updated" must reload the extension instead
+      // of being orphaned under replaced files. The timeout
+      // error names the operation that timed out.
+      resolve({ ok: false, error: type === "self-update-apply"
+        ? "SELF_UPDATE_APPLY_TIMEOUT" : "SELF_UPDATE_CHECK_TIMEOUT" });
     }, timeoutMs);
     updateWaiters.set(requestId, (message) => {
       clearTimeout(timer);
-      resolve(message && typeof message === "object"
-        ? message : { ok: false, error: "SELF_UPDATE_FAILED" });
+      updateWaiters.delete(requestId);
+      const state = message && typeof message === "object"
+        ? message : { ok: false, error: "SELF_UPDATE_FAILED" };
+      if (!timedOut) { resolve(state); return; }
+      // Late reply after the caller already got the timeout.
+      if (seq === updateSeq) {
+        updateState = state;
+        setUpdateBadge(state);
+      }
+      if (type === "self-update-apply" && state.ok === true
+        && state.state === "updated")
+        scheduleExtensionReload();
     });
     try {
-      connect().postMessage({ type, requestId, ...(force ? { force: true } : {}) });
+      connect(true).postMessage({ type, requestId, ...(force ? { force: true } : {}) });
     } catch {
       clearTimeout(timer);
       updateWaiters.delete(requestId);
@@ -693,23 +863,30 @@ function requestUpdate(type, timeoutMs, force = false) {
   }).then((state) => {
     updateInFlight = null;
     updateInFlightType = null;
-    updateState = state;
-    setUpdateBadge(state);
+    if (seq === updateSeq && state?.ok === true) {
+      updateState = state;
+      setUpdateBadge(state);
+    } else if (seq === updateSeq
+      && updateState?.state === "update-available") {
+      // A failed recheck does not un-know a known update: keep the
+      // badge and the Update button until a check proves otherwise.
+      setUpdateBadge(updateState);
+    } else if (seq === updateSeq) {
+      updateState = state;
+      setUpdateBadge(state);
+    }
     return state;
   });
   return updateInFlight;
 }
 function checkForUpdate(force = false) {
-  return requestUpdate("self-update-check", 45000, force);
+  return requestUpdate("self-update-check", UPDATE_CHECK_TIMEOUT_MS, force);
 }
 async function applyUpdate() {
-  const state = await requestUpdate("self-update-apply", 240000);
-  if (state?.ok === true && state.state === "updated") {
-    // Let the popup render the result, then reload so Chrome
-    // picks up the replaced extension files. Tabs, sign-ins and
-    // the native-host registration are untouched by a reload.
-    setTimeout(() => chrome.runtime.reload(), 1000);
-  }
+  const state = await requestUpdate(
+    "self-update-apply", UPDATE_APPLY_TIMEOUT_MS);
+  if (state?.ok === true && state.state === "updated")
+    scheduleExtensionReload();
   return state;
 }
 chrome.runtime.onMessage?.addListener((message, _sender, sendResponse) => {

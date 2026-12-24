@@ -12,7 +12,7 @@ npm test
 npm pack --dry-run
 ```
 
-Node 20+ is required. Real provider use additionally requires a graphical desktop and installed Chrome/Edge. Test Chromium can be headless because tests do not authenticate to Google or a provider. `MULTIVERSE_TEST_CHROMIUM` can point the test harness to an already installed binary; this is not a production headless-auth option.
+Node 20+ is required. Real provider use additionally requires a graphical desktop and installed Chrome/Edge. Test Chromium can be headless because tests do not authenticate to Google or a provider. `MAXROUTER_TEST_CHROMIUM` can point the test harness to an already installed binary; this is not a production headless-auth option.
 
 ## Mapping changes
 

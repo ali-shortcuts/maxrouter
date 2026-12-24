@@ -3,6 +3,9 @@ import {
   sanitizeBugEvent, sanitizeTurnEvent, sanitizedBugRecord
 } from "../../src/browser/bug-monitor.mjs"
 import { BrowserRuntime } from "../../src/browser/runtime.mjs"
+import {
+  validateExistingBrowserResponse
+} from "../../src/browser/existing-browser.mjs"
 
 // Live connect/chat monitor spam + wrong nextAction (v0.4 lane):
 // one failure must produce one terminal event, host polling of a
@@ -92,7 +95,7 @@ test("nextAction names the step that actually unblocks", () => {
     ["ARENA_TERMS_HUMAN_CHOICE_REQUIRED", false, "terms-required", "accept-terms-manually-or-stop"],
     ["BROWSER_GOOGLE_NOT_AVAILABLE", false, "login-required", "reconnect-website"],
     ["BROWSER_ACCOUNT_NOT_CONNECTED", false, "not-connected", "reconnect-website"],
-    ["BROWSER_ACCOUNT_NOT_FOUND", false, "not-connected", "reconnect-website"],
+    ["BROWSER_ACCOUNT_NOT_FOUND", false, "account-not-found", "enable-account-or-choose-another"],
     ["BROWSER_NOT_READY", false, "not-connected", "reconnect-website"],
     ["BROWSER_SESSION_TAB_CLOSED", false, "not-connected", "reconnect-website"],
     ["BROWSER_MODEL_REQUIRED", false, "model-unavailable", "choose-another-model"],
@@ -146,4 +149,49 @@ test("codeless blocked particles derive cause/nextAction from their stage", () =
   const verification = sanitizedBugRecord("arena",
     { step: "verification-seen", outcome: "blocked", dispatchCount: 0 })
   expect(verification.detail.nextAction).toBe("solve-verification-in-site-tab")
+})
+
+test("hourly host polling notes coalesce across the poll cadence", async () => {
+  const { runtime, events } = runtimeWithSink()
+  let now = 1_700_000_000_000
+  runtime.catalogueClock = () => now
+  try {
+    // Owner monitor shape: identical note once per hour per site.
+    for (let hour = 0; hour < 5; hour++) {
+      runtime.noteDiscoveryError("BROWSER_ACCOUNT_NOT_CONNECTED")
+      now += 3_600_000
+    }
+    await runtime.flushBugRecords()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(events.filter(
+      (e) => e.error?.code === "BROWSER_ACCOUNT_NOT_CONNECTED"))
+      .toHaveLength(1)
+    // A changed code is new evidence and records immediately.
+    runtime.noteDiscoveryError("BROWSER_LAYOUT_CHANGED")
+    await runtime.flushBugRecords()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(events.filter(
+      (e) => e.error?.code === "BROWSER_LAYOUT_CHANGED"))
+      .toHaveLength(1)
+  } finally { await runtime.dispose().catch(() => {}) }
+})
+
+test("response validation names the rejected field, never its value", () => {
+  const cases = [
+    [{ requestId: "request-1", ok: true, siteId: "arena",
+      origin: "https://evil.example" }, "origin"],
+    [{ requestId: "request-1", ok: true, state: "bogus" }, "state"],
+    [{ requestId: "request-1", ok: false }, "error"],
+    [{ requestId: "request-1", ok: true,
+      models: [{ label: "X" }] }, "models"],
+    [{ requestId: "request-1", ok: true, extensionVersion: "0.7.1" },
+      "extensionVersion"]
+  ]
+  for (const [reply, field] of cases) {
+    let caught = null
+    try { validateExistingBrowserResponse(reply, "request-1") }
+    catch (error) { caught = error }
+    expect(caught?.message).toContain("EXISTING_BROWSER_RESPONSE_INVALID")
+    expect(caught?.validationField).toBe(field)
+  }
 })

@@ -1,5 +1,5 @@
 // Real Chromium tests against a LOCAL fixture, not a live-provider claim.
-// Set MULTIVERSE_TEST_CHROMIUM to a browser executable or install with
+// Set MAXROUTER_TEST_CHROMIUM to a browser executable or install with
 // npx playwright-core install chromium. No Google account is used here.
 import { before, after, test as nodeTest } from "node:test"
 // CI shards this long file by registration order across runners
@@ -30,13 +30,13 @@ import { clickUIControl, assertReady, freshChat, discoverModels, discoverUIModel
 import { ARENA_SECTIONS, ArenaSectionSwitcher, createArenaSwitcherFixtureDom } from "../../src/browser/arena-switcher.mjs"
 // Sniffer diagnostics log must never write into the real profile root
 // during fixture runs.
-process.env.MULTIVERSE_BROWSER_DIR ||= join(tmpdir(), "oma-ui-node-diagnostics")
+process.env.MAXROUTER_BROWSER_DIR ||= join(tmpdir(), "oma-ui-node-diagnostics")
 
 let browser
 before(async () => {
   browser = await chromium.launch({
     headless: true,
-    ...(process.env.MULTIVERSE_TEST_CHROMIUM ? { executablePath: process.env.MULTIVERSE_TEST_CHROMIUM } : {}),
+    ...(process.env.MAXROUTER_TEST_CHROMIUM ? { executablePath: process.env.MAXROUTER_TEST_CHROMIUM } : {}),
     args: ["--disable-dev-shm-usage"]
   })
 })
@@ -948,6 +948,7 @@ test("unmapped browser (AskAI) opens the site but cannot confirm credentials or 
   const { context, page, submissions } = await fixture({}, target)
   const runtime = new BrowserRuntime("askai")
   runtime.context = async () => context
+  const cataloguesBefore = runtime.catalogues.size
   try {
     await page.goto("about:blank")
     const flow = await runtime.authorize()
@@ -958,7 +959,7 @@ test("unmapped browser (AskAI) opens the site but cannot confirm credentials or 
     const response = await fetch(helperUrl(runtime), { method: "POST", headers: { origin: new URL(helperUrl(runtime)).origin } })
     assert.equal(response.status, 409)
     assert.ok((await response.text()).includes("BROWSER_MAPPING_REQUIRED"))
-    assert.equal(runtime.catalogues.size, 0)
+    assert.equal(runtime.catalogues.size, cataloguesBefore)
     assert.equal(submissions.length, 0)
     await runtime.dispose()
     await assert.rejects(flow.callback(), /BROWSER_MAPPING_REQUIRED/)
@@ -1051,7 +1052,7 @@ test("browser-managed session persists on restart but never crosses account/site
   const otherSite = await profilePath("arena", profile, { root })
   const options = {
     headless: true,
-    ...(process.env.MULTIVERSE_TEST_CHROMIUM ? { executablePath: process.env.MULTIVERSE_TEST_CHROMIUM } : {}),
+    ...(process.env.MAXROUTER_TEST_CHROMIUM ? { executablePath: process.env.MAXROUTER_TEST_CHROMIUM } : {}),
     args: ["--disable-dev-shm-usage"]
   }
   async function open(path, write = false) {
@@ -1224,7 +1225,7 @@ test("host bridge preserves identity across two turns and exposes close/list act
   try {
     const model = Object.keys(await hooks.provider.models({}, { auth }))[0]
     const loader = await hooks.auth.loader(async () => auth)
-    const headers = { "x-multiverse-conversation-id": "sdk-session" }
+    const headers = { "x-maxrouter-conversation-id": "sdk-session" }
     const send = (messages) => loader.fetch("https://multiverse-browser.invalid/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model, messages }) })
     const firstMessages = [{ role: "user", content: "first" }]
     const response = await send(firstMessages)
@@ -2452,6 +2453,7 @@ test("arena: synthetic selectors without explicit catalogue scope fail confirmat
   const { context, submissions } = await fixture({}, siteById("arena"))
   const runtime = new BrowserRuntime("arena", { selectors, timeoutMs: 20000 })
   runtime.context = async () => context
+  const cataloguesBefore = runtime.catalogues.size
   try {
     const flow = await runtime.authorize("browser")
     const origin = new URL(helperUrl(runtime)).origin
@@ -2459,7 +2461,7 @@ test("arena: synthetic selectors without explicit catalogue scope fail confirmat
     assert.equal(response.status, 409)
     assert.match(await response.text(), /BROWSER_MAPPING_REQUIRED/)
     assert.equal(submissions.length, 0)
-    assert.equal(runtime.catalogues.size, 0)
+    assert.equal(runtime.catalogues.size, cataloguesBefore)
   } finally { await runtime.dispose(); await context.close() }
 })
 
@@ -2560,7 +2562,7 @@ test("OpenCode 2 setup routes streamed Requests locally, reuses conversations an
         } else controller.close()
       } })
       return options.fetch(new Request(`${options.baseURL}/chat/completions`, {
-        method: "POST", headers: { "x-multiverse-conversation-id": "opencode2-account-session" }, body, duplex: "half"
+        method: "POST", headers: { "x-maxrouter-conversation-id": "opencode2-account-session" }, body, duplex: "half"
       }))
     }
     const firstMessages = [{ role: "user", content: "first account question" }]
@@ -2616,9 +2618,8 @@ test("MCP agent tools use actual browser runtime, isolate agent conversations an
   await writeFile(join(configRoot, "browser.json"),
     JSON.stringify({ sites: { g4f: { selectors: g4fSelectors, existingBrowser: false } } }))
   const previousConfig = [process.env.MAXROUTER_CONFIG_DIR,
-    process.env.MULTIVERSE_CONFIG_DIR]
+    process.env.MAXROUTER_CONFIG_DIR]
   process.env.MAXROUTER_CONFIG_DIR = configRoot
-  delete process.env.MULTIVERSE_CONFIG_DIR
   const harness = new BrowserHarness({ connections: { g4f: newProfileId() }, runtimeFactory: () => runtime })
   const [a, b] = InMemoryTransport.createLinkedPair()
   const server = createMcpServer(harness)
@@ -2631,34 +2632,34 @@ test("MCP agent tools use actual browser runtime, isolate agent conversations an
   try {
     await server.connect(a)
     await client.connect(b)
-    const { models } = await call("multiverse_models", { site: "g4f" })
+    const { models } = await call("maxrouter_models", { site: "g4f" })
     assert.equal(models.length, 2)
     assert.equal(submissions.length, 0)
     const messages = [{ role: "user", content: "planner first turn" }]
     const input = { site: "g4f", model: models[0].id, messages, agent: "planner", conversationId: "shared-host-session" }
-    const first = await call("multiverse_chat", input)
-    const other = await call("multiverse_chat", { ...input, agent: "reviewer" })
+    const first = await call("maxrouter_chat", input)
+    const other = await call("maxrouter_chat", { ...input, agent: "reviewer" })
     assert.notEqual(other.conversationId, first.conversationId)
-    const crossAgent = await client.callTool({ name: "multiverse_chat", arguments: { ...input, agent: "reviewer", conversationId: first.conversationId } })
+    const crossAgent = await client.callTool({ name: "maxrouter_chat", arguments: { ...input, agent: "reviewer", conversationId: first.conversationId } })
     assert.equal(crossAgent.isError, true)
     assert.equal(JSON.parse(crossAgent.content[0].text).error, "BROWSER_CONVERSATION_CONFLICT")
     messages.push({ role: "assistant", content: first.text }, { role: "user", content: "planner follow-up" })
-    const second = await call("multiverse_chat", { ...input, conversationId: first.conversationId })
+    const second = await call("maxrouter_chat", { ...input, conversationId: first.conversationId })
     assert.equal(second.conversationId, first.conversationId)
     assert.equal(submissions.length, 3)
     assert.ok(submissions[2].prompt.includes("planner follow-up"))
     assert.ok(!submissions[2].prompt.includes("planner first turn"))
-    assert.equal((await call("multiverse_chat", { ...input, conversationId: first.conversationId })).cached, true)
+    assert.equal((await call("maxrouter_chat", { ...input, conversationId: first.conversationId })).cached, true)
     assert.equal(submissions.length, 3)
-    assert.equal((await call("multiverse_close_conversation", { site: "g4f", conversationId: first.conversationId, agent: "reviewer" })).closed, false)
-    assert.equal((await call("multiverse_close_conversation", { site: "g4f", conversationId: first.conversationId, agent: "planner" })).closed, true)
+    assert.equal((await call("maxrouter_close_conversation", { site: "g4f", conversationId: first.conversationId, agent: "reviewer" })).closed, false)
+    assert.equal((await call("maxrouter_close_conversation", { site: "g4f", conversationId: first.conversationId, agent: "planner" })).closed, true)
     assert.equal(context.pages().length, 2) // catalogue + the other agent's tab
   } finally {
     await client.close(); await server.close(); await harness.dispose(); await context.close()
-    ;[process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR] =
+    ;[process.env.MAXROUTER_CONFIG_DIR, process.env.MAXROUTER_CONFIG_DIR] =
       previousConfig
     if (previousConfig[0] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
-    if (previousConfig[1] === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
+    if (previousConfig[1] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
     await rm(configRoot, { recursive: true, force: true })
   }
 })
@@ -2679,9 +2680,8 @@ test("MCP agent recovers a new Duck.ai session only on a safe same-origin reopen
   await writeFile(join(configRoot, "browser.json"),
     JSON.stringify({ sites: { duckai: { existingBrowser: false } } }))
   const previousConfig = [process.env.MAXROUTER_CONFIG_DIR,
-    process.env.MULTIVERSE_CONFIG_DIR]
+    process.env.MAXROUTER_CONFIG_DIR]
   process.env.MAXROUTER_CONFIG_DIR = configRoot
-  delete process.env.MULTIVERSE_CONFIG_DIR
   const harness = new BrowserHarness({ connections: { duckai: profile }, runtimeFactory: () => runtime })
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair()
   const server = createMcpServer(harness)
@@ -2694,12 +2694,12 @@ test("MCP agent recovers a new Duck.ai session only on a safe same-origin reopen
   try {
     await server.connect(serverTransport)
     await client.connect(clientTransport)
-    const { models } = await call("multiverse_models", { site: "duckai" })
+    const { models } = await call("maxrouter_models", { site: "duckai" })
     const firstInput = {
       site: "duckai", model: models[0].id, agent: "planner", conversationId: "mcp-session-one",
       messages: [{ role: "user", content: "first local MCP fixture turn" }]
     }
-    const first = await call("multiverse_chat", firstInput)
+    const first = await call("maxrouter_chat", firstInput)
     assert.equal(first.text, "Fixture answer")
     assert.equal(submissions.length, 1)
     const entry = [...runtime.pool(profile).entries.values()][0]
@@ -2710,13 +2710,13 @@ test("MCP agent recovers a new Duck.ai session only on a safe same-origin reopen
     await entry.page.close()
     await page.close()
     assert.equal(entry.page.isClosed(), true)
-    const closedContinuation = await client.callTool({ name: "multiverse_chat", arguments: firstInput })
+    const closedContinuation = await client.callTool({ name: "maxrouter_chat", arguments: firstInput })
     assert.equal(closedContinuation.isError, true)
     assert.match(JSON.parse(closedContinuation.content[0].text).error, /^BROWSER_(SESSION_TAB_CLOSED|CONVERSATION_CLOSED)$/)
     assert.equal(submissions.length, 1, "the previous turn is never replayed on a different page")
     const reopened = await context.newPage()
     await reopened.goto(site.url)
-    const second = await call("multiverse_chat", {
+    const second = await call("maxrouter_chat", {
       ...firstInput, conversationId: "mcp-session-two",
       messages: [{ role: "user", content: "independent local MCP fixture turn" }]
     })
@@ -2725,10 +2725,10 @@ test("MCP agent recovers a new Duck.ai session only on a safe same-origin reopen
     assert.equal(submissions[1].prompt.includes("independent local MCP fixture turn"), true)
   } finally {
     await client.close(); await server.close(); await harness.dispose(); await context.close()
-    ;[process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR] =
+    ;[process.env.MAXROUTER_CONFIG_DIR, process.env.MAXROUTER_CONFIG_DIR] =
       previousConfig
     if (previousConfig[0] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
-    if (previousConfig[1] === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
+    if (previousConfig[1] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
     await rm(configRoot, { recursive: true, force: true })
   }
 })
@@ -2787,9 +2787,9 @@ test("cancelled queued close preserves the real fixture tab and its next exact c
 
 
 test("saved picker-type replacements reach actual runtime discovery, two turns and cache", async () => {
-  const previous = process.env.MULTIVERSE_CONFIG_DIR
+  const previous = process.env.MAXROUTER_CONFIG_DIR
   const root = await mkdtemp(join(tmpdir(), "multiverse-runtime-config-"))
-  process.env.MULTIVERSE_CONFIG_DIR = root
+  process.env.MAXROUTER_CONFIG_DIR = root
   const custom = { modelTrigger: "#config-picker", modelOptions: '[role="menuitemradio"]', modelIdAttribute: "data-model-id" }
   const { modelSelect, ...chatSelectors } = selectors
   try {
@@ -2838,8 +2838,8 @@ test("saved picker-type replacements reach actual runtime discovery, two turns a
       } finally { await runtime?.dispose(); await context.close() }
     }
   } finally {
-    if (previous === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
-    else process.env.MULTIVERSE_CONFIG_DIR = previous
+    if (previous === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    else process.env.MAXROUTER_CONFIG_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
 })
@@ -3260,13 +3260,14 @@ for (const id of ["t3-chat"]) {
     context.addCookies = async () => { imports++; throw new Error("must-not-import") }
     const runtime = new BrowserRuntime(id)
     runtime.context = async () => context
+    const cataloguesBefore = runtime.catalogues.size
     try {
       await assert.rejects(runtime.authorize("cookies"), /BROWSER_MAPPING_REQUIRED/)
       await assert.rejects(runtime.authorize("cookies"), /no browser was opened and no profile was created/)
       assert.equal(imports, 0)
       assert.equal(visits, 0)
       assert.equal(sitePage.url(), "about:blank")
-      assert.equal(runtime.catalogues.size, 0)
+      assert.equal(runtime.catalogues.size, cataloguesBefore)
       assert.equal(runtime.helpers.size, 0)
       assert.equal(runtime.authorization, undefined)
     } finally { await runtime.dispose(); await context.close() }
@@ -3416,6 +3417,7 @@ for (const [status, code] of [[403, "BROWSER_ACCESS_DENIED"], [429, "BROWSER_RAT
     })
     const runtime = new BrowserRuntime("duckai", { selectors })
     runtime.context = async () => context
+    const cataloguesBefore = runtime.catalogues.size
     try {
       const flow = await runtime.authorize("cookies")
       assert.equal(flow.url, "")
@@ -3441,7 +3443,7 @@ for (const [status, code] of [[403, "BROWSER_ACCESS_DENIED"], [429, "BROWSER_RAT
       assert.equal((await fetch(helperUrl(runtime), { method: "POST", headers: { origin } })).status, 409)
       assert.equal(visits, 1)
       assert.equal(mutations, 1)
-      assert.equal(runtime.catalogues.size, 0)
+      assert.equal(runtime.catalogues.size, cataloguesBefore)
       await helper.getByRole("button", { name: "Cancel connection", exact: true }).click()
       await assert.rejects(flow.callback(), /BROWSER_SIGN_IN_CANCELLED/)
     } finally { await runtime.dispose(); await context.close() }
@@ -3493,9 +3495,8 @@ for (const accept of [false, true]) {
     await writeFile(join(configRoot, "browser.json"),
       JSON.stringify({ sites: { gemma: { existingBrowser: false } } }))
     const previousConfig = [process.env.MAXROUTER_CONFIG_DIR,
-      process.env.MULTIVERSE_CONFIG_DIR]
+      process.env.MAXROUTER_CONFIG_DIR]
     process.env.MAXROUTER_CONFIG_DIR = configRoot
-    delete process.env.MULTIVERSE_CONFIG_DIR
     let opened
     const helperReady = new Promise((resolve) => { opened = resolve })
     const saved = [], deleted = [], errors = []
@@ -3535,10 +3536,10 @@ for (const accept of [false, true]) {
       await runtime.dispose()
       await running?.catch(() => {})
       await context.close()
-      ;[process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR] =
+      ;[process.env.MAXROUTER_CONFIG_DIR, process.env.MAXROUTER_CONFIG_DIR] =
         previousConfig
       if (previousConfig[0] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
-      if (previousConfig[1] === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
+      if (previousConfig[1] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
       await rm(configRoot, { recursive: true, force: true })
     }
   })
@@ -4889,7 +4890,7 @@ test("proven not-dispatched click recovers once via Enter, exactly one dispatch"
     let sendDisabled = false
     page.locator = (selector, ...args) => {
       const raw = locate(selector, ...args)
-      if (typeof selector !== "string" || !selector.includes("data-multiverse-send")) return raw
+      if (typeof selector !== "string" || !selector.includes("data-maxrouter-send")) return raw
       return new Proxy(raw, {
         get(target, property) {
           if (property === "click") return async (options) => {

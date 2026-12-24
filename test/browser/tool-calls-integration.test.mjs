@@ -423,11 +423,11 @@ test("quoted or merely discussed near-markers stay text", () => {
   expect(classifySiteToolResponse(drifted, disabled).reason).toBe("tools-disabled-call")
 })
 
-test("exact dual-accept markers still execute; near-marker in arguments is data", () => {
+test("exact MAXROUTER marker executes, legacy never; near-marker in arguments is data", () => {
   const p = policy()
   expect(classifySiteToolResponse(call("run_shell", { command: "ls" }), p).kind).toBe("tool-call")
   const legacy = `${LEGACY_TOOL_CALL_OPEN}\n${JSON_BODY}\n${LEGACY_TOOL_CALL_CLOSE}`
-  expect(classifySiteToolResponse(legacy, p).kind).toBe("tool-call")
+  expect(classifySiteToolResponse(legacy, p).kind).not.toBe("tool-call")
   const content = "doc: [[maxrouter_tool_call]] and \uFF3B\uFF3BMAXROUTER_TOOL_CALL\uFF3D\uFF3D"
   const parsed = parseSiteToolCall(call("write_file", { path: "d.md", content }), p)
   expect(JSON.parse(parsed.function.arguments).content).toBe(content)

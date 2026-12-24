@@ -4,12 +4,12 @@ import { reviewPublicUI, REVIEW_PICKERS, ARENA_SURFACES, ARENA_PUBLIC_REVIEW_PAT
 import { arenaInspectionCommand, arenaModelInventory } from "../../bin/inspect-arena-menus.mjs"
 
 test("public review cannot accidentally inspect a local browser or run without explicit opt in", async () => {
-  const previous = process.env.MULTIVERSE_PUBLIC_UI_REVIEW
-  delete process.env.MULTIVERSE_PUBLIC_UI_REVIEW
+  const previous = process.env.MAXROUTER_PUBLIC_UI_REVIEW
+  delete process.env.MAXROUTER_PUBLIC_UI_REVIEW
   try { await expect(reviewPublicUI()).rejects.toThrow("PUBLIC_UI_REVIEW_OPT_IN_REQUIRED") }
   finally {
-    if (previous === undefined) delete process.env.MULTIVERSE_PUBLIC_UI_REVIEW
-    else process.env.MULTIVERSE_PUBLIC_UI_REVIEW = previous
+    if (previous === undefined) delete process.env.MAXROUTER_PUBLIC_UI_REVIEW
+    else process.env.MAXROUTER_PUBLIC_UI_REVIEW = previous
   }
 })
 test("public review is not chat acceptance and has no login, typing, cookie or trace capture", () => {
@@ -38,7 +38,7 @@ test("Arena-only public review excludes previously rate-limited routes and all o
   expect(ARENA_SURFACES.filter((surface) => ARENA_PUBLIC_REVIEW_PATHS.includes(surface.path)).map((surface) => surface.id))
     .toEqual(["direct", "text-direct", "side-by-side", "agent", "code"])
   const source = readFileSync(new URL("../../scripts/review-public-ui.mjs", import.meta.url), "utf8")
-  expect(source).toContain('process.env.MULTIVERSE_ARENA_SURFACE_REVIEW === "yes"')
+  expect(source).toContain('process.env.MAXROUTER_ARENA_SURFACE_REVIEW === "yes"')
   expect(source).toContain('SITES.filter((site) => site.id === "arena")')
   const workflow = readFileSync(new URL("../../.github/workflows/ci.yml", import.meta.url), "utf8")
   expect(workflow).toContain("[arena-surface-review]")
@@ -86,7 +86,7 @@ test("Arena public surfaces inspect observed Mode, Modality and up to two Model 
 test("guest message research requires an independent explicit opt-in and is limited to G4F", () => {
   const source = readFileSync(new URL("../../scripts/review-public-ui.mjs", import.meta.url), "utf8")
   expect(source).toContain('site.id === "g4f"')
-  expect(source).toContain('process.env.MULTIVERSE_GUEST_CHAT_REVIEW === "yes"')
+  expect(source).toContain('process.env.MAXROUTER_GUEST_CHAT_REVIEW === "yes"')
   expect(source.match(/await sendChat\(/g)).toHaveLength(1)
   expect(source).toContain('prompt: "Reply with the single word OK."')
   expect(source).not.toContain("row.guestChat.response =")
@@ -109,7 +109,7 @@ test("Arena inspector summarizes latest model labels per surface without merging
     { site: "arena", view: "code", capturedAt: "2026-12-19T10:03:00Z", menus: [modelMenu(["Code model"])] }
   ]
   const inventory = arenaModelInventory(snapshots)
-  expect(inventory.format).toBe("multiverse-arena-model-inventory-v1")
+  expect(inventory.format).toBe("maxrouter-arena-model-inventory-v1")
   expect(inventory.capturedSurfaceCount).toBe(4)
   expect(inventory.byView.direct.modelPickers[0].options.map((option) => option.label))
     .toEqual(["Current model", "Common model"])

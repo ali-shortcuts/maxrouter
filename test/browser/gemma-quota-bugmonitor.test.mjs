@@ -63,7 +63,7 @@ function mockPage({ quotaAtStart = false, quotaAfterSend = false, priorAnswers =
       if (selector === SELECTORS.busy) return control({ evaluateAll: async (fn) => fn([]) })
       if (selector === SELECTORS.composer)
         return control({ fill: async (text) => { state.composerValue = text } })
-      if (selector === SELECTORS.send || selector.startsWith("[data-multiverse-send="))
+      if (selector === SELECTORS.send || selector.startsWith("[data-maxrouter-send="))
         return control({
           click: async (options) => {
             if (options?.trial) return

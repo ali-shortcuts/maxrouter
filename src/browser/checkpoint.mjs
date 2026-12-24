@@ -1111,10 +1111,17 @@ export class CheckpointStore {
 // switch choices with full information.
 export function verifyResume(checkpoint, {
   siteId, profileId, modelId, messageKeys = [],
-  tailRole = null, tailToolCallId = null, allowProfileRebind = false
+  tailRole = null, tailToolCallId = null, allowProfileRebind = false,
+  now = Date.now()
 } = {}) {
   validateCheckpoint(checkpoint)
   const mismatches = []
+  // Expiry refuses resume exactly like a corrupt/mismatched record:
+  // an expired checkpoint is evidence, never a dispatchable resume.
+  // A non-finite clock proves nothing about expiry, so it fails
+  // closed the same way.
+  if (!Number.isFinite(now) || now >= checkpoint.expiresAt)
+    mismatches.push("BROWSER_CHECKPOINT_EXPIRED")
   if (siteId !== checkpoint.siteId) mismatches.push("BROWSER_CHECKPOINT_SITE_MISMATCH")
   const profileMatches = typeof profileId === "string" && profileId
     && profileHashOf(checkpoint.siteId, profileId) === checkpoint.profileHash

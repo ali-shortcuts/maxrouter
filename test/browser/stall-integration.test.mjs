@@ -31,7 +31,7 @@ const TOOLS = [{
   }
 }]
 const envelope = (name, args) =>
-  `[[MULTIVERSE_TOOL_CALL]]\n${JSON.stringify({ name, arguments: args })}\n[[/MULTIVERSE_TOOL_CALL]]`
+  `[[MAXROUTER_TOOL_CALL]]\n${JSON.stringify({ name, arguments: args })}\n[[/MAXROUTER_TOOL_CALL]]`
 
 function fakePage(state) {
   const node = () => ({
@@ -366,7 +366,7 @@ test("F4: repair exhaustion refuses identical retry, new deliberate message cont
   const f = await fixture()
   try {
     f.scriptSend(async (n) => n <= 3
-      ? "[[MULTIVERSE_TOOL_CALL]] not json [[/MULTIVERSE_TOOL_CALL]]"
+      ? "[[MAXROUTER_TOOL_CALL]] not json [[/MAXROUTER_TOOL_CALL]]"
       : "recovered answer")
     const request = [{ role: "user", content: "do the task" }]
     await expect(f.turn(request, { tools: TOOLS, tool_choice: "required" }))

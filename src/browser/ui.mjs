@@ -3348,8 +3348,8 @@ export async function resolveSendControl(page, selectors, { settleMs = 5000, sig
     // Bounded by the settle window: a hanging evaluate is unknown,
     // never a reason to outlive the caller's bound or a cancel.
     const candidates = await withBoundedRead(() => page.evaluate(({ composerSelector, sendSelector, excludeSelectors, token }) => {
-      for (const stale of document.querySelectorAll("[data-multiverse-send]"))
-        stale.removeAttribute("data-multiverse-send")
+      for (const stale of document.querySelectorAll("[data-maxrouter-send]"))
+        stale.removeAttribute("data-maxrouter-send")
       const visible = (node) => {
         const rect = node.getBoundingClientRect()
         if (rect.width <= 0 || rect.height <= 0) return false
@@ -3391,7 +3391,7 @@ export async function resolveSendControl(page, selectors, { settleMs = 5000, sig
         if (tier === null && submitTyped) tier = 4
         if (tier === null) return
         if (!near(node, rect)) return
-        node.setAttribute("data-multiverse-send", `${token}-${index}`)
+        node.setAttribute("data-maxrouter-send", `${token}-${index}`)
         found.push({
           index, tier,
           disabled: node.matches(":disabled") || node.getAttribute("aria-disabled") === "true",
@@ -3429,7 +3429,7 @@ export async function resolveSendControl(page, selectors, { settleMs = 5000, sig
         const sorted = [...pool].sort((a, b) => b.area - a.area)
         if (sorted[0].area >= sorted[1].area * 2) winner = sorted[0]
       }
-      if (winner) return page.locator(`[data-multiverse-send="${token}-${winner.index}"]`)
+      if (winner) return page.locator(`[data-maxrouter-send="${token}-${winner.index}"]`)
       ambiguous = true
     }
     if (Date.now() >= deadline)

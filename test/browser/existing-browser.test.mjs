@@ -272,3 +272,20 @@ describe("existing-browser Magpie route (simulated extension)", () => {
       "request-1", "chat-turn")).toThrow()
   })
 })
+
+test("layout failure reply carries the exact inner stage; planted stages refuse", () => {
+  const reply = validateExistingBrowserResponse({
+    requestId: "request-1", ok: false, siteId: "deepseek",
+    error: "BROWSER_LAYOUT_CHANGED", dispatched: false,
+    errorStage: "deepseek-composer" }, "request-1", "discover-models")
+  expect(reply.errorStage).toBe("deepseek-composer")
+  expect(() => validateExistingBrowserResponse({
+    requestId: "request-1", ok: false, siteId: "deepseek",
+    error: "BROWSER_LAYOUT_CHANGED", dispatched: false,
+    errorStage: "secret prompt text" }, "request-1", "discover-models"))
+    .toThrow()
+  expect(() => validateExistingBrowserResponse({
+    requestId: "request-1", ok: true, siteId: "deepseek",
+    models: [], errorStage: "composer" }, "request-1", "discover-models"))
+    .toThrow()
+})

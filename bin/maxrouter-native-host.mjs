@@ -41,6 +41,13 @@ import {
   collectPopupStatus, validatePopupRequest
 } from "../src/browser/extension-popup.mjs"
 import { recordBugEvent } from "../src/browser/bug-monitor.mjs"
+import { ensureProfileRootMigrated } from "../src/browser/profiles.mjs"
+
+// One-root migration first: the token/manifest may still live in a
+// previous config folder; move them under ~/.local/share/maxrouter/
+// before resolving paths. Failure leaves legacy paths authoritative
+// for profiles; setup can be re-run to rewrite token/manifest.
+await ensureProfileRootMigrated().catch(() => null)
 
 const basePaths = existingBrowserPaths()
 // This host's own package version (two-number display form), reported
@@ -115,52 +122,28 @@ const decoder = new NativeMessageDecoder()
 // owner-only config directory, never in the install folder.
 const installRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const updateStateDir = join(basePaths.configDir, "updates")
-process.stdin.on("data", (chunk) => {
-  let messages
-  try { messages = decoder.push(chunk) } catch { process.exit(1) }
-  for (const message of messages) {
-    if (message?.type === "popup-status"
-      || message?.type === "popup-export") {
-      void handlePopupRequest(message)
-      continue
-    }
-    if (message?.type === "self-update-check"
-      || message?.type === "self-update-apply") {
-      void handleSelfUpdateRequest(message, {
-        installRoot, stateDir: updateStateDir
-      }).then((reply) => {
-        try { process.stdout.write(encodeNativeMessage(reply)) }
-        catch {}
-      })
-      continue
-    }
-    const waiter = pending.get(message?.requestId)
-    if (!waiter) continue
-    pending.delete(message.requestId)
-    try {
-      const validated = validateExistingBrowserResponse(
-        message, message.requestId, waiter.type)
-      if (/^\d+\.\d+$/.test(validated.extensionVersion || ""))
-        lastExtensionVersion = validated.extensionVersion
-      waiter.resolve(validated)
-    } catch (error) {
-      // Name the exact rejected field on the error so the IPC
-      // handler records it in the monitor particle.
-      try {
-        error.field = bridgeResponseField(message, waiter.type)
-        error.validationField = error.field
-      } catch {}
-      waiter.reject(error)
-    }
-  }
-})
 // Set once this host owns the IPC socket; only the owner removes it.
 let ownedIpcPath = null
+// Self-update applies in flight. Exiting mid-apply (extension
+// close, stdin end, decoder/server error) can leave half-old/
+// half-new install files and a stale update.lock with no rollback
+// run, so every exit path after the IPC claim waits for applies
+// to settle first. The set is bounded by the extension's own
+// one-update-at-a-time worker plus the on-disk update lock.
+const inFlightSelfUpdates = new Set()
+let exitRequested = false
+function exitWhenUpdateSettles(code) {
+  if (exitRequested) return
+  exitRequested = true
+  if (!inFlightSelfUpdates.size) process.exit(code)
+  void Promise.allSettled([...inFlightSelfUpdates])
+    .then(() => process.exit(code))
+}
 process.stdin.on("end", () => {
   if (ownedIpcPath) {
     try { rmSync(ownedIpcPath, { force: true }) } catch {}
   }
-  process.exit(0)
+  exitWhenUpdateSettles(0)
 })
 
 let token
@@ -295,4 +278,52 @@ try { claimed = await listenExistingBrowserIpc(server, ipcPath) }
 catch { process.exit(1) }
 if (!claimed) process.exit(1)
 if (process.platform !== "win32") ownedIpcPath = ipcPath
-server.on("error", () => process.exit(1))
+server.on("error", () => exitWhenUpdateSettles(1))
+// Stdin handling starts only now, after this host owns the IPC
+// endpoint. Native messages sent before the claim stay buffered
+// in the pipe (they are small and bounded); a second host that
+// loses the claim above exits before reading any of them, so it
+// can never start a self-update apply it would abandon.
+process.stdin.on("data", (chunk) => {
+  let messages
+  try { messages = decoder.push(chunk) }
+  catch { exitWhenUpdateSettles(1); return }
+  for (const message of messages) {
+    if (message?.type === "popup-status"
+      || message?.type === "popup-export") {
+      void handlePopupRequest(message)
+      continue
+    }
+    if (message?.type === "self-update-check"
+      || message?.type === "self-update-apply") {
+      const run = handleSelfUpdateRequest(message, {
+        installRoot, stateDir: updateStateDir
+      }).then((reply) => {
+        try { process.stdout.write(encodeNativeMessage(reply)) }
+        catch {}
+      })
+      inFlightSelfUpdates.add(run)
+      void run.finally(() => inFlightSelfUpdates.delete(run))
+      continue
+    }
+    const waiter = pending.get(message?.requestId)
+    if (!waiter) continue
+    pending.delete(message.requestId)
+    try {
+      const validated = validateExistingBrowserResponse(
+        message, message.requestId, waiter.type)
+      if (/^\d+\.\d+$/.test(validated.extensionVersion || ""))
+        lastExtensionVersion = validated.extensionVersion
+      waiter.resolve(validated)
+    } catch (error) {
+      // Name the exact rejected field on the error so the IPC
+      // handler records it in the monitor particle.
+      try {
+        error.field = bridgeResponseField(message, waiter.type)
+        error.validationField = error.field
+      } catch {}
+      waiter.reject(error)
+    }
+  }
+})
+

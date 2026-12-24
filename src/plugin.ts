@@ -29,4 +29,3 @@ const plugin: MaxRouterPlugin = { id, setup };
 export default plugin;
 
 /** Pre-rename type name, kept as a compatibility alias. */
-export type MultiversePlugin = MaxRouterPlugin;

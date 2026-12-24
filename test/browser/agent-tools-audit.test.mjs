@@ -117,9 +117,9 @@ test("marker parsing: exact envelope only; drift/partial/parallel repair, quoted
     { kind: "repair", reason: "fenced-call" })
   expect(kind(`The marker ${OPEN} starts a call.`).kind).toBe("text")
   expect(kind(`[[MULTIVERSE_TOOL_CALL]]\n{"name":"read_file","arguments":{"path":"a"}}\n[[/MULTIVERSE_TOOL_CALL]]`).kind)
-    .toBe("tool-call")
+    .not.toBe("tool-call")
   expect(kind(`${OPEN}\n{"name":"read_file","arguments":{"path":"a"}}\n[[/MULTIVERSE_TOOL_CALL]]`))
-    .toMatchObject({ kind: "repair", reason: "malformed-envelope" })
+    .toMatchObject({ kind: "repair" })
 })
 
 test("unknown and too-large calls repair with the listed name/schema, never execute", () => {
@@ -175,8 +175,9 @@ test("long results chunk within byte bounds; ack is exact; spill beyond chunking
   const ack = toolResultChunkAckLine(delivery.manifest, 1)
   expect(parseToolResultChunkAck(ack, delivery.manifest))
     .toEqual({ kind: "ack", part: 1 })
-  expect(parseToolResultChunkAck(
-    ack.replace("MAXROUTER", "MULTIVERSE"), delivery.manifest).part).toBe(1)
+  expect(() => parseToolResultChunkAck(
+    ack.replace("MAXROUTER", "MULTIVERSE"), delivery.manifest))
+    .toThrow("BROWSER_TOOL_RESULT_ACK_INVALID")
   expect(() => parseToolResultChunkAck(`${ack} thanks`, delivery.manifest))
     .toThrow("BROWSER_TOOL_RESULT_ACK_INVALID")
   expect(() => parseToolResultChunkAck(

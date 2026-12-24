@@ -3,7 +3,7 @@ import { constants as fsConstants } from "node:fs"
 import { createHash, randomUUID } from "node:crypto"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { dirname, join } from "node:path"
-import { profileRoot } from "./profiles.mjs"
+import { ensureProfileRootMigrated, bugDirectoryForRoot, activeBugDirectory } from "./profiles.mjs"
 import { validFingerprint } from "./hardening.mjs"
 import { sanitizedStateCounts } from "./diagnostics.mjs"
 import { localFileTrustIssues, trustIssueRefuses, renameAtomic } from "./local-text.mjs"
@@ -112,7 +112,7 @@ const SUCCESS_CODES = new Set(["COOKIE_VALIDATE_OK", "COOKIE_IMPORT_OK"])
 // classifiers share these families so a code-only stage particle
 // and an error particle name the same class/cause; neither may
 // collapse into runtime/unknown.
-const NOT_CONNECTED_CODE = /^(?:BROWSER_(?:ACCOUNT_(?:NOT_CONNECTED|NOT_FOUND|DISABLED|IDENTITY_REQUIRED)|NOT_READY|CONNECT_FAILED|SIGN_IN_FAILED|SESSION_TAB_CLOSED|TAB_UNAVAILABLE|WINDOW_CLOSED|ARENA_SNAPSHOT_REAUTHORIZATION_REQUIRED)|EXISTING_BROWSER_(?:NOT_CONNECTED|NOT_SET_UP|TAB_FAILED|UNAUTHORIZED|IPC_))/
+const NOT_CONNECTED_CODE = /^(?:BROWSER_(?:ACCOUNT_(?:NOT_CONNECTED|NOT_FOUND|DISABLED|IDENTITY_REQUIRED)|NOT_READY|CONNECT_FAILED|SIGN_IN_FAILED|SESSION_TAB_CLOSED|TAB_UNAVAILABLE|TAB_RELOAD_REQUIRED|WINDOW_CLOSED|ARENA_SNAPSHOT_REAUTHORIZATION_REQUIRED)|EXISTING_BROWSER_(?:NOT_CONNECTED|NOT_SET_UP|TAB_FAILED|UNAUTHORIZED|IPC_))/
 const MODEL_UNAVAILABLE_CODE = /^(?:BROWSER_(?:ACCOUNT_MODEL_MISMATCH|MODEL_(?:REQUIRED|UNAVAILABLE))|MODEL_(?:SELECTION_REQUIRED|NOT_IN_ACCOUNT_CATALOGUE))$/
 const EXISTING_INVALID_CODE = /^EXISTING_BROWSER_(?:ACCOUNT_UNSUPPORTED|COOKIE_PASTE_NOT_USED|GOOGLE_NOT_AUTOMATED|COMMAND_INVALID|SITE_INVALID|EXTENSION_ID_INVALID|HOST_PATH_INVALID)$/
 // Durable-state and local-store families: a checkpoint stop is
@@ -170,7 +170,15 @@ const taxonomyValue = (value, allowed) => typeof value === "string"
 const VERSION = /^\d+\.\d+$/
 const RUNTIME_VERSION = /^\d+(?:\.\d+){0,3}(?:[-+][A-Za-z0-9.-]{1,24})?$/
 const MODEL_ID = /^ui[23]-[0-9a-f]{32}$|^ui-[0-9a-f]{16,64}$/
-const SECRETISH = /(?:bearer|cookie|token|password|passwd|secret|api[-_ ]?key|authorization|credential|session|prompt|reply|https?:|www\.|@|\bsk-[A-Za-z0-9]|\bghp_[A-Za-z0-9]|\bgithub_pat_|\bglpat-|\bAIza[0-9A-Za-z_-]{10,}|\bxai-[A-Za-z0-9]{8,}|\bhf_[A-Za-z0-9]{8,}|\b(?:AKIA|ASIA)[A-Z0-9]{12,}|\bxox[baprs]-|\beyJ[A-Za-z0-9_-]{8,}|\b(?:sk|hf|ghp|glpat|xai|auth)[- ][A-Za-z0-9][A-Za-z0-9_-]{7,})/i
+// Split in two: the word pattern is case-insensitive, the secret
+// prefix pattern is case-SENSITIVE (lowercase sk_live_/whsec_/npm_
+// and uppercase SK_LIVE shapes are secrets; an uppercase error code
+// that merely contains those letters, e.g. a *_CONNECT_FAILED code,
+// is not). Inline flag modifier groups are ES2025 syntax that
+// Node 20/22 reject at load, so the distinction lives in two regexes.
+const SECRETISH_WORDS = /(?:bearer|cookie|token|password|passwd|secret|api[-_ ]?key|authorization|credential|session|prompt|reply|https?:|www\.|@|\bsk-[A-Za-z0-9]|\bghp_[A-Za-z0-9]|\bgithub_pat_|\bglpat-|\bAIza[0-9A-Za-z_-]{10,}|\bxai-[A-Za-z0-9]{8,}|\bhf_[A-Za-z0-9]{8,}|\b(?:AKIA|ASIA)[A-Z0-9]{12,}|\bxox[baprs]-|\beyJ[A-Za-z0-9_-]{8,}|\b(?:sk|hf|ghp|glpat|xai|auth)[- ][A-Za-z0-9][A-Za-z0-9_-]{7,})/i
+const SECRETISH_PREFIX = /(?:(?:sk|rk|pk|whsec|npm|pypi|dapi)[_-][A-Za-z0-9]|(?:SK|RK|WHSEC)_(?:LIVE|TEST))/
+const SECRETISH = { test: (value) => SECRETISH_WORDS.test(value) || SECRETISH_PREFIX.test(value) }
 const plain = (value) => value !== null && typeof value === "object" && !Array.isArray(value)
 const boundedInt = (value, max) => Number.isFinite(value)
   ? Math.min(max, Math.max(0, Math.round(value))) : null
@@ -197,7 +205,7 @@ function safeToken(value, max = 64) {
   // Short model numerals ("405B", "3.1") stay well under the bound.
   if (/\+?\d(?:[ ().-]*\d){6,}/.test(trimmed.replace(/[A-Za-z]/g, "")))
     return null
-  if (/^[^\s]+\.[a-z]{2,}(?:\/|$)/i.test(trimmed)) return null
+  if (/[A-Za-z0-9-]+\.[a-z]{2,}(?:\s|\/|$)/i.test(trimmed)) return null
   for (const part of trimmed.split(/[\s/]+/)) {
     const core = part.replace(/^[^A-Za-z0-9]+/, "").replace(/[^A-Za-z0-9._-]+$/, "")
     if (/^[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}$/.test(core)) return null
@@ -217,7 +225,8 @@ function timestampOf(value) {
   // truth: it would poison firstAt/lastAt and latest-per-site order.
   // Small skew is tolerated; beyond it the event is stamped now (and
   // a planted future line then fails exact-form retention on read).
-  if (Number.isNaN(time) || time > Date.now() + 300_000)
+  if (Number.isNaN(time) || time > Date.now() + 300_000
+    || time < Date.UTC(2020, 0, 1))
     return new Date().toISOString()
   return new Date(time).toISOString()
 }
@@ -315,7 +324,9 @@ export function classifyBugError(error) {
   const source = typeof error === "string" ? { message: error }
     : plain(error) || error instanceof Error ? error : {}
   const codeAllowed = (value) => codeShapeOk(value)
-    && /^(?:BROWSER|ARENA|INVALID|MODEL|COOKIE|ONE|MAXROUTER|MULTIVERSE|EXISTING)_/.test(value)
+    && !/(?:SK|RK|WHSEC)_(?:LIVE|TEST)/.test(value)
+    && /^(?:BROWSER|ARENA|INVALID|MODEL|COOKIE|ONE|MAXROUTER|EXISTING|ACCOUNT|SELF_UPDATE)_/.test(value)
+    || value === "UNKNOWN_SITE" || value === "UNSAFE_BROWSER_PROFILE_DIRECTORY"
   let code = codeAllowed(source.code) ? source.code : null
   if (!code && typeof source.message === "string") {
     const head = source.message.split(":", 1)[0].trim()
@@ -498,7 +509,9 @@ export function classifyBugError(error) {
     errorClass = "invalid-request"; retrySafety = "manual"
   }
   const validationField = typeof source.validationField === "string"
-    && /^[A-Za-z][A-Za-z0-9]{0,40}$/.test(source.validationField)
+    && /^[a-z][A-Za-z0-9]{0,31}$/.test(source.validationField)
+    && !SECRETISH.test(source.validationField)
+    && !/[0-9]/.test(source.validationField)
     ? source.validationField : null
   return { class: errorClass, code, name, retrySafety,
     ...(validationField ? { validationField } : {}) }
@@ -587,7 +600,14 @@ export const BUG_CAUSES = Object.freeze(["none", "human-verification",
   "cancelled", "invalid-request", "site-error", "not-connected",
   "one-browser-blocked", "owner-choice-required", "state-unproven",
   "response-invalid", "bridge-failed", "local-files-untrusted",
-  "diagnostics-failed", "inspector-stop", "unknown"])
+  "diagnostics-failed", "inspector-stop", "extension-not-set-up",
+  "extension-not-connected", "bridge-token-refused",
+  "bridge-ipc-occupied", "site-tab-open-failed", "answer-too-large",
+  "monitor-lock-contended", "account-disabled", "account-not-found",
+  "account-model-identity-required", "catalogue-empty",
+  "catalogue-ambiguous", "catalogue-incomplete", "checkpoint-corrupt",
+  "checkpoint-expired", "conversation-closed",
+  "composer-draft-present", "update-failed", "unknown"])
 export const BUG_NEXT_ACTIONS = Object.freeze(["none",
   "solve-verification-in-site-tab", "sign-in-manually-in-site-tab",
   "wait-then-retry-manually", "check-network-or-proxy",
@@ -598,7 +618,13 @@ export const BUG_NEXT_ACTIONS = Object.freeze(["none",
   "open-browser-with-extension", "check-site-tab-manually",
   "finish-or-close-tab-manually", "choose-section-or-model-manually",
   "let-invisible-check-run-or-stop", "fix-local-file-permissions",
-  "reload-extension-and-retry"])
+  "reload-extension-and-retry", "run-existing-browser-setup",
+  "rerun-setup-and-restart-browser", "close-other-native-host",
+  "reopen-site-tab", "connect-as-guest-or-sign-in",
+  "use-isolated-browser-mode-or-wait-for-map",
+  "check-sign-in-and-refresh-models", "start-new-conversation",
+  "clear-composer-draft-manually", "enable-account-or-choose-another",
+  "select-account-scoped-model", "wait-for-current-operation", "reload-site-tab-and-retry"])
 function causeNextOf({ errorClass, code, gate, outcome, dispatched, stage,
   quotaGate, challengeKind = null, challengeObserved = null,
   gateSignal = null, termsGate = null }) {
@@ -684,8 +710,18 @@ function causeNextOf({ errorClass, code, gate, outcome, dispatched, stage,
     && stage === "chat-turn" && dispatched !== false)
     return { cause: "uncertain-dispatch",
       nextAction: "do-not-resend-check-site-tab" }
-  if (/EXISTING_BROWSER_(NOT_CONNECTED|NOT_SET_UP|TAB_FAILED|UNAUTHORIZED|IPC_)/.test(code || ""))
-    return { cause: "not-connected", nextAction: "open-browser-with-extension" }
+  if (code === "EXISTING_BROWSER_NOT_SET_UP")
+    return { cause: "extension-not-set-up", nextAction: "run-existing-browser-setup" }
+  if (code === "EXISTING_BROWSER_UNAUTHORIZED" || code === "EXISTING_BROWSER_IPC_UNTRUSTED")
+    return { cause: "bridge-token-refused", nextAction: "rerun-setup-and-restart-browser" }
+  if (code === "EXISTING_BROWSER_IPC_OCCUPIED")
+    return { cause: "bridge-ipc-occupied", nextAction: "close-other-native-host" }
+  if (code === "EXISTING_BROWSER_TAB_FAILED")
+    return { cause: "site-tab-open-failed", nextAction: "reopen-site-tab" }
+  if (code === "EXISTING_BROWSER_NOT_CONNECTED")
+    return { cause: "extension-not-connected", nextAction: "open-browser-with-extension" }
+  if (code === "BROWSER_TAB_RELOAD_REQUIRED")
+    return { cause: "not-connected", nextAction: "reload-site-tab-and-retry" }
   if (code === "EXISTING_BROWSER_MESSAGE_TOO_LARGE")
     return { cause: "invalid-request", nextAction: "fix-request-and-retry" }
   // An unwired existing-browser site (G4F/T3/AskAI/Infinall) is a
@@ -693,7 +729,8 @@ function causeNextOf({ errorClass, code, gate, outcome, dispatched, stage,
   // the request cannot wire it. Account-mode misuse is the owner's
   // mode choice; cookie/Google automation refusals keep reconnect.
   if (code === "EXISTING_BROWSER_SITE_UNSUPPORTED")
-    return { cause: "mapping-missing", nextAction: "update-site-mapping" }
+    return { cause: "mapping-missing",
+      nextAction: "use-isolated-browser-mode-or-wait-for-map" }
   if (code === "EXISTING_BROWSER_ACCOUNT_UNSUPPORTED")
     return { cause: "owner-choice-required", nextAction: "reconnect-website" }
   if (/EXISTING_BROWSER_(COOKIE_PASTE_NOT_USED|GOOGLE_NOT_AUTOMATED)/.test(code || ""))
@@ -706,6 +743,9 @@ function causeNextOf({ errorClass, code, gate, outcome, dispatched, stage,
   // Coverage audit: bridge/monitor/inspector families name their
   // cause and next step; only a code this build has never seen may
   // fall through to unknown below.
+  if (code === "BROWSER_RESPONSE_TOO_LARGE")
+    return { cause: "answer-too-large",
+      nextAction: "do-not-resend-check-site-tab" }
   if (RESPONSE_INVALID_CODE.test(code || ""))
     return { cause: "response-invalid",
       nextAction: "reload-extension-and-retry" }
@@ -715,9 +755,21 @@ function causeNextOf({ errorClass, code, gate, outcome, dispatched, stage,
   if (code === "EXISTING_BROWSER_STATE_UNKNOWN")
     return { cause: "state-unproven",
       nextAction: "check-site-tab-manually" }
+  if (code === "BROWSER_BUG_MONITOR_LOCK_TIMEOUT")
+    return { cause: "monitor-lock-contended",
+      nextAction: "wait-for-current-operation" }
   if (MONITOR_UNSAFE_CODE.test(code || ""))
     return { cause: "local-files-untrusted",
       nextAction: "fix-local-file-permissions" }
+  if (/^SELF_UPDATE_(?:CHECK_FAILED|RATE_LIMITED|DOWNLOAD_REFUSED)$/.test(code || ""))
+    return { cause: "update-failed", nextAction: "check-network-or-proxy" }
+  if (/^SELF_UPDATE_(?:INSTALL_INVALID|ROLLBACK_FAILED)$/.test(code || ""))
+    return { cause: "update-failed",
+      nextAction: "rerun-setup-and-restart-browser" }
+  if (/^SELF_UPDATE_/.test(code || ""))
+    return { cause: "update-failed", nextAction: "wait-then-retry-manually" }
+  if (/NETWORK|PROXY/.test(code || ""))
+    return { cause: "network", nextAction: "check-network-or-proxy" }
   if (OPERATION_FAILED_CODE.test(code || ""))
     return { cause: "diagnostics-failed",
       nextAction: "send-bug-monitor-file" }
@@ -784,7 +836,13 @@ function causeNextOf({ errorClass, code, gate, outcome, dispatched, stage,
   // not another paste).
   if (/GOOGLE_NOT_AVAILABLE/.test(code || ""))
     return { cause: "login-required", nextAction: "reconnect-website" }
-  if (/ACCOUNT_NOT_CONNECTED|ACCOUNT_NOT_FOUND|ACCOUNT_IDENTITY_REQUIRED|ACCOUNT_DISABLED|BROWSER_NOT_READY|SESSION_TAB_CLOSED|TAB_UNAVAILABLE|WINDOW_CLOSED|CONNECT_FAILED|SIGN_IN_FAILED|REAUTHORIZATION_REQUIRED|RUNTIME_CLOSED/.test(code || ""))
+  if (/ACCOUNT_DISABLED/.test(code || ""))
+    return { cause: "account-disabled", nextAction: "enable-account-or-choose-another" }
+  if (/ACCOUNT_NOT_FOUND/.test(code || ""))
+    return { cause: "account-not-found", nextAction: "enable-account-or-choose-another" }
+  if (/ACCOUNT_IDENTITY_REQUIRED/.test(code || ""))
+    return { cause: "account-model-identity-required", nextAction: "select-account-scoped-model" }
+  if (/^(?:BROWSER_)?(?:ACCOUNT_NOT_CONNECTED|NOT_READY|CONNECT_FAILED|SIGN_IN_FAILED|SESSION_TAB_CLOSED|TAB_UNAVAILABLE|WINDOW_CLOSED|ARENA_SNAPSHOT_REAUTHORIZATION_REQUIRED|RUNTIME_CLOSED)$/.test(code || ""))
     return { cause: "not-connected", nextAction: "reconnect-website" }
   if (code === "COOKIE_IMPORT_RESTART_REQUIRED")
     return { cause: "cookie-rejected", nextAction: "reconnect-website" }
@@ -823,6 +881,15 @@ function causeNextOf({ errorClass, code, gate, outcome, dispatched, stage,
     case "network": case "navigation":
       return { cause: "network", nextAction: "check-network-or-proxy" }
     case "mapping-required": case "discovery": case "catalogue":
+      if (/CATALOGUE_(?:UNAVAILABLE|EMPTY)/.test(code || ""))
+        return { cause: "catalogue-empty",
+          nextAction: "check-sign-in-and-refresh-models" }
+      if (/CATALOGUE_AMBIGUOUS/.test(code || ""))
+        return { cause: "catalogue-ambiguous",
+          nextAction: "check-sign-in-and-refresh-models" }
+      if (/CATALOGUE_INCOMPLETE/.test(code || ""))
+        return { cause: "catalogue-incomplete",
+          nextAction: "check-sign-in-and-refresh-models" }
       return { cause: /MODEL_UNAVAILABLE|MODEL_NOT/.test(code || "")
         ? "model-unavailable" : "mapping-missing",
         nextAction: /MODEL_UNAVAILABLE|MODEL_NOT/.test(code || "")
@@ -853,6 +920,16 @@ function causeNextOf({ errorClass, code, gate, outcome, dispatched, stage,
     case "invalid-request":
       return { cause: "invalid-request", nextAction: "fix-request-and-retry" }
     case "conversation-state":
+      if (/CHECKPOINT_(?:CORRUPT|INVALID)/.test(code || ""))
+        return { cause: "checkpoint-corrupt", nextAction: "start-new-conversation" }
+      if (/CHECKPOINT_EXPIRED/.test(code || ""))
+        return { cause: "checkpoint-expired", nextAction: "start-new-conversation" }
+      if (/CONVERSATION_CLOSED/.test(code || ""))
+        return { cause: "conversation-closed", nextAction: "start-new-conversation" }
+      if (/COMPOSER_NOT_EMPTY|CHAT_NOT_EMPTY/.test(code || ""))
+        return { cause: "composer-draft-present", nextAction: "clear-composer-draft-manually" }
+      if (/DISCOVERY_WOULD_DISTURB/.test(code || ""))
+        return { cause: "state-unproven", nextAction: "finish-or-close-tab-manually" }
       return { cause: "state-unproven", nextAction: "check-site-tab-manually" }
     case "not-connected":
       return { cause: "not-connected", nextAction: "reconnect-website" }
@@ -1023,9 +1100,18 @@ export const BUG_BRIDGE_FIELDS = Object.freeze([
   "hostVersion", "contentExtensionVersion", "clientVersion",
   "contentVersionSkew", "versionSkew", "identityMismatch",
   "expectedExtensionId", "model", "label", "value", "prompt",
-  "timeoutMs", "field", "unknown-field"])
+  "timeoutMs", "field", "unknown-field", "errorStage"])
 const BRIDGE_COMMANDS = new Set(BUG_BRIDGE_COMMANDS)
+// Inner control stage of a layout/catalogue failure (extension
+// errorStage / isolated layoutError), recorded beside the outer
+// operation stage so one bundle names which control broke.
+const INNER_STAGES = new Set(["click-target", "click-forbidden", "composer-fill", "picker-already-open", "picker-trigger", "picker-open", "picker-discover", "picker-select", "picker-select-settle", "arena-mode-trigger", "arena-mode-value", "arena-mode-option", "arena-mode-settle", "arena-modality-trigger", "arena-modality-option", "arena-modality-settle", "arena-picker-dialog", "arena-picker-trigger", "arena-picker-open", "arena-picker-search", "arena-discover", "arena-select", "arena-picker-close", "arena-prepare", "deepseek-composer", "deepseek-toggles", "deepseek-unnamed-buttons", "deepseek-verify-selection", "deepseek-toggle-settle", "deepseek-toggle-state", "deepseek-select-state", "composer", "catalogue-validate", "send", "model-picker", "new-chat"])
 const BRIDGE_FIELDS = new Set(BUG_BRIDGE_FIELDS)
+const IDENTITY_FIELDS = new Set([
+  "x-maxrouter-conversation-id",
+  "x-opencode-session", "x-opencode-session-id", "conversation_id",
+  "x-maxrouter-agent-scope"
+])
 const BUTTON_TOKEN = /^[\p{L}\p{N}][\p{L}\p{N} ._+/-]{0,39}$/u
 const boolOrNull = (value) => typeof value === "boolean" ? value : null
 const intOrNull = (value, max) => Number.isInteger(value) && value >= 0 && value <= max ? value : null
@@ -1082,6 +1168,8 @@ export function classifyBugCode(code) {
   if (COMPACTION_CODE.test(code) || code === "BROWSER_ONLY_POLICY")
     return { errorClass: "invalid-request", httpStatus: null }
   if (CONNECTIONS_CODE.test(code))
+    return { errorClass: "not-connected", httpStatus: null }
+  if (code === "BROWSER_TAB_RELOAD_REQUIRED")
     return { errorClass: "not-connected", httpStatus: null }
   if (RESPONSE_INVALID_CODE.test(code))
     return { errorClass: "response-invalid", httpStatus: null }
@@ -1220,7 +1308,9 @@ function detailOf(value, error, errorCode = null, context = {}) {
     // the append path under the file lock (authoritative), plus the
     // flow hash linking connect -> discovery -> chat particles of
     // one user action. Hash-only: no profile/conversation identity.
-    globalSeq: intOrNull(source.globalSeq, 100_000_000),
+    globalSeq: Number.isInteger(source.globalSeq)
+      && source.globalSeq >= 1 && source.globalSeq < 100_000_000
+      ? source.globalSeq : null,
     flowKey: typeof source.flowKey === "string" && /^[0-9a-f]{16}$/.test(source.flowKey)
       ? source.flowKey : null,
     cause: causeNext.cause,
@@ -1309,7 +1399,8 @@ function detailOf(value, error, errorCode = null, context = {}) {
       ? source.breadcrumbs.slice(-64)
           .filter((entry) => BUG_STEPS.includes(entry)).slice(-5) : [],
     dedupe: source.dedupe === true,
-    repeatCount: intOrNull(source.repeatCount, 100_000) || 1,
+    repeatCount: source.dedupe === true
+      ? intOrNull(source.repeatCount, 100_000) || 1 : 1,
     fingerprint: validFingerprint(source.fingerprint) ? source.fingerprint : null,
     fromSection: enumValue(source.fromSection, SECTIONS),
     toSection: enumValue(source.toSection, SECTIONS),
@@ -1333,8 +1424,17 @@ function detailOf(value, error, errorCode = null, context = {}) {
     // Bridge command + exact rejected field (closed enums above);
     // an error object carrying the validator's field is read the
     // same way, so either caller shape names the same field.
+    // Exact identity field behind a BROWSER_INVALID_CONVERSATION
+    // refusal (closed enum of field names only, never a value), so
+    // a host-shape identity bug names its field in the timeline.
+    identityField: IDENTITY_FIELDS.has(source.identityField)
+      ? source.identityField
+      : IDENTITY_FIELDS.has(error?.identityField) ? error.identityField : null,
     bridgeCommand: BRIDGE_COMMANDS.has(source.bridgeCommand)
       ? source.bridgeCommand : null,
+    innerStage: INNER_STAGES.has(source.innerStage)
+      ? source.innerStage
+      : INNER_STAGES.has(error?.innerStage) ? error.innerStage : null,
     bridgeField: BRIDGE_FIELDS.has(source.bridgeField)
       ? source.bridgeField
       : BRIDGE_FIELDS.has(error?.validationField)
@@ -1445,8 +1545,10 @@ export function sanitizeBugEvent(input = {}) {
   }
 }
 
-export function bugMonitorPaths({ root = profileRoot() } = {}) {
-  const dir = join(root, "diagnostics")
+export function bugMonitorPaths({ root } = {}) {
+  // One folder for all bug output: ~/.local/share/maxrouter/bug-monitor/
+  // (explicit non-browser roots keep <root>/diagnostics for fixtures).
+  const dir = root ? bugDirectoryForRoot(root) : activeBugDirectory()
   return {
     events: join(dir, "maxrouter-bugs.jsonl"),
     summary: join(dir, "maxrouter-bugs-summary.json")
@@ -1652,7 +1754,10 @@ async function readEvents(paths) {
     // (exact except those recomputed fields) are upgraded in place
     // with the recomputed values, never dropped as corrupt and
     // never carrying the stale/planted derived values.
-    if (canonicalJson(sanitized) === canonicalJson(parsed)) events.push(sanitized)
+    if (JSON.stringify(sanitized) === line) events.push(sanitized)
+    else if (canonicalJson(sanitized) === canonicalJson(parsed)
+      && !/"(site|operation|stage|outcome|timestamp)"\s*:[^}]*"\1"\s*:/.test(line))
+      events.push(sanitized)
     else {
       const stripDerived = (event) => {
         const copy = { ...event, detail: { ...event.detail },
@@ -1690,8 +1795,8 @@ function summaryOf(events, paths, integrity = { droppedLines: 0, oversized: fals
   // Summary JSON is a support file: it names the files relative to
   // the profile root, never an absolute home path (username). The
   // local CLI/doctor export surface prints the absolute path.
-  const displayPaths = { events: "diagnostics/maxrouter-bugs.jsonl",
-    summary: "diagnostics/maxrouter-bugs-summary.json" }
+  const displayPaths = { events: "bug-monitor/maxrouter-bugs.jsonl",
+    summary: "bug-monitor/maxrouter-bugs-summary.json" }
   const failures = events.filter((event) => event.outcome !== "succeeded" && event.outcome !== "started")
   const seqEvents = events.filter((e) => Number.isInteger(e.detail?.globalSeq))
   const firstSeq = seqEvents.length
@@ -1734,7 +1839,8 @@ function summaryOf(events, paths, integrity = { droppedLines: 0, oversized: fals
     if (event.outcome === "started"
       && !Number.isInteger(event.detail?.seq) && !event.detail?.turnKey)
       openStarts.set(flow, (openStarts.get(flow) || 0) + 1)
-    else if (event.outcome !== "started" && (openStarts.get(flow) || 0) > 0)
+    else if (["succeeded", "failed", "cancelled", "uncertain"]
+        .includes(event.outcome) && (openStarts.get(flow) || 0) > 0)
       openStarts.set(flow, openStarts.get(flow) - 1)
   }
   const startedWithoutTerminal = [...openStarts.values()]
@@ -1759,8 +1865,10 @@ function summaryOf(events, paths, integrity = { droppedLines: 0, oversized: fals
       successes: events.filter((event) => event.outcome === "succeeded").length,
       evictedBeforeWindow
     },
-    firstAt: events[0]?.timestamp ?? null,
-    lastAt: events.at(-1)?.timestamp ?? null,
+    firstAt: events.length
+      ? events.map((e) => e.timestamp).sort()[0] : null,
+    lastAt: events.length
+      ? events.map((e) => e.timestamp).sort().at(-1) : null,
     bySite: tally(events, (event) => event.site),
     byOperation: tally(events, (event) => event.operation),
     byOutcome: tally(events, (event) => event.outcome),
@@ -1958,7 +2066,10 @@ async function appendBatchLocked(paths, items) {
             && (entry.detail?.httpStatus ?? null)
               === (stored.detail.httpStatus ?? null)
             && (entry.detail?.gate ?? null)
-              === (stored.detail.gate ?? null))
+              === (stored.detail.gate ?? null)
+            && entry.stage === stored.stage
+            && entry.outcome === stored.outcome
+            && (entry.error?.code ?? null) === (stored.error?.code ?? null))
         : -1
       if (dedupeIndex >= 0) {
         const index = events.length - Math.min(16, events.length)
@@ -2028,6 +2139,7 @@ async function appendBatchLocked(paths, items) {
         if (process.platform !== "win32" && (opened.mode & 0o7777) !== 0o600)
           await handle.chmod(0o600)
         await handle.writeFile(`${appendedLines.join("\n")}\n`)
+        await handle.sync().catch(() => {})
       } finally { await handle.close() }
     } else {
       await atomicWrite(paths.events,
@@ -2044,7 +2156,10 @@ export async function appendBugEvent(input, { root, maxEntries = BUG_MONITOR_MAX
   // are dropped exactly like hot-path recordBugEvent calls, and no
   // diagnostics directory/file is created while disabled.
   if (!bugMonitorEnabled()) return null
-  const paths = bugMonitorPaths(root ? { root } : {})
+  // Default root: migrate a legacy-only install to the new root
+  // before recording, so the timeline lands under maxrouter/.
+  if (!root) root = (await ensureProfileRootMigrated()).root
+  const paths = bugMonitorPaths({ root })
   const limit = Number.isInteger(maxEntries)
     ? Math.min(BUG_MONITOR_MAX_ENTRIES, Math.max(1, maxEntries))
     : BUG_MONITOR_MAX_ENTRIES
@@ -2080,7 +2195,8 @@ export async function appendBugEvent(input, { root, maxEntries = BUG_MONITOR_MAX
   })
 }
 export async function exportBugMonitor({ root } = {}) {
-  const paths = bugMonitorPaths(root ? { root } : {})
+  if (!root) root = (await ensureProfileRootMigrated()).root
+  const paths = bugMonitorPaths({ root })
   await flushAppendBatch(paths)
   return serialized(paths.events, async () => {
     await privateDir(dirname(dirname(paths.events)))

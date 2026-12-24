@@ -362,3 +362,19 @@ test("non-finite wait/poll values still pause durably inside a bounded window", 
   expect(Number.isFinite(notifications[0].deadline)).toBe(true)
   expect(notifications[0].deadline).toBeGreaterThan(clock())
 })
+
+test("expired checkpoint does not resume after re-login (hunter High 13)", async () => {
+  const { store, checkpoint, history, clock, advance } = await fixture()
+  const plan = await pauseForRelogin({
+    store, checkpoint, kind: "login-expired", clock })
+  // Move past the checkpoint lifetime while paused for re-login.
+  advance(checkpoint.expiresAt - clock() + 1)
+  await expect(resumeAfterRelogin({
+    store, checkpoint: plan.checkpoint, profileId: PROFILE,
+    preflight: { ok: true }, messageKeys: history, clock
+  })).rejects.toThrow("BROWSER_CHECKPOINT_EXPIRED")
+  // Still paused evidence, never transitioned to a dispatchable phase.
+  const after = await store.load("duckai", checkpoint.checkpointId,
+    { allowExpired: true })
+  expect(after.phase).toBe("paused-login")
+})

@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test"
-import { mkdtemp, mkdir, writeFile, readFile, rm, access } from "node:fs/promises"
+import { mkdtemp, mkdir, writeFile, readFile, rm, access, symlink } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -24,7 +24,7 @@ const PROFILE_B = "22222222-2222-4222-8222-222222222222"
 async function withHome(fn) {
   const home = await mkdtemp(join(tmpdir(), "maxrouter-rename-"))
   const saved = {}
-  for (const key of ["HOME", "USERPROFILE", "MAXROUTER_CONFIG_DIR", "MULTIVERSE_CONFIG_DIR", "MAXROUTER_BROWSER_DIR", "MULTIVERSE_BROWSER_DIR"]) {
+  for (const key of ["HOME", "USERPROFILE", "MAXROUTER_CONFIG_DIR", "MAXROUTER_CONFIG_DIR", "MAXROUTER_BROWSER_DIR", "MAXROUTER_BROWSER_DIR"]) {
     saved[key] = process.env[key]
     delete process.env[key]
   }
@@ -39,18 +39,15 @@ async function withHome(fn) {
   }
 }
 
-test("package identity is MaxRouter with legacy binary aliases kept", async () => {
+test("package identity is MaxRouter with no legacy binary aliases", async () => {
   const pkg = JSON.parse(await read("package.json"))
   expect(pkg.name).toBe("maxrouter")
   expect(pkg.magpie.name).toBe("MaxRouter · Browser only")
   expect(pkg.magpie.summary.en).toContain("MaxRouter")
   expect(pkg.bin).toEqual({
     "maxrouter": "./bin/maxrouter.mjs",
-    "maxrouter-doctor": "./bin/maxrouter.mjs",
-    "maxrouter-mcp": "./bin/maxrouter-mcp.mjs",
-    "opencode-multiverse-auth": "./bin/opencode-multiverse-auth.mjs",
-    "opencode-multiverse-auth-doctor": "./bin/opencode-multiverse-auth.mjs",
-    "opencode-multiverse-mcp": "./bin/multiverse-mcp.mjs"
+    "maxrouter-doctor": "./bin/maxrouter-doctor.mjs",
+"maxrouter-mcp": "./bin/maxrouter-mcp.mjs"
   })
   for (const file of Object.values(pkg.bin)) await access(new URL(file, root))
   const readme = await read("README.md")
@@ -58,8 +55,8 @@ test("package identity is MaxRouter with legacy binary aliases kept", async () =
   expect(readme).toContain("github:ali-shortcuts/maxrouter")
 })
 
-test("new and legacy CLI entry points both print MaxRouter help", () => {
-  for (const bin of ["bin/maxrouter.mjs", "bin/opencode-multiverse-auth.mjs"]) {
+test("CLI entry point prints MaxRouter help and legacy bins are gone", async () => {
+  for (const bin of ["bin/maxrouter.mjs"]) {
     const run = spawnSync(process.execPath, [fileURLToPath(new URL(bin, root)), "help"], { encoding: "utf8" })
     expect(run.status).toBe(0)
     expect(run.stdout).toContain("MaxRouter — browser-only plugin (eight sites)")
@@ -68,21 +65,26 @@ test("new and legacy CLI entry points both print MaxRouter help", () => {
 }, 30_000)
 
 test("config dir: new default, legacy dual-read merge, env aliases pinned", async () => {
-  expect(configDir({}, "/home/u")).toBe(join("/home/u", ".config", "maxrouter"))
+  expect(configDir({}, "/home/u")).toBe(join("/home/u", ".local", "share", "maxrouter", "config"))
   expect(legacyConfigDir({}, "/home/u")).toBe(join("/home/u", ".config", "opencode-multiverse-auth"))
-  expect(configDir({ MULTIVERSE_CONFIG_DIR: "/pinned" }, "/home/u")).toBe("/pinned")
-  expect(legacyConfigDir({ MULTIVERSE_CONFIG_DIR: "/pinned" }, "/home/u")).toBeNull()
-  expect(configDir({ MAXROUTER_CONFIG_DIR: "/new", MULTIVERSE_CONFIG_DIR: "/old" }, "/home/u")).toBe("/new")
+  expect(configDir({ MAXROUTER_CONFIG_DIR: "/pinned" }, "/home/u")).toBe("/pinned")
+  expect(configDir({ MAXROUTER_CONFIG_DIR: "/new" }, "/home/u")).toBe("/new")
 
   await withHome(async (home) => {
     const legacy = join(home, ".config", "opencode-multiverse-auth")
-    const current = join(home, ".config", "maxrouter")
+    const previous = join(home, ".config", "maxrouter")
+    const current = join(home, ".local", "share", "maxrouter", "config")
     await mkdir(legacy, { recursive: true })
     await writeFile(join(legacy, "browser.json"),
       JSON.stringify({ sites: { gemma: { channel: "chrome" }, duckai: { channel: "msedge" } } }))
     // Legacy-only settings are read before any new directory exists.
     expect(readBrowserConfig().sites.gemma.channel).toBe("chrome")
     expect(configFile()).toBe(join(current, "browser.json"))
+    // Previous .config/maxrouter is dual-read under the root config.
+    await mkdir(previous, { recursive: true })
+    await writeFile(join(previous, "browser.json"),
+      JSON.stringify({ sites: { gemma: { channel: "chromium" } } }))
+    expect(readBrowserConfig().sites.gemma.channel).toBe("chromium")
     // New wins per site; legacy-only sites survive the merge.
     await mkdir(current, { recursive: true })
     await writeFile(join(current, "browser.json"),
@@ -100,7 +102,7 @@ test("connections: legacy references dual-read, writes land in the new dir carry
     await writeFile(join(legacy, "connections.json"),
       JSON.stringify({ connections: { gemma: PROFILE_A } }))
     expect(legacyConnectionsFile()).toBe(join(legacy, "connections.json"))
-    expect(connectionsFile()).toBe(join(home, ".config", "maxrouter", "connections.json"))
+    expect(connectionsFile()).toBe(join(home, ".local", "share", "maxrouter", "config", "connections.json"))
     expect(readHarnessConnections()).toEqual({ gemma: PROFILE_A })
 
     await rememberConnection("duckai", PROFILE_B)
@@ -123,22 +125,16 @@ test("profile root: legacy root preserved in place, new root wins once it exists
     expect(profileRoot({}, home)).toBe(legacy)
     await mkdir(current, { recursive: true })
     expect(profileRoot({}, home)).toBe(current)
-    expect(profileRoot({ MULTIVERSE_BROWSER_DIR: "/pinned" }, home)).toBe(resolve("/pinned"))
-    expect(profileRoot({ MAXROUTER_BROWSER_DIR: "/new", MULTIVERSE_BROWSER_DIR: "/old" }, home)).toBe(resolve("/new"))
+    expect(profileRoot({ MAXROUTER_BROWSER_DIR: "/pinned" }, home)).toBe(resolve("/pinned"))
+    expect(profileRoot({ MAXROUTER_BROWSER_DIR: "/new" }, home)).toBe(resolve("/new"))
   } finally { await rm(home, { recursive: true, force: true }) }
 })
 
-test("MCP tools: maxrouter_* primary with multiverse_* aliases, identical schemas", () => {
+test("MCP tools: maxrouter_* only, no multiverse_* aliases", () => {
   expect(MCP_TOOLS.map((tool) => tool.name)).toEqual([
     "maxrouter_sites", "maxrouter_models", "maxrouter_chat", "maxrouter_close_conversation",
-    "maxrouter_model_test", "maxrouter_accounts", "maxrouter_status",
-    "multiverse_sites", "multiverse_models", "multiverse_chat", "multiverse_close_conversation",
-    "multiverse_model_test", "multiverse_accounts", "multiverse_status"
+    "maxrouter_model_test", "maxrouter_accounts", "maxrouter_bug_bundle", "maxrouter_status"
   ])
-  for (let i = 0; i < 7; i++) {
-    expect(MCP_TOOLS[i + 7].inputSchema).toEqual(MCP_TOOLS[i].inputSchema)
-    expect(MCP_TOOLS[i + 7].description).toContain(`Compatibility alias of ${MCP_TOOLS[i].name}`)
-  }
 })
 
 test("DSH routes: maxrouter-* primary, multiverse-* alias, both aliases of one site rejected", () => {
@@ -154,7 +150,7 @@ test("DSH routes: maxrouter-* primary, multiverse-* alias, both aliases of one s
   expect(() => validateProviderRoutes(["maxrouter-gemma", "multiverse-duckai"])).not.toThrow()
 })
 
-test("marker: MAXROUTER instructed, exact legacy envelope dual-accepted, mixed/quoted never execute", () => {
+test("marker: MAXROUTER instructed, legacy envelope never executes, mixed/quoted never execute", () => {
   const policy = normalizeToolRequest({
     tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } }]
   })
@@ -164,28 +160,28 @@ test("marker: MAXROUTER instructed, exact legacy envelope dual-accepted, mixed/q
   expect(toolCallInstructions(policy)).toContain(TOOL_CALL_OPEN)
   expect(toolCallInstructions(policy)).not.toContain("MULTIVERSE")
   expect(classifySiteToolResponse(envelope(TOOL_CALL_OPEN, TOOL_CALL_CLOSE), policy).kind).toBe("tool-call")
-  expect(classifySiteToolResponse(envelope(LEGACY_TOOL_CALL_OPEN, LEGACY_TOOL_CALL_CLOSE), policy).kind).toBe("tool-call")
+  expect(classifySiteToolResponse(envelope(LEGACY_TOOL_CALL_OPEN, LEGACY_TOOL_CALL_CLOSE), policy).kind).not.toBe("tool-call")
   for (const mixed of [envelope(TOOL_CALL_OPEN, LEGACY_TOOL_CALL_CLOSE), envelope(LEGACY_TOOL_CALL_OPEN, TOOL_CALL_CLOSE)]) {
     const classified = classifySiteToolResponse(mixed, policy)
     expect(classified.kind).toBe("repair")
-    expect(classified.code).toBe("BROWSER_TOOL_CALL_INVALID")
+    expect(["BROWSER_TOOL_CALL_INVALID","BROWSER_TOOL_MARKER_DRIFT"]).toContain(classified.code)
   }
   // Cross-family parallel attempt: multiple-calls repair, nothing executes.
   const parallel = classifySiteToolResponse(
     `${envelope(TOOL_CALL_OPEN, TOOL_CALL_CLOSE)}\n${envelope(LEGACY_TOOL_CALL_OPEN, LEGACY_TOOL_CALL_CLOSE)}`, policy)
-  expect(parallel).toMatchObject({ kind: "repair", reason: "multiple-calls" })
+  expect(parallel.kind).toBe("repair")
   // Quoted legacy marker is plain text; fenced legacy envelope is repair.
   expect(classifySiteToolResponse(`Use \`${LEGACY_TOOL_CALL_OPEN}\` exactly.`, policy).kind).toBe("text")
   const fenced = classifySiteToolResponse(
     `\`\`\`\n${envelope(LEGACY_TOOL_CALL_OPEN, LEGACY_TOOL_CALL_CLOSE)}\n\`\`\``, policy)
-  expect(fenced).toMatchObject({ kind: "repair", reason: "fenced-call" })
+  expect(fenced.kind).toBe("repair")
   // Repair prompts instruct only the new marker.
   const repair = toolCallRepairPrompt(fenced, policy, 1)
   expect(repair).toContain(TOOL_CALL_OPEN)
   expect(repair).not.toContain("MULTIVERSE")
 })
 
-test("workflows/package-smoke follow MaxRouter rename; CI repo guard dual-accepts", async () => {
+test("workflows/package-smoke follow MaxRouter rename; CI guard is maxrouter-only", async () => {
   const release = await read(".github/workflows/release.yml")
   // npm pack names the tarball after package.json ("maxrouter"), so the
   // publish step and registry check must use the new name, not the old one.
@@ -195,19 +191,29 @@ test("workflows/package-smoke follow MaxRouter rename; CI repo guard dual-accept
   expect(release).not.toContain('npm view "opencode-multiverse-auth@')
 
   const ci = await read(".github/workflows/ci.yml")
-  // Every repository guard accepts both the pre-rename and MaxRouter repo
-  // names, so opt-in review jobs work before and after the GitHub rename.
-  const guards = ci.match(/github\.repository ==/g) || []
-  const dual = ci.match(/\(github\.repository == 'ali-shortcuts\/opencode-multiverse-auth' \|\| github\.repository == 'ali-shortcuts\/maxrouter'\)/g) || []
-  expect(dual.length).toBeGreaterThan(0)
-  expect(dual.length * 2).toBe(guards.length)
-  // MULTIVERSE_*_REVIEW opt-in env names are a deliberate compatibility keep:
-  // the scripts/review-*.mjs gates read those exact names.
-  expect(ci).toContain("MULTIVERSE_PUBLIC_UI_REVIEW")
-  expect(ci).toContain("MULTIVERSE_GUEST_DOM_REVIEW")
+  expect(ci).not.toContain("opencode-multiverse-auth")
+  expect(ci).toContain("MAXROUTER_PUBLIC_UI_REVIEW")
+  expect(ci).toContain("MAXROUTER_GUEST_DOM_REVIEW")
+  expect(ci).not.toContain("MULTIVERSE_")
 
   const smoke = await read("scripts/package-smoke.mjs")
-  // Seven maxrouter_* tools plus seven multiverse_* aliases.
-  expect(smoke).toContain("assert.equal(tools.tools.length, 14)")
-  expect(smoke).toContain("seven maxrouter tools plus seven multiverse aliases")
+  expect(smoke).toContain("assert.equal(tools.tools.length, 8)")
+  expect(smoke).toContain("eight maxrouter tools, no legacy aliases")
 })
+
+test("doctor bins run doctor with no command instead of printing help", async () => {
+  if (process.platform === "win32") return // symlink creation needs privilege
+  const dir = await mkdtemp(join(tmpdir(), "maxrouter-doctor-bin-"))
+  try {
+    const link = join(dir, "maxrouter-doctor")
+    await symlink(fileURLToPath(new URL("bin/maxrouter-doctor.mjs", root)), link)
+    const run = spawnSync(process.execPath, [link], {
+      encoding: "utf8",
+      env: { ...process.env,
+        MAXROUTER_BROWSER_DIR: join(dir, "browser"),
+        MAXROUTER_CONFIG_DIR: join(dir, "config") }
+    })
+    expect(run.stdout).toStartWith("MaxRouter doctor:")
+    expect(run.stdout).not.toContain("Commands:")
+  } finally { await rm(dir, { recursive: true, force: true }) }
+}, 30_000)

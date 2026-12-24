@@ -65,9 +65,9 @@ function makeProbe(overrides = {}) {
       const nonce = nonceIn(request.prompt)
       if (request.tier === 4) {
         return turn([
-          "[[MULTIVERSE_TOOL_CALL]]",
+          "[[MAXROUTER_TOOL_CALL]]",
           JSON.stringify({ name: MODEL_TEST_TOOL.function.name, arguments: { code: nonce } }),
-          "[[/MULTIVERSE_TOOL_CALL]]"
+          "[[/MAXROUTER_TOOL_CALL]]"
         ].join("\n"))
       }
       if (request.tier === 3 && /again|recall/i.test(request.prompt))
@@ -361,12 +361,12 @@ test("L4 valid marker passes; repair-assisted pass is recorded as such", async (
       const answerText = sends === 1
         ? "I would call the tool now." // prose instead of a marker: repair
         : [
-            "[[MULTIVERSE_TOOL_CALL]]",
+            "[[MAXROUTER_TOOL_CALL]]",
             JSON.stringify({
               name: MODEL_TEST_TOOL.function.name,
               arguments: { code: nonceIn(probe.prompts[0]) }
             }),
-            "[[/MULTIVERSE_TOOL_CALL]]"
+            "[[/MAXROUTER_TOOL_CALL]]"
           ].join("\n")
       probe.prompts.push(request.prompt)
       return {
@@ -391,10 +391,10 @@ test("L4 valid marker passes; repair-assisted pass is recorded as such", async (
 test("L4 malformed, multiple and unlisted markers never silently pass", async () => {
   const claim = await claimAt(3)
   const badAnswers = [
-    "[[MULTIVERSE_TOOL_CALL]]\n{\"name\":\"nope\",\"arguments\":{}}\n[[/MULTIVERSE_TOOL_CALL]]",
-    "[[MULTIVERSE_TOOL_CALL]]\nnot json\n[[/MULTIVERSE_TOOL_CALL]]",
-    "[[MULTIVERSE_TOOL_CALL]]\n{\"name\":\"maxrouter_model_test_echo\",\"arguments\":{\"code\":\"MR-WRONG234\"}}\n[[/MULTIVERSE_TOOL_CALL]]",
-    "[[MULTIVERSE_TOOL_CALL]]\n{\"name\":\"maxrouter_model_test_echo\",\"arguments\":{\"code\":\"MR-AAAAAAAA\"}}\n[[/MULTIVERSE_TOOL_CALL]]\n[[MULTIVERSE_TOOL_CALL]]\n{\"name\":\"maxrouter_model_test_echo\",\"arguments\":{\"code\":\"MR-AAAAAAAA\"}}\n[[/MULTIVERSE_TOOL_CALL]]"
+    "[[MAXROUTER_TOOL_CALL]]\n{\"name\":\"nope\",\"arguments\":{}}\n[[/MAXROUTER_TOOL_CALL]]",
+    "[[MAXROUTER_TOOL_CALL]]\nnot json\n[[/MAXROUTER_TOOL_CALL]]",
+    "[[MAXROUTER_TOOL_CALL]]\n{\"name\":\"maxrouter_model_test_echo\",\"arguments\":{\"code\":\"MR-WRONG234\"}}\n[[/MAXROUTER_TOOL_CALL]]",
+    "[[MAXROUTER_TOOL_CALL]]\n{\"name\":\"maxrouter_model_test_echo\",\"arguments\":{\"code\":\"MR-AAAAAAAA\"}}\n[[/MAXROUTER_TOOL_CALL]]\n[[MAXROUTER_TOOL_CALL]]\n{\"name\":\"maxrouter_model_test_echo\",\"arguments\":{\"code\":\"MR-AAAAAAAA\"}}\n[[/MAXROUTER_TOOL_CALL]]"
   ]
   for (const answerText of badAnswers) {
     let sends = 0

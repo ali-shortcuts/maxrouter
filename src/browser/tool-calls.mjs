@@ -61,10 +61,9 @@ export const TOOL_CALL_OPEN = "[[MAXROUTER_TOOL_CALL]]"
 export const TOOL_CALL_CLOSE = "[[/MAXROUTER_TOOL_CALL]]"
 export const LEGACY_TOOL_CALL_OPEN = "[[MULTIVERSE_TOOL_CALL]]"
 export const LEGACY_TOOL_CALL_CLOSE = "[[/MULTIVERSE_TOOL_CALL]]"
-const MARKER_FAMILIES = [
-  { open: TOOL_CALL_OPEN, close: TOOL_CALL_CLOSE },
-  { open: LEGACY_TOOL_CALL_OPEN, close: LEGACY_TOOL_CALL_CLOSE }
-]
+// Only the MAXROUTER envelope executes. The legacy MULTIVERSE envelope
+// is recognised by the guards as drift/refusal material, never a call.
+const MARKER_FAMILIES = [{ open: TOOL_CALL_OPEN, close: TOOL_CALL_CLOSE }]
 const ALL_MARKERS = MARKER_FAMILIES.flatMap(({ open, close }) => [open, close])
 
 // Linear-time boundary trim (whitespace + BOM/zero-width a site UI may

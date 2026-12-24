@@ -846,11 +846,23 @@ function parseSiteCookiesInner(text, site, now) {
 // Parsing failures are safe to correct because no browser mutation occurred.
 export function createSiteCookieImporter(context, page, site) {
   let attempted = false
-  return async (text) => {
+  return async (text, { signal = null } = {}) => {
+    // Cancel/timeout before the import starts: no mutation, and the
+    // one-attempt boundary is not consumed by a cancelled setup.
+    signal?.throwIfAborted()
     if (attempted) throw new Error("COOKIE_IMPORT_RESTART_REQUIRED")
     const cookies = parseSiteCookies(text, site)
     attempted = true
     try {
+      // A recorded access stop on this tab refuses BEFORE any cookie
+      // mutation: clearing/adding first would destroy the existing
+      // session and only then refuse, and applying cookies must not
+      // become an automatic second navigation/retry around the stop.
+      // Preserve the exact recorded code; explicit reconnect after
+      // normal access returns is the only way forward.
+      const recorded = recordedNavigationFailure(page)
+      if (recorded) throw new Error(recorded)
+      signal?.throwIfAborted()
       // Explicit paste replaces this site's session in the profile:
       // remove the site's existing cookies first so two website
       // identities never hybridize, instead of refusing every import
@@ -884,14 +896,9 @@ export function createSiteCookieImporter(context, page, site) {
         }
       }
       await context.addCookies(cookies)
-      // If this tab's document was already refused (403/429/...), applying
-      // cookies must not become an automatic second navigation/retry
-      // around the access stop. Preserve the exact recorded code and
-      // require explicit reconnect after normal access returns.
-      const recorded = recordedNavigationFailure(page)
-      if (recorded) throw new Error(recorded)
       await navigateSite(page, site)
     } catch (error) {
+      if (signal?.aborted) throw signal.reason
       const failure = new Error("COOKIE_IMPORT_RESTART_REQUIRED")
       const access = navigationFailureCode(error)
       // A safe structural reason may explain the failed navigation, but never

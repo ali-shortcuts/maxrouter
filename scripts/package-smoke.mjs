@@ -92,11 +92,12 @@ const transport = new StdioClientTransport({ command: process.execPath, args: [r
 try {
   await client.connect(transport)
   const tools = await client.listTools()
-  // Seven maxrouter_* tools plus their seven multiverse_* compatibility aliases.
-  assert.equal(tools.tools.length, 14)
+  // Eight maxrouter_* tools, no legacy aliases.
+  assert.equal(tools.tools.length, 8)
   const toolNames = tools.tools.map((tool) => tool.name)
-  assert.equal(toolNames.filter((name) => name.startsWith("maxrouter_")).length, 7)
-  assert.equal(toolNames.filter((name) => name.startsWith("multiverse_")).length, 7)
+  assert.equal(toolNames.filter((name) => name.startsWith("maxrouter_")).length, 8)
+  assert.ok(toolNames.includes("maxrouter_bug_bundle"))
+  assert.equal(toolNames.filter((name) => name.startsWith("multiverse_")).length, 0)
   const response = await client.callTool({ name: "maxrouter_sites", arguments: {} })
   const sites = JSON.parse(response.content[0].text).sites
   assert.equal(sites.length, 8)
@@ -107,7 +108,7 @@ try {
   assert.ok(sites.every((site) => site.existingBrowser === true
     && site.connectionConfigured === wired.has(site.id)
     && site.liveChatVerified === false))
-  console.log("Installed MCP CLI: stdio initialization, seven maxrouter tools plus seven multiverse aliases and offline eight-site status OK")
+  console.log("Installed MCP CLI: stdio initialization, eight maxrouter tools, no legacy aliases and offline eight-site status OK")
 } finally {
   await client.close()
   await transport.close()

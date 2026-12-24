@@ -67,7 +67,7 @@ export const ARENA_PUBLIC_REVIEW_PATHS = Object.freeze([
 export async function reviewArenaSurfaces(browser, site) {
   const base = new URL(site.url)
   const surfaces = []
-  const surfacesToReview = process.env.MULTIVERSE_ARENA_SURFACE_REVIEW === "yes"
+  const surfacesToReview = process.env.MAXROUTER_ARENA_SURFACE_REVIEW === "yes"
     ? ARENA_SURFACES.filter((surface) => ARENA_PUBLIC_REVIEW_PATHS.includes(surface.path))
     : ARENA_SURFACES
   for (const surface of surfacesToReview) {
@@ -222,11 +222,11 @@ export async function reviewPublicNavigation(page) {
     (row.editable || row.tag === "textarea" || /send|new chat|new conversation|google|model|ask ai|trial|log in|login/i.test(`${row.text || ""} ${row.attributes["aria-label"] || ""}`))).slice(0, 16) }
 }
 export async function reviewPublicUI() {
-  if (process.env.CI !== "true" || process.env.MULTIVERSE_PUBLIC_UI_REVIEW !== "yes") throw new Error("PUBLIC_UI_REVIEW_OPT_IN_REQUIRED")
-  const arenaOnly = process.env.MULTIVERSE_ARENA_SURFACE_REVIEW === "yes"
-  const report = { format: "multiverse-public-ui-review-v1", timestamp: new Date().toISOString(),
+  if (process.env.CI !== "true" || process.env.MAXROUTER_PUBLIC_UI_REVIEW !== "yes") throw new Error("PUBLIC_UI_REVIEW_OPT_IN_REQUIRED")
+  const arenaOnly = process.env.MAXROUTER_ARENA_SURFACE_REVIEW === "yes"
+  const report = { format: "maxrouter-public-ui-review-v1", timestamp: new Date().toISOString(),
     scope: arenaOnly ? "Arena only: five previously HTTP-200 public views; no prompt/login/chat; read-only model/menu inspection; routes previously returning HTTP 429 are excluded" :
-      process.env.MULTIVERSE_GUEST_CHAT_REVIEW === "yes" ? "one G4F guest message separately opted in; other sites public UI only; no account/login; not seven-site acceptance" : "clean anonymous public pages only; no login/typing/chat; reviewed model-picker opening only; not acceptance", sites: [] }
+      process.env.MAXROUTER_GUEST_CHAT_REVIEW === "yes" ? "one G4F guest message separately opted in; other sites public UI only; no account/login; not seven-site acceptance" : "clean anonymous public pages only; no login/typing/chat; reviewed model-picker opening only; not acceptance", sites: [] }
   let browser
   try {
     // CI-only disposable browser, same sandbox setting as the fixture suite.
@@ -320,7 +320,7 @@ export async function reviewPublicUI() {
                 await assertReady(page, site, site.selectors)
                 const models = await discoverModels(page, site, site.selectors)
                 row.currentMappedCatalogue = [...models.values()].map(({ id, name }) => ({ id, name }))
-                if (process.env.MULTIVERSE_GUEST_CHAT_REVIEW === "yes") {
+                if (process.env.MAXROUTER_GUEST_CHAT_REVIEW === "yes") {
                   row.guestChat = { submitted: false, completed: false }
                   try {
                     await freshChat(page, site, site.selectors)
@@ -337,7 +337,7 @@ export async function reviewPublicUI() {
                 }
               } catch (error) {
                 row.mappedReadiness = String(error.message).match(/^BROWSER_[A-Z_]+/)?.[0] || "MAPPED_UI_NOT_READY"
-                if (process.env.MULTIVERSE_GUEST_CHAT_REVIEW === "yes") row.guestChat = { submitted: false, completed: false, error: row.mappedReadiness }
+                if (process.env.MAXROUTER_GUEST_CHAT_REVIEW === "yes") row.guestChat = { submitted: false, completed: false, error: row.mappedReadiness }
               }
               row.nativePickerState = await page.locator("#model, #provider").evaluateAll((selects) => selects.map((select) => ({
                 id: select.id, disabled: select.disabled, busy: select.getAttribute("aria-busy") === "true",

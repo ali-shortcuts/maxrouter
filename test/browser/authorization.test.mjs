@@ -7,9 +7,9 @@ import { manualGoogleStatus, siteById } from "../../src/browser/sites.mjs"
 
 async function fixture(check, siteId = "duckai") {
   const runtime = new BrowserRuntime(siteId)
-  const previous = process.env.MULTIVERSE_BROWSER_DIR
+  const previous = process.env.MAXROUTER_BROWSER_DIR
   const root = await realpath(await mkdtemp(join(tmpdir(), "multiverse-auth-reuse-")))
-  process.env.MULTIVERSE_BROWSER_DIR = root
+  process.env.MAXROUTER_BROWSER_DIR = root
   const seen = { opened: 0, closed: 0, navigations: [], profiles: [], added: [] }
   runtime.context = async (profile) => {
     seen.opened++
@@ -27,8 +27,8 @@ async function fixture(check, siteId = "duckai") {
   try { await check(runtime, seen) }
   finally {
     await runtime.dispose()
-    if (previous === undefined) delete process.env.MULTIVERSE_BROWSER_DIR
-    else process.env.MULTIVERSE_BROWSER_DIR = previous
+    if (previous === undefined) delete process.env.MAXROUTER_BROWSER_DIR
+    else process.env.MAXROUTER_BROWSER_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
 }

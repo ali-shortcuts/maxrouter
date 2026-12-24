@@ -14,6 +14,7 @@ import {
   diagnosticsLogPath, sanitizedBugRecord, sanitizedStateCounts
 } from "./diagnostics.mjs"
 import { validFingerprint } from "./hardening.mjs"
+import { ensureProfileRootMigrated } from "./profiles.mjs"
 import { localFileTrustIssues, trustIssueRefuses, renameAtomic } from "./local-text.mjs"
 
 // One-command bug bundle (owner lane K): `maxrouter bugs bundle`
@@ -460,7 +461,11 @@ async function privateDir(path) {
  * never followed or overwritten.
  */
 export async function writeBugBundle({ root, out = null, doctor } = {}) {
-  const defaultDir = dirname(bugMonitorPaths(root ? { root } : {}).events)
+  // Migrate a legacy-only root BEFORE naming the target: collecting
+  // first would move the diagnostics folder out from under a path
+  // computed from the legacy root.
+  if (!root) root = (await ensureProfileRootMigrated()).root
+  const defaultDir = dirname(bugMonitorPaths({ root }).events)
   const path = out ? resolve(out) : join(defaultDir, BUG_BUNDLE_FILENAME)
   const dir = dirname(path)
   if (out) {

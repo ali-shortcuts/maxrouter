@@ -327,10 +327,10 @@ test("DSH adapter validates its provider list before constructing browser resour
 test("v0.7 release metadata is aligned and latest G4F evidence stays fail-closed", () => {
   const pkg = JSON.parse(read("package.json"))
   const lock = JSON.parse(read("package-lock.json"))
-  expect(pkg.version).toBe("0.7.0")
+  expect(pkg.version).toBe("0.8.0")
   expect(lock.version).toBe(pkg.version)
   expect(lock.packages[""].version).toBe(pkg.version)
-  expect(read("README.md")).toContain("Current version: 0.7**")
+  expect(read("README.md")).toContain("Current version: 0.8**")
   expect(read("CHANGELOG.md")).toContain("## [0.7] - 2026-12-23")
 
   const readiness = read("docs/READINESS.md")
@@ -357,77 +357,49 @@ test("readiness does not overclaim host-tool advertisement for discovered models
   expect(readiness).toContain("discovered, untested or L3-or-below models advertise `tool_call: false`")
 })
 
-test("header alias migration and legacy-only internal names are documented truthfully", () => {
+test("legacy purge and kept internal names are documented truthfully", () => {
   const readme = read("README.md")
-  expect(readme).toContain("Legacy-only internal names (deliberate decision, no MaxRouter alias)")
+  expect(readme).toContain("complete English source of truth")
+  expect(readme).toContain("Pre-rename Multiverse identifiers have been removed")
   for (const name of [
     "x-maxrouter-conversation-id", "x-maxrouter-agent-scope",
-    "x-multiverse-conversation-id", "x-multiverse-agent-scope",
     "https://multiverse-browser.invalid/v1",
-    "multiverse-arena-model-inventory-v1", "multiverse-arena-menu-snapshot-v1",
-    "multiverse-controls-v2"
+    "maxrouter-arena-model-inventory-v1", "maxrouter-controls-v2"
   ]) expect(readme).toContain(name)
-  // x-maxrouter-* is the only emitted spelling; legacy is read-accepted
-  // and both spellings present must agree exactly (WAVE7-15).
-  expect(readme).toContain("are the only spellings emitted")
-  expect(readme).toContain("remain accepted on read")
-  expect(readme).toContain("must agree exactly")
-  expect(readme).not.toContain("No `x-maxrouter-*` header is emitted or accepted")
   const agents = read("AGENTS.md")
-  expect(agents).toContain("Legacy-only internal names with deliberately no MaxRouter alias")
-  expect(agents).toContain("emit only the `x-maxrouter-conversation-id`")
-  expect(agents).toContain("must agree exactly")
-  expect(agents).not.toContain("no MaxRouter alias — the `x-multiverse-conversation-id`")
-  const sessions = read("docs/SESSIONS.md")
-  for (const name of [
-    "x-maxrouter-conversation-id", "x-maxrouter-agent-scope",
-    "x-multiverse-conversation-id", "x-multiverse-agent-scope"
-  ]) expect(sessions).toContain(name)
-  expect(sessions).toContain("must agree exactly")
-  expect(sessions).toContain("never emitted")
+  expect(agents).toContain("README.md is the complete English source of truth")
+  expect(agents).toContain("Pre-rename Multiverse identifiers are removed")
 })
 
-test("chunk ack/missing markers: MAXROUTER primary, legacy dual-accepted, documented", () => {
+test("chunk ack/missing markers: MAXROUTER only, documented", () => {
   const readme = read("README.md")
-  const agents = read("AGENTS.md")
-  for (const doc of [readme, agents]) {
-    expect(doc).toContain("[[MAXROUTER_TOOL_RESULT_ACK]]")
-    expect(doc).toContain("[[MAXROUTER_TOOL_RESULT_MISSING]]")
-    expect(doc).toContain("[[MULTIVERSE_TOOL_RESULT_ACK]]")
-    expect(doc).toContain("[[MULTIVERSE_TOOL_RESULT_MISSING]]")
-    expect(doc).not.toContain("no `MAXROUTER_` variant is instructed or")
-    expect(doc).not.toContain("only forms the\n    chunk prompts instruct")
-  }
-  // Runtime internal-protocol classification accepts both exact spellings
-  // (never a host final answer) and rejects near-miss brands / prose.
+  expect(readme).toContain("[[MAXROUTER_TOOL_RESULT_ACK]]")
+  expect(readme).toContain("[[MAXROUTER_TOOL_RESULT_MISSING]]")
   const ack = (brand) =>
     `[[${brand}_TOOL_RESULT_ACK]] delivery=0123456789abcdef part=1/3 bytes=0-10 check=0123456789ab`
   const missing = (brand) =>
     `[[${brand}_TOOL_RESULT_MISSING]] delivery=0123456789abcdef parts=1,3`
-  for (const brand of ["MAXROUTER", "MULTIVERSE"]) {
-    expect(internalProtocolText(ack(brand))).toBe(true)
-    expect(internalProtocolText(missing(brand))).toBe(true)
-  }
+  expect(internalProtocolText(ack("MAXROUTER"))).toBe(true)
+  expect(internalProtocolText(missing("MAXROUTER"))).toBe(true)
+  expect(internalProtocolText(ack("MULTIVERSE"))).toBe(false)
   expect(internalProtocolText(ack("MAXROUTERX"))).toBe(false)
   expect(internalProtocolText(`done ${ack("MAXROUTER")}`)).toBe(false)
 })
 
 test("issue templates never instruct npx maxrouter; security link is the current repo", () => {
-  // maxrouter is not published to npm and the GitHub rename is pending:
+  // maxrouter is not published to npm:
   // `npx maxrouter` would fetch/run an unverified third-party package.
   for (const name of ["bug_report.md", "protocol_break.md", "security_issue.md", "config.yml"]) {
     const text = read(`.github/ISSUE_TEMPLATE/${name}`)
     expect(text).not.toContain("npx maxrouter")
     expect(text).not.toContain("npx opencode-multiverse-auth")
-    expect(text).not.toContain("github.com/ali-shortcuts/maxrouter")
   }
   for (const name of ["bug_report.md", "protocol_break.md"]) {
     const text = read(`.github/ISSUE_TEMPLATE/${name}`)
     expect(text).toContain("node bin/maxrouter.mjs doctor")
-    expect(text.toLowerCase()).toContain("rename")
-    expect(text.toLowerCase()).toContain("pending")
+    expect(text).toContain("ali-shortcuts/maxrouter")
     expect(text.toLowerCase()).toContain("local")
   }
   expect(read(".github/ISSUE_TEMPLATE/config.yml")).toContain(
-    "https://github.com/ali-shortcuts/opencode-multiverse-auth/blob/main/SECURITY.md")
+    "https://github.com/ali-shortcuts/maxrouter/blob/main/SECURITY.md")
 })

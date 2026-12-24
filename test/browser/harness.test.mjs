@@ -18,9 +18,8 @@ const message = [{ role: "user", content: "fixture question" }]
 let isolatedConfigDir = null, previousConfigEnv = null
 beforeAll(async () => {
   isolatedConfigDir = await mkdtemp(join(tmpdir(), "maxrouter-harness-isolated-"))
-  previousConfigEnv = [process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR]
+  previousConfigEnv = [process.env.MAXROUTER_CONFIG_DIR, process.env.MAXROUTER_CONFIG_DIR]
   process.env.MAXROUTER_CONFIG_DIR = isolatedConfigDir
-  delete process.env.MULTIVERSE_CONFIG_DIR
   const sites = Object.fromEntries(
     ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
       .map((id) => [id, { existingBrowser: false }]))
@@ -31,8 +30,8 @@ afterAll(async () => {
   if (previousConfigEnv) {
     if (previousConfigEnv[0] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
     else process.env.MAXROUTER_CONFIG_DIR = previousConfigEnv[0]
-    if (previousConfigEnv[1] === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
-    else process.env.MULTIVERSE_CONFIG_DIR = previousConfigEnv[1]
+    if (previousConfigEnv[1] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    else process.env.MAXROUTER_CONFIG_DIR = previousConfigEnv[1]
   }
   if (isolatedConfigDir) await rm(isolatedConfigDir, { recursive: true, force: true })
 })
@@ -123,8 +122,8 @@ test("invalid agent identities, unconfigured sites, extra transport options and 
 
 test("a missing saved profile is not silently recreated as a guest session", async () => {
   const root = await mkdtemp(join(tmpdir(), "multiverse-missing-profile-"))
-  const previous = process.env.MULTIVERSE_BROWSER_DIR
-  process.env.MULTIVERSE_BROWSER_DIR = root
+  const previous = process.env.MAXROUTER_BROWSER_DIR
+  process.env.MAXROUTER_BROWSER_DIR = root
   const runtime = new BrowserRuntime("gemma")
   const profile = newProfileId()
   try {
@@ -132,8 +131,8 @@ test("a missing saved profile is not silently recreated as a guest session", asy
     await expect(stat(join(root, "gemma", profile))).rejects.toThrow()
   } finally {
     await runtime.dispose()
-    if (previous === undefined) delete process.env.MULTIVERSE_BROWSER_DIR
-    else process.env.MULTIVERSE_BROWSER_DIR = previous
+    if (previous === undefined) delete process.env.MAXROUTER_BROWSER_DIR
+    else process.env.MAXROUTER_BROWSER_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
 })
@@ -392,9 +391,9 @@ function perfectProbe(calls) {
     async sendTurn(request) {
       calls.push(`sendTurn:${request.tier}`)
       const nonce = nonceIn(request.prompt)
-      if (request.tier === 4) return turn(["[[MULTIVERSE_TOOL_CALL]]",
+      if (request.tier === 4) return turn(["[[MAXROUTER_TOOL_CALL]]",
         JSON.stringify({ name: "maxrouter_model_test_echo", arguments: { code: nonce } }),
-        "[[/MULTIVERSE_TOOL_CALL]]"].join("\n"))
+        "[[/MAXROUTER_TOOL_CALL]]"].join("\n"))
       if (request.tier === 3 && /again/.test(request.prompt)) return turn(remembered)
       if (request.tier === 3) remembered = nonce
       return turn(reverse(nonce))
@@ -570,10 +569,9 @@ test("model-test claims survive export/seed, concurrent runs are refused, probe 
 })
 
 test("harness models forwards only the live exact-identity owner opt-in from config", async () => {
-  const previous = [process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR]
+  const previous = [process.env.MAXROUTER_CONFIG_DIR, process.env.MAXROUTER_CONFIG_DIR]
   const root = await mkdtemp(join(tmpdir(), "maxrouter-harness-opt-in-"))
   process.env.MAXROUTER_CONFIG_DIR = root
-  delete process.env.MULTIVERSE_CONFIG_DIR
   const now = Date.now()
   const optedId = `ui2-${"a".repeat(32)}`
   const failedId = `ui2-${"b".repeat(32)}`
@@ -607,9 +605,9 @@ test("harness models forwards only the live exact-identity owner opt-in from con
     expect(listed.models[0].tested.level).toBe(-1)
   } finally {
     await harness.dispose()
-    ;[process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR] = previous
+    ;[process.env.MAXROUTER_CONFIG_DIR, process.env.MAXROUTER_CONFIG_DIR] = previous
     if (previous[0] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
-    if (previous[1] === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
+    if (previous[1] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
     await rm(root, { recursive: true, force: true })
   }
 })

@@ -27,7 +27,7 @@ afterAll(async () => {
   await rm(configRoot, { recursive: true, force: true })
 })
 
-const cli = fileURLToPath(new URL("../../bin/opencode-multiverse-auth.mjs", import.meta.url))
+const cli = fileURLToPath(new URL("../../bin/maxrouter.mjs", import.meta.url))
 test("CLI help exposes the distinct manual Google connection flag", () => {
   const text = execFileSync(process.execPath, [cli, "help"], { encoding: "utf8" })
   expect(text).toContain("--google")

@@ -8,11 +8,15 @@ bounded local file. Per-site reading is a filtered view of the same
 events, so cross-site order is never lost:
 
 ```text
-~/.local/share/maxrouter/browser/diagnostics/maxrouter-bugs.jsonl
-~/.local/share/maxrouter/browser/diagnostics/maxrouter-bugs-summary.json
+~/.local/share/maxrouter/bug-monitor/maxrouter-bugs.jsonl
+~/.local/share/maxrouter/bug-monitor/maxrouter-bugs-summary.json
 ```
 
-(`MAXROUTER_BROWSER_DIR` moves both under `$MAXROUTER_BROWSER_DIR/diagnostics/`.)
+(One folder for all bug output, all sites. Old `browser/diagnostics/`
+and legacy `opencode-multiverse-auth/browser/diagnostics/` folders
+migrate into it once and are deleted; profiles/cookies never move
+with bug files. A pinned `MAXROUTER_BROWSER_DIR` ending in `browser`
+puts the folder beside it as `bug-monitor/`.)
 The JSONL keeps at most 300 events / 256 KiB, is written atomically
 under a lock with owner-only permissions, and the summary JSON is
 regenerated from the retained events. Each event has schema version,
@@ -28,7 +32,7 @@ file lock in append order across all sites), a hash-only
 `detail.flowKey` linking the particles of one user action
 (connect → browser launch → tab → verification/login → discovery →
 model select → dispatch → busy → reply → tool loop → cookie
-validation), and closed-enum `detail.cause` + `detail.nextAction`
+validation), and closed-enum `detail.cause` + `detail.nextAction`, plus `detail.innerStage` naming the exact control that broke on a layout/catalogue failure (extension `errorStage` / isolated layout stage, closed enum only)
 naming why it stopped and the one exact next step (for example
 `human-verification` → `solve-verification-in-site-tab`,
 `cookie-rejected` → `paste-own-site-cookie`,
@@ -48,7 +52,7 @@ records are not re-recorded by outer connect/discovery/chat/tool
 wrappers, a cached-catalogue hit records nothing (the live
 discovery that filled the cache already recorded its terminal),
 and repeated not-connected/mapping discovery notes from host model
-polling coalesce to at most one event per code per minute, so
+polling coalesce to at most one event per code per six hours, so
 polling cannot evict real failures from the bounded file. The
 next action is the step that actually unblocks: an Arena Terms
 human-choice stop is `accept-terms-manually-or-stop` (never a
@@ -174,14 +178,13 @@ and sanitized state counts (below) instead of a bare timeout.
 ## Location
 
 ```text
-~/.local/share/maxrouter/browser/diagnostics/<site>.jsonl
+~/.local/share/maxrouter/bug-monitor/<site>.jsonl
 ```
 
 `<site>` is the provider id (`duckai`, `gemma`, ...). If
 `MAXROUTER_BROWSER_DIR` is set, the log lives under
-`$MAXROUTER_BROWSER_DIR/diagnostics/` instead. On Windows the default
-root is under your user profile's `.local/share` directory, following
-the same rule as the browser profiles.
+the same one `bug-monitor/` folder instead. On Windows the default is
+`%USERPROFILE%\.local\share\maxrouter\bug-monitor\`.
 
 The file keeps the **last 50 entries** (one JSON object per line,
 oldest rotated out). It is created on the first qualifying failure;

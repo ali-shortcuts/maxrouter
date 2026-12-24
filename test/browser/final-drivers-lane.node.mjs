@@ -14,8 +14,8 @@ import { observeDeepSeekSurface }
 let browser
 before(async () => {
   browser = await chromium.launch({ headless: true,
-    ...(process.env.MULTIVERSE_TEST_CHROMIUM
-      ? { executablePath: process.env.MULTIVERSE_TEST_CHROMIUM } : {}),
+    ...(process.env.MAXROUTER_TEST_CHROMIUM
+      ? { executablePath: process.env.MAXROUTER_TEST_CHROMIUM } : {}),
     args: ["--disable-dev-shm-usage"] })
 })
 after(async () => { await browser?.close().catch(() => {}) })

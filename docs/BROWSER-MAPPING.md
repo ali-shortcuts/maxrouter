@@ -19,7 +19,7 @@ Website terms, account access and consent apply. Arena warns about conversation 
 
 ## Trusted local configuration
 
-Create `~/.config/maxrouter/browser.json`, or use `MAXROUTER_CONFIG_DIR`. See [examples/browser.json](../examples/browser.json). Only `sites` and the fixed site IDs are supported. Site options are `selectors`, `channel`, `executablePath`, `timeoutMs`, `turnTimeoutMs` (total active host-turn budget; default `timeoutMs`), `captchaWaitMs` (shared human-challenge pause credit per turn), `maxConversations`, `conversationIdleMs`, `toolOptIns` and `catalogueScope`; the public TypeScript contract is `src/config.ts`.
+Create `~/.local/share/maxrouter/config/browser.json`, or use `MAXROUTER_CONFIG_DIR`. See [examples/browser.json](../examples/browser.json). Only `sites` and the fixed site IDs are supported. Site options are `selectors`, `channel`, `executablePath`, `timeoutMs`, `turnTimeoutMs` (total active host-turn budget; default `timeoutMs`), `captchaWaitMs` (shared human-challenge pause credit per turn), `maxConversations`, `conversationIdleMs`, `toolOptIns` and `catalogueScope`; the public TypeScript contract is `src/config.ts`.
 
 Allowed selector keys:
 

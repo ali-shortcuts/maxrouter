@@ -335,7 +335,7 @@ test("request shapes: DSH mutated shapes fail coded, scope aliases must agree", 
       const scope = conversationScope(
         { get: (key) => headers.get(key) ?? null }, body)
       const supplied = [...headers.entries()]
-        .filter(([key]) => key.includes("conversation"))
+        .filter(([key]) => key === "x-maxrouter-conversation-id")
         .map(([, value]) => value)
         .concat(body.conversation_id)
         .filter((value) => value !== undefined && value !== null)

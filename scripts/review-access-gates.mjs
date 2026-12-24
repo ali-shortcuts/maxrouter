@@ -47,11 +47,11 @@ export async function inspectAccessGate(page, id, report = { id, liveChatVerifie
   return report
 }
 export async function reviewAccessGates() {
-  if (process.env.CI !== "true" || !["yes", "arena"].includes(process.env.MULTIVERSE_ACCESS_GATE_REVIEW)) throw new Error("ACCESS_GATE_OPT_IN_REQUIRED")
+  if (process.env.CI !== "true" || !["yes", "arena"].includes(process.env.MAXROUTER_ACCESS_GATE_REVIEW)) throw new Error("ACCESS_GATE_OPT_IN_REQUIRED")
   const browser = await chromium.launch({ headless: false, chromiumSandbox: false })
   const report = { timestamp: new Date().toISOString(), sites: [] }
   try {
-    for (const id of process.env.MULTIVERSE_ACCESS_GATE_REVIEW === "arena" ? ["arena"] : ACCESS_GATE_SITES) {
+    for (const id of process.env.MAXROUTER_ACCESS_GATE_REVIEW === "arena" ? ["arena"] : ACCESS_GATE_SITES) {
       const context = await browser.newContext({ acceptDownloads: false })
       let result = { id, liveChatVerified: false, dispatchCount: 0, stage: "public-access" }
       try {
@@ -61,7 +61,7 @@ export async function reviewAccessGates() {
         if (!result.httpStatus || result.httpStatus >= 400) throw new Error("BROWSER_PUBLIC_ACCESS_STOP")
         await delay(2000)
         if (await page.locator("body").evaluate((body) => /verify you are human|just a moment|checking your browser|security verification|captcha/i.test((body.innerText || "").slice(0, 8000)))) throw new Error("BROWSER_CHALLENGE_STOP")
-        await inspectAccessGate(page, id, result, { submitArena: process.env.MULTIVERSE_ACCESS_GATE_REVIEW === "arena" })
+        await inspectAccessGate(page, id, result, { submitArena: process.env.MAXROUTER_ACCESS_GATE_REVIEW === "arena" })
       } catch (error) { result.error = String(error.message).match(/^(?:BROWSER|ACCESS)_[A-Z_]+|net::[A-Z_]+/)?.[0] || "ACCESS_REVIEW_FAILED" }
       finally { await context.close() }
       report.sites.push(result)

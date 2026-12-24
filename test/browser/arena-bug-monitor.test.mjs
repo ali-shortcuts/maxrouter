@@ -44,7 +44,7 @@ async function readDoc(root) {
   await readBugMonitorSummary("arena", { root }).catch(() => {})
   const text = await readFile(bugMonitorPath("arena", { root }), "utf8")
   const events = text.trim() ? text.trim().split("\n").map((line) => JSON.parse(line)) : []
-  return { schema: 1, site: "arena", version: "v0.7",
+  return { schema: 1, site: "arena", version: "v0.8",
     eventCount: events.length, events: events.map(arenaView) }
 }
 
@@ -64,7 +64,7 @@ test("bug monitor: Cloudflare 403 connect stage is one valid JSON doc with preci
     }, { root })
     expect(path).toBe(join(root, "diagnostics", "maxrouter-bugs.jsonl"))
     expect(arenaView(event)).toMatchObject({
-      site: "arena", version: "v0.7", step: "connect-navigation",
+      site: "arena", version: "v0.8", step: "connect-navigation",
       authPath: "browser", googleReached: false,
       windowState: "open-preserved", profileState: "preserved",
       outcome: "blocked", code: "BROWSER_ACCESS_DENIED",
@@ -74,7 +74,7 @@ test("bug monitor: Cloudflare 403 connect stage is one valid JSON doc with preci
     expect(arenaView(event).pageFingerprint).toMatch(/^[0-9a-f]{64}$/)
     expect(arenaView(event).fingerprint).toMatch(/^[0-9a-f]{64}$/)
     const doc = await readDoc(root)
-    expect(doc).toMatchObject({ schema: 1, site: "arena", version: "v0.7", eventCount: 1 })
+    expect(doc).toMatchObject({ schema: 1, site: "arena", version: "v0.8", eventCount: 1 })
     expect(doc.events).toHaveLength(1)
     const text = JSON.stringify(doc)
     expect(text).not.toContain(SECRET)

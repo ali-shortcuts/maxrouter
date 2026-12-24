@@ -10,7 +10,7 @@ import {
 } from "node:crypto"
 import { createModelIdentity, legacyModelId } from "./model-identity.mjs"
 import { validateOptions } from "./options.mjs"
-import { messageKeys } from "./conversations.mjs"
+import { messageKeys, invalidConversationError } from "./conversations.mjs"
 import { absoluteEnvPath } from "./local-text.mjs"
 import { buildInfo } from "../core/version.mjs"
 import { bugMonitorEnabled, currentBugFlowKey, newBugFlowKey, recordBugEvent, recordBugOperation, validBugFlowKey } from "./bug-monitor.mjs"
@@ -225,9 +225,13 @@ export function validateExistingBrowserCommand(value) {
     prompt: value.prompt, ...timeout })
 }
 
+// Closed stage enum from the extension content script: which
+// control broke on a layout/catalogue failure. Names only, never
+// page text; anything outside the enum is a malformed reply.
+export const EXISTING_BROWSER_ERROR_STAGES = new Set(["click-target", "click-forbidden", "composer-fill", "picker-already-open", "picker-trigger", "picker-open", "picker-discover", "picker-select", "picker-select-settle", "arena-mode-trigger", "arena-mode-value", "arena-mode-option", "arena-mode-settle", "arena-modality-trigger", "arena-modality-option", "arena-modality-settle", "arena-picker-dialog", "arena-picker-trigger", "arena-picker-open", "arena-picker-search", "arena-discover", "arena-select", "arena-picker-close", "arena-prepare", "deepseek-composer", "deepseek-toggles", "deepseek-unnamed-buttons", "deepseek-verify-selection", "deepseek-toggle-settle", "deepseek-toggle-state", "deepseek-select-state", "composer", "catalogue-validate", "send"])
 export function validateExistingBrowserResponse(value, requestId, commandType = null) {
   if (!value || typeof value !== "object" || Array.isArray(value) || value.requestId !== requestId
-    || typeof value.ok !== "boolean") throw invalidResponse()
+    || typeof value.ok !== "boolean") throw invalidResponse("ok")
   const allowed = new Set(["requestId", "ok", "siteId", "tabId", "windowId", "origin", "state", "created", "error", "session", "guidance", "models", "text", "dispatched", "extensionId", "extensionVersion", "hostVersion", "contentExtensionVersion",
     // Own-sender annotations (sendExistingBrowserCommand): ping
     // verdict + tab-state content-version skew. Closed shapes
@@ -235,32 +239,37 @@ export function validateExistingBrowserResponse(value, requestId, commandType = 
     // (owner live defect 2026-12-23: annotated Arena open-site
     // reply was rejected as malformed in Magpie Connect).
     "clientVersion", "contentVersionSkew", "expectedExtensionId",
-    "identityMismatch", "versionSkew"])
+    "identityMismatch", "versionSkew", "errorStage"])
   const unknownKey = Object.keys(value).find((key) => !allowed.has(key))
   if (unknownKey) throw invalidResponse(unknownKey)
-  if (value.siteId !== undefined && !isExistingBrowserSiteId(value.siteId)) throw invalidResponse()
+  if (value.siteId !== undefined && !isExistingBrowserSiteId(value.siteId)) throw invalidResponse("siteId")
   if (value.origin !== undefined && value.origin !== EXISTING_BROWSER_SITES[value.siteId]?.origin)
-    throw invalidResponse()
-  if (value.state !== undefined && !["ready", "challenge", "login-required", "loading", "unknown", "not-open"].includes(value.state))
-    throw invalidResponse()
-  if (value.session !== undefined && value.session !== "browser-managed") throw invalidResponse()
-  if (value.guidance !== undefined && !["none", "manual-verification", "manual-sign-in", "open-tab"].includes(value.guidance))
-    throw invalidResponse()
+    throw invalidResponse("origin")
+  if (value.state !== undefined && !["ready", "challenge", "login-required", "loading", "unknown", "not-open", "reload-required"].includes(value.state))
+    throw invalidResponse("state")
+  if (value.session !== undefined && value.session !== "browser-managed") throw invalidResponse("session")
+  if (value.guidance !== undefined && !["none", "manual-verification", "manual-sign-in", "open-tab", "reload-tab"].includes(value.guidance))
+    throw invalidResponse("guidance")
   if (value.error !== undefined && !ERROR_CODE.test(value.error))
-    throw invalidResponse()
-  if (value.ok && value.error !== undefined) throw invalidResponse()
-  if (!value.ok && value.error === undefined) throw invalidResponse()
+    throw invalidResponse("error")
+  if (value.errorStage !== undefined
+    && !EXISTING_BROWSER_ERROR_STAGES.has(value.errorStage))
+    throw invalidResponse("errorStage")
+  if (value.ok && value.errorStage !== undefined)
+    throw invalidResponse("errorStage")
+  if (value.ok && value.error !== undefined) throw invalidResponse("error")
+  if (!value.ok && value.error === undefined) throw invalidResponse("error")
   for (const key of ["tabId", "windowId"])
     if (value[key] !== undefined
       && (!Number.isInteger(value[key]) || value[key] < 0 || value[key] > 2 ** 31))
-      throw invalidResponse()
+      throw invalidResponse(key)
   if (value.extensionId !== undefined
-    && !/^[a-p]{32}$/.test(value.extensionId)) throw invalidResponse()
+    && !/^[a-p]{32}$/.test(value.extensionId)) throw invalidResponse("extensionId")
   for (const key of ["extensionVersion", "hostVersion",
     "contentExtensionVersion"])
     if (value[key] !== undefined
       && !validExistingBrowserVersion(value[key]))
-      throw invalidResponse()
+      throw invalidResponse(key)
   if (value.clientVersion !== undefined
     && !validExistingBrowserVersion(value.clientVersion))
     throw invalidResponse("clientVersion")
@@ -271,20 +280,20 @@ export function validateExistingBrowserResponse(value, requestId, commandType = 
     && !/^[a-p]{32}$/.test(value.expectedExtensionId))
     throw invalidResponse("expectedExtensionId")
   if (value.created !== undefined && typeof value.created !== "boolean")
-    throw invalidResponse()
+    throw invalidResponse("created")
   if (value.dispatched !== undefined && typeof value.dispatched !== "boolean")
-    throw invalidResponse()
+    throw invalidResponse("dispatched")
   if (value.text !== undefined
     && (typeof value.text !== "string"
       || value.text.length > EXISTING_BROWSER_LIMITS.textChars))
-    throw invalidResponse()
+    throw invalidResponse("text")
   let models
   if (value.models !== undefined) {
     if (!Array.isArray(value.models)
       || value.models.length > EXISTING_BROWSER_LIMITS.models)
-      throw invalidResponse()
+      throw invalidResponse("models")
     try { models = Object.freeze(value.models.map(validateExistingBrowserModel)) }
-    catch { throw invalidResponse() }
+    catch { throw invalidResponse("models") }
   }
   // Type-coherent payloads only: a discovery reply carries models and
   // no answer text; a chat reply carries answer text plus the exact
@@ -295,18 +304,18 @@ export function validateExistingBrowserResponse(value, requestId, commandType = 
     // dispatched:false is the extension's explicit "nothing sent"
     // on discovery replies; dispatched:true can never be discovery.
     if (value.text !== undefined || value.dispatched === true)
-      throw invalidResponse()
-    if (value.ok && models === undefined) throw invalidResponse()
+      throw invalidResponse("dispatched")
+    if (value.ok && models === undefined) throw invalidResponse("models")
   } else if (commandType === "chat-turn") {
-    if (models !== undefined) throw invalidResponse()
+    if (models !== undefined) throw invalidResponse("models")
     if (value.ok && (typeof value.text !== "string" || !value.text.trim()
-      || value.dispatched !== true)) throw invalidResponse()
+      || value.dispatched !== true)) throw invalidResponse("dispatched")
   } else if (commandType !== null && commandType !== undefined) {
     if (models !== undefined || value.text !== undefined
-      || value.dispatched !== undefined) throw invalidResponse()
+      || value.dispatched !== undefined) throw invalidResponse("dispatched")
     if (commandType !== "ping" && (value.extensionId !== undefined
       || value.extensionVersion !== undefined
-      || value.hostVersion !== undefined)) throw invalidResponse()
+      || value.hostVersion !== undefined)) throw invalidResponse("hostVersion")
     // The content script's own version rides only on tab-state
     // replies (open-site/site-state), where the background worker
     // forwards the state probe's closed version shape; a stale
@@ -397,15 +406,15 @@ export function existingBrowserPaths({ home = homedir(), platform = process.plat
   // setup script or native host happened to start in, splitting the
   // token/socket across directories and writing the token into a
   // project checkout). The value is never echoed.
-  const pinnedConfig = env.MAXROUTER_CONFIG_DIR || env.MULTIVERSE_CONFIG_DIR
-  const pinnedData = env.MAXROUTER_BROWSER_DIR || env.MULTIVERSE_BROWSER_DIR
+  const pinnedConfig = env.MAXROUTER_CONFIG_DIR
+  const pinnedData = env.MAXROUTER_BROWSER_DIR
   const base = pinnedConfig && pinnedData ? null
     : absoluteEnvPath(home, "HOME/USERPROFILE")
   const configDir = pinnedConfig
-    ? absoluteEnvPath(pinnedConfig, "MAXROUTER_CONFIG_DIR/MULTIVERSE_CONFIG_DIR")
-    : join(base, ".config", "maxrouter")
+    ? absoluteEnvPath(pinnedConfig, "MAXROUTER_CONFIG_DIR")
+    : join(base, ".local", "share", "maxrouter", "config")
   const dataDir = pinnedData
-    ? absoluteEnvPath(pinnedData, "MAXROUTER_BROWSER_DIR/MULTIVERSE_BROWSER_DIR")
+    ? absoluteEnvPath(pinnedData, "MAXROUTER_BROWSER_DIR")
     : join(base, ".local", "share", "maxrouter", "browser")
   const paths = {
     configDir, dataDir,
@@ -817,6 +826,9 @@ export function existingBrowserCliBugRecord(type, {
   if (type === "site-state" && state === "not-open")
     return { siteId: site, record: { ...base, outcome: "blocked",
       code: "EXISTING_BROWSER_TAB_FAILED" } }
+  if (state === "reload-required" || result?.guidance === "reload-tab")
+    return { siteId: site, record: { ...base, outcome: "blocked",
+      code: "BROWSER_TAB_RELOAD_REQUIRED" } }
   if (type === "site-state" && (state === "unknown" || state === "loading"))
     return { siteId: site, record: { ...base, outcome: "blocked",
       code: "EXISTING_BROWSER_STATE_UNKNOWN" } }
@@ -1137,7 +1149,7 @@ export class ExistingBrowserRuntime {
         ? { ...response, requestId: checked.requestId } : response,
       checked.requestId, checked.type)
     if (validated.siteId !== undefined && validated.siteId !== this.siteId)
-      throw invalidResponse()
+      throw invalidResponse("siteId")
     if (!validated.ok) {
       const code = validated.error
       const detail = code === "BROWSER_LOGIN_REQUIRED"
@@ -1151,13 +1163,17 @@ export class ExistingBrowserRuntime {
       // dispatched:false proves nothing was sent (provider surfaces
       // dispatch_attempted:false, monitor records not-dispatched);
       // an absent flag stays unknown, never guessed either way.
-      throw codedError(code, detail,
-        validated.dispatched === true
-          ? { dispatchAttempted: true, automaticRetry: false }
-          : validated.dispatched === false
-            ? { dispatchAttempted: false, notDispatched: true,
-                automaticRetry: false }
-            : {})
+      throw codedError(code,
+        validated.errorStage
+          ? `${validated.errorStage}${detail ? `; ${detail}` : ""}` : detail,
+        { ...(validated.errorStage
+            ? { innerStage: validated.errorStage } : {}),
+          ...(validated.dispatched === true
+            ? { dispatchAttempted: true, automaticRetry: false }
+            : validated.dispatched === false
+              ? { dispatchAttempted: false, notDispatched: true,
+                  automaticRetry: false }
+              : {}) })
     }
     return validated
   }
@@ -1207,6 +1223,16 @@ export class ExistingBrowserRuntime {
         return { cleared: true, gate: seenGate,
           waitedMs: Date.now() - started }
       }
+      if (state === "reload-required")
+        // Orphaned content script (extension updated/reloaded
+        // under an open tab): waiting cannot clear it, and the
+        // exact next step is reloading that one tab.
+        throw codedError("BROWSER_TAB_RELOAD_REQUIRED",
+          "the website tab was open while the MaxRouter extension "
+          + "updated or reloaded, so its content script is "
+          + "orphaned; reload that one tab in your already-open "
+          + "browser, then reconnect. Nothing was dispatched",
+          { dispatchAttempted: false, notDispatched: true })
       if (state === "not-open")
         throw codedError("EXISTING_BROWSER_TAB_FAILED",
           "the website tab was closed while waiting for the human "
@@ -1552,7 +1578,7 @@ export class ExistingBrowserRuntime {
     const conversationId = scope?.conversationId ?? scope?.key
       ?? body.conversation_id ?? this.conversationId
     if (typeof conversationId !== "string" || !CONVERSATION_KEY.test(conversationId))
-      throw new Error("BROWSER_INVALID_CONVERSATION")
+      throw invalidConversationError("conversation_id")
     if (this.closedConversations.has(conversationId)
       && conversationId !== this.conversationId)
       throw new Error("BROWSER_CONVERSATION_CLOSED")

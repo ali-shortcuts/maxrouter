@@ -6,9 +6,9 @@ import { runDoctor, formatReport, probeBrowserPresence, browserPresenceCheck } f
 import { readBrowserConfig, optionsForSite } from "../src/browser/config.mjs"
 
 test("offline doctor reports unmapped sites honestly and never claims live success", async () => {
-  const old = process.env.MULTIVERSE_CONFIG_DIR
+  const old = process.env.MAXROUTER_CONFIG_DIR
   const dir = await mkdtemp(join(tmpdir(), "browser-config-"))
-  process.env.MULTIVERSE_CONFIG_DIR = dir
+  process.env.MAXROUTER_CONFIG_DIR = dir
   try {
     const report = await runDoctor()
     expect(report.ok).toBe(false)
@@ -30,14 +30,14 @@ test("offline doctor reports unmapped sites honestly and never claims live succe
     expect(formatReport(report)).toContain("setup required")
     expect(JSON.stringify(report)).not.toContain("access_token")
   } finally {
-    if (old === undefined) delete process.env.MULTIVERSE_CONFIG_DIR; else process.env.MULTIVERSE_CONFIG_DIR = old
+    if (old === undefined) delete process.env.MAXROUTER_CONFIG_DIR; else process.env.MAXROUTER_CONFIG_DIR = old
     await rm(dir, { recursive: true, force: true })
   }
 })
 test("configuration rejects old APIs and unknown providers instead of silently enabling them", async () => {
-  const old = process.env.MULTIVERSE_CONFIG_DIR
+  const old = process.env.MAXROUTER_CONFIG_DIR
   const dir = await mkdtemp(join(tmpdir(), "browser-config-"))
-  process.env.MULTIVERSE_CONFIG_DIR = dir
+  process.env.MAXROUTER_CONFIG_DIR = dir
   try {
     expect(readBrowserConfig()).toEqual({ sites: {} })
     await writeFile(join(dir, "browser.json"), JSON.stringify({ sites: { openrouter: {} } }))
@@ -56,15 +56,15 @@ test("configuration rejects old APIs and unknown providers instead of silently e
     expect(optionsForSite("duckai", { timeoutMs: 1000 }).channel).toBe("msedge")
     expect(optionsForSite("duckai", { selectors: { send: "#send" } }).selectors).toEqual({ composer: "textarea", send: "#send" })
   } finally {
-    if (old === undefined) delete process.env.MULTIVERSE_CONFIG_DIR; else process.env.MULTIVERSE_CONFIG_DIR = old
+    if (old === undefined) delete process.env.MAXROUTER_CONFIG_DIR; else process.env.MAXROUTER_CONFIG_DIR = old
     await rm(dir, { recursive: true, force: true })
   }
 })
 
 test("malformed saved selectors and malformed override records never silently use site defaults", async () => {
-  const previous = process.env.MULTIVERSE_CONFIG_DIR
+  const previous = process.env.MAXROUTER_CONFIG_DIR
   const root = await mkdtemp(join(tmpdir(), "multiverse-strict-config-"))
-  process.env.MULTIVERSE_CONFIG_DIR = root
+  process.env.MAXROUTER_CONFIG_DIR = root
   try {
     for (const selectors of [null, [], "", "textarea", 0, false]) {
       await writeFile(join(root, "browser.json"), JSON.stringify({ sites: { gemma: { selectors } } }))
@@ -75,16 +75,16 @@ test("malformed saved selectors and malformed override records never silently us
     for (const selectors of [null, [], "", false]) expect(() => optionsForSite("gemma", { selectors })).toThrow()
     expect(optionsForSite("gemma", { selectors: undefined }).selectors).toEqual({})
   } finally {
-    if (previous === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
-    else process.env.MULTIVERSE_CONFIG_DIR = previous
+    if (previous === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    else process.env.MAXROUTER_CONFIG_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
 })
 
 test("doctor marks null site options invalid without echoing malformed option values", async () => {
-  const previous = process.env.MULTIVERSE_CONFIG_DIR
+  const previous = process.env.MAXROUTER_CONFIG_DIR
   const root = await mkdtemp(join(tmpdir(), "multiverse-doctor-invalid-"))
-  process.env.MULTIVERSE_CONFIG_DIR = root
+  process.env.MAXROUTER_CONFIG_DIR = root
   try {
     await writeFile(join(root, "browser.json"), JSON.stringify({ sites: { gemma: null } }))
     const first = await runDoctor()
@@ -95,8 +95,8 @@ test("doctor marks null site options invalid without echoing malformed option va
     expect(JSON.stringify(second)).not.toContain("private-invalid-value")
     expect(second.checks.find((check) => check.id === "gemma").detail).toContain("Invalid site options")
   } finally {
-    if (previous === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
-    else process.env.MULTIVERSE_CONFIG_DIR = previous
+    if (previous === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    else process.env.MAXROUTER_CONFIG_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
 })
@@ -109,9 +109,9 @@ test("invalid channel values fail closed instead of selecting the default browse
 })
 
 test("one unknown site id does not break other providers; doctor names the code", async () => {
-  const old = process.env.MULTIVERSE_CONFIG_DIR
+  const old = process.env.MAXROUTER_CONFIG_DIR
   const dir = await mkdtemp(join(tmpdir(), "browser-config-"))
-  process.env.MULTIVERSE_CONFIG_DIR = dir
+  process.env.MAXROUTER_CONFIG_DIR = dir
   try {
     await writeFile(join(dir, "browser.json"), JSON.stringify({ sites: { removedsite: {}, duckai: { channel: "chrome" } } }))
     expect(optionsForSite("duckai").channel).toBe("chrome")
@@ -119,7 +119,7 @@ test("one unknown site id does not break other providers; doctor names the code"
     expect(report.ok).toBe(false)
     expect(report.checks[0].detail).toContain("UNKNOWN_SITE")
   } finally {
-    if (old === undefined) delete process.env.MULTIVERSE_CONFIG_DIR; else process.env.MULTIVERSE_CONFIG_DIR = old
+    if (old === undefined) delete process.env.MAXROUTER_CONFIG_DIR; else process.env.MAXROUTER_CONFIG_DIR = old
     await rm(dir, { recursive: true, force: true })
   }
 })
@@ -128,9 +128,9 @@ test("one unknown site id does not break other providers; doctor names the code"
 // broken custom map with site defaults, keep one mapping shape, let
 // picker readiness block ok, and name every failure in check detail.
 async function doctorWithSites(sites, options) {
-  const previous = process.env.MULTIVERSE_CONFIG_DIR
+  const previous = process.env.MAXROUTER_CONFIG_DIR
   const root = await mkdtemp(join(tmpdir(), "multiverse-doctor-wiring-"))
-  process.env.MULTIVERSE_CONFIG_DIR = root
+  process.env.MAXROUTER_CONFIG_DIR = root
   try {
     await writeFile(join(root, "browser.json"), JSON.stringify({ sites }))
     // Offline: the default-path bridge probe is injected reachable
@@ -139,8 +139,8 @@ async function doctorWithSites(sites, options) {
     return await runDoctor({
       existingBrowserProbe: async () => ({ ok: true }), ...options })
   } finally {
-    if (previous === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
-    else process.env.MULTIVERSE_CONFIG_DIR = previous
+    if (previous === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    else process.env.MAXROUTER_CONFIG_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
 }
@@ -406,9 +406,9 @@ test("doctor JSON and human output carry per-site readiness without inventing mo
 })
 
 test("harness status/listSites readiness is exact-identity and map-honest", async () => {
-  const previous = process.env.MULTIVERSE_CONFIG_DIR
+  const previous = process.env.MAXROUTER_CONFIG_DIR
   const root = await mkdtemp(join(tmpdir(), "maxrouter-readiness-"))
-  process.env.MULTIVERSE_CONFIG_DIR = root
+  process.env.MAXROUTER_CONFIG_DIR = root
   // Isolated-profile readiness/map honesty is the subject; opt
   // both fixture sites out of the existing-browser default.
   await writeFile(join(root, "browser.json"), JSON.stringify({ sites: {
@@ -437,16 +437,16 @@ test("harness status/listSites readiness is exact-identity and map-honest", asyn
     expect(unmapped.readiness.nextAction.id).toBe("complete-reviewed-map")
   } finally {
     await harness.dispose()
-    if (previous === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
-    else process.env.MULTIVERSE_CONFIG_DIR = previous
+    if (previous === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    else process.env.MAXROUTER_CONFIG_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
 })
 
 test("harness status readiness flips to L4-proven only after the exact identity earns it", async () => {
-  const previous = process.env.MULTIVERSE_CONFIG_DIR
+  const previous = process.env.MAXROUTER_CONFIG_DIR
   const root = await mkdtemp(join(tmpdir(), "maxrouter-readiness-l4-"))
-  process.env.MULTIVERSE_CONFIG_DIR = root
+  process.env.MAXROUTER_CONFIG_DIR = root
   // L4 tool_call claims belong to the isolated profile; the
   // existing-browser default caps them, so opt out explicitly.
   await writeFile(join(root, "browser.json"), JSON.stringify({ sites: {
@@ -464,9 +464,9 @@ test("harness status readiness flips to L4-proven only after the exact identity 
       reverifiedAfterFill: true, dispatchCount: 0, interstitial: null } },
     async sendTurn(request) {
       const nonce = nonceIn(request.prompt)
-      if (request.tier === 4) return turn(["[[MULTIVERSE_TOOL_CALL]]",
+      if (request.tier === 4) return turn(["[[MAXROUTER_TOOL_CALL]]",
         JSON.stringify({ name: "maxrouter_model_test_echo", arguments: { code: nonce } }),
-        "[[/MULTIVERSE_TOOL_CALL]]"].join("\n"))
+        "[[/MAXROUTER_TOOL_CALL]]"].join("\n"))
       if (request.tier === 3 && /again/.test(request.prompt)) return turn(remembered)
       if (request.tier === 3) remembered = nonce
       return turn([...nonce].reverse().join(""))
@@ -490,8 +490,8 @@ test("harness status readiness flips to L4-proven only after the exact identity 
     expect(wrong.readiness.toolCall).toMatchObject({ advertised: false, reason: "untested" })
   } finally {
     await harness.dispose()
-    if (previous === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
-    else process.env.MULTIVERSE_CONFIG_DIR = previous
+    if (previous === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    else process.env.MAXROUTER_CONFIG_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
 })
@@ -633,4 +633,30 @@ test("browser presence probe checks Windows install locations and Linux PATH wit
   expect(check.detail).not.toContain("C:\\")
   expect(browserPresenceCheck({
     chrome: false, msedge: false, unconfiguredSiteIds: [] })).toBeNull()
+})
+
+test("clean machine: one ordered setup path, unwired sites warn instead of failing forever", async () => {
+  const report = await runDoctor({
+    existingBrowserProbe: async () => {
+      throw new Error("EXISTING_BROWSER_NOT_SET_UP")
+    }
+  })
+  const text = formatReport(report)
+  // Numbered path directly under the headline, exact commands.
+  const lines = text.split("\n")
+  expect(lines[1]).toBe("Setup path (in order):")
+  expect(text).toContain("1) Open your one Chrome/Edge and load the extension")
+  expect(text).toContain("2) Run the one-time setup: maxrouter existing-browser setup --browser chrome")
+  expect(text).toContain("5) Verify: maxrouter existing-browser ping")
+  expect(text).toContain("6) In Magpie/OpenCode, Connect a site")
+  // By-design fail-closed sites are warnings: a correct setup can
+  // reach green; only the missing bridge fails here.
+  for (const id of ["g4f", "askai", "t3-chat", "infinall"]) {
+    const check = report.checks.find((entry) => entry.id === id)
+    expect(check.ok).toBe(true)
+    expect(check.warning).toBe(true)
+    expect(check.detail).toContain("EXISTING_BROWSER_SITE_UNSUPPORTED")
+  }
+  expect(report.checks.filter((check) => !check.ok).map((check) => check.id))
+    .toEqual(["existing-browser-bridge"])
 })

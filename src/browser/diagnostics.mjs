@@ -1,7 +1,7 @@
 import { chmod, lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
 import { dirname, join } from "node:path"
-import { profileRoot } from "./profiles.mjs"
+import { ensureProfileRootMigrated, bugDirectoryForRoot, activeBugDirectory } from "./profiles.mjs"
 import { validFingerprint } from "./hardening.mjs"
 import { localFileTrustIssues, trustIssueRefuses, renameAtomic } from "./local-text.mjs"
 import { NETWORK_FAILURE_CODES } from "./network-errors.mjs"
@@ -13,9 +13,10 @@ const NETWORK_CODES = new Set(NETWORK_FAILURE_CODES)
 // failure, bounded rotation, so the owner can send ONE file instead
 // of screenshots and the next fix reads evidence, not guesses.
 //
-// Location: <profileRoot>/diagnostics/<site>.jsonl, i.e. by default
-// ~/.local/share/maxrouter/browser/diagnostics/ (legacy installs keep ~/.local/share/opencode-multiverse-auth/browser/)
-// (MAXROUTER_BROWSER_DIR overrides the root, as for profiles).
+// Location: the ONE bug folder ~/.local/share/maxrouter/bug-monitor/
+// <site>.jsonl, beside maxrouter-bugs.jsonl/summary/bundle (owner
+// design 2026-12-23; old browser/diagnostics and legacy diagnostics
+// folders migrate there once and are deleted, profiles.mjs).
 //
 // Privacy bounds: entries carry only the sanitized structural
 // snapshot (control roles/labels/types/testids, sizes, position
@@ -52,14 +53,23 @@ const plain = (value) => value !== null && typeof value === "object" && !Array.i
 const token = (value) => {
   if (typeof value !== "string") return null
   const trimmed = value.trim().replace(/\s+/g, " ")
-  return TOKEN.test(trimmed) ? trimmed : null
+  return TOKEN.test(trimmed) && !SECRETISH_LABEL.test(trimmed)
+    ? trimmed : null
 }
 // Page-derived labels (button aria-labels, model names, composer
 // names, test ids) get the bug monitor's stricter label rules: a
 // secret-shaped word, a phone/card digit run or a long opaque
 // mixed alphanumeric run is never a control label, even when it
 // fits the token shape.
-const SECRETISH_LABEL = /(?:bearer|cookie|token|password|passwd|secret|api[-_ ]?key|authorization|credential|session|prompt|reply|https?:|www\.|@)/i
+// Split in two: the word pattern is case-insensitive, the secret
+// prefix pattern is case-SENSITIVE (lowercase sk_live_/whsec_/npm_
+// and uppercase SK_LIVE shapes are secrets; an uppercase error code
+// that merely contains those letters, e.g. a *_CONNECT_FAILED code,
+// is not). Inline flag modifier groups are ES2025 syntax that
+// Node 20/22 reject at load, so the distinction lives in two regexes.
+const SECRETISH_LABEL_WORDS = /(?:bearer|cookie|token|password|passwd|secret|api[-_ ]?key|authorization|credential|session|prompt|reply|https?:|www\.|@|\bsk-[A-Za-z0-9])/i
+const SECRETISH_LABEL_PREFIX = /\b(?:(?:sk|rk|pk|whsec|npm|pypi|dapi)[_-][A-Za-z0-9]|(?:SK|RK|WHSEC)_(?:LIVE|TEST))/
+const SECRETISH_LABEL = { test: (value) => SECRETISH_LABEL_WORDS.test(value) || SECRETISH_LABEL_PREFIX.test(value) }
 const labelToken = (value) => {
   const trimmed = token(value)
   if (!trimmed || SECRETISH_LABEL.test(trimmed)) return null
@@ -214,7 +224,7 @@ function sanitizedEntry(siteId, snapshot, at) {
     stage: typeof source.stage === "string" && STAGE.test(source.stage)
       ? source.stage : null,
     code: typeof source.code === "string" && CODE.test(source.code)
-      ? source.code : null,
+      && !SECRETISH_LABEL.test(source.code) ? source.code : null,
     viewport, counts,
     challenge: typeof source.challenge === "boolean" ? source.challenge : null,
     // Layout-shape hash only (hardening.mjs); a non-hex value from a
@@ -227,9 +237,10 @@ function sanitizedEntry(siteId, snapshot, at) {
     ...(plain(source.bug) ? { bug: sanitizedBugRecord(siteId, source.bug) } : {})
   }
 }
-export function diagnosticsLogPath(siteId, { root = profileRoot() } = {}) {
+export function diagnosticsLogPath(siteId, { root } = {}) {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(String(siteId || ""))) throw new Error("INVALID_DIAGNOSTICS_SITE")
-  return join(root, "diagnostics", `${siteId}.jsonl`)
+  const dir = root ? bugDirectoryForRoot(root) : activeBugDirectory()
+  return join(dir, `${siteId}.jsonl`)
 }
 const unsafe = () => new Error("BROWSER_DIAGNOSTICS_UNSAFE: diagnostics directory or log is a symlink, not owned by this user, or world-writable; it was not read or written")
 async function privateDir(path) {
@@ -245,7 +256,10 @@ async function privateDir(path) {
   }
 }
 export async function appendDiagnosticsLog(siteId, snapshot, { root, maxEntries = DIAGNOSTICS_MAX_ENTRIES } = {}) {
-  const path = diagnosticsLogPath(siteId, root ? { root } : {})
+  if (/^(?:off|0|false|no)$/i.test(
+    String(process.env.MAXROUTER_BUG_MONITOR ?? "").trim())) return null
+  if (!root) root = (await ensureProfileRootMigrated()).root
+  const path = diagnosticsLogPath(siteId, { root })
   const limit = Number.isInteger(maxEntries)
     ? Math.min(DIAGNOSTICS_MAX_ENTRIES, Math.max(1, maxEntries))
     : DIAGNOSTICS_MAX_ENTRIES
@@ -275,6 +289,7 @@ async function appendJsonlLogNow(path, siteId, entry, limit, retainLine) {
   catch (error) { if (error?.code !== "ENOENT") throw unsafe() }
   if (existing) {
     if (!existing.isFile() || existing.isSymbolicLink()
+      || (process.platform !== "win32" && existing.nlink > 1)
       || localFileTrustIssues({ file: existing }).some(trustIssueRefuses)) throw unsafe()
     // An oversized log is not read into memory and none of it is
     // retained; rotation restarts from this entry.
@@ -291,11 +306,12 @@ async function appendJsonlLogNow(path, siteId, entry, limit, retainLine) {
         })
     }
   }
-  lines = [...lines.slice(-(limit - 1)), entry]
+  lines = [...(limit > 1 ? lines.slice(-(limit - 1)) : []), entry]
   const temporary = join(dir, `.${siteId}.${randomUUID()}.tmp`)
   try {
     const handle = await open(temporary, "wx", 0o600)
-    try { await handle.writeFile(`${lines.join("\n")}\n`) }
+    try { await handle.writeFile(`${lines.join("\n")}\n`)
+      await handle.sync().catch(() => {}) }
     finally { await handle.close() }
     // Rename replaces the directory entry itself, so a log swapped
     // for a symlink after the check above is replaced, not followed.

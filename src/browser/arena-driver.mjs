@@ -766,8 +766,10 @@ export class ArenaCandidateDriver {
       ...(this.#context?.modelLabel ? [this.#context.modelLabel] : [])]
     const snap = await this.#dom(target, "snapshot",
       { knownLabels: labels })
+    // Unknown is a stop, never proven absent: a probe failure reads
+    // as challenge present so dispatch gates fail closed.
     snap.challenge = await hasVisibleChallenge(target,
-      { timeoutMs: 1500 }).catch(() => false)
+      { timeoutMs: 1500 }).catch(() => true)
     return snap
   }
   async #click(page, action, arg, what) {
@@ -1400,10 +1402,15 @@ export class ArenaCandidateDriver {
       // prove routed attribution and never change the mention model.
       if (label && expectedAnswers === 0)
         await this.selectExact(target, label, sectionId)
-      else if (expectedAnswers > 0 && expectedModel.name) {
+      else if (expectedAnswers > 0) {
+        // Continuation identity is the routed attribution: it must be
+        // present and match. An absent label (or an expected model
+        // with no name/label to match against) proves nothing.
+        const wanted = expectedModel.name ?? expectedModel.label ?? null
         const routed = snap.answers.at(-1)?.modelLabel
-        if (routed && !arenaLabelMatches(routed, expectedModel.name)
-          && canonicalArenaModelLabel(routed) !== expectedModel.name)
+        if (!wanted || !routed
+          || (!arenaLabelMatches(routed, wanted)
+            && canonicalArenaModelLabel(routed) !== wanted))
           throw arenaCandidateError("BROWSER_ARENA_IDENTITY_DRIFT",
             "Arena routed model attribution does not match the selected catalogue model; nothing was substituted or dispatched",
             { notDispatched: true })

@@ -86,8 +86,14 @@ test("conversation/tab state stops name the tab check, not send-the-file", () =>
     "BROWSER_SWITCH_TARGET_NOT_READY"
   ]) {
     const event = causeOf(code)
+    const precise = {
+      BROWSER_CONVERSATION_CLOSED: ["conversation-closed", "start-new-conversation"],
+      BROWSER_CHAT_NOT_EMPTY: ["composer-draft-present", "clear-composer-draft-manually"],
+      BROWSER_COMPOSER_NOT_EMPTY: ["composer-draft-present", "clear-composer-draft-manually"],
+      BROWSER_DISCOVERY_WOULD_DISTURB: ["state-unproven", "finish-or-close-tab-manually"]
+    }[code] || ["state-unproven", "check-site-tab-manually"]
     expect([code, event.detail.cause, event.detail.nextAction])
-      .toEqual([code, "state-unproven", "check-site-tab-manually"])
+      .toEqual([code, ...precise])
     expect(event.error.class).not.toBe("runtime")
   }
   const signIn = causeOf("BROWSER_SIGN_IN_IN_PROGRESS")

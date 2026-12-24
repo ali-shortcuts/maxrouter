@@ -499,7 +499,7 @@ export function parseToolResultChunkAck(text, manifest) {
   // toolResultChunkAckLine produces, so part=01 / bytes=000-... are
   // not genuine acks. (0 stays syntactically canonical; the value
   // checks below reject it where it cannot be genuine.)
-  const ack = line.match(/^\[\[(?:MAXROUTER|MULTIVERSE)_TOOL_RESULT_ACK\]\] delivery=([0-9a-f]{16}) part=(0|[1-9]\d*)\/(0|[1-9]\d*) bytes=(0|[1-9]\d*)-(0|[1-9]\d*) check=([0-9a-f]{12})$/)
+  const ack = line.match(/^\[\[MAXROUTER_TOOL_RESULT_ACK\]\] delivery=([0-9a-f]{16}) part=(0|[1-9]\d*)\/(0|[1-9]\d*) bytes=(0|[1-9]\d*)-(0|[1-9]\d*) check=([0-9a-f]{12})$/)
   if (ack) {
     const [, deliveryId, partText, countText, startText, endText, check] = ack
     const part = manifest.parts[Number(partText) - 1]
@@ -510,7 +510,7 @@ export function parseToolResultChunkAck(text, manifest) {
       || check !== part.sha256.slice(0, 12)) bad()
     return Object.freeze({ kind: "ack", part: part.index })
   }
-  const missing = line.match(/^\[\[(?:MAXROUTER|MULTIVERSE)_TOOL_RESULT_MISSING\]\] delivery=([0-9a-f]{16}) parts=((?:0|[1-9]\d*)(?:,(?:0|[1-9]\d*))*)$/)
+  const missing = line.match(/^\[\[MAXROUTER_TOOL_RESULT_MISSING\]\] delivery=([0-9a-f]{16}) parts=((?:0|[1-9]\d*)(?:,(?:0|[1-9]\d*))*)$/)
   if (missing) {
     if (missing[1] !== manifest.deliveryId) bad()
     const parts = missing[2].split(",").map(Number)
@@ -542,7 +542,7 @@ function validateLocator(locator) {
     || Buffer.byteLength(locator, "utf8") > 1_024
     || /[\u0000-\u001f\u007f`]/.test(locator)
     || locator.includes("[[") || locator.includes("]]")
-    || /UNTRUSTED TOOL RESULT|MAXROUTER|MULTIVERSE/i.test(locator)) spillInvalid()
+    || /UNTRUSTED TOOL RESULT|MAXROUTER/i.test(locator)) spillInvalid()
   return locator
 }
 

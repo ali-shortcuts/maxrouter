@@ -20,7 +20,7 @@
 // selector is refused precisely instead of being ignored.
 import { existsSync } from "node:fs"
 import { join } from "node:path"
-import { configDir, legacyConfigDir, optionsForSite } from "./config.mjs"
+import { configDir, legacyConfigDir, previousConfigDir, optionsForSite } from "./config.mjs"
 import { existingBrowserEnabled } from "./options.mjs"
 import { persistConnections } from "./connection-store.mjs"
 import { validProfileId, profileRoot } from "./profiles.mjs"
@@ -241,8 +241,10 @@ function readConnectionsFile(file) {
 export function readHarnessConnections(file) {
   if (file !== undefined) return checkedConnections(readConnectionsFile(file))
   const legacy = legacyConnectionsFile()
+  const previous = previousConfigDir()
   return checkedConnections({
     ...(legacy ? readConnectionsFile(legacy) : {}),
+    ...(previous ? readConnectionsFile(join(previous, "connections.json")) : {}),
     ...readConnectionsFile(connectionsFile())
   })
 }

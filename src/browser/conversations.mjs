@@ -2,21 +2,14 @@ import { createHash, randomUUID } from "node:crypto"
 import { recordedNavigationFailure } from "./navigation.mjs"
 import { queueTimeoutError, resolveQueueWaitMs } from "./turn-deadline.mjs"
 
-// Header alias migration (WAVE7-15): x-maxrouter-* is the only
-// emitted spelling; x-multiverse-* stays accepted on read so legacy
-// hosts and in-flight conversations survive the rename. When both
-// spellings are present they must agree exactly — neither spelling
-// takes precedence, and an invalid/empty alias cannot hide behind a
-// valid counterpart. Emit paths strip BOTH spellings (any casing in
-// a plain header object) before setting the new one, so a stale or
-// spoofed legacy value never rides alongside the fresh identity.
+// x-maxrouter-* is the only accepted and emitted spelling. Emit paths
+// also strip the pre-rename x-multiverse-* names (any casing in a
+// plain header object) so a stale or spoofed legacy value never rides
+// alongside the fresh identity; they are never read as identity.
 export const CONVERSATION_HEADER = "x-maxrouter-conversation-id"
 export const AGENT_HEADER = "x-maxrouter-agent-scope"
-export const LEGACY_CONVERSATION_HEADER = "x-multiverse-conversation-id"
-export const LEGACY_AGENT_HEADER = "x-multiverse-agent-scope"
-const SCOPE_HEADERS = new Set([
-  CONVERSATION_HEADER, AGENT_HEADER, LEGACY_CONVERSATION_HEADER, LEGACY_AGENT_HEADER
-])
+const STRIPPED_LEGACY_HEADERS = ["x-multiverse-conversation-id", "x-multiverse-agent-scope"]
+const SCOPE_HEADERS = new Set([CONVERSATION_HEADER, AGENT_HEADER, ...STRIPPED_LEGACY_HEADERS])
 export function stripScopeHeaders(headers) {
   for (const name of Object.keys(headers))
     if (SCOPE_HEADERS.has(name.toLowerCase())) delete headers[name]
@@ -25,18 +18,41 @@ export function stripScopeHeaders(headers) {
 export function validConversationKey(value) {
   return typeof value === "string" && /^[A-Za-z0-9._:-]{1,256}$/.test(value)
 }
+// Precise identity refusal: the error names the exact identity
+// FIELD that was invalid or disagreed (closed enum, field name only,
+// never a value), so a host-shape bug is diagnosable from the error
+// and the bug monitor instead of a bare code. The message stays the
+// bare code every existing parser already matches.
+export const IDENTITY_FIELDS = Object.freeze([
+  CONVERSATION_HEADER,
+  "x-opencode-session", "x-opencode-session-id", "conversation_id",
+  AGENT_HEADER
+])
+export function invalidConversationError(identityField) {
+  const error = new Error("BROWSER_INVALID_CONVERSATION")
+  if (IDENTITY_FIELDS.includes(identityField)) error.identityField = identityField
+  return error
+}
 export function conversationScope(headers, body = {}) {
-  const supplied = [headers.get(CONVERSATION_HEADER), headers.get(LEGACY_CONVERSATION_HEADER),
-    headers.get("x-opencode-session"), headers.get("x-opencode-session-id"),
-    body.conversation_id]
-    .filter((value) => value !== undefined && value !== null)
-  const agents = [headers.get(AGENT_HEADER), headers.get(LEGACY_AGENT_HEADER)]
-    .filter((value) => value !== undefined && value !== null)
-  const agent = agents[0] ?? ""
-  if (supplied.some((value) => !validConversationKey(value)) || new Set(supplied).size > 1
-    || new Set(agents).size > 1
-    || agent && !/^[a-f0-9]{64}$/.test(agent)) throw new Error("BROWSER_INVALID_CONVERSATION")
-  const key = supplied[0]
+  const supplied = [
+    [CONVERSATION_HEADER, headers.get(CONVERSATION_HEADER)],
+    ["x-opencode-session", headers.get("x-opencode-session")],
+    ["x-opencode-session-id", headers.get("x-opencode-session-id")],
+    ["conversation_id", body.conversation_id]
+  ].filter(([, value]) => value !== undefined && value !== null)
+  const agents = [
+    [AGENT_HEADER, headers.get(AGENT_HEADER)]
+  ].filter(([, value]) => value !== undefined && value !== null)
+  for (const [field, value] of supplied)
+    if (!validConversationKey(value)) throw invalidConversationError(field)
+  const key = supplied[0]?.[1]
+  for (const [field, value] of supplied.slice(1))
+    if (value !== key) throw invalidConversationError(field)
+  const agent = agents[0]?.[1] ?? ""
+  for (const [field, value] of agents.slice(1))
+    if (value !== agent) throw invalidConversationError(field)
+  if (agent && !/^[a-f0-9]{64}$/.test(agent))
+    throw invalidConversationError(agents[0][0])
   return { key: key ?? null, agent }
 }
 export function digest(text) { return createHash("sha256").update(text).digest("hex") }

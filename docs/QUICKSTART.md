@@ -108,7 +108,7 @@ all, or zero requests in later rounds, is a defect: report it.
 Send together: a screenshot of the exact error (cover any private
 text first), the exact version, the site and step, and the complete
 `maxrouter-bugs.jsonl` plus `maxrouter-bugs-summary.json` from
-`%USERPROFILE%\.local\share\maxrouter\browser\diagnostics\`. Those
+`%USERPROFILE%\.local\share\maxrouter\bug-monitor\`. Those
 files contain no message text, cookies, tokens or passwords and are
 never sent automatically. Never send cookies, tokens or passwords.
 

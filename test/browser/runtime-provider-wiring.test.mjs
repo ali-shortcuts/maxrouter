@@ -135,10 +135,14 @@ test("modelRecords forwards identity, legacyId, tested flags and scoped ui2- id"
 test("provider models() never silent {}: coded throw + lastDiscoveryError surfacing", async () => {
   const hooks = await defineBrowserProvider("gemma")({})
   try {
-    await expect(hooks.provider.models({}, {})).rejects.toThrow("BROWSER_LOGIN_REQUIRED")
+    // Gemma is guest-mapped: no profile is "not connected yet",
+    // never a login demand (owner monitor false-cause fix).
+    await expect(hooks.provider.models({}, {}))
+      .rejects.toThrow("EXISTING_BROWSER_NOT_CONNECTED")
     const status = await hooks.auth.action("discovery-status", async () => null)
     expect(status.ok).toBe(true)
-    expect(status.lastDiscoveryError.code).toBe("BROWSER_LOGIN_REQUIRED")
+    expect(status.lastDiscoveryError.code)
+      .toBe("EXISTING_BROWSER_NOT_CONNECTED")
     expect(status.lastDiscoveryError.site).toBe("gemma")
     expect(status.lastDiscoveryError.automaticRetry).toBe(false)
   } finally { await hooks.dispose() }
@@ -368,7 +372,7 @@ test("F3 missing parts: only named parts resent with fresh nonces, bounded", asy
   const f = await toolFixture((n, options) => {
     stage++
     if (stage === 1) return ackFromPrompt(options.prompt)
-    if (stage === 2) return `[[MULTIVERSE_TOOL_RESULT_MISSING]] delivery=${delivery.manifest.deliveryId} parts=1`
+    if (stage === 2) return `[[MAXROUTER_TOOL_RESULT_MISSING]] delivery=${delivery.manifest.deliveryId} parts=1`
     if (options.prompt.includes("part 1 of")) return ackFromPrompt(options.prompt)
     return "recovered answer"
   })

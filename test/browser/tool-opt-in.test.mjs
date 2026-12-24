@@ -196,10 +196,9 @@ test("createToolOptIn mints the exact acknowledgement with bounded expiry", () =
 })
 
 test("config file opt-ins flow through optionsForSite; overrides replace", async () => {
-  const previous = [process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR]
+  const previous = [process.env.MAXROUTER_CONFIG_DIR, process.env.MAXROUTER_CONFIG_DIR]
   const root = await mkdtemp(join(tmpdir(), "maxrouter-tool-opt-in-"))
   process.env.MAXROUTER_CONFIG_DIR = root
-  delete process.env.MULTIVERSE_CONFIG_DIR
   try {
     await writeFile(join(root, "browser.json"), JSON.stringify({
       sites: { duckai: { toolOptIns: [optIn()] } }
@@ -211,9 +210,9 @@ test("config file opt-ins flow through optionsForSite; overrides replace", async
     }))
     expect(() => optionsForSite("duckai")).toThrow()
   } finally {
-    ;[process.env.MAXROUTER_CONFIG_DIR, process.env.MULTIVERSE_CONFIG_DIR] = previous
+    ;[process.env.MAXROUTER_CONFIG_DIR, process.env.MAXROUTER_CONFIG_DIR] = previous
     if (previous[0] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
-    if (previous[1] === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
+    if (previous[1] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
     await rm(root, { recursive: true, force: true })
   }
 })

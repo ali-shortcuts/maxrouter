@@ -23,9 +23,6 @@ const provider = { type: "string", minLength: 1, maxLength: 128, description: "G
 const account = { type: "string", minLength: 1, maxLength: 64, description: "Stable account ID from the accounts list in maxrouter_sites; omit to select the site's active account. Never a label or email address." }
 const ACCOUNT_NOTE = " Optional account selects one of the site's accounts by stable account ID (omit for the active account); model IDs are account-scoped ui3- ids from maxrouter_models for that account, and an unscoped ui2- id is never a selection."
 const schema = (properties, required) => ({ type: "object", properties, required, additionalProperties: false })
-// MaxRouter rename: maxrouter_* are the primary tool names;
-// multiverse_* remain registered compatibility aliases (same schemas,
-// same handlers) so existing host configurations keep working.
 const PRIMARY_TOOLS = [
   { name: "maxrouter_sites", description: "List the eight fixed browser sites and configuration status offline. Each site carries capability flags (textOnly, nativeTools:false, nativeStreaming:false, toolBridge text-marker-sequential, tested baseline with no tier claimed) and lastDiscoveryError (null or {code, site, operation:\"models\", at, automaticRetry:false}) and discoveryState ({state:\"discovering\"|\"failed\"|\"idle\", partial, site, operation:\"models\", automaticRetry:false}; discovering/partial means a list read now may miss this site and absence is not proof it offers no models). Mapping present is not live acceptance. Each site also returns an accounts list (account ID, label, slot, enabled/active, state, provider route and per-account readiness; never an email, cookie or profile reference).", inputSchema: schema({}, []), annotations: { readOnlyHint: true, openWorldHint: false } },
   { name: "maxrouter_models", description: "Read actual selectable UI models from the configured local site profile. Opens a browser; sends no chat. Never invent a model ID. Each model carries structured tested flags: all false at level -1 unless an exact identity (auth, plus mode/modality for Arena or provider for G4F) matches a proven model-test claim, plus a toolOptIn field only when a live owner tool opt-in from validated site config names that exact scoped identity (risk acceptance labelled tools untested, never a tier claim; never over L4 proof or a recorded marker failure). Each model also carries its verified scoped identity (site/mode/modality/provider/kind; never the raw UI value) when the catalogue row proves one; Arena tool claims (L4 flags or owner opt-in) are capped/suppressed outside named Chat+Text/Code identities. Every model row carries explicit tool_call (false unless validated L4+ flags or the labelled live owner opt-in; never omitted for a host to default true). Capabilities state the honest bridge: toolBridge text-marker-sequential, nativeTools:false, nativeStreaming:false, tool_call:false at site level. A discovery failure is recorded as lastDiscoveryError and surfaced here and in maxrouter_sites/maxrouter_status; it is never retried automatically." + ACCOUNT_NOTE, inputSchema: schema({ site, account, auth, mode, modality, provider }, ["site"]), annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true } },
@@ -33,16 +30,10 @@ const PRIMARY_TOOLS = [
   { name: "maxrouter_close_conversation", description: "Close only this agent's managed local conversation tab. Does not delete website history or revoke server sessions." + ACCOUNT_NOTE, inputSchema: schema({ site, account, conversationId, agent }, ["site", "conversationId", "agent"]), annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false } },
   { name: "maxrouter_model_test", description: "Run the tiered model-test protocol for one exact identity (site/model/auth, plus mode+modality for Arena or provider for G4F): L0 Listed, L1 Selectable, L2 Answers, L3 Continues, L4 Tool marker, L5 Coding loop. Tiers cannot be skipped and a tier is claimed only when proven for that exact identity; the result carries structured tested flags (toolCallClaim only at L4+, codingAgentClaim only at L5) and hash/count evidence only. Default upTo=1 sends nothing; upTo>=2 explicitly opts into dispatching fresh-nonce turns through the website UI (L4 uses the text-marker-sequential bridge, not native tool calling), and upTo=5 needs a host disposable-workspace coding-loop probe. level runs a single tier instead of upTo. Without a runtime/host probe the result is blocked MODEL_TEST_PROBE_UNAVAILABLE with dispatched:false and no claim change; blocked (challenge/login/rate limit) is inconclusive, never a pass. Nothing is retried, resent or failed over. Claims persist in model-test-claims.json in the shared private config directory (claimPersistence names the outcome) and reseed the shipped MCP/DSH harness on restart; a single-auth claim surfaces only on exact-auth listing/status, while proof in both auth states also surfaces on auth-blind Magpie/OpenCode/DSH listings." + ACCOUNT_NOTE, inputSchema: schema({ site, account, model, auth, mode, modality, provider, upTo: { type: "integer", minimum: 0, maximum: 5, description: "Highest tier to prove, L0..L5. Default 1 (dispatch-free). Mutually exclusive with level." }, level: { type: "integer", minimum: 0, maximum: 5, description: "Run only this tier; skipping ahead of the proven claim is refused. Mutually exclusive with upTo." } }, ["site", "model", "auth"]), annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true } },
   { name: "maxrouter_accounts", description: "Manage the up-to-five accounts per site: action list|add|rename|enable|disable|set-active|remove|connect. add takes site plus optional label (never an email) and enabled; rename/enable/disable/set-active/remove/connect take site plus the stable account ID from list (never a label, slot, email or profile reference). remove additionally requires confirm:true and profileDisposition retain|delete — a profile is deleted only on explicit delete, and the active or in-use account refuses. connect launches nothing and accepts no cookie: it returns the exact CLI command and host next step for the interactive Connect website / Paste own site cookies flow on that account's isolated profile. Results carry account ID, label, slot, enabled/active, state and provider route; never an email, cookie, profile reference or path. No automatic rotation or failover between accounts.", inputSchema: schema({ action: { type: "string", enum: ["list", "add", "rename", "enable", "disable", "set-active", "remove", "connect"] }, site, account, label: { type: "string", minLength: 1, maxLength: 40, description: "Short display label, never an email address or credential." }, enabled: { type: "boolean" }, confirm: { type: "boolean", description: "Required true for remove." }, profileDisposition: { type: "string", enum: ["retain", "delete"], description: "Required for remove: keep or delete the local isolated profile." }, method: { type: "string", enum: ["browser", "google", "cookies", "cookie-paste"], description: "Connect method for the next step; default browser." } }, ["action"]), annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false } },
+  { name: "maxrouter_bug_bundle", description: "Write the one shareable bug bundle (maxrouter-bug-bundle.json: sanitized bug-monitor summary+events, per-site diagnostics, site status, version/commit; allowlist only, no cookies/tokens/passwords/prompt or reply text/URLs/local paths inside the file) into the one bug-monitor folder (~/.local/share/maxrouter/bug-monitor/) and return its exact local path plus totals and the plain next step. This is the no-Node route for Magpie-only installs where the maxrouter CLI is unreachable: call this tool, then send only that one file for support. Also migrates a legacy opencode-multiverse-auth root to the new maxrouter root and every old diagnostics folder into bug-monitor/ first when it safely can, and reports the active root state. Nothing is uploaded automatically; opens no browser and sends no chat.", inputSchema: schema({}, []), annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false } },
   { name: "maxrouter_status", description: "Read-only local status for a configured site: attributed checkpoint and stall state (aggregates only without conversationId+agent), lastDiscoveryError ({code, site, operation:\"models\", at, automaticRetry:false} or null), discoveryState (discovering/partial while model discovery runs — absence from a list read now is not proof the site offers no models — failed with its code, or idle), capability flags with the text-marker-sequential toolBridge, and tested flags (exact only when model+auth identity is supplied, baseline otherwise). With conversationId+agent the checkpoint is attributed by exact identity and its detail reported; without them only aggregate checkpoint counts are reported (total/corrupt/expired/byPhase) and checkpoint and stall are null — no checkpoint ID, model, phase, pending tool or stall detail is disclosed unattributed (corrupt checkpoints are counted, never trusted). Opens no browser and never resumes, replays, retries or deletes anything; a paused stall still needs the human to clear the website check and resend the same turn explicitly." + ACCOUNT_NOTE, inputSchema: schema({ site, account, conversationId, agent, model, auth, mode, modality, provider }, ["site"]), annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false } }
 ]
-export const MCP_TOOLS = Object.freeze([
-  ...PRIMARY_TOOLS,
-  ...PRIMARY_TOOLS.map((tool) => Object.freeze({
-    ...tool,
-    name: tool.name.replace(/^maxrouter_/, "multiverse_"),
-    description: `Compatibility alias of ${tool.name} (pre-rename name). ${tool.description}`
-  }))
-])
+export const MCP_TOOLS = Object.freeze([...PRIMARY_TOOLS])
 const CHECKPOINT_ID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 // Model-test codes are precise local protocol states (invalid key,
@@ -95,7 +86,7 @@ function failureCode(error) {
   return PRECISE_CODES.has(code) ? code : safeFailure(error)
 }
 // The advertised schema is the contract: exact tool names (primary
-// or multiverse alias, never stacked prefixes), plain-object
+// never stacked prefixes), plain-object
 // arguments, no keys beyond the schema and every required key
 // present. In particular `metadata` (Arena owner-choice hints),
 // sampling params and spill/compaction descriptors are not MCP
@@ -218,7 +209,7 @@ export function createMcpServer(harness = new BrowserHarness()) {
     try {
       args = checkedArgs(request.params.name, request.params.arguments)
       let result
-      switch (String(request.params.name).replace(/^multiverse_/, "maxrouter_")) {
+      switch (String(request.params.name)) {
         case "maxrouter_sites":
           result = { sites: harness.listSites() }; break
         case "maxrouter_models": result = await harness.models(args, signal); break
@@ -227,6 +218,23 @@ export function createMcpServer(harness = new BrowserHarness()) {
           break
         case "maxrouter_close_conversation": result = await harness.closeConversation(args, signal); break
         case "maxrouter_model_test": result = await harness.modelTest(args, signal); break
+        case "maxrouter_bug_bundle": {
+          // Dynamic import: bug-bundle pulls doctor/runtime; the MCP
+          // server must not pay that (or risk a cycle) for other tools.
+          const { writeBugBundle, bugBundleGuidance } =
+            await import("./bug-bundle.mjs")
+          const { profileRootState } = await import("./profiles.mjs")
+          const { path, bundle } = await writeBugBundle()
+          const rootState = profileRootState()
+          result = { path, sendThisFile: bundle.sendThisFile,
+            version: bundle.maxrouter.version,
+            totals: bundle.monitor.summary.totals,
+            profileRoot: { state: rootState.state,
+              rootKind: rootState.rootKind, root: rootState.root,
+              legacyExists: rootState.legacyExists },
+            guidance: bugBundleGuidance(path) }
+          break
+        }
         case "maxrouter_status": result = await harness.status(args, signal); break
         case "maxrouter_accounts": result = await harness.accounts(args, signal); break
         default: throw new Error("INVALID_MESSAGES")

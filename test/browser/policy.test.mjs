@@ -299,8 +299,8 @@ test("reviewed local mappings can replace the default model-picker mechanism wit
 
 test("failed fresh browser authorization removes its new profile but does not remove an existing profile", async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "multiverse-launch-cleanup-")))
-  const previous = process.env.MULTIVERSE_BROWSER_DIR
-  process.env.MULTIVERSE_BROWSER_DIR = root
+  const previous = process.env.MAXROUTER_BROWSER_DIR
+  process.env.MAXROUTER_BROWSER_DIR = root
   const runtime = new BrowserRuntime("duckai")
   const existing = newProfileId()
   let failedPath
@@ -315,8 +315,8 @@ test("failed fresh browser authorization removes its new profile but does not re
     expect((await stat(existingPath)).isDirectory()).toBe(true)
   } finally {
     await runtime.dispose()
-    if (previous === undefined) delete process.env.MULTIVERSE_BROWSER_DIR
-    else process.env.MULTIVERSE_BROWSER_DIR = previous
+    if (previous === undefined) delete process.env.MAXROUTER_BROWSER_DIR
+    else process.env.MAXROUTER_BROWSER_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
 })
@@ -381,8 +381,8 @@ test("cookie-paste method declares one password prompt for the inline paste", as
 
 test("cookie-paste authorize passes the host's inputs through to the runtime", async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "multiverse-inline-paste-")))
-  const previous = process.env.MULTIVERSE_BROWSER_DIR
-  process.env.MULTIVERSE_BROWSER_DIR = root
+  const previous = process.env.MAXROUTER_BROWSER_DIR
+  process.env.MAXROUTER_BROWSER_DIR = root
   const plugin = await defineBrowserProvider("gemma")({}, { existingBrowser: false, executablePath: "/nonexistent" })
   try {
     const value = JSON.stringify([{ name: "session", value: "fixture-only", domain: "gemmaai.online", path: "/", secure: true, httpOnly: true, sameSite: "lax" }])
@@ -408,8 +408,8 @@ test("cookie-paste authorize passes the host's inputs through to the runtime", a
     await expect(plugin.auth.methods[1].authorize()).resolves.toBe(helper)
   } finally {
     await plugin.dispose()
-    if (previous === undefined) delete process.env.MULTIVERSE_BROWSER_DIR
-    else process.env.MULTIVERSE_BROWSER_DIR = previous
+    if (previous === undefined) delete process.env.MAXROUTER_BROWSER_DIR
+    else process.env.MAXROUTER_BROWSER_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
 })

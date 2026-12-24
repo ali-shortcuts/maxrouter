@@ -427,9 +427,9 @@ test("failed confirm 409 records a connect-confirm monitor event with the real c
   const { mkdir, mkdtemp, realpath, rm } = await import("node:fs/promises")
   const { tmpdir } = await import("node:os")
   const { join } = await import("node:path")
-  const previous = process.env.MULTIVERSE_BROWSER_DIR
+  const previous = process.env.MAXROUTER_BROWSER_DIR
   const root = await realpath(await mkdtemp(join(tmpdir(), "maxrouter-confirm-409-")))
-  process.env.MULTIVERSE_BROWSER_DIR = root
+  process.env.MAXROUTER_BROWSER_DIR = root
   const runtime = new BrowserRuntime("gemma")
   const events = []
   runtime.recordBug = async (record) => { events.push(record); return null }
@@ -459,8 +459,8 @@ test("failed confirm 409 records a connect-confirm monitor event with the real c
     await expect(flow.callback()).rejects.toThrow("BROWSER_SIGN_IN_CANCELLED")
   } finally {
     await runtime.dispose().catch(() => {})
-    if (previous === undefined) delete process.env.MULTIVERSE_BROWSER_DIR
-    else process.env.MULTIVERSE_BROWSER_DIR = previous
+    if (previous === undefined) delete process.env.MAXROUTER_BROWSER_DIR
+    else process.env.MAXROUTER_BROWSER_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
 }, 20_000) // dynamic runtime import + authorize/dispose flow; load exceeds 5s
@@ -542,3 +542,103 @@ test("confirmation helper caps concurrent connections so local sockets cannot ex
     expect(mod.CONFIRMATION_BODY_TIMEOUT_MS).toBe(30_000)
   } finally { for (const socket of held) socket.destroy(); helper.cancel() }
 }, 15_000)
+
+test("cancel during import aborts the handler and skips auto-validation (hunter High 14)", async () => {
+  const entered = entrySignal()
+  let release, importSignal = null, validated = 0
+  const gate = new Promise((resolve) => { release = resolve })
+  const helper = await confirmationPage({
+    label: "Gemma AI", pasteCookies: true,
+    importCookies: async (text, signal) => {
+      importSignal = signal
+      entered.entered()
+      await gate
+    },
+    validate: async () => { validated++; return 1 }
+  })
+  const origin = new URL(helper.url).origin
+  try {
+    const importing = fetch(`${helper.url}/cookies`, {
+      method: "POST", headers: { origin },
+      body: new URLSearchParams({ cookies: "session=fixture-only" })
+    }).then((r) => r.text()).catch(() => null)
+    await entered.promise
+    const cancelled = await fetch(`${helper.url}/cancel`,
+      { method: "POST", headers: { origin } })
+    expect(cancelled.status).toBe(200)
+    await cancelled.text()
+    await expect(helper.completion).rejects.toThrow("BROWSER_SIGN_IN_CANCELLED")
+    // The in-flight import receives the abort, and its late return
+    // must not run auto-discovery/validation after cancellation.
+    expect(importSignal?.aborted).toBe(true)
+    release()
+    await importing
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(validated).toBe(0)
+  } finally { release?.(); helper.cancel() }
+})
+
+test("timeout during validation aborts the handler signal (hunter High 14)", async () => {
+  const entered = entrySignal()
+  let release, validateSignal = null
+  const gate = new Promise((resolve) => { release = resolve })
+  const helper = await confirmationPage({
+    label: "Arena", timeoutMs: 100,
+    validate: async (signal) => {
+      validateSignal = signal
+      entered.entered()
+      await gate
+      return 1
+    }
+  })
+  const origin = new URL(helper.url).origin
+  try {
+    const confirming = fetch(helper.url,
+      { method: "POST", headers: { origin } })
+      .then((r) => r.text()).catch(() => null)
+    await entered.promise
+    await expect(helper.completion).rejects.toThrow("BROWSER_SIGN_IN_TIMEOUT")
+    expect(validateSignal?.aborted).toBe(true)
+    release()
+    await confirming
+  } finally { release?.(); helper.cancel() }
+})
+
+test("cancel while the cookie body uploads prevents the import call (hunter High 14)", async () => {
+  const { request } = await import("node:http")
+  let imported = 0, validated = 0
+  const helper = await confirmationPage({
+    label: "Gemma AI", pasteCookies: true,
+    importCookies: async () => { imported++ },
+    validate: async () => { validated++; return 1 }
+  })
+  const url = new URL(`${helper.url}/cookies`)
+  const origin = url.origin
+  try {
+    const body = new URLSearchParams(
+      { cookies: "session=fixture-only" }).toString()
+    const uploading = new Promise((resolve) => {
+      const req = request({
+        hostname: url.hostname, port: url.port, path: url.pathname,
+        method: "POST",
+        headers: { origin,
+          "content-type": "application/x-www-form-urlencoded",
+          "content-length": Buffer.byteLength(body) }
+      }, (res) => { res.resume(); res.on("end", resolve) })
+      req.on("error", resolve)
+      // Drip: first half now, the rest only after cancellation.
+      req.write(body.slice(0, 8))
+      setTimeout(() => { try { req.end(body.slice(8)) } catch {} }, 150)
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const cancelled = await fetch(`${helper.url}/cancel`,
+      { method: "POST", headers: { origin } })
+    expect(cancelled.status).toBe(200)
+    await cancelled.text()
+    await expect(helper.completion).rejects.toThrow("BROWSER_SIGN_IN_CANCELLED")
+    await uploading
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(imported).toBe(0)
+    expect(validated).toBe(0)
+  } finally { helper.cancel() }
+})

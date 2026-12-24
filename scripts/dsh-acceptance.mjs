@@ -621,7 +621,7 @@ async function main(opts) {
     skip("DSH_ADAPTER_LOAD_SKIPPED", `${unresolvable.join(", ")} not resolvable from this repository, as expected: index.ts loads them from the DSH installation/profile, so adapter loading is only proven by starting DSH with the overlay`)
 
   // 7. Config directory presence (existence only; contents never read).
-  const configDir = process.env.MAXROUTER_CONFIG_DIR || process.env.MULTIVERSE_CONFIG_DIR
+  const configDir = process.env.MAXROUTER_CONFIG_DIR
   if (!configDir)
     warn("DSH_CONFIG_DIR_UNSET", "MAXROUTER_CONFIG_DIR is not set in this process; the connect command and the DSH process must share the same private config directory")
   else if (!existsSync(join(configDir, "connections.json")))

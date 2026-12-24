@@ -6,7 +6,7 @@ paste entry at all — the signed-in tab session is used in place and no
 cookie is read. To reach **Paste own site cookies** for a site, first
 opt that site into the isolated profile: set `"existingBrowser": false`
 for it in `browser.json` (Windows:
-`%USERPROFILE%\.config\maxrouter\browser.json`), for example
+`%USERPROFILE%\.local\share\maxrouter\config\browser.json`), for example
 `{"sites":{"duckai":{"existingBrowser":false}}}`, then restart the host
 (Magpie/OpenCode) and choose the site, then **Paste own site cookies**
 (masked prompt; if the host passes nothing, the empty nonce-protected

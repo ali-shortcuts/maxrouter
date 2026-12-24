@@ -312,7 +312,7 @@ export class WindowManager {
         return { siteId: site.id, accountSlot: account, alreadyActive: true }
       if (owner !== undefined) {
         const siteRecords = [...this.#tabs.values()]
-          .filter((r) => r.siteId === site.id && r.kind !== "catalogue")
+          .filter((r) => r.siteId === site.id)
         if (siteRecords.some((r) => r.leasedBy))
           throw fail("BROWSER_WINDOW_ACCOUNT_BUSY",
             "work is active on this site under the current account; finish or checkpoint it before switching accounts")
@@ -322,7 +322,7 @@ export class WindowManager {
         if (!id) throw fail("BROWSER_WINDOW_CHECKPOINT_REQUIRED",
           "switching the active account requires a completed checkpoint first; nothing was closed or switched")
         for (const record of siteRecords) {
-          this.#rememberResumable(record, id)
+          if (record.kind !== "catalogue") this.#rememberResumable(record, id)
           await this.#closeRecord(record)
         }
       }
@@ -452,6 +452,12 @@ export class WindowManager {
     const blockedOn = new Set()
     for (const waiter of [...this.#queue]) {
       if (waiter.settled) continue
+      if (this.#disposed) {
+        this.#removeWaiter(waiter)
+        this.#settle(waiter, fail("BROWSER_WINDOW_CLOSED",
+          "the window manager was disposed; queued work was not started"))
+        continue
+      }
       const { request } = waiter
       if (request.signal?.aborted) {
         this.#removeWaiter(waiter)
@@ -489,7 +495,8 @@ export class WindowManager {
       if (record && !record.dead && !record.tab.isClosed?.()) {
         if (record.leasedBy || blockedOn.has(`tab:${key}`))
           return { blockedOn: `tab:${key}` }
-        return { lease: await this.#lease(record, request) }
+        try { return { lease: await this.#lease(record, request) } }
+        catch (error) { return { error } }
       }
       if (record) this.#tabs.delete(key) // user closed the tab
     }
@@ -502,11 +509,19 @@ export class WindowManager {
     let win
     try { win = await this.#ensureWindow() }
     catch (error) { return { error } }
+    if (this.#disposed)
+      return { error: fail("BROWSER_WINDOW_CLOSED",
+        "the window manager was disposed; nothing was opened") }
     let tab
     try { tab = await win.newTab() }
     catch {
       return { error: fail("BROWSER_WINDOW_LAUNCH_FAILED",
         "a tab could not be opened in the browser window; nothing was sent") }
+    }
+    if (this.#disposed) {
+      await tab.close?.().catch(() => {})
+      return { error: fail("BROWSER_WINDOW_CLOSED",
+        "the window manager was disposed; nothing was opened") }
     }
     this.#jarOwner.set(request.siteId, request.accountSlot)
     const key = request.kind === "catalogue" ? CATALOGUE_KEY
@@ -522,10 +537,16 @@ export class WindowManager {
     record.label = tabLabel(record)
     this.#tabs.set(key, record)
     tab.onClose?.(() => this.#onTabClosed(record))
-    return { lease: await this.#lease(record, request) }
+    try { return { lease: await this.#lease(record, request) } }
+    catch (error) { return { error } }
   }
 
   async #lease(record, request) {
+    if (this.#disposed)
+      throw fail("BROWSER_WINDOW_CLOSED", "the window manager was disposed")
+    // Every lease binds the site's cookie jar to its account,
+    // including catalogue reuse relabeling the shared tab.
+    this.#jarOwner.set(request.siteId, request.accountSlot)
     // Catalogue reuse relabels the shared tab for the new site/account.
     record.siteId = request.siteId
     record.accountSlot = request.accountSlot
@@ -539,6 +560,8 @@ export class WindowManager {
     record.lastUsedAt = this.#clock()
     record.seq = ++this.#seq
     await record.tab.setTitle?.(record.label).catch(() => {})
+    if (this.#disposed || record.dead)
+      throw fail("BROWSER_WINDOW_CLOSED", "the window manager was disposed")
     const descriptorKey = this.#descriptorKey(record)
     const descriptor = this.#resumable.get(descriptorKey)
     if (descriptor) this.#resumable.delete(descriptorKey)
@@ -558,6 +581,11 @@ export class WindowManager {
       catch {
         throw fail("BROWSER_WINDOW_LAUNCH_FAILED",
           "the browser window could not be opened; check the local Chrome/Edge install and graphical desktop. Nothing was sent.")
+      }
+      if (this.#disposed) {
+        await win.close?.().catch(() => {})
+        throw fail("BROWSER_WINDOW_CLOSED",
+          "the window manager was disposed while the browser was launching; the late window was closed and nothing was sent")
       }
       this.#window = win
       this.#windowState = "normal"

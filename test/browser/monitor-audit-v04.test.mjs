@@ -18,7 +18,7 @@ test("summary names events evicted before retained window", async () => {
 
 test("existing-browser failures get exact cause/next action, not unknown", () => {
   const e=sanitizedBugRecord("duckai",{step:"tab-focus",outcome:"failed",code:"EXISTING_BROWSER_NOT_CONNECTED",gate:"existing-browser",dispatchCount:0})
-  expect(e.detail.cause).toBe("not-connected")
+  expect(e.detail.cause).toBe("extension-not-connected")
   expect(e.detail.nextAction).toBe("open-browser-with-extension")
   const u=sanitizedBugRecord("arena",{step:"login-state",outcome:"blocked",code:"EXISTING_BROWSER_STATE_UNKNOWN",gate:"existing-browser",dispatchCount:0})
   expect(u.detail.cause).toBe("state-unproven")

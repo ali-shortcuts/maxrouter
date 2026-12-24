@@ -142,9 +142,9 @@ test("management copy covers add/remove/rename/enable/disable without secrets", 
 })
 
 test("doctor names the migrated default account without inventing connection state", async () => {
-  const previous = process.env.MULTIVERSE_CONFIG_DIR
+  const previous = process.env.MAXROUTER_CONFIG_DIR
   const root = await mkdtemp(join(tmpdir(), "maxrouter-account-doctor-"))
-  process.env.MULTIVERSE_CONFIG_DIR = root
+  process.env.MAXROUTER_CONFIG_DIR = root
   try {
     const report = await runDoctor()
     for (const site of report.sites) {
@@ -153,8 +153,8 @@ test("doctor names the migrated default account without inventing connection sta
     }
     expect(formatReport(report)).toContain("account Account 1")
   } finally {
-    if (previous === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
-    else process.env.MULTIVERSE_CONFIG_DIR = previous
+    if (previous === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    else process.env.MAXROUTER_CONFIG_DIR = previous
     await rm(root, { recursive: true, force: true })
   }
 })

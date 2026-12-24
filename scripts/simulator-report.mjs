@@ -3,7 +3,7 @@
 // report skeleton. No browser, no network, no dispatch: this validates
 // the registry and shows exactly what simulator evidence can and
 // cannot claim. Run the real driver through it with:
-//   MULTIVERSE_TEST_CHROMIUM=<chrome> node --test test/browser/simulator.node.mjs
+//   MAXROUTER_TEST_CHROMIUM=<chrome> node --test test/browser/simulator.node.mjs
 // Usage: node scripts/simulator-report.mjs [--seed <n>] [--json]
 import {
   SIMULATOR_SCENARIOS, validateScenario, seededOrder,

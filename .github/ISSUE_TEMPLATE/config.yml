@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security policy
-    url: https://github.com/ali-shortcuts/opencode-multiverse-auth/blob/main/SECURITY.md
+    url: https://github.com/ali-shortcuts/maxrouter/blob/main/SECURITY.md
     about: How to report a security problem privately

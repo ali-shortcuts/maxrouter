@@ -79,7 +79,7 @@ A matching starting example is [`examples/deepseek-harness-mcp.cordis.yml`](../e
 
 ## 4. Verify that DSH sees the tools
 
-After restarting/reloading the DSH composition, inspect the model's tool list. With `serverName: maxrouter`, the six primary names are (the `multiverse_*` compatibility aliases are also registered):
+After restarting/reloading the DSH composition, inspect the model's tool list. With `serverName: maxrouter`, the six primary names are:
 
 | DSH tool name | Purpose |
 |---|---|

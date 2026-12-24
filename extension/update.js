@@ -66,6 +66,17 @@ const ERROR_TEXT = {
     + "the bridge.",
   SELF_UPDATE_REQUEST_INVALID:
     "The update request was refused as invalid.",
+  SELF_UPDATE_DOWNLOAD_REFUSED:
+    "The update download was refused because it did not come "
+    + "from the pinned MaxRouter release location. Nothing was "
+    + "changed; check again later.",
+  SELF_UPDATE_APPLY_TIMEOUT:
+    "The update is taking longer than expected and may still "
+    + "finish. Do not click Update again; wait, then reopen "
+    + "this popup to see the running version.",
+  SELF_UPDATE_CHECK_TIMEOUT:
+    "The update check timed out; the bridge may still answer. "
+    + "Wait, then reopen this popup or check again.",
   SELF_UPDATE_FAILED:
     "The update check failed. Try again; if it keeps failing, "
     + "run the existing-browser ping to check the bridge."

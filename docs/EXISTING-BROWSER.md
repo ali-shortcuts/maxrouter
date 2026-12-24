@@ -126,8 +126,9 @@ conversation at a time (close it before starting another).
 
 Chrome/Edge cannot silently install an extension, so this one-time
 setup is manual. It works from a plain git clone — no release
-tarball is required. The published v0.7 release tarball
-(`maxrouter-0.7.tgz`, 2026-12-23) can be used the same way, with
+tarball is required. The current-version release tarball
+(`maxrouter-0.8.tgz`; latest published release is still 0.7) can be
+used the same way once published, with
 its `package\extension` folder in place of the clone's `extension`
 folder; it carries the same default tab mode described here. The unpacked extension ID is
 pinned by the manifest `key` (`ibpmmkagcnggbcpcfpabebjlmcnlfebj`),
@@ -160,13 +161,13 @@ those files at a known path.
    `%USERPROFILE%\maxrouter\scripts\setup-existing-browser.mjs` and
    the CLI is `%USERPROFILE%\maxrouter\bin\maxrouter.mjs`.
 
-**Route B — release tarball (latest release: 0.7).** Extract
-`maxrouter-0.7.tgz` to `%USERPROFILE%\maxrouter-0.7`, install its CLI
+**Route B — release tarball (current version: 0.8).** Extract
+`maxrouter-0.8.tgz` to `%USERPROFILE%\maxrouter-0.8`, install its CLI
 dependencies before verifying:
-`npm install --prefix "$env:USERPROFILE\maxrouter-0.7\package" --omit=dev --ignore-scripts --no-audit --no-fund`,
-and substitute `%USERPROFILE%\maxrouter-0.7\package\extension`,
-`%USERPROFILE%\maxrouter-0.7\package\scripts\setup-existing-browser.mjs`
-and `%USERPROFILE%\maxrouter-0.7\package\bin\maxrouter.mjs` for the
+`npm install --prefix "$env:USERPROFILE\maxrouter-0.8\package" --omit=dev --ignore-scripts --no-audit --no-fund`,
+and substitute `%USERPROFILE%\maxrouter-0.8\package\extension`,
+`%USERPROFILE%\maxrouter-0.8\package\scripts\setup-existing-browser.mjs`
+and `%USERPROFILE%\maxrouter-0.8\package\bin\maxrouter.mjs` for the
 clone paths in steps 2-7 below.
 
 **One-time setup (both routes).**
@@ -182,7 +183,7 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\maxrouter\scripts\set
 ```
 
 Tarball route: use
-`%USERPROFILE%\maxrouter-0.7\package\scripts\setup-windows.ps1`.
+`%USERPROFILE%\maxrouter-0.8\package\scripts\setup-windows.ps1`.
 Use `-Browser edge` for Edge. The manual steps below are the same
 sequence if you prefer doing them yourself.
 
@@ -203,7 +204,7 @@ sequence if you prefer doing them yourself.
    node "$env:USERPROFILE\maxrouter\scripts\setup-existing-browser.mjs" --browser chrome
    ```
 
-4. Double-click `%USERPROFILE%\.config\maxrouter\maxrouter-existing-browser.reg`
+4. Double-click `%USERPROFILE%\.local\share\maxrouter\config\maxrouter-existing-browser.reg`
    once and confirm **Yes**. This registers the native host for your user
    only. (Setup prints this exact path; if `MAXROUTER_CONFIG_DIR` is set,
    the file is in that directory instead.)
@@ -235,7 +236,7 @@ sequence if you prefer doing them yourself.
    To explicitly use the isolated profile for one site instead
    (second Chrome window, Confirm tab, cookie paste), set
    `"existingBrowser": false` for that site in
-   `%USERPROFILE%\.config\maxrouter\browser.json`.
+   `%USERPROFILE%\.local\share\maxrouter\config\browser.json`.
 
 On macOS/Linux, load this package's `extension/` folder the same way,
 then from the package root first install the CLI's dependencies:
@@ -268,7 +269,7 @@ under `package/` only; no links, no path traversal), confirms the
 package is MaxRouter at exactly the release version with the same
 pinned extension ID, then replaces the install files in place,
 keeping a backup of the previous version under
-`~/.config/maxrouter/updates/` (`%USERPROFILE%\.config\maxrouter\updates`
+`~/.local/share/maxrouter/config/updates/` (`%USERPROFILE%\.local\share\maxrouter\config\updates`
 on Windows). The extension then reloads itself and re-checks, so
 the popup shows the version actually running. Tabs, site sign-ins
 and the native-host registration are untouched; no browser restart

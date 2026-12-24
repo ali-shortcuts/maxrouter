@@ -430,7 +430,7 @@ test("MCP maxrouter_accounts management + alias, strict schema, connect next ste
     try {
       const tools = (await client.listTools()).tools.map((t) => t.name)
       expect(tools).toContain("maxrouter_accounts")
-      expect(tools).toContain("multiverse_accounts")
+      expect(tools).not.toContain("multiverse_accounts")
       const schema = MCP_TOOLS.find((t) => t.name === "maxrouter_accounts").inputSchema
       expect(schema.additionalProperties).toBe(false)
       expect(schema.properties.action.enum).toEqual(
@@ -445,7 +445,7 @@ test("MCP maxrouter_accounts management + alias, strict schema, connect next ste
       expect(JSON.stringify(added)).not.toContain("profileId")
 
       const listed = toolJson(await client.callTool({
-        name: "multiverse_accounts", arguments: { action: "list", site: "gemma" }
+        name: "maxrouter_accounts", arguments: { action: "list", site: "gemma" }
       }))
       expect(listed.sites[0].accounts.map((a) => a.accountId)).toEqual([accountId])
       // Running harness sees the new account without restart.

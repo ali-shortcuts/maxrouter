@@ -17,7 +17,8 @@ const SITE_LABELS = {
 const STATE_LABELS = {
   ready: "Ready", challenge: "Human check in tab",
   "login-required": "Sign-in needed in tab", loading: "Loading",
-  unknown: "Unknown", "not-open": "Tab not open"
+  unknown: "Unknown", "not-open": "Tab not open",
+  "reload-required": "Reload the site tab (extension updated)"
 };
 const VERSION = /^(?:\d+\.\d+|unknown)$/;
 const CODE = /^[A-Z][A-Z0-9_]{2,63}$/;
@@ -94,7 +95,10 @@ if (typeof document !== "undefined"
     bridge.append(
       row("Native host", connected ? "Connected" : "Not connected",
         connected ? "ok" : "bad"),
-      row("Extension version", versionOf(status?.extensionVersion)),
+      row("Extension version",
+        versionOf(status?.extensionVersion) !== "unknown"
+          ? versionOf(status?.extensionVersion)
+          : versionOf(chrome.runtime.getManifest?.().version)),
       row("Native host version", versionOf(status?.bridge?.hostVersion)),
       row("Client version", versionOf(status?.bridge?.clientVersion)));
     if (!connected) {
@@ -110,7 +114,11 @@ if (typeof document !== "undefined"
     }
     if (versionSkew(status)) {
       bridge.append(row("Version skew",
-        "Copies differ - update every copy to the same version", "warn"));
+        `Extension ${versionOf(status?.extensionVersion)}, native host `
+        + `${versionOf(status?.bridge?.hostVersion)}, client `
+        + `${versionOf(status?.bridge?.clientVersion)} differ - update `
+        + "from the Update section below, then restart the browser "
+        + "once so every copy matches", "warn"));
     }
 
     const sites = el("sites");

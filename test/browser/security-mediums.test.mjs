@@ -39,7 +39,7 @@ test("SECURITY.md matches durable checkpoint persistence and tool posture", asyn
   const doc = await readFile(new URL("../../SECURITY.md", import.meta.url), "utf8")
   // Location, permissions, TTL, bounds.
   for (const phrase of [
-    "checkpoints/<siteId>/<checkpointId>.json", "MULTIVERSE_BROWSER_DIR",
+    "checkpoints/<siteId>/<checkpointId>.json", "MAXROUTER_BROWSER_DIR",
     "0700", "0600", "7 days", "30 days", "64 checkpoints per site",
     // What is never stored.
     "never stores transcripts", "private URLs", "website chat IDs",
@@ -218,10 +218,10 @@ test.skipIf(process.platform === "win32")(
 test("doctor warns on executablePath trust and loose config/profile permissions", async () => {
   const configDir = await tempRoot("multiverse-doctor-config-")
   const profileDir = await tempRoot("multiverse-doctor-profile-")
-  const previousConfig = process.env.MULTIVERSE_CONFIG_DIR
-  const previousBrowser = process.env.MULTIVERSE_BROWSER_DIR
-  process.env.MULTIVERSE_CONFIG_DIR = configDir
-  process.env.MULTIVERSE_BROWSER_DIR = profileDir
+  const previousConfig = process.env.MAXROUTER_CONFIG_DIR
+  const previousBrowser = process.env.MAXROUTER_BROWSER_DIR
+  process.env.MAXROUTER_CONFIG_DIR = configDir
+  process.env.MAXROUTER_BROWSER_DIR = profileDir
   try {
     await writeFile(join(configDir, "browser.json"),
       JSON.stringify({ sites: { duckai: { executablePath: process.execPath } } }))
@@ -255,10 +255,10 @@ test("doctor warns on executablePath trust and loose config/profile permissions"
       expect(formatted).toContain("WARN config-permissions")
     }
   } finally {
-    if (previousConfig === undefined) delete process.env.MULTIVERSE_CONFIG_DIR
-    else process.env.MULTIVERSE_CONFIG_DIR = previousConfig
-    if (previousBrowser === undefined) delete process.env.MULTIVERSE_BROWSER_DIR
-    else process.env.MULTIVERSE_BROWSER_DIR = previousBrowser
+    if (previousConfig === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    else process.env.MAXROUTER_CONFIG_DIR = previousConfig
+    if (previousBrowser === undefined) delete process.env.MAXROUTER_BROWSER_DIR
+    else process.env.MAXROUTER_BROWSER_DIR = previousBrowser
     await rm(configDir, { recursive: true, force: true })
     await rm(profileDir, { recursive: true, force: true })
   }

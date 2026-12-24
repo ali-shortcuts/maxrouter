@@ -219,7 +219,7 @@ test("MCP enforces its schema: no metadata/sampling/extra args, exact aliases", 
     expect(missing.isError).toBe(true)
     expect(seen).toEqual([])
     const ok = await client.callTool(
-      { name: "multiverse_chat", arguments: base })
+      { name: "maxrouter_chat", arguments: base })
     expect(ok.isError).not.toBe(true)
     expect(seen).toEqual([base])
   } finally { await client.close(); await server.close() }

@@ -156,13 +156,18 @@ test("each provider advertises valid OAuth host flow, no API/anonymous auth meth
       expect(hooks.auth.methods.every((method) =>
         method.label.includes("existing browser") && method.prompts === undefined)).toBe(true)
       expect(hooks.auth.methods[1].label).toContain("no cookie paste")
-      // Wired sites signed-out are precisely login-required with
-      // zero models, never a fake list; the four unwired sites fail
-      // closed in existing-browser mode instead of falling back to
-      // an isolated profile.
+      // Wired sites signed-out fail precisely with zero models,
+      // never a fake list: login-gated Arena/DeepSeek are
+      // login-required, guest-mapped Duck.ai/Gemma are simply not
+      // connected (no sign-in exists to demand); the four unwired
+      // sites fail closed in existing-browser mode instead of
+      // falling back to an isolated profile.
       await expect(hooks.provider.models({}, {})).rejects.toThrow(
-        ["duckai", "gemma", "deepseek-chat", "arena"].includes(hooks.auth.provider)
-          ? "BROWSER_LOGIN_REQUIRED" : "EXISTING_BROWSER_SITE_UNSUPPORTED")
+        ["deepseek-chat", "arena"].includes(hooks.auth.provider)
+          ? "BROWSER_LOGIN_REQUIRED"
+          : ["duckai", "gemma"].includes(hooks.auth.provider)
+            ? "EXISTING_BROWSER_NOT_CONNECTED"
+            : "EXISTING_BROWSER_SITE_UNSUPPORTED")
       const config = {}
       await hooks.config(config)
       expect(config.provider[hooks.auth.provider].models).toEqual({})
@@ -238,7 +243,10 @@ test("loader never falls back to network, even if incoming URL requests an API",
     expect((await loader.fetch("https://api.evil.test/v1/chat/completions", { method: "POST", body: "{}" })).status).toBe(400)
     const response = await loader.fetch("https://multiverse-browser.invalid/v1/chat/completions", { method: "POST", body: "{}" })
     expect(response.status).toBe(502)
-    expect((await response.json()).error.code).toBe("BROWSER_LOGIN_REQUIRED")
+    // Duck.ai is guest-mapped: unauthenticated is not-connected,
+    // never a login demand.
+    expect((await response.json()).error.code)
+      .toBe("EXISTING_BROWSER_NOT_CONNECTED")
   } finally { await hooks.dispose() }
 })
 test("loader reads current account for every request, never captures the previous profile", async () => {
@@ -491,10 +499,10 @@ test("bridge refuses conflicting identity aliases and invalid shadowed body IDs 
   try {
     const loader = await hooks.auth.loader(async () => ({ type: "oauth", access: newProfileId(), refresh: "browser:duckai" }))
     for (const [headers, conversation_id] of [
-      [{ "x-multiverse-conversation-id": "one", "x-opencode-session": "two" }, undefined],
-      [{ "x-multiverse-conversation-id": "one" }, false],
-      [{ "x-multiverse-conversation-id": "one" }, 0],
-      [{ "x-multiverse-conversation-id": "one" }, ""]
+      [{ "x-maxrouter-conversation-id": "one", "x-opencode-session": "two" }, undefined],
+      [{ "x-maxrouter-conversation-id": "one" }, false],
+      [{ "x-maxrouter-conversation-id": "one" }, 0],
+      [{ "x-maxrouter-conversation-id": "one" }, ""]
     ]) {
       const response = await loader.fetch("https://multiverse-browser.invalid/v1/chat/completions", { method: "POST", headers, body: JSON.stringify({ model: "current", messages: [{ role: "user", content: "fixture question" }], conversation_id }) })
       expect(response.status).toBe(400)
@@ -618,9 +626,11 @@ test("2.x model.request scopes conversation by session and hashed agent", async 
     }
     // Invalid session with no agent, and invalid agent with no session,
     // each still carry their sentinel; absent identity stays absent.
+    // "" is Magpie's no-session shape (its plugin host sends
+    // `sessionID: session ?? ""`): absent identity, no sentinel.
     const badSession = { sessionID: "", kind: "primary", headers: {} }
     await hook.cb(badSession)
-    expect(badSession.headers).toEqual({ "x-maxrouter-conversation-id": "invalid-conversation-identity!" })
+    expect(badSession.headers).toEqual({})
     const badAgentOnly = { agent: "a".repeat(257), kind: "primary", headers: {} }
     await hook.cb(badAgentOnly)
     expect(badAgentOnly.headers).toEqual({ "x-maxrouter-agent-scope": "invalid-agent-identity" })

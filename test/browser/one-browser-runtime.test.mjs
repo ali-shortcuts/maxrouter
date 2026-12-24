@@ -249,9 +249,13 @@ test("window snapshot is sanitised and refusal codes surface precisely to hosts"
   const runtime = makeRuntime("gemma")
   const active = profile()
   await runtime.context(active, { create: true })
+  // The snapshot is global across sites (sharedBySite): assert on
+  // this test's Gemma window, never on global emptiness — another
+  // file's undisposed window must not fail this test (full-suite
+  // flake on main, 2026-12-23).
   const snapshot = runtime.oneBrowserWindows()
+    .filter((window) => window.site === "gemma")
   expect(snapshot).toHaveLength(1)
-  expect(snapshot[0].site).toBe("gemma")
   expect(snapshot[0].blockers).toEqual([])
   expect(JSON.stringify(snapshot)).not.toContain(active)
   expect(JSON.stringify(snapshot)).not.toContain(root)

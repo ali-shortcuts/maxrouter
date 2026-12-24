@@ -1159,7 +1159,7 @@ const FAILURE_GUIDANCE: Record<string, string> = {
   BROWSER_TURN_UNCERTAIN:
     "Inspect the website tab to see whether the turn landed, then send a new message in this Session; do not replay the uncertain turn.",
   BROWSER_LOGIN_REQUIRED:
-    `The website session is missing or expired: reconnect the site manually with the same MAXROUTER_CONFIG_DIR (legacy MULTIVERSE_CONFIG_DIR is still read), then ${RESUME} the same conversation.`,
+    `The website session is missing or expired: reconnect the site manually with the same MAXROUTER_CONFIG_DIR, then ${RESUME} the same conversation.`,
   BROWSER_SESSION_EXPIRED:
     `Sign in again manually in the isolated browser window, then ${RESUME}; the task checkpoint is preserved and resumes after re-login. Nothing was resent or substituted.`,
   BROWSER_MODEL_UNAVAILABLE:

@@ -470,3 +470,27 @@ test("recordBoundary never clears reconciliation evidence without an observed ou
   expect(boundary.phase).toBe("ready")
   expect(boundary.stall).toBeNull()
 })
+
+test("verifyResume refuses an expired checkpoint (hunter High 13)", async () => {
+  let now = 1_700_000_000_000
+  const { store } = await tempStore({ clock: () => now })
+  const history = keys(["task", "answer"])
+  const created = await store.create(baseInput({
+    messageKeys: history, ttlMs: 60_000 }))
+  const verdictAt = (at) => verifyResume(created, {
+    siteId: "duckai", profileId: PROFILE, modelId: "ui-abc123",
+    messageKeys: history, now: at
+  })
+  expect(verdictAt(now).ok).toBe(true)
+  expect(verdictAt(created.expiresAt - 1).ok).toBe(true)
+  for (const at of [created.expiresAt, created.expiresAt + 1]) {
+    const verdict = verdictAt(at)
+    expect(verdict.ok).toBe(false)
+    expect(verdict.mismatches).toContain("BROWSER_CHECKPOINT_EXPIRED")
+  }
+  // A non-finite clock proves nothing about expiry: fail closed.
+  expect(verdictAt(Number.NaN).mismatches)
+    .toContain("BROWSER_CHECKPOINT_EXPIRED")
+  now += 61_000
+  expect(verdictAt(now).ok).toBe(false)
+})

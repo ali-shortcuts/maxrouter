@@ -584,7 +584,7 @@ export async function pauseForRelogin({ store, checkpoint, kind = "login-expired
 // from host history, never as pretend tab continuity.
 export async function resumeAfterRelogin({
   store, checkpoint, profileId, preflight, messageKeys = [], modelId = null,
-  ownerDecision = null
+  ownerDecision = null, clock = null
 } = {}) {
   const current = await loadCurrentCheckpoint(store, checkpoint)
   // Re-login proves identity, not dispatch outcome. An uncertain
@@ -608,9 +608,15 @@ export async function resumeAfterRelogin({
       detail: `preflight has not passed (${code}); the checkpoint stays paused and nothing was dispatched`
     })
   }
+  // loadCurrentCheckpoint loads expired records as evidence
+  // (allowExpired); verifyResume must still refuse them here, on
+  // the same clock the store writes with.
+  const now = typeof clock === "function" ? clock()
+    : typeof store?.clock === "function" ? store.clock() : Date.now()
   const verdict = verifyResume(current, {
     siteId: current.siteId, profileId,
-    modelId: modelId ?? current.modelId, messageKeys, allowProfileRebind: true
+    modelId: modelId ?? current.modelId, messageKeys,
+    allowProfileRebind: true, now
   })
   if (verdict.requiresReconciliation)
     throw stallError("BROWSER_STALL_PAUSED_RESUMABLE", {

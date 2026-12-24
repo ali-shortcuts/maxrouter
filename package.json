@@ -1,7 +1,7 @@
 {
   "name": "maxrouter",
-  "version": "0.7.0",
-  "description": "MaxRouter — browser-only Magpie/OpenCode plugin for Duck.ai, G4F Chat, AskAI.free, T3 Chat, Gemma AI, Infinall, Arena and DeepSeek Chat. Local browser profiles; no upstream API adapters. (Formerly opencode-multiverse-auth.)",
+  "version": "0.8.0",
+  "description": "MaxRouter — browser-only Magpie/OpenCode plugin for Duck.ai, G4F Chat, AskAI.free, T3 Chat, Gemma AI, Infinall, Arena and DeepSeek Chat. Local browser profiles; no upstream API adapters.",
   "type": "module",
   "main": "./opencode.mjs",
   "types": "./dist/plugin.d.ts",
@@ -26,7 +26,6 @@
   },
   "files": [
     "dist",
-    "bin/opencode-multiverse-auth.mjs",
     "bin/inspect-controls.mjs",
     "opencode.mjs",
     "opencode2.mjs",
@@ -54,7 +53,6 @@
     "docs/QUICKSTART.md",
     "docs/SESSIONS.md",
     "docs/SINGLE-TAB-MODEL-TESTS.md",
-    "bin/multiverse-mcp.mjs",
     "integrations/deepseek-harness",
     "bin/inspect-arena-menus.mjs",
     "bin/maxrouter.mjs",
@@ -63,6 +61,8 @@
     "bin/maxrouter-native-host.mjs",
     "scripts/setup-existing-browser.mjs",
     "scripts/setup-windows.ps1",
+    "scripts/uninstall-windows.ps1",
+    "bin/maxrouter-doctor.mjs",
     "!**/.env",
     "!**/.env.*",
     "!**/*.pem",
@@ -106,7 +106,7 @@
     "prepack": "npm run build && node scripts/build-version.mjs",
     "postpack": "node scripts/build-version.mjs --clean",
     "build": "tsc -p tsconfig.json",
-    "test:unit": "npm run build && bun test",
+    "test:unit": "npm run build && bun test --isolate",
     "test": "npm run test:unit && npm run test:browser",
     "check": "npm run typecheck && npm test",
     "test:browser": "node --test test/browser/*.node.mjs",
@@ -128,11 +128,8 @@
   },
   "bin": {
     "maxrouter": "./bin/maxrouter.mjs",
-    "maxrouter-doctor": "./bin/maxrouter.mjs",
-    "maxrouter-mcp": "./bin/maxrouter-mcp.mjs",
-    "opencode-multiverse-auth": "./bin/opencode-multiverse-auth.mjs",
-    "opencode-multiverse-auth-doctor": "./bin/opencode-multiverse-auth.mjs",
-    "opencode-multiverse-mcp": "./bin/multiverse-mcp.mjs"
+    "maxrouter-doctor": "./bin/maxrouter-doctor.mjs",
+    "maxrouter-mcp": "./bin/maxrouter-mcp.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.19.4",

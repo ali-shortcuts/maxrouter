@@ -104,7 +104,7 @@ export async function inspectDuckDiagnostic(page, report = { id: "duckai", liveC
   return report
 }
 export async function reviewDuckDiagnostic() {
-  const mode = process.env.MULTIVERSE_DUCK_DIAGNOSTIC
+  const mode = process.env.MAXROUTER_DUCK_DIAGNOSTIC
   if (process.env.CI !== "true" || !["yes", "prepare"].includes(mode)) throw new Error("DUCK_DIAGNOSTIC_OPT_IN_REQUIRED")
   const preparationOnly = mode === "prepare"
   const report = { id: "duckai", liveChatVerified: false, dispatchCount: 0, preparationOnly, stage: "launch", timestamp: new Date().toISOString() }

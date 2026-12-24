@@ -4,6 +4,59 @@ All notable changes to this project are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8] - unreleased
+
+Version 0.8 is integrated locally on `integrate/v0.8` (not yet
+released; live Windows proof still owed). Beyond the migration entry
+below, 0.8 contains: empty host session ID treated as absent identity
+(guest chat dispatches; `BROWSER_INVALID_CONVERSATION` names the exact
+identity field); guest sites report not-connected instead of
+login-required, discovery polling notes coalesce, bridge refusals
+name the rejected field; legacy Multiverse aliases removed (bins,
+`multiverse_*` MCP tools, `MULTIVERSE_*` env, legacy header identity,
+legacy marker execution) with a guard test; bug-monitor hardening
+(secret-shaped labels refused, disabled mode writes nothing, planted
+lines untrusted) and precise closed-enum cause/next-action for
+failure paths; layout/catalogue failures record the exact inner
+control stage; clean-machine doctor prints the ordered setup path;
+extension update integrity/liveness and fail-closed correctness
+fixes from the bug hunt (all 14 High findings); isolated test files
+(`bun test --isolate`). Full record:
+docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md.
+
+- New-root migration (owner decision 2026-12-23): a legacy-only
+  `~/.local/share/opencode-multiverse-auth/browser` root (profiles,
+  diagnostics/bug monitor, checkpoints, accounts) now migrates once,
+  automatically, to `~/.local/share/maxrouter/browser` by rename on
+  first profile use, bug-monitor write/export, diagnostics write, or
+  doctor run, and every old diagnostics folder (legacy and
+  `maxrouter/browser/diagnostics/`) moves into the one bug folder
+  `~/.local/share/maxrouter/bug-monitor/` (timeline, summary, bundle,
+  per-site logs for all sites), verified, with the old folders
+  deleted; nothing bug/log-related is written anywhere else after
+  migration, and profiles/cookies are never deleted. It refuses precisely while an isolated browser is
+  running (`BROWSER_PROFILE_MIGRATION_BROWSER_RUNNING`), while another
+  process migrates, or when the legacy root is unsafe; the legacy
+  root stays authoritative and untouched until migration succeeds,
+  and an env-pinned root is never migrated. Doctor gains a
+  `profile-root` check naming the active root, migration state and
+  the exact bug-bundle path. New MCP tool `maxrouter_bug_bundle`
+  writes the shareable bug
+  bundle and returns its path, so Magpie-only installs with no Node
+  on PATH and no clone folder no longer need the CLI for it.
+  One-root layout completed: config (browser.json, connections,
+  accounts, claims, native-host token/manifest/wrapper, updates)
+  moves from `~/.config/maxrouter` into
+  `~/.local/share/maxrouter/config/` (old config folders merged,
+  then deleted), so everything MaxRouter owns lives under
+  `~/.local/share/maxrouter/`. New `maxrouter uninstall
+  [--confirm] [--json]` (dry-run by default) and
+  `scripts/uninstall-windows.ps1` remove the root, legacy/previous
+  folders, native-messaging manifest copies and Windows registry
+  keys, and name the two manual steps that cannot live in the
+  folder: Chrome's extension registration and the host plugin
+  registration.
+
 ## [0.7] - 2026-12-23
 
 - Existing-browser Connect validation (owner live defect 2026-12-23:
