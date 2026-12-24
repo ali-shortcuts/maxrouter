@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test"
+import { canCreateSymlink } from "./symlink-probe.mjs"
 import { mkdtemp, mkdir, writeFile, readFile, rm, access, symlink } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -202,7 +203,7 @@ test("workflows/package-smoke follow MaxRouter rename; CI guard is maxrouter-onl
 })
 
 test("doctor bins run doctor with no command instead of printing help", async () => {
-  if (process.platform === "win32") return // symlink creation needs privilege
+  if (!canCreateSymlink) return // symlink creation needs privilege here
   const dir = await mkdtemp(join(tmpdir(), "maxrouter-doctor-bin-"))
   try {
     const link = join(dir, "maxrouter-doctor")

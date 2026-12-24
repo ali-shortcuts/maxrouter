@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test"
+import { canCreateSymlink } from "../symlink-probe.mjs"
 import { chmod, link, mkdtemp, readFile, rm, stat, symlink, writeFile, mkdir } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -182,8 +183,10 @@ test("summary/doctor: latest diagnosis per site for all eight, integrity counts,
 })
 
 test("filesystem: world-readable file is tightened, hardlink and symlinked summary refused", async () => {
-  if (process.platform === "win32") return
-  await withRoot(async (root) => {
+  // Mode tightening is POSIX-only (Windows mode bits do not describe
+  // ACLs); hardlink/symlink refusal runs on every platform that can
+  // create the link.
+  if (process.platform !== "win32") await withRoot(async (root) => {
     await appendBugEvent({ site: "duckai", operation: "chat", stage: "send-and-wait", outcome: "succeeded" }, { root })
     const paths = bugMonitorPaths({ root })
     await chmod(paths.events, 0o644)
@@ -200,7 +203,7 @@ test("filesystem: world-readable file is tightened, hardlink and symlinked summa
       .rejects.toThrow("BROWSER_BUG_MONITOR_UNSAFE")
     expect(await readFile(victim, "utf8")).toBe("keep")
   })
-  await withRoot(async (root) => {
+  if (canCreateSymlink) await withRoot(async (root) => {
     const paths = bugMonitorPaths({ root })
     const victim = join(root, "victim2.txt")
     await mkdir(join(root, "diagnostics"), { recursive: true })

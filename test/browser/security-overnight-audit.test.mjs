@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { canCreateSymlink } from "../symlink-probe.mjs"
 import { createHmac } from "node:crypto"
 import { createServer } from "node:net"
 import {
@@ -22,8 +23,6 @@ import { appendDiagnosticsLog }
 import { sanitizeBugEvent } from "../../src/browser/bug-monitor.mjs"
 import { forgetPreservedMappingProfile }
   from "../../src/browser/profiles.mjs"
-import { allowedCdpMethod, allowedSiteUrl }
-  from "../../integrations/browser-extension/policy.js"
 import { executablePathIssues }
   from "../../src/browser/config.mjs"
 
@@ -91,18 +90,18 @@ describe("existing-browser token trust", () => {
           .toBe(0o600)
     })
   })
-  test("setup refuses a symlinked config directory", async () => {
+  test.skipIf(!canCreateSymlink)("setup refuses a symlinked config directory", async () => {
     await withTemp(async (dir) => {
       const elsewhere = join(dir, "elsewhere")
       await mkdir(elsewhere)
-      await symlink(elsewhere, join(dir, "config"))
+      await symlink(elsewhere, join(dir, "config"), "junction")
       await expect(setupExistingBrowser(setupArgs(dir))).rejects.toThrow()
       expect(await readFile(join(elsewhere, "existing-browser.token"), "utf8")
         .catch(() => null)).toBeNull()
     })
   })
+  // Hardlinks need no special privilege on Windows either.
   test("setup refuses a hardlinked token target without truncating it", async () => {
-    if (process.platform === "win32") return
     await withTemp(async (dir) => {
       const config = join(dir, "config")
       await mkdir(config, { recursive: true })
@@ -381,20 +380,6 @@ describe("profile marker trust", () => {
   })
 })
 
-describe("prototype extension policy", () => {
-  test("CDP allowlist is exact and cannot evaluate page script", () => {
-    expect(allowedCdpMethod("Runtime.evaluate")).toBe(false)
-    expect(allowedCdpMethod("Runtime.callFunctionOn")).toBe(false)
-    expect(allowedCdpMethod("Page.navigate.evil")).toBe(false)
-    expect(allowedCdpMethod("Network.getCookies")).toBe(false)
-    expect(allowedCdpMethod("Accessibility.getFullAXTree")).toBe(true)
-    expect(allowedCdpMethod("Page.navigate",
-      { url: "https://evil.example/" }, "arena")).toBe(false)
-    expect(allowedCdpMethod("Page.navigate",
-      { url: "https://arena.ai/text" }, "arena")).toBe(true)
-    expect(allowedSiteUrl("constructor", "https://arena.ai/")).toBeNull()
-  })
-})
 
 describe("config executable trust", () => {
   // POSIX mode semantics: chmod 0777 is a no-op for ACLs on

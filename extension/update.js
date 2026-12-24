@@ -19,9 +19,8 @@ const statusEl = document.getElementById("maxrouter-update-status");
 const detailEl = document.getElementById("maxrouter-update-detail");
 const checkButton = document.getElementById("maxrouter-update-check");
 const applyButton = document.getElementById("maxrouter-update-apply");
-const versionEl = document.getElementById("maxrouter-version");
-if (versionEl)
-  versionEl.textContent = `v${chrome.runtime.getManifest().version}`;
+// The running extension version is shown in the Bridge section
+// (popup.js); there is no #maxrouter-version element here.
 
 const ERROR_TEXT = {
   SELF_UPDATE_RATE_LIMITED:
@@ -37,6 +36,12 @@ const ERROR_TEXT = {
   SELF_UPDATE_DIGEST_UNAVAILABLE:
     "The latest release has no published checksum to verify "
     + "against, so the update was refused.",
+  SELF_UPDATE_SIZE_MISMATCH:
+    "The downloaded update did not match its published size, "
+    + "so nothing was changed.",
+  SELF_UPDATE_SBOM_INVALID:
+    "The update's component list did not match this release, "
+    + "so nothing was changed.",
   SELF_UPDATE_DIGEST_MISMATCH:
     "The downloaded update did not match its published checksum, "
     + "so nothing was changed.",

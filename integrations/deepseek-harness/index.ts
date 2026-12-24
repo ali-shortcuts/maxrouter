@@ -86,9 +86,12 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
 
   private async harness(): Promise<HarnessLike> {
     if (this.resolvedHarness) return this.resolvedHarness
+    // A load failure is never cached: the next call retries the load
+    // instead of replaying one transient failure forever.
     this.harnessPromise ??= Promise.resolve(
       this.harnessSource ?? createAccountBrowserHarness())
       .then((harness) => { this.resolvedHarness = harness; return harness })
+      .catch((error) => { this.harnessPromise = null; throw error })
     return this.harnessPromise
   }
 
@@ -342,7 +345,10 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
     // Tool schemas are gated on exact-identity L4 proof or a live
     // owner opt-in; plain chat (and a tool-result continuation with
     // no schemas re-offered) is not gated here.
-    if (options.tools?.length)
+    // toolChoice "none" offers no schemas (bridge drops them), so it
+    // is plain chat and must not hit the tool-evidence gate.
+    const toolChoice = (options as unknown as Record<string, unknown>).toolChoice
+    if (options.tools?.length && toolChoice !== "none")
       await this.ensureToolUseAllowed(harness, context, options.model, options.signal)
 
     let request: HarnessChat
@@ -361,7 +367,7 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
     // a cancelled step must not receive chunks as if it finished.
     if (options.signal?.aborted) throw sanitizedAbortReason()
     let chunks: StreamChunk[]
-    try { chunks = resultChunks(result, options.tools) }
+    try { chunks = resultChunks(result, toolChoice === "none" ? undefined : options.tools) }
     catch (error) {
       if (error instanceof Error && error.message === "EMPTY_RESPONSE")
         throw LlmError.fromFailure({ code: "EMPTY_RESPONSE", message: "MaxRouter website returned an empty response." })
@@ -371,6 +377,9 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
   }
 
   async dispose(): Promise<void> {
+    // Never construct the harness just to dispose it: an adapter that
+    // was registered but never used owns nothing to release.
+    if (!this.resolvedHarness && !this.harnessPromise) return
     const harness = await this.harness().catch(() => null)
     await harness?.dispose()
   }

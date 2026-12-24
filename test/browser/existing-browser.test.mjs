@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test"
-import { readFile } from "node:fs/promises"
+import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises"
+import { createServer } from "node:net"
+import { tmpdir } from "node:os"
 import { join, sep } from "node:path"
 import {
   EXISTING_BROWSER_EXTENSION_ID, EXISTING_BROWSER_EXTENSION_KEY,
   EXISTING_BROWSER_SITES, NativeMessageDecoder, encodeNativeMessage,
   existingBrowserExtensionIdFromKey, existingBrowserPaths,
   existingBrowserSocketPath, existingBrowserVersionSkew,
+  listenExistingBrowserIpc,
   nativeHostManifest, tokenMatches, validateExistingBrowserCommand,
   validateExistingBrowserResponse
 } from "../../src/browser/existing-browser.mjs"
@@ -289,3 +292,26 @@ test("layout failure reply carries the exact inner stage; planted stages refuse"
     models: [], errorStage: "composer" }, "request-1", "discover-models"))
     .toThrow()
 })
+
+// PID reuse: an ancient IPC bind lock naming a live PID must not
+// report OCCUPIED forever; the lock is held only while binding.
+test.skipIf(process.platform === "win32")(
+  "ancient IPC lock naming a live PID is reclaimed, not occupied forever",
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "maxrouter-ipc-lock-"))
+    const ipcPath = join(dir, "ipc", "existing-browser.sock")
+    const server = createServer()
+    try {
+      const { mkdir } = await import("node:fs/promises")
+      await mkdir(join(dir, "ipc"), { recursive: true, mode: 0o700 })
+      const ancient = new Date(Date.now() - 120_000)
+      await writeFile(`${ipcPath}.lock`,
+        JSON.stringify({ pid: process.pid, at: ancient.getTime() }),
+        { mode: 0o600 })
+      await utimes(`${ipcPath}.lock`, ancient, ancient)
+      expect(await listenExistingBrowserIpc(server, ipcPath)).toBe(true)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+      await rm(dir, { recursive: true, force: true })
+    }
+  })

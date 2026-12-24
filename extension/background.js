@@ -153,8 +153,11 @@ const BRIDGE_FIELDS = new Set(["type", "requestId", "ok", "siteId",
   "extensionId", "extensionVersion", "hostVersion",
   "contentExtensionVersion", "clientVersion", "contentVersionSkew",
   "versionSkew", "identityMismatch", "expectedExtensionId", "model",
-  "label", "value", "prompt", "timeoutMs", "field", "unknown-field", "errorStage"]);
+  "label", "value", "prompt", "timeoutMs", "field", "unknown-field", "errorStage", "authState", "quotaGate"]);
 const ERROR_STAGES = new Set(["click-target", "click-forbidden", "composer-fill", "picker-already-open", "picker-trigger", "picker-open", "picker-discover", "picker-select", "picker-select-settle", "arena-mode-trigger", "arena-mode-value", "arena-mode-option", "arena-mode-settle", "arena-modality-trigger", "arena-modality-option", "arena-modality-settle", "arena-picker-dialog", "arena-picker-trigger", "arena-picker-open", "arena-picker-search", "arena-discover", "arena-select", "arena-picker-close", "arena-prepare", "deepseek-composer", "deepseek-toggles", "deepseek-unnamed-buttons", "deepseek-verify-selection", "deepseek-toggle-settle", "deepseek-toggle-state", "deepseek-select-state", "composer", "catalogue-validate", "send"]);
+const AUTH_STATES = new Set(["guest-quota", "quota-limit",
+  "login-wall", "password-form", "sign-in-control", "sign-in-page",
+  "session-expired", "off-origin-redirect"]);
 let lastBridgeError = null;
 function noteBridgeError(commandType, siteId, code, field, dispatched) {
   if (!/^[A-Z][A-Z0-9_]{2,63}$/.test(code || "")) return;
@@ -201,6 +204,7 @@ async function tabState(tab, siteId) {
   if (!tabOnSite(tab, siteId))
     return { tabId: tab.id, windowId: tab.windowId,
       origin: SITES[siteId].origin, state: "login-required",
+      authState: "off-origin-redirect",
       session: "browser-managed", guidance: "manual-sign-in" };
   // Interstitial title first: while Cloudflare's check page is up
   // the content script may not run there at all, and observation
@@ -213,6 +217,7 @@ async function tabState(tab, siteId) {
       session: "browser-managed", guidance: "manual-verification" };
   let state = tab.status === "loading" ? "loading" : "unknown";
   let contentExtensionVersion;
+  let authState;
   let guidance = "none";
   try {
     // Bounded: a hung renderer must not poison the per-site queue
@@ -224,6 +229,7 @@ async function tabState(tab, siteId) {
     // "unknown"); a stale content script left in this already-open
     // tab after an extension reload then reports its real version
     // instead of the value being dropped here.
+    if (AUTH_STATES.has(result?.authState)) authState = result.authState;
     if (typeof result?.extensionVersion === "string"
       && /^(?:\d+\.\d+|unknown)$/.test(result.extensionVersion))
       contentExtensionVersion = result.extensionVersion;
@@ -240,6 +246,7 @@ async function tabState(tab, siteId) {
     }
   }
   return { tabId: tab.id, windowId: tab.windowId, origin: SITES[siteId].origin, state,
+    ...(state === "login-required" && authState ? { authState } : {}),
     ...(contentExtensionVersion !== undefined
       ? { contentExtensionVersion } : {}),
     session: "browser-managed",
@@ -314,13 +321,13 @@ async function usablePinnedTab(siteId, { repin }) {
   if (repin) pinTab(siteId, other.id);
   return other;
 }
-async function findTab(siteId) {
-  const pinned = await usablePinnedTab(siteId, { repin: true });
+async function findTab(siteId, { pin = true } = {}) {
+  const pinned = await usablePinnedTab(siteId, { repin: pin });
   if (pinned) return pinned;
   const tabs = await chrome.tabs.query({ url: `${SITES[siteId].origin}/*` });
   if (!tabs.length) return null;
   const found = await preferredTab(tabs);
-  if (found) pinTab(siteId, found.id);
+  if (found && pin) pinTab(siteId, found.id);
   return found;
 }
 async function focusTab(tab) {
@@ -402,6 +409,10 @@ function validateOpResult(result, op) {
       dispatched: result.dispatched,
       ...(ERROR_STAGES.has(result.errorStage)
         ? { errorStage: result.errorStage } : {}),
+      ...(AUTH_STATES.has(result.authState)
+        ? { authState: result.authState } : {}),
+      ...(["guest", "limit"].includes(result.quotaGate)
+        ? { quotaGate: result.quotaGate } : {}),
       ...(BRIDGE_FIELDS.has(result.field)
         ? { field: result.field } : {}) };
   return { ok: false, error: "BROWSER_RESPONSE_INVALID", dispatched,
@@ -411,11 +422,13 @@ async function runOp(command) {
   // The deadline starts when the op is queued, not when it reaches
   // the head of the per-site queue: an op that waited past its
   // deadline (the host has already given up on it) is dropped
-  // before dispatch, never sent late into the tab.
+  // before dispatch, never sent late into the tab. The margin is
+  // 250ms, not 1000ms: timeoutMs:1000 is a legal minimum op, and
+  // a 1000ms margin dropped every such op before dispatch.
   const remainingMs = () => command.deadlineAt - Date.now();
   const dropped = () => ({ ok: false,
     error: "BROWSER_UI_TIMEOUT", dispatched: false });
-  if (remainingMs() < 1000) return dropped();
+  if (remainingMs() < 250) return dropped();
   let tab;
   try {
     tab = await findTab(command.siteId);
@@ -430,10 +443,10 @@ async function runOp(command) {
       // so the host waits in that same tab and resumes exactly once.
       await focusTab(tab).catch(() => {});
       return { ok: false, error: "BROWSER_LOGIN_REQUIRED",
-        dispatched: false };
+        dispatched: false, authState: "off-origin-redirect" };
     }
     await focusTab(tab);
-    if (remainingMs() < 1000) return dropped();
+    if (remainingMs() < 250) return dropped();
     tab = await waitTabLoaded(tab.id, remainingMs());
   } catch {
     // Tab lookup/creation/focus failed before the op message was
@@ -444,7 +457,7 @@ async function runOp(command) {
   }
   if (!tab)
     return { ok: false, error: "BROWSER_TAB_UNAVAILABLE", dispatched: false };
-  if (remainingMs() < 1000) return dropped();
+  if (remainingMs() < 250) return dropped();
   const message = { type: "maxrouter-op", op: command.op,
     siteId: command.siteId, model: command.model,
     prompt: command.prompt,
@@ -521,17 +534,32 @@ function enqueueSite(siteId, operation) {
   return { result, settled };
 }
 function enqueueOp(requestId, command) {
-  if (inFlight.has(requestId)) return inFlight.get(requestId);
+  // Dedupe binds the whole command, not the requestId alone: the
+  // same requestId carrying a different site/op/model/prompt is
+  // a different turn, and joining it to the first run would
+  // report the first turn's answer for a prompt never dispatched.
+  // It fails closed precisely instead of dispatching or joining.
+  const fingerprint = JSON.stringify([command.op, command.siteId,
+    command.model, command.prompt ?? null]);
+  const existing = inFlight.get(requestId);
+  if (existing) {
+    return existing.fingerprint === fingerprint
+      ? existing.result
+      : Promise.resolve({ ok: false,
+          error: "BROWSER_REQUEST_INVALID", dispatched: false,
+          field: "requestId" });
+  }
   command.deadlineAt = Date.now() + command.timeoutMs;
   const { result, settled } = enqueueSite(command.siteId,
     () => runOp(command));
-  inFlight.set(requestId, result);
+  const entry = { fingerprint, result };
+  inFlight.set(requestId, entry);
   // The dedupe entry lives until the tab op settles, not until the
   // reply: after an op-timeout (uncertain) reply the dispatch may
   // still be running in the tab, and a repeated requestId in that
   // window previously queued a second dispatch behind settlement.
   settled.then(() => {
-    if (inFlight.get(requestId) === result) inFlight.delete(requestId);
+    if (inFlight.get(requestId) === entry) inFlight.delete(requestId);
   });
   return result;
 }
@@ -588,7 +616,10 @@ async function handle(message) {
         () => openSite(message.siteId, site)).result;
       return reply({ requestId, ...result });
     }
-    const tab = await findTab(message.siteId);
+    // Read-only poll: never pin. Pinning here adopted whatever
+    // conversation tab the user happened to have open as the
+    // managed identity, so a later chat continued their thread.
+    const tab = await findTab(message.siteId, { pin: false });
     if (!tab) return reply({ requestId, ok: true, siteId: message.siteId, origin: site.origin, state: "not-open", created: false, session: "browser-managed", guidance: "open-tab" });
     reply({ requestId, ok: true, siteId: message.siteId, created: false, ...(await tabState(tab, message.siteId)) });
   } catch {
@@ -643,7 +674,7 @@ function sanitizeMonitorEvent(event) {
       && !Number.isNaN(Date.parse(event.timestamp))
       ? event.timestamp : null,
     site: Object.hasOwn(SITES, event.site) || event.site === "unknown"
-      ? event.site : "unknown",
+      ? event.site : null,
     operation: token(event.operation, /^[a-z][a-z0-9-]{0,63}$/),
     stage: token(event.stage, /^[a-z][a-z0-9-]{0,63}$/),
     outcome: token(event.outcome, /^[a-z][a-z0-9-]{0,63}$/),
@@ -660,8 +691,9 @@ function sanitizeMonitorEvent(event) {
 function sanitizeMonitor(monitor, recentLimit) {
   if (!monitor || typeof monitor !== "object" || Array.isArray(monitor))
     return null;
+  // Invalid counts stay null (unknown), never an invented 0.
   const count = (value) => Number.isInteger(value) && value >= 0
-    && value <= 1000000 ? value : 0;
+    && value <= 1000000 ? value : null;
   const totals = monitor.totals || {};
   return {
     totals: { events: count(totals.events),
@@ -706,7 +738,8 @@ async function popupStatus() {
     // after a worker restart the monitor's last error stands.
     lastError: lastBridgeError ?? monitor?.lastError ?? null,
     monitor,
-    recordingEnabled: host.recordingEnabled === true };
+    recordingEnabled: typeof host.recordingEnabled === "boolean"
+      ? host.recordingEnabled : null };
 }
 async function popupExport() {
   const extensionVersion = popupVersion(
@@ -783,15 +816,24 @@ let updateState = null;
 let updateInFlight = null;
 let updateInFlightType = null;
 function setUpdateBadge(state) {
+  // Action APIs return promises: a rejection (no action surface,
+  // worker tearing down) must be swallowed, not surface as an
+  // unhandled rejection in the worker. try/catch alone only
+  // covers the synchronous throw.
+  const swallow = (value) => {
+    try { void Promise.resolve(value).catch(() => {}); } catch {}
+  };
   try {
     const available = state?.ok === true
       && state.state === "update-available";
-    void chrome.action?.setBadgeText({ text: available ? "NEW" : "" });
-    void chrome.action?.setTitle({ title: available
+    swallow(chrome.action?.setBadgeText(
+      { text: available ? "NEW" : "" }));
+    swallow(chrome.action?.setTitle({ title: available
       ? `MaxRouter update available: ${state.latestVersion || "new version"}`
-      : "MaxRouter" });
+      : "MaxRouter" }));
     if (available)
-      void chrome.action?.setBadgeBackgroundColor({ color: "#b3261e" });
+      swallow(chrome.action?.setBadgeBackgroundColor(
+        { color: "#b3261e" }));
   } catch {}
 }
 // Timeouts cover the native host's own worst case
@@ -806,6 +848,7 @@ function setUpdateBadge(state) {
 // a still-running old extension.
 const UPDATE_CHECK_TIMEOUT_MS = 210000;
 const UPDATE_APPLY_TIMEOUT_MS = 1800000;
+const UPDATE_LATE_REPLY_GRACE_MS = 900000;
 let updateSeq = 0;
 function scheduleExtensionReload() {
   // Let the popup render the result, then reload so Chrome picks
@@ -834,7 +877,16 @@ function requestUpdate(type, timeoutMs, force = false) {
       // The waiter stays registered: if the host still answers
       // late, a late "updated" must reload the extension instead
       // of being orphaned under replaced files. The timeout
-      // error names the operation that timed out.
+      // error names the operation that timed out. Registration
+      // is still bounded: a host that never answers must not
+      // leak one waiter per timed-out request forever, so the
+      // late window closes after a further grace period (the
+      // popup skew row then names any replaced-but-not-reloaded
+      // copy instead of hiding it).
+      const lateTimer = setTimeout(() => {
+        updateWaiters.delete(requestId);
+      }, UPDATE_LATE_REPLY_GRACE_MS);
+      lateTimer?.unref?.();
       resolve({ ok: false, error: type === "self-update-apply"
         ? "SELF_UPDATE_APPLY_TIMEOUT" : "SELF_UPDATE_CHECK_TIMEOUT" });
     }, timeoutMs);
@@ -889,7 +941,13 @@ async function applyUpdate() {
     scheduleExtensionReload();
   return state;
 }
-chrome.runtime.onMessage?.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage?.addListener((message, sender, sendResponse) => {
+  // Popup page of this extension only, same as the popup-status
+  // channel: a content script in a site tab (or another
+  // extension) must never trigger a self-update apply/reload.
+  if (sender.id !== chrome.runtime.id
+    || sender.url !== chrome.runtime.getURL?.("popup.html"))
+    return false;
   if (message?.type === "maxrouter-update-check") {
     void checkForUpdate(true).then(sendResponse);
     return true;

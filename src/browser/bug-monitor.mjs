@@ -112,7 +112,7 @@ const SUCCESS_CODES = new Set(["COOKIE_VALIDATE_OK", "COOKIE_IMPORT_OK"])
 // classifiers share these families so a code-only stage particle
 // and an error particle name the same class/cause; neither may
 // collapse into runtime/unknown.
-const NOT_CONNECTED_CODE = /^(?:BROWSER_(?:ACCOUNT_(?:NOT_CONNECTED|NOT_FOUND|DISABLED|IDENTITY_REQUIRED)|NOT_READY|CONNECT_FAILED|SIGN_IN_FAILED|SESSION_TAB_CLOSED|TAB_UNAVAILABLE|TAB_RELOAD_REQUIRED|WINDOW_CLOSED|ARENA_SNAPSHOT_REAUTHORIZATION_REQUIRED)|EXISTING_BROWSER_(?:NOT_CONNECTED|NOT_SET_UP|TAB_FAILED|UNAUTHORIZED|IPC_))/
+const NOT_CONNECTED_CODE = /^(?:BROWSER_(?:ACCOUNT_(?:NOT_CONNECTED|NOT_FOUND|DISABLED|IDENTITY_REQUIRED)|NOT_READY|CONNECT_FAILED|SIGN_IN_FAILED|SESSION_TAB_CLOSED|TAB_UNAVAILABLE|TAB_RELOAD_REQUIRED|WINDOW_CLOSED|ARENA_SNAPSHOT_REAUTHORIZATION_REQUIRED)|EXISTING_BROWSER_(?:NOT_CONNECTED|CLIENT_GONE|NOT_SET_UP|TAB_FAILED|UNAUTHORIZED|IPC_))/
 const MODEL_UNAVAILABLE_CODE = /^(?:BROWSER_(?:ACCOUNT_MODEL_MISMATCH|MODEL_(?:REQUIRED|UNAVAILABLE))|MODEL_(?:SELECTION_REQUIRED|NOT_IN_ACCOUNT_CATALOGUE))$/
 const EXISTING_INVALID_CODE = /^EXISTING_BROWSER_(?:ACCOUNT_UNSUPPORTED|COOKIE_PASTE_NOT_USED|GOOGLE_NOT_AUTOMATED|COMMAND_INVALID|SITE_INVALID|EXTENSION_ID_INVALID|HOST_PATH_INVALID)$/
 // Durable-state and local-store families: a checkpoint stop is
@@ -345,9 +345,11 @@ export function classifyBugError(error) {
   if (SUCCESS_CODES.has(code)) {
     errorClass = "none"; retrySafety = "not-applicable"
   } else if (source.guestQuotaGate === true || source.quotaGate === "guest"
+    || source.authState === "guest-quota"
     || source.class === "quota-login" || /QUOTA/.test(code)) {
     errorClass = "quota-login"; retrySafety = "manual"
-  } else if (source.quotaGate === "limit") {
+  } else if (source.quotaGate === "limit"
+    || source.authState === "quota-limit") {
     // Gemma signed-in limit kind rides guestQuotaGate=false; the
     // false must not hide the quota diagnosis as a generic site error.
     errorClass = "rate-limit"; retrySafety = "manual"
@@ -624,10 +626,30 @@ export const BUG_NEXT_ACTIONS = Object.freeze(["none",
   "use-isolated-browser-mode-or-wait-for-map",
   "check-sign-in-and-refresh-models", "start-new-conversation",
   "clear-composer-draft-manually", "enable-account-or-choose-another",
-  "select-account-scoped-model", "wait-for-current-operation", "reload-site-tab-and-retry"])
+  "select-account-scoped-model", "wait-for-current-operation", "reload-site-tab-and-retry",
+  "run-connect-once", "run-bug-monitor-self-test"])
+// Per-site health verdict states (owner rule 2026-12-24): the
+// summary/bundle/report answer "which sites work, which are blocked
+// and exactly why" without reading raw particles. Closed enum.
+export const BUG_SITE_VERDICTS = Object.freeze(["working",
+  "blocked-login", "blocked-layout", "blocked-catalogue",
+  "bridge-down", "unsupported-by-design", "blocked-human-verification",
+  "blocked-terms", "blocked-network", "blocked-uncertain",
+  "blocked-other", "unknown-no-evidence"])
+// Evidence fields a failure particle can carry; evidenceCompleteness
+// names which are present/missing so a bundle reader knows whether
+// the diagnosis is certain or which one action completes it.
+export const BUG_EVIDENCE_FIELDS = Object.freeze(["error-code", "stage",
+  "inner-stage", "validation-field", "identity-field", "auth-state",
+  "quota-gate", "gate", "http-status", "dispatched-state",
+  "extension-version", "missing-controls", "observed-controls"])
+export const BUG_EVIDENCE_COMPLETIONS = Object.freeze(["none",
+  "run-connect-once", "sign-in-then-connect", "reload-tab-then-connect",
+  "open-browser-then-connect", "send-bug-bundle"])
+const SESSION_AUTH_STATES = new Set(["signed-in", "signed-out", "guest", "unknown"])
 function causeNextOf({ errorClass, code, gate, outcome, dispatched, stage,
   quotaGate, challengeKind = null, challengeObserved = null,
-  gateSignal = null, termsGate = null }) {
+  gateSignal = null, termsGate = null, authState = null }) {
   if (outcome === "succeeded" || outcome === "started")
     return { cause: "none", nextAction: "none" }
   // Outcome coherence outranks class/gate guidance: an uncertain
@@ -689,6 +711,17 @@ function causeNextOf({ errorClass, code, gate, outcome, dispatched, stage,
     return { cause: "quota", nextAction: "wait-then-retry-manually" }
   if (gate === "deepseek-login" || gate === "google-sign-in")
     return { cause: "login-required", nextAction: "sign-in-manually-in-site-tab" }
+  // Exact auth sub-cause outranks the flattened login code: a used
+  // guest quota is a quota stop whose next step is signing in, a
+  // quota limit is wait-then-retry, and the login-wall shapes are
+  // manual sign-in in that same tab.
+  if (authState === "guest-quota" || quotaGate === "guest")
+    return { cause: "quota", nextAction: "sign-in-manually-in-site-tab" }
+  if (authState === "quota-limit" || quotaGate === "limit")
+    return { cause: "quota", nextAction: "wait-then-retry-manually" }
+  if (AUTH_STATES.has(authState))
+    return { cause: "login-required",
+      nextAction: "sign-in-manually-in-site-tab" }
   // One-browser refusals name their exact manual step: budget /
   // switch-blocked / duplicate-or-closing window stops unblock by
   // finishing or closing a tab/window, a disabled account by
@@ -718,6 +751,10 @@ function causeNextOf({ errorClass, code, gate, outcome, dispatched, stage,
     return { cause: "bridge-ipc-occupied", nextAction: "close-other-native-host" }
   if (code === "EXISTING_BROWSER_TAB_FAILED")
     return { cause: "site-tab-open-failed", nextAction: "reopen-site-tab" }
+  if (code === "EXISTING_BROWSER_CLIENT_GONE")
+    return { cause: "extension-not-connected", nextAction: "open-browser-with-extension" }
+  if (code === "BROWSER_DIAGNOSTICS_LOCK_TIMEOUT")
+    return { cause: "monitor-lock-contended", nextAction: "wait-for-current-operation" }
   if (code === "EXISTING_BROWSER_NOT_CONNECTED")
     return { cause: "extension-not-connected", nextAction: "open-browser-with-extension" }
   if (code === "BROWSER_TAB_RELOAD_REQUIRED")
@@ -836,6 +873,25 @@ function causeNextOf({ errorClass, code, gate, outcome, dispatched, stage,
   // not another paste).
   if (/GOOGLE_NOT_AVAILABLE/.test(code || ""))
     return { cause: "login-required", nextAction: "reconnect-website" }
+  // Account-slot management codes name their exact owner step:
+  // limits/queues unblock by finishing work, registry trust by
+  // fixing local files, label/id conflicts by fixing the request.
+  if (/^ACCOUNT_(?:AGENT_LIMIT|LEASE_LIMIT|LIMIT|LIMIT_REACHED|QUEUE_FULL)$/.test(code || ""))
+    return { cause: "one-browser-blocked",
+      nextAction: "finish-or-close-tab-manually" }
+  if (/^ACCOUNT_(?:CONFIRM_REQUIRED|SELECTION_REQUIRED)$/.test(code || ""))
+    return { cause: "owner-choice-required",
+      nextAction: "enable-account-or-choose-another" }
+  if (/^ACCOUNT_REGISTRY_(?:UNAVAILABLE|UNREADABLE|UNTRUSTED)$/.test(code || ""))
+    return { cause: "local-files-untrusted",
+      nextAction: "fix-local-file-permissions" }
+  if (/^ACCOUNT_(?:OPERATION_FAILED|PACING_UNRESOLVED)$/.test(code || ""))
+    return { cause: "diagnostics-failed",
+      nextAction: "send-bug-monitor-file" }
+  if (/^ACCOUNT_/.test(code || "")
+    && !/^ACCOUNT_(?:DISABLED|NOT_FOUND|IDENTITY_REQUIRED|NOT_CONNECTED)$/
+      .test(code))
+    return { cause: "invalid-request", nextAction: "fix-request-and-retry" }
   if (/ACCOUNT_DISABLED/.test(code || ""))
     return { cause: "account-disabled", nextAction: "enable-account-or-choose-another" }
   if (/ACCOUNT_NOT_FOUND/.test(code || ""))
@@ -937,6 +993,21 @@ function causeNextOf({ errorClass, code, gate, outcome, dispatched, stage,
       return { cause: "model-unavailable", nextAction: "choose-another-model" }
     case "site-error":
       return { cause: "site-error", nextAction: "wait-then-retry-manually" }
+    case "response-invalid":
+      return { cause: "response-invalid",
+        nextAction: "reload-extension-and-retry" }
+    case "bridge":
+      return { cause: "bridge-failed",
+        nextAction: "open-browser-with-extension" }
+    case "monitor":
+      return { cause: "diagnostics-failed",
+        nextAction: "fix-local-file-permissions" }
+    case "operation-failed": case "doctor":
+      return { cause: "diagnostics-failed",
+        nextAction: "send-bug-monitor-file" }
+    case "inspector":
+      return { cause: "inspector-stop",
+        nextAction: "check-site-tab-manually" }
     default:
       return { cause: "unknown", nextAction: "send-bug-monitor-file" }
   }
@@ -1046,6 +1117,12 @@ const TOOL_STAGES = new Set(["host", "tool-result", "final-confirmation",
   "guard-repair", "marker-repair", "ack-repair", "chunk-part", "chunk-final",
   "chunk-completion", "probe", "unknown"])
 const AUTH_PATHS = new Set(["browser", "google", "cookies", "cookie-paste", "inspector"])
+// LOGIN_REQUIRED/quota sub-cause evidence (closed enum, never page
+// text), shared with the extension bridge authState field.
+export const BUG_AUTH_STATES = Object.freeze(["guest-quota",
+  "quota-limit", "login-wall", "password-form", "sign-in-control",
+  "sign-in-page", "session-expired", "off-origin-redirect"])
+const AUTH_STATES = new Set(BUG_AUTH_STATES)
 // Closed enums for mapping/challenge diagnosis: control names and
 // challenge shapes only, never selector or page text. An invisible
 // token challenge (T3 hCaptcha) has no widget a human can solve, so
@@ -1100,7 +1177,8 @@ export const BUG_BRIDGE_FIELDS = Object.freeze([
   "hostVersion", "contentExtensionVersion", "clientVersion",
   "contentVersionSkew", "versionSkew", "identityMismatch",
   "expectedExtensionId", "model", "label", "value", "prompt",
-  "timeoutMs", "field", "unknown-field", "errorStage"])
+  "timeoutMs", "field", "unknown-field", "errorStage", "authState",
+  "quotaGate"])
 const BRIDGE_COMMANDS = new Set(BUG_BRIDGE_COMMANDS)
 // Inner control stage of a layout/catalogue failure (extension
 // errorStage / isolated layoutError), recorded beside the outer
@@ -1215,7 +1293,7 @@ export function classifyBugCode(code) {
   if (STATE_CODE.test(code)) return { errorClass: "conversation-state", httpStatus: null }
   if (code === "BROWSER_SIGN_IN_IN_PROGRESS") return { errorClass: "transient", httpStatus: null }
   if (code === "BROWSER_RUNTIME_CLOSED"
-    || /^EXISTING_BROWSER_(?:NOT_CONNECTED|NOT_SET_UP|TAB_FAILED|UNAUTHORIZED|IPC_)/.test(code))
+    || /^EXISTING_BROWSER_(?:NOT_CONNECTED|CLIENT_GONE|NOT_SET_UP|TAB_FAILED|UNAUTHORIZED|IPC_)/.test(code))
     return { errorClass: "not-connected", httpStatus: null }
   // Tool-bridge codes are tool-guard particles, not unknown (and a
   // pending-tool-call switch stop is tool before it is section),
@@ -1292,6 +1370,9 @@ function detailOf(value, error, errorCode = null, context = {}) {
   const challengeKindValue = CHALLENGE_KINDS.has(source.challengeKind)
     ? source.challengeKind
     : CHALLENGE_KINDS.has(error?.challengeKind) ? error.challengeKind : null
+  const authStateValue = AUTH_STATES.has(source.authState)
+    ? source.authState
+    : AUTH_STATES.has(error?.authState) ? error.authState : null
   const causeNext = causeNextOf({
     errorClass: context.errorClass ?? classified.errorClass,
     code: errorCode ?? code, gate: gateValue, quotaGate: quotaGateValue,
@@ -1301,7 +1382,8 @@ function detailOf(value, error, errorCode = null, context = {}) {
     termsGate: source.termsGate === true ? true : null,
     challengeObserved: typeof context.challengeObserved === "boolean"
       ? context.challengeObserved
-      : error?.challengeWaiting === true ? true : null })
+      : error?.challengeWaiting === true ? true : null,
+    authState: authStateValue })
   const full = {
     seq: intOrNull(source.seq, 100_000),
     // Global order inside the one canonical timeline, assigned by
@@ -1346,6 +1428,7 @@ function detailOf(value, error, errorCode = null, context = {}) {
     effectiveChannel: ["chrome", "msedge", "chromium"]
       .includes(source.effectiveChannel) ? source.effectiveChannel : null,
     quotaGate: quotaGateValue,
+    authState: authStateValue,
     toolLoop: {
       stage: TOOL_STAGES.has(loop.stage) ? loop.stage : null,
       outcome: DETAIL_OUTCOMES.has(loop.outcome) ? loop.outcome : null
@@ -1449,7 +1532,84 @@ function detailOf(value, error, errorCode = null, context = {}) {
       || source.hostVersion === "unknown" ? source.hostVersion : null,
     clientVersion: VERSION.test(source.clientVersion || "")
       || source.clientVersion === "unknown"
-      ? source.clientVersion : null
+      ? source.clientVersion : null,
+    // Closed-enum sign-in state where the caller observed it, so a
+    // login-required particle says signed-out vs guest-quota vs
+    // signed-in-but-refused instead of one generic bucket.
+    authState: AUTH_STATES.has(source.authState) || SESSION_AUTH_STATES.has(source.authState) ? source.authState
+      : AUTH_STATES.has(error?.authState) || SESSION_AUTH_STATES.has(error?.authState) ? error.authState : null,
+    // Synthetic monitor self-test marker: proves recording works end
+    // to end; excluded from verdicts and failure/success tallies.
+    selfTest: source.selfTest === true ? true : null,
+    rootCause: null, causeChain: null, evidence: null,
+    dispatchedState: null
+  }
+  // Cause chain + evidence completeness (derived, closed enums only):
+  // every failure names its root cause, the contributing stage chain
+  // and whether the turn was dispatched, plus which evidence fields
+  // are present/missing and the one action that completes evidence.
+  if (!["succeeded", "started"].includes(context.outcome)) {
+    full.rootCause = causeNext.cause
+    full.dispatchedState = context.dispatched === true ? "dispatched"
+      : context.dispatched === false ? "not-dispatched" : "unknown"
+    full.causeChain = {
+      rootCause: causeNext.cause,
+      stage: stageShapeOk(context.stage) ? context.stage : "unknown",
+      innerStage: full.innerStage ?? null,
+      validationField: full.bridgeField ?? null,
+      identityField: full.identityField ?? null,
+      authState: full.authState ?? null,
+      quotaGate: full.quotaGate ?? null,
+      gate: full.gate ?? null,
+      dispatchedState: full.dispatchedState
+    }
+    const present = []
+    const has = (field, ok) => { if (ok) present.push(field) }
+    has("error-code", Boolean(errorCode ?? code))
+    has("stage", stageShapeOk(context.stage) && context.stage !== "unknown")
+    has("inner-stage", Boolean(full.innerStage))
+    has("validation-field", Boolean(full.bridgeField))
+    has("identity-field", Boolean(full.identityField))
+    has("auth-state", Boolean(full.authState))
+    has("quota-gate", Boolean(full.quotaGate))
+    has("gate", Boolean(full.gate))
+    has("http-status", Number.isInteger(full.httpStatus))
+    has("dispatched-state", full.dispatchedState !== "unknown")
+    has("extension-version", Boolean(full.extensionVersion)
+      && full.extensionVersion !== "unknown")
+    has("missing-controls", Array.isArray(full.missingControls)
+      && full.missingControls.length > 0)
+    has("observed-controls", Boolean(full.observed))
+    // Which fields this cause needs for a certain diagnosis.
+    const needed = ["error-code", "stage", "dispatched-state"]
+    if (causeNext.cause === "layout-changed")
+      needed.push("inner-stage")
+    if (["catalogue-empty", "catalogue-ambiguous",
+      "catalogue-incomplete"].includes(causeNext.cause))
+      needed.push("inner-stage")
+    if (causeNext.cause === "response-invalid")
+      needed.push("validation-field")
+    if ((errorCode ?? code) === "BROWSER_INVALID_CONVERSATION")
+      needed.push("identity-field")
+    if (["login-required", "quota"].includes(causeNext.cause))
+      needed.push("auth-state")
+    if (["extension-not-connected", "extension-not-set-up",
+      "bridge-failed", "bridge-token-refused", "bridge-ipc-occupied"]
+      .includes(causeNext.cause)) needed.push("extension-version")
+    const missing = needed.filter((field) => !present.includes(field))
+    full.evidence = {
+      present, missing, complete: missing.length === 0,
+      completeWith: missing.length === 0 ? "none"
+        : causeNext.cause === "login-required" || causeNext.cause === "quota"
+          ? "sign-in-then-connect"
+        : ["extension-not-connected", "extension-not-set-up",
+            "bridge-failed"].includes(causeNext.cause)
+          ? "open-browser-then-connect"
+        : causeNext.cause === "not-connected"
+          ? "reload-tab-then-connect"
+        : causeNext.cause === "unknown" ? "send-bug-bundle"
+        : "run-connect-once"
+    }
   }
   const detail = {}
   for (const [key, value] of Object.entries(full)) {
@@ -1767,6 +1927,10 @@ async function readEvents(paths) {
         delete copy.detail.flowKey
         delete copy.detail.cause
         delete copy.detail.nextAction
+        delete copy.detail.rootCause
+        delete copy.detail.causeChain
+        delete copy.detail.evidence
+        delete copy.detail.dispatchedState
         if (copy.error) delete copy.error.class
         delete copy.outcome
         delete copy.retry.safety
@@ -1791,13 +1955,136 @@ function tally(events, pick) {
   }
   return Object.fromEntries(Object.entries(counts).sort(([a], [b]) => a.localeCompare(b)))
 }
+
+const VERDICT_SITES = ["duckai", "g4f", "askai", "t3-chat", "gemma",
+  "infinall", "arena", "deepseek"]
+const isTerminalFailure = (event) =>
+  ["failed", "blocked", "uncertain", "cancelled"].includes(event.outcome)
+// One site's health verdict from its retained particles: state,
+// last success/failure with exact cause chain, failure streak,
+// worked-before/broke-at regression flags, first-seen vs repeat for
+// the latest failure signature, and the single exact next step.
+export function siteVerdictOf(events, site) {
+  const own = events.filter((event) => event.site === site
+    && event.detail?.selfTest !== true)
+  const successes = own.filter((event) => event.outcome === "succeeded")
+  const failures = own.filter(isTerminalFailure)
+  const lastSuccess = successes.at(-1) ?? null
+  const lastFailure = failures.at(-1) ?? null
+  const lastTerminal = [...own].reverse()
+    .find((event) => event.outcome === "succeeded" || isTerminalFailure(event))
+    ?? null
+  // Failure streak: terminal failures after the last success,
+  // counting dedupe repeats.
+  let streak = 0
+  for (const event of [...own].reverse()) {
+    if (event.outcome === "succeeded") break
+    if (isTerminalFailure(event))
+      streak += Number.isInteger(event.detail?.repeatCount)
+        ? event.detail.repeatCount : 1
+  }
+  const signature = (event) => [event.error?.code ?? "-",
+    event.detail?.cause ?? "-", event.stage ?? "-"].join("|")
+  const sameSignature = lastFailure
+    ? failures.filter((event) => signature(event) === signature(lastFailure))
+    : []
+  const signatureCount = sameSignature.reduce((total, event) => total
+    + (Number.isInteger(event.detail?.repeatCount)
+      ? event.detail.repeatCount : 1), 0)
+  const workedBefore = Boolean(lastSuccess)
+  const brokeAt = workedBefore && lastTerminal
+      && isTerminalFailure(lastTerminal)
+    ? (failures.find((event) => event.timestamp > lastSuccess.timestamp)
+        ?.timestamp ?? null) : null
+  const causesBeforeSuccess = new Set(failures
+    .filter((event) => !lastSuccess
+      || event.timestamp <= lastSuccess.timestamp)
+    .map((event) => event.detail?.cause))
+  const newCauseSinceLastSuccess = Boolean(lastSuccess && lastFailure
+    && lastFailure.timestamp > lastSuccess.timestamp
+    && !causesBeforeSuccess.has(lastFailure.detail?.cause))
+  let state, nextStep
+  if (!own.length) {
+    state = "unknown-no-evidence"; nextStep = "run-connect-once"
+  } else if (lastTerminal?.outcome === "succeeded") {
+    state = "working"; nextStep = "none"
+  } else if (lastFailure) {
+    const cause = lastFailure.detail?.cause ?? "unknown"
+    const code = lastFailure.error?.code ?? null
+    state = code === "EXISTING_BROWSER_SITE_UNSUPPORTED"
+        || cause === "mapping-missing"
+          && code === "EXISTING_BROWSER_SITE_UNSUPPORTED"
+      ? "unsupported-by-design"
+      : ["login-required", "quota", "cookie-rejected",
+          "account-disabled", "account-not-found",
+          "account-model-identity-required"].includes(cause)
+        ? "blocked-login"
+      : cause === "layout-changed" ? "blocked-layout"
+      : ["catalogue-empty", "catalogue-ambiguous",
+          "catalogue-incomplete", "mapping-missing",
+          "model-unavailable"].includes(cause) ? "blocked-catalogue"
+      : ["extension-not-connected", "extension-not-set-up",
+          "bridge-failed", "bridge-token-refused",
+          "bridge-ipc-occupied"].includes(cause) ? "bridge-down"
+      : cause === "human-verification" ? "blocked-human-verification"
+      : ["terms-required", "owner-choice-required"].includes(cause)
+        ? "blocked-terms"
+      : ["network", "rate-limit", "site-refused", "access-denied",
+          "site-error", "timeout", "launch-failed"].includes(cause)
+        ? "blocked-network"
+      : cause === "uncertain-dispatch" ? "blocked-uncertain"
+      : "blocked-other"
+    nextStep = lastFailure.detail?.nextAction ?? "send-bug-monitor-file"
+  } else {
+    state = "unknown-no-evidence"; nextStep = "run-connect-once"
+  }
+  return {
+    site, state, nextStep,
+    events: own.length, successes: successes.length,
+    failures: failures.length,
+    lastSuccessAt: lastSuccess?.timestamp ?? null,
+    lastFailureAt: lastFailure?.timestamp ?? null,
+    lastFailure: lastFailure ? {
+      timestamp: lastFailure.timestamp,
+      operation: lastFailure.operation, stage: lastFailure.stage,
+      outcome: lastFailure.outcome,
+      errorCode: lastFailure.error?.code ?? null,
+      errorClass: lastFailure.error?.class ?? null,
+      cause: lastFailure.detail?.cause ?? null,
+      rootCause: lastFailure.detail?.rootCause
+        ?? lastFailure.detail?.cause ?? null,
+      innerStage: lastFailure.detail?.innerStage ?? null,
+      validationField: lastFailure.detail?.bridgeField ?? null,
+      identityField: lastFailure.detail?.identityField ?? null,
+      authState: lastFailure.detail?.authState ?? null,
+      quotaGate: lastFailure.detail?.quotaGate ?? null,
+      dispatchedState: lastFailure.detail?.dispatchedState
+        ?? (lastFailure.retry?.dispatched === true ? "dispatched"
+          : lastFailure.retry?.dispatched === false
+            ? "not-dispatched" : "unknown"),
+      evidence: lastFailure.detail?.evidence ?? null,
+      nextAction: lastFailure.detail?.nextAction ?? null
+    } : null,
+    failureStreak: streak,
+    workedBefore, brokeAt, newCauseSinceLastSuccess,
+    latestFailureFirstSeenAt: sameSignature[0]?.timestamp ?? null,
+    latestFailureCount: signatureCount,
+    latestFailureIsRepeat: signatureCount > 1
+  }
+}
+export function siteVerdictsOf(events) {
+  return Object.fromEntries(VERDICT_SITES.map((site) =>
+    [site, siteVerdictOf(events, site)]))
+}
 function summaryOf(events, paths, integrity = { droppedLines: 0, oversized: false }) {
   // Summary JSON is a support file: it names the files relative to
   // the profile root, never an absolute home path (username). The
   // local CLI/doctor export surface prints the absolute path.
   const displayPaths = { events: "bug-monitor/maxrouter-bugs.jsonl",
     summary: "bug-monitor/maxrouter-bugs-summary.json" }
-  const failures = events.filter((event) => event.outcome !== "succeeded" && event.outcome !== "started")
+  const selfTests = events.filter((event) => event.detail?.selfTest === true)
+  const realEvents = events.filter((event) => event.detail?.selfTest !== true)
+  const failures = realEvents.filter((event) => event.outcome !== "succeeded" && event.outcome !== "started")
   const seqEvents = events.filter((e) => Number.isInteger(e.detail?.globalSeq))
   const firstSeq = seqEvents.length
     ? Math.min(...seqEvents.map((e) => e.detail.globalSeq)) : null
@@ -1860,41 +2147,41 @@ function summaryOf(events, paths, integrity = { droppedLines: 0, oversized: fals
     version: versionOf(),
     paths: displayPaths,
     totals: {
-      events: events.length,
+      events: realEvents.length,
       failures: failures.length,
-      successes: events.filter((event) => event.outcome === "succeeded").length,
+      successes: realEvents.filter((event) => event.outcome === "succeeded").length,
       evictedBeforeWindow
     },
-    firstAt: events.length
-      ? events.map((e) => e.timestamp).sort()[0] : null,
-    lastAt: events.length
-      ? events.map((e) => e.timestamp).sort().at(-1) : null,
-    bySite: tally(events, (event) => event.site),
-    byOperation: tally(events, (event) => event.operation),
-    byOutcome: tally(events, (event) => event.outcome),
-    byStage: tally(events, (event) => event.stage),
-    byErrorCode: tally(events, (event) => event.error?.code),
-    byErrorClass: tally(events, (event) => event.error?.class),
-    bySection: tally(events, (event) => event.model?.section),
-    byRoute: tally(events, (event) => event.detail?.route),
-    byRouteTemplate: tally(events, (event) => event.detail?.routeTemplate),
-    byPhase: tally(events, (event) => event.detail?.phase),
-    byToolLoopStage: tally(events, (event) => event.detail?.toolLoop?.stage),
-    byDiagnosis: tally(events, (event) => event.detail?.diagnosis),
-    byRetrySafety: tally(events, (event) => event.retry?.safety),
-    byGuardReason: tally(events, (event) => event.detail?.guard?.reason),
-    byGate: tally(events, (event) => event.detail?.gate),
-    byCause: tally(events, (event) => event.detail?.cause),
-    byNextAction: tally(events, (event) => event.detail?.nextAction),
+    firstAt: realEvents.length
+      ? realEvents.map((e) => e.timestamp).sort()[0] : null,
+    lastAt: realEvents.length
+      ? realEvents.map((e) => e.timestamp).sort().at(-1) : null,
+    bySite: tally(realEvents, (event) => event.site),
+    byOperation: tally(realEvents, (event) => event.operation),
+    byOutcome: tally(realEvents, (event) => event.outcome),
+    byStage: tally(realEvents, (event) => event.stage),
+    byErrorCode: tally(realEvents, (event) => event.error?.code),
+    byErrorClass: tally(realEvents, (event) => event.error?.class),
+    bySection: tally(realEvents, (event) => event.model?.section),
+    byRoute: tally(realEvents, (event) => event.detail?.route),
+    byRouteTemplate: tally(realEvents, (event) => event.detail?.routeTemplate),
+    byPhase: tally(realEvents, (event) => event.detail?.phase),
+    byToolLoopStage: tally(realEvents, (event) => event.detail?.toolLoop?.stage),
+    byDiagnosis: tally(realEvents, (event) => event.detail?.diagnosis),
+    byRetrySafety: tally(realEvents, (event) => event.retry?.safety),
+    byGuardReason: tally(realEvents, (event) => event.detail?.guard?.reason),
+    byGate: tally(realEvents, (event) => event.detail?.gate),
+    byCause: tally(realEvents, (event) => event.detail?.cause),
+    byNextAction: tally(realEvents, (event) => event.detail?.nextAction),
     // One canonical timeline: global order range plus a per-site
     // filtered view of the SAME events (never separate per-site
     // monitor files), so one site can be read alone without losing
     // cross-site order.
     seqRange: { first: firstSeq, last: lastSeq },
     bySiteDetail: Object.fromEntries(
-      [...SITES].filter((site) => events.some((event) => event.site === site))
+      [...SITES].filter((site) => realEvents.some((event) => event.site === site))
         .map((site) => {
-          const own = events.filter((event) => event.site === site)
+          const own = realEvents.filter((event) => event.site === site)
           const last = own.at(-1)
           return [site, {
             events: own.length,
@@ -1925,9 +2212,9 @@ function summaryOf(events, paths, integrity = { droppedLines: 0, oversized: fals
     // filtering the global latest-10 made a site vanish from doctor
     // as soon as another site recorded ten newer events.
     latestBySite: Object.fromEntries(
-      [...SITES].filter((site) => events.some((event) => event.site === site))
+      [...SITES].filter((site) => realEvents.some((event) => event.site === site))
         .map((site) => {
-          const event = events.filter((entry) => entry.site === site).at(-1)
+          const event = realEvents.filter((entry) => entry.site === site).at(-1)
           return [site, {
             site, timestamp: event.timestamp, operation: event.operation,
             stage: event.stage, outcome: event.outcome,
@@ -1958,8 +2245,11 @@ function summaryOf(events, paths, integrity = { droppedLines: 0, oversized: fals
             durationMs: event.durationMs ?? null
           }]
         })),
-    latest: events.slice(-10),
+    latest: realEvents.slice(-10),
     latestFailures: failures.slice(-10),
+    verdicts: siteVerdictsOf(events),
+    selfTest: { count: selfTests.length,
+      lastAt: selfTests.at(-1)?.timestamp ?? null },
     privacy: "Allowlisted structure only: no prompt/reply content, credentials, cookies, tokens, profile/conversation IDs, URLs or error messages."
   }
 }
@@ -2226,6 +2516,29 @@ export async function recordBugEvent(input, options = {}) {
   // caller already treats recording as fail-soft, so a contended
   // record is dropped promptly instead of stalling the operation.
   return appendBugEvent(input, { ...options, lockWaitMs: BUG_RECORD_LOCK_WAIT_MS })
+}
+// Synthetic self-test: appends one marked particle and reads the
+// summary back, proving recording works end to end. The particle is
+// excluded from verdicts and failure/success tallies, so it never
+// pollutes real stats. Recording disabled is reported precisely.
+export async function recordBugSelfTest({ root } = {}) {
+  if (!bugMonitorEnabled())
+    return { ok: false, recordingEnabled: false,
+      code: "BUG_MONITOR_DISABLED",
+      nextAction: "run-bug-monitor-self-test" }
+  const appended = await appendBugEvent({
+    site: "unknown", operation: "doctor",
+    stage: "bug-monitor-self-test", outcome: "succeeded",
+    detail: { selfTest: true }
+  }, root ? { root } : {})
+  const summary = await bugMonitorSummary(root ? { root } : {})
+  const ok = Boolean(appended?.event?.detail?.selfTest === true
+    && summary.selfTest?.count >= 1)
+  return { ok, recordingEnabled: true,
+    code: ok ? null : "BUG_MONITOR_SELF_TEST_FAILED",
+    selfTestCount: summary.selfTest?.count ?? 0,
+    lastSelfTestAt: summary.selfTest?.lastAt ?? null,
+    nextAction: ok ? "none" : "send-bug-monitor-file" }
 }
 function outcomeForError(error) {
   const classified = classifyBugError(error)

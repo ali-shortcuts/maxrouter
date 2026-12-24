@@ -1,4 +1,4 @@
-import { access, lstat, stat } from "node:fs/promises"
+import { access, lstat, readFile, stat } from "node:fs/promises"
 import { constants } from "node:fs"
 import { SITES, selectorMap, mappingReport } from "./browser/sites.mjs"
 import { readBrowserConfig, configTrustReport, executablePathIssues } from "./browser/config.mjs"
@@ -9,7 +9,7 @@ import { browserCandidates, executableFile } from "./browser/browser-executable.
 import { buildInfo } from "./core/version.mjs"
 import { MODEL_TEST_TIERS, activeToolOptIn, toolOptInGuidance } from "./browser/model-tests.mjs"
 import { testedFlagsOf } from "./browser/provider.mjs"
-import { bugMonitorSummary, siteBugMonitorSummary } from "./browser/bug-monitor.mjs"
+import { bugMonitorEnabled, bugMonitorPaths, bugMonitorSummary, siteBugMonitorSummary } from "./browser/bug-monitor.mjs"
 import { EXISTING_BROWSER_CHAT_SITES, sendExistingBrowserCommand } from "./browser/existing-browser.mjs"
 import { existingBrowserDoctorGuidance } from "./browser/existing-browser-guidance.mjs"
 
@@ -648,6 +648,56 @@ async function bugMonitorReport() {
       latest: [], latestFailures: [] }
   }
 }
+// Bug-monitor health: folder writable, last-event age,
+// summary-file vs timeline consistency, self-test state. Read-only:
+// doctor never creates the folder or writes a particle; the
+// synthetic self-test is the explicit `bugs self-test` command.
+export async function bugMonitorHealthCheck(summary, now = Date.now(), { root } = {}) {
+  const paths = bugMonitorPaths(root ? { root } : {})
+  const dir = paths.events.slice(0, paths.events.length
+    - "maxrouter-bugs.jsonl".length - 1)
+  let folderState = "unknown"
+  try {
+    const dirStat = await lstat(dir)
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink())
+      folderState = "unsafe"
+    else {
+      await access(dir, constants.W_OK)
+      folderState = "writable"
+    }
+  } catch (error) {
+    folderState = error?.code === "ENOENT" ? "absent"
+      : error?.code === "EACCES" || error?.code === "EPERM"
+        ? "not-writable" : "unknown"
+  }
+  let consistent = null
+  try {
+    const fileSummary = JSON.parse(await readFile(paths.summary, "utf8"))
+    consistent = fileSummary?.totals?.events === summary?.totals?.events
+      && fileSummary?.totals?.failures === summary?.totals?.failures
+      && fileSummary?.totals?.successes === summary?.totals?.successes
+  } catch (error) {
+    consistent = error?.code === "ENOENT"
+      ? (summary?.totals?.events ?? 0) === 0 : false
+  }
+  const lastAt = summary?.lastAt ?? null
+  const lastEventAgeMs = lastAt && !Number.isNaN(Date.parse(lastAt))
+    ? Math.max(0, now - Date.parse(lastAt)) : null
+  const recordingEnabled = bugMonitorEnabled()
+  const healthy = folderState === "writable" && consistent === true
+    && recordingEnabled && !summary?.error
+  return {
+    id: "bug-monitor-health", ok: true,
+    warning: !healthy,
+    detail: `bug-monitor folder=${folderState} recording=${recordingEnabled ? "on" : "off"}`
+      + ` lastEventAgeMs=${lastEventAgeMs ?? "none"}`
+      + ` summaryConsistent=${consistent}`
+      + ` selfTests=${summary?.selfTest?.count ?? 0}`
+      + ` lastSelfTestAt=${summary?.selfTest?.lastAt ?? "never"}`
+      + (healthy ? "; run maxrouter bugs report for per-site verdicts."
+        : "; next step: run maxrouter bugs self-test, then maxrouter bugs report.")
+  }
+}
 export async function runDoctor({
   browserProbe = null, existingBrowserProbe = null,
   platform = process.platform,
@@ -705,6 +755,7 @@ export async function runDoctor({
   try { rootMigration = await ensureProfileRootMigrated() } catch { /* state reported as null */ }
   profileDirMode = await modeOf(profileRoot(), "directory").catch(() => profileDirMode)
   const bugSummary = await bugMonitorReport()
+  checks.push(await bugMonitorHealthCheck(bugSummary))
   const nodeOk = Number(process.versions.node.split(".")[0]) >= 20
   checks.push({ id: "node", ok: nodeOk, ...(nodeOk ? {} : { detail: `Node ${process.versions.node} found; Node >= 20 is required` }) })
   if (rootMigration) {
@@ -954,6 +1005,12 @@ export function formatReport(report) {
   // Plain Persian/English first step for existing-browser sites,
   // directly under the headline: it must not be buried under the
   // per-site readiness blocks below.
+  const verdictLines = Object.values(bug?.verdicts ?? {})
+    .filter((verdict) => verdict && verdict.state !== "unknown-no-evidence")
+    .map((verdict) => `${verdict.state === "working" ? "OK" : "WARN"} verdict ${verdict.site}: ${verdict.state}`
+      + ` next=${verdict.nextStep} streak=${verdict.failureStreak}`
+      + `${verdict.lastFailure ? ` rootCause=${verdict.lastFailure.rootCause ?? verdict.lastFailure.cause} stage=${verdict.lastFailure.stage} innerStage=${verdict.lastFailure.innerStage ?? "-"}` : ""}`
+      + `${verdict.brokeAt ? ` workedBefore=true brokeAt=${verdict.brokeAt}` : ""}`)
   const ebGuidance = existingBrowserDoctorGuidance(
     (report.sites ?? []).filter((site) => site.existingBrowser)
       .map((site) => site.id))
@@ -973,6 +1030,7 @@ export function formatReport(report) {
     ...(ebGuidance ? [ebGuidance] : []),
     ...report.checks.map((check) => `${check.warning ? "WARN" : check.ok ? "OK" : "FAIL"} ${check.id}${check.detail ? `: ${check.detail}` : ""}`),
     ...bugLine,
+    ...verdictLines,
     ...bugSiteLines,
     ...(report.sites ?? []).filter((site) => site.readiness)
       .map((site) => formatReadiness(site.readiness))].join("\n")

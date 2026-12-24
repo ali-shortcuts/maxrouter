@@ -1,4 +1,5 @@
 import { describe, test, expect } from "bun:test"
+import { canCreateSymlink } from "../symlink-probe.mjs"
 import { mkdtemp, rm, stat, symlink, realpath } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -153,11 +154,11 @@ describe("browser profile hygiene", () => {
       for (const id of ["../escape", "", "00000000-0000-0000-0000-000000000000"]) await expect(profilePath("duckai", id, { root })).rejects.toThrow("INVALID_BROWSER_PROFILE")
     } finally { await rm(root, { recursive: true, force: true }) }
   })
-  test.skipIf(process.platform === "win32")("rejects symlink profile directories", async () => {
+  test.skipIf(!canCreateSymlink)("rejects symlink profile directories", async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "browser-symlink-")))
     const outside = await realpath(await mkdtemp(join(tmpdir(), "browser-outside-")))
     try {
-      await symlink(outside, join(root, "duckai"))
+      await symlink(outside, join(root, "duckai"), "junction")
       await expect(profilePath("duckai", uuid, { root })).rejects.toThrow("UNSAFE_BROWSER_PROFILE")
     } finally { await rm(root, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }) }
   })

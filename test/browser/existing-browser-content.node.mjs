@@ -474,6 +474,35 @@ try {
   await page.close();
 }
 
+// M8: hidden login/composer never decide state; visible ones do,
+// with the closed-enum authState sub-cause and no page text.
+{
+  const page = await pageFor("https://duck.ai", `
+  <body>
+    <div style="display:none">
+      <input type="password"><button>Log in</button>
+      <textarea name="hidden-composer"></textarea>
+    </div>
+    <textarea name="user-prompt"></textarea>
+  </body>`);
+  const ready = await op(page, { type: "maxrouter-state" });
+  check("hidden login ignored, visible composer ready",
+    ready.state === "ready" && ready.authState === undefined,
+    JSON.stringify(ready));
+  await page.close();
+  const wall = await pageFor("https://duck.ai", `
+  <body>
+    <div style="display:none"><textarea name="hidden"></textarea></div>
+    <input type="password">
+  </body>`);
+  const login = await op(wall, { type: "maxrouter-state" });
+  check("visible password is login-required/password-form",
+    login.state === "login-required"
+      && login.authState === "password-form",
+    JSON.stringify(login));
+  await wall.close();
+}
+
 assert.equal(failures, 0);
 } finally { await browser.close(); }
 });

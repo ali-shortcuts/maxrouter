@@ -1,6 +1,7 @@
 // Explicit no-dispatch Duck.ai research. No account, prompt fill, send, retry,
 // model switching, session rotation or private/official HTTP replay.
 import { chromium } from "playwright-core"
+import { markReviewFailure } from "./review-exit.mjs"
 import { setTimeout as delay } from "node:timers/promises"
 import { mkdir, writeFile } from "node:fs/promises"
 import { pathToFileURL } from "node:url"
@@ -90,5 +91,6 @@ export async function reviewDuckAIUI() {
   await writeFile("test-results/duckai-ui/report.json", JSON.stringify(report, null, 2) + "\n")
   while (Buffer.byteLength(JSON.stringify(report)) > 3400 && report.controls?.length) report.controls.pop()
   console.log(`::notice title=Duck.ai no-dispatch UI research::${JSON.stringify(report).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A")}`)
+  markReviewFailure(report)
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await reviewDuckAIUI()

@@ -33,8 +33,9 @@ const stageOf = (value) =>
   typeof value === "string" && STAGE.test(value) ? value : null;
 const fieldOf = (value) =>
   typeof value === "string" && FIELD.test(value) ? value : null;
+// Invalid counts render as unknown, never an invented 0.
 const countOf = (value) => Number.isInteger(value) && value >= 0
-  && value <= 1000000 ? value : 0;
+  && value <= 1000000 ? String(value) : "unknown";
 const timeOf = (value) => typeof value === "string"
   && !Number.isNaN(Date.parse(value))
   ? new Date(value).toLocaleString() : null;
@@ -61,9 +62,25 @@ function lastErrorText(error) {
   return parts.join(" - ");
 }
 
+// Per-site content-script versions that differ from the running
+// extension: a stale script left in an already-open tab after an
+// update/reload. Previously probed by the worker and then
+// ignored here, so this skew was invisible in the popup.
+function contentVersionSkew(status) {
+  const extension = versionOf(status?.extensionVersion);
+  const rows = Array.isArray(status?.sites) ? status.sites : [];
+  return rows
+    .map((site) => ({ siteId: site?.siteId,
+      version: versionOf(site?.contentExtensionVersion) }))
+    .filter((entry) => entry.version !== "unknown"
+      && extension !== "unknown" && entry.version !== extension);
+}
+
 function versionSkew(status) {
   const versions = [status?.extensionVersion, status?.bridge?.hostVersion,
-    status?.bridge?.clientVersion].map(versionOf);
+    status?.bridge?.clientVersion,
+    ...contentVersionSkew(status).map((entry) => entry.version)]
+    .map(versionOf);
   const known = versions.filter((value) => value !== "unknown");
   return known.length > 1 && new Set(known).size > 1;
 }
@@ -113,12 +130,25 @@ if (typeof document !== "undefined"
         + "ping)."));
     }
     if (versionSkew(status)) {
+      const staleContent = contentVersionSkew(status)
+        .map((entry) => `${SITE_LABELS[entry.siteId] || "site"} tab `
+          + `content ${entry.version}`).join(", ");
       bridge.append(row("Version skew",
         `Extension ${versionOf(status?.extensionVersion)}, native host `
         + `${versionOf(status?.bridge?.hostVersion)}, client `
-        + `${versionOf(status?.bridge?.clientVersion)} differ - update `
-        + "from the Update section below, then restart the browser "
-        + "once so every copy matches", "warn"));
+        + `${versionOf(status?.bridge?.clientVersion)}`
+        + (staleContent ? `, ${staleContent}` : "")
+        + " differ - update from the Update section below, reload "
+        + "any stale site tab, then restart the browser once so "
+        + "every copy matches", "warn"));
+    } else if (connected
+      && versionOf(status?.bridge?.hostVersion) === "unknown") {
+      // Skew cannot be ruled out while a copy is unknown; say so
+      // instead of implying every copy matches.
+      bridge.append(note(
+        "Native host version is unknown, so version skew cannot "
+        + "be ruled out. Re-run the existing-browser setup, then "
+        + "Refresh."));
     }
 
     const sites = el("sites");
@@ -133,7 +163,13 @@ if (typeof document !== "undefined"
       state.className = "state "
         + (site?.state === "ready" ? "ok"
           : site?.state === "not-open" ? "" : "warn");
-      state.textContent = STATE_LABELS[site?.state] || "Unknown";
+      const contentVersion = versionOf(site?.contentExtensionVersion);
+      const extensionVersion = versionOf(status?.extensionVersion);
+      state.textContent = (STATE_LABELS[site?.state] || "Unknown")
+        + (contentVersion !== "unknown"
+            && extensionVersion !== "unknown"
+            && contentVersion !== extensionVersion
+          ? ` (stale content ${contentVersion} - reload tab)` : "");
       li.append(name, state);
       sites.append(li);
     }
@@ -160,10 +196,11 @@ if (typeof document !== "undefined"
       const totals = summary.totals || {};
       monitor.append(
         row("Recording", status.recordingEnabled === false
-          ? "Off (MAXROUTER_BUG_MONITOR)" : "On"),
-        row("Events", String(countOf(totals.events))),
-        row("Failures", String(countOf(totals.failures))),
-        row("Successes", String(countOf(totals.successes))));
+          ? "Off (MAXROUTER_BUG_MONITOR)"
+          : status.recordingEnabled === true ? "On" : "unknown"),
+        row("Events", countOf(totals.events)),
+        row("Failures", countOf(totals.failures)),
+        row("Successes", countOf(totals.successes)));
       const lastAt = timeOf(summary.lastAt);
       if (lastAt) monitor.append(row("Last event", lastAt));
       const recent = Array.isArray(summary.recent) ? summary.recent : [];
@@ -243,4 +280,5 @@ if (typeof document !== "undefined"
 }
 
 // Fixture seam for unit tests; the popup page ignores it.
-globalThis.MaxRouterPopup = { lastErrorText, versionSkew, versionOf };
+globalThis.MaxRouterPopup = { lastErrorText, versionSkew,
+  contentVersionSkew, versionOf };

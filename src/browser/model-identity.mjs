@@ -34,7 +34,10 @@ export const KNOWN_SITE_IDS = Object.freeze([
 ])
 const KNOWN_SITES = new Set(KNOWN_SITE_IDS)
 const MAX_VALUE_LENGTH = 256
-const MAX_CATALOGUE_ROWS = 2000
+// One reviewed bound for every catalogue row list (rendered, parsed,
+// second read, annotation): past it the evidence is refused or
+// incomplete, never processed row by row without limit.
+export const MAX_CATALOGUE_ROWS = 2000
 // Bidi embedding/override/isolate controls are display-spoofing
 // controls, not label text: a label carrying one can render as a
 // different model name, so it is invalid identity evidence. Plain
@@ -190,6 +193,8 @@ export function isPlaceholderModelLabel(label) {
 // router honestly instead of as a named backend model.
 export function annotateCatalogueRows(rows) {
   if (!Array.isArray(rows)) throw new TypeError("INVALID_CATALOGUE_ROWS: expected an array")
+  if (rows.length > MAX_CATALOGUE_ROWS)
+    throw new TypeError(`INVALID_CATALOGUE_ROWS: catalogue rows exceed the reviewed bound of ${MAX_CATALOGUE_ROWS}`)
   return rows.map((row) => {
     const base = row && typeof row === "object" ? row : { value: row }
     return { ...base, ...classifyModelLabel(base) }
@@ -546,7 +551,7 @@ export function classifyCatalogueRow(row, { lockedMarkers = [] } = {}) {
 const REASON_DETAILS = {
   "invalid-input": "catalogue evidence was malformed; completeness cannot be proven",
   "empty-catalogue": "no usable models were parsed",
-  "catalogue-too-large": "rendered rows exceeded the reviewed catalogue bound",
+  "catalogue-too-large": "catalogue rows exceeded the reviewed catalogue bound",
   "skipped-invalid-rows": "rendered rows with an invalid or over-long value or empty name were skipped",
   "skipped-selectable-rows": "selectable rendered rows are missing from the parsed list",
   "stability-not-proven": "only one catalogue read was supplied; lazy population is unproven",
@@ -558,6 +563,7 @@ const REASON_DETAILS = {
   "disabled-row-listed": "disabled rows leaked into the usable list",
   "upgrade-row-listed": "upgrade rows leaked into the usable list",
   "parsed-row-not-in-raw": "parsed rows have no rendered-row evidence",
+  "parsed-row-identity-mismatch": "parsed rows claim a name, kind or scope the rendered row with that value does not carry",
   "invalid-parsed-rows": "parsed rows are malformed",
   "duplicate-rows": "exact duplicate rendered rows were collapsed without an allowance",
   "duplicate-value-conflict": "one UI value carries conflicting visible names",
@@ -568,7 +574,8 @@ const emptyCounts = () => ({
   raw: 0, parsed: 0, advertised: 0, selectable: 0, distinctSelectable: 0, disabled: 0,
   upgrade: 0, locked: 0, invalid: 0, skipped: 0, exactDuplicates: 0,
   conflictingDuplicates: 0, leakedLocked: 0, leakedDisabled: 0,
-  leakedUpgrade: 0, routers: 0, rawRouters: 0, unstableAdded: 0,
+  leakedUpgrade: 0, routers: 0, rawRouters: 0, identityMismatches: 0,
+  unstableAdded: 0,
   unstableRemoved: 0, setSize: null, expectedSelectable: null,
   missingFromSetSize: null
 })
@@ -620,12 +627,21 @@ export function assessCatalogueCompleteness(input) {
   const options = { lockedMarkers: input.lockedMarkers || [] }
   counts.raw = rawRows.length
   counts.parsed = parsedRows.length
-  if (rawRows.length > MAX_CATALOGUE_ROWS) addReason("catalogue-too-large")
+  // Bound every row list before processing any of it: oversized
+  // evidence is incomplete with the excess named by count, and no
+  // untrusted row past the bound is classified, matched or counted
+  // into further reasons.
+  const excessRows = [rawRows, parsedRows, secondReadRows || []]
+    .reduce((sum, rows) => sum + Math.max(0, rows.length - MAX_CATALOGUE_ROWS), 0)
+  if (excessRows) {
+    addReason("catalogue-too-large", excessRows)
+    return finish()
+  }
 
   const classified = rawRows.map((row) => ({ row, kind: classifyCatalogueRow(row, options) }))
   for (const { kind } of classified) counts[kind === "selectable" ? "selectable" : kind]++
-  counts.rawRouters = rawRows.filter(
-    (row) => classifyModelLabel({ site: input.site, ...row }).kind === "router").length
+  counts.rawRouters = rawRows.filter((row) => row && typeof row === "object" &&
+    classifyModelLabel({ ...row, site: input.site ?? row.site }).kind === "router").length
 
   const signature = (row) => JSON.stringify([row.value, rowName(row)])
   const selectable = classified.filter((entry) => entry.kind === "selectable")
@@ -702,36 +718,122 @@ export function assessCatalogueCompleteness(input) {
     if (repeated) addReason("duplicate-visible-names", repeated)
   }
 
-  // Parsed list: match by exact UI value (names may be truncated for
-  // display). A parsed row without a value may match a unique visible
-  // name; anything else has no rendered evidence.
+  // Parsed list: the UI value locates the rendered row, but value
+  // alone never proves a further identity claim. A parsed row that
+  // claims a visible name, a router/named kind, or a site/provider/
+  // mode/modality scope must match the rendered row (or catalogue
+  // scope) carrying that value; display truncation happens after
+  // assessment, so a truncated or renamed label is a mismatch, not
+  // evidence. A parsed row claiming nothing beyond its value, and a
+  // value-less row matching a unique visible name, keep their
+  // existing evidence strength. Malformed claims are invalid parsed
+  // rows, never silently dropped in favour of a weaker match.
   const rawValuesByKind = { selectable: new Set(), disabled: new Set(),
     upgrade: new Set(), locked: new Set(), invalid: new Set() }
-  for (const { row, kind } of classified)
-    if (row && typeof row.value === "string") rawValuesByKind[kind].add(row.value)
+  const rawIdentityByValue = new Map()
+  for (const { row, kind } of classified) {
+    if (!row || typeof row !== "object" || typeof row.value !== "string") continue
+    rawValuesByKind[kind].add(row.value)
+    if (!rawIdentityByValue.has(row.value)) rawIdentityByValue.set(row.value, [])
+    rawIdentityByValue.get(row.value).push({
+      name: rowName(row),
+      kind: classifyModelLabel({ ...row, site: input.site ?? row.site }).kind,
+      provider: row.provider ?? row.providerValue ?? null
+    })
+  }
   const selectableValues = rawValuesByKind.selectable
   const uniqueNameValue = new Map()
   for (const { row } of selectable) {
     const name = rowName(row)
     uniqueNameValue.set(name, uniqueNameValue.has(name) ? null : row.value)
   }
+  const scopeLabel = (value) => typeof value === "string"
+    ? value.trim().toLowerCase().replace(/[-_]+/g, " ").replace(/\s+/g, " ") : null
   const parsedValues = []
   const routerIndexes = []
-  let invalidParsed = 0, notInRaw = 0
+  let invalidParsed = 0, notInRaw = 0, identityMismatches = 0
   parsedRows.forEach((row, index) => {
-    if (classifyModelLabel({ site: input.site, ...row }).kind === "router") routerIndexes.push(index)
-    if (!row || typeof row !== "object") { invalidParsed++; return }
-    let value = typeof row.value === "string" && row.value ? row.value : null
-    if (value === null && rowName(row) !== null)
-      value = uniqueNameValue.get(rowName(row)) ?? null
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
+      invalidParsed++; return
+    }
+    const nameClaim = row.name ?? row.label
+    const claimedName = nameClaim === undefined || nameClaim === null
+      ? null : rowName(row)
+    if (nameClaim !== undefined && nameClaim !== null &&
+        (typeof nameClaim !== "string" || claimedName === null)) {
+      invalidParsed++; return
+    }
+    const kindClaims = []
+    let malformedClaim = false
+    if (row.kind !== undefined) {
+      if (row.kind === "router" || row.kind === "named") kindClaims.push(row.kind)
+      else malformedClaim = true
+    }
+    for (const flag of ["router", "orchestratorChosen"]) {
+      if (row[flag] === undefined) continue
+      if (typeof row[flag] === "boolean")
+        kindClaims.push(row[flag] ? "router" : "named")
+      else malformedClaim = true
+    }
+    const siteClaim = row.site ?? row.siteId
+    if (siteClaim !== undefined && siteClaim !== null &&
+        typeof siteClaim !== "string") malformedClaim = true
+    if (malformedClaim) { invalidParsed++; return }
+    let value = null
+    if (row.value !== undefined && row.value !== null) {
+      // A present-but-malformed value claim (empty, over-long,
+      // control/bidi-bearing, non-string) is invalid evidence; it
+      // never falls back to a name-only match.
+      if (!rowValueValid(row)) { invalidParsed++; return }
+      value = row.value
+    } else if (claimedName !== null) {
+      value = uniqueNameValue.get(claimedName) ?? null
+    }
     if (value === null) { invalidParsed++; return }
     parsedValues.push(value)
-    if (![...Object.values(rawValuesByKind)].some((values) => values.has(value)))
-      notInRaw++
+    const rawIdentities = rawIdentityByValue.get(value)
+    if (!rawIdentities) { notInRaw++; return }
+    let mismatch = new Set(kindClaims).size > 1
+    if (claimedName !== null &&
+        (CONTROL.test(nameClaim) ||
+          !rawIdentities.some((identity) => identity.name === claimedName)))
+      mismatch = true
+    if (kindClaims.length &&
+        !kindClaims.every((claim) =>
+          rawIdentities.some((identity) => identity.kind === claim)))
+      mismatch = true
+    if (typeof siteClaim === "string" && typeof input.site === "string" &&
+        scopeLabel(siteClaim) !== scopeLabel(input.site)) mismatch = true
+    const providerClaim = row.provider ?? row.providerValue
+    const scopeProvider = input.provider ?? input.providerValue
+    if (providerClaim !== undefined && providerClaim !== null) {
+      const rawProviders = rawIdentities.map((identity) => identity.provider)
+        .filter((provider) => provider !== null && provider !== undefined)
+      if ((scopeProvider !== undefined && scopeProvider !== null &&
+            providerClaim !== scopeProvider) ||
+          (rawProviders.length && !rawProviders.includes(providerClaim)))
+        mismatch = true
+    }
+    for (const field of ["mode", "modality"]) {
+      if (row[field] !== undefined && row[field] !== null &&
+          input[field] !== undefined && input[field] !== null &&
+          scopeLabel(row[field]) !== scopeLabel(input[field])) mismatch = true
+    }
+    if (mismatch) identityMismatches++
+    // Router indexes come from the rendered evidence for this
+    // value (narrowed to the claimed name when one is claimed),
+    // never from an unmatched parsed claim alone.
+    const matched = claimedName === null ? rawIdentities
+      : rawIdentities.filter((identity) => identity.name === claimedName)
+    if (matched.some((identity) => identity.kind === "router"))
+      routerIndexes.push(index)
   })
   counts.routers = routerIndexes.length
+  counts.identityMismatches = identityMismatches
   if (invalidParsed) addReason("invalid-parsed-rows", invalidParsed)
   if (notInRaw) addReason("parsed-row-not-in-raw", notInRaw)
+  if (identityMismatches)
+    addReason("parsed-row-identity-mismatch", identityMismatches)
   const parsedValueSet = new Set(parsedValues)
   const duplicateParsed = parsedValues.length - parsedValueSet.size
   if (duplicateParsed) addReason("duplicate-parsed-rows", duplicateParsed)

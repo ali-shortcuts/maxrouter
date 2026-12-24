@@ -1,4 +1,4 @@
-import { chmod, lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises"
+import { chmod, link, lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
 import { dirname, join } from "node:path"
 import { ensureProfileRootMigrated, bugDirectoryForRoot, activeBugDirectory } from "./profiles.mjs"
@@ -269,15 +269,104 @@ export async function appendDiagnosticsLog(siteId, snapshot, { root, maxEntries 
     && !Number.isNaN(Date.parse(parsed.at))
     && JSON.stringify(sanitizedEntry(siteId, parsed, parsed.at)) === line)
 }
-// Serialize appends per log path in-process: parallel probe turns
-// share one bug-monitor file, and unsynchronized read-modify-write
-// rotation would lose events to the last rename.
+// Serialize appends per log path in-process AND cross-process:
+// parallel probe turns share one bug-monitor file, and the
+// read-modify-write rotation loses events to the last rename when
+// two processes (host + native host + CLI) append at once. The
+// in-process chain alone could not stop that; a bounded file lock
+// in the same private directory now wraps the whole rotation,
+// with the bug monitor's stale-lock discipline (heartbeat-free:
+// the critical section is one bounded file rewrite, and a lock
+// older than the stale window is reclaimed only after inode
+// re-verification via rename-to-quarantine).
 const appendChains = new Map()
 function appendJsonlLog(path, siteId, entry, limit, retainLine) {
   const prior = appendChains.get(path) || Promise.resolve()
-  const next = prior.then(() => appendJsonlLogNow(path, siteId, entry, limit, retainLine))
+  const next = prior.then(async () => {
+    const dir = dirname(path)
+    await privateDir(dirname(dir))
+    await privateDir(dir)
+    return withDiagnosticsLock(dir, () =>
+      appendJsonlLogNow(path, siteId, entry, limit, retainLine))
+  })
   appendChains.set(path, next.catch(() => {}))
   return next
+}
+const DIAGNOSTICS_LOCK_WAIT_MS = 5_000
+const DIAGNOSTICS_LOCK_STALE_MS = 30_000
+async function removeDiagnosticsLockIf(dir, lockPath, accept) {
+  const quarantine = join(dir,
+    `.maxrouter-diagnostics.lock.${randomUUID()}.stale`)
+  try { await rename(lockPath, quarantine) } catch { return false }
+  let verified = false
+  try {
+    const stat = await lstat(quarantine)
+    verified = stat.isFile() && !stat.isSymbolicLink()
+      && await accept(quarantine, stat)
+  } catch { verified = false }
+  if (verified) {
+    try { await unlink(quarantine) } catch { /* already gone */ }
+    return true
+  }
+  try {
+    await link(quarantine, lockPath)
+    await unlink(quarantine)
+  } catch { /* displaced lock left quarantined, never deleted */ }
+  return false
+}
+async function withDiagnosticsLock(dir, operation) {
+  const lockPath = join(dir, ".maxrouter-diagnostics.lock")
+  const token = randomUUID()
+  const deadline = Date.now() + DIAGNOSTICS_LOCK_WAIT_MS
+  let handle = null
+  for (;;) {
+    try {
+      handle = await open(lockPath, "wx", 0o600)
+      try { await handle.writeFile(`${token}\n${Date.now()}\n`) }
+      catch (error) {
+        await handle.close().catch(() => {})
+        handle = null
+        throw error
+      }
+      break
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw unsafe()
+      let observed = null
+      try {
+        observed = await lstat(lockPath)
+        if (observed.isSymbolicLink() || !observed.isFile()
+          || localFileTrustIssues({ file: observed })
+            .some(trustIssueRefuses)) throw unsafe()
+      } catch (lockError) {
+        if (lockError?.message?.startsWith("BROWSER_DIAGNOSTICS_UNSAFE"))
+          throw lockError
+        observed = null
+      }
+      if (observed
+        && Date.now() - observed.mtimeMs > DIAGNOSTICS_LOCK_STALE_MS) {
+        await removeDiagnosticsLockIf(dir, lockPath,
+          async (_path, stat) => stat.dev === observed.dev
+            && stat.ino === observed.ino
+            && Date.now() - stat.mtimeMs > DIAGNOSTICS_LOCK_STALE_MS)
+        continue
+      }
+      if (Date.now() >= deadline)
+        throw new Error("BROWSER_DIAGNOSTICS_LOCK_TIMEOUT: "
+          + "diagnostics lock was held by another process past the "
+          + "bounded wait; the entry was dropped, not written")
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.min(10, deadline - Date.now())))
+    }
+  }
+  try { return await operation() }
+  finally {
+    await handle?.close().catch(() => {})
+    await removeDiagnosticsLockIf(dir, lockPath, async (path) => {
+      try {
+        return (await readFile(path, "utf8")).startsWith(`${token}\n`)
+      } catch { return false }
+    }).catch(() => {})
+  }
 }
 async function appendJsonlLogNow(path, siteId, entry, limit, retainLine) {
   const dir = dirname(path)

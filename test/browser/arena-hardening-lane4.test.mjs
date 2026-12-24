@@ -28,18 +28,26 @@ const SIGNED_IN = Object.fromEntries(ARENA_SECTIONS.map((s) => [
 const obs = (extra = {}) => ({
   mode: "Chat",
   modeCandidates: [
-    { mode: "Chat", label: "Chat", active: true },
-    { mode: "Agent", label: "Agent" }
+    { mode: "Chat", label: "Chat", active: true, disabled: false,
+      locked: false },
+    { mode: "Agent", label: "Agent", active: false, disabled: false,
+      locked: false }
   ],
   modality: "Text",
   composer: { sideBySideActive: false, mentionEntry: null,
     mentionModels: [] },
   section: "text",
   candidates: [
-    { section: "text", label: "Text", active: true },
-    { section: "code", label: "Code" }
+    { section: "text", label: "Text", active: true, disabled: false,
+      locked: false },
+    { section: "code", label: "Code", active: false, disabled: false,
+      locked: false }
   ],
-  turnState: "between-turns", accountState: "signed-in", accountFingerprint: FP,
+  turnState: "between-turns", busy: false, draftPresent: false,
+  challenge: false, rateLimited: false, httpStatus: null,
+  locked: false, loginRequired: false, termsRequired: false,
+  termsGate: false,
+  accountState: "signed-in", accountFingerprint: FP,
   selectedLabel: "model-a", ...extra
 })
 const rejectsWith = async (promise, code) => {
@@ -67,13 +75,13 @@ test("section proof needs exactly one agreeing active control", () => {
   expect(evaluateArenaSection("text", obs()).ok).toBe(true)
   for (const candidates of [
     [],
-    [{ section: "text", label: "Text" }],
-    [{ section: "text", label: "Code", active: true }],
-    [{ section: "text", label: "Text", active: true },
-     { section: "code", label: "Code" },
-     { section: "code", label: "Code" }],
-    [{ section: "code", label: "Code", active: true },
-     { section: "text", label: "Text" }]
+    [{ section: "text", label: "Text", active: false, disabled: false, locked: false }],
+    [{ section: "text", label: "Code", active: true, disabled: false, locked: false }],
+    [{ section: "text", label: "Text", active: true, disabled: false, locked: false },
+     { section: "code", label: "Code", active: false, disabled: false, locked: false },
+     { section: "code", label: "Code", active: false, disabled: false, locked: false }],
+    [{ section: "code", label: "Code", active: true, disabled: false, locked: false },
+     { section: "text", label: "Text", active: false, disabled: false, locked: false }]
   ]) {
     const verdict = evaluateArenaSection("text", obs({ candidates }))
     expect(verdict.ok).toBe(false)
@@ -83,7 +91,8 @@ test("section proof needs exactly one agreeing active control", () => {
 test("403/401/other HTTP errors are coded stops, challenge first", () => {
   expect(classifyArenaStop(obs({ httpStatus: 403 }))?.code)
     .toBe("BROWSER_ACCESS_DENIED")
-  expect(classifyArenaStop(obs({ httpStatus: 401, accountState: "unknown" }))?.code)
+  expect(classifyArenaStop(obs({ httpStatus: 401, accountState: "unknown",
+    accountFingerprint: null }))?.code)
     .toBe("BROWSER_LOGIN_REQUIRED")
   expect(classifyArenaStop(obs({ httpStatus: 500 }))?.code)
     .toBe("BROWSER_SITE_ERROR")
@@ -145,7 +154,9 @@ test("switch landing on a placeholder label stalls, never announces", async () =
 
 const picker = (rows, extra = {}) => ({
   open: true, virtualized: false, complete: true, filter: "Text",
-  totalCount: rows.length, rows, ...extra })
+  searchQuery: null, totalCount: rows.length,
+  rows: rows.map((r) => ({ selected: false, disabled: false,
+    locked: false, ...r })), ...extra })
 
 test("visually duplicate picker labels are ambiguous in every spelling", () => {
   const pairs = [
@@ -185,26 +196,26 @@ test("closed, incomplete, over-total or key-duplicated pickers prove nothing", (
 test("virtualized collection: shrinking total or closed window is drift", async () => {
   const shrinking = { scrollPicker: async () => ({
     open: true, virtualized: true, complete: false, totalCount: 2,
-    rows: [{ label: "model-b", rowKey: "b" }] }) }
+    rows: [{ label: "model-b", rowKey: "b", selected: false, disabled: false, locked: false }] }) }
   await rejectsWith(collectArenaPicker(shrinking, {
     open: true, virtualized: true, complete: false, totalCount: 22,
-    rows: [{ label: "model-a", rowKey: "a", selected: true }] }),
+    rows: [{ label: "model-a", rowKey: "a", selected: true, disabled: false, locked: false }] }),
   "BROWSER_ARENA_IDENTITY_DRIFT")
   const closed = { scrollPicker: async () => ({
     open: false, virtualized: true, complete: true, totalCount: 2,
-    rows: [{ label: "model-b", rowKey: "b" }] }) }
+    rows: [{ label: "model-b", rowKey: "b", selected: false, disabled: false, locked: false }] }) }
   await rejectsWith(collectArenaPicker(closed, {
     open: true, virtualized: true, complete: false, totalCount: 2,
-    rows: [{ label: "model-a", rowKey: "a", selected: true }] }),
+    rows: [{ label: "model-a", rowKey: "a", selected: true, disabled: false, locked: false }] }),
   "BROWSER_ARENA_IDENTITY_UNPROVEN")
   // Duplicate row inside one window is not silently deduplicated.
   const dupWindow = { scrollPicker: async () => ({
     open: true, virtualized: true, complete: true, totalCount: 2,
-    rows: [{ label: "model-b", rowKey: "b" },
-      { label: "model-b", rowKey: "b" }] }) }
+    rows: [{ label: "model-b", rowKey: "b", selected: false, disabled: false, locked: false },
+      { label: "model-b", rowKey: "b", selected: false, disabled: false, locked: false }] }) }
   await rejectsWith(collectArenaPicker(dupWindow, {
     open: true, virtualized: true, complete: false, totalCount: 2,
-    rows: [{ label: "model-a", rowKey: "a", selected: true }] }),
+    rows: [{ label: "model-a", rowKey: "a", selected: true, disabled: false, locked: false }] }),
   "BROWSER_ARENA_SECTION_AMBIGUOUS")
 })
 
@@ -588,8 +599,8 @@ test("fixture sections stay switchable but never dispatch-eligible", async () =>
 test("active locked control and placeholder picker rows fail closed", () => {
   const verdict = evaluateArenaSection("text", obs({
     candidates: [
-      { section: "text", label: "Text", active: true, locked: true },
-      { section: "code", label: "Code" }
+      { section: "text", label: "Text", active: true, disabled: false, locked: true },
+      { section: "code", label: "Code", active: false, disabled: false, locked: false }
     ] }))
   expect(verdict.ok).toBe(false)
   expect(() => resolveArenaPickerIdentity("text", picker([

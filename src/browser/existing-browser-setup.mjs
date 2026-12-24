@@ -5,14 +5,14 @@
 // symlink: a pre-planted link must not redirect the token or the
 // executable wrapper into another file.
 import { randomBytes } from "node:crypto"
-import { lstat, mkdir, open } from "node:fs/promises"
+import { lstat, mkdir, open, readFile, rm } from "node:fs/promises"
 import { constants as fsConstants } from "node:fs"
-import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
   EXISTING_BROWSER_EXTENSION_ID, EXISTING_BROWSER_HOST,
-  existingBrowserPaths, nativeHostManifest, readExistingBrowserToken
+  existingBrowserPaths, maxrouterHome, nativeHostManifest,
+  readExistingBrowserToken
 } from "./existing-browser.mjs"
 import { absoluteEnvPath } from "./local-text.mjs"
 import { existingBrowserSetupGuidance } from "./existing-browser-guidance.mjs"
@@ -21,7 +21,7 @@ const unsafeTarget = async (path) => {
   try {
     const info = await lstat(path)
     return info.isSymbolicLink() || !info.isFile()
-      || (process.platform !== "win32" && info.nlink > 1)
+      || info.nlink > 1
   } catch (error) {
     if (error?.code === "ENOENT") return false
     throw error
@@ -49,8 +49,7 @@ async function writePrivate(path, body, mode) {
   }
   try {
     const stat = await handle.stat()
-    if (!stat.isFile()
-      || (process.platform !== "win32" && stat.nlink > 1))
+    if (!stat.isFile() || stat.nlink > 1)
       throw unsafeSetup("a setup target is a symlink or not a regular file; remove it locally and run setup again. Nothing was written through it")
     if (process.platform !== "win32") await handle.chmod(mode)
     await handle.truncate(0)
@@ -64,6 +63,17 @@ async function writePrivate(path, body, mode) {
 // NativeMessagingHosts directory is only checked, never tightened:
 // it belongs to Chrome/Edge's own config tree.
 async function verifiedDirectory(path, { tighten = false } = {}) {
+  // M17: a symlinked ancestor redirects every write below it; check
+  // each existing component from the filesystem root down (missing
+  // components are created by mkdir and rechecked by the lstat).
+  const parts = resolve(path).split(/[\\/]/).filter(Boolean)
+  let cursor = resolve(path).startsWith("/") ? "/" : ""
+  for (const part of parts) {
+    cursor = cursor === "/" ? `/${part}` : cursor ? join(cursor, part) : part
+    const info = await lstat(cursor).catch(() => null)
+    if (info?.isSymbolicLink() && cursor !== "/" )
+      throw unsafeSetup("a setup directory ancestor is a symlink; remove it locally and run setup again. Nothing was written through it")
+  }
   await mkdir(path, { recursive: true, mode: 0o700 })
   const stat = await lstat(path).catch(() => null)
   if (!stat?.isDirectory() || stat.isSymbolicLink()
@@ -116,8 +126,8 @@ export function parseExistingBrowserSetupArgs(args) {
 
 export async function setupExistingBrowser({
   extensionId = EXISTING_BROWSER_EXTENSION_ID, browser = "chrome",
-  env = process.env, home = env.HOME || env.USERPROFILE || homedir(),
-  platform = process.platform, execPath = process.execPath,
+  env = process.env, platform = process.platform,
+  home = maxrouterHome(env, platform), execPath = process.execPath,
   packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..")
 } = {}) {
   // Validate everything before the first write.
@@ -185,6 +195,16 @@ export async function setupExistingBrowser({
     if (await unsafeTarget(target))
       throw new Error("EXISTING_BROWSER_HOST_PATH_INVALID: a setup target is a symlink or not a regular file; remove it locally and run setup again. Nothing was written through it")
 
+  // M15: snapshot every target before the first write; any failure
+  // rolls back to the exact prior state so a partial setup never
+  // breaks a working bridge.
+  const targets = [paths.tokenFile, wrapper, manifestPath,
+    ...(installedManifest ? [installedManifest] : []),
+    ...(registryFile ? [registryFile] : [])]
+  const backup = new Map()
+  for (const target of targets)
+    backup.set(target, await readFile(target).catch(() => null))
+  try {
   await verifiedDirectory(paths.configDir, { tighten: true })
   // Keep the existing token only in its exact setup-minted, private
   // form (a running native host keeps working across re-setup). A
@@ -198,7 +218,7 @@ export async function setupExistingBrowser({
     await writePrivate(paths.tokenFile, `${token}\n`, 0o600)
   }
   const wrapperBody = platform === "win32"
-    ? `@echo off\r\n"${execPath}" "${hostScript}" %*\r\n`
+    ? `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${execPath}" "${hostScript}" %*\r\n`
     : `#!/bin/sh\nexec ${shellQuote(execPath)} ${shellQuote(hostScript)} "$@"\n`
   await writePrivate(wrapper, wrapperBody, 0o700)
   const manifestBody = `${JSON.stringify(manifest, null, 2)}\n`
@@ -218,10 +238,18 @@ export async function setupExistingBrowser({
   // `maxrouter` on PATH, so the bare command in the old nextStep
   // failed for exactly the owners following the documented route.
   // PowerShell needs the call operator before a quoted path.
+  } catch (error) {
+    for (const [target, body] of backup) {
+      if (body === null) await rm(target, { force: true }).catch(() => {})
+      else await writePrivate(target, body, 0o600).catch(() => {})
+    }
+    throw error
+  }
   const cliPath = join(packageRoot, "bin", "maxrouter.mjs")
+  const psQuote = (v) => `'${v.replaceAll("'", "''")}'`
   const pingCommand = platform === "win32"
-    ? `& "${execPath}" "${cliPath}" existing-browser ping`
-    : `"${execPath}" "${cliPath}" existing-browser ping`
+    ? `& ${psQuote(execPath)} ${psQuote(cliPath)} existing-browser ping`
+    : `${shellQuote(execPath)} ${shellQuote(cliPath)} existing-browser ping`
   return Object.freeze({
     browser, extensionId, manifestPath, installedManifest, registryFile,
     pingCommand,

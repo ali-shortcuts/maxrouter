@@ -219,7 +219,10 @@ test("Terms stop: human choice only, coded everywhere, never auto-accepted", () 
   expect(classifyBugError(new Error("BROWSER_ARENA_TERMS_GATE: x")))
     .toMatchObject({ class: "terms-required", retrySafety: "manual" })
   const obs = validateArenaObservation({ section: "text", candidates: [],
-    turnState: "between-turns", accountState: "signed-in", termsGate: true })
+    turnState: "between-turns", busy: false, draftPresent: false,
+    challenge: false, rateLimited: false, locked: false,
+    loginRequired: false, termsRequired: false,
+    accountState: "signed-in", termsGate: true })
   expect(classifyArenaStop(obs)).toMatchObject({ kind: "terms-gate",
     code: "BROWSER_ARENA_TERMS_GATE", action: "owner-terms-choice" })
   const routed = routeArenaRequest({ explicitSection: "text",
@@ -251,8 +254,12 @@ test("bug route/phase/counts: allowlisted Arena context, secrets dropped", () =>
 
 test("section switcher axes: mode/modality/mentions validated, mismatch is drift", () => {
   const obs = validateArenaObservation({ section: "code",
-    candidates: [{ section: "code", label: "Code", active: true }],
-    turnState: "between-turns", accountState: "signed-in",
+    candidates: [{ section: "code", label: "Code", active: true,
+      disabled: false, locked: false }],
+    turnState: "between-turns", busy: false, draftPresent: false,
+    challenge: false, rateLimited: false, locked: false,
+    loginRequired: false, termsRequired: false, termsGate: false,
+    accountState: "signed-in",
     mode: "Chat", modality: "Text", mentions: [] })
   const verdict = evaluateArenaSection("code", obs)
   expect(verdict.ok).toBe(false)
@@ -465,6 +472,9 @@ test("matrix: menu classification never guesses mixed vocabularies", () => {
 
 test("stop precedence: challenge, then Terms, then rate/login/locked", () => {
   const base = { candidates: [], turnState: "between-turns",
+    busy: false, draftPresent: false, challenge: false,
+    rateLimited: false, locked: false, loginRequired: false,
+    termsRequired: false, termsGate: false,
     accountState: "signed-in" }
   expect(classifyArenaStop({ ...base, challenge: true, termsGate: true,
     rateLimited: true }).kind).toBe("challenge")

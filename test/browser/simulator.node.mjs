@@ -3,6 +3,8 @@
 // Simulator evidence only: this never proves a live site or host.
 import { before, after, test } from "node:test"
 import assert from "node:assert/strict"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { chromium } from "playwright-core"
 import { assertReady, sendChat } from "../../src/browser/ui.mjs"
 import { siteById } from "../../src/browser/sites.mjs"
@@ -11,7 +13,7 @@ import {
   redactAriaSnapshot, buildSimulatorReport
 } from "../simulator/simulator.mjs"
 
-process.env.MAXROUTER_BROWSER_DIR ||= "/tmp/oma-simulator-diagnostics"
+process.env.MAXROUTER_BROWSER_DIR ||= join(tmpdir(), "maxrouter-simulator-diagnostics")
 const site = siteById("duckai")
 const byId = Object.fromEntries(SIMULATOR_SCENARIOS.map((s) => [s.id, s]))
 let browser
@@ -20,9 +22,9 @@ before(async () => {
     headless: true,
     ...(process.env.MAXROUTER_TEST_CHROMIUM
       ? { executablePath: process.env.MAXROUTER_TEST_CHROMIUM } : {}),
-    // Root VMs only: MULTIVERSE_TEST_NO_SANDBOX=1. Production never does this.
+    // Root VMs only: MAXROUTER_TEST_NO_SANDBOX=1. Production never does this.
     args: ["--disable-dev-shm-usage",
-      ...(process.env.MULTIVERSE_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])]
+      ...(process.env.MAXROUTER_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])]
   })
 })
 after(async () => { await browser?.close() })

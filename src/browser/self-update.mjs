@@ -43,8 +43,8 @@
 //   but the new release dropped are removed (backed up first).
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
 import {
-  lstat, mkdir, open, readdir, readFile, realpath, rename, rm,
-  stat, writeFile
+  link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm,
+  stat, utimes, writeFile
 } from "node:fs/promises"
 import { constants as fsConstants } from "node:fs"
 import { dirname, join, resolve } from "node:path"
@@ -223,11 +223,39 @@ async function fetchLatestRelease(fetchImpl, currentVersion) {
 async function downloadAsset(fetchImpl, asset, maxBytes) {
   const bytes = await fetchBounded(fetchImpl, asset.url, maxBytes,
     SELF_UPDATE_LIMITS.downloadTimeoutMs)
+  // A size mismatch is not a digest mismatch: name it exactly so
+  // the popup guidance matches what actually failed.
   if (bytes.length !== asset.size)
-    throw fail("SELF_UPDATE_DIGEST_MISMATCH")
+    throw fail("SELF_UPDATE_SIZE_MISMATCH")
   if (!verifyAssetDigest(bytes, asset.digest))
     throw fail("SELF_UPDATE_DIGEST_MISMATCH")
   return bytes
+}
+
+// The SBOM is not decoration: parse it and bind it to this exact
+// release before anything is applied. A digest-verified but
+// wrong-package/wrong-version SBOM (release asset mix-up) refuses
+// instead of being filed beside the backup unexamined. npm's
+// CycloneDX root component carries the package identity in its
+// purl/bom-ref (its name field is checkout-directory derived).
+export function validateSbom(bytes, toVersion) {
+  let sbom
+  try { sbom = JSON.parse(Buffer.from(bytes).toString("utf8")) }
+  catch { throw fail("SELF_UPDATE_SBOM_INVALID") }
+  const component = sbom?.metadata?.component
+  const purl = typeof component?.purl === "string" ? component.purl : ""
+  const bomRef = typeof component?.["bom-ref"] === "string"
+    ? component["bom-ref"] : ""
+  const identity = /^pkg:npm\/maxrouter@(.+)$/.exec(purl)?.[1]
+    ?? /^maxrouter@(.+)$/.exec(bomRef)?.[1]
+  if (sbom?.bomFormat !== "CycloneDX"
+    || !/^\d+\.\d+$/.test(sbom?.specVersion || "")
+    || displayOf(component?.version) !== toVersion
+    || displayOf(identity) !== toVersion
+    || (sbom.components !== undefined
+      && !Array.isArray(sbom.components)))
+    throw fail("SELF_UPDATE_SBOM_INVALID")
+  return true
 }
 
 // --- Safe tar.gz extraction (in memory; nothing hits disk until
@@ -328,7 +356,12 @@ export function parseTarGz(bytes) {
     if (files.length >= SELF_UPDATE_LIMITS.archiveEntries
       || total > SELF_UPDATE_LIMITS.extractedBytes)
       throw fail("SELF_UPDATE_ARCHIVE_INVALID")
-    files.push(Object.freeze({ path, data: Buffer.from(data) }))
+    // Carry the archive mode so executable package files (bin/*)
+    // stay executable on POSIX instead of being flattened to
+    // 0o644 by the apply step. Only permission bits survive.
+    const mode = tarNumber(header.subarray(100, 108)) & 0o777
+    files.push(Object.freeze(
+      { path, data: Buffer.from(data), mode }))
   }
   if (!files.length) throw fail("SELF_UPDATE_ARCHIVE_INVALID")
   return Object.freeze(files)
@@ -339,10 +372,21 @@ export function parseTarGz(bytes) {
 // single byte of the install is touched.
 function validatePackageFiles(files, toVersion) {
   const byPath = new Map(files.map((file) => [file.path, file.data]))
+  // Every file the manifest/popup actually load, plus the CLI/MCP
+  // bins: a tarball missing content.js or popup.js previously
+  // applied cleanly and the removal step then deleted the old
+  // copies, bricking the extension with a "successful" update.
   const required = [
     "package/package.json", "package/extension/manifest.json",
     "package/extension/background.js",
-    "package/bin/maxrouter-native-host.mjs"
+    "package/extension/content.js",
+    "package/extension/popup.html",
+    "package/extension/popup.js",
+    "package/extension/update.js",
+    "package/extension/update.css",
+    "package/bin/maxrouter-native-host.mjs",
+    "package/bin/maxrouter.mjs",
+    "package/bin/maxrouter-mcp.mjs"
   ]
   if (required.some((path) => !byPath.has(path)))
     throw fail("SELF_UPDATE_PACKAGE_INVALID")
@@ -368,10 +412,17 @@ async function readInstallVersion(installRoot) {
     const manifest = JSON.parse(await readFile(
       join(installRoot, "extension", "manifest.json"), "utf8"))
     const version = displayOf(pkg.version)
-    if (pkg.name !== "maxrouter" || !version
+    const manifestVersion = displayOf(manifest.version)
+    if (pkg.name !== "maxrouter" || !version || !manifestVersion
       || manifest.key !== EXISTING_BROWSER_EXTENSION_KEY)
       throw fail("SELF_UPDATE_INSTALL_INVALID")
-    return version
+    // The install is only as new as its oldest copy: a stale
+    // extension manifest beside a current package.json (partial
+    // manual copy, interrupted earlier update) must report the
+    // older version so check offers the release and apply
+    // repairs every file, instead of "up-to-date" forever.
+    return compareDisplayVersions(manifestVersion, version) < 0
+      ? manifestVersion : version
   } catch (error) {
     if (error?.message === "SELF_UPDATE_INSTALL_INVALID") throw error
     throw fail("SELF_UPDATE_INSTALL_INVALID")
@@ -388,7 +439,8 @@ async function preflightTarget(installRoot, relPath) {
     let info
     try { info = await lstat(current) }
     catch (error) {
-      if (error?.code === "ENOENT") return "absent"
+      if (error?.code === "ENOENT")
+        return { present: false, mode: null }
       throw fail("SELF_UPDATE_INSTALL_INVALID")
     }
     if (info.isSymbolicLink())
@@ -397,32 +449,71 @@ async function preflightTarget(installRoot, relPath) {
       throw fail("SELF_UPDATE_INSTALL_INVALID")
     if (i === segments.length - 1 && !info.isFile())
       throw fail("SELF_UPDATE_INSTALL_INVALID")
+    if (i === segments.length - 1)
+      return { present: true, mode: info.mode & 0o777 }
   }
-  return "present"
+  return { present: false, mode: null }
 }
-async function writeAtomically(target, data) {
+async function writeAtomically(target, data, mode = 0o644) {
   const temp = join(dirname(target),
     `.maxrouter-update-${randomBytes(6).toString("hex")}.tmp`)
   try {
     const handle = await open(temp,
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL
-        | (fsConstants.O_NOFOLLOW || 0), 0o644)
-    try { await handle.writeFile(data) }
-    finally { await handle.close() }
+        | (fsConstants.O_NOFOLLOW || 0), 0o600)
+    try {
+      await handle.writeFile(data)
+      // Set the final mode before the rename so an executable
+      // bin never lands as 0o644 (POSIX native host / CLI would
+      // stop launching) and no window exposes wider bits.
+      await handle.chmod(mode & 0o777)
+    } finally { await handle.close() }
     await rename(temp, target)
   } catch (error) {
     await rm(temp, { force: true }).catch(() => {})
     throw error
   }
 }
+// A recorded removal target must be a plain package-relative
+// path under the same rules the archive parser enforces. The
+// state file is ours, but a corrupted/hand-edited one previously
+// could name node_modules/..., .git/... or any user file inside
+// the install folder and the next update would delete it,
+// contradicting the "files not in the tarball are never
+// touched" contract. Unsafe entries are dropped, never deleted;
+// safe removals still proceed.
+function safeInstalledRel(rel) {
+  if (typeof rel !== "string" || !rel || rel.length > 512
+    || rel.includes("\\") || rel.includes("\0")
+    || /[\u0000-\u001f\u007f]/.test(rel)
+    || rel.startsWith("/") || /^[A-Za-z]:/.test(rel))
+    return false
+  const segments = rel.split("/")
+  if (segments.some((segment) => !segment || segment === "."
+      || segment === "..")
+    || segments.includes("node_modules")
+    || segments.includes(".git"))
+    return false
+  if (CREDENTIAL_NAME.test(`package/${rel}`)) return false
+  // Only paths a release can actually ship (package.json "files")
+  // are removable: a recorded user file elsewhere in the install
+  // folder (notes, backups) is never deleted by an update.
+  const shippedRoots = ["extension", "bin", "src", "dist", "docs",
+    "examples", "integrations", "scripts"]
+  const shippedRootFiles = ["package.json", "README.md",
+    "CHANGELOG.md", "CONTRIBUTING.md", "LICENSE", "SECURITY.md",
+    "opencode.mjs", "opencode2.mjs", "index.mjs"]
+  return segments.length === 1
+    ? shippedRootFiles.includes(rel)
+    : shippedRoots.includes(segments[0])
+}
 async function readInstalledState(stateDir) {
   try {
     const state = JSON.parse(await readFile(
       join(stateDir, "installed-files.json"), "utf8"))
-    if (Array.isArray(state?.files)
-      && state.files.every((file) => typeof file === "string"
-        && !file.includes("..") && !file.startsWith("/")))
-      return state.files
+    if (Array.isArray(state?.files))
+      return [...new Set(state.files.filter(safeInstalledRel))]
+        .slice(0, SELF_UPDATE_LIMITS.archiveEntries)
   } catch {}
   return []
 }
@@ -434,8 +525,13 @@ export async function applyExtractedUpdate({
   validatePackageFiles(files, toVersion)
   const root = await realpath(resolve(installRoot))
     .catch(() => { throw fail("SELF_UPDATE_INSTALL_INVALID") })
+  // Defense in depth for direct callers: the handler's archive
+  // parser already validated these paths, but apply must never
+  // trust a path that could escape the install root.
+  for (const file of files) validateEntryPath(file.path)
   const relFiles = files.map((file) => ({
-    rel: file.path.replace(/^package\//, ""), data: file.data
+    rel: file.path.replace(/^package\//, ""), data: file.data,
+    mode: Number.isInteger(file.mode) ? file.mode & 0o777 : null
   }))
   const newRels = new Set(relFiles.map((file) => file.rel))
   await mkdir(stateDir, { recursive: true, mode: 0o700 })
@@ -462,18 +558,23 @@ export async function applyExtractedUpdate({
       { mode: 0o600 })
   }
   try {
-    for (const { rel, data } of relFiles) {
+    for (const { rel, data, mode } of relFiles) {
       const target = join(root, ...rel.split("/"))
       await mkdir(dirname(target), { recursive: true })
-      if (presence.get(rel) === "present") {
+      const existing = presence.get(rel)
+      if (existing?.present) {
         await backupOne(rel)
         replaced.push(rel)
       } else added.push(rel)
-      await writeAtomically(target, data)
+      // Preserve the replaced file's mode exactly; a new file
+      // is executable only when the archive says so.
+      await writeAtomically(target, data, existing?.present
+        ? existing.mode
+        : mode !== null && (mode & 0o111) ? 0o755 : 0o644)
       if (onFileApplied) await onFileApplied(rel)
     }
     for (const rel of removals) {
-      if (presence.get(rel) !== "present") continue
+      if (!presence.get(rel)?.present) continue
       await backupOne(rel)
       removed.push(rel)
       await rm(join(root, ...rel.split("/")))
@@ -487,7 +588,8 @@ export async function applyExtractedUpdate({
         const target = join(root, ...rel.split("/"))
         await mkdir(dirname(target), { recursive: true })
         await writeAtomically(target,
-          await readFile(join(backupDir, ...rel.split("/"))))
+          await readFile(join(backupDir, ...rel.split("/"))),
+          presence.get(rel)?.mode ?? 0o644)
       }
       for (const rel of added)
         await rm(join(root, ...rel.split("/")), { force: true })
@@ -517,33 +619,89 @@ export async function applyExtractedUpdate({
 }
 
 // One update at a time across native-host processes: an O_EXCL
-// lock file in the state directory; a lock older than 15 minutes
-// is stale (its host died mid-update) and is reclaimed.
-async function withUpdateLock(stateDir, run) {
+// lock file in the state directory holding a random owner token.
+// The apply worst case (release fetch + two downloads, each up
+// to 6 redirect hops at the per-hop timeout) is ~27 minutes, so
+// a fixed 15-minute stale bound alone let a second host reclaim
+// a live apply's lock and run concurrently. The holder therefore
+// heartbeats the lock mtime, and stale means "no heartbeat for
+// the stale bound" (dead or suspended host), never merely "apply
+// is slow". Reclaim is by atomic rename, so two reclaimers
+// cannot both win, and a renamed lock that turns out fresh (the
+// race where the winner just recreated it) is linked back
+// untouched. Release and heartbeat are token-checked: a holder
+// whose lock was reclaimed after a long suspension never deletes
+// or refreshes the new owner's lock, and assertOwned lets the
+// apply abort (and roll back) once it notices the loss.
+export const SELF_UPDATE_LOCK_STALE_MS = 15 * 60_000
+export const SELF_UPDATE_LOCK_HEARTBEAT_MS = 30_000
+export async function withUpdateLock(stateDir, run, {
+  staleMs = SELF_UPDATE_LOCK_STALE_MS,
+  heartbeatMs = SELF_UPDATE_LOCK_HEARTBEAT_MS
+} = {}) {
   await mkdir(stateDir, { recursive: true, mode: 0o700 })
   const lockPath = join(stateDir, "update.lock")
+  const token = `${process.pid}:${randomBytes(16).toString("hex")}`
   let handle = null
-  for (let attempt = 0; attempt < 2 && !handle; attempt++) {
+  for (let attempt = 0; attempt < 4 && !handle; attempt++) {
     try {
       handle = await open(lockPath,
-        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
-        0o600)
+        fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL
+          | (fsConstants.O_NOFOLLOW || 0), 0o600)
     } catch (error) {
       if (error?.code !== "EEXIST") throw fail("SELF_UPDATE_APPLY_FAILED")
       const info = await stat(lockPath).catch(() => null)
-      if (info && Date.now() - info.mtimeMs > 15 * 60_000) {
-        await rm(lockPath, { force: true })
-        continue
+      if (!info || Date.now() - info.mtimeMs <= staleMs)
+        throw fail("SELF_UPDATE_IN_PROGRESS")
+      // Atomic reclaim: exactly one reclaimer renames the stale
+      // lock away; the loser sees ENOENT/EEXIST and retries into
+      // the winner's fresh lock, which refuses it precisely.
+      const trash = `${lockPath}.reclaim-${randomBytes(6).toString("hex")}`
+      try { await rename(lockPath, trash) }
+      catch { continue }
+      const moved = await stat(trash).catch(() => null)
+      if (moved && Date.now() - moved.mtimeMs <= staleMs) {
+        // We renamed a fresh lock (its owner created it between
+        // our stat and rename): put the same inode back and
+        // refuse; never delete another owner's lock.
+        await link(trash, lockPath).catch(() => {})
+        await rm(trash, { force: true }).catch(() => {})
+        throw fail("SELF_UPDATE_IN_PROGRESS")
       }
-      throw fail("SELF_UPDATE_IN_PROGRESS")
+      await rm(trash, { force: true }).catch(() => {})
     }
   }
+  if (!handle) throw fail("SELF_UPDATE_IN_PROGRESS")
+  const owned = async () => {
+    try {
+      return (await readFile(lockPath, "utf8")).trim() === token
+    } catch { return false }
+  }
+  let heartbeat = null
   try {
-    await handle.writeFile(`${process.pid}\n`)
-    return await run()
+    await handle.writeFile(`${token}\n`)
+    await handle.sync().catch(() => {})
+    heartbeat = setInterval(() => {
+      void (async () => {
+        if (await owned()) {
+          const now = new Date()
+          await utimes(lockPath, now, now).catch(() => {})
+        }
+      })()
+    }, heartbeatMs)
+    heartbeat.unref?.()
+    return await run({
+      assertOwned: async () => {
+        if (!await owned()) throw fail("SELF_UPDATE_IN_PROGRESS")
+      }
+    })
   } finally {
+    if (heartbeat) clearInterval(heartbeat)
     await handle.close().catch(() => {})
-    await rm(lockPath, { force: true }).catch(() => {})
+    // Token-checked release: if this lock was reclaimed while we
+    // were suspended, the file now belongs to another apply.
+    if (await owned())
+      await rm(lockPath, { force: true }).catch(() => {})
   }
 }
 
@@ -552,15 +710,23 @@ async function readCheckCache(stateDir, currentVersion) {
   try {
     const cache = JSON.parse(await readFile(
       join(stateDir, "last-check.json"), "utf8"))
+    const latestVersion = displayOf(cache?.latestVersion)
+    const cmp = latestVersion
+      ? compareDisplayVersions(latestVersion, currentVersion) : null
+    // The cached state must agree with the cached versions: a
+    // hand-edited/corrupt cache claiming "up-to-date" beside a
+    // newer latest (or "update-available" beside an older one)
+    // is ignored and refetched, never shown as truth. The
+    // returned latest is normalized to the two-number form.
+    const expectedState = cmp === null ? null
+      : cmp > 0 ? "update-available"
+      : cmp < 0 ? "ahead-of-release" : "up-to-date"
     if (cache?.currentVersion === currentVersion
-      && displayOf(cache.latestVersion)
-      && ["update-available", "up-to-date", "ahead-of-release"]
-        .includes(cache.state)
-      && Number.isFinite(cache.at)
+      && latestVersion && cache.state === expectedState
+      && Number.isInteger(cache.at) && cache.at >= 0
       && Date.now() - cache.at < CHECK_CACHE_TTL_MS
       && cache.at <= Date.now())
-      return { state: cache.state, currentVersion,
-        latestVersion: cache.latestVersion }
+      return { state: cache.state, currentVersion, latestVersion }
   } catch {}
   return null
 }
@@ -601,7 +767,7 @@ export async function handleSelfUpdateRequest(message, {
       await writeCheckCache(stateDir, result)
       return Object.freeze({ requestId, ok: true, ...result })
     }
-    return await withUpdateLock(stateDir, async () => {
+    return await withUpdateLock(stateDir, async ({ assertOwned }) => {
       // Re-read inside the lock: another host may have just updated.
       const fromVersion = await readInstallVersion(installRoot)
       const release = await fetchLatestRelease(fetchImpl, fromVersion)
@@ -611,10 +777,16 @@ export async function handleSelfUpdateRequest(message, {
         SELF_UPDATE_LIMITS.tarballBytes)
       const sbom = await downloadAsset(fetchImpl, release.sbom,
         SELF_UPDATE_LIMITS.sbomBytes)
+      validateSbom(sbom, release.latestVersion)
       const files = parseTarGz(tarball)
+      // If the lock was reclaimed during the long download
+      // (suspended host), abort before touching files; the
+      // per-file check aborts and rolls back mid-apply.
+      await assertOwned()
       const result = await applyExtractedUpdate({
         installRoot, stateDir, files,
-        fromVersion, toVersion: release.latestVersion
+        fromVersion, toVersion: release.latestVersion,
+        onFileApplied: assertOwned
       })
       // Keep the verified SBOM beside the backup record.
       await writeFile(join(stateDir, "sbom.cyclonedx.json"), sbom,

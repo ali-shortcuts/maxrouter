@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test"
+import { canCreateSymlink } from "../symlink-probe.mjs"
 import { mkdtemp, mkdir, writeFile, readFile, chmod, symlink, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -13,6 +14,10 @@ import { AccountRegistryStore } from "../../src/browser/accounts.mjs"
 import { validateToolArguments } from "../../src/browser/agent-guards.mjs"
 import { runDoctor } from "../../src/doctor.mjs"
 
+// POSIX mode-bit semantics only: Windows mode bits do not describe
+// ACLs, so world/group-writable assertions cannot run there. Pure
+// symlink-refusal tests use canCreateSymlink instead and run on
+// Windows whenever link creation is permitted.
 const posix = process.platform !== "win32"
 const PROFILE = "11111111-1111-4111-8111-111111111111"
 const SECRET = "SECRET-COOKIE-VALUE-0123456789"
@@ -36,7 +41,7 @@ async function withEnv(values, fn) {
   }
 }
 
-test.skipIf(!posix)("diagnostics log refuses a symlinked log file and never overwrites its target", async () => {
+test.skipIf(!canCreateSymlink)("diagnostics log refuses a symlinked log file and never overwrites its target", async () => {
   await withTemp(async (root) => {
     const victim = join(root, "victim.txt")
     await writeFile(victim, "do-not-touch\n")
@@ -49,11 +54,11 @@ test.skipIf(!posix)("diagnostics log refuses a symlinked log file and never over
   })
 })
 
-test.skipIf(!posix)("diagnostics log refuses a symlinked diagnostics directory", async () => {
+test.skipIf(!canCreateSymlink)("diagnostics log refuses a symlinked diagnostics directory", async () => {
   await withTemp(async (root) => {
     const outside = join(root, "outside")
     await mkdir(outside)
-    await symlink(outside, join(root, "diagnostics"))
+    await symlink(outside, join(root, "diagnostics"), "junction")
     await expect(appendDiagnosticsLog("duckai",
       { stage: "probe", code: "BROWSER_LAYOUT_CHANGED" }, { root }))
       .rejects.toThrow("BROWSER_DIAGNOSTICS_UNSAFE")

@@ -1,6 +1,7 @@
 // One explicitly authorized, independent second-model guest scenario. Never
 // replay the earlier OK/READY/DONE scenarios or fall back after an uncertain turn.
 import { chromium } from "playwright-core"
+import { markReviewFailure } from "./review-exit.mjs"
 import { mkdirSync, writeFileSync, renameSync } from "node:fs"
 import { pathToFileURL } from "node:url"
 import { setTimeout as delay } from "node:timers/promises"
@@ -95,5 +96,6 @@ export async function reviewGemmaSecondModel() {
     checkpoint(report)
   }
   console.log(`::notice title=Gemma second-model guest evidence (not full acceptance)::${JSON.stringify(report).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A")}`)
+  markReviewFailure(report)
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await reviewGemmaSecondModel()

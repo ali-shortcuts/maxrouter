@@ -154,7 +154,7 @@ export function safeAccountLabel(label, slot = 1) {
   if (typeof label !== "string") return fallback
   const cleaned = label.trim().replace(/\s+/g, " ")
   if (!cleaned || cleaned.length > 40
-    || /[@=;<>\\/"'`\u0000-\u001f\u007f]/.test(cleaned)
+    || /[@=;<>\\/"'`\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\u200e\u200f]/.test(cleaned)
     || cleaned.includes("://")) return fallback
   return cleaned
 }
@@ -162,7 +162,7 @@ function siteLabelOf(account, site) {
   const raw = account?.siteLabel
   if (typeof raw !== "string") return site
   const cleaned = raw.trim().replace(/\s+/g, " ").slice(0, 40)
-  return cleaned && !/[@=;<>\\/"'`\u0000-\u001f\u007f]/.test(cleaned)
+  return cleaned && !/[@=;<>\\/"'`\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\u200e\u200f]/.test(cleaned)
     ? cleaned : site
 }
 // Normalise one account descriptor from either registry shape
@@ -268,7 +268,9 @@ function countTabs(tabs) {
     probe: 0, signIn: 0, warm: 0, unmanaged: 0, total: 0, parallel: 0 }
   for (const tab of tabs ?? []) {
     const kind = typeof tab === "string" ? tab : tab?.kind
-    if (!TAB_KINDS.has(kind)) continue
+    // An unrecognised tab still occupies the window: count it as
+    // unmanaged instead of vanishing it from every budget total.
+    if (!TAB_KINDS.has(kind)) { counts.total++; counts.unmanaged++; continue }
     counts.total++
     if (kind === "account-card") counts.card++
     else if (kind === "sign-in") counts.signIn++
@@ -283,6 +285,8 @@ function countTabs(tabs) {
 // measurement and never shown as one.
 export function memoryGuidance({ tabs = [], openSiteWindows = 0,
   measuredBytes = null } = {}) {
+  if (!Number.isInteger(openSiteWindows) || openSiteWindows < 0)
+    openSiteWindows = 0
   const counts = countTabs(tabs)
   const siteTabs = counts.total - counts.card - counts.unmanaged
   const estimateLowMb = openSiteWindows === 0 ? 0
@@ -325,6 +329,18 @@ export function planSiteTab({ need, tabs = [], budget: budgetInput,
     action: "refuse", code, detail, opensTab: false, counts: Object.freeze(counts)
   })
   if (need === "switch-model" || need === "chat" || need === "discover-models") {
+    // Opening the site tab is still opening a tab: it must fit the
+    // per-site and total caps (unmanaged tabs count), never plan
+    // past them just because no site tab exists yet.
+    if (counts.site === 0 && counts.total >= budget.maxTabsPerSite)
+      return refuse("ONE_BROWSER_TAB_BUDGET",
+        `this site window is capped at ${budget.maxTabsPerSite} tabs (unmanaged tabs count and are never closed or adopted)`)
+    if (counts.site === 0 && totalTabsAcrossSites !== null
+      && (!Number.isInteger(totalTabsAcrossSites)
+        || totalTabsAcrossSites < 0
+        || totalTabsAcrossSites >= budget.maxTotalTabs))
+      return refuse("ONE_BROWSER_TAB_BUDGET",
+        `managed tabs across all site windows are capped at ${budget.maxTotalTabs}`)
     // Catalogue discovery reuses the site tab unless it holds a
     // conversation; that case is the dedicated-catalogue need below.
     return Object.freeze({
@@ -346,6 +362,10 @@ export function planSiteTab({ need, tabs = [], budget: budgetInput,
   if (kind === "catalogue" && counts.catalogue >= 1)
     return Object.freeze({ action: "reuse-catalogue-tab", opensTab: false,
       kind, detail: "exactly one dedicated catalogue tab per site window; duplicates are never opened",
+      counts: Object.freeze(counts) })
+  if (kind === "sign-in" && counts.signIn >= 1)
+    return Object.freeze({ action: "reuse-sign-in-tab", opensTab: false,
+      kind, detail: "exactly one sign-in tab per site window; duplicates are never opened",
       counts: Object.freeze(counts) })
   if (counts.parallel >= budget.maxParallelTabsPerSite
     && kind !== "catalogue" && kind !== "sign-in")
@@ -398,13 +418,20 @@ export function planOpenSiteWindow({ site, openWindows = [],
       opensWindow: true, evict: null })
   const idle = open.filter((window) => window.blockers.length === 0)
     .sort((a, b) => a.lastUsedAt - b.lastUsedAt)
-  if (!idle.length)
+  // Already over the cap (budget lowered, windows opened outside
+  // the plan): evicting one and opening another would stay over
+  // the cap forever. Evict enough idle windows to land at the cap,
+  // or refuse precisely when live windows make that impossible.
+  const evictionsNeeded = open.length - budget.maxOpenSiteWindows + 1
+  if (idle.length < evictionsNeeded)
     return Object.freeze({ action: "refuse", site: target, opensWindow: false,
       evict: null, code: "ONE_BROWSER_WINDOW_BUDGET",
       detail: `all ${budget.maxOpenSiteWindows} open site windows are busy, awaiting a tool, uncertain or in a challenge; nothing was closed and no work was moved` })
+  const evictAll = idle.slice(0, evictionsNeeded).map((w) => w.site)
   return Object.freeze({ action: "evict-idle-then-open", site: target,
-    opensWindow: true, evict: idle[0].site,
-    detail: `closing the idle ${idle[0].site} window first (its profile and sign-in stay on disk) keeps at most ${budget.maxOpenSiteWindows} site windows open` })
+    opensWindow: true, evict: evictAll[0],
+    evictAll: Object.freeze(evictAll),
+    detail: `closing the idle ${evictAll.join(", ")} window(s) first (profiles and sign-ins stay on disk) keeps at most ${budget.maxOpenSiteWindows} site windows open` })
 }
 
 // --- Account switching inside one site slot -----------------------------------
@@ -536,6 +563,14 @@ export function oneBrowserStatus({ accounts = [], openWindows = null,
     const labels = list.map((a) => a.label.toLowerCase())
     if (new Set(labels).size !== labels.length)
       warnings.push(`${site}: duplicate account labels; the slot number in every window title and status line tells them apart — rename one for clarity`)
+    const slots = list.map((a) => a.slot)
+    if (new Set(slots).size !== slots.length)
+      warnings.push(`${site}: duplicate account slots; slot numbers no longer tell these accounts apart`)
+    if (list.filter((a) => a.active).length > 1)
+      warnings.push(`${site}: more than one account is marked active; only the active account window may be open`)
+    const ids = list.map((a) => a.accountId)
+    if (new Set(ids).size !== ids.length)
+      warnings.push(`${site}: duplicate account IDs in the projection`)
   }
   const live = Array.isArray(openWindows)
   const windows = live ? openWindows.map((window) => {
@@ -560,6 +595,19 @@ export function oneBrowserStatus({ accounts = [], openWindows = null,
       warnings.push(`${window.account.site}: ${window.counts.total} tabs in the site window, over the per-site budget of ${budget.maxTabsPerSite}`)
     if (window.counts.card === 0)
       warnings.push(`${window.account.site}: the account card tab is missing, so the window is unlabelled; it is recreated on next open/switch, never mid-turn`)
+  }
+  // An open window whose account is absent from the registry
+  // projection must still appear (with a warning), never vanish
+  // from sites[] while inflating the window/tab totals.
+  if (live) for (const window of windows) {
+    if (!bySite.has(window.account.site)) {
+      bySite.set(window.account.site, [window.account])
+      warnings.push(`${window.account.site}: an open window's account is missing from the account projection`)
+    } else if (!bySite.get(window.account.site)
+      .some((a) => a.accountId === window.account.accountId)) {
+      bySite.get(window.account.site).push(window.account)
+      warnings.push(`${window.account.site}: the open window's account is missing from the account projection`)
+    }
   }
   const queue = Number.isInteger(switchQueueLength)
     ? Math.min(Math.max(switchQueueLength, 0), MAX_SWITCH_QUEUE) : 0

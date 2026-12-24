@@ -37,8 +37,11 @@ if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
     exit 1
   }
 }
-# Runtime dependencies (extracted tarball has no node_modules).
-if (-not (Test-Path (Join-Path $PackageRoot "node_modules"))) {
+$NodeMajor = [int]((node --version) -replace "^v(\d+).*", '$1')
+if ($NodeMajor -lt 20) { Write-Host "Node.js 20 or newer is required (found $(node --version)). Install Node.js LTS, open a NEW PowerShell, run this script again."; exit 1 }
+# Runtime dependencies (extracted tarball has no node_modules; a
+# partial node_modules without the runtime deps also reinstalls).
+if (-not (Test-Path (Join-Path $PackageRoot "node_modules\playwright-core"))) {
   Step "Installing MaxRouter runtime dependencies (one time)..."
   npm.cmd install --prefix $PackageRoot --omit=dev --ignore-scripts --no-audit --no-fund
   if ($LASTEXITCODE -ne 0) { Write-Host "npm install failed. Check your internet and run this script again."; exit 1 }
@@ -52,8 +55,8 @@ Write-Host "2. Turn ON 'Developer mode' (top right)."
 Write-Host "3. Click 'Load unpacked'."
 Write-Host "4. Select this folder (already copied to your clipboard):"
 Write-Host "   $ExtensionFolder"
-Set-Clipboard -Value $ExtensionFolder
-Start-Process explorer.exe $ExtensionFolder
+try { Set-Clipboard -Value $ExtensionFolder } catch { Write-Host "(Clipboard unavailable; copy the folder path above by hand.)" }
+Start-Process explorer.exe -ArgumentList "`"$ExtensionFolder`""
 Write-Host "The card must say 'MaxRouter Existing Browser' with ID ibpmmkagcnggbcpcfpabebjlmcnlfebj. If there is no such card, the extension is not loaded yet: repeat Load unpacked with the folder above."
 Pause-Step "Done loading the extension?"
 
@@ -63,7 +66,7 @@ node (Join-Path $PackageRoot "scripts\setup-existing-browser.mjs") --browser $Br
 if ($LASTEXITCODE -ne 0) { Write-Host "Setup did not finish. Read the message above and run this script again."; exit 1 }
 
 # 3. Registry confirmation (Windows, once).
-$ConfigDir = if ($env:MAXROUTER_CONFIG_DIR) { $env:MAXROUTER_CONFIG_DIR } else { Join-Path $env:USERPROFILE ".config\maxrouter" }
+$ConfigDir = if ($env:MAXROUTER_CONFIG_DIR) { $env:MAXROUTER_CONFIG_DIR } else { Join-Path $env:USERPROFILE ".local\share\maxrouter\config" }
 $RegFile = Join-Path $ConfigDir "maxrouter-existing-browser.reg"
 Step "STEP 3 of 4 - Confirm the registry file"
 if (Test-Path $RegFile) {

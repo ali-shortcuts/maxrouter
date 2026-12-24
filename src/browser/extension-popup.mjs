@@ -39,8 +39,9 @@ const versionOf = (value) =>
 const timestampOf = (value) => typeof value === "string"
   && !Number.isNaN(Date.parse(value))
   ? new Date(value).toISOString() : null
+// Invalid counts stay null (unknown), never an invented 0.
 const countOf = (value) => Number.isInteger(value) && value >= 0
-  && value <= 1_000_000 ? value : 0
+  && value <= 1_000_000 ? value : null
 const tokenOf = (value, allowed) =>
   typeof value === "string" && allowed.has(value) ? value : null
 
@@ -70,16 +71,20 @@ function tallyOf(value, allowedKeys = null) {
 function eventOf(event) {
   if (!plain(event)) return null
   const detail = plain(event.detail) ? event.detail : {}
+  // No invented defaults: a missing/invalid site, operation,
+  // stage or outcome stays null. Defaulting outcome to "failed"
+  // previously manufactured a last error out of an event that
+  // never recorded one.
   return {
     timestamp: timestampOf(event.timestamp),
-    site: tokenOf(event.site, SITES) ?? "unknown",
-    operation: tokenOf(event.operation, OPERATIONS) ?? "runtime",
+    site: tokenOf(event.site, SITES),
+    operation: tokenOf(event.operation, OPERATIONS),
     stage: typeof event.stage === "string" && STAGE.test(event.stage)
-      ? event.stage : "unknown",
-    outcome: tokenOf(event.outcome, OUTCOMES) ?? "failed",
+      ? event.stage : null,
+    outcome: tokenOf(event.outcome, OUTCOMES),
     durationMs: Number.isInteger(event.durationMs)
       && event.durationMs >= 0 && event.durationMs <= 604_800_000
-      ? event.durationMs : 0,
+      ? event.durationMs : null,
     errorCode: typeof event.error?.code === "string"
       && CODE.test(event.error.code) ? event.error.code : null,
     errorClass: typeof event.error?.class === "string"
@@ -109,6 +114,15 @@ function monitorOf(summary, events, recentLimit) {
     .map(eventOf).filter(Boolean)
   const failures = projected.filter((event) =>
     ["failed", "blocked", "uncertain"].includes(event.outcome))
+  // The summary's own latest failures are authoritative for the
+  // last error: the events window handed here is bounded (the
+  // last 300 read for status, 100 for export), so a failure
+  // older than that window must not vanish from the popup while
+  // the totals still count it.
+  const summaryFailures = (Array.isArray(source.latestFailures)
+    ? source.latestFailures : []).map(eventOf).filter((event) =>
+      event && ["failed", "blocked", "uncertain"]
+        .includes(event.outcome))
   return {
     totals: {
       events: countOf(totals.events),
@@ -119,7 +133,11 @@ function monitorOf(summary, events, recentLimit) {
     bySite: tallyOf(source.bySite, SITES),
     byOutcome: tallyOf(source.byOutcome, OUTCOMES),
     byErrorCode: tallyOf(source.byErrorCode),
-    lastError: failures.at(-1) ?? null,
+    // Newest of the two snapshots wins (they are read separately).
+    lastError: [summaryFailures.at(-1), failures.at(-1)]
+      .filter(Boolean)
+      .sort((x, y) => String(x.timestamp || "")
+        .localeCompare(String(y.timestamp || ""))).at(-1) ?? null,
     recent: projected.slice(-recentLimit)
   }
 }
@@ -140,7 +158,8 @@ export function projectPopupStatus({
     hostVersion: versionOf(hostVersion),
     clientVersion: versionOf(clientVersion),
     clientSeenAt: timestampOf(clientSeenAt),
-    recordingEnabled: recordingEnabled === true,
+    recordingEnabled: typeof recordingEnabled === "boolean"
+      ? recordingEnabled : null,
     monitor: monitorOf(summary, events, POPUP_RECENT_EVENTS)
   }
 }

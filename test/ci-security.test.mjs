@@ -60,8 +60,14 @@ test("CI browser matrix shards are distinct and complete", () => {
   // (ui.node.mjs runs in its own ui shards, exactly once there).
   const files = readdirSync(new URL("./browser/", import.meta.url))
     .filter((name) => name.endsWith(".node.mjs")).sort()
-  for (const file of files)
-    expect(ci.split(`test/browser/${file}`).length - 1).toBe(1)
+  for (const file of files) {
+    const count = ci.split(`test/browser/${file}`).length - 1
+    // Once in the Ubuntu shards; the Windows smoke leg deliberately
+    // re-lists its two-file synthetic subset.
+    const windowsSubset = ["simulator.node.mjs",
+      "existing-browser-content.node.mjs"].includes(file)
+    expect(count).toBe(windowsSubset ? 2 : 1)
+  }
 })
 
 test("release workflow gates on exact-commit CI green", () => {
@@ -77,7 +83,9 @@ test("release workflow gates on exact-commit CI green", () => {
   for (const required of ["unit (ubuntu-latest, node 20)",
     "unit (windows-latest, node 22)",
     "dependency audit (runtime, high+ fails)",
-    "installed tarball smoke",
+    "installed tarball smoke (ubuntu-latest)",
+    "installed tarball smoke (windows-latest)",
+    "real Chromium windows smoke, synthetic UI only",
     "real Chromium ui-", "real Chromium files-"])
     expect(gateScript).toContain(required)
   // Skipped duplicates (e.g. from a tag-triggered run) never supersede

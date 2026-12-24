@@ -1,6 +1,7 @@
 // Two guest turns through the real BrowserRuntime, using reviewed candidate UI
 // selectors. No account, import, provider switch, fallback or retry-on-error.
 import { chromium } from "playwright-core"
+import { markReviewFailure } from "./review-exit.mjs"
 import { mkdir, writeFile } from "node:fs/promises"
 import { pathToFileURL } from "node:url"
 import { siteById } from "../src/browser/sites.mjs"
@@ -96,5 +97,6 @@ export async function reviewGemmaBridge() {
   await writeFile("test-results/gemma-bridge/report.json", JSON.stringify(report, null, 2) + "\n")
   while (Buffer.byteLength(JSON.stringify(report)) > 3400 && report.diagnosticControls?.length) report.diagnosticControls.pop()
   console.log(`::notice title=Gemma runtime research (not full acceptance)::${JSON.stringify(report).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A")}`)
+  markReviewFailure(report)
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await reviewGemmaBridge()

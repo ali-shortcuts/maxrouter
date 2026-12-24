@@ -16,7 +16,7 @@ const safeSiteId = (value) =>
   typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(value)
     ? value : null
 const safeText = (value) =>
-  typeof value === "string" && value.length > 0 && value.length <= 600
+  typeof value === "string" && value.length > 0 && value.length <= 2000
     && !/[\u0000-\u001f\u007f]/.test(value) ? value : null
 
 /**
@@ -119,7 +119,7 @@ export function existingBrowserNotSetUpGuidance({
   const folder = safeText(extensionFolder) ?? "extension"
   const helper = safeText(helperScript)
   const command = helper
-    ? `powershell -ExecutionPolicy Bypass -File "${helper}" -Browser chrome`
+    ? `powershell -ExecutionPolicy Bypass -File '${helper.replaceAll("'", "''")}' -Browser chrome`
     : "scripts/setup-windows.ps1 -Browser chrome"
   return [
     "One-time setup is not done; no second window was opened. Next step only:",

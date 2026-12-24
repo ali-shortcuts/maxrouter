@@ -2,6 +2,7 @@
 // turns. One first turn per site; follow-up only on a confirmed runtime reply.
 // No model switches, accounts, imported sessions, retries or HTTP replay.
 import { chromium } from "playwright-core"
+import { markReviewFailure } from "./review-exit.mjs"
 import { mkdir, writeFile } from "node:fs/promises"
 import { pathToFileURL } from "node:url"
 import { setTimeout as delay } from "node:timers/promises"
@@ -182,5 +183,6 @@ export async function reviewLiveFlow() {
   } finally { await browser.close() }
   await mkdir("test-results/live-flow", { recursive: true })
   await writeFile("test-results/live-flow/report.json", JSON.stringify(report, null, 2) + "\n")
+  markReviewFailure(report)
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await reviewLiveFlow()

@@ -81,7 +81,24 @@ function recordBridgeFailure(fields) {
 function sendNative(value) {
   try { process.stdout.write(encodeNativeMessage(value)) } catch {}
 }
+// Bounded popup concurrency: each request reads the monitor
+// files, so an extension-side flood must not queue unbounded
+// file reads in this host. Excess requests fail precisely.
+let popupInFlight = 0
+const MAX_POPUP_IN_FLIGHT = 4
 async function handlePopupRequest(message) {
+  if (popupInFlight >= MAX_POPUP_IN_FLIGHT) {
+    const requestId = typeof message?.requestId === "string"
+      ? message.requestId : "invalid"
+    sendNative({ type: "popup-result", requestId, ok: false,
+      error: "EXISTING_BROWSER_POPUP_BUSY" })
+    return
+  }
+  popupInFlight++
+  try { await handlePopupRequestBounded(message) }
+  finally { popupInFlight-- }
+}
+async function handlePopupRequestBounded(message) {
   let request
   try { request = validatePopupRequest(message) }
   catch {
@@ -140,6 +157,9 @@ function exitWhenUpdateSettles(code) {
     .then(() => process.exit(code))
 }
 process.stdin.on("end", () => {
+  // Stop accepting new IPC commands while a self-update apply
+  // settles; existing connections keep their own bounds.
+  try { server?.close() } catch {}
   if (ownedIpcPath) {
     try { rmSync(ownedIpcPath, { force: true }) } catch {}
   }
@@ -156,19 +176,40 @@ if (process.platform !== "win32") {
   // inside a verified owner-only directory (listenExistingBrowserIpc).
   process.umask(0o077)
 }
+let server = null
 const MAX_CONNECTIONS = 16
 let connections = 0
-const server = createServer((socket) => {
+server = createServer((socket) => {
   if (connections >= MAX_CONNECTIONS) { socket.destroy(); return }
   connections++
   socket.on("close", () => { connections-- })
   let text = ""
   let nonce = null
   let handled = false
-  // A connection that never completes the handshake/command lines is
-  // dropped; the bound clears once a command is accepted, because a
-  // chat turn legitimately runs far longer than the handshake.
-  socket.setTimeout(15_000, () => socket.destroy())
+  let pendingRequestId = null
+  // Absolute handshake deadline, not an idle timeout: a
+  // slow-loris client dribbling one byte every few seconds
+  // previously held one of the bounded connection slots
+  // forever. The bound clears once a command is accepted,
+  // because a chat turn legitimately runs far longer.
+  const handshakeTimer = setTimeout(() => socket.destroy(), 15_000)
+  handshakeTimer.unref?.()
+  socket.on("close", () => {
+    clearTimeout(handshakeTimer)
+    // Client went away mid-command: drop its pending waiter now
+    // instead of holding the requestId until the command
+    // timeout (up to ~10 minutes). The extension op itself is
+    // unaffected; its late reply finds no waiter and is ignored,
+    // exactly as after a timeout.
+    if (pendingRequestId !== null) {
+      const waiter = pending.get(pendingRequestId)
+      if (waiter) {
+        pending.delete(pendingRequestId)
+        waiter.reject(new Error("EXISTING_BROWSER_CLIENT_GONE"))
+      }
+      pendingRequestId = null
+    }
+  })
   socket.setEncoding("utf8")
   const refuse = (code) => {
     handled = true
@@ -178,7 +219,7 @@ const server = createServer((socket) => {
     if (handled) return
     text += chunk
     // Bounded to fit one maximal prompt/reply line, never unbounded.
-    if (text.length > EXISTING_BROWSER_LIMITS.ipcChars) return socket.destroy()
+    if (text.length > EXISTING_BROWSER_LIMITS.ipcChars) return refuse("EXISTING_BROWSER_MESSAGE_TOO_LARGE")
     let newline
     while (!handled && (newline = text.indexOf("\n")) !== -1) {
       const line = text.slice(0, newline)
@@ -197,7 +238,7 @@ const server = createServer((socket) => {
         continue
       }
       handled = true
-      socket.setTimeout(0)
+      clearTimeout(handshakeTimer)
       const startedAt = Date.now()
       let commandType = "ping"
       let commandSiteId = null
@@ -236,11 +277,20 @@ const server = createServer((socket) => {
         const response = await new Promise((resolve, reject) => {
           // The command's own bounded timeoutMs plus the bridge
           // margin (capped); tab commands keep the 15s bound.
-          const timer = setTimeout(() => { pending.delete(command.requestId); reject(new Error("EXISTING_BROWSER_TIMEOUT")) }, existingBrowserIpcTimeoutMs(command))
+          const timer = setTimeout(() => {
+            pending.delete(command.requestId)
+            pendingRequestId = null
+            reject(new Error("EXISTING_BROWSER_TIMEOUT"))
+          }, existingBrowserIpcTimeoutMs(command))
+          pendingRequestId = command.requestId
           pending.set(command.requestId, {
-            type: command.type,
-            resolve: (value) => { clearTimeout(timer); resolve(value) },
-            reject: (error) => { clearTimeout(timer); reject(error) }
+            type: command.type, socket,
+            resolve: (value) => {
+              clearTimeout(timer); pendingRequestId = null; resolve(value)
+            },
+            reject: (error) => {
+              clearTimeout(timer); pendingRequestId = null; reject(error)
+            }
           })
           try { process.stdout.write(encodeNativeMessage(command)) }
           catch (error) {
@@ -287,7 +337,24 @@ server.on("error", () => exitWhenUpdateSettles(1))
 process.stdin.on("data", (chunk) => {
   let messages
   try { messages = decoder.push(chunk) }
-  catch { exitWhenUpdateSettles(1); return }
+  catch (error) {
+    // A frame past the bound (or malformed) desyncs the native
+    // stream, so this host must exit — but pending IPC clients get
+    // the precise code first, never a bare closed-socket
+    // RESPONSE_INVALID for a legal-but-oversized answer.
+    const code = /^[A-Z][A-Z0-9_]{2,63}$/
+      .test(String(error?.message || "").split(":", 1)[0])
+      ? String(error.message).split(":", 1)[0]
+      : "EXISTING_BROWSER_RESPONSE_INVALID"
+    for (const [requestId, waiter] of pending) {
+      try {
+        waiter.socket?.end(`${JSON.stringify(
+          { requestId, ok: false, error: code })}\n`)
+      } catch {}
+    }
+    pending.clear()
+    exitWhenUpdateSettles(1); return
+  }
   for (const message of messages) {
     if (message?.type === "popup-status"
       || message?.type === "popup-export") {
@@ -296,6 +363,16 @@ process.stdin.on("data", (chunk) => {
     }
     if (message?.type === "self-update-check"
       || message?.type === "self-update-apply") {
+      // One self-update at a time in this host: the worker
+      // already serializes, so a second concurrent request is
+      // a flood/bug and fails precisely instead of queueing
+      // unbounded downloads behind the on-disk lock.
+      if (inFlightSelfUpdates.size > 0) {
+        sendNative({ requestId: typeof message.requestId === "string"
+            ? message.requestId : "invalid",
+          ok: false, error: "SELF_UPDATE_IN_PROGRESS" })
+        continue
+      }
       const run = handleSelfUpdateRequest(message, {
         installRoot, stateDir: updateStateDir
       }).then((reply) => {

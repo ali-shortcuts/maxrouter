@@ -98,7 +98,7 @@ export const DEFAULT_QUEUE_MAXIMUM = 32
 export const DEFAULT_WINDOW_IDLE_MS = 10 * 60_000
 const MAX_LABEL_LENGTH = 80
 const CONVERSATION_KEY = /^[A-Za-z0-9._:-]{1,256}$/
-const CONTROL = /[\u0000-\u001f\u007f]/
+const CONTROL = /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\u200e\u200f]/
 
 const fail = (code, detail) => new Error(`${code}: ${detail}`)
 const digest16 = (text) =>
@@ -384,7 +384,11 @@ export class WindowManager {
     const owner = this.#jarOwner.get(request.siteId)
     if (owner !== undefined && owner !== request.accountSlot)
       return Promise.reject(this.#jarConflict(request, owner))
-    if (this.#queue.length >= this.#queueMaximum && this.#wouldWait(request))
+    // The bound counts every queued waiter, including ones that
+    // look immediately admissible: admission is serialized, so a
+    // burst of "would not wait" requests all queue behind the
+    // first lease and previously bypassed the cap entirely.
+    if (this.#queue.length >= this.#queueMaximum)
       return Promise.reject(fail("BROWSER_WINDOW_TAB_CAP",
         `the tab queue is full (${this.#queueMaximum}); nothing was opened`))
     return new Promise((resolve, reject) => {
@@ -410,17 +414,6 @@ export class WindowManager {
     })
   }
 
-  #wouldWait(request) {
-    if (request.kind === "site") {
-      const record = this.#tabs.get(siteTabKey(request.siteId, request.accountSlot))
-      if (record && !record.dead) return !!record.leasedBy
-    }
-    if (request.kind === "catalogue") {
-      const record = this.#tabs.get(CATALOGUE_KEY)
-      if (record && !record.dead) return !!record.leasedBy
-    }
-    return this.#liveTabCount() >= this.#maxTabs
-  }
 
   #jarConflict(request, owner) {
     return fail("BROWSER_WINDOW_ACCOUNT_JAR_CONFLICT",
@@ -450,6 +443,10 @@ export class WindowManager {
   // tab creation and checkpoint-gated eviction cannot race the cap.
   async #admitQueued() {
     const blockedOn = new Set()
+    // One launch failure per admission pass: later new-tab waiters
+    // get the same precise error without hammering the launcher,
+    // while reuse waiters (no launch needed) still admit.
+    let launchError = null
     for (const waiter of [...this.#queue]) {
       if (waiter.settled) continue
       if (this.#disposed) {
@@ -470,23 +467,26 @@ export class WindowManager {
         this.#settle(waiter, this.#jarConflict(request, owner))
         continue
       }
-      const outcome = await this.#tryAdmit(request, blockedOn)
+      const outcome = await this.#tryAdmit(request, blockedOn,
+        launchError)
       if (outcome.lease) {
         this.#removeWaiter(waiter)
         this.#settle(waiter, null, outcome.lease)
       } else if (outcome.error) {
-        // A launch failure rejects the whole current queue rather
-        // than hammering the launcher once per waiter.
-        const queued = this.#queue.splice(0)
-        for (const w of queued) this.#settle(w, outcome.error)
-        return
+        // Only this waiter (and, via launchError, later waiters
+        // needing the same failed launch) is rejected. Unrelated
+        // reuse waiters behind it must not fail for a launch they
+        // never needed.
+        if (outcome.launchFailed) launchError = outcome.error
+        this.#removeWaiter(waiter)
+        this.#settle(waiter, outcome.error)
       } else {
         blockedOn.add(outcome.blockedOn)
       }
     }
   }
 
-  async #tryAdmit(request, blockedOn) {
+  async #tryAdmit(request, blockedOn, launchError = null) {
     // Reuse paths need no new slot.
     if (request.kind === "site" || request.kind === "catalogue") {
       const key = request.kind === "catalogue"
@@ -501,6 +501,7 @@ export class WindowManager {
       if (record) this.#tabs.delete(key) // user closed the tab
     }
     // New-tab path: hard cap, FIFO for the slot.
+    if (launchError) return { error: launchError, launchFailed: true }
     if (blockedOn.has("slot")) return { blockedOn: "slot" }
     if (this.#liveTabCount() >= this.#maxTabs) {
       const freed = await this.#evictOldestIdle()
@@ -508,7 +509,7 @@ export class WindowManager {
     }
     let win
     try { win = await this.#ensureWindow() }
-    catch (error) { return { error } }
+    catch (error) { return { error, launchFailed: true } }
     if (this.#disposed)
       return { error: fail("BROWSER_WINDOW_CLOSED",
         "the window manager was disposed; nothing was opened") }
@@ -516,7 +517,8 @@ export class WindowManager {
     try { tab = await win.newTab() }
     catch {
       return { error: fail("BROWSER_WINDOW_LAUNCH_FAILED",
-        "a tab could not be opened in the browser window; nothing was sent") }
+        "a tab could not be opened in the browser window; nothing was sent"),
+        launchFailed: true }
     }
     if (this.#disposed) {
       await tab.close?.().catch(() => {})
@@ -550,12 +552,16 @@ export class WindowManager {
     // Catalogue reuse relabels the shared tab for the new site/account.
     record.siteId = request.siteId
     record.accountSlot = request.accountSlot
-    if (request.modelLabel !== null) record.modelLabel = request.modelLabel
-    if (request.conversationKey !== null) {
-      record.conversationKey = request.conversationKey
-      record.holdsConversation = true
-    }
-    if (request.checkpoint) record.checkpoint = request.checkpoint
+    // Record state is per-lease, never inherited: a stale model
+    // label, conversation identity or checkpoint hook from the
+    // previous lease/account must not leak into this one (a stale
+    // checkpoint hook would gate suspend/close on the wrong
+    // account's checkpoint, a stale conversationKey would
+    // checkpoint-gate a tab holding no conversation).
+    record.modelLabel = request.modelLabel
+    record.conversationKey = request.conversationKey
+    record.holdsConversation = request.conversationKey !== null
+    record.checkpoint = request.checkpoint ?? null
     record.label = tabLabel(record)
     record.lastUsedAt = this.#clock()
     record.seq = ++this.#seq
@@ -792,6 +798,7 @@ export function playwrightWindowHost({ launchPersistentContext, profileDir, laun
       let initialPage = context.pages()[0] ?? null
       if (initialPage) managed.add(initialPage)
       let unmanagedListener = null
+      const bufferedUnmanaged = []
       const wrap = (page) => ({
         page,
         bringToFront: () => page.bringToFront(),
@@ -805,8 +812,28 @@ export function playwrightWindowHost({ launchPersistentContext, profileDir, laun
       })
       context.on("page", (page) => {
         if (managed.has(page)) return
-        if (expectingManaged > 0) { expectingManaged--; managed.add(page); return }
-        unmanagedListener?.(wrap(page))
+        // Arrival order cannot tell a site popup from our own
+        // newPage(): a popup landing during newTab() previously
+        // consumed the expectingManaged slot and the real managed
+        // tab was then reported unmanaged (counted, never leased).
+        // A popup has an opener page; a manager-created tab does
+        // not. Classify on that, not on timing.
+        if (expectingManaged === 0) {
+          const wrapped = wrap(page)
+          if (unmanagedListener) unmanagedListener(wrapped)
+          else bufferedUnmanaged.push(wrapped)
+          return
+        }
+        void (async () => {
+          let opener = null
+          try { opener = await page.opener?.() } catch { opener = null }
+          if (!opener && expectingManaged > 0) {
+            expectingManaged--; managed.add(page); return
+          }
+          const wrapped = wrap(page)
+          if (unmanagedListener) unmanagedListener(wrapped)
+          else bufferedUnmanaged.push(wrapped)
+        })()
       })
       const anyLivePage = () =>
         context.pages().find((page) => !page.isClosed()) ?? null
@@ -834,7 +861,12 @@ export function playwrightWindowHost({ launchPersistentContext, profileDir, laun
           catch (error) { expectingManaged--; throw error }
         },
         onClose: (cb) => context.on("close", cb),
-        onUnmanagedTab: (cb) => { unmanagedListener = cb },
+        onUnmanagedTab: (cb) => {
+          unmanagedListener = cb
+          // Popups that arrived before registration are reported,
+          // not silently dropped from the cap accounting.
+          for (const tab of bufferedUnmanaged.splice(0)) cb(tab)
+        },
         setState,
         focus: () => setState("normal"),
         close: () => context.close()

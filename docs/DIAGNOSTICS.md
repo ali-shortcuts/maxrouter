@@ -370,3 +370,27 @@ symlink/unsafe files are refused, never followed.
   no field; a gate is a human stop, never bypassed or automated.
 
 Rotation note: the summary names `totals.evictedBeforeWindow` (also under `integrity`) — how many oldest particles were evicted before the retained window, derived from the first retained global sequence. Existing-browser CLI ping/open/state and inline cookie validation record their own particles in the same timeline.
+
+## Per-site verdicts, cause chains and evidence completeness
+
+Owner rule (2026-12-24): when a site does not work, the monitor
+itself says exactly why, where, and what to do. Every failure
+particle carries `detail.rootCause`, `detail.causeChain` (closed
+enums: stage, `innerStage`, `validationField`, `identityField`,
+`authState`, `quotaGate`, gate, `dispatchedState`), and
+`detail.evidence` (`present`/`missing` evidence fields, `complete`,
+and `completeWith`: the one action that completes evidence).
+The summary derives `verdicts` for all eight sites — `working`,
+`blocked-login`, `blocked-layout`, `blocked-catalogue`,
+`bridge-down`, `unsupported-by-design`,
+`blocked-human-verification`, `blocked-terms`, `blocked-network`,
+`blocked-uncertain`, `blocked-other`, `unknown-no-evidence` — each
+with last success/failure, failure streak, `workedBefore`/`brokeAt`,
+`newCauseSinceLastSuccess`, first-seen vs repeat count, and the
+single exact next step. `maxrouter bugs report` prints the compact
+copy-paste block; `maxrouter bugs self-test` appends one marked
+synthetic particle (excluded from verdicts/stats) and reads it back;
+doctor's `bug-monitor-health` check reports folder writability,
+last-event age, summary/timeline consistency and self-test state.
+Unknown cause remains only for an error code this build has never
+seen; its evidence block says `completeWith: send-bug-bundle`.

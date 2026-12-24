@@ -147,12 +147,17 @@ export async function runInspection(siteId) {
     terminal.close()
     // Profile removal must run even if dispose throws: the temporary
     // profile may hold a session the user was told not to create.
-    try { await runtime?.dispose() } catch {}
-    if (site) await removeProfile(siteId, profile).catch(() => {})
+    // Cleanup failure is a failure: it must not exit 0.
+    try { await runtime?.dispose() }
+    catch { console.error("BROWSER_RUNTIME_CLEANUP_PENDING"); process.exitCode = 1 }
+    if (site) await removeProfile(siteId, profile).catch(() => {
+      console.error("BROWSER_PROFILE_CLEANUP_FAILED: remove the temporary profile from the plugin's local browser directory after closing Chrome.")
+      process.exitCode = 1
+    })
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  if (stdin.isTTY && process.argv[2]) await runInspection(process.argv[2])
+  if (stdin.isTTY && process.argv[2] && process.argv.length === 3) await runInspection(process.argv[2])
   else { console.error("Run from an interactive local terminal: node bin/inspect-controls.mjs duckai"); process.exitCode = 1 }
 }

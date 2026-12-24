@@ -202,8 +202,7 @@ describe("cookie import and DSH error surfacing", () => {
     const pkg = JSON.parse(await readFile(
       new URL("../../package.json", import.meta.url), "utf8"))
     const display = pkg.version.split(".").slice(0, 2).join(".")
-    for (const path of ["../../extension/manifest.json",
-      "../../integrations/browser-extension/manifest.json"]) {
+    for (const path of ["../../extension/manifest.json"]) {
       const manifest = JSON.parse(await readFile(
         new URL(path, import.meta.url), "utf8"))
       expect(manifest.version).toBe(display)

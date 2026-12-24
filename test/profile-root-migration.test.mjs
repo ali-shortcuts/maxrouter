@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test"
+import { canCreateSymlink } from "./symlink-probe.mjs"
 import { mkdtemp, mkdir, writeFile, readFile, rm, stat, symlink } from "node:fs/promises"
 import { existsSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -127,14 +128,13 @@ test("migration: env pin is never migrated; fresh install creates nothing; both-
   })
 })
 
-test("migration: symlinked legacy root is refused and left in place", async () => {
-  if (process.platform === "win32") return
+test.skipIf(!canCreateSymlink)("migration: symlinked legacy root is refused and left in place", async () => {
   await withHome(async (home) => {
     const elsewhere = join(home, "elsewhere")
     await mkdir(join(elsewhere, "browser"), { recursive: true })
     await mkdir(join(home, ".local", "share", "opencode-multiverse-auth"),
       { recursive: true })
-    await symlink(join(elsewhere, "browser"), legacyOf(home))
+    await symlink(join(elsewhere, "browser"), legacyOf(home), "junction")
     const result = await ensureProfileRootMigrated({ env: {}, home })
     expect(result.state).toBe("legacy-unsafe")
     expect(result.code).toBe("UNSAFE_BROWSER_PROFILE_DIRECTORY")

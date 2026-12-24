@@ -602,6 +602,13 @@ export function accountRegistryFile(env = process.env) {
 }
 
 const STALE_LOCK_MS = 10 * 60_000
+// PID-reuse bound: a crashed writer's PID can be recycled by a live
+// unrelated process, which would make the dead-owner check below
+// report "alive" forever and deadlock every later write. The lock is
+// held only for one short local JSON write, so a lock older than this
+// hard bound cannot belong to a live holder and is reclaimed even
+// when its recorded PID currently exists.
+const HARD_STALE_LOCK_MS = 6 * STALE_LOCK_MS
 // Same-process mutations queue per registry file instead of
 // failing BUSY against each other (parallel flows adding accounts
 // for different sites lost all but one write). Cross-process
@@ -682,7 +689,12 @@ async function acquireRegistryLock(file) {
       let alive = true
       try { process.kill(owner.pid, 0) }
       catch (killError) { alive = killError?.code === "EPERM" }
-      if (!alive && Date.now() - stat.mtimeMs > STALE_LOCK_MS
+      const lockAgeMs = Date.now() - stat.mtimeMs
+      const recordedAgeMs = Number.isInteger(owner.at)
+        ? Date.now() - owner.at : lockAgeMs
+      const hardStale = lockAgeMs > HARD_STALE_LOCK_MS
+        && recordedAgeMs > HARD_STALE_LOCK_MS
+      if ((hardStale || !alive) && lockAgeMs > STALE_LOCK_MS
         && await removeStaleRegistryLock(file, stat))
         return acquireRegistryLock(file)
     } catch (error) { if (error instanceof AccountError) throw error }

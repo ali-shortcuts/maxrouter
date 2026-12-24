@@ -167,7 +167,7 @@ async function browserRunningUnder(root, depth = 0) {
 // Windows). The next entry-point call retries. Idempotent: once the
 // current root exists this is a read-only state report. An env pin
 // is never migrated.
-const BUG_FILE = /^(maxrouter-bugs\.jsonl|maxrouter-bugs-summary\.json|maxrouter-bug-bundle\.json|[a-z0-9][a-z0-9-]*\.jsonl|\.maxrouter-bugs\.lock|\..*\.tmp)$/
+const BUG_FILE = /^(maxrouter-bugs\.jsonl|maxrouter-bugs-summary\.json|maxrouter-bug-bundle\.json|[a-z0-9][a-z0-9-]*\.jsonl|\.maxrouter-(bugs|diagnostics)\.lock(\..*\.stale)?|\..*\.tmp)$/
 // Move every known bug/log file from one old diagnostics folder into
 // the single bug-monitor folder, verify, then delete the old folder
 // (owner order 2026-12-23: old bug/log paths cleaned out; browser

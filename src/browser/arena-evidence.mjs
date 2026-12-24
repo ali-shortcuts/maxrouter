@@ -275,7 +275,15 @@ export function verifyArenaCaptureScope(input = {}) {
   const filter = source.filter ?? null
   if (filter !== null && !ARENA_PICKER_FILTERS.includes(filter))
     reasons.push("filter-unknown")
-  else if (expected?.filter && filter !== null && filter !== expected.filter)
+  // The picker filter is part of the scope proof, not decoration:
+  // a Text/Code capture with no proven filter has not proven which
+  // catalogue it read, and a filter claimed on the side-by-side
+  // surface (which has no picker filter) is out of scope.
+  else if (expected?.filter && filter === null)
+    reasons.push("filter-unproven")
+  else if (expected?.filter && filter !== expected.filter)
+    reasons.push("filter-scope-mismatch")
+  else if (expected && !expected.filter && filter !== null)
     reasons.push("filter-scope-mismatch")
   if (source.authState !== "signed-in") reasons.push("auth-not-signed-in")
   let mentions = null
@@ -348,6 +356,12 @@ export function planArenaToolTurnSection(input = {}) {
     decision({ action: "fail-closed", code, reason })
   if (!to) return fail("INVALID_ARENA_SECTION",
     "target is not an Arena section; Battle/Max are not sections")
+  // An unknown/absent source section is unproven, never a "stay":
+  // dispatch requires knowing which section the turn leaves.
+  if (!from) return fail("INVALID_ARENA_SECTION",
+    "source is not a proven Arena section; unknown source never dispatches")
+  if (!label) return fail("ARENA_LABEL_NOT_IN_SECTION",
+    "no model label was observed in the target section; attribution unproven")
   if (label && isPlaceholderModelLabel(label))
     return fail("ARENA_LABEL_NOT_IN_SECTION",
       "placeholder trigger text is not a picker label; attribution unproven")
@@ -359,7 +373,7 @@ export function planArenaToolTurnSection(input = {}) {
   if (!mapped.has(to))
     return fail("ARENA_SECTION_UNMAPPED",
       `${to} has no reviewed signed-in chat map; tool dispatch fail-closed`)
-  if (label && source.labelObservedInTarget !== true)
+  if (source.labelObservedInTarget !== true)
     return fail("ARENA_LABEL_CATALOGUE_REQUIRED",
       "label membership in the target section catalogue is unproven; invented or wrong-section labels never dispatch")
   const explicit = isPlainObject(source.explicitChoice)
@@ -373,6 +387,13 @@ export function planArenaToolTurnSection(input = {}) {
       "router label is orchestrator-chosen; only an explicit owner choice of that exact label may select it, never inference")
   const phase = typeof source.toolPhase === "string"
     ? source.toolPhase : "unknown"
+  // An unrecognized phase (including idle/unknown) proves nothing
+  // about turn state; only between-tool-turns (switch or stay) and
+  // same-section repair continuations may ever dispatch.
+  if (phase !== "between-tool-turns" && !REPAIR_PHASES.has(phase)
+      && !SWITCH_BLOCKING_PHASES.has(phase))
+    return fail("ARENA_SWITCH_MID_TOOL_TURN",
+      "tool phase is unproven; switches and tool turns happen only between tool turns")
   const checkpoint = isPlainObject(source.checkpoint) ? source.checkpoint : null
   const switching = from !== null && from !== to
   const pending = source.pendingToolCall === true
@@ -393,7 +414,7 @@ export function planArenaToolTurnSection(input = {}) {
         ? "ARENA_SWITCH_UNCERTAIN_TURN" : "ARENA_SWITCH_MID_TOOL_TURN",
       `section switch refused during ${phase}; switches happen only between tool turns`)
   if (!switching && phase !== "between-tool-turns"
-      && !REPAIR_PHASES.has(phase) && phase !== "idle")
+      && !REPAIR_PHASES.has(phase))
     return fail("ARENA_SWITCH_MID_TOOL_TURN",
       `tool turn refused during ${phase}; reconcile the current turn first`)
   if (checkpoint && checkpoint.section && checkpoint.section !== to

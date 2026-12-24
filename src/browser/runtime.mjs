@@ -4770,7 +4770,8 @@ export class BrowserRuntime {
     // timeout. The observation bound is the same budget, so the
     // precise error lands within a poll+snapshot of expiry; only a
     // genuinely hung inner operation surfaces the generic code.
-    const expiry = deadline.expiryPromise("host-turn").catch(async (error) => {
+    const expiryTimer = deadline.expiryPromise("host-turn")
+    const expiry = expiryTimer.catch(async (error) => {
       const grace = new Promise((resolve) => {
         const timer = setTimeout(() => resolve(null), 2_500)
         timer.unref?.()
@@ -4783,7 +4784,10 @@ export class BrowserRuntime {
       if (settled && "value" in settled) return settled.value
       throw error
     })
+    // Once the race settles, stop the expiry polling timer; it
+    // must not keep waking until the deadline after the turn ends.
     return Promise.race([inner, expiry])
+      .finally(() => expiryTimer.cancel())
   }
   async #chatTurnInner(profile, request, signal, scope = {}, deadline = null) {
     // The website remains a text UI. Host tool schemas are translated into

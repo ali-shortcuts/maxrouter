@@ -77,13 +77,13 @@ test("page scope proof requires Mode Chat + exact Modality + controls", async ()
     [{ modality: "Code" }, "wrong modality"],
     [{ modality: null }, "modality unproven"],
     [{ modeCandidates: [
-      { mode: "Chat", label: "Chat", active: false },
-      { mode: "Agent", label: "Agent", active: true }] }, "mode"],
+      { mode: "Chat", label: "Chat", active: false, disabled: false, locked: false },
+      { mode: "Agent", label: "Agent", active: true, disabled: false, locked: false }] }, "mode"],
     [{ modeCandidates: [
-      { mode: "Chat", label: "Chat", active: true },
-      { mode: "Chat", label: "Chat", active: false }] }, "duplicate"],
+      { mode: "Chat", label: "Chat", active: true, disabled: false, locked: false },
+      { mode: "Chat", label: "Chat", active: false, disabled: false, locked: false }] }, "duplicate"],
     [{ modeCandidates: [
-      { mode: "Chat", label: "Agent", active: true }] }, "mislabelled"],
+      { mode: "Chat", label: "Agent", active: true, disabled: false, locked: false }] }, "mislabelled"],
     [{ candidates: base.candidates.map((c) => c.section === "code"
       ? { ...c, label: "Coding" } : c) }, "mislabelled"]
   ]
@@ -141,25 +141,25 @@ test("Image/Video/Web Search switch in fixture, never dispatch", async () => {
 })
 
 test("picker filter + search query are catalogue scope, not decoration", async () => {
-  const rows = [{ label: "fixture-model-a", selected: true }]
+  const rows = [{ label: "fixture-model-a", selected: true, disabled: false, locked: false }]
   // Code rows under a Text filter (or no filter) prove no Code identity.
   for (const picker of [
-    { open: true, filter: "Text", rows },
-    { open: true, filter: null, rows },
-    { open: true, rows },
-    { open: true, filter: "Code", searchQuery: "fixture", rows },
-    { open: true, filter: "Search", rows }
+    { open: true, virtualized: false, complete: true, filter: "Text", searchQuery: null, rows },
+    { open: true, virtualized: false, complete: true, filter: null, searchQuery: null, rows },
+    { open: true, virtualized: false, complete: true, searchQuery: null, rows },
+    { open: true, virtualized: false, complete: true, filter: "Code", searchQuery: "fixture", rows },
+    { open: true, virtualized: false, complete: true, filter: "Search", searchQuery: null, rows }
   ])
     expect(() => resolveArenaPickerIdentity("code", picker,
       { selectedLabel: "fixture-model-a", accountState: "signed-in", accountFingerprint: FP }))
       .toThrow("BROWSER_ARENA_IDENTITY_UNPROVEN")
   expect(resolveArenaPickerIdentity("search",
-    { open: true, filter: "Search", rows },
+    { open: true, virtualized: false, complete: true, filter: "Search", searchQuery: null, rows },
     { accountState: "signed-in", accountFingerprint: FP }).modality).toBe("Web Search")
   // Video/Auto have no observed picker filter: a picker proves nothing.
   for (const section of ["video", "auto"])
     expect(() => resolveArenaPickerIdentity(section,
-      { open: true, filter: "Text", rows }, { accountState: "signed-in", accountFingerprint: FP }))
+      { open: true, virtualized: false, complete: true, filter: "Text", searchQuery: null, rows }, { accountState: "signed-in", accountFingerprint: FP }))
       .toThrow("BROWSER_ARENA_IDENTITY_UNPROVEN")
   // Through the driver: landing in Code with a Text-filtered picker
   // stalls identity-unproven and resumes without a second click.

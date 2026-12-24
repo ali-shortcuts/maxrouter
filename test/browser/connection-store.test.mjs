@@ -145,3 +145,26 @@ test("a stale lock from a dead process is recovered; a fresh lock stays busy", a
     await expect(rememberConnection("duckai", other, file)).rejects.toThrow("BROWSER_CONNECTIONS_BUSY")
   })
 })
+
+test("PID reuse cannot deadlock writes: an ancient lock naming a live PID is reclaimed", async () => {
+  await withFile(async (file) => {
+    // Crashed writer whose PID was recycled by this live process.
+    // Past the hard-stale bound the lock cannot belong to a live
+    // holder (one short JSON write), so it is reclaimed.
+    const ancient = new Date(Date.now() - 61 * 60_000)
+    await fs.writeFile(`${file}.lock`,
+      JSON.stringify({ pid: process.pid, at: ancient.getTime() }))
+    await fs.utimes(`${file}.lock`, ancient, ancient)
+    expect(await rememberConnection("gemma", profile, file))
+      .toEqual({ cleanupPending: false })
+    expect(readHarnessConnections(file).gemma).toBe(profile)
+    // Between the stale and hard-stale bounds a live PID still
+    // fails closed as busy: only provably-dead or ancient locks go.
+    const old = new Date(Date.now() - 11 * 60_000)
+    await fs.writeFile(`${file}.lock`,
+      JSON.stringify({ pid: process.pid, at: old.getTime() }))
+    await fs.utimes(`${file}.lock`, old, old)
+    await expect(rememberConnection("duckai", other, file))
+      .rejects.toThrow("BROWSER_CONNECTIONS_BUSY")
+  })
+})

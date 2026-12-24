@@ -245,10 +245,15 @@ function exactKeys(object, allowed, label) {
   for (const key of Object.keys(object))
     if (!allowed.has(key)) throw invalidObs(`${label} has unknown field ${key}`)
 }
+// Missing is unknown, never clear: a boolean the driver did not
+// report (challenge, locked, picker complete, ...) must not default
+// to the safe-looking false/complete value. Absence is malformed
+// evidence and fails closed like any mistyped field.
 function boolField(object, name, label) {
   const value = object[name]
-  if (value === undefined) return false
-  if (typeof value !== "boolean") throw invalidObs(`${label}.${name} must be boolean`)
+  if (typeof value !== "boolean")
+    throw invalidObs(`${label}.${name} is required and must be boolean; `
+      + "a missing boolean is unknown, never default-clear")
   return value
 }
 function labelField(value, label, { nullable = true } = {}) {
@@ -436,11 +441,9 @@ export function validateArenaPicker(raw) {
   return freeze({
     open: boolField(raw, "open", "picker"),
     virtualized, filter, searchQuery,
-    // A non-virtualized menu read is the whole menu unless the
-    // driver explicitly reports it incomplete; a virtualized
-    // window is complete only when the driver proves it.
-    complete: raw.complete === undefined ? !virtualized
-      : boolField(raw, "complete", "picker"),
+    // Completeness is proven by the driver, never inferred from a
+    // missing field or from non-virtualization alone.
+    complete: boolField(raw, "complete", "picker"),
     totalCount,
     rows: freeze(raw.rows.map((row, index) => {
       if (!isObject(row)) throw invalidObs(`picker.rows[${index}] must be an object`)
@@ -466,8 +469,10 @@ export function validateArenaPicker(raw) {
 // interface has no accept path); a bare 429 is a pacing stop; locked
 // and login never get clicked through. Returns null when clear.
 export function classifyArenaStop(observation) {
-  const obs = observation?.candidates ? observation
-    : validateArenaObservation(observation)
+  // Always validate: a raw observation carrying a candidates array
+  // is not thereby proven, and missing stop booleans must not read
+  // as clear. A validated observation revalidates unchanged.
+  const obs = validateArenaObservation(observation)
   if (obs.challenge)
     return freeze({ kind: "challenge", code: "BROWSER_CAPTCHA_REQUIRED",
       action: "solve-in-browser" })
@@ -753,7 +758,7 @@ export function arenaSectionIdentity(sectionValue, {
         slots: mentionIdentities, mentions: mentionIdentities,
         attributionMapped: false, voteRequirement: "unknown",
         scopeKey: `arena-scope-${digest(JSON.stringify(
-          ["arena", section.id, accountState, "@",
+          ["arena", section.id, accountState, accountFingerprintHash, "@",
             mentionIdentities.map((m) => m.modelIdentityId)])).slice(0, 32)}` })
     }
     if (!Array.isArray(slots) || slots.length !== 2
@@ -776,7 +781,7 @@ export function arenaSectionIdentity(sectionValue, {
     return freeze({ ...base, kind: "side-by-side", orchestratorChosen: false,
       label: null, modelIdentityId: null, slots: slotIdentities,
       scopeKey: `arena-scope-${digest(JSON.stringify(
-        ["arena", section.id, accountState,
+        ["arena", section.id, accountState, accountFingerprintHash,
           slotIdentities.map((s) => s.modelIdentityId)])).slice(0, 32)}` })
   }
   const cleanLabel = cleanIdentityLabel(label)
@@ -1097,6 +1102,12 @@ export class ArenaSectionSwitcher {
   // needs explicit owner re-authorization in the live call, and
   // snapshot-carried explicit-choice claims are cleared on restore.
   #restoredUntrusted = false
+  // True only inside a fresh switchTo carrying explicit owner
+  // re-authorization: that call may establish an account binding
+  // from live identity verification (distrust clears only when
+  // verification succeeds). Resume/guard never set it, so an
+  // unbound restored pending switch still never clicks/verifies.
+  #restoredSwitchReauthorized = false
   #boundAccountFingerprintHash = null
 
   // sections: { [sectionId]: { mapped, evidenceSource } }. A section
@@ -1195,7 +1206,8 @@ export class ArenaSectionSwitcher {
   // two can never disagree about a guarded section.
   dispatchEligible(sectionValue) {
     const section = arenaSection(sectionValue)
-    return !this.#driverAbsent && !this.#fixture && section.agentCandidate
+    return !this.#driverAbsent && !this.#fixture && !this.#restoredUntrusted
+      && section.agentCandidate
       && this.#mapped.get(section.id) && this.#current === section.id
       && this.#phase === "completed" && this.#verified
       && this.#pending?.to === section.id
@@ -1479,7 +1491,8 @@ export class ArenaSectionSwitcher {
       fail("BROWSER_ARENA_IDENTITY_DRIFT",
         "account identity changed; the checkpoint/identity scope "
         + "cannot carry across accounts")
-    if (bound === null && this.#restoredUntrusted)
+    if (bound === null && this.#restoredUntrusted
+        && !this.#restoredSwitchReauthorized)
       fail("BROWSER_ARENA_IDENTITY_UNPROVEN",
         "restored snapshot carries no account binding; unknown "
         + "account identity fails closed and cannot be established "
@@ -1581,6 +1594,7 @@ export class ArenaSectionSwitcher {
   async #assertSection(expectedValue) {
     this.#requireDriver()
     this.#verified = false
+    this.#restoredSwitchReauthorized = false
     const expected = arenaSection(expectedValue)
     this.#requireMapped(expected)
     const obs = await this.#observe()
@@ -1621,6 +1635,7 @@ export class ArenaSectionSwitcher {
   }
   async #guardDispatch(expectedValue, options = {}) {
     this.#requireDriver()
+    this.#restoredSwitchReauthorized = false
     const explicit = this.#explicitChoice(options)
     this.#verified = false
     // A restored snapshot is untrusted (unkeyed integrity): the
@@ -1733,6 +1748,9 @@ export class ArenaSectionSwitcher {
       this.#lastIdentity = identity
       this.#phase = "completed"
       this.#verified = true
+      this.#restoredUntrusted = false
+    this.#restoredSwitchReauthorized = false
+      this.#restoredSwitchReauthorized = false
       return freeze({ section: expected.id, identity,
         dispatchEligible: this.dispatchEligible(expected.id) })
     } catch (error) {
@@ -1768,7 +1786,8 @@ export class ArenaSectionSwitcher {
       else if (section.id === "side-by-side")
         identity = arenaSectionIdentity("side-by-side",
           { slots: obs.slots, mentions: obs.mentions,
-            composer: obs.composer, accountState: obs.accountState })
+            composer: obs.composer, accountState: obs.accountState,
+            accountFingerprint: obs.accountFingerprint })
       else if (obs.picker) {
         const picker = await collectArenaPicker(this.#driver, obs.picker)
         identity = resolveArenaPickerIdentity(section.id, picker,
@@ -1836,6 +1855,8 @@ export class ArenaSectionSwitcher {
         + "integrity); explicit owner re-authorization is required "
         + "before a new switch may observe, click or verify dispatch",
         { snapshot: this.snapshot() })
+    if (options.explicitOwnerReauthorization === true)
+      this.#restoredSwitchReauthorized = true
     // Auto is explicit-owner-choice only, refused before the driver
     // is touched at all (no observe, no click).
     if (target.requiresExplicitOwnerChoice && !explicit.ownerChoice)
@@ -1844,14 +1865,15 @@ export class ArenaSectionSwitcher {
         + "owner choice may select it, never inference",
         { snapshot: this.snapshot() })
     const obs = await this.#observe()
-    // Restored-snapshot distrust was cleared only by the explicit
-    // owner re-authorization checked above; the account binding
-    // from the snapshot still applies either way.
+    // Restored-snapshot distrust clears only on successful live
+    // identity verification below (explicit owner re-authorization
+    // was checked above); a failed attempt must not launder the
+    // restored state into trusted state. The account binding from
+    // the snapshot still applies either way.
     if (this.#boundAccountFingerprintHash !== null
         && obs.accountState === "signed-in"
         && !classifyArenaStop(obs))
       this.#requireAccountBinding(obs)
-    this.#restoredUntrusted = false
     if (!obs.section) {
       this.#stopIfPresent(obs)
       throw switchError("BROWSER_ARENA_WRONG_SECTION",
@@ -1870,9 +1892,10 @@ export class ArenaSectionSwitcher {
       switchId: this.#idgen(), from, to, turnSequence,
       dispatchState: "not-dispatched", activationAttempted: false,
       announced: false, stopKind: null, accountState: obs.accountState,
-      accountFingerprintHash:
-        arenaAccountFingerprintHash(obs.accountFingerprint)
-        ?? this.#boundAccountFingerprintHash,
+      accountFingerprintHash: this.#boundAccountFingerprintHash
+        ?? (this.#restoredUntrusted && !this.#restoredSwitchReauthorized
+          ? null
+          : arenaAccountFingerprintHash(obs.accountFingerprint)),
       explicitOwnerChoice: explicit.ownerChoice,
       explicitModelLabel: explicit.modelLabel,
       explicitModelLabelHash: explicit.modelLabelHash })
@@ -1893,6 +1916,9 @@ export class ArenaSectionSwitcher {
       this.#current = target.id
       this.#lastIdentity = identity
       this.#verified = true
+      this.#restoredUntrusted = false
+    this.#restoredSwitchReauthorized = false
+      this.#restoredSwitchReauthorized = false
       this.#phase = "completed"
       this.#pending.stopKind = null
       // No transition happened, so no switch event is announced.
@@ -1935,6 +1961,7 @@ export class ArenaSectionSwitcher {
   }
   async #resume(options = {}) {
     this.#requireDriver()
+    this.#restoredSwitchReauthorized = false
     const { turnSequence = null, explicitRetryActivation = false,
       explicitOwnerReauthorization = false } = options
     if (typeof explicitOwnerReauthorization !== "boolean")
@@ -1987,6 +2014,9 @@ export class ArenaSectionSwitcher {
       this.#current = target.id
       this.#lastIdentity = identity
       this.#verified = true
+      this.#restoredUntrusted = false
+    this.#restoredSwitchReauthorized = false
+      this.#restoredSwitchReauthorized = false
       return freeze({ switched: this.#pending?.from !== this.#pending?.to,
         alreadyThere: this.#pending?.from === this.#pending?.to,
         section: this.#current, identity,
@@ -2037,20 +2067,25 @@ export class ArenaSectionSwitcher {
     return this.#drive(obs)
   }
 
-  // Explicit abandonment of a stalled/failed switch. Clears pending
-  // state only; it clicks nothing and resends nothing.
+  // Explicit abandonment of a stalled/failed/completed switch.
+  // Clears pending state and dispatch eligibility only; it clicks
+  // nothing and resends nothing. Abandonment is not owner
+  // re-authorization: a restored snapshot stays untrusted and its
+  // account binding survives, so abandon-then-switch/guard cannot
+  // launder restored state into trusted dispatch.
   abandon() {
     if (this.#inFlight)
       throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
         "a section operation is in flight; abandonment cannot race it",
         { snapshot: this.snapshot() })
-    if (this.#phase === "completed") return this.snapshot()
+    this.#boundAccountFingerprintHash =
+      this.#pending?.accountFingerprintHash
+      ?? this.#boundAccountFingerprintHash
+      ?? this.#lastIdentity?.accountFingerprintHash ?? null
     this.#pending = null
     this.#phase = "idle"
     this.#verified = false
-    this.#restoredUntrusted = false
-    this.#boundAccountFingerprintHash =
-      this.#lastIdentity?.accountFingerprintHash ?? null
+    this.#restoredSwitchReauthorized = false
     return this.snapshot()
   }
 
@@ -2081,6 +2116,9 @@ export class ArenaSectionSwitcher {
       this.#current = target.id
       this.#lastIdentity = identity
       this.#verified = true
+      this.#restoredUntrusted = false
+    this.#restoredSwitchReauthorized = false
+      this.#restoredSwitchReauthorized = false
       this.#phase = "completed"
       pending.stopKind = null
       return freeze({ switched: false, alreadyThere: true,
@@ -2202,6 +2240,9 @@ export class ArenaSectionSwitcher {
     }
     this.#phase = "completed"
     this.#verified = true
+      this.#restoredUntrusted = false
+    this.#restoredSwitchReauthorized = false
+      this.#restoredSwitchReauthorized = false
     pending.stopKind = null
     return freeze({ switched: true, alreadyThere: false,
       section: target.id, identity, snapshot: this.snapshot() })
@@ -2278,7 +2319,12 @@ export function createArenaSwitcherFixtureDom({
   const rebuild = () => { dom = buildDom() }
   const pickerObservation = () => {
     if (!state.pickerRows) return null
-    const rows = state.pickerRows
+    // Fixture rows are emitted with every boolean explicit: the
+    // observation contract treats a missing boolean as unknown.
+    const rows = state.pickerRows.map((row) => ({
+      label: row.label, rowKey: row.rowKey ?? null,
+      selected: row.selected === true,
+      disabled: row.disabled === true, locked: row.locked === true }))
     const scope = {
       filter: state.pickerFilter === undefined
         ? SECTION_BY_ID.get(state.section).pickerFilter
@@ -2326,7 +2372,7 @@ export function createArenaSwitcherFixtureDom({
         rateLimited: state.rateLimited,
         httpStatus: state.rateLimited ? 429 : null,
         locked: state.locked, loginRequired: state.loginRequired,
-        termsRequired: state.termsRequired,
+        termsRequired: state.termsRequired, termsGate: false,
         accountState: state.accountState,
         accountFingerprint: state.accountState === "signed-in"
           ? state.accountFingerprint : null,

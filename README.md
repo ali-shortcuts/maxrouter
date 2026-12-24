@@ -16,6 +16,9 @@ through the website's own user interface, exactly as a person would use it.
 There is no official-API adapter, no API-key method, no protocol replay and no
 hidden transport: if the website UI cannot do it, the plugin does not do it.
 
+
+Setup/home/skew hardening (lane D): one canonical home (USERPROFILE on Windows, HOME on POSIX) for setup, CLI, host and native host; setup is atomic with rollback, refuses hardlinked targets and symlinked ancestors on every platform, and prints paste-safe single-quoted commands; the Windows helper checks Node 20+, partial node_modules, and uses the one-root config folder.
+
 ## The eight sites
 
 | Site | Access | Status |
@@ -65,7 +68,7 @@ and [docs/SEVEN-SITE-COMPLETION-AUDIT.md](https://github.com/ali-shortcuts/maxro
 
 ## Arena: owner-local read-only menu inspection
 
-For an optional local inspection of your own Arena account, run `npm run inspect:arena` from the package checkout. It opens a fresh isolated browser so you can sign in manually and open Arena's Mode, Modality or Model menu yourself. Capture each surface with `view direct`, `view text`, `view side`, `view agent`, `view code`, `view image`, `view video` or `view search`; these are one-shot navigations, and any HTTP 429, challenge or access error is a stop condition with no retry. `summary` then prints a per-surface inventory and a deduplicated label index across the latest capture for each surface. Earlier captures remain in the history but are not merged into the current catalogue, because Arena's menu changes between views/sessions. `clear` resets the in-memory captures. The inspector only reads visible menu labels/states; it never clicks, selects, sends, uploads, reads chat text, or exports credentials/cookies. Its temporary profile is removed on exit. This gathers UI catalogue evidence only and has **not yet been proven on the owner's machine** — it is separate from the candidate structural driver above, which still needs live plugin proof with the owner's sign-in in the isolated browser. It does not make Arena chat-ready, reveal backend IDs, or turn Agent Mode's hidden orchestrator into a selectable model. For the full owner procedure — manual sign-in capture for Chat + Text, Chat + Code and Side-by-Side, the L0–L5 evidence bar, `MaxRouter` label proof, 403/429/challenge stop rules, and what evidence to send or never send — follow [docs/ARENA-RUNBOOK.md](docs/ARENA-RUNBOOK.md). Token harvesting, cookie forwarding and direct internal-API (arena2api-style) access are rejected there and by project policy; Arena's candidate driver stays fail-closed on any ambiguity/drift/Terms/challenge with `liveChatVerified=false` until live plugin evidence exists.
+For an optional local inspection of your own Arena account, run `npm run inspect:arena` from the package checkout. It opens a fresh isolated browser so you can sign in manually and open Arena's Mode, Modality or Model menu yourself. Capture each surface with `view direct`, `view text`, `view side`, `view agent`, `view code`, `view image`, `view video` or `view search`; these are one-shot navigations, and any HTTP 429, challenge or access error is a stop condition with no retry. `summary` then prints a per-surface inventory and a deduplicated label index across the latest capture for each surface. Earlier captures remain in the history but are not merged into the current catalogue, because Arena's menu changes between views/sessions. `clear` resets the in-memory captures. The inspector only reads visible menu labels/states; it never clicks, selects, sends, uploads, reads chat text, or exports credentials/cookies. Its temporary profile is removed on exit. This gathers UI catalogue evidence only and has **not yet been proven on the owner's machine** — it is separate from the candidate structural driver above, which still needs live plugin proof with the owner's sign-in in the isolated browser. It does not make Arena chat-ready, reveal backend IDs, or turn Agent Mode's hidden orchestrator into a selectable model. For the full owner procedure — manual sign-in capture for Chat + Text, Chat + Code and Side-by-Side, the L0–L5 evidence bar, `MaxRouter` label proof, 403/429/challenge stop rules, and what evidence to send or never send — follow [docs/ARENA-RUNBOOK.md](docs/ARENA-RUNBOOK.md). Token harvesting, cookie forwarding and direct internal-API (arena2api-style) access are rejected there and by project policy; Arena's candidate driver stays fail-closed on any ambiguity/drift/Terms/challenge with `liveChatVerified=false` until live plugin evidence exists. Its picker catalogue is complete only when collected rows satisfy any `aria-setsize` proof within a 512-row bound (missing rows are incomplete, never complete at a scroll bottom); a Send-click evaluate failure after dispatch is claimed is recorded uncertain and never resent; the driver's own exact-selection picker search is cleared on every exit and observation dialogs are closed on success and on throw, so neither wedges later discovery; and Arena observations must report every boolean explicitly, since a missing boolean is unknown evidence, never default-clear.
 
 ## Install (Magpie)
 
@@ -260,8 +263,15 @@ download-refused and apply-timeout (do not click Update again;
 reopen the popup). The popup always shows the installed extension
 version (from the manifest even when the bridge is down), native
 host and client versions, version skew naming all three copies,
-bridge connection, per-site tab state, last error with stage/field,
-and bug-monitor recording/counts.
+bridge connection, per-site tab state (including a stale content
+script version left in an open tab), last error with stage/field,
+and bug-monitor recording/counts. The install version is the older
+of package and extension manifest, so a stale extension copy is
+offered the release and repaired instead of reading up-to-date;
+executable files keep their POSIX mode across an update, recorded
+removals can only delete shipped package paths (never
+`node_modules`, `.git` or user files), and the release SBOM is
+parsed and bound to the release version before anything applies.
 
 What 0.8 fixes (integrated locally; not yet released, live Windows
 proof still owed): a host sending an empty session ID (Magpie's
@@ -288,8 +298,38 @@ isolated (`bun test --isolate`) so full-suite results are
 deterministic; secret-prefix label matching uses split
 case-sensitive/case-insensitive regexes instead of ES2025 inline
 flag groups, so every module loads on Node 20/22 as well as Node 24
-(a guard test keeps inline flag groups out of shipped source).
-Full record:
+(a guard test keeps inline flag groups out of shipped source);
+host-shape completion (DSH `toolChoice:"none"` is plain
+chat and skips the tool-evidence gate, string message content and null
+toolChoice accepted, `required` without tools refused, harness load
+failure not cached, dispose never constructs the harness; OpenCode2
+bridge throws substitute a coded response instead of leaving the host
+to dispatch to the dummy base, first-discovery waits run concurrently
+under one 60s bound, mixed flat/per-site config merges, scope headers
+work on `Headers` instances; account-slot inner failures surface
+precisely; `bugs` CLI refuses contradictory flags and unknown sites;
+chunking errors carry `.code` and delivery IDs bind tool name and
+failed state; package exports carry types for every entry; the stale
+`integrations/browser-extension` prototype is deleted); CI truth and Windows proof (opt-in review scripts exit
+non-zero on a recorded failure instead of green-on-failed-review,
+docs-only PRs run the docs-truth tests, the installed-tarball smoke
+and a synthetic Chromium smoke run on `windows-latest` as well as
+Ubuntu, symlink-refusal tests run on Windows whenever link creation
+is permitted instead of blanket-skipping, stale write/IPC locks are
+reclaimed past a hard age bound so a recycled PID cannot deadlock
+writes forever, inspector cleanup failure exits non-zero and extra
+inspector args are refused, and the release workflow is rerun-safe
+after a partial npm publish); setup/extension completion (one
+canonical home for setup, CLI, host and native host, atomic setup
+with rollback and hardlink/symlink-ancestor refusal, paste-safe
+guidance, bridge size bounds that never kill the connection,
+visible-only state probes, catalogue expiry, abort/dispose that
+quarantines instead of resending, and login/quota stops carrying a
+closed-enum sub-cause); driver completion (Arena catalogue
+completeness bound to `aria-setsize` proof, uncertain Send failures
+never resent, picker search and observation dialogs always cleaned
+up, explicit-boolean Arena observations, and a shared
+visible-control snapshot per guard pass). Full record:
 `docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md` in the repository.
 
 Requirements: Windows 10/11, Node.js 20+, a local graphical desktop, and
@@ -350,6 +390,23 @@ lists them in the host automatically — no Confirm tab, no second
 Chrome window. Only explicit `"existingBrowser": false` opts into
 the isolated profile, which keeps exactly two connection methods:
 
+Existing-browser bridge bounds are consistent end to end: a legal
+maximum prompt or answer (including control-heavy text, which JSON
+escaping expands up to sixfold) fits the IPC line and the native
+message frame, and anything past the bound fails precisely as
+`EXISTING_BROWSER_MESSAGE_TOO_LARGE` instead of killing the bridge.
+The state probe judges only visible controls (a hidden login form
+or composer never decides ready/login-required), a read-only
+site-state poll never pins or adopts your own conversation tab,
+discovered catalogues expire after ten minutes and are
+rediscovered, and abort/dispose stops bridge waits — an aborted
+chat turn is reported uncertain and quarantined, never resent.
+Login/quota stops carry a closed-enum sub-cause (`authState` /
+`quotaGate`, never page text) so the bug monitor names the exact
+cause and next action (guest quota, quota limit, session expired,
+login wall, password form, sign-in page/control, off-origin
+redirect).
+
 1. **Connect website** — opens an isolated browser profile. Guest sites
    (Duck.ai, Gemma) work immediately. For sign-in sites you use the website's
    own visible sign-in (including its Google button) yourself; the plugin
@@ -371,6 +428,21 @@ the isolated profile, which keeps exactly two connection methods:
 
 Never paste a cookie or token into a chat, an issue, or a commit. The masked
 prompt inside the plugin is the only place a cookie belongs.
+
+Existing-browser catalogue and composer safety (fixture-proven, live
+proof still owed on the owner's signed-in tabs): a discovered
+catalogue expires after 10 minutes and is rediscovered instead of
+serving stale models until restart; Duck.ai/Gemma picker discovery
+never accepts a pre-existing (possibly foreign) menu as the
+catalogue, scrolls the mapped picker container to its end, and
+refuses `BROWSER_CATALOGUE_INCOMPLETE` when `aria-setsize` proves
+rows never rendered; a user draft typed while a turn is being
+prepared is never overwritten, and the prompt is removed from the
+composer on any pre-dispatch failure; picker cleanup never presses
+Escape while a challenge/Terms/login gate is up, so it cannot
+dismiss the human gate. The Arena page guard shares one
+visible-control snapshot per poll instead of re-scanning per
+sub-check.
 
 A site can hold up to five accounts, each with its own isolated
 profile, label, models and readiness; your existing connection
@@ -536,8 +608,8 @@ Windows: %USERPROFILE%\.local\share\maxrouter\bug-monitor\
 | File in `bug-monitor/` | Contents |
 | --- | --- |
 | `maxrouter-bugs.jsonl` | The one canonical bug-monitor timeline for all sites (bounded, allowlist-only particles: site, operation, stage, outcome, cause, next action, retry/resend safety; never prompt/reply content, cookies, tokens, passwords, URLs or error messages) |
-| `maxrouter-bugs-summary.json` | Derived summary of the same timeline (totals, tallies, latest per site) |
-| `maxrouter-bug-bundle.json` | The one shareable support bundle: summary + retained events + per-site diagnostics + site status + version/commit, allowlist-only |
+| `maxrouter-bugs-summary.json` | Derived summary of the same timeline (totals, tallies, latest per site, per-site verdicts, self-test state) |
+| `maxrouter-bug-bundle.json` | The one shareable support bundle: summary with per-site verdicts + retained events + environment fingerprint + copy-paste report + per-site diagnostics + site status + version/commit, allowlist-only |
 | `<site>.jsonl` (for example `duckai.jsonl`, `arena.jsonl`) | Per-site structural diagnostics log (counts/enums only) |
 
 Local paths at a glance (defaults; `MAXROUTER_BROWSER_DIR` /
@@ -594,6 +666,54 @@ implied. `inspect` opens a temporary isolated profile for selector
 mapping and deletes it on exit; never use real conversations while
 mapping. Full detail: [docs/DIAGNOSTICS.md](docs/DIAGNOSTICS.md) and
 [docs/BUG-BUNDLE.md](docs/BUG-BUNDLE.md).
+
+**Per-site verdicts: why, where, what next (no guessing).** Every
+failure particle carries `detail.rootCause`, a closed-enum
+`detail.causeChain` (outer stage, exact `innerStage` control,
+rejected `validationField`/`identityField`, observed `authState`,
+`quotaGate`, gate, and `dispatchedState`
+dispatched/not-dispatched/unknown for never-resend clarity), and
+`detail.evidence`: which evidence fields are present/missing and the
+one action that completes evidence (`run-connect-once`,
+`sign-in-then-connect`, `reload-tab-then-connect`,
+`open-browser-then-connect`, `send-bug-bundle`). The summary, bundle
+and doctor derive one **verdict per site** for all eight sites:
+`working`, `blocked-login`, `blocked-layout`, `blocked-catalogue`,
+`bridge-down`, `unsupported-by-design`,
+`blocked-human-verification`, `blocked-terms`, `blocked-network`,
+`blocked-uncertain`, `blocked-other`, or `unknown-no-evidence`
+(nothing recorded yet; next step is always `run-connect-once`).
+Each verdict names last success, last failure with its cause chain,
+failure streak (dedupe repeats counted), `workedBefore`/`brokeAt`
+regression flags, `newCauseSinceLastSuccess`, first-seen vs repeat
+count for the latest failure, and the single exact next step.
+
+```sh
+node bin/maxrouter.mjs bugs report     # compact copy-paste verdict block
+node bin/maxrouter.mjs bugs report --json
+node bin/maxrouter.mjs bugs self-test  # prove recording works end to end
+```
+
+`bugs report` prints one line per site (state, exact next step,
+streak, last success/failure, root cause, stage/inner stage,
+dispatched state, evidence completeness), top causes, environment
+and integrity. Copy it straight into a support message. On Windows
+PowerShell, copy it to the clipboard with:
+
+```powershell
+node bin\maxrouter.mjs bugs report | Set-Clipboard
+```
+
+No Node? The `maxrouter_bug_bundle` MCP tool returns the same report
+block plus verdicts and the environment fingerprint (MaxRouter,
+extension and host versions with skew verdict, runtime, platform,
+browser kind, root kind, bug-monitor folder state, recording on/off,
+event counts and integrity) alongside the bundle path. Doctor's
+`bug-monitor-health` check reports folder writability, last-event
+age, summary/timeline consistency and self-test state; doctor also
+prints one verdict line per site with recorded evidence.
+`bugs self-test` appends one marked synthetic particle and reads it
+back; it is excluded from verdicts and failure/success stats.
 
 **No Node, no clone folder (Magpie-only install).** The CLI above is
 unreachable when Node is not on PATH, so ask the host or agent to
@@ -700,6 +820,12 @@ Live status per site is recorded honestly in
   no silent model substitution.
 - A layout change fails closed with a diagnostic and requires reviewed
   selector updates; incomplete maps are never bypassed.
+- Catalogue evidence is bounded and identity-exact: rendered, parsed and
+  second-read row lists past the reviewed 2000-row bound are incomplete,
+  and a parsed row claiming a name, router/named kind or scope must match
+  the rendered row with that value, not the value alone. Evaluator
+  verdicts never throw on a display-spoofing (bidi/control) label and
+  never echo an untrusted field name.
 - Google may refuse an automation-controlled browser; that restriction is
   not bypassed.
 

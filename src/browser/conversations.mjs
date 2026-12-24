@@ -11,8 +11,21 @@ export const AGENT_HEADER = "x-maxrouter-agent-scope"
 const STRIPPED_LEGACY_HEADERS = ["x-multiverse-conversation-id", "x-multiverse-agent-scope"]
 const SCOPE_HEADERS = new Set([CONVERSATION_HEADER, AGENT_HEADER, ...STRIPPED_LEGACY_HEADERS])
 export function stripScopeHeaders(headers) {
+  // Plain object or a Headers instance: Object.keys on Headers is
+  // empty, which silently kept stale/spoofed scope headers.
+  if (headers && typeof headers.delete === "function"
+      && typeof headers.entries === "function") {
+    for (const [name] of [...headers.entries()])
+      if (SCOPE_HEADERS.has(name.toLowerCase())) headers.delete(name)
+    return headers
+  }
   for (const name of Object.keys(headers))
     if (SCOPE_HEADERS.has(name.toLowerCase())) delete headers[name]
+  return headers
+}
+export function setScopeHeader(headers, name, value) {
+  if (headers && typeof headers.set === "function") headers.set(name, value)
+  else headers[name] = value
   return headers
 }
 export function validConversationKey(value) {

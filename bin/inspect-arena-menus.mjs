@@ -2131,12 +2131,13 @@ async function runArenaMenuInspectionInner() {
     process.exitCode = 1
   } finally {
     terminal.close()
-    try { await runtime?.dispose() } catch { console.error("BROWSER_RUNTIME_CLEANUP_PENDING") }
-    try { await removeProfile("arena", profile) } catch { console.error("BROWSER_PROFILE_CLEANUP_FAILED: remove the temporary profile from the plugin's local browser directory after closing Chrome.") }
+    // Cleanup failure is a failure: it must not exit 0.
+    try { await runtime?.dispose() } catch { console.error("BROWSER_RUNTIME_CLEANUP_PENDING"); process.exitCode = 1 }
+    try { await removeProfile("arena", profile) } catch { console.error("BROWSER_PROFILE_CLEANUP_FAILED: remove the temporary profile from the plugin's local browser directory after closing Chrome."); process.exitCode = 1 }
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  if (stdin.isTTY) await runArenaMenuInspection()
+  if (stdin.isTTY && process.argv.length === 2) await runArenaMenuInspection()
   else { console.error("Run in an interactive local terminal: npm run inspect:arena"); process.exitCode = 1 }
 }

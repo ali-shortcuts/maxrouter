@@ -1,6 +1,6 @@
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
-import { lstatSync, statSync } from "node:fs"
+import { lstatSync, realpathSync, statSync } from "node:fs"
 import { readBoundedLocalText, inspectLocalFileTrust, localFileTrustIssues, absoluteEnvPath } from "./local-text.mjs"
 import { validateOptions } from "./options.mjs"
 import { SITES, siteById, mergeSelectorMaps } from "./sites.mjs"
@@ -17,7 +17,9 @@ import { SITES, siteById, mergeSelectorMaps } from "./sites.mjs"
 // into the root and deletes the old folders, and every write goes to
 // the root config directory only. An explicitly set MAXROUTER_CONFIG_DIR
 // is pinned and is the sole directory read or written.
-const defaultHome = (env) => env.HOME || env.USERPROFILE || homedir()
+const defaultHome = (env) => process.platform === "win32"
+  ? env.USERPROFILE || env.HOME || homedir()
+  : env.HOME || env.USERPROFILE || homedir()
 const pinnedConfigDir = (env) => {
   const value = env.MAXROUTER_CONFIG_DIR
   return value
@@ -176,18 +178,23 @@ export function executablePathIssues(value) {
   // The parent directory decides who can replace the binary: a
   // world-writable (or foreign-owned) parent makes the file's own
   // mode meaningless, because the file can be swapped wholesale.
-  // The resolved target's parent is checked, so a symlink in a
-  // trusted directory pointing into a writable one is still caught
-  // by the target checks above plus this one on its real parent
-  // only when the link itself lives there.
-  try {
-    const parent = lstatSync(dirname(value))
-    for (const issue of localFileTrustIssues({ dir: parent })) {
-      if (issue === "dir-owner") issues.add("owner")
-      if (issue === "dir-world-writable") issues.add("writable")
-      if (issue === "dir-group-writable") issues.add("group-writable")
-    }
-  } catch { /* missing parent: not-found is reported separately */ }
+  // Both parents are checked: the link's own parent (who can
+  // retarget the link) and the resolved target's parent (who can
+  // swap the real binary). A symlink in a trusted directory
+  // pointing into a writable one is caught by the second check;
+  // realpath also resolves symlinked intermediate directories.
+  const parents = new Set([dirname(value)])
+  try { parents.add(dirname(realpathSync(value))) } catch { /* raced removal */ }
+  for (const parentPath of parents) {
+    try {
+      const parent = lstatSync(parentPath)
+      for (const issue of localFileTrustIssues({ dir: parent })) {
+        if (issue === "dir-owner") issues.add("owner")
+        if (issue === "dir-world-writable") issues.add("writable")
+        if (issue === "dir-group-writable") issues.add("group-writable")
+      }
+    } catch { /* missing parent: not-found is reported separately */ }
+  }
   return [...issues]
 }
 function validateExecutablePath(value) {

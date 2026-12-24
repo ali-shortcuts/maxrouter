@@ -24,6 +24,22 @@ fixes from the bug hunt (all 14 High findings); isolated test files
 (`bun test --isolate`). Full record:
 docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md.
 
+- Driver-mediums A2 fixes: DeepSeek post-submit challenge time now
+  draws one shared `captchaWaitMs` credit pool past `timeoutMs`
+  (flaps never mint a fresh window), `onChallenge(false)` balances
+  on bound/error exits when a bounded re-probe proves clearance
+  (a still-visible challenge keeps the gate), and NaN/infinite
+  observation windows sanitize to bounded defaults; human-clearance
+  probing is bounded end to end (hung title/observe/evaluate reads
+  and a hung probe can no longer outlive the wait or its abort);
+  a profile-rebind reseed retires the parent checkpoint to the
+  terminal switched phase so a repeat cannot mint a duplicate
+  child, and a zero-budget stall call invokes no side effect; a
+  terminal 3xx document is navigation failure, never success;
+  already-aborted DeepSeek delays reject at once; the host-turn
+  expiry timer is cancelled when its race settles. Live DeepSeek
+  proof remains owed (owner sign-in); no live claim is made here.
+
 - New-root migration (owner decision 2026-12-23): a legacy-only
   `~/.local/share/opencode-multiverse-auth/browser` root (profiles,
   diagnostics/bug monitor, checkpoints, accounts) now migrates once,

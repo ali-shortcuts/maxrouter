@@ -56,9 +56,18 @@ Schema `maxrouter-bug-bundle-v1`, allowlist-only:
 
 - MaxRouter two-number version, source commit when running from a
   checkout (`null` for an installed package), runtime and platform.
-- Bug-monitor summary (totals, tallies, integrity, latest per site)
-  and every retained sanitized event, from the monitor's own
-  export/read path.
+- Bug-monitor summary (totals, tallies, integrity, latest per site,
+  per-site verdicts with cause chains and evidence completeness,
+  self-test state) and every retained sanitized event, from the
+  monitor's own export/read path.
+- Environment fingerprint: MaxRouter/extension/host versions with
+  skew verdict, runtime and Node/Bun versions, platform/arch,
+  browser kind, root kind/state, bug-monitor folder state, recording
+  on/off, event counts and integrity (seq gaps, oversized, dropped
+  planted lines).
+- `report`: the compact copy-paste per-site verdict block (same as
+  `maxrouter bugs report`), also returned by the
+  `maxrouter_bug_bundle` MCP tool for no-Node installs.
 - Per-site structural diagnostics entries, re-projected to
   counts/enums/booleans (button labels, test IDs and composer names
   are dropped; planted or corrupt lines are counted as dropped,

@@ -478,25 +478,25 @@ test("conflicting switch while stalled refused; same target resumes", async () =
 
 test("duplicate picker labels, duplicate selection, trigger mismatch fail closed", async () => {
   const rows = [
-    { label: "fixture-model-a", selected: true },
-    { label: "fixture-model-a", selected: false },
-    { label: "fixture-model-b", selected: false }
+    { label: "fixture-model-a", selected: true, disabled: false, locked: false },
+    { label: "fixture-model-a", selected: false, disabled: false, locked: false },
+    { label: "fixture-model-b", selected: false, disabled: false, locked: false }
   ]
   expect(() => resolveArenaPickerIdentity("code",
-    { open: true, filter: "Code", rows }, { selectedLabel: "fixture-model-a",
+    { open: true, virtualized: false, complete: true, filter: "Code", searchQuery: null, rows }, { selectedLabel: "fixture-model-a",
       accountState: "signed-in", accountFingerprint: FP }))
     .toThrow("BROWSER_ARENA_SECTION_AMBIGUOUS")
-  expect(() => resolveArenaPickerIdentity("code", { open: true, filter: "Code", rows: [
-    { label: "fixture-model-a", selected: true },
-    { label: "fixture-model-b", selected: true }] },
+  expect(() => resolveArenaPickerIdentity("code", { open: true, virtualized: false, complete: true, filter: "Code", searchQuery: null, rows: [
+    { label: "fixture-model-a", selected: true, disabled: false, locked: false },
+    { label: "fixture-model-b", selected: true, disabled: false, locked: false }] },
     { accountState: "signed-in", accountFingerprint: FP }))
     .toThrow("BROWSER_ARENA_IDENTITY_UNPROVEN")
-  expect(() => resolveArenaPickerIdentity("code", { open: true, filter: "Code", rows: [
-    { label: "fixture-model-a", selected: true }] },
+  expect(() => resolveArenaPickerIdentity("code", { open: true, virtualized: false, complete: true, filter: "Code", searchQuery: null, rows: [
+    { label: "fixture-model-a", selected: true, disabled: false, locked: false }] },
     { selectedLabel: "fixture-model-b", accountState: "signed-in", accountFingerprint: FP }))
     .toThrow("BROWSER_ARENA_IDENTITY_DRIFT")
-  expect(() => resolveArenaPickerIdentity("code", { open: true, filter: "Code", rows: [
-    { label: "fixture-model-a", selected: true, locked: true }] },
+  expect(() => resolveArenaPickerIdentity("code", { open: true, virtualized: false, complete: true, filter: "Code", searchQuery: null, rows: [
+    { label: "fixture-model-a", selected: true, disabled: false, locked: true }] },
     { accountState: "signed-in", accountFingerprint: FP }))
     .toThrow("BROWSER_ARENA_SECTION_LOCKED")
   // Through the switcher: identity ambiguity after landing keeps the
@@ -505,7 +505,7 @@ test("duplicate picker labels, duplicate selection, trigger mismatch fail closed
   await rejectsWith(switcher.switchTo("code"),
     "BROWSER_ARENA_SECTION_AMBIGUOUS")
   expect(fixture.section).toBe("code")
-  fixture.setPickerRows([{ label: "fixture-model-a", selected: true }])
+  fixture.setPickerRows([{ label: "fixture-model-a", selected: true, disabled: false, locked: false }])
   const result = await switcher.resume()
   expect(result.section).toBe("code")
   expect(fixture.counters.activations).toEqual(["code"])
@@ -514,7 +514,7 @@ test("duplicate picker labels, duplicate selection, trigger mismatch fail closed
 test("virtualized picker: collected windows prove identity, gaps fail closed", async () => {
   const rows = Array.from({ length: 9 }, (_, i) => ({
     label: `fixture-model-${i}`, rowKey: `row-${i}`,
-    selected: i === 7 }))
+    selected: i === 7, disabled: false, locked: false }))
   const { fixture, switcher } = fixtureSwitcher({
     labels: { code: "fixture-model-7" }, pickerRows: rows,
     pickerWindowSize: 3 })
@@ -535,9 +535,9 @@ test("virtualized picker: collected windows prove identity, gaps fail closed", a
 
   // Duplicate label under two row keys across windows is ambiguous.
   const dupRows = [
-    { label: "fixture-model-a", rowKey: "row-1", selected: true },
-    { label: "fixture-model-b", rowKey: "row-2", selected: false },
-    { label: "fixture-model-a", rowKey: "row-3", selected: false }
+    { label: "fixture-model-a", rowKey: "row-1", selected: true, disabled: false, locked: false },
+    { label: "fixture-model-b", rowKey: "row-2", selected: false, disabled: false, locked: false },
+    { label: "fixture-model-a", rowKey: "row-3", selected: false, disabled: false, locked: false }
   ]
   const dup = fixtureSwitcher({ pickerRows: dupRows, pickerWindowSize: 2 })
   await rejectsWith(dup.switcher.switchTo("code"),
@@ -550,12 +550,12 @@ test("virtualized picker: collected windows prove identity, gaps fail closed", a
     return { open: true, virtualized: true, complete: windowIndex > 1,
       totalCount: null, rows: [
         { label: "fixture-model-a", rowKey: "row-1",
-          selected: windowIndex === 1 },
-        { label: "fixture-model-b", rowKey: "row-2", selected: false }] }
+          selected: windowIndex === 1, disabled: false, locked: false },
+        { label: "fixture-model-b", rowKey: "row-2", selected: false, disabled: false, locked: false }] }
   } }
   await rejectsWith(collectArenaPicker(driftingDriver,
     { open: true, virtualized: true, complete: false, totalCount: null,
-      rows: [{ label: "fixture-model-a", rowKey: "row-1", selected: true }] }),
+      rows: [{ label: "fixture-model-a", rowKey: "row-1", selected: true, disabled: false, locked: false }] }),
     "BROWSER_ARENA_IDENTITY_DRIFT")
 
   // Endless fresh windows stop at the bound, still unproven.
@@ -563,10 +563,10 @@ test("virtualized picker: collected windows prove identity, gaps fail closed", a
   const endless = { scrollPicker: async () => ({ open: true,
     virtualized: true, complete: false, totalCount: null,
     rows: [{ label: `fixture-model-${counter}`, rowKey: `row-${counter++}`,
-      selected: false }] }) }
+      selected: false, disabled: false, locked: false }] }) }
   await rejectsWith(collectArenaPicker(endless,
     { open: true, virtualized: true, complete: false, totalCount: null,
-      rows: [{ label: "fixture-model-x", rowKey: "row-x", selected: true }] },
+      rows: [{ label: "fixture-model-x", rowKey: "row-x", selected: true, disabled: false, locked: false }] },
     { maxWindows: 4 }), "BROWSER_ARENA_IDENTITY_UNPROVEN")
   expect(counter).toBeLessThanOrEqual(4)
 
@@ -574,7 +574,7 @@ test("virtualized picker: collected windows prove identity, gaps fail closed", a
   expect(() => resolveArenaPickerIdentity("code",
     { open: true, virtualized: false, complete: true, totalCount: 5,
       filter: "Code",
-      rows: [{ label: "fixture-model-a", selected: true }] },
+      rows: [{ label: "fixture-model-a", selected: true, disabled: false, locked: false }] },
     { accountState: "signed-in", accountFingerprint: FP }))
     .toThrow("BROWSER_ARENA_IDENTITY_UNPROVEN")
 })
@@ -725,7 +725,7 @@ test("requested and announcing phase snapshots restore without re-click or re-an
 test("virtualized picker repeating one window fails closed, bounded scrolls", async () => {
   const window = { open: true, virtualized: true, complete: false,
     totalCount: 10, rows: [{ label: "fixture-model-a", rowKey: "row-1",
-      selected: true }] }
+      selected: true, disabled: false, locked: false }] }
   let scrolls = 0
   const driver = { scrollPicker: async () => { scrolls++; return window } }
   await rejectsWith(collectArenaPicker(driver, window),

@@ -697,3 +697,23 @@ test("leases are also bounded in total across accounts", () => {
   for (const lease of held) lease.release()
   expect(leases.snapshot()).toEqual([])
 })
+
+test("store: PID reuse cannot deadlock the registry; ancient live-PID lock is reclaimed", async () => {
+  await withDir(async (root) => {
+    const file = join(root, "accounts.json")
+    const ancient = new Date(Date.now() - 61 * 60_000)
+    await fs.writeFile(`${file}.lock`,
+      JSON.stringify({ pid: process.pid, at: ancient.getTime() }))
+    await fs.utimes(`${file}.lock`, ancient, ancient)
+    const store = new AccountRegistryStore({ file, now: () => NOW })
+    const added = await store.add("arena", { label: "Work" })
+    expect(added.account).toMatchObject({ label: "Work", slot: 1 })
+    // A merely-old lock naming a live PID still fails closed.
+    const old = new Date(Date.now() - 11 * 60_000)
+    await fs.writeFile(`${file}.lock`,
+      JSON.stringify({ pid: process.pid, at: old.getTime() }))
+    await fs.utimes(`${file}.lock`, old, old)
+    await expect(store.add("duckai"))
+      .rejects.toMatchObject({ code: "ACCOUNT_REGISTRY_BUSY" })
+  })
+})

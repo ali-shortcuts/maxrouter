@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test"
+import { canCreateSymlink } from "../symlink-probe.mjs"
 import { EventEmitter } from "node:events"
 import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -163,11 +164,10 @@ test("untrusted endpoint identity is refused and the child is stopped", async ()
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
-test("planted DevToolsActivePort symlink refuses the launch", async () => {
-  if (process.platform === "win32") return
+test.skipIf(!canCreateSymlink)("planted DevToolsActivePort symlink refuses the launch", async () => {
   const dir = await mkdtemp(join(tmpdir(), "maxrouter-cdp-"))
   try {
-    await symlink("/tmp/elsewhere", join(dir, "DevToolsActivePort"))
+    await symlink(join(dir, "elsewhere"), join(dir, "DevToolsActivePort"))
     await expect(launchIsolatedBrowser({
       profileDir: dir, channel: "chrome", fileExists: async () => true,
       spawnImpl: () => { throw new Error("must not spawn") }

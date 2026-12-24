@@ -15,7 +15,9 @@
 //   still blocked (never guess clearance from a blank/foreign page)
 // - bounded wait; on timeout the profile/window stay preserved and
 //   the caller reports the exact 403 guidance again.
-import { hasVisibleChallengeState, observeAuthenticatedSession } from "./ui.mjs"
+import {
+  hasVisibleChallengeState, observeAuthenticatedSession, withBoundedRead
+} from "./ui.mjs"
 import { isSitePage } from "./sites.mjs"
 
 export const CLEARANCE_STATES = Object.freeze([
@@ -40,33 +42,49 @@ const LOGIN_LABELS = Object.freeze([
   "Log in", "Continue with Google", "Sign up", "Log in with Google"
 ])
 
+const READ_FAILED = Symbol("clearance-read-failed")
+export const CLEARANCE_PROBE_TIMEOUT_MS = 10_000
+
 // Structural probe of the live page. Reads only visible control
 // presence and the document title shape; never page text content,
 // cookies, or storage. Any read failure is unknown-drift/challenge,
-// never clearance.
-export async function probeClearanceState(page, site) {
+// never clearance. Every read shares one bounded budget: a hung
+// title/observe/evaluate is abandoned at the cap and reported as
+// unknown, never waited on forever.
+export async function probeClearanceState(page, site,
+  { timeoutMs = CLEARANCE_PROBE_TIMEOUT_MS } = {}) {
+  const budget = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? Math.min(Math.floor(timeoutMs), 60_000)
+    : CLEARANCE_PROBE_TIMEOUT_MS
+  const deadline = Date.now() + budget
+  const remaining = () => Math.max(0, deadline - Date.now())
   let onSite = false
   try { onSite = isSitePage(site, page.url()) } catch { onSite = false }
   // Interstitial title first: while the site's own check page is
   // up, polling must not evaluate script inside it at all — the
   // human is interacting there and observation stays title-only
-  // until the site itself moves the page on.
-  let interstitialTitle = false
-  try {
-    const title = await page.title()
-    interstitialTitle = typeof title === "string"
-      && /just a moment|attention required|checking your browser/i.test(title)
-  } catch { interstitialTitle = false }
-  if (interstitialTitle)
+  // until the site itself moves the page on. A title read that
+  // fails or times out proves nothing about which page is up, so
+  // it fails closed as unknown challenge with zero evaluation.
+  const title = remaining() > 0 && typeof page?.title === "function"
+    ? await withBoundedRead(() => page.title(), remaining(), READ_FAILED)
+    : READ_FAILED
+  if (typeof title !== "string")
+    return { state: "challenge", challenge: null, observed: null, loginControls: 0, onSite }
+  if (/just a moment|attention required|checking your browser/i.test(title))
     return { state: "challenge", challenge: true, observed: null, loginControls: 0, onSite }
-  const challenge = await hasVisibleChallengeState(page, { timeoutMs: 2000 })
-    .catch(() => null)
+  const challenge = remaining() > 0
+    ? await hasVisibleChallengeState(page,
+      { timeoutMs: Math.min(2000, remaining()) }).catch(() => null)
+    : null
   if (challenge !== false)
     return { state: "challenge", challenge, observed: null, loginControls: 0, onSite }
-  const observed = await observeAuthenticatedSession(page, site).catch(() => null)
-  let loginControls = 0
-  try {
-    loginControls = await page.evaluate((labels) => {
+  const observed = remaining() > 0
+    ? await withBoundedRead(
+      () => observeAuthenticatedSession(page, site), remaining(), null)
+    : null
+  const loginRead = remaining() > 0
+    ? await withBoundedRead(() => page.evaluate((labels) => {
       const visible = (node) => {
         const rect = node.getBoundingClientRect()
         if (rect.width <= 0 || rect.height <= 0) return false
@@ -82,8 +100,9 @@ export async function probeClearanceState(page, site) {
         if (labels.includes(label)) count += 1
       }
       return count
-    }, [...LOGIN_LABELS])
-  } catch { loginControls = 0 }
+    }, [...LOGIN_LABELS]), remaining(), 0)
+    : 0
+  let loginControls = loginRead
   if (!Number.isInteger(loginControls) || loginControls < 0) loginControls = 0
   return {
     state: classifyClearanceState({ challenge, observed, loginControls, onSite }),
@@ -107,31 +126,87 @@ const defaultSleep = (ms, signal) => new Promise((resolve) => {
 export async function waitForHumanClearance(page, site, {
   timeoutMs = 1_800_000, pollMs = 2000, signal = null,
   probe = probeClearanceState, sleep = defaultSleep, now = Date.now,
-  onState = null
+  onState = null, probeTimeoutMs = 15_000
 } = {}) {
-  const started = now()
-  const bound = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 1_800_000
-  const interval = Number.isFinite(pollMs) && pollMs >= 0 ? pollMs : 2000
+  const clock = () => {
+    const value = now()
+    return Number.isFinite(value) ? value : Date.now()
+  }
+  const started = clock()
+  const elapsed = () => Math.max(0, clock() - started)
+  const bound = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? Math.floor(timeoutMs) : 1_800_000
+  const interval = Number.isFinite(pollMs)
+    ? Math.max(25, Math.floor(pollMs)) : 2000
+  const probeCap = Number.isFinite(probeTimeoutMs) && probeTimeoutMs > 0
+    ? Math.min(Math.floor(probeTimeoutMs), 60_000) : 15_000
+  // Race one await against a real timer and the abort signal: a
+  // wedged probe/sleep is abandoned (late rejections swallowed),
+  // never allowed to outlive the human window or the abort.
+  const boundedAwait = (invoke, capMs) => new Promise((resolve) => {
+    let settled = false
+    const finish = (outcome) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener?.("abort", onAbort)
+      resolve(outcome)
+    }
+    const onAbort = () => finish({ status: "aborted" })
+    const timer = setTimeout(
+      () => finish({ status: "timeout" }), Math.max(0, capMs))
+    if (signal?.aborted) { finish({ status: "aborted" }); return }
+    // Zero budget: do not invoke the probe/sleep at all.
+    if (capMs <= 0) { finish({ status: "timeout" }); return }
+    signal?.addEventListener?.("abort", onAbort, { once: true })
+    Promise.resolve().then(invoke).then(
+      (value) => finish({ status: "ok", value }),
+      () => finish({ status: "error" }))
+  })
   let polls = 0
   let lastState = "challenge"
+  // Iteration cap is a second bound: a sleep/clock pair that never
+  // advances time cannot spin this loop forever.
+  const maxPolls = Math.ceil(bound / interval) + 4
   for (;;) {
-    if (signal?.aborted)
+    if (signal?.aborted || polls > maxPolls)
       return { cleared: false, state: lastState, polls,
-        elapsedMs: now() - started, aborted: true }
+        elapsedMs: elapsed(), aborted: signal?.aborted === true }
+    // Bound already reached: end with the last proven state
+    // instead of probing at zero budget and overwriting it with
+    // an unreadable-health guess.
+    if (polls > 0 && elapsed() >= bound)
+      return { cleared: false, state: lastState, polls,
+        elapsedMs: elapsed(), aborted: false }
     polls += 1
-    let result
-    try { result = await probe(page, site) }
-    catch { result = { state: "challenge" } }
+    const remaining = Math.max(0, bound - elapsed())
+    const outcome = await boundedAwait(
+      () => probe(page, site,
+        { timeoutMs: Math.min(probeCap, Math.max(1, remaining)) }),
+      Math.min(probeCap, remaining))
+    if (outcome.status === "aborted")
+      return { cleared: false, state: lastState, polls,
+        elapsedMs: elapsed(), aborted: true }
+    // A probe abandoned at its cap is unreadable health (still
+    // challenged), never clearance; the bounded window decides
+    // whether polling continues or the wait ends.
+    const result = outcome.status === "ok" ? outcome.value
+      : { state: "challenge" }
     lastState = CLEARANCE_STATES.includes(result?.state)
       ? result.state : "unknown-drift"
     try { onState?.(lastState, polls) } catch { /* observation only */ }
     if (lastState === "cleared-chat" || lastState === "cleared-login")
       return { cleared: true, state: lastState, polls,
-        elapsedMs: now() - started, aborted: false }
-    if (now() - started >= bound)
+        elapsedMs: elapsed(), aborted: false }
+    if (elapsed() >= bound)
       return { cleared: false, state: lastState, polls,
-        elapsedMs: now() - started, aborted: false }
-    await sleep(Math.min(interval, Math.max(0, bound - (now() - started))), signal)
+        elapsedMs: elapsed(), aborted: false }
+    const sleepMs = Math.min(interval, Math.max(0, bound - elapsed()))
+    const slept = await boundedAwait(
+      () => sleep(sleepMs, signal), sleepMs)
+    if (slept.status === "aborted")
+      return { cleared: false, state: lastState, polls,
+        elapsedMs: elapsed(), aborted: true }
   }
 }
 

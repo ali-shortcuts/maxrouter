@@ -5,7 +5,7 @@ import { runInspection } from "./inspect-controls.mjs"
 import { removeProfile, forgetPreservedMappingProfile, ensureProfileRootMigrated } from "../src/browser/profiles.mjs"
 import { connectionArgs, runConnection } from "../src/browser/connection-command.mjs"
 import { runAccountsCli, ACCOUNTS_CLI_USAGE } from "../src/browser/accounts-cli.mjs"
-import { appendBugRecord, bugMonitorPaths, bugMonitorSummary, exportBugMonitor, readBugEvents, siteBugMonitorSummary } from "../src/browser/bug-monitor.mjs"
+import { appendBugRecord, bugMonitorPaths, bugMonitorSummary, exportBugMonitor, readBugEvents, recordBugSelfTest, siteBugMonitorSummary } from "../src/browser/bug-monitor.mjs"
 import { randomUUID } from "node:crypto"
 import { existingBrowserCliBugRecord, sendExistingBrowserCommand } from "../src/browser/existing-browser.mjs"
 import {
@@ -15,7 +15,8 @@ import { cliErrorCode, formatCliError } from "../src/browser/cli-errors.mjs"
 import {
   existingBrowserResultGuidance, existingBrowserFailureGuidance
 } from "../src/browser/existing-browser-guidance.mjs"
-import { bugBundleGuidance, parseBugBundleArgs, writeBugBundle } from "../src/browser/bug-bundle.mjs"
+import { bugBundleGuidance, bugEnvironmentOf, parseBugBundleArgs, writeBugBundle } from "../src/browser/bug-bundle.mjs"
+import { formatBugReport } from "../src/browser/bug-report.mjs"
 import { runUninstall } from "../src/browser/uninstall.mjs"
 
 const argv = process.argv.slice(2)
@@ -32,6 +33,8 @@ Commands:
   bugs timeline [--site <site-id>] [--limit <n>]  (particle-level events in global order)
   bugs export [--json]  (write summary JSON; send it with maxrouter-bugs.jsonl)
   bugs bundle [--json] [--out <path>]  (ONE shareable file: sanitized monitor summary+events, per-site diagnostics, site status, version/commit; send only maxrouter-bug-bundle.json)
+  bugs report [--json]  (compact copy-paste per-site verdict block: state, exact root cause/stage, streak, worked-before, exact next step)
+  bugs self-test [--json]  (append one marked synthetic particle and read it back, proving recording works; excluded from verdicts/stats)
   connect <site-id> [--google | --cookies] [--account <slot>]  (local graphical desktop and interactive terminal)
   accounts list|add|rename|enable|disable|set-active|remove ...  (up to five accounts per site; see below)
   inspect <site-id>  (local graphical desktop and interactive terminal)
@@ -51,10 +54,19 @@ const bugsSiteIndex = bugsArgs.indexOf("--site")
 const bugsSite = bugsSiteIndex >= 0 ? bugsArgs[bugsSiteIndex + 1] : null
 const bugsLimitIndex = bugsArgs.indexOf("--limit")
 const bugsLimit = bugsLimitIndex >= 0 ? Number(bugsArgs[bugsLimitIndex + 1]) : 50
+const BUGS_SITE_IDS = ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
+const bugsSubcommands = bugsArgs.filter((arg) => ["export", "timeline", "report", "self-test"].includes(arg))
 const bugsValid = command === "bugs" && bugsArgs[0] !== "bundle"
-  && bugsArgs.every((arg, index) => ["export", "timeline", "--json", "--site", "--limit"].includes(arg)
+  // Contradictory or repeated flags are refused, never silently
+  // merged: two subcommands, duplicate --json/--site/--limit, and
+  // --limit outside timeline all used to be accepted and ignored.
+  && bugsSubcommands.length <= 1
+  && new Set(bugsArgs.filter((arg) => arg.startsWith("--"))).size
+    === bugsArgs.filter((arg) => arg.startsWith("--")).length
+  && (bugsLimitIndex < 0 || bugsArgs.includes("timeline"))
+  && bugsArgs.every((arg, index) => ["export", "timeline", "report", "self-test", "--json", "--site", "--limit"].includes(arg)
     || index === bugsSiteIndex + 1 || index === bugsLimitIndex + 1)
-  && (bugsSiteIndex < 0 || /^[a-z0-9][a-z0-9-]*$/.test(bugsSite || ""))
+  && (bugsSiteIndex < 0 || BUGS_SITE_IDS.includes(bugsSite))
   && (bugsLimitIndex < 0 || (Number.isInteger(bugsLimit) && bugsLimit >= 1 && bugsLimit <= 300))
 const bundleArgs = command === "bugs" ? parseBugBundleArgs(bugsArgs) : null
 if (bundleArgs) {
@@ -86,7 +98,21 @@ if (bundleArgs) {
     const exported = bugsArgs.includes("export") ? await exportBugMonitor() : null
     const summary = exported?.summary ?? await bugMonitorSummary()
     const json = bugsArgs.includes("--json")
-    if (bugsArgs.includes("timeline")) {
+    if (bugsArgs.includes("self-test")) {
+      const result = await recordBugSelfTest()
+      if (json) console.log(JSON.stringify(result, null, 2))
+      else console.log(result.ok
+        ? `Bug monitor self-test OK: recording works end to end (selfTests=${result.selfTestCount}, last=${result.lastSelfTestAt}). The synthetic particle is excluded from verdicts and stats.`
+        : `Bug monitor self-test FAILED: ${result.code}. Next action: ${result.nextAction}.`)
+      if (!result.ok) process.exitCode = 1
+    } else if (bugsArgs.includes("report")) {
+      const { events } = await readBugEvents({ limit: 300 })
+      const environment = await bugEnvironmentOf({ events, summary })
+      const report = formatBugReport(summary, environment)
+      if (json) console.log(JSON.stringify({
+        verdicts: summary.verdicts, environment, report }, null, 2))
+      else console.log(report)
+    } else if (bugsArgs.includes("timeline")) {
       const { events } = await readBugEvents({ site: bugsSite, limit: bugsLimit })
       if (json) console.log(JSON.stringify({ paths: bugMonitorPaths(), site: bugsSite, events }, null, 2))
       else console.log(events.map((event) => [

@@ -53,10 +53,12 @@ describe("package: the declared surface exists", () => {
   const internalDocs = [
     "docs/ACCEPTANCE-MATRIX.md", "docs/ARENA-PUBLIC-CATALOGUE.md",
     "docs/COMPLETION-PLAN.md", "docs/HANDOFF-2026-12-22-OWNER-CHANGES.md",
+    "docs/HANDOFF-2026-12-24-CI-TRUTH-WINDOWS-LANE.md",
     "docs/HANDOFF-2026-12-24-DISCOVERY-LANE.md",
     "docs/HANDOFF-2026-12-24-FIXER-LANE.md",
     "docs/HANDOFF-2026-12-24-LEGACY-MONITOR-LANE.md",
     "docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md",
+    "docs/HANDOFF-2026-12-24-BUG-MONITOR-POWER.md",
     "docs/HARDENING-PATTERNS.md",
     "docs/OSS-HARNESS-RESEARCH.md", "docs/PUBLIC-UI-REVIEW.md",
     "docs/READINESS.md", "docs/SEVEN-SITE-COMPLETION-AUDIT.md",
@@ -133,11 +135,12 @@ describe("package: exports match how each entry is loaded", () => {
     // opencode.mjs carries both faces: the eight named V1/Magpie provider
     // functions and the default { id, setup } OpenCode 2.x requires.
     // Pointing "." at opencode2.mjs alone gave root loaders zero providers.
-    expect(pkg.exports["."]).toBe("./opencode.mjs")
+    expect(pkg.exports["."].default).toBe("./opencode.mjs")
+    expect(pkg.exports["."].types).toBe("./opencode.d.mts")
   })
 
   test("the root entry exposes eight legacy providers plus 32 account slots, no default", async () => {
-    const rootEntry = await import(new URL(pkg.exports["."], root))
+    const rootEntry = await import(new URL(pkg.exports["."].default, root))
     const providers = [
       "ArenaAuthPlugin", "AskAIPlugin", "DeepSeekChatPlugin", "DuckAIPlugin", "G4FPlugin",
       "GemmaPlugin", "InfinallAuthPlugin", "T3ChatPlugin"
@@ -156,15 +159,17 @@ describe("package: exports match how each entry is loaded", () => {
   })
 
   test("the 2.x-only entry is reachable by its own export", () => {
-    expect(pkg.exports["./opencode2.mjs"]).toBe("./opencode2.mjs")
+    expect(pkg.exports["./opencode2.mjs"].default).toBe("./opencode2.mjs")
   })
 
   test("./server is the 2.x entry OpenCode 2.x loads", () => {
-    expect(pkg.exports["./server"]).toBe("./opencode2.mjs")
+    expect(pkg.exports["./server"].default).toBe("./opencode2.mjs")
+    expect(pkg.exports["./server"].types).toBe("./opencode2.d.mts")
   })
 
   test("index.mjs is explicitly exported for tests and tooling", () => {
-    expect(pkg.exports["./index.mjs"]).toBe("./index.mjs")
+    expect(pkg.exports["./index.mjs"].default).toBe("./index.mjs")
+    expect(pkg.exports["./index.mjs"].types).toBe("./index.d.mts")
   })
 
   test("main still points at the 1.x entry", () => {

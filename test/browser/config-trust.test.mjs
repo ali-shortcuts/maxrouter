@@ -11,6 +11,10 @@ import { readBoundedLocalText, localFileTrustIssues } from "../../src/browser/lo
 // while doctor only inspected the current config file. These fixtures
 // pin refusal at read time plus doctor warnings for BOTH files, with
 // no config path or value ever echoed.
+// POSIX mode-bit semantics only: Windows mode bits do not describe
+// ACLs, so world/group-writable assertions cannot run there. Pure
+// symlink-refusal tests use canCreateSymlink instead and run on
+// Windows whenever link creation is permitted.
 const posix = process.platform !== "win32"
 const ENV_KEYS = ["HOME", "USERPROFILE", "MAXROUTER_CONFIG_DIR", "MAXROUTER_CONFIG_DIR",
   "MAXROUTER_BROWSER_DIR", "MAXROUTER_BROWSER_DIR"]

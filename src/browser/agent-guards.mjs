@@ -255,8 +255,76 @@ export function snapshotGuardState(state) {
   return cloneState(state)
 }
 
+// Restore is strict, unlike the internal clone: a checkpointed
+// snapshot is untrusted input, so a malformed counter/hash/record
+// must refuse rather than silently reset to 0/null or drop the
+// record (resetting a repair streak or loop history would reopen
+// bounds the guard had already spent). Unknown fields refuse too:
+// hash-only state carries nothing else.
 export function restoreGuardState(snapshot) {
-  return cloneState(snapshot)
+  const bad = (detail) => { throw guardError(`guard snapshot ${detail}`) }
+  if (!plainObject(snapshot) || snapshot.version !== 1) bad("is missing or malformed")
+  const keys = ["version", "options", "toolSteps", "calls", "proseStreak",
+    "proseTotal", "driftStreak", "driftTotal", "driftKinds", "guidanceHash",
+    "errorGuidanceFor", "schemaBlockedHash", "schemaBlockedCount",
+    "schemaRepairStreak", "answerRepairStreak"]
+  if (Object.keys(snapshot).length !== keys.length
+    || keys.some((key) => !Object.hasOwn(snapshot, key)))
+    bad("has unknown or missing fields")
+  if (!plainObject(snapshot.options)
+    || Object.keys(snapshot.options).sort().join(",")
+      !== "maxToolSteps,repeatThreshold")
+    bad("options are malformed")
+  const options = normalizeOptions(snapshot.options)
+  const counter = (value, label) => {
+    if (!Number.isInteger(value) || value < 0 || value > 10_000)
+      bad(`${label} is malformed`)
+    return value
+  }
+  if (!Number.isInteger(snapshot.toolSteps) || snapshot.toolSteps < 0
+    || snapshot.toolSteps > 1_000_000) bad("toolSteps is malformed")
+  const hashOrNull = (value, label) => {
+    if (value !== null && !(typeof value === "string" && HASH_HEX.test(value)))
+      bad(`${label} is malformed`)
+    return value
+  }
+  if (!Array.isArray(snapshot.driftKinds) || snapshot.driftKinds.length > 8
+    || new Set(snapshot.driftKinds).size !== snapshot.driftKinds.length
+    || snapshot.driftKinds.some((kind) => !DRIFT_KINDS.has(kind)))
+    bad("driftKinds are malformed")
+  if (!Array.isArray(snapshot.calls)
+    || snapshot.calls.length > MAX_GUARD_HISTORY) bad("calls are malformed")
+  const calls = snapshot.calls.map((record) => {
+    if (!plainObject(record)
+      || Object.keys(record).sort().join(",")
+        !== "completed,hash,isError,name,resultHash"
+      || typeof record.hash !== "string" || !HASH_HEX.test(record.hash)
+      || typeof record.name !== "string" || !TOOL_NAME.test(record.name)
+      || typeof record.completed !== "boolean"
+      || typeof record.isError !== "boolean"
+      || (record.completed
+        ? !(typeof record.resultHash === "string"
+            && HASH_HEX.test(record.resultHash))
+        : record.resultHash !== null || record.isError))
+      bad("call record is malformed")
+    return { hash: record.hash, name: record.name,
+      resultHash: record.resultHash, isError: record.isError,
+      completed: record.completed }
+  })
+  return {
+    version: 1, options, toolSteps: snapshot.toolSteps, calls,
+    proseStreak: counter(snapshot.proseStreak, "proseStreak"),
+    proseTotal: counter(snapshot.proseTotal, "proseTotal"),
+    driftStreak: counter(snapshot.driftStreak, "driftStreak"),
+    driftTotal: counter(snapshot.driftTotal, "driftTotal"),
+    driftKinds: [...snapshot.driftKinds],
+    guidanceHash: hashOrNull(snapshot.guidanceHash, "guidanceHash"),
+    errorGuidanceFor: hashOrNull(snapshot.errorGuidanceFor, "errorGuidanceFor"),
+    schemaBlockedHash: hashOrNull(snapshot.schemaBlockedHash, "schemaBlockedHash"),
+    schemaBlockedCount: counter(snapshot.schemaBlockedCount, "schemaBlockedCount"),
+    schemaRepairStreak: counter(snapshot.schemaRepairStreak, "schemaRepairStreak"),
+    answerRepairStreak: counter(snapshot.answerRepairStreak, "answerRepairStreak")
+  }
 }
 
 // --- repair prompts --------------------------------------------------------
@@ -342,13 +410,14 @@ export function buildGuardRepairPrompt(decision, policy, attempt = 1, options = 
     default:
       lines.push("Reply with exactly one tool call in the exact format below, or a plain final answer.")
   }
+  const attemptLine =
+    `Guard repair attempt ${boundedAttempt} of ${MAX_GUARD_REPAIRS}.`
   if (options?.omitFormatBlock === true) {
-    lines.push(`Guard repair attempt ${boundedAttempt} of ${MAX_GUARD_REPAIRS}.`)
-    return lines.join("\n").slice(0, 4_000)
+    const head = lines.join("\n")
+    const room = 4_000 - attemptLine.length - 1
+    return `${head.slice(0, room)}\n${attemptLine}`
   }
-  const names = promptToolNames(policy)
-  if (names.length) lines.push(`Available tools: ${names.join(", ")}`)
-  lines.push(
+  const tail = [
     "Reply with exactly ONE tool call in this exact format and nothing else:",
     TOOL_CALL_OPEN,
     '{"name":"EXACT_TOOL_NAME","arguments":{}}',
@@ -357,9 +426,31 @@ export function buildGuardRepairPrompt(decision, policy, attempt = 1, options = 
       || decision.reason === "no-progress-cycle"
       ? "Or, if no tool is needed after all, give your final answer in plain text without either marker and without claiming an action that no tool result confirms."
       : "Do not add Markdown fences, explanation, or text outside the markers.",
-    `Guard repair attempt ${boundedAttempt} of ${MAX_GUARD_REPAIRS}.`
-  )
-  return lines.join("\n").slice(0, 4_000)
+    attemptLine
+  ]
+  // The format block is the point of the repair prompt: budget the
+  // available-tools list to whatever room the head+tail leave, so
+  // many/long tool names can never truncate the markers away.
+  const names = promptToolNames(policy)
+  if (names.length) {
+    const fixed = [...lines, ...tail].join("\n").length + 1
+    let room = 4_000 - fixed - "Available tools: ".length
+    const shown = []
+    for (const name of names) {
+      const cost = name.length + (shown.length ? 2 : 0)
+      const omitted = names.length - shown.length - 1
+      const suffix = omitted > 0 ? ` (+${omitted} more)` : ""
+      if (cost + suffix.length > room) break
+      shown.push(name)
+      room -= cost
+    }
+    if (shown.length) {
+      const omitted = names.length - shown.length
+      lines.push(`Available tools: ${shown.join(", ")}`
+        + (omitted > 0 ? ` (+${omitted} more)` : ""))
+    }
+  }
+  return [...lines, ...tail].join("\n").slice(0, 4_000)
 }
 
 function repairDecision(state, decision, policy, options = {}) {
@@ -921,7 +1012,13 @@ const DRIFT_SHAPES = [
  */
 export function detectMarkerDrift(text) {
   if (typeof text !== "string") throw guardError("answer text must be a string")
-  const bounded = text.length > MAX_SCAN_CHARS ? text.slice(0, MAX_SCAN_CHARS) : text
+  // Head+tail windows: a drifted envelope appended after a long
+  // answer must not escape the scan bound (head-only scanning read
+  // it as plain text), and a long exact envelope keeps both its
+  // opening and closing markers in view.
+  const bounded = text.length > MAX_SCAN_CHARS
+    ? `${text.slice(0, MAX_SCAN_CHARS / 2)}\n${text.slice(-MAX_SCAN_CHARS / 2)}`
+    : text
   const value = trimEnvelopeBoundary(bounded)
   const exactEnvelope = (value.startsWith(TOOL_CALL_OPEN) && value.endsWith(TOOL_CALL_CLOSE))
     || (value.startsWith(LEGACY_TOOL_CALL_OPEN) && value.endsWith(LEGACY_TOOL_CALL_CLOSE))

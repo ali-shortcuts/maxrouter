@@ -16,6 +16,9 @@ import {
 import { validFingerprint } from "./hardening.mjs"
 import { ensureProfileRootMigrated } from "./profiles.mjs"
 import { localFileTrustIssues, trustIssueRefuses, renameAtomic } from "./local-text.mjs"
+import { formatBugReport } from "./bug-report.mjs"
+import { access } from "node:fs/promises"
+import { constants as fsAccessConstants } from "node:fs"
 
 // One-command bug bundle (owner lane K): `maxrouter bugs bundle`
 // collects everything support asks for into ONE shareable file, so
@@ -215,7 +218,164 @@ function summaryOf(summary) {
       missingGlobalSeq: boundedInt(integrity.missingGlobalSeq, 1_000_000) ?? 0,
       outOfOrderGlobalSeq: boundedInt(integrity.outOfOrderGlobalSeq, 1_000_000) ?? 0
     },
-    latestBySite
+    latestBySite,
+    verdicts: verdictsOf(source.verdicts),
+    selfTest: {
+      count: boundedInt(source.selfTest?.count, 1_000_000) ?? 0,
+      lastAt: typeof source.selfTest?.lastAt === "string"
+        && !Number.isNaN(Date.parse(source.selfTest.lastAt))
+        ? new Date(source.selfTest.lastAt).toISOString() : null
+    }
+  }
+}
+
+const VERDICT_STATES = new Set(["working", "blocked-login",
+  "blocked-layout", "blocked-catalogue", "bridge-down",
+  "unsupported-by-design", "blocked-human-verification",
+  "blocked-terms", "blocked-network", "blocked-uncertain",
+  "blocked-other", "unknown-no-evidence"])
+const isoOrNull = (value) => typeof value === "string"
+  && !Number.isNaN(Date.parse(value))
+  ? new Date(value).toISOString() : null
+// Per-site verdicts re-projected field by field (allowlist only):
+// state, exact next step, last success/failure cause chain, streak,
+// regression flags. Raw summary objects never ride in as-is.
+function verdictsOf(value) {
+  const verdicts = {}
+  if (!plain(value)) return verdicts
+  for (const [site, entry] of Object.entries(value)) {
+    if (!SITE_IDS.has(site) || !plain(entry)) continue
+    const failure = plain(entry.lastFailure) ? entry.lastFailure : null
+    const evidence = plain(failure?.evidence) ? failure.evidence : null
+    const fields = (list) => Array.isArray(list)
+      ? list.filter((field) => tokenOrNull(field)).slice(0, 16) : []
+    verdicts[site] = {
+      site,
+      state: VERDICT_STATES.has(entry.state)
+        ? entry.state : "unknown-no-evidence",
+      nextStep: tokenOrNull(entry.nextStep),
+      events: boundedInt(entry.events, 1_000_000) ?? 0,
+      successes: boundedInt(entry.successes, 1_000_000) ?? 0,
+      failures: boundedInt(entry.failures, 1_000_000) ?? 0,
+      lastSuccessAt: isoOrNull(entry.lastSuccessAt),
+      lastFailureAt: isoOrNull(entry.lastFailureAt),
+      lastFailure: failure ? {
+        timestamp: isoOrNull(failure.timestamp),
+        operation: tokenOrNull(failure.operation),
+        stage: typeof failure.stage === "string"
+          && STAGE.test(failure.stage) ? failure.stage : null,
+        outcome: tokenOrNull(failure.outcome),
+        errorCode: typeof failure.errorCode === "string"
+          && CODE.test(failure.errorCode) ? failure.errorCode : null,
+        errorClass: tokenOrNull(failure.errorClass),
+        cause: tokenOrNull(failure.cause),
+        rootCause: tokenOrNull(failure.rootCause),
+        innerStage: tokenOrNull(failure.innerStage),
+        validationField: tokenOrNull(failure.validationField),
+        identityField: tokenOrNull(failure.identityField),
+        authState: tokenOrNull(failure.authState),
+        quotaGate: tokenOrNull(failure.quotaGate),
+        dispatchedState: ["dispatched", "not-dispatched", "unknown"]
+          .includes(failure.dispatchedState)
+          ? failure.dispatchedState : "unknown",
+        evidence: evidence ? {
+          present: fields(evidence.present),
+          missing: fields(evidence.missing),
+          complete: evidence.complete === true,
+          completeWith: tokenOrNull(evidence.completeWith)
+        } : null,
+        nextAction: tokenOrNull(failure.nextAction)
+      } : null,
+      failureStreak: boundedInt(entry.failureStreak, 1_000_000) ?? 0,
+      workedBefore: entry.workedBefore === true,
+      brokeAt: isoOrNull(entry.brokeAt),
+      newCauseSinceLastSuccess: entry.newCauseSinceLastSuccess === true,
+      latestFailureFirstSeenAt: isoOrNull(entry.latestFailureFirstSeenAt),
+      latestFailureCount: boundedInt(entry.latestFailureCount, 1_000_000) ?? 0,
+      latestFailureIsRepeat: entry.latestFailureIsRepeat === true
+    }
+  }
+  return verdicts
+}
+
+// Environment fingerprint: versions/skew/runtime/platform/browser
+// kind/root kind/monitor folder state/recording/integrity. Enums and
+// bounded versions only; no local path, username or executable path.
+export async function bugEnvironmentOf({ doctorReport = null,
+  events = [], summary = null, root } = {}) {
+  const info = buildInfo()
+  const latestVersion = (key) => {
+    for (const event of [...events].reverse()) {
+      const value = event?.detail?.[key]
+      if (/^\d+\.\d+$/.test(value || "")) return value
+    }
+    return null
+  }
+  const extensionVersion = latestVersion("extensionVersion")
+  const hostVersion = latestVersion("hostVersion")
+  const compare = (a, b) => {
+    const [aMajor, aMinor] = a.split(".").map(Number)
+    const [bMajor, bMinor] = b.split(".").map(Number)
+    return aMajor - bMajor || aMinor - bMinor
+  }
+  const versionSkew = !extensionVersion || !hostVersion ? "unknown"
+    : compare(extensionVersion, hostVersion) === 0 ? "in-sync"
+    : compare(extensionVersion, hostVersion) < 0
+      ? "extension-older" : "host-older"
+  const channels = new Set((Array.isArray(doctorReport?.sites)
+    ? doctorReport.sites : [])
+    .map((site) => site?.browser?.effectiveChannel ?? site?.channel)
+    .filter((channel) => ["chrome", "msedge", "chromium"].includes(channel)))
+  const browserKind = channels.size === 1 ? [...channels][0]
+    : channels.size > 1 ? "mixed" : "unknown"
+  let bugMonitorFolderState = "unknown"
+  try {
+    const dir = dirname(bugMonitorPaths(root ? { root } : {}).events)
+    const stat = await lstat(dir)
+    if (!stat.isDirectory() || stat.isSymbolicLink()
+      || localFileTrustIssues({ dir: stat }).some(trustIssueRefuses))
+      bugMonitorFolderState = "unsafe"
+    else {
+      await access(dir, fsAccessConstants.W_OK)
+      bugMonitorFolderState = "writable"
+    }
+  } catch (error) {
+    bugMonitorFolderState = error?.code === "ENOENT" ? "absent"
+      : error?.code === "EACCES" || error?.code === "EPERM"
+        ? "not-writable" : "unknown"
+  }
+  const integrity = plain(summary?.integrity) ? summary.integrity : {}
+  return {
+    maxrouterVersion: info.version,
+    extensionVersion, hostVersion, versionSkew,
+    runtime: info.runtime, runtimeVersion: info.runtimeVersion,
+    nodeVersion: info.node,
+    bunVersion: info.runtime === "bun" ? info.runtimeVersion : null,
+    platform: process.platform, arch: process.arch,
+    browserKind,
+    rootKind: ["current", "legacy", "pinned"]
+      .includes(doctorReport?.profileRoot?.rootKind)
+      ? doctorReport.profileRoot.rootKind : "unknown",
+    rootState: tokenOrNull(doctorReport?.profileRoot?.state),
+    bugMonitorFolderState,
+    recordingEnabled: bugMonitorEnabled(),
+    eventCounts: {
+      events: boundedInt(summary?.totals?.events, 1_000_000) ?? 0,
+      failures: boundedInt(summary?.totals?.failures, 1_000_000) ?? 0,
+      successes: boundedInt(summary?.totals?.successes, 1_000_000) ?? 0,
+      selfTests: boundedInt(summary?.selfTest?.count, 1_000_000) ?? 0
+    },
+    integrity: {
+      droppedLines: boundedInt(integrity.droppedLines, 1_000_000) ?? 0,
+      oversized: integrity.oversized === true,
+      missingGlobalSeq: boundedInt(integrity.missingGlobalSeq, 1_000_000) ?? 0,
+      duplicateGlobalSeq:
+        boundedInt(integrity.duplicateGlobalSeq, 1_000_000) ?? 0,
+      outOfOrderGlobalSeq:
+        boundedInt(integrity.outOfOrderGlobalSeq, 1_000_000) ?? 0,
+      startedWithoutTerminal:
+        boundedInt(integrity.startedWithoutTerminal, 1_000_000) ?? 0
+    }
   }
 }
 
@@ -401,6 +561,9 @@ export async function collectBugBundle({ root, doctor = runDoctor } = {}) {
     doctorError = CODE.test(code) ? code : "BROWSER_DOCTOR_FAILED"
   }
   const info = buildInfo()
+  const projectedSummary = summaryOf(exported.summary)
+  const environment = await bugEnvironmentOf({
+    doctorReport, events, summary: exported.summary, root })
   return {
     schema: BUG_BUNDLE_SCHEMA,
     generatedAt: new Date().toISOString(),
@@ -416,11 +579,13 @@ export async function collectBugBundle({ root, doctor = runDoctor } = {}) {
     monitor: {
       files: { ...BUG_MONITOR_FILENAMES },
       recordingEnabled: bugMonitorEnabled(),
-      summary: summaryOf(exported.summary),
+      summary: projectedSummary,
       events,
       droppedLines,
       oversized
     },
+    environment,
+    report: formatBugReport(projectedSummary, environment),
     diagnostics: { sites: await diagnosticsOf(root) },
     siteStatus: siteStatusOf(doctorReport, exported.summary),
     doctor: {

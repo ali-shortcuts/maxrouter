@@ -222,7 +222,7 @@ export function createArenaSimulator(options = {}) {
     challenge: state.challenge, rateLimited: state.rateLimited,
     httpStatus: state.httpStatus, locked: state.locked,
     loginRequired: state.loginRequired,
-    termsRequired: state.termsRequired,
+    termsRequired: state.termsRequired, termsGate: false,
     accountState: state.accountState,
     accountFingerprint: state.accountState === "signed-in"
       ? state.accountFingerprint : null,
