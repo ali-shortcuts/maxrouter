@@ -72,16 +72,16 @@ Use the standard local `mcpServers` shape in the client's project configuration,
       "command": "node",
       "args": ["/absolute/path/to/installed/package/bin/maxrouter-mcp.mjs"],
       "env": {
-        "MAXROUTER_CONFIG_DIR": "/absolute/path/to/private/maxrouter-config"
+        "MAXROUTER_CONFIG_DIR": "/absolute/path/to/.local/share/maxrouter/config"
       }
     }
   }
 }
 ```
 
-Client configuration location/enablement can vary by Claude Code version. An isolated Linux smoke with installed Claude Code **2.1.337** recognized the installed package as a connected stdio MCP server. This is client configuration/health evidence only, not an authenticated Claude Code session or live invocation of all four browser tools. Do not place cookies, passwords, API keys or transcripts in MCP configuration.
+Client configuration location/enablement can vary by Claude Code version. An isolated Linux smoke with installed Claude Code **2.1.337** recognized the installed package as a connected stdio MCP server. This is client configuration/health evidence only, not an authenticated Claude Code session or live invocation of all eight browser tools. Do not place cookies, passwords, API keys or transcripts in MCP configuration.
 
-The executable is `maxrouter-mcp` (pre-rename alias `opencode-multiverse-mcp` still works). It uses **stdio only**, opens no HTTP listener and emits protocol output only on stdout. Diagnostics are bounded and credentials/raw browser errors are not emitted. The MCP SDK is a local protocol dependency, not a provider SDK. It is not used to serve HTTP, OAuth or an upstream transport.
+The executable is `maxrouter-mcp`; there is no pre-rename alias (the old `opencode-multiverse-mcp` name was removed and does not work). It uses **stdio only**, opens no HTTP listener and emits protocol output only on stdout. Diagnostics are bounded and credentials/raw browser errors are not emitted. The MCP SDK is a local protocol dependency, not a provider SDK. It is not used to serve HTTP, OAuth or an upstream transport.
 
 ### Optional installed Claude Code health smoke
 
@@ -102,6 +102,8 @@ Client health is distinct from live use: the remaining acceptance gate is an aut
 - `maxrouter_chat`: `site`, discovered `model`, full exact `messages`, stable `agent`, and `conversationId`. Returns confirmed text, local conversation ID and cache status. No automatic retry/failover.
 - `maxrouter_close_conversation`: close that agent's managed local tab; does not delete website history.
 - `maxrouter_model_test`: tiered L0–L5 model-test protocol for one exact identity; dispatch-free by default, blocked/inconclusive results claim no tier.
+- `maxrouter_accounts`: manage the up-to-five accounts per site (`list|add|rename|enable|disable|set-active|remove|connect`); `connect` launches nothing and returns the exact CLI/host next step for that account's isolated profile. Results never carry an email, cookie, profile reference or path.
+- `maxrouter_bug_bundle`: write the one shareable bug bundle (`maxrouter-bug-bundle.json`, allowlist-only) into the one bug-monitor folder (`~/.local/share/maxrouter/bug-monitor/`) and return its exact local path — the no-Node route for Magpie-only installs; send only that one file for support. Opens no browser, sends no chat, uploads nothing.
 - `maxrouter_status`: read-only checkpoint/stall/discovery status for a site; opens no browser and resumes or replays nothing.
 
 No `multiverse_*` aliases are registered.

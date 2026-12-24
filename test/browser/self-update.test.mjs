@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { canCreateSymlink } from "../symlink-probe.mjs"
 import { createHash } from "node:crypto"
 import { gzipSync } from "node:zlib"
 import {
@@ -54,7 +55,19 @@ function packageFiles(version, extra = {}) {
       version, key: EXISTING_BROWSER_EXTENSION_KEY
     }),
     "package/extension/background.js": `// background ${version}\n`,
+    "package/extension/content.js": `// content ${version}\n`,
+    "package/extension/popup.html": `<!-- popup ${version} -->\n`,
+    "package/extension/popup.js": `// popup ${version}\n`,
+    "package/extension/update.js": `// update ${version}\n`,
+    "package/extension/update.css": `/* update ${version} */\n`,
     "package/bin/maxrouter-native-host.mjs": `// host ${version}\n`,
+    "package/bin/maxrouter.mjs": `// cli ${version}\n`,
+    "package/bin/maxrouter-mcp.mjs": `// mcp ${version}\n`,
+    "package/src/browser/self-update.mjs": `// self-update ${version}\n`,
+    "package/src/browser/existing-browser.mjs": `// bridge ${version}\n`,
+    "package/src/browser/extension-popup.mjs": `// popup-host ${version}\n`,
+    "package/src/browser/profiles.mjs": `// profiles ${version}\n`,
+    "package/src/browser/bug-monitor.mjs": `// monitor ${version}\n`,
     ...extra
   }
 }
@@ -206,15 +219,18 @@ describe("self-update apply", () => {
     const tarball = tarGz(Object.entries(packageFiles("0.7", {
       "package/extension/update.js": "// update ui 0.7\n"
     })).map(([name, body]) => tarEntry(name, body)))
-    const sbom = Buffer.from('{"bomFormat":"CycloneDX"}')
+    const sbom = Buffer.from(JSON.stringify({
+      bomFormat: "CycloneDX", specVersion: "1.5",
+      metadata: { component: { name: "maxrouter", version: "0.7.0",
+        purl: "pkg:npm/maxrouter@0.7.0" } }, components: [] }))
     const { root, installRoot, stateDir } = await makeInstall("0.6",
-      installedFiles("0.6", { "package/old-only.txt": "old\n" }))
+      installedFiles("0.6", { "package/extension/old-only.txt": "old\n" }))
     try {
-      // Previous update recorded old-only.txt as shipped; 0.7 drops it.
+      // Previous update recorded extension/old-only.txt as shipped; 0.7 drops it.
       await mkdir(stateDir, { recursive: true })
       await writeFile(join(stateDir, "installed-files.json"), JSON.stringify({
         version: "0.6",
-        files: [...Object.keys(installedFiles("0.6")), "old-only.txt"]
+        files: [...Object.keys(installedFiles("0.6")), "extension/old-only.txt"]
       }))
       const deps = { installRoot, stateDir,
         fetchImpl: fakeFetch("0.7", tarball, sbom) }
@@ -230,7 +246,7 @@ describe("self-update apply", () => {
         "utf8")).toContain("0.7")
       expect(await readFile(join(installRoot, "extension/update.js"),
         "utf8")).toContain("0.7")
-      await expect(lstat(join(installRoot, "old-only.txt"))).rejects.toThrow()
+      await expect(lstat(join(installRoot, "extension/old-only.txt"))).rejects.toThrow()
       const state = JSON.parse(await readFile(
         join(stateDir, "installed-files.json"), "utf8"))
       expect(state.version).toBe("0.7")
@@ -267,8 +283,8 @@ describe("self-update apply", () => {
         { type: "self-update-apply", requestId: "upd-digest01" },
         { installRoot, stateDir, fetchImpl })
       expect(reply.ok).toBe(false)
-      expect(["SELF_UPDATE_DIGEST_MISMATCH",
-        "SELF_UPDATE_DOWNLOAD_TOO_LARGE"]).toContain(reply.error)
+      // Appended byte = size mismatch, named exactly (not digest).
+      expect(reply.error).toBe("SELF_UPDATE_SIZE_MISMATCH")
       expect(await readFile(join(installRoot, "extension/background.js"),
         "utf8")).toContain("0.6")
     } finally { await rm(root, { recursive: true, force: true }) }
@@ -278,7 +294,7 @@ describe("self-update apply", () => {
       installedFiles("0.6"))
     try {
       const files = Object.entries(packageFiles("0.7", {
-        "package/extension/update.js": "// new\n"
+        "package/extension/new-only.js": "// new\n"
       })).map(([path, body]) => ({ path, data: Buffer.from(body) }))
       let applied = 0
       await expect(applyExtractedUpdate({
@@ -291,13 +307,16 @@ describe("self-update apply", () => {
         "utf8")).toContain("0.6")
       expect(JSON.parse(await readFile(
         join(installRoot, "package.json"), "utf8")).version).toBe("0.6.0")
-      await expect(lstat(join(installRoot, "extension/update.js")))
+      await expect(lstat(join(installRoot, "extension/new-only.js")))
         .rejects.toThrow()
+      // Pre-existing files are restored, not deleted.
+      expect(await readFile(join(installRoot, "extension/update.js"),
+        "utf8")).toContain("0.6")
     } finally { await rm(root, { recursive: true, force: true }) }
   })
   // Symlink creation needs a privilege Windows CI may not grant;
-  // the refusal logic itself is platform-independent.
-  test.skipIf(process.platform === "win32")(
+  // probe-gated so it runs wherever creation is possible.
+  test.skipIf(!canCreateSymlink)(
     "symlinked target refuses before any write", async () => {
     const { root, installRoot, stateDir } = await makeInstall("0.6",
       installedFiles("0.6"))

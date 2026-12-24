@@ -226,17 +226,33 @@ export function createHostTurnDeadline({
     // the precise timeout error once the deadline truly expires
     // (challenge credit keeps pushing it out only up to the cap).
     // The underlying work is not cancelled here; dispatch gates
-    // assert the deadline so expired work never sends later.
+    // assert the deadline so expired work never sends later. The
+    // returned promise carries cancel(): once the caller's race
+    // settles, cancel stops the polling timer instead of waking
+    // every 250ms until the (possibly far) deadline. A cancelled
+    // promise simply never settles; cancel is idempotent.
     expiryPromise(stage, options = {}) {
-      return new Promise((_, reject) => {
+      let timer = null
+      let cancelled = false
+      const promise = new Promise((_, reject) => {
         const check = () => {
+          if (cancelled) return
           if (expired()) { reject(timeoutError(stage, options)); return }
           const wait = Math.min(Math.max(10, remainingMs()), 250)
-          const timer = setTimeout(check, wait)
-          timer.unref?.()
+          timer = setTimeout(check, wait)
+          // No unref: expiryPromise is raced by an awaiting
+          // caller; an unref'd poll lets the event loop drain
+          // while the race is still pending when nothing else
+          // holds it. cancel() clears the timer on settle.
         }
         check()
       })
+      promise.cancel = () => {
+        cancelled = true
+        if (timer) clearTimeout(timer)
+        timer = null
+      }
+      return promise
     }
   })
 }

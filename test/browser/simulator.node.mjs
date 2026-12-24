@@ -3,6 +3,8 @@
 // Simulator evidence only: this never proves a live site or host.
 import { before, after, test } from "node:test"
 import assert from "node:assert/strict"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { chromium } from "playwright-core"
 import { assertReady, sendChat } from "../../src/browser/ui.mjs"
 import { siteById } from "../../src/browser/sites.mjs"
@@ -11,7 +13,7 @@ import {
   redactAriaSnapshot, buildSimulatorReport
 } from "../simulator/simulator.mjs"
 
-process.env.MAXROUTER_BROWSER_DIR ||= "/tmp/oma-simulator-diagnostics"
+process.env.MAXROUTER_BROWSER_DIR ||= join(tmpdir(), "maxrouter-simulator-diagnostics")
 const site = siteById("duckai")
 const byId = Object.fromEntries(SIMULATOR_SCENARIOS.map((s) => [s.id, s]))
 let browser
@@ -20,9 +22,9 @@ before(async () => {
     headless: true,
     ...(process.env.MAXROUTER_TEST_CHROMIUM
       ? { executablePath: process.env.MAXROUTER_TEST_CHROMIUM } : {}),
-    // Root VMs only: MULTIVERSE_TEST_NO_SANDBOX=1. Production never does this.
+    // Root VMs only: MAXROUTER_TEST_NO_SANDBOX=1. Production never does this.
     args: ["--disable-dev-shm-usage",
-      ...(process.env.MULTIVERSE_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])]
+      ...(process.env.MAXROUTER_TEST_NO_SANDBOX ? ["--no-sandbox"] : [])]
   })
 })
 after(async () => { await browser?.close() })
@@ -72,9 +74,14 @@ test("simulator happy + slow-stream pass through the real driver, one dispatch e
 test("simulator gates dispatch zero times and stay inconclusive", async () => {
   for (const id of ["gate-403", "gate-429", "challenge", "login-gate", "duplicate-composer"]) {
     await run(id, async (page) => {
+      // 3s budget is deliberate: prep settle is deadline-capped and an
+      // expired budget rechecks the gate, so every gate must fail with
+      // its precise code inside the budget even on a slow Windows
+      // runner — never BROWSER_HOST_TURN_TIMEOUT, never a dispatch.
       await assert.rejects(
         sendChat(page, site, SIMULATOR_SELECTORS, { prompt: "hello", timeoutMs: 3000 }),
-        /BROWSER_(CAPTCHA_REQUIRED|LOGIN_REQUIRED|LAYOUT_CHANGED|UI_TIMEOUT|CATALOGUE_UNAVAILABLE)/)
+        /BROWSER_(CAPTCHA_REQUIRED|LOGIN_REQUIRED|LAYOUT_CHANGED|UI_TIMEOUT|CATALOGUE_UNAVAILABLE)/,
+        `${id}: gate must fail precise inside the 3s budget`)
       return byId[id].expectedOutcome
     })
   }

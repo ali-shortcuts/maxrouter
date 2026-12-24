@@ -143,7 +143,12 @@ function projectMessage(message: GenerateOptions["messages"][number]): Projected
   // not a runtime crash the host cannot classify.
   if (!message || typeof message !== "object" || Array.isArray(message))
     throw new Error("INVALID_MESSAGES")
-  const blocks = Array.isArray(message.content) ? message.content : []
+  // Some host builds carry plain string content; that is one text
+  // block, not empty history. Anything else non-array fails below
+  // as empty/invalid exactly as before.
+  const blocks = Array.isArray(message.content) ? message.content
+    : typeof message.content === "string"
+      ? [{ type: "text", text: message.content }] : []
   const texts: string[] = []
   const toolCalls: Array<{ id: string; name: string; arguments: string }> = []
   for (const block of blocks) {
@@ -242,7 +247,7 @@ export function browserChatRequest(
   // layer re-validates it before any website turn.
   const rawChoice = (options as unknown as Record<string, unknown>).toolChoice
   let toolChoice: HarnessChat["toolChoice"]
-  if (rawChoice !== undefined) {
+  if (rawChoice !== undefined && rawChoice !== null) {
     const offered = new Set((tools ?? []).map((tool) => tool.function.name))
     const named = rawChoice && typeof rawChoice === "object"
       && !Array.isArray(rawChoice)
@@ -260,6 +265,10 @@ export function browserChatRequest(
   // "none" offers no schemas at all (and needs no session identity
   // for tools it will never use); the choice itself still forwards.
   if (toolChoice === "none") tools = undefined
+  // "required" with no offered tool can never be honoured; refuse
+  // precisely instead of forwarding an unsatisfiable instruction.
+  if (toolChoice === "required" && !tools?.length)
+    throw new Error("BROWSER_TOOL_SCHEMA_INVALID")
   const hasHistory = options.messages.some((message) =>
     message && typeof message === "object"
     && (message.role === "assistant" || message.role === "tool"))
@@ -1552,4 +1561,32 @@ export function sanitizedAbortReason(): Error {
   reason.name = "AbortError"
   reason.stack = undefined
   return reason
+}
+
+/**
+ * Await `work`, but stop waiting promptly when `signal` aborts. The
+ * underlying work is NOT cancelled (catalogue discovery is coalesced
+ * across callers and sends no chat; one caller aborting must not kill
+ * another caller's discovery) — only this caller's wait ends, with the
+ * sanitized abort stub. The abort listener is always removed when the
+ * wait settles either way: a long-lived host signal reused across many
+ * turns must not accumulate one listener per resolve/gate call.
+ */
+export async function awaitWithAbort<T>(
+  work: Promise<T>, signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return work
+  if (signal.aborted) throw sanitizedAbortReason()
+  let onAbort: (() => void) | undefined
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(sanitizedAbortReason())
+        signal.addEventListener("abort", onAbort, { once: true })
+      }),
+    ])
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort)
+  }
 }

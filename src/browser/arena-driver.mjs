@@ -20,6 +20,8 @@
 // control fails closed with zero dispatch. An uncertain dispatched
 // turn is recorded as uncertain and never resent.
 import { createHash } from "node:crypto"
+import { AsyncLocalStorage } from "node:async_hooks"
+import { createHostTurnDeadline } from "./turn-deadline.mjs"
 import { classifyArenaPickerLabel, isSitePage, siteById } from "./sites.mjs"
 import { createModelIdentity } from "./model-identity.mjs"
 import { hasVisibleChallenge } from "./ui.mjs"
@@ -27,11 +29,34 @@ import { hasVisibleChallenge } from "./ui.mjs"
 const freeze = (value) => Object.freeze(value)
 const digest = (text) => createHash("sha256").update(text).digest("hex")
 const delay = (ms, signal) => new Promise((resolve, reject) => {
-  const timer = setTimeout(resolve, ms)
-  signal?.addEventListener?.("abort", () => {
-    clearTimeout(timer); reject(signal.reason)
-  }, { once: true })
+  if (signal?.aborted) { reject(signal.reason); return }
+  const onAbort = () => { clearTimeout(timer); reject(signal.reason) }
+  const timer = setTimeout(() => {
+    signal?.removeEventListener?.("abort", onAbort); resolve()
+  }, ms)
+  signal?.addEventListener?.("abort", onAbort, { once: true })
 })
+// Bounded observation windows (mirrors DeepSeek/generic): a NaN or
+// infinite caller value must never mint an unbounded completion
+// loop (every deadline comparison against NaN is false forever);
+// invalid values fall back to the documented defaults, every
+// window is capped.
+export function arenaObservationBounds({
+  timeoutMs = 120_000, captchaWaitMs = 300_000 } = {}) {
+  return freeze({
+    timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.min(Math.floor(timeoutMs), 600_000) : 120_000,
+    captchaWaitMs: Number.isFinite(captchaWaitMs)
+      ? Math.min(Math.max(0, Math.floor(captchaWaitMs)), 900_000)
+      : 300_000
+  })
+}
+// Per-turn async context: the host deadline + dispatch state ride
+// with this turn's async execution only, so every nested evaluate
+// (selection, validation, observation) is capped by the remaining
+// budget without shared instance state racing parallel turns.
+const turnContext = new AsyncLocalStorage()
+const DOM_EVALUATE_CAP_MS = 5_000
 
 export const ARENA_CANDIDATE_STATUS = freeze({
   status: "candidate-structural",
@@ -278,10 +303,11 @@ function arenaDom({ action, arg = {} } = {}) {
       && !inPicker(el) && nameOf(el) !== "Search models"
       && (el.isContentEditable || el.tagName === "TEXTAREA"
         || el.tagName === "INPUT"))
-    const ask = boxes.filter((el) =>
+    // Fail closed: a textbox that matches neither reviewed
+    // composer pattern is never the composer, however unique.
+    return boxes.filter((el) =>
       nameOf(el).startsWith("Ask anything")
       || nameOf(el).startsWith("Ask followup"))
-    return ask.length ? ask : boxes
   }
   const composerValue = (el) => el.isContentEditable
     ? (el.innerText ?? "") : (el.value ?? "")
@@ -392,6 +418,21 @@ function arenaDom({ action, arg = {} } = {}) {
     }
     return { list: found.reverse(), containers }
   }
+  // The picker scroller is the nearest overflow auto/scroll
+  // ancestor; a merely overflowing visible spacer (virtualized
+  // list) is not scrollable and must never shadow the real
+  // scroller. Fallback: an ancestor whose content overflows.
+  const pickerScroller = (options) => {
+    let overflowed = null
+    for (let node = options[0]?.parentElement; node
+      && node !== document.body; node = node.parentElement) {
+      const overflowY = getComputedStyle(node).overflowY
+      if (overflowY === "auto" || overflowY === "scroll") return node
+      if (!overflowed && node.scrollHeight > node.clientHeight + 4)
+        overflowed = node
+    }
+    return overflowed
+  }
   const pickerState = () => {
     const found = pickerDialog()
     if (!found.length) return null
@@ -410,13 +451,7 @@ function arenaDom({ action, arg = {} } = {}) {
     })
     const options = [...dialog.querySelectorAll("*")].filter((el) =>
       visible(el) && roleOf(el) === "option")
-    let scroller = null
-    for (let node = options[0]?.parentElement; node
-      && node !== document.body; node = node.parentElement) {
-      if (node.scrollHeight > node.clientHeight + 4) {
-        scroller = node; break
-      }
-    }
+    const scroller = pickerScroller(options)
     return { dialogCount: found.length,
       searchCount: search.length,
       searchValue: search.length === 1
@@ -428,11 +463,13 @@ function arenaDom({ action, arg = {} } = {}) {
         disabled: disabledOf(el),
         setSize: Number(el.getAttribute("aria-setsize")) || null })),
       noModelsFound: clean(dialog.innerText).includes("No models found"),
-      scroll: scroller ? { scrollable: true,
+      scroll: scroller ? {
+        scrollable: scroller.scrollHeight > scroller.clientHeight + 4,
+        scrollerDetected: true,
         atBottom: scroller.scrollTop + scroller.clientHeight
           >= scroller.scrollHeight - 4,
         scrollTop: scroller.scrollTop } : { scrollable: false,
-        atBottom: true, scrollTop: 0 } }
+        scrollerDetected: false, atBottom: false, scrollTop: 0 } }
   }
   const dialogOptions = (kind) => {
     // Mode listbox options / modality dialog buttons, read only while
@@ -578,9 +615,50 @@ function arenaDom({ action, arg = {} } = {}) {
   const clickUnique = (matches, what) => {
     if (matches.length !== 1)
       return { ok: false, what, count: matches.length }
-    if (disabledOf(matches[0]))
+    const el = matches[0]
+    if (disabledOf(el))
       return { ok: false, what, count: 1, disabled: true }
-    matches[0].click()
+    // Fail closed like generic clickUIControl: a programmatic
+    // click must never fire through an overlay, an aria-hidden /
+    // inert subtree, pointer-events:none, or a clipped /
+    // off-viewport box a human could not click. Scroll into view
+    // first (Playwright click semantics), then prove hit-testing.
+    const obstructed = (reason) =>
+      ({ ok: false, what, count: 1, obstructed: true, reason })
+    for (let node = el; node; node = node.parentElement) {
+      if (node.getAttribute?.("aria-hidden") === "true")
+        return obstructed("aria-hidden")
+      if (node.inert === true || node.hasAttribute?.("inert"))
+        return obstructed("inert")
+      if (getComputedStyle(node).pointerEvents === "none")
+        return obstructed("pointer-events-none")
+    }
+    try { el.scrollIntoView({ block: "nearest", inline: "nearest" }) }
+    catch { /* geometry checks below decide */ }
+    const rect = el.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0)
+      return obstructed("clipped")
+    const centerX = rect.left + rect.width / 2
+    const centerY = rect.top + rect.height / 2
+    if (centerX < 0 || centerY < 0
+        || centerX > window.innerWidth || centerY > window.innerHeight)
+      return obstructed("outside-viewport")
+    for (let node = el.parentElement; node;
+      node = node.parentElement) {
+      const style = getComputedStyle(node)
+      if (["hidden", "clip", "auto", "scroll"].includes(style.overflow)
+          || ["hidden", "clip", "auto", "scroll"].includes(style.overflowX)
+          || ["hidden", "clip", "auto", "scroll"].includes(style.overflowY)) {
+        const box = node.getBoundingClientRect()
+        if (centerX < box.left - 1 || centerX > box.right + 1
+            || centerY < box.top - 1 || centerY > box.bottom + 1)
+          return obstructed("clipped")
+      }
+    }
+    const top = document.elementFromPoint(centerX, centerY)
+    if (!top || (top !== el && !el.contains(top)))
+      return obstructed("obstructed")
+    el.click()
     return { ok: true, what, count: 1 }
   }
   if (action === "snapshot") return snapshot()
@@ -670,21 +748,22 @@ function arenaDom({ action, arg = {} } = {}) {
     if (!dialog) return { ok: false, what: "pickerDialog", count: 0 }
     const options = [...dialog.querySelectorAll("*")].filter((el) =>
       visible(el) && roleOf(el) === "option")
-    let scroller = null
-    for (let node = options[0]?.parentElement; node
-      && node !== document.body; node = node.parentElement) {
-      if (node.scrollHeight > node.clientHeight + 4) {
-        scroller = node; break
-      }
-    }
+    const scroller = pickerScroller(options)
     if (!scroller) return { ok: true, what: "scrollPicker",
-      scrollable: false, atBottom: true }
+      scrollable: false, scrollerDetected: false, atBottom: false,
+      atTop: false, moved: false }
     const before = scroller.scrollTop
-    scroller.scrollTop = Math.min(
-      scroller.scrollHeight, before + scroller.clientHeight)
+    scroller.scrollTop = arg.toTop ? 0
+      : arg.direction === "up"
+        ? Math.max(0, before - scroller.clientHeight)
+        : Math.min(scroller.scrollHeight,
+          before + scroller.clientHeight)
     scroller.dispatchEvent(new Event("scroll", { bubbles: true }))
-    return { ok: true, what: "scrollPicker", scrollable: true,
+    return { ok: true, what: "scrollPicker",
+      scrollable: scroller.scrollHeight > scroller.clientHeight + 4,
+      scrollerDetected: true,
       moved: scroller.scrollTop !== before,
+      atTop: scroller.scrollTop <= 4,
       atBottom: scroller.scrollTop + scroller.clientHeight
         >= scroller.scrollHeight - 4 }
   }
@@ -703,8 +782,17 @@ const SECTION_BY_ID = freeze({
 const MODALITY_TO_SECTION = freeze(Object.fromEntries(
   Object.values(SECTION_BY_ID).map((s) => [s.modality, s.id])))
 
+// Picker rows are bounded evidence (mirrors the switcher picker
+// bound): a catalogue past this is unadvertisable, never collected
+// unbounded from a hostile or drifted page.
+const MAX_PICKER_ROWS = 512
+
 export class ArenaCandidateDriver {
   #resolvePage; #onEvent; #profileSeed = null; #context = null
+  // Exact picker search query this driver itself set during exact
+  // selection. Only that query may be cleared by a later collect;
+  // any other prefilled search stays fail-closed.
+  #ownSearchQuery = null
   candidate = true
   status = ARENA_CANDIDATE_STATUS
   constructor({ resolvePage = null, onEvent = null } = {}) {
@@ -756,7 +844,54 @@ export class ArenaCandidateDriver {
     return page
   }
   async #dom(page, action, arg = {}) {
-    return page.evaluate(arenaDom, { action, arg })
+    // Every evaluate is bounded: a stuck page can never hang the
+    // driver past the per-evaluate cap, the turn deadline's
+    // remaining budget, or an abort. Late settlements are
+    // swallowed; the timeout verdict stands.
+    const ctx = turnContext.getStore()
+    const remaining = ctx?.deadline
+      ? ctx.deadline.remainingMs() : Infinity
+    const capMs = Math.min(DOM_EVALUATE_CAP_MS, remaining)
+    if (!(capMs > 0)) {
+      if (ctx?.deadline?.expired?.())
+        throw ctx.deadline.timeoutError("arena-evaluate",
+          { dispatched: ctx.dispatched === true })
+      throw arenaCandidateError("BROWSER_UI_TIMEOUT",
+        "Arena page evaluate had no remaining budget; nothing further was clicked or dispatched by this read",
+        { notDispatched: ctx?.dispatched !== true })
+    }
+    let timer = null, onAbort = null
+    const evaluate = Promise.resolve()
+      .then(() => page.evaluate(arenaDom, { action, arg }))
+    evaluate.catch(() => { /* late rejection after bound */ })
+    try {
+      return await Promise.race([
+        evaluate,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(arenaCandidateError(
+            "BROWSER_UI_TIMEOUT",
+            `Arena page evaluate (${action}) exceeded its ${Math.round(capMs)}ms bound; the page is stuck or drifted and this step did not complete`,
+            { notDispatched: ctx?.dispatched !== true })), capMs)
+          // No unref: this timer is the awaited bound itself. With
+          // an unref'd timer and a page evaluate that never
+          // settles, nothing else may hold the event loop (no
+          // browser handle in a stuck-page host), so the process
+          // drains with the turn promise still pending instead of
+          // rejecting at the bound (CI files-3/3 cancelled tests).
+          // The timer is cleared on settle, so a ref'd bound can
+          // delay exit by at most capMs for an abandoned turn.
+          if (ctx?.signal) {
+            onAbort = () => reject(ctx.signal.reason)
+            if (ctx.signal.aborted) onAbort()
+            else ctx.signal.addEventListener?.("abort", onAbort,
+              { once: true })
+          }
+        })
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+      if (onAbort) ctx?.signal?.removeEventListener?.("abort", onAbort)
+    }
   }
   async snapshot(page = null, { knownLabels = [] } = {}) {
     const target = await this.#page(page)
@@ -768,13 +903,22 @@ export class ArenaCandidateDriver {
       { knownLabels: labels })
     // Unknown is a stop, never proven absent: a probe failure reads
     // as challenge present so dispatch gates fail closed.
-    snap.challenge = await hasVisibleChallenge(target,
-      { timeoutMs: 1500 }).catch(() => true)
+    const ctx = turnContext.getStore()
+    const remaining = ctx?.deadline
+      ? ctx.deadline.remainingMs() : 1500
+    snap.challenge = remaining > 0
+      ? await hasVisibleChallenge(target,
+        { timeoutMs: Math.min(1500, remaining) }).catch(() => true)
+      : true
     return snap
   }
   async #click(page, action, arg, what) {
     const result = await this.#dom(page, action, arg)
     if (!result?.ok) {
+      if (result?.obstructed)
+        throw arenaCandidateError("BROWSER_CONTROL_OBSTRUCTED",
+          `Arena candidate control ${what} is obstructed/clipped/inert (${result.reason ?? "obstructed"}); resolve the website overlay manually, no forced click and nothing was dispatched`,
+          { notDispatched: true })
       if (result?.disabled)
         throw arenaCandidateError("BROWSER_ARENA_SECTION_LOCKED",
           `Arena candidate control ${what} is disabled/locked; nothing was dispatched`,
@@ -798,6 +942,35 @@ export class ArenaCandidateDriver {
       throw arenaCandidateError("BROWSER_LAYOUT_CHANGED",
         "Arena candidate dialog did not close; failing closed, nothing was dispatched",
         { notDispatched: true })
+  }
+  // Run a dialog-mutating step and always close what it opened: a
+  // throw mid-observation/selection must not leave picker/mode/
+  // modality dialogs (or a narrowed picker) behind to wedge the
+  // next discovery. Cleanup failure never masks the original error;
+  // on success it propagates, since an unclosed dialog is drift.
+  async #withDialogCleanup(page, step) {
+    let result
+    try { result = await step() }
+    catch (error) {
+      await this.#closeDialogs(page).catch(() => {})
+      throw error
+    }
+    await this.#closeDialogs(page)
+    return result
+  }
+  // Clear only the search query this driver itself set. Best
+  // effort: if the picker already closed, the query stays recorded
+  // so the next collect clears it on reopen instead of wedging.
+  async #clearOwnSearch(page) {
+    if (!this.#ownSearchQuery) return
+    const cleared = await this.#dom(page, "setSearch", { text: "" })
+      .catch(() => null)
+    if (cleared?.ok) {
+      await delay(150)
+      const snap = await this.#dom(page, "snapshot").catch(() => null)
+      if (snap?.picker && !snap.picker.searchValue)
+        this.#ownSearchQuery = null
+    }
   }
   // Validate every required locator uniquely on the current page.
   // This is the enable gate: dispatch/discovery proceed only when it
@@ -884,6 +1057,19 @@ export class ArenaCandidateDriver {
   async #collectPicker(page, sectionId) {
     const section = SECTION_BY_ID[sectionId]
     let snap = await this.#openPicker(page)
+    if (snap.picker.searchValue
+        && snap.picker.searchValue === this.#ownSearchQuery) {
+      // The driver's own exact-selection query persisted past a
+      // closed picker: clear it and re-prove the search is empty
+      // before collecting, instead of wedging every later
+      // discovery on a query nobody else set.
+      await this.#clearOwnSearch(page)
+      snap = await this.#dom(page, "snapshot")
+      if (!snap.picker)
+        throw arenaCandidateError("BROWSER_CATALOGUE_INCOMPLETE",
+          "Arena picker closed while clearing the driver search query; catalogue scope unproven, nothing was advertised or dispatched",
+          { notDispatched: true })
+    }
     if (snap.picker.searchValue)
       throw arenaCandidateError("BROWSER_CATALOGUE_INCOMPLETE",
         "Arena picker search is prefilled; the narrowed catalogue proves no complete scope, nothing was advertised or dispatched",
@@ -908,19 +1094,27 @@ export class ArenaCandidateDriver {
           { notDispatched: true })
     }
     const byLabel = new Map()
-    let stableWindows = 0, complete = false
+    let stableWindows = 0, complete = false, provenSetSize = 0
+    let droppedRows = 0, scrollerDetected = false
     for (let window = 0; window < 32; window++) {
       snap = await this.#dom(page, "snapshot")
       if (!snap.picker) break
+      if (!Array.isArray(snap.picker.rows)
+          || snap.picker.rows.length > MAX_PICKER_ROWS)
+        throw arenaCandidateError("BROWSER_CATALOGUE_INCOMPLETE",
+          `Arena picker window exceeds the ${MAX_PICKER_ROWS}-row evidence bound; no partial catalogue is advertised and nothing was dispatched`,
+          { notDispatched: true })
       const before = byLabel.size
       // Duplicate rows in ONE visible window are ambiguous identity
       // (the same row re-seen across scroll windows is not): a
       // catalogue that lists a label twice cannot be selected
       // uniquely, so it must not be advertised as selectable.
       const windowLabels = new Map()
+      scrollerDetected = scrollerDetected
+        || snap.picker.scroll?.scrollerDetected === true
       for (const row of snap.picker.rows) {
         const windowLabel = canonicalArenaModelLabel(row.rawName)
-        if (!windowLabel) continue
+        if (!windowLabel) { droppedRows++; continue }
         if (windowLabels.has(windowLabel))
           throw arenaCandidateError("BROWSER_CATALOGUE_AMBIGUOUS",
             `Arena picker label ${windowLabel} appears on duplicate rows; identity ambiguous, nothing was dispatched`,
@@ -930,6 +1124,11 @@ export class ArenaCandidateDriver {
       for (const row of snap.picker.rows) {
         const label = canonicalArenaModelLabel(row.rawName)
         if (!label) continue
+        if (row.setSize !== null && row.setSize !== undefined
+            && (!Number.isInteger(row.setSize) || row.setSize <= 0))
+          throw arenaCandidateError("BROWSER_CATALOGUE_INCOMPLETE",
+            "Arena picker aria-setsize is not a positive integer; catalogue completeness evidence is malformed and nothing was dispatched",
+            { notDispatched: true })
         const existing = byLabel.get(label)
         if (existing && existing.rawName !== row.rawName)
           throw arenaCandidateError("BROWSER_CATALOGUE_AMBIGUOUS",
@@ -938,26 +1137,58 @@ export class ArenaCandidateDriver {
         byLabel.set(label, { label, rawName: row.rawName,
           selected: row.selected, disabled: row.disabled,
           setSize: row.setSize })
+        if (byLabel.size > MAX_PICKER_ROWS)
+          throw arenaCandidateError("BROWSER_CATALOGUE_INCOMPLETE",
+            `Arena picker exceeds the ${MAX_PICKER_ROWS}-row evidence bound; no partial catalogue is advertised and nothing was dispatched`,
+            { notDispatched: true })
       }
-      const setSize = Math.max(0,
+      provenSetSize = Math.max(0,
         ...[...byLabel.values()].map((r) => r.setSize ?? 0))
-      if (setSize && byLabel.size >= setSize) { complete = true; break }
-      if (!snap.picker.scroll.scrollable) { complete = true; break }
+      // aria-setsize is completeness evidence, not decoration: when
+      // it proves rows are still missing, no scroll state (not
+      // scrollable, at bottom, stable windows) may mark the
+      // catalogue complete. Missing rows stay incomplete.
+      const missing = provenSetSize > 0 && byLabel.size < provenSetSize
+      // Completeness needs proof: aria-setsize satisfied, or a
+      // detected scroller proven at its bottom. No setsize proof
+      // and no scroller detection is unknown, never complete;
+      // dropped identity rows likewise mark it incomplete.
+      const proven = droppedRows === 0 && !missing
+        && (provenSetSize > 0 || scrollerDetected)
+      if (provenSetSize > MAX_PICKER_ROWS) break
+      if (!missing && provenSetSize) { complete = proven; break }
+      if (!snap.picker.scroll.scrollable) {
+        complete = proven && (provenSetSize > 0
+          || snap.picker.scroll.atBottom === true)
+        break
+      }
       if (snap.picker.scroll.atBottom && byLabel.size === before) {
         stableWindows++
-        if (stableWindows >= 2) { complete = true; break }
+        if (stableWindows >= 2) { complete = proven; break }
       } else stableWindows = 0
       const scrolled = await this.#dom(page, "scrollPicker")
       if (!scrolled?.ok) break
+      scrollerDetected = scrollerDetected
+        || scrolled.scrollerDetected === true
       await delay(150)
       if (scrolled.atBottom && !scrolled.moved && byLabel.size === before) {
         stableWindows++
-        if (stableWindows >= 2) { complete = true; break }
+        if (stableWindows >= 2) {
+          complete = droppedRows === 0 && !missing
+            && (provenSetSize > 0 || scrollerDetected)
+          break
+        }
       }
     }
     if (!complete)
       throw arenaCandidateError("BROWSER_CATALOGUE_INCOMPLETE",
-        "Arena picker is virtualized and could not be collected to a proven bottom; no partial catalogue is advertised and nothing was dispatched",
+        droppedRows > 0
+          ? `Arena picker dropped ${droppedRows} row(s) with no canonical identity; the catalogue is incomplete, no partial catalogue is advertised as complete and nothing was dispatched`
+          : provenSetSize > byLabel.size
+          ? `Arena picker aria-setsize proves ${provenSetSize} rows but only ${byLabel.size} were collected; no partial catalogue is advertised and nothing was dispatched`
+          : !provenSetSize && !scrollerDetected
+          ? "Arena picker offers neither aria-setsize proof nor a detectable scroller; completeness is unproven, no catalogue is advertised as complete and nothing was dispatched"
+          : "Arena picker is virtualized and could not be collected to a proven bottom; no partial catalogue is advertised and nothing was dispatched",
         { notDispatched: true })
     const rows = [...byLabel.values()]
     if (!rows.length)
@@ -965,12 +1196,45 @@ export class ArenaCandidateDriver {
         "Arena picker offers no selectable models in this scope right now",
         { notDispatched: true })
     return freeze({ rows: freeze(rows.map((row) => freeze(row))),
-      filter: section.filter, complete: true })
+      filter: section.filter, complete, droppedRows })
   }
   // Exact model selection. Unfiltered first (the exact-label search
   // for Max Router is a known site bug returning No models found);
   // only when the unfiltered collection cannot prove the row absent
   // do we search the first word (Max) and match the exact option.
+  // Virtualized picker: collection unions scroll windows, so the
+  // proven row may be unmounted by click time. Scroll back to the
+  // top, then stepwise down re-checking each rendered window until
+  // the row renders or the bounded walk proves it absent. An
+  // obstructed/disabled/duplicate rendered row fails closed at
+  // once; only count 0 keeps scrolling.
+  async #clickPickerRow(page, label) {
+    const attempt = () => this.#dom(page, "clickPickerRow", { label })
+    let result = await attempt()
+    for (let step = 0; step < 40 && result && !result.ok
+      && result.count === 0 && !result.obstructed
+      && !result.disabled; step++) {
+      const scrolled = await this.#dom(page, "scrollPicker",
+        step === 0 ? { toTop: true } : {})
+      if (!scrolled?.ok || scrolled.scrollerDetected !== true) break
+      await delay(120)
+      result = await attempt()
+      if (scrolled.atBottom && step > 0
+          && result && !result.ok && result.count === 0) break
+    }
+    if (!result?.ok) {
+      if (result?.obstructed)
+        throw arenaCandidateError("BROWSER_CONTROL_OBSTRUCTED",
+          `Arena picker row ${label} is obstructed/clipped/inert (${result.reason ?? "obstructed"}); no forced click and nothing was dispatched`,
+          { notDispatched: true })
+      if (result?.disabled)
+        throw arenaCandidateError("BROWSER_ARENA_SECTION_LOCKED",
+          `Arena model ${label} is locked/disabled; never substituted`,
+          { notDispatched: true })
+      throw ambiguous(`pickerRow:${label}`, result?.count ?? 0)
+    }
+    return result
+  }
   async selectExact(page, label, sectionId) {
     // Battle/Battle Mode/Side-by-Side are surfaces, never picker
     // model labels: selecting one fails closed before any click,
@@ -983,57 +1247,71 @@ export class ArenaCandidateDriver {
         { notDispatched: true })
     const target = await this.#page(page)
     await this.#requireValid(target, { section: sectionId })
-    const collected = await this.#collectPicker(target, sectionId)
-    const matches = collected.rows.filter((row) =>
-      arenaLabelMatches(row.rawName, label) || row.label === label)
-    if (matches.length > 1)
-      throw arenaCandidateError("BROWSER_CATALOGUE_AMBIGUOUS",
-        `Arena picker label ${label} is ambiguous; nothing was dispatched`,
-        { notDispatched: true })
-    if (matches.length === 1) {
-      if (matches[0].disabled)
-        throw arenaCandidateError("BROWSER_ARENA_SECTION_LOCKED",
-          `Arena model ${label} is locked/disabled; never substituted`,
+    return this.#withDialogCleanup(target, async () => {
+      const collected = await this.#collectPicker(target, sectionId)
+      const matches = collected.rows.filter((row) =>
+        arenaLabelMatches(row.rawName, label) || row.label === label)
+      if (matches.length > 1)
+        throw arenaCandidateError("BROWSER_CATALOGUE_AMBIGUOUS",
+          `Arena picker label ${label} is ambiguous; nothing was dispatched`,
           { notDispatched: true })
-      if (!matches[0].selected) {
-        await this.#click(target, "clickPickerRow", { label },
-          `pickerRow:${label}`)
-        await delay(200)
+      if (matches.length === 1) {
+        if (matches[0].disabled)
+          throw arenaCandidateError("BROWSER_ARENA_SECTION_LOCKED",
+            `Arena model ${label} is locked/disabled; never substituted`,
+            { notDispatched: true })
+        if (!matches[0].selected) {
+          await this.#clickPickerRow(target, label)
+          await delay(200)
+        }
+      } else {
+        // Complete unfiltered collection proves absence; still try the
+        // first-word search once for labels the virtualized list may
+        // have hidden, matching the exact option only. The query is
+        // driver-owned state: record it before setting it and clear
+        // it on every exit, or the narrowed picker wedges the verify
+        // collect below and every later discovery.
+        const query = label.split(" ")[0]
+        this.#ownSearchQuery = query
+        try {
+          const searched = await this.#dom(target, "setSearch",
+            { text: query })
+          if (!searched?.ok) throw ambiguous("pickerSearch",
+            searched?.count ?? 0)
+          await delay(250)
+          const snap = await this.#dom(target, "snapshot")
+          const found = (snap.picker?.rows ?? []).filter((row) =>
+            arenaLabelMatches(row.rawName, label))
+          if (found.length !== 1)
+            throw arenaCandidateError("BROWSER_MODEL_UNAVAILABLE",
+              `Arena model ${label} is not in the observed ${sectionId} picker catalogue; nothing was substituted or dispatched`,
+              { notDispatched: true })
+          if (found[0].disabled)
+            throw arenaCandidateError("BROWSER_ARENA_SECTION_LOCKED",
+              `Arena model ${label} is locked/disabled; never substituted`,
+              { notDispatched: true })
+          await this.#clickPickerRow(target, label)
+          await delay(200)
+        } finally {
+          await this.#clearOwnSearch(target)
+          await this.#closeDialogs(target).catch(() => {})
+        }
       }
-    } else {
-      // Complete unfiltered collection proves absence; still try the
-      // first-word search once for labels the virtualized list may
-      // have hidden, matching the exact option only.
-      const query = label.split(" ")[0]
-      await this.#dom(target, "setSearch", { text: query })
-      await delay(250)
-      const snap = await this.#dom(target, "snapshot")
-      const found = (snap.picker?.rows ?? []).filter((row) =>
-        arenaLabelMatches(row.rawName, label))
-      if (found.length !== 1) {
-        await this.#closeDialogs(target).catch(() => {})
-        throw arenaCandidateError("BROWSER_MODEL_UNAVAILABLE",
-          `Arena model ${label} is not in the observed ${sectionId} picker catalogue; nothing was substituted or dispatched`,
+      await this.#closeDialogs(target)
+      // Re-open and prove the selected row is exactly the target; a
+      // mention selection that did not take is drift, never dispatch.
+      const verify = await this.#collectPicker(target, sectionId)
+      const selected = verify.rows.filter((row) => row.selected)
+      await this.#closeDialogs(target)
+      if (selected.length !== 1
+        || !(selected[0].label === label
+          || arenaLabelMatches(selected[0].rawName, label)))
+        throw arenaCandidateError("BROWSER_ARENA_IDENTITY_DRIFT",
+          `Arena picker selection did not settle on ${label}; nothing was dispatched`,
           { notDispatched: true })
-      }
-      await this.#click(target, "clickPickerRow", { label },
-        `pickerRow:${label}`)
-      await delay(200)
-    }
-    await this.#closeDialogs(target)
-    // Re-open and prove the selected row is exactly the target; a
-    // mention selection that did not take is drift, never dispatch.
-    const verify = await this.#collectPicker(target, sectionId)
-    const selected = verify.rows.filter((row) => row.selected)
-    await this.#closeDialogs(target)
-    if (selected.length !== 1
-      || !(selected[0].label === label
-        || arenaLabelMatches(selected[0].rawName, label)))
-      throw arenaCandidateError("BROWSER_ARENA_IDENTITY_DRIFT",
-        `Arena picker selection did not settle on ${label}; nothing was dispatched`,
-        { notDispatched: true })
-    this.#emit("arena-candidate-select", { section: sectionId, label })
-    return freeze({ label, section: sectionId, selected: true })
+      this.#emit("arena-candidate-select", { section: sectionId, label })
+      return freeze({ label, section: sectionId, selected: true })
+    })
   }
   async discoverCatalogue(page, scope) {
     const target = await this.#page(page)
@@ -1066,16 +1344,17 @@ export class ArenaCandidateDriver {
         { notDispatched: true })
     await this.#ensureSection(target, sectionId)
     await this.#requireValid(target, { section: sectionId })
-    const collected = await this.#collectPicker(target, sectionId)
-    await this.#closeDialogs(target)
+    const collected = await this.#withDialogCleanup(target,
+      () => this.#collectPicker(target, sectionId))
     const models = new Map()
+    let droppedIdentityRows = 0
     for (const row of collected.rows) {
       if (row.disabled) continue
       let identity
       try {
         identity = createModelIdentity({ site: "arena", mode: "Chat",
           modality, provider: null, value: row.label, name: row.label })
-      } catch { continue }
+      } catch { droppedIdentityRows++; continue }
       if (models.has(identity.id))
         throw arenaCandidateError("BROWSER_CATALOGUE_AMBIGUOUS",
           "duplicate Arena model identity in picker catalogue",
@@ -1093,10 +1372,13 @@ export class ArenaCandidateDriver {
       throw arenaCandidateError("BROWSER_CATALOGUE_EMPTY",
         "Arena picker offers no selectable models in this scope right now",
         { notDispatched: true })
+    const catalogueComplete = collected.complete === true
+      && droppedIdentityRows === 0
     Object.defineProperty(models, "catalogue", { value: freeze({
-      complete: true, status: "complete",
+      complete: catalogueComplete,
+      status: catalogueComplete ? "complete" : "incomplete",
       counts: freeze({ rows: collected.rows.length,
-        selectable: models.size }),
+        selectable: models.size, dropped: droppedIdentityRows }),
       filterPresent: true, pickerSearchFact: null,
       checkedValue: collected.rows.find((r) => r.selected)?.label ?? null,
       scope: freeze({ site: "arena", mode: "Chat", modality,
@@ -1167,12 +1449,26 @@ export class ArenaCandidateDriver {
     await delay(120)
     const snap = await this.#dom(page, "snapshot")
     if (!snap.picker) return null
+    const dropped = snap.picker.rows.some((row) =>
+      !canonicalArenaModelLabel(row.rawName))
     const rows = snap.picker.rows.map((row) => ({
       label: canonicalArenaModelLabel(row.rawName),
       rowKey: canonicalArenaModelLabel(row.rawName),
-      selected: row.selected, disabled: row.disabled, locked: false }))
-    return { open: true, virtualized: snap.picker.scroll.scrollable,
-      complete: snap.picker.scroll.atBottom, totalCount: null,
+      selected: row.selected === true,
+      disabled: row.disabled === true, locked: false }))
+    // At-bottom is not completeness when aria-setsize proves rows
+    // beyond this window: report the proven total and let the
+    // collector union windows against it.
+    const setSize = Math.max(0, ...snap.picker.rows.map((row) =>
+      Number.isInteger(row.setSize) && row.setSize > 0
+        ? row.setSize : 0))
+    return { open: true,
+      virtualized: snap.picker.scroll.scrollable === true,
+      complete: !dropped && (setSize
+        ? rows.length >= setSize
+        : snap.picker.scroll.scrollerDetected === true
+          && snap.picker.scroll.atBottom === true),
+      totalCount: setSize || null,
       filter: snap.picker.filters.find((f) => f.pressed)?.name ?? null,
       searchQuery: snap.picker.searchValue || null, rows }
   }
@@ -1185,60 +1481,65 @@ export class ArenaCandidateDriver {
     let selectedLabel = null
     const currentSection = snap.modality.current
       ? MODALITY_TO_SECTION[snap.modality.current] ?? null : null
-    if (!stopped && snap.mode.count === 1 && snap.modality.count === 1) {
-      // Prove the axis controls exist by opening each container,
-      // reading its options, and closing it again.
-      await this.#click(page, "clickModeTrigger", {}, "modeTrigger")
-      await delay(180)
-      snap = await this.#dom(page, "snapshot")
-      modeCandidates = snap.modeOptions.map((option) => ({
-        mode: option.title, label: option.title,
-        active: option.title === snap.mode.current,
-        disabled: option.disabled, locked: false }))
-      await this.#closeDialogs(page)
-      await this.#click(page, "clickModalityTrigger", {}, "modalityTrigger")
-      await delay(180)
-      snap = await this.#dom(page, "snapshot")
-      candidates = snap.modalityOptions
-        .filter((option) => MODALITY_TO_SECTION[option.title])
-        .map((option) => ({
-          section: MODALITY_TO_SECTION[option.title],
-          label: option.title === "Web Search" ? "Search" : option.title,
-          active: option.title === snap.modality.current,
+    // observe() mutates the page (opens mode/modality/picker, may
+    // select the bound model): every dialog it opens is closed on
+    // success and on throw, so observation never wedges discovery.
+    if (!stopped && snap.mode.count === 1 && snap.modality.count === 1)
+      await this.#withDialogCleanup(page, async () => {
+        // Prove the axis controls exist by opening each container,
+        // reading its options, and closing it again.
+        await this.#click(page, "clickModeTrigger", {}, "modeTrigger")
+        await delay(180)
+        snap = await this.#dom(page, "snapshot")
+        modeCandidates = snap.modeOptions.map((option) => ({
+          mode: option.title, label: option.title,
+          active: option.title === snap.mode.current,
           disabled: option.disabled, locked: false }))
-      await this.#closeDialogs(page)
-      snap = await this.snapshot(page)
-      const context = this.#context
-      const answers = snap.answers
-      if (context && !context.freshStart && answers.length) {
-        // Continuation identity is the routed model attribution on
-        // the latest assistant message, never the mention selection.
-        selectedLabel = answers.at(-1).modelLabel
-          ? canonicalArenaModelLabel(answers.at(-1).modelLabel) : null
-      } else if (currentSection
-        && ["text", "code"].includes(currentSection)) {
-        if (context?.freshStart && context.modelLabel
-          && context.section === currentSection) {
-          await this.selectExact(page, context.modelLabel, currentSection)
-        }
-        const collected = await this.#collectPicker(page, currentSection)
         await this.#closeDialogs(page)
-        const selected = collected.rows.filter((row) => row.selected)
-        selectedLabel = selected.length === 1 ? selected[0].label : null
-        picker = { open: true, virtualized: false, complete: true,
-          totalCount: collected.rows.length,
-          filter: collected.filter, searchQuery: null,
-          rows: collected.rows.map((row) => ({ label: row.label,
-            rowKey: row.label, selected: row.selected,
-            disabled: row.disabled, locked: false })) }
+        await this.#click(page, "clickModalityTrigger", {}, "modalityTrigger")
+        await delay(180)
+        snap = await this.#dom(page, "snapshot")
+        candidates = snap.modalityOptions
+          .filter((option) => MODALITY_TO_SECTION[option.title])
+          .map((option) => ({
+            section: MODALITY_TO_SECTION[option.title],
+            label: option.title === "Web Search" ? "Search" : option.title,
+            active: option.title === snap.modality.current,
+            disabled: option.disabled, locked: false }))
+        await this.#closeDialogs(page)
         snap = await this.snapshot(page)
-      }
-    }
+        const context = this.#context
+        const answers = snap.answers
+        if (context && !context.freshStart && answers.length) {
+          // Continuation identity is the routed model attribution on
+          // the latest assistant message, never the mention selection.
+          selectedLabel = answers.at(-1).modelLabel
+            ? canonicalArenaModelLabel(answers.at(-1).modelLabel) : null
+        } else if (currentSection
+          && ["text", "code"].includes(currentSection)) {
+          if (context?.freshStart && context.modelLabel
+            && context.section === currentSection) {
+            await this.selectExact(page, context.modelLabel, currentSection)
+          }
+          const collected = await this.#collectPicker(page, currentSection)
+          await this.#closeDialogs(page)
+          const selected = collected.rows.filter((row) => row.selected)
+          selectedLabel = selected.length === 1 ? selected[0].label : null
+          picker = { open: true, virtualized: false,
+            complete: collected.complete === true,
+            totalCount: collected.rows.length,
+            filter: collected.filter, searchQuery: null,
+            rows: collected.rows.map((row) => ({ label: row.label,
+              rowKey: row.label, selected: row.selected,
+              disabled: row.disabled, locked: false })) }
+          snap = await this.snapshot(page)
+        }
+      })
     const signedIn = snap.newChat.count === 1
       && snap.composer.count === 1 && snap.modelTrigger.count === 1
       && snap.loginCount === 0
-    const busy = snap.generatingText && snap.stop.count >= 1
-      && snap.stop.enabled
+    const busy = Boolean(snap.generatingText && snap.stop.count >= 1
+      && snap.stop.enabled)
     return {
       mode: snap.mode.count === 1 ? snap.mode.current : null,
       modeCandidates,
@@ -1344,13 +1645,89 @@ export class ArenaCandidateDriver {
   // challenge/quota are classified from structural shapes; partial
   // text is never returned as a final answer; timeout or an
   // unclassifiable post-click shape is uncertain and never resent.
+  // Bounded human-challenge pause (runtime contract, mirroring
+  // DeepSeek/generic): never clicks/solves the challenge; polls
+  // structural visibility only, draws from the deadline's one
+  // shared challenge pool, balances onChallenge on clear, and
+  // resumes observation. Pool/deadline exhaustion is the precise
+  // challenge stop, never a resend.
+  async #pauseForChallenge(page, knownLabels, ctx, snap) {
+    if (!ctx.challengeActive) {
+      ctx.challengeActive = true
+      ctx.endChallenge = ctx.deadline.beginChallenge?.() ?? null
+      try { ctx.onChallenge?.(true) } catch { /* best-effort */ }
+    }
+    let current = snap
+    while (current?.challenge) {
+      if (ctx.deadline.expired()
+          || ctx.deadline.challengeRemainingMs() <= 0) {
+        throw arenaCandidateError("BROWSER_CAPTCHA_REQUIRED",
+          ctx.dispatched
+            ? "Arena challenge appeared after dispatch and the bounded human window expired; the dispatched turn is never resent"
+            : "Arena challenge is showing and the bounded human window expired; solve it yourself in the browser window, nothing was dispatched",
+          { notDispatched: !ctx.dispatched, challengeWaiting: true })
+      }
+      await delay(Math.min(300,
+        Math.max(10, ctx.deadline.remainingMs())))
+      current = await this.snapshot(page, { knownLabels })
+        .catch(() => null)
+      if (!current) {
+        if (ctx.deadline.expired())
+          throw arenaCandidateError("BROWSER_CAPTCHA_REQUIRED",
+            "Arena challenge state could not be read within the bounded human window; nothing was resent",
+            { notDispatched: !ctx.dispatched, challengeWaiting: true })
+        current = { challenge: true }
+      }
+    }
+    ctx.challengeActive = false
+    ctx.endChallenge?.(); ctx.endChallenge = null
+    try { ctx.onChallenge?.(false) } catch { /* best-effort */ }
+    return current
+  }
   async sendTurn(page, options = {}) {
+    const bounds = arenaObservationBounds(options)
+    const supplied = options.deadline
+    const deadline = supplied
+      && typeof supplied.remainingMs === "function"
+      && typeof supplied.assert === "function"
+      && typeof supplied.beginChallenge === "function"
+      && typeof supplied.challengeRemainingMs === "function"
+      && typeof supplied.expired === "function"
+      ? supplied
+      : createHostTurnDeadline({ timeoutMs: bounds.timeoutMs,
+        turnTimeoutMs: options.turnTimeoutMs ?? null,
+        captchaWaitMs: bounds.captchaWaitMs })
+    const ctx = { deadline, bounds, signal: options.signal ?? null,
+      dispatched: false, captchaPause: options.captchaPause === true,
+      onChallenge: options.onChallenge ?? null,
+      onDispatch: options.onDispatch ?? null,
+      challengeActive: false, endChallenge: null }
+    return turnContext.run(ctx, async () => {
+      try { return await this.#sendTurnInner(page, options, ctx) }
+      finally {
+        // Balance onChallenge on exit only on proven clearance; a
+        // still-visible/unreadable challenge keeps the gate.
+        if (ctx.challengeActive) {
+          const target = await this.#page(page).catch(() => null)
+          const snap = target
+            ? await this.snapshot(target).catch(() => null) : null
+          if (snap && snap.challenge === false) {
+            ctx.challengeActive = false
+            ctx.endChallenge?.(); ctx.endChallenge = null
+            try { ctx.onChallenge?.(false) } catch { /* verdict stands */ }
+          }
+        }
+      }
+    })
+  }
+  async #sendTurnInner(page, options, ctx) {
     const target = await this.#page(page)
-    const { prompt, signal, timeoutMs = 120_000, expectedAnswers = 0,
+    const { prompt, signal, expectedAnswers = 0,
       expectedAnswerHashes = [], expectedModel = null,
       section: sectionId = this.#context?.section ?? "text",
       onSubmit = null, beforeSubmit = null, onEvent = null,
       expectedDrafts = [] } = options
+    const timeoutMs = ctx.bounds.timeoutMs
     const knownLabels = [expectedModel?.name, expectedModel?.fullName,
       expectedModel?.label].filter(Boolean)
     if (!["text", "code"].includes(sectionId))
@@ -1362,7 +1739,14 @@ export class ArenaCandidateDriver {
       this.#emit(step, fields)
     }
     signal?.throwIfAborted()
+    ctx.deadline.assert("turn-prepare", { dispatched: false })
+    if (ctx.captchaPause) {
+      const pre = await this.snapshot(target, { knownLabels })
+      if (pre.challenge)
+        await this.#pauseForChallenge(target, knownLabels, ctx, pre)
+    }
     await this.#ensureSection(target, sectionId)
+    ctx.deadline.assert("turn-prepare", { dispatched: false })
     let snap = await this.snapshot(target, { knownLabels })
     if (snap.termsDialog)
       throw arenaCandidateError("ARENA_TERMS_HUMAN_CHOICE_REQUIRED",
@@ -1418,6 +1802,7 @@ export class ArenaCandidateDriver {
     }
     await this.#requireValid(target,
       { section: sectionId, expectedAnswers })
+    ctx.deadline.assert("turn-prepare", { dispatched: false })
     emit("turn-prepare", { counts: { expected: expectedAnswers } })
     const filled = await this.#dom(target, "fillComposer", { text: prompt })
     if (!filled?.ok) throw ambiguous("composer", filled?.count ?? 0)
@@ -1456,21 +1841,34 @@ export class ArenaCandidateDriver {
         { section: sectionId, phase: "draft", expectedAnswers })
     }
     signal?.throwIfAborted()
+    ctx.deadline.assert("dispatch", { dispatched: false })
+    ctx.dispatched = true
     emit("dispatch", { outcome: "dispatched", dispatchCount: 1,
       counts: { expected: expectedAnswers } })
     onSubmit?.()
-    const clicked = await this.#dom(target, "clickSend")
+    // Past onSubmit the turn is claimed dispatched: an evaluate
+    // throw here may mean the click landed, so it is classified
+    // uncertain/notDispatched:false, never a raw error a caller
+    // could misread as not-delivered and resend.
+    let clicked
+    try { clicked = await this.#dom(target, "clickSend") }
+    catch {
+      throw arenaCandidateError("BROWSER_TURN_UNCERTAIN",
+        "Arena Send click evaluate failed after dispatch was claimed; the turn may have been delivered, is recorded uncertain and will not be resent",
+        { notDispatched: false })
+    }
     if (!clicked?.ok)
       throw arenaCandidateError("BROWSER_TURN_UNCERTAIN",
         "Arena Send click could not be proven unique at dispatch; the turn is recorded uncertain and will not be resent",
         { notDispatched: false })
-    const deadline = Date.now() + timeoutMs
+    try { ctx.onDispatch?.() } catch { /* best-effort */ }
+    void timeoutMs
     let lastText = null, stableSince = Date.now(), sawBusy = false, quotaSince = null
     for (;;) {
       await delay(300)
       snap = await this.snapshot(target, { knownLabels }).catch(() => null)
       if (!snap) {
-        if (Date.now() > deadline)
+        if (ctx.deadline.expired())
           throw arenaCandidateError("BROWSER_TURN_UNCERTAIN",
             "Arena turn outcome could not be read; recorded uncertain, never resent",
             { notDispatched: false })
@@ -1487,10 +1885,23 @@ export class ArenaCandidateDriver {
           "Arena Terms dialog appeared after dispatch with no retained draft proof; recorded uncertain, never resent",
           { notDispatched: false, humanChoiceRequired: true })
       }
-      if (snap.challenge)
-        throw arenaCandidateError("BROWSER_CAPTCHA_REQUIRED",
-          "Arena challenge appeared after dispatch; the dispatched turn is never resent",
-          { notDispatched: false, challengeWaiting: true })
+      if (snap.challenge) {
+        if (!ctx.captchaPause) {
+          // Notify even when not pausing in-call (DeepSeek/generic
+          // contract): the runtime persists the paused checkpoint
+          // and holds the site gate from this signal.
+          if (!ctx.challengeActive) {
+            ctx.challengeActive = true
+            try { ctx.onChallenge?.(true) } catch { /* best-effort */ }
+          }
+          throw arenaCandidateError("BROWSER_CAPTCHA_REQUIRED",
+            "Arena challenge appeared after dispatch; the dispatched turn is never resent",
+            { notDispatched: false, challengeWaiting: true })
+        }
+        snap = await this.#pauseForChallenge(
+          target, knownLabels, ctx, snap)
+        continue
+      }
       const busy = snap.generatingText && snap.stop.enabled
       if (busy && !sawBusy) { sawBusy = true; emit("busy-seen", {}) }
       // Quota gate after dispatch with no new answer is terminal
@@ -1543,11 +1954,11 @@ export class ArenaCandidateDriver {
           { notDispatched: false,
             ...(snap.quotaGate ? { quotaGate: snap.quotaGate } : {}) })
       }
-      if (signal?.aborted)
+      if (signal?.aborted && !ctx.challengeActive)
         throw arenaCandidateError("BROWSER_TURN_UNCERTAIN",
           "Arena turn was aborted after dispatch; recorded uncertain, never resent",
           { notDispatched: false })
-      if (Date.now() > deadline)
+      if (ctx.deadline.expired())
         throw arenaCandidateError("BROWSER_TURN_UNCERTAIN",
           "Arena turn did not complete within the bound; partial text is never served as final and the turn is never resent",
           { notDispatched: false })

@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test"
+import { canCreateSymlink } from "./symlink-probe.mjs"
 import { mkdtemp, mkdir, writeFile, readFile, rm, access, symlink } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -191,7 +192,14 @@ test("workflows/package-smoke follow MaxRouter rename; CI guard is maxrouter-onl
   expect(release).not.toContain('npm view "opencode-multiverse-auth@')
 
   const ci = await read(".github/workflows/ci.yml")
-  expect(ci).not.toContain("opencode-multiverse-auth")
+  // Exactly one legacy-name occurrence is allowed: the
+  // windows-scripts job plants a legacy folder in its sandbox home
+  // to prove uninstall removes it. Any other occurrence is a
+  // rename regression.
+  expect(ci.split("opencode-multiverse-auth").length - 1).toBe(1)
+  const scriptsJob = ci.slice(ci.indexOf("\n  windows-scripts:"),
+    ci.indexOf("\n  # Opt-in live-review jobs"))
+  expect(scriptsJob).toContain("opencode-multiverse-auth")
   expect(ci).toContain("MAXROUTER_PUBLIC_UI_REVIEW")
   expect(ci).toContain("MAXROUTER_GUEST_DOM_REVIEW")
   expect(ci).not.toContain("MULTIVERSE_")
@@ -202,7 +210,7 @@ test("workflows/package-smoke follow MaxRouter rename; CI guard is maxrouter-onl
 })
 
 test("doctor bins run doctor with no command instead of printing help", async () => {
-  if (process.platform === "win32") return // symlink creation needs privilege
+  if (!canCreateSymlink) return // symlink creation needs privilege here
   const dir = await mkdtemp(join(tmpdir(), "maxrouter-doctor-bin-"))
   try {
     const link = join(dir, "maxrouter-doctor")

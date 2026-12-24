@@ -109,11 +109,17 @@ export async function navigateSite(page, site) {
     } catch { /* goto verdict remains */ }
   }
   const status = typeof response?.status === "function" ? response.status() : null
+  // Only a final 2xx document is usable navigation evidence. A
+  // terminal 3xx (redirect not followed, 304, multiple choices)
+  // is not a loaded site page and must never clear a recorded
+  // failure or read as success; intermediate redirect responses
+  // in a chain are observed above and never deny the final 2xx.
   if (!Number.isInteger(status) || status < 200 || status > 599) return failNavigation(page, "BROWSER_NAVIGATION_FAILED")
   if (status === 403) return failNavigation(page, "BROWSER_ACCESS_DENIED")
   if (status === 429) return failNavigation(page, "BROWSER_RATE_LIMITED")
   if (status === 401) return failNavigation(page, "BROWSER_LOGIN_REQUIRED")
   if (status >= 400) return failNavigation(page, "BROWSER_SITE_UNAVAILABLE")
+  if (status >= 300) return failNavigation(page, "BROWSER_NAVIGATION_FAILED")
   failedPages.delete(page)
   // Success is only navigation, never proof of session/models/chat readiness.
   return response

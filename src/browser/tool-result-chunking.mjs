@@ -56,7 +56,9 @@ const DELIVERY_ID = /^[0-9a-f]{16}$/
 const MIN_PART_PAYLOAD_BYTES = 256
 
 function fail(code) {
-  throw new Error(code)
+  const error = new Error(code)
+  error.code = code
+  throw error
 }
 const invalid = () => fail("BROWSER_TOOL_RESULT_CHUNK_INVALID")
 const spillInvalid = () => fail("BROWSER_TOOL_RESULT_SPILL_INVALID")
@@ -287,7 +289,8 @@ function buildManifest(content, identity, splits) {
   const sha256 = sha256Hex(content)
   const manifest = {
     version: TOOL_RESULT_CHUNK_VERSION,
-    deliveryId: sha256Hex(`${identity.callId}\0${sha256}`).slice(0, 16),
+    deliveryId: sha256Hex(
+      `${identity.callId}\0${identity.toolName}\0${identity.failed ? "1" : "0"}\0${sha256}`).slice(0, 16),
     toolName: identity.toolName,
     callId: identity.callId,
     failed: identity.failed,
@@ -441,8 +444,8 @@ export function verifyChunkManifest(manifest) {
   // substituted id, or a callId/total-hash swapped under a genuine
   // id, must not verify, or acks for a forged delivery would parse
   // as genuine progress.
-  if (manifest.deliveryId
-    !== sha256Hex(`${manifest.callId}\0${manifest.sha256}`).slice(0, 16)) bad()
+  if (manifest.deliveryId !== sha256Hex(
+    `${manifest.callId}\0${manifest.toolName}\0${manifest.failed ? "1" : "0"}\0${manifest.sha256}`).slice(0, 16)) bad()
   if (!Array.isArray(manifest.parts) || manifest.partCount !== manifest.parts.length
     || manifest.partCount < 1 || manifest.partCount > MAX_CHUNK_PARTS) bad()
   let cursor = 0

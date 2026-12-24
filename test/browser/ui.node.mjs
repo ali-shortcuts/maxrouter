@@ -947,8 +947,8 @@ test("unmapped browser (AskAI) opens the site but cannot confirm credentials or 
   const target = siteById("askai")
   const { context, page, submissions } = await fixture({}, target)
   const runtime = new BrowserRuntime("askai")
-  runtime.context = async () => context
   const cataloguesBefore = runtime.catalogues.size
+  runtime.context = async () => context
   try {
     await page.goto("about:blank")
     const flow = await runtime.authorize()
@@ -2452,8 +2452,8 @@ test("arena: synthetic selectors without explicit catalogue scope fail confirmat
   // unscoped models or reporting a generic not-ready. Nothing is sent.
   const { context, submissions } = await fixture({}, siteById("arena"))
   const runtime = new BrowserRuntime("arena", { selectors, timeoutMs: 20000 })
-  runtime.context = async () => context
   const cataloguesBefore = runtime.catalogues.size
+  runtime.context = async () => context
   try {
     const flow = await runtime.authorize("browser")
     const origin = new URL(helperUrl(runtime)).origin
@@ -3259,8 +3259,8 @@ for (const id of ["t3-chat"]) {
     await context.route("**/*", (route) => { visits++; return route.abort() })
     context.addCookies = async () => { imports++; throw new Error("must-not-import") }
     const runtime = new BrowserRuntime(id)
-    runtime.context = async () => context
     const cataloguesBefore = runtime.catalogues.size
+    runtime.context = async () => context
     try {
       await assert.rejects(runtime.authorize("cookies"), /BROWSER_MAPPING_REQUIRED/)
       await assert.rejects(runtime.authorize("cookies"), /no browser was opened and no profile was created/)

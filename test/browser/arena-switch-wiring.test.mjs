@@ -350,3 +350,77 @@ test("runtime production Arena: explicit section fails closed, no tab work", asy
     expect(runtime.contexts.size).toBe(0)
   } finally { await runtime.dispose() }
 })
+
+test("driver stop codes preserved at wiring boundary with next step", async () => {
+  const table = [
+    ["ARENA_TERMS_HUMAN_CHOICE_REQUIRED", "terms-gate", "Terms choice yourself"],
+    ["BROWSER_CATALOGUE_INCOMPLETE", "catalogue-incomplete", "full catalogue"],
+    ["BROWSER_CATALOGUE_AMBIGUOUS", "catalogue-ambiguous", "duplicate picker"],
+    ["BROWSER_CATALOGUE_EMPTY", "catalogue-empty", "selectable rows"],
+    ["BROWSER_MODEL_UNAVAILABLE", "model-unavailable", "listed selectable model"],
+    ["BROWSER_LAYOUT_CHANGED", "layout-changed", "selector map"]
+  ]
+  for (const [code, stopKind, nextStepPart] of table) {
+    const failure = new Error(`${code}: secret page text https://x`)
+    Object.defineProperty(failure, "code", { value: code })
+    const switcher = { fixture: false,
+      switchTo: async () => { throw failure },
+      dispatchEligible: () => false }
+    const error = await rejects(applyArenaSectionSwitch({
+      decision: switchDecision(), explicitChoice: { section: "code" },
+      currentSection: "text", switcher }), code)
+    expect(error.code).toBe(code)
+    expect(error.stopKind).toBe(stopKind)
+    expect(error.nextStep).toContain(nextStepPart)
+    expect(error.message).toContain(nextStepPart)
+    expect(error.message).not.toContain("secret")
+    expect(error.arenaRouting.code).toBe(code)
+  }
+  // Only a truly unknown switcher failure becomes switch-uncertain.
+  const unknown = { fixture: false,
+    switchTo: async () => { throw new Error("private failure") },
+    dispatchEligible: () => false }
+  const error = await rejects(applyArenaSectionSwitch({
+    decision: switchDecision(), explicitChoice: { section: "code" },
+    currentSection: "text", switcher: unknown }),
+  "BROWSER_ARENA_SWITCH_UNCERTAIN")
+  expect(error.message).not.toContain("private")
+})
+
+test("wedged switcher and announcer bounded at wiring boundary", async () => {
+  const hang = () => new Promise(() => {})
+  const wedged = { fixture: false, switchTo: hang,
+    dispatchEligible: () => false }
+  let started = Date.now()
+  const timeoutError = await rejects(applyArenaSectionSwitch({
+    decision: switchDecision(), explicitChoice: { section: "code" },
+    currentSection: "text", switcher: wedged, timeoutMs: 60 }),
+  "BROWSER_UI_TIMEOUT")
+  expect(timeoutError.stopKind).toBe("driver-timeout")
+  expect(timeoutError.nextStep).toContain("re-verified")
+  expect(Date.now() - started).toBeLessThan(2_000)
+  // Already-aborted signal refuses before invoking the switcher.
+  let invoked = 0
+  const counting = { fixture: false,
+    switchTo: async () => { invoked++; throw new Error("unreachable") },
+    dispatchEligible: () => false }
+  const controller = new AbortController()
+  controller.abort()
+  const cancelled = await rejects(applyArenaSectionSwitch({
+    decision: switchDecision(), explicitChoice: { section: "code" },
+    currentSection: "text", switcher: counting,
+    signal: controller.signal }), "BROWSER_CANCELLED")
+  expect(cancelled.stopKind).toBe("cancelled")
+  expect(invoked).toBe(0)
+  // A landed switch whose announcer wedges refuses dispatch within
+  // the announce bound, without re-clicking.
+  const h = harness({ fixtureOptions: { labels: { code: "Model X" } } })
+  started = Date.now()
+  await rejects(applyArenaSectionSwitch({
+    decision: switchDecision(), explicitChoice: { section: "code" },
+    currentSection: "text", switcher: h.switcher,
+    announce: hang, announceTimeoutMs: 60 }),
+  "BROWSER_ARENA_SWITCH_UNCERTAIN")
+  expect(h.fixture.counters.activations).toEqual(["code"])
+  expect(Date.now() - started).toBeLessThan(2_000)
+}, 10_000)

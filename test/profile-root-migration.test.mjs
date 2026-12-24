@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test"
+import { canCreateSymlink } from "./symlink-probe.mjs"
 import { mkdtemp, mkdir, writeFile, readFile, rm, stat, symlink } from "node:fs/promises"
 import { existsSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -127,14 +128,13 @@ test("migration: env pin is never migrated; fresh install creates nothing; both-
   })
 })
 
-test("migration: symlinked legacy root is refused and left in place", async () => {
-  if (process.platform === "win32") return
+test.skipIf(!canCreateSymlink)("migration: symlinked legacy root is refused and left in place", async () => {
   await withHome(async (home) => {
     const elsewhere = join(home, "elsewhere")
     await mkdir(join(elsewhere, "browser"), { recursive: true })
     await mkdir(join(home, ".local", "share", "opencode-multiverse-auth"),
       { recursive: true })
-    await symlink(join(elsewhere, "browser"), legacyOf(home))
+    await symlink(join(elsewhere, "browser"), legacyOf(home), "junction")
     const result = await ensureProfileRootMigrated({ env: {}, home })
     expect(result.state).toBe("legacy-unsafe")
     expect(result.code).toBe("UNSAFE_BROWSER_PROFILE_DIRECTORY")
@@ -303,14 +303,14 @@ test("uninstall: dry run deletes nothing; confirm removes root, legacy, manifest
       await mkdir(dir, { recursive: true })
     await writeFile(join(home, ".config", "google-chrome",
       "NativeMessagingHosts", "com.maxrouter.browser.json"), "{}\n")
-    const plan = uninstallPlan({ env: {}, home, platform: "linux" })
+    const plan = uninstallPlan({ env: {}, home, platform: process.platform })
     expect(plan.root).toBe(root)
     expect(plan.manualSteps.join(" ")).toContain("chrome://extensions")
-    const dry = await runUninstall({ env: {}, home, platform: "linux" })
+    const dry = await runUninstall({ env: {}, home, platform: process.platform })
     expect(dry.dryRun).toBe(true)
     expect(existsSync(root)).toBe(true)
     const done = await runUninstall(
-      { confirm: true, env: {}, home, platform: "linux" })
+      { confirm: true, env: {}, home, platform: process.platform })
     expect(done.dryRun).toBe(false)
     for (const dir of plan.removeDirs) expect(existsSync(dir)).toBe(false)
     for (const file of plan.manifestFiles)

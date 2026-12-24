@@ -1,7 +1,6 @@
-import { homedir } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
-import { lstatSync, statSync } from "node:fs"
-import { readBoundedLocalText, inspectLocalFileTrust, localFileTrustIssues, absoluteEnvPath } from "./local-text.mjs"
+import { lstatSync, realpathSync, statSync } from "node:fs"
+import { readBoundedLocalText, inspectLocalFileTrust, localFileTrustIssues, absoluteEnvPath, maxrouterHome, windowsAclIssues, normalizeWindowsAclPath } from "./local-text.mjs"
 import { validateOptions } from "./options.mjs"
 import { SITES, siteById, mergeSelectorMaps } from "./sites.mjs"
 
@@ -17,7 +16,10 @@ import { SITES, siteById, mergeSelectorMaps } from "./sites.mjs"
 // into the root and deletes the old folders, and every write goes to
 // the root config directory only. An explicitly set MAXROUTER_CONFIG_DIR
 // is pinned and is the sole directory read or written.
-const defaultHome = (env) => env.HOME || env.USERPROFILE || homedir()
+// The one canonical home rule shared with profiles, bug-monitor,
+// existing-browser setup and uninstall (USERPROFILE wins on win32,
+// HOME on POSIX); see maxrouterHome in local-text.mjs.
+const defaultHome = (env) => maxrouterHome(env)
 const pinnedConfigDir = (env) => {
   const value = env.MAXROUTER_CONFIG_DIR
   return value
@@ -82,7 +84,8 @@ export function readBrowserConfig({ validateSiteIds = true } = {}) {
     // BROWSER_CONFIG_UNTRUSTED when it or its directory is a symlink,
     // owned by another user, or world-writable (POSIX; group-
     // writable alone warns in doctor; on
-    // Windows only symlink refusal applies and ACLs are unverified).
+    // Windows only symlink refusal applies to the config file and
+    // its ACL is unverified -- executablePath gets the ACL probe).
     // An untrusted legacy file therefore fails the read even when a
     // valid current file exists; nothing from it is honored and no
     // path or value is echoed. See local-text.mjs for the exact rules.
@@ -149,14 +152,29 @@ export function configTrustReport() {
 /**
  * Trust issues for an executablePath value, as fixed codes only:
  * "relative" (must be absolute, so the binary run never depends on
- * the process working directory), "owner" (target or symlink owned
- * by a user other than the current user/root), "writable" (target
- * world-writable; refused) or "group-writable" (doctor warning
- * only). A missing absolute target has no trust
- * issue; not-found is reported separately by doctor/runtime. The
- * path itself is never echoed.
+ * the process working directory), "owner" (target, symlink or a
+ * parent owned by a user other than the current user/root/system),
+ * "writable" (target or a parent world-writable on POSIX, or
+ * writable by other users under its Windows ACL; refused),
+ * "group-writable" (POSIX doctor warning only) or "acl-unverified"
+ * (Windows only: the ACL probe could not verify the target/parents,
+ * so trust is NOT claimed; doctor warns precisely and the binary
+ * still runs, because refusing every executablePath when
+ * PowerShell is unavailable would break the platform outright).
+ * Both parents are always checked: the link's own parent (who can
+ * retarget the link) and the resolved target's parent (who can swap
+ * the real binary); on Windows that check is the ACL probe in
+ * local-text.mjs, since chmod/mode bits do not describe ACLs -- a
+ * chmod 0777 parent there grants nobody anything, and a default
+ * mode proves nobody else cannot write. A missing absolute target
+ * has no trust issue; not-found is reported separately by
+ * doctor/runtime. The path itself is never echoed. `platform` and
+ * `aclProbe` are injectable so the Windows branch is fixture-tested
+ * on POSIX.
  */
-export function executablePathIssues(value) {
+export function executablePathIssues(value, {
+  platform = process.platform, aclProbe = null
+} = {}) {
   if (typeof value !== "string" || !value) return ["relative"]
   if (!isAbsolute(value)) return ["relative"]
   let link, target
@@ -164,10 +182,10 @@ export function executablePathIssues(value) {
   if (!target.isFile()) return []
   const issues = new Set()
   // The symlink's own mode is meaningless; its owner can retarget it.
-  for (const issue of localFileTrustIssues({
+  for (const issue of localFileTrustIssues({ platform,
     file: { uid: link.uid, mode: 0o600, isSymbolicLink: false } }))
     if (issue === "file-owner") issues.add("owner")
-  for (const issue of localFileTrustIssues({
+  for (const issue of localFileTrustIssues({ platform,
     file: { uid: target.uid, mode: target.mode, isSymbolicLink: false } })) {
     if (issue === "file-owner") issues.add("owner")
     if (issue === "file-world-writable") issues.add("writable")
@@ -176,18 +194,46 @@ export function executablePathIssues(value) {
   // The parent directory decides who can replace the binary: a
   // world-writable (or foreign-owned) parent makes the file's own
   // mode meaningless, because the file can be swapped wholesale.
-  // The resolved target's parent is checked, so a symlink in a
-  // trusted directory pointing into a writable one is still caught
-  // by the target checks above plus this one on its real parent
-  // only when the link itself lives there.
-  try {
-    const parent = lstatSync(dirname(value))
-    for (const issue of localFileTrustIssues({ dir: parent })) {
-      if (issue === "dir-owner") issues.add("owner")
-      if (issue === "dir-world-writable") issues.add("writable")
-      if (issue === "dir-group-writable") issues.add("group-writable")
+  // Both parents are checked: the link's own parent (who can
+  // retarget the link) and the resolved target's parent (who can
+  // swap the real binary). A symlink in a trusted directory
+  // pointing into a writable one is caught by the second check;
+  // realpath also resolves symlinked intermediate directories.
+  const parents = new Set([dirname(value)])
+  try { parents.add(dirname(realpathSync(value))) } catch { /* raced removal */ }
+  for (const parentPath of parents) {
+    try {
+      const parent = lstatSync(parentPath)
+      for (const issue of localFileTrustIssues({ platform, dir: parent })) {
+        if (issue === "dir-owner") issues.add("owner")
+        if (issue === "dir-world-writable") issues.add("writable")
+        if (issue === "dir-group-writable") issues.add("group-writable")
+      }
+    } catch { /* missing parent: not-found is reported separately */ }
+  }
+  if (platform === "win32") {
+    let resolved = value
+    try { resolved = realpathSync(value) } catch { /* raced removal */ }
+    // realpathSync returns \\?\ extended-length paths on Windows;
+    // the ACL probe/icacls reject that prefix, so probe the plain form
+    // or a clean ACL classifies acl-unverified (PR #108).
+    const aclPaths = [...new Set([resolved, ...parents]
+      .map(normalizeWindowsAclPath))]
+    let acl = null
+    try {
+      acl = aclProbe ? aclProbe(aclPaths)
+        : windowsAclIssues(aclPaths, { platform })
+    } catch { acl = null }
+    for (const aclPath of aclPaths) {
+      const found = acl instanceof Map ? acl.get(aclPath) : acl?.[aclPath]
+      // A probe that cannot account for a path has not verified it.
+      for (const issue of Array.isArray(found) ? found : ["acl-unverified"]) {
+        if (issue === "acl-writable-by-others") issues.add("writable")
+        else if (issue === "acl-owner") issues.add("owner")
+        else if (issue === "acl-unverified") issues.add("acl-unverified")
+      }
     }
-  } catch { /* missing parent: not-found is reported separately */ }
+  }
   return [...issues]
 }
 function validateExecutablePath(value) {
@@ -195,8 +241,9 @@ function validateExecutablePath(value) {
   const issues = executablePathIssues(value)
   if (issues.includes("relative"))
     throw new Error('INVALID_BROWSER_EXECUTABLE: executablePath must be an absolute path; relative paths are refused. For a standard Microsoft Edge install remove executablePath and set "channel": "msedge" instead ("chrome" for Google Chrome); executablePath overrides channel when both are set. The configured value is not shown')
-  if (issues.some((issue) => issue !== "group-writable"))
-    throw new Error('INVALID_BROWSER_EXECUTABLE: executablePath target is owned by another user or world-writable; refused. Point it at a trusted local browser binary, or remove it and set "channel": "msedge" for Microsoft Edge ("chrome" for Google Chrome). The configured value is not shown')
+  if (issues.some((issue) => issue !== "group-writable"
+    && issue !== "acl-unverified"))
+    throw new Error('INVALID_BROWSER_EXECUTABLE: executablePath target or its parent directory is owned by another user, world-writable, or writable by other users under its Windows ACL; refused. Point it at a trusted local browser binary, or remove it and set "channel": "msedge" for Microsoft Edge ("chrome" for Google Chrome). The configured value is not shown')
 }
 export function optionsForSite(siteId, overrides = {}) {
   siteById(siteId)

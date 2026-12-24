@@ -5,7 +5,7 @@ import { runInspection } from "./inspect-controls.mjs"
 import { removeProfile, forgetPreservedMappingProfile, ensureProfileRootMigrated } from "../src/browser/profiles.mjs"
 import { connectionArgs, runConnection } from "../src/browser/connection-command.mjs"
 import { runAccountsCli, ACCOUNTS_CLI_USAGE } from "../src/browser/accounts-cli.mjs"
-import { appendBugRecord, bugMonitorPaths, bugMonitorSummary, exportBugMonitor, readBugEvents, siteBugMonitorSummary } from "../src/browser/bug-monitor.mjs"
+import { appendBugRecord, bugMonitorPaths, bugMonitorSummary, exportBugMonitor, readBugEvents, recordBugSelfTest, siteBugMonitorSummary } from "../src/browser/bug-monitor.mjs"
 import { randomUUID } from "node:crypto"
 import { existingBrowserCliBugRecord, sendExistingBrowserCommand } from "../src/browser/existing-browser.mjs"
 import {
@@ -15,7 +15,8 @@ import { cliErrorCode, formatCliError } from "../src/browser/cli-errors.mjs"
 import {
   existingBrowserResultGuidance, existingBrowserFailureGuidance
 } from "../src/browser/existing-browser-guidance.mjs"
-import { bugBundleGuidance, parseBugBundleArgs, writeBugBundle } from "../src/browser/bug-bundle.mjs"
+import { bugBundleGuidance, bugEnvironmentOf, parseBugBundleArgs, writeBugBundle } from "../src/browser/bug-bundle.mjs"
+import { formatBugReport } from "../src/browser/bug-report.mjs"
 import { runUninstall } from "../src/browser/uninstall.mjs"
 
 const argv = process.argv.slice(2)
@@ -32,6 +33,8 @@ Commands:
   bugs timeline [--site <site-id>] [--limit <n>]  (particle-level events in global order)
   bugs export [--json]  (write summary JSON; send it with maxrouter-bugs.jsonl)
   bugs bundle [--json] [--out <path>]  (ONE shareable file: sanitized monitor summary+events, per-site diagnostics, site status, version/commit; send only maxrouter-bug-bundle.json)
+  bugs report [--json]  (compact copy-paste per-site verdict block: state, exact root cause/stage, streak, worked-before, exact next step)
+  bugs self-test [--json]  (append one marked synthetic particle and read it back, proving recording works; excluded from verdicts/stats)
   connect <site-id> [--google | --cookies] [--account <slot>]  (local graphical desktop and interactive terminal)
   accounts list|add|rename|enable|disable|set-active|remove ...  (up to five accounts per site; see below)
   inspect <site-id>  (local graphical desktop and interactive terminal)
@@ -39,7 +42,7 @@ Commands:
   existing-browser ping|open <site-id>|state <site-id>|discover <site-id>  (tab in already-open Chrome/Edge via extension; plain English next step printed after the JSON)
   forget <site-id> <profile-uuid> --confirm
   forget <site-id> --mapping-profile --confirm  (delete the preserved mapping profile reused by Connect while the chat map is missing)
-  uninstall [--confirm] [--json]  (dry-run plan by default; --confirm deletes ~/.local/share/maxrouter, old folders, native-messaging manifest copies and Windows registry keys; extension + Magpie plugin removal stay manual, named in the output)
+  uninstall [--confirm] [--json]  (dry-run plan by default, including any MAXROUTER_BROWSER_DIR / MAXROUTER_CONFIG_DIR pinned folders; --confirm deletes ~/.local/share/maxrouter, old folders, pinned folders, native-messaging manifest copies and Windows registry keys; extension + Magpie plugin removal stay manual, named in the output)
 
 ${ACCOUNTS_CLI_USAGE}
 
@@ -51,10 +54,27 @@ const bugsSiteIndex = bugsArgs.indexOf("--site")
 const bugsSite = bugsSiteIndex >= 0 ? bugsArgs[bugsSiteIndex + 1] : null
 const bugsLimitIndex = bugsArgs.indexOf("--limit")
 const bugsLimit = bugsLimitIndex >= 0 ? Number(bugsArgs[bugsLimitIndex + 1]) : 50
+const BUGS_SITE_IDS = ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
+const bugsSubcommands = bugsArgs.filter((arg) => ["export", "timeline", "report", "self-test"].includes(arg))
 const bugsValid = command === "bugs" && bugsArgs[0] !== "bundle"
-  && bugsArgs.every((arg, index) => ["export", "timeline", "--json", "--site", "--limit"].includes(arg)
-    || index === bugsSiteIndex + 1 || index === bugsLimitIndex + 1)
-  && (bugsSiteIndex < 0 || /^[a-z0-9][a-z0-9-]*$/.test(bugsSite || ""))
+  // Contradictory or repeated flags are refused, never silently
+  // merged: two subcommands, duplicate --json/--site/--limit, and
+  // --limit outside timeline all used to be accepted and ignored.
+  && bugsSubcommands.length <= 1
+  && new Set(bugsArgs.filter((arg) => arg.startsWith("--"))).size
+    === bugsArgs.filter((arg) => arg.startsWith("--")).length
+  && (bugsLimitIndex < 0 || bugsArgs.includes("timeline"))
+  // A flag value position only counts when the flag is present:
+  // with no --site/--limit the index is -1 and index 0 would
+  // otherwise pass as a "value", silently accepting any first
+  // argument (e.g. `bugs --bogus` printed the summary, exit 0).
+  && bugsArgs.every((arg, index) => ["export", "timeline", "report", "self-test", "--json", "--site", "--limit"].includes(arg)
+    || (bugsSiteIndex >= 0 && index === bugsSiteIndex + 1)
+    || (bugsLimitIndex >= 0 && index === bugsLimitIndex + 1))
+  // --site is a filtered view; export writes the whole summary and
+  // would silently ignore it, so the combination is refused.
+  && (bugsSiteIndex < 0 || !bugsArgs.includes("export"))
+  && (bugsSiteIndex < 0 || BUGS_SITE_IDS.includes(bugsSite))
   && (bugsLimitIndex < 0 || (Number.isInteger(bugsLimit) && bugsLimit >= 1 && bugsLimit <= 300))
 const bundleArgs = command === "bugs" ? parseBugBundleArgs(bugsArgs) : null
 if (bundleArgs) {
@@ -86,7 +106,21 @@ if (bundleArgs) {
     const exported = bugsArgs.includes("export") ? await exportBugMonitor() : null
     const summary = exported?.summary ?? await bugMonitorSummary()
     const json = bugsArgs.includes("--json")
-    if (bugsArgs.includes("timeline")) {
+    if (bugsArgs.includes("self-test")) {
+      const result = await recordBugSelfTest()
+      if (json) console.log(JSON.stringify(result, null, 2))
+      else console.log(result.ok
+        ? `Bug monitor self-test OK: recording works end to end (selfTests=${result.selfTestCount}, last=${result.lastSelfTestAt}). The synthetic particle is excluded from verdicts and stats.`
+        : `Bug monitor self-test FAILED: ${result.code}. Next action: ${result.nextAction}.`)
+      if (!result.ok) process.exitCode = 1
+    } else if (bugsArgs.includes("report")) {
+      const { events } = await readBugEvents({ limit: 300 })
+      const environment = await bugEnvironmentOf({ events, summary })
+      const report = formatBugReport(summary, environment)
+      if (json) console.log(JSON.stringify({
+        verdicts: summary.verdicts, environment, report }, null, 2))
+      else console.log(report)
+    } else if (bugsArgs.includes("timeline")) {
       const { events } = await readBugEvents({ site: bugsSite, limit: bugsLimit })
       if (json) console.log(JSON.stringify({ paths: bugMonitorPaths(), site: bugsSite, events }, null, 2))
       else console.log(events.map((event) => [
@@ -214,17 +248,31 @@ if (bundleArgs) {
   try {
     const result = await runUninstall({ confirm: args.includes("--confirm") })
     if (args.includes("--json")) console.log(JSON.stringify(result, null, 2))
-    else console.log([
-      result.dryRun
-        ? "MaxRouter uninstall dry run (nothing deleted). Re-run with --confirm to delete:"
-        : "MaxRouter uninstall complete. Deleted:",
-      ...(result.dryRun
-        ? [...result.plan.removeDirs, ...result.plan.manifestFiles,
-           ...result.plan.registryKeys].map((path) => `  ${path}`)
-        : result.removed.map((path) => `  ${path}`)),
-      "Manual steps that cannot live inside the root folder:",
-      ...result.plan.manualSteps.map((step) => `  - ${step}`)
-    ].join("\n"))
+    else {
+      // Env-pinned folders are labelled with the variable that pins
+      // them, in the dry run and after deletion alike, so a pinned
+      // profile/config root is never silently left behind or
+      // silently deleted.
+      const pinnedSource = new Map((result.plan.pinnedDirs ?? [])
+        .map((entry) => [entry.path, entry.source]))
+      const label = (path) => pinnedSource.has(path)
+        ? `  ${path} (pinned by ${pinnedSource.get(path)})` : `  ${path}`
+      console.log([
+        result.dryRun
+          ? "MaxRouter uninstall dry run (nothing deleted). Re-run with --confirm to delete:"
+          : "MaxRouter uninstall complete. Deleted:",
+        ...(result.dryRun
+          ? [...result.plan.removeDirs.map(label),
+             ...result.plan.manifestFiles.map((path) => `  ${path}`),
+             ...result.plan.registryKeys.map((key) => `  registry: ${key}`)]
+          : result.removed.map(label)),
+        ...(!result.dryRun && result.alreadyAbsent?.length
+          ? ["Already absent (nothing to delete):",
+             ...result.alreadyAbsent.map((path) => `  ${path}`)] : []),
+        "Manual steps that cannot live inside the root folder:",
+        ...result.plan.manualSteps.map((step) => `  - ${step}`)
+      ].join("\n"))
+    }
   } catch (error) {
     console.error(formatCliError(error, {
       fallbackCode: "UNINSTALL_FAILED",

@@ -123,7 +123,24 @@ test("DSH per-account routes parse, validate and isolate conversation identity",
   expect(legacy.conversationId).toBe(canonical.conversationId)
 })
 
-const adapterModule = await import("../integrations/deepseek-harness/index.ts").catch(() => null)
+// Fail loud on any adapter import failure except the one expected
+// absence: the pinned @deepseek-ai packages are installed only by
+// CI's DSH job (which sets MAXROUTER_REQUIRE_DSH_ADAPTER=1 and runs
+// these files), not by the unit matrix. A syntax error, a broken
+// bridge import or a Bun TS regression must turn these contract
+// tests red, never silently skip them (audit 2026-12-24).
+async function loadDshAdapter(specifier) {
+  try { return await import(specifier) } catch (error) {
+    const missingDshPackage =
+      /@deepseek-ai\//.test(String(error?.message ?? error))
+      && (error?.code === "ERR_MODULE_NOT_FOUND"
+        || /Cannot find (package|module)/.test(String(error?.message ?? "")))
+    if (missingDshPackage
+      && process.env.MAXROUTER_REQUIRE_DSH_ADAPTER !== "1") return null
+    throw error
+  }
+}
+const adapterModule = await loadDshAdapter("../integrations/deepseek-harness/index.ts")
 
 function dshHarness({ catalog, accounts = null, script = [{ text: "done" }] }) {
   const calls = []

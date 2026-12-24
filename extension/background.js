@@ -8,9 +8,14 @@
 //
 // discover-models / chat-turn are forwarded as one bounded
 // { type: "maxrouter-op", op, siteId, model, prompt, timeoutMs }
-// message to one existing tab for the site in the already-open
-// Chrome/Edge (focused first); a tab is created only when none exists
-// for that site, in the existing browser window. No second browser or
+// message to the one managed tab MaxRouter itself opened for the
+// site in the already-open Chrome/Edge; an unmanaged tab the user
+// already had open is never adopted as the conversation and never
+// dispatched into. When no managed tab exists one is created in
+// the existing browser window. Connect (open-site) may focus the
+// user's existing site tab for manual sign-in and watch it
+// read-only through a sign-in redirect, but that watch tab is
+// never pinned as the conversation. No second browser or
 // window is ever opened, and no cookie/storage is accessed. Ops and
 // open-site for the same site share one serialized queue so two
 // turns never interleave in one tab and concurrent opens never
@@ -153,10 +158,18 @@ const BRIDGE_FIELDS = new Set(["type", "requestId", "ok", "siteId",
   "extensionId", "extensionVersion", "hostVersion",
   "contentExtensionVersion", "clientVersion", "contentVersionSkew",
   "versionSkew", "identityMismatch", "expectedExtensionId", "model",
-  "label", "value", "prompt", "timeoutMs", "field", "unknown-field", "errorStage"]);
+  "label", "value", "prompt", "timeoutMs", "field", "unknown-field", "errorStage", "authState", "quotaGate"]);
 const ERROR_STAGES = new Set(["click-target", "click-forbidden", "composer-fill", "picker-already-open", "picker-trigger", "picker-open", "picker-discover", "picker-select", "picker-select-settle", "arena-mode-trigger", "arena-mode-value", "arena-mode-option", "arena-mode-settle", "arena-modality-trigger", "arena-modality-option", "arena-modality-settle", "arena-picker-dialog", "arena-picker-trigger", "arena-picker-open", "arena-picker-search", "arena-discover", "arena-select", "arena-picker-close", "arena-prepare", "deepseek-composer", "deepseek-toggles", "deepseek-unnamed-buttons", "deepseek-verify-selection", "deepseek-toggle-settle", "deepseek-toggle-state", "deepseek-select-state", "composer", "catalogue-validate", "send"]);
+const AUTH_STATES = new Set(["guest-quota", "quota-limit",
+  "login-wall", "password-form", "sign-in-control", "sign-in-page",
+  "session-expired", "off-origin-redirect"]);
 let lastBridgeError = null;
-function noteBridgeError(commandType, siteId, code, field, dispatched) {
+// The exact cause rides with the code: inner errorStage, authState
+// and quotaGate are closed enums, threaded through this allowlist
+// instead of being dropped between the content script and the
+// popup (the popup then showed a bare code with no precise why).
+function noteBridgeError(commandType, siteId, code, field, dispatched,
+  cause = null) {
   if (!/^[A-Z][A-Z0-9_]{2,63}$/.test(code || "")) return;
   lastBridgeError = {
     errorCode: code,
@@ -164,6 +177,12 @@ function noteBridgeError(commandType, siteId, code, field, dispatched) {
     site: typeof siteId === "string" && Object.hasOwn(SITES, siteId)
       ? siteId : "unknown",
     ...(BRIDGE_FIELDS.has(field) ? { bridgeField: field } : {}),
+    ...(ERROR_STAGES.has(cause?.errorStage)
+      ? { errorStage: cause.errorStage } : {}),
+    ...(AUTH_STATES.has(cause?.authState)
+      ? { authState: cause.authState } : {}),
+    ...(["guest", "limit"].includes(cause?.quotaGate)
+      ? { quotaGate: cause.quotaGate } : {}),
     ...(typeof dispatched === "boolean" ? { dispatched } : {}),
     timestamp: new Date().toISOString()
   };
@@ -201,6 +220,7 @@ async function tabState(tab, siteId) {
   if (!tabOnSite(tab, siteId))
     return { tabId: tab.id, windowId: tab.windowId,
       origin: SITES[siteId].origin, state: "login-required",
+      authState: "off-origin-redirect",
       session: "browser-managed", guidance: "manual-sign-in" };
   // Interstitial title first: while Cloudflare's check page is up
   // the content script may not run there at all, and observation
@@ -213,17 +233,24 @@ async function tabState(tab, siteId) {
       session: "browser-managed", guidance: "manual-verification" };
   let state = tab.status === "loading" ? "loading" : "unknown";
   let contentExtensionVersion;
+  let authState;
+  let quotaGate;
   let guidance = "none";
   try {
     // Bounded: a hung renderer must not poison the per-site queue
     // or the popup probe waiting on this state reply.
     const result = await sendTabMessage(tab.id,
       { type: "maxrouter-state" }, TAB_STATE_TIMEOUT_MS);
-    if (["ready", "challenge", "login-required", "loading", "unknown"].includes(result?.state)) state = result.state;
+    if (["ready", "challenge", "login-required", "terms-required",
+      "rate-limited", "loading", "unknown"].includes(result?.state))
+      state = result.state;
     // Forward only the closed two-number display-version shape (or
     // "unknown"); a stale content script left in this already-open
     // tab after an extension reload then reports its real version
     // instead of the value being dropped here.
+    if (AUTH_STATES.has(result?.authState)) authState = result.authState;
+    if (["guest", "limit"].includes(result?.quotaGate))
+      quotaGate = result.quotaGate;
     if (typeof result?.extensionVersion === "string"
       && /^(?:\d+\.\d+|unknown)$/.test(result.extensionVersion))
       contentExtensionVersion = result.extensionVersion;
@@ -240,43 +267,63 @@ async function tabState(tab, siteId) {
     }
   }
   return { tabId: tab.id, windowId: tab.windowId, origin: SITES[siteId].origin, state,
+    ...(["login-required", "rate-limited"].includes(state) && authState
+      ? { authState } : {}),
+    ...(["login-required", "rate-limited"].includes(state) && quotaGate
+      ? { quotaGate } : {}),
     ...(contentExtensionVersion !== undefined
       ? { contentExtensionVersion } : {}),
     session: "browser-managed",
-    guidance: state === "challenge" ? "manual-verification" : state === "login-required" ? "manual-sign-in" : guidance };
+    guidance: state === "challenge" ? "manual-verification"
+      : state === "login-required" ? "manual-sign-in"
+      : state === "terms-required" ? "manual-terms"
+      : state === "rate-limited" ? "quota-reset" : guidance };
 }
-// One pinned tab per site: the tab an op/open first used is the
-// conversation identity. Focus moving to another same-site tab
-// must not silently continue the follow-up in a different thread,
-// and a login redirect in the pinned tab must not spawn a
-// duplicate. The pin clears when that tab is closed — or, if the
-// pinned tab has been observed off-origin past the sign-in grace
-// below while another on-origin tab exists, the pin moves to that
-// tab: a pinned tab the user navigated away for good otherwise
-// bricks the site forever, with a healthy site tab never
-// considered. The grace keeps a genuine Continue-with-Google
-// redirect (minutes, same tab) from losing its pin to a stray
-// second tab mid-sign-in.
+// Tab ownership, two distinct identities per site:
+//
+// Managed tab (pinnedTabs): the tab MaxRouter itself opened for
+// discovery/chat. It is the ONLY tab an op may dispatch into, so
+// a follow-up continues MaxRouter's own conversation and never
+// the user's pre-existing thread. The pin is set only at tab
+// creation by this worker; an unmanaged user tab is never adopted
+// (the old findTab pinned whatever same-site tab was focused, so
+// the next chat silently continued the user's own conversation).
+//
+// Sign-in watch tab (watchTabs): Connect may focus the user's
+// existing site tab so they can sign in manually there, and
+// site-state/probe then watch that same tab read-only through an
+// off-origin Continue-with-Google redirect. A watch tab is never
+// dispatched into; once sign-in completes, discovery opens a
+// managed tab in the same browser session.
+//
+// Both maps are worker-memory only (no storage permission): after
+// a worker restart no tab is provably MaxRouter's, so the next op
+// opens a fresh managed tab instead of guessing ownership.
 const PIN_OFF_ORIGIN_GRACE_MS = 5 * 60 * 1000;
 const pinnedTabs = new Map();
 const pinnedOffOriginSince = new Map();
+const watchTabs = new Map();
+const watchOffOriginSince = new Map();
 function pinTab(siteId, tabId) {
   pinnedTabs.set(siteId, tabId);
   pinnedOffOriginSince.delete(siteId);
+  // A managed tab supersedes any sign-in watch for the site.
+  watchTabs.delete(siteId);
+  watchOffOriginSince.delete(siteId);
 }
-async function pinnedTab(siteId) {
-  const tabId = pinnedTabs.get(siteId);
+async function tabById(tabId) {
   if (tabId === undefined) return null;
   try {
     const tab = await chrome.tabs.get(tabId);
     if (tab) return tab;
   } catch {}
-  pinnedTabs.delete(siteId);
-  pinnedOffOriginSince.delete(siteId);
   return null;
 }
 // Prefer the tab the user is looking at: active tab of the focused
-// window, then any active tab, then most recently used.
+// window, then any active tab, then most recently used. Used only
+// to choose which existing tab Connect focuses for manual
+// sign-in and which tab read-only state reports; never to pick a
+// dispatch target.
 async function preferredTab(tabs) {
   try {
     const focused = await chrome.windows.getLastFocused();
@@ -287,17 +334,25 @@ async function preferredTab(tabs) {
     || [...tabs].sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0]
     || null;
 }
-async function otherOnOriginTab(siteId, excludeTabId) {
+async function existingSiteTab(siteId) {
   const tabs = await chrome.tabs.query({ url: `${SITES[siteId].origin}/*` });
-  return preferredTab(tabs.filter((tab) => tab.id !== excludeTabId
-    && tabOnSite(tab, siteId)));
+  return preferredTab(tabs.filter((tab) => tabOnSite(tab, siteId)));
 }
-// The pinned tab to use, or null. An off-origin pin inside its
-// grace (or with no on-origin alternative) is still returned, so
-// sign-in waits in that same tab and no duplicate is created.
-async function usablePinnedTab(siteId, { repin }) {
-  const pinned = await pinnedTab(siteId);
-  if (!pinned) return null;
+// The managed tab, or null. An off-origin managed tab inside its
+// sign-in grace (or with no on-origin alternative) is still the
+// managed tab, so sign-in waits in that same tab and no duplicate
+// is created. Past the grace, with another on-origin tab present,
+// the pin is dropped rather than moved: the user navigated
+// MaxRouter's tab away for good, and adopting the other tab would
+// dispatch into a thread MaxRouter did not open. The next op
+// creates a fresh managed tab.
+async function managedTab(siteId) {
+  const pinned = await tabById(pinnedTabs.get(siteId));
+  if (!pinned) {
+    pinnedTabs.delete(siteId);
+    pinnedOffOriginSince.delete(siteId);
+    return null;
+  }
   if (tabOnSite(pinned, siteId)) {
     pinnedOffOriginSince.delete(siteId);
     return pinned;
@@ -308,20 +363,50 @@ async function usablePinnedTab(siteId, { repin }) {
     return pinned;
   }
   if (Date.now() - since < PIN_OFF_ORIGIN_GRACE_MS) return pinned;
-  const other = await otherOnOriginTab(siteId, pinned.id)
-    .catch(() => null);
-  if (!other) return pinned;
-  if (repin) pinTab(siteId, other.id);
-  return other;
+  const other = await existingSiteTab(siteId).catch(() => null);
+  if (!other || other.id === pinned.id) return pinned;
+  pinnedTabs.delete(siteId);
+  pinnedOffOriginSince.delete(siteId);
+  return null;
 }
-async function findTab(siteId) {
-  const pinned = await usablePinnedTab(siteId, { repin: true });
-  if (pinned) return pinned;
-  const tabs = await chrome.tabs.query({ url: `${SITES[siteId].origin}/*` });
-  if (!tabs.length) return null;
-  const found = await preferredTab(tabs);
-  if (found) pinTab(siteId, found.id);
-  return found;
+// The sign-in watch tab, or null. Off-origin inside the grace it
+// is still watched (Continue-with-Google redirect); past the
+// grace, with a healthy on-origin tab present, the watch is
+// dropped so state/connect move on instead of bricking on a tab
+// the user navigated away for good. Dropping a watch never pins
+// or adopts the healthy tab.
+async function liveWatchTab(siteId) {
+  const watch = await tabById(watchTabs.get(siteId));
+  if (!watch) {
+    watchTabs.delete(siteId);
+    watchOffOriginSince.delete(siteId);
+    return null;
+  }
+  if (tabOnSite(watch, siteId)) {
+    watchOffOriginSince.delete(siteId);
+    return watch;
+  }
+  const since = watchOffOriginSince.get(siteId);
+  if (since === undefined) {
+    watchOffOriginSince.set(siteId, Date.now());
+    return watch;
+  }
+  if (Date.now() - since < PIN_OFF_ORIGIN_GRACE_MS) return watch;
+  const other = await existingSiteTab(siteId).catch(() => null);
+  if (!other || other.id === watch.id) return watch;
+  watchTabs.delete(siteId);
+  watchOffOriginSince.delete(siteId);
+  return null;
+}
+// Read-only identity for site-state/probe: managed tab first, then
+// the sign-in watch tab (even off-origin mid-redirect), then any
+// existing site tab. Reporting a tab's state never pins it.
+async function observedTab(siteId) {
+  const managed = await managedTab(siteId);
+  if (managed) return managed;
+  const watch = await liveWatchTab(siteId);
+  if (watch) return watch;
+  return existingSiteTab(siteId);
 }
 async function focusTab(tab) {
   await chrome.windows.update(tab.windowId, { focused: true });
@@ -341,11 +426,17 @@ async function waitTabLoaded(tabId, timeoutMs) {
     await sleep(250);
   }
 }
-const clampTimeout = (value, fallback, max) => {
-  const n = Number(value);
-  if (!Number.isFinite(n) || n <= 0) return fallback;
-  return Math.min(Math.max(Math.round(n), 1000), max);
-};
+// One aligned timeout bound end to end, mirroring the host
+// runtime (EXISTING_BROWSER_LIMITS: 1000..600000ms). The old
+// per-op clamps (discovery 120s, chat 300s) silently shortened a
+// legal host timeout, so the extension reported a timeout the
+// host never asked for. A value outside the bound is refused
+// precisely, naming timeoutMs; it is never clamped into a
+// different deadline.
+const TIMEOUT_MIN_MS = 1000;
+const TIMEOUT_MAX_MS = 600000;
+const validTimeoutMs = (value) => Number.isInteger(value)
+  && value >= TIMEOUT_MIN_MS && value <= TIMEOUT_MAX_MS;
 // Identity text is cleaned, never truncated: a label/value over
 // the bound stays over it so validation refuses it instead of
 // minting a truncated identity another model can share.
@@ -358,16 +449,22 @@ function validateOp(message) {
     label: cleanShort(message.model?.label),
     value: cleanShort(message.model?.value)
   };
-  if (model.label.length > 200 || model.value.length > 200) return null;
+  if (model.label.length > 200 || model.value.length > 200)
+    return { invalidField: "model" };
+  if (message.timeoutMs !== undefined
+    && !validTimeoutMs(message.timeoutMs))
+    return { invalidField: "timeoutMs" };
   if (op === "discover-models") {
     return { op, siteId: message.siteId, model,
-      timeoutMs: clampTimeout(message.timeoutMs, 30000, 120000) };
+      timeoutMs: message.timeoutMs ?? 30000 };
   }
   const prompt = typeof message.prompt === "string" ? message.prompt : "";
   if ((!model.label && !model.value) || !prompt.trim()
-    || prompt.length > MAX_PROMPT_CHARS) return null;
+    || prompt.length > MAX_PROMPT_CHARS)
+    return { invalidField: !model.label && !model.value
+      ? "model" : "prompt" };
   return { op, siteId: message.siteId, model, prompt,
-    timeoutMs: clampTimeout(message.timeoutMs, 180000, 300000) };
+    timeoutMs: message.timeoutMs ?? 180000 };
 }
 function validateOpResult(result, op) {
   const dispatched = op === "chat-turn";
@@ -402,6 +499,10 @@ function validateOpResult(result, op) {
       dispatched: result.dispatched,
       ...(ERROR_STAGES.has(result.errorStage)
         ? { errorStage: result.errorStage } : {}),
+      ...(AUTH_STATES.has(result.authState)
+        ? { authState: result.authState } : {}),
+      ...(["guest", "limit"].includes(result.quotaGate)
+        ? { quotaGate: result.quotaGate } : {}),
       ...(BRIDGE_FIELDS.has(result.field)
         ? { field: result.field } : {}) };
   return { ok: false, error: "BROWSER_RESPONSE_INVALID", dispatched,
@@ -411,14 +512,18 @@ async function runOp(command) {
   // The deadline starts when the op is queued, not when it reaches
   // the head of the per-site queue: an op that waited past its
   // deadline (the host has already given up on it) is dropped
-  // before dispatch, never sent late into the tab.
+  // before dispatch, never sent late into the tab. The margin is
+  // 250ms, not 1000ms: timeoutMs:1000 is a legal minimum op, and
+  // a 1000ms margin dropped every such op before dispatch.
   const remainingMs = () => command.deadlineAt - Date.now();
   const dropped = () => ({ ok: false,
     error: "BROWSER_UI_TIMEOUT", dispatched: false });
-  if (remainingMs() < 1000) return dropped();
+  if (remainingMs() < 250) return dropped();
   let tab;
   try {
-    tab = await findTab(command.siteId);
+    // Dispatch target is the managed tab only; an unmanaged user
+    // tab is never adopted, however focused it is.
+    tab = await managedTab(command.siteId);
     if (!tab) {
       // Create only when absent, in the existing browser window.
       tab = await chrome.tabs.create(
@@ -430,10 +535,10 @@ async function runOp(command) {
       // so the host waits in that same tab and resumes exactly once.
       await focusTab(tab).catch(() => {});
       return { ok: false, error: "BROWSER_LOGIN_REQUIRED",
-        dispatched: false };
+        dispatched: false, authState: "off-origin-redirect" };
     }
     await focusTab(tab);
-    if (remainingMs() < 1000) return dropped();
+    if (remainingMs() < 250) return dropped();
     tab = await waitTabLoaded(tab.id, remainingMs());
   } catch {
     // Tab lookup/creation/focus failed before the op message was
@@ -444,7 +549,7 @@ async function runOp(command) {
   }
   if (!tab)
     return { ok: false, error: "BROWSER_TAB_UNAVAILABLE", dispatched: false };
-  if (remainingMs() < 1000) return dropped();
+  if (remainingMs() < 250) return dropped();
   const message = { type: "maxrouter-op", op: command.op,
     siteId: command.siteId, model: command.model,
     prompt: command.prompt,
@@ -521,28 +626,69 @@ function enqueueSite(siteId, operation) {
   return { result, settled };
 }
 function enqueueOp(requestId, command) {
-  if (inFlight.has(requestId)) return inFlight.get(requestId);
+  // Dedupe binds the whole command, not the requestId alone: the
+  // same requestId carrying a different site/op/model/prompt is
+  // a different turn, and joining it to the first run would
+  // report the first turn's answer for a prompt never dispatched.
+  // It fails closed precisely instead of dispatching or joining.
+  const fingerprint = JSON.stringify([command.op, command.siteId,
+    command.model, command.prompt ?? null]);
+  const existing = inFlight.get(requestId);
+  if (existing) {
+    return existing.fingerprint === fingerprint
+      ? existing.result
+      : Promise.resolve({ ok: false,
+          error: "BROWSER_REQUEST_INVALID", dispatched: false,
+          field: "requestId" });
+  }
   command.deadlineAt = Date.now() + command.timeoutMs;
   const { result, settled } = enqueueSite(command.siteId,
     () => runOp(command));
-  inFlight.set(requestId, result);
+  const entry = { fingerprint, result };
+  inFlight.set(requestId, entry);
   // The dedupe entry lives until the tab op settles, not until the
   // reply: after an op-timeout (uncertain) reply the dispatch may
   // still be running in the tab, and a repeated requestId in that
   // window previously queued a second dispatch behind settlement.
   settled.then(() => {
-    if (inFlight.get(requestId) === result) inFlight.delete(requestId);
+    if (inFlight.get(requestId) === entry) inFlight.delete(requestId);
   });
   return result;
 }
-async function openSite(siteId, site) {
-  let tab = await findTab(siteId);
+// Queued open-site deadline: the host IPC wait for open-site is
+// 15s, but open shares the per-site queue with ops that may run
+// for minutes. Without a deadline a queued open executed long
+// after the host gave up, creating/focusing a tab nobody was
+// waiting for. The default stays inside the host wait; a caller
+// may name a shorter bounded timeoutMs. An expired open is
+// dropped before any create/focus side effect.
+const OPEN_SITE_DEADLINE_MS = 12000;
+async function openSite(siteId, site, deadlineAt) {
+  const expired = () => Date.now() >= deadlineAt;
+  const dropped = () => ({ ok: false, error: "BROWSER_UI_TIMEOUT",
+    dispatched: false, field: "timeoutMs" });
+  if (expired()) return dropped();
+  let tab = await managedTab(siteId);
   let created = false;
   if (!tab) {
+    // No managed tab: focus the sign-in watch tab if one is
+    // already being watched (it may be off-origin mid-redirect),
+    // else the user's existing site tab for manual sign-in. That
+    // tab becomes the watch tab only; it is never pinned as the
+    // conversation and never dispatched into.
+    tab = await liveWatchTab(siteId);
+    if (!tab) {
+      tab = await existingSiteTab(siteId);
+      if (tab) watchTabs.set(siteId, tab.id);
+    }
+  }
+  if (!tab) {
+    if (expired()) return dropped();
     tab = await chrome.tabs.create({ url: site.url, active: true });
     pinTab(siteId, tab.id);
     created = true;
   }
+  if (expired()) return dropped();
   await focusTab(tab);
   return { ok: true, siteId, created, ...(await tabState(tab, siteId)) };
 }
@@ -554,17 +700,22 @@ async function handle(message) {
       extensionVersion: chrome.runtime.getManifest?.().version ?? "unknown" });
     if (message?.type === "discover-models" || message?.type === "chat-turn") {
       const command = validateOp(message);
-      if (!command) {
+      if (!command || command.invalidField) {
         const error = OP_SITES.has(message.siteId)
           ? "BROWSER_REQUEST_INVALID" : "BROWSER_MAPPING_REQUIRED";
+        // The exact rejected field (e.g. timeoutMs past the
+        // aligned 600s bound) is named for the popup/monitor
+        // instead of a bare invalid-request code.
         noteBridgeError(message.type, message.siteId, error,
-          BRIDGE_FIELDS.has(message.field) ? message.field : null, false);
+          command?.invalidField
+            ?? (BRIDGE_FIELDS.has(message.field) ? message.field : null),
+          false);
         return reply({ requestId, ok: false, error, dispatched: false });
       }
       const result = await enqueueOp(requestId, command);
       if (result.ok === false)
         noteBridgeError(message.type, message.siteId, result.error,
-          result.field, result.dispatched);
+          result.field, result.dispatched, result);
       const { field: _localField, ...wire } = result;
       return reply({ requestId, ...wire });
     }
@@ -580,15 +731,34 @@ async function handle(message) {
       return reply({ requestId, ok: false, error: "EXISTING_BROWSER_SITE_INVALID" });
     }
     if (message.type === "open-site") {
+      if (message.timeoutMs !== undefined
+        && !validTimeoutMs(message.timeoutMs)) {
+        noteBridgeError(message.type, message.siteId,
+          "BROWSER_REQUEST_INVALID", "timeoutMs", false);
+        return reply({ requestId, ok: false,
+          error: "BROWSER_REQUEST_INVALID", dispatched: false });
+      }
       // Serialized with ops for this site: the find-then-create
       // check is atomic against other opens/ops, so no duplicate
-      // tab is created. site-state stays unserialized (read-only,
-      // creates nothing, must answer during a long turn).
+      // tab is created. The deadline starts at enqueue: an open
+      // still queued after it is dropped, never executed late
+      // after the host IPC wait already timed out. site-state
+      // stays unserialized (read-only, creates nothing, must
+      // answer during a long turn).
+      const deadlineAt = Date.now()
+        + (message.timeoutMs ?? OPEN_SITE_DEADLINE_MS);
       const result = await enqueueSite(message.siteId,
-        () => openSite(message.siteId, site)).result;
-      return reply({ requestId, ...result });
+        () => openSite(message.siteId, site, deadlineAt)).result;
+      if (result.ok === false)
+        noteBridgeError(message.type, message.siteId, result.error,
+          result.field, result.dispatched, result);
+      const { field: _openField, ...wire } = result;
+      return reply({ requestId, ...wire });
     }
-    const tab = await findTab(message.siteId);
+    // Read-only poll: never pin or adopt. It reports the managed
+    // tab, else the sign-in watch tab, else any existing site
+    // tab, without making any of them the conversation.
+    const tab = await observedTab(message.siteId);
     if (!tab) return reply({ requestId, ok: true, siteId: message.siteId, origin: site.origin, state: "not-open", created: false, session: "browser-managed", guidance: "open-tab" });
     reply({ requestId, ok: true, siteId: message.siteId, created: false, ...(await tabState(tab, message.siteId)) });
   } catch {
@@ -601,24 +771,22 @@ async function handle(message) {
   }
 }
 // ---- Extension popup ----
-// Read-only per-site probe: pinned tab first, else any existing tab
-// for the origin. Never creates, focuses or pins a tab, and never
-// reads page text: state comes from the same closed tabState shape
-// site-state uses.
+// Read-only per-site probe: managed tab first, then the sign-in
+// watch tab, else any existing tab for the origin. Never creates,
+// focuses, pins or adopts a tab, and never reads page text: state
+// comes from the same closed tabState shape site-state uses. The
+// exact gate cause (authState/quotaGate) rides through instead of
+// being dropped between tabState and the popup.
 async function probeSite(siteId) {
   try {
-    let tab = await usablePinnedTab(siteId, { repin: false });
-    if (!tab) {
-      const tabs = await chrome.tabs.query(
-        { url: `${SITES[siteId].origin}/*` });
-      tab = tabs.find((entry) => entry.active)
-        || [...tabs].sort(
-          (a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0]
-        || null;
-    }
+    const tab = await observedTab(siteId);
     if (!tab) return { siteId, state: "not-open", guidance: "open-tab" };
     const state = await tabState(tab, siteId);
     return { siteId, state: state.state, guidance: state.guidance,
+      ...(AUTH_STATES.has(state.authState)
+        ? { authState: state.authState } : {}),
+      ...(["guest", "limit"].includes(state.quotaGate)
+        ? { quotaGate: state.quotaGate } : {}),
       ...(state.contentExtensionVersion !== undefined
         ? { contentExtensionVersion: state.contentExtensionVersion }
         : {}) };
@@ -643,7 +811,7 @@ function sanitizeMonitorEvent(event) {
       && !Number.isNaN(Date.parse(event.timestamp))
       ? event.timestamp : null,
     site: Object.hasOwn(SITES, event.site) || event.site === "unknown"
-      ? event.site : "unknown",
+      ? event.site : null,
     operation: token(event.operation, /^[a-z][a-z0-9-]{0,63}$/),
     stage: token(event.stage, /^[a-z][a-z0-9-]{0,63}$/),
     outcome: token(event.outcome, /^[a-z][a-z0-9-]{0,63}$/),
@@ -651,6 +819,15 @@ function sanitizeMonitorEvent(event) {
     bridgeCommand: token(event.bridgeCommand, /^[a-z][a-z0-9-]{0,63}$/),
     bridgeField: BRIDGE_FIELDS.has(event.bridgeField)
       ? event.bridgeField : null,
+    // Exact cause, closed enums only: inner control stage, auth
+    // sub-cause and quota gate survive the host -> worker -> popup
+    // projection instead of flattening to a bare error code.
+    errorStage: ERROR_STAGES.has(event.errorStage)
+      ? event.errorStage : null,
+    authState: AUTH_STATES.has(event.authState)
+      ? event.authState : null,
+    quotaGate: ["guest", "limit"].includes(event.quotaGate)
+      ? event.quotaGate : null,
     cause: token(event.cause, /^[a-z][a-z0-9-]{0,63}$/),
     nextAction: token(event.nextAction, /^[a-z][a-z0-9-]{0,63}$/),
     dispatched: typeof event.dispatched === "boolean"
@@ -660,8 +837,9 @@ function sanitizeMonitorEvent(event) {
 function sanitizeMonitor(monitor, recentLimit) {
   if (!monitor || typeof monitor !== "object" || Array.isArray(monitor))
     return null;
+  // Invalid counts stay null (unknown), never an invented 0.
   const count = (value) => Number.isInteger(value) && value >= 0
-    && value <= 1000000 ? value : 0;
+    && value <= 1000000 ? value : null;
   const totals = monitor.totals || {};
   return {
     totals: { events: count(totals.events),
@@ -706,7 +884,8 @@ async function popupStatus() {
     // after a worker restart the monitor's last error stands.
     lastError: lastBridgeError ?? monitor?.lastError ?? null,
     monitor,
-    recordingEnabled: host.recordingEnabled === true };
+    recordingEnabled: typeof host.recordingEnabled === "boolean"
+      ? host.recordingEnabled : null };
 }
 async function popupExport() {
   const extensionVersion = popupVersion(
@@ -737,11 +916,19 @@ async function popupExport() {
       + "URLs or local paths. Nothing was uploaded."
   } };
 }
+// Popup page of this extension only: content scripts and other
+// extensions can never drive the popup/update channels. Fail
+// closed when the popup URL cannot be proven (no getURL): an
+// undefined sender.url must never compare equal to an undefined
+// expected URL and pass.
+function isPopupSender(sender) {
+  const popupUrl = chrome.runtime.getURL?.("popup.html");
+  return typeof popupUrl === "string" && popupUrl.length > 0
+    && sender?.id === chrome.runtime.id
+    && sender?.url === popupUrl;
+}
 chrome.runtime.onMessage?.addListener((message, sender, sendResponse) => {
-  // Popup page of this extension only: content scripts and other
-  // extensions can never drive the popup channel.
-  if (sender.id !== chrome.runtime.id
-    || sender.url !== chrome.runtime.getURL?.("popup.html")) return;
+  if (!isPopupSender(sender)) return;
   if (message?.type === "maxrouter-popup-status") {
     popupStatus().then(sendResponse, () => sendResponse(null));
     return true;
@@ -783,15 +970,24 @@ let updateState = null;
 let updateInFlight = null;
 let updateInFlightType = null;
 function setUpdateBadge(state) {
+  // Action APIs return promises: a rejection (no action surface,
+  // worker tearing down) must be swallowed, not surface as an
+  // unhandled rejection in the worker. try/catch alone only
+  // covers the synchronous throw.
+  const swallow = (value) => {
+    try { void Promise.resolve(value).catch(() => {}); } catch {}
+  };
   try {
     const available = state?.ok === true
       && state.state === "update-available";
-    void chrome.action?.setBadgeText({ text: available ? "NEW" : "" });
-    void chrome.action?.setTitle({ title: available
+    swallow(chrome.action?.setBadgeText(
+      { text: available ? "NEW" : "" }));
+    swallow(chrome.action?.setTitle({ title: available
       ? `MaxRouter update available: ${state.latestVersion || "new version"}`
-      : "MaxRouter" });
+      : "MaxRouter" }));
     if (available)
-      void chrome.action?.setBadgeBackgroundColor({ color: "#b3261e" });
+      swallow(chrome.action?.setBadgeBackgroundColor(
+        { color: "#b3261e" }));
   } catch {}
 }
 // Timeouts cover the native host's own worst case
@@ -806,6 +1002,7 @@ function setUpdateBadge(state) {
 // a still-running old extension.
 const UPDATE_CHECK_TIMEOUT_MS = 210000;
 const UPDATE_APPLY_TIMEOUT_MS = 1800000;
+const UPDATE_LATE_REPLY_GRACE_MS = 900000;
 let updateSeq = 0;
 function scheduleExtensionReload() {
   // Let the popup render the result, then reload so Chrome picks
@@ -834,7 +1031,16 @@ function requestUpdate(type, timeoutMs, force = false) {
       // The waiter stays registered: if the host still answers
       // late, a late "updated" must reload the extension instead
       // of being orphaned under replaced files. The timeout
-      // error names the operation that timed out.
+      // error names the operation that timed out. Registration
+      // is still bounded: a host that never answers must not
+      // leak one waiter per timed-out request forever, so the
+      // late window closes after a further grace period (the
+      // popup skew row then names any replaced-but-not-reloaded
+      // copy instead of hiding it).
+      const lateTimer = setTimeout(() => {
+        updateWaiters.delete(requestId);
+      }, UPDATE_LATE_REPLY_GRACE_MS);
+      lateTimer?.unref?.();
       resolve({ ok: false, error: type === "self-update-apply"
         ? "SELF_UPDATE_APPLY_TIMEOUT" : "SELF_UPDATE_CHECK_TIMEOUT" });
     }, timeoutMs);
@@ -889,7 +1095,11 @@ async function applyUpdate() {
     scheduleExtensionReload();
   return state;
 }
-chrome.runtime.onMessage?.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage?.addListener((message, sender, sendResponse) => {
+  // Popup page of this extension only, same as the popup-status
+  // channel: a content script in a site tab (or another
+  // extension) must never trigger a self-update apply/reload.
+  if (!isPopupSender(sender)) return false;
   if (message?.type === "maxrouter-update-check") {
     void checkForUpdate(true).then(sendResponse);
     return true;

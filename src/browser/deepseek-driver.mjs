@@ -192,11 +192,58 @@ function asDispatched(error) {
 }
 
 const delay = (ms, signal) => new Promise((resolve, reject) => {
-  const timer = setTimeout(resolve, ms)
-  signal?.addEventListener("abort", () => {
-    clearTimeout(timer); reject(signal.reason)
-  }, { once: true })
+  // An already-aborted signal never fires its abort event again:
+  // reject at once instead of resolving after the full wait as if
+  // the cancellation had not happened.
+  if (signal?.aborted) { reject(signal.reason); return }
+  const onAbort = () => { clearTimeout(timer); reject(signal.reason) }
+  const timer = setTimeout(() => {
+    signal?.removeEventListener?.("abort", onAbort)
+    resolve()
+  }, ms)
+  signal?.addEventListener("abort", onAbort, { once: true })
 })
+
+// Bounded observation windows for one dispatched turn. A NaN or
+// infinite caller value must never mint an unbounded wait (the
+// deadline comparison against NaN is false forever); invalid
+// values fall back to the documented defaults and every window is
+// capped, matching turn-deadline.mjs semantics.
+export function deepSeekObservationBounds({
+  timeoutMs = 120_000, captchaWaitMs = 300_000, abortObserveMs = 15_000
+} = {}) {
+  return Object.freeze({
+    timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.min(Math.floor(timeoutMs), 600_000) : 120_000,
+    captchaWaitMs: Number.isFinite(captchaWaitMs)
+      ? Math.min(Math.max(0, Math.floor(captchaWaitMs)), 900_000)
+      : 300_000,
+    abortObserveMs: Number.isFinite(abortObserveMs)
+      ? Math.min(Math.max(0, Math.floor(abortObserveMs)), 600_000)
+      : 15_000
+  })
+}
+
+// One structural scan capped by the caller's remaining window: a
+// wedged evaluate is unknown (null), never a hang past the bound
+// and never clearance. Late rejections are swallowed.
+async function boundedDeepSeekRead(invoke, capMs, fallback) {
+  if (!(capMs > 0)) return fallback
+  let timer = null
+  try {
+    return await Promise.race([
+      Promise.resolve().then(invoke),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(fallback), capMs)
+        // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+        // event loop drain while this promise is still unsettled.
+      })
+    ])
+  } finally { if (timer) clearTimeout(timer) }
+}
+const observeDeepSeekBounded = (page, capMs) =>
+  boundedDeepSeekRead(
+    () => observeDeepSeekSurface(page).catch(() => null), capMs, null)
 
 // Self-contained in-page structural scan. Returns counts, geometry
 // and styling facts only, plus assistant answer texts (needed for
@@ -707,9 +754,12 @@ export async function sendDeepSeekChat(page, site, options = {}) {
   const emit = (step, fields = {}) => {
     try { onEvent?.(step, fields) } catch { /* monitor is best-effort */ }
   }
+  const bounds = deepSeekObservationBounds(
+    { timeoutMs, captchaWaitMs, abortObserveMs })
   signal?.throwIfAborted()
   assertNavigationAllowed(page)
-  emit("turn-prepare", { timeoutMs, counts: { expected: expectedAnswers } })
+  emit("turn-prepare",
+    { timeoutMs: bounds.timeoutMs, counts: { expected: expectedAnswers } })
   let scan = await observeDeepSeekSurface(page)
   const currentMode = assertDeepSeekSurface(scan)
   const desired = expectedModel
@@ -789,36 +839,82 @@ export async function sendDeepSeekChat(page, site, options = {}) {
   // Everything past the delivered click is dispatched territory:
   // completion/history asserts and surface reads convert through
   // asDispatched so none can claim notDispatched and invite a resend.
+  let challengeActive = false
   try {
     onDispatch?.()
 
-    const deadline = Date.now() + timeoutMs
-    let abortDeadline = null
-    let candidate = null, sawBusy = false, challengeActive = false
+    // A visible human challenge earns wall-clock credit on top of
+    // the active timeoutMs budget, drawn from ONE shared
+    // captchaWaitMs pool across every flap (turn-deadline.mjs
+    // semantics): the human window extends observation, and once
+    // the pool is exhausted the remaining active budget keeps
+    // burning until the precise challenge/timeout stop.
+    const startedAt = Date.now()
+    let challengeUsedMs = 0, challengeSince = null
+    let challengeGraceUntil = 0
+    const creditMs = (now) => Math.min(bounds.captchaWaitMs,
+      challengeUsedMs + (challengeSince === null
+        ? 0 : Math.max(0, now - challengeSince)))
+    const observeDeadline = (now) =>
+      startedAt + bounds.timeoutMs + creditMs(now)
+    let abortAt = null
+    let candidate = null, sawBusy = false
     let dispatchEvidence = false
     const evidenceDeadline = Date.now() + 5_000
     for (;;) {
       const now = Date.now()
-      if (signal?.aborted && abortDeadline === null)
-        abortDeadline = now + Math.max(0, abortObserveMs)
-      if (now >= deadline || (abortDeadline !== null && now >= abortDeadline)) {
+      if (signal?.aborted && abortAt === null) abortAt = now
+      const abortBound = abortAt === null ? Infinity
+        : Math.max(abortAt + bounds.abortObserveMs, challengeGraceUntil)
+      // While the challenge is up the abort-observation bound does
+      // not fire (the human window is independent of the host
+      // abort); the credited observe deadline still caps the wait.
+      if (now >= observeDeadline(now)
+          || (!challengeActive && now >= abortBound)) {
+        if (challengeActive) throw challengeError("post-submit", true)
         emit("stall-timeout", { outcome: "uncertain",
           errorClass: "BROWSER_RESPONSE_TIMEOUT", dispatchCount: 1,
-          counts: { ans: Math.max(0, scan.doneCount), expected: expectedAnswers } })
+          counts: { ans: Math.max(0, scan?.doneCount ?? 0),
+            expected: expectedAnswers } })
         throw coded("BROWSER_RESPONSE_TIMEOUT",
           "DeepSeek completion was not confirmed; no retry was sent",
           { dispatched: true, notDispatched: false })
       }
       await delay(150)
-      scan = await observeDeepSeekSurface(page).catch(() => null)
+      // Floor of 50ms: a scan landing just past the bound still
+      // names the precise state (challenge vs timeout) instead of
+      // being skipped at zero budget; a wedged scan is abandoned
+      // at the floor and the bound verdict follows.
+      const scanCap = Math.min(5_000, Math.max(50,
+        Math.min(observeDeadline(Date.now()),
+          challengeActive ? Infinity : abortBound) - Date.now()))
+      scan = await observeDeepSeekBounded(page, scanCap)
       if (!scan) continue
+      const scannedAt = Date.now()
       if (scan.challenge) {
-        if (!challengeActive) { challengeActive = true; onChallenge?.(true) }
+        if (!challengeActive) {
+          challengeActive = true
+          challengeSince = scannedAt
+          onChallenge?.(true)
+        }
         if (!captchaPause) throw challengeError("post-submit", true)
-        if (now >= deadline) throw challengeError("post-submit", true)
+        if (scannedAt >= observeDeadline(scannedAt))
+          throw challengeError("post-submit", true)
         continue
       }
-      if (challengeActive) { challengeActive = false; onChallenge?.(false) }
+      if (challengeActive) {
+        challengeActive = false
+        challengeUsedMs = Math.min(bounds.captchaWaitMs,
+          challengeUsedMs + Math.max(0, scannedAt - challengeSince))
+        challengeSince = null
+        onChallenge?.(false)
+        // Generation grace after the human clears it: overrides
+        // only the shorter abort-observation bound, never the
+        // credited observe deadline.
+        challengeGraceUntil = scannedAt
+          + Math.max(bounds.abortObserveMs,
+            Math.min(30_000, bounds.captchaWaitMs))
+      }
       if (scan.loginWall) throw loginError("post-submit", true)
       if (scan.busy) sawBusy = true
       const composerEmpty = !String(scan.composerValue || "").trim()
@@ -828,7 +924,8 @@ export async function sendDeepSeekChat(page, site, options = {}) {
         emit("dispatch-evidence", { dispatchCount: 1,
           counts: { ans: Math.max(0, scan.doneCount), expected: expectedAnswers } })
       }
-      if (!dispatchEvidence && now >= evidenceDeadline) {
+      if (!dispatchEvidence
+          && now >= evidenceDeadline + creditMs(now)) {
         emit("dispatch-uncertain", { outcome: "uncertain", dispatchCount: 1,
           counts: { ans: Math.max(0, scan.doneCount), expected: expectedAnswers } })
         throw coded("BROWSER_TURN_UNCERTAIN",
@@ -856,15 +953,26 @@ export async function sendDeepSeekChat(page, site, options = {}) {
         // stability across samples so a streaming partial that briefly
         // renders actions can never return as final.
         if (candidate.samples >= 3 && now - candidate.since >= 1000) {
-          const finalScan = await observeDeepSeekSurface(page)
+          const finalCap = Math.min(5_000,
+            observeDeadline(Date.now()) - Date.now())
+          const finalScan = await observeDeepSeekBounded(page, finalCap)
+          if (!finalScan) { candidate = null; continue }
           assertDeepSeekSurface(finalScan, { phase: "completion" })
           if (finalScan.doneCount !== expectedAnswers + 1
               || finalScan.answers.at(-1)?.trim() !== candidate.text
               || finalScan.busy || finalScan.errorKind)
             { candidate = null; continue }
-          if (expectedAnswerHashes?.length)
-            await assertDeepSeekAnswerHistory(page, expectedAnswerHashes,
-              { answerCount: expectedAnswers, additional: 1 })
+          if (expectedAnswerHashes?.length) {
+            const historyCap = Math.min(5_000,
+              observeDeadline(Date.now()) - Date.now())
+            const history = await boundedDeepSeekRead(
+              () => assertDeepSeekAnswerHistory(
+                page, expectedAnswerHashes,
+                { answerCount: expectedAnswers, additional: 1 })
+                .then(() => true),
+              historyCap, false)
+            if (!history) { candidate = null; continue }
+          }
           emit("completion", { outcome: "complete", dispatchCount: 1,
             counts: { ans: finalScan.doneCount, expected: expectedAnswers,
               ansTextLen: Math.min(100_000, candidate.text.length) } })
@@ -872,7 +980,19 @@ export async function sendDeepSeekChat(page, site, options = {}) {
         }
       } else candidate = null
       void sawBusy
-      void captchaWaitMs
     }
-  } catch (error) { throw asDispatched(error) }
+  } catch (error) { throw asDispatched(error) } finally {
+    // Balance onChallenge on every exit: if clearance raced the
+    // bound/error, one bounded re-probe proves it and the pause
+    // notification closes instead of leaking true forever. A
+    // still-visible (or unreadable) challenge keeps the gate:
+    // releasing it would let later probes dispatch into the check.
+    if (challengeActive) {
+      const finalScan = await observeDeepSeekBounded(page, 1_000)
+      if (finalScan && finalScan.challenge === false) {
+        challengeActive = false
+        try { onChallenge?.(false) } catch { /* exit verdict stands */ }
+      }
+    }
+  }
 }

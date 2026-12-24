@@ -11,8 +11,21 @@ export const AGENT_HEADER = "x-maxrouter-agent-scope"
 const STRIPPED_LEGACY_HEADERS = ["x-multiverse-conversation-id", "x-multiverse-agent-scope"]
 const SCOPE_HEADERS = new Set([CONVERSATION_HEADER, AGENT_HEADER, ...STRIPPED_LEGACY_HEADERS])
 export function stripScopeHeaders(headers) {
+  // Plain object or a Headers instance: Object.keys on Headers is
+  // empty, which silently kept stale/spoofed scope headers.
+  if (headers && typeof headers.delete === "function"
+      && typeof headers.entries === "function") {
+    for (const [name] of [...headers.entries()])
+      if (SCOPE_HEADERS.has(name.toLowerCase())) headers.delete(name)
+    return headers
+  }
   for (const name of Object.keys(headers))
     if (SCOPE_HEADERS.has(name.toLowerCase())) delete headers[name]
+  return headers
+}
+export function setScopeHeader(headers, name, value) {
+  if (headers && typeof headers.set === "function") headers.set(name, value)
+  else headers[name] = value
   return headers
 }
 export function validConversationKey(value) {
@@ -453,7 +466,8 @@ export class ConversationPool {
       waiter.reject(queueTimeoutError(stage, capMs))
       this._wakeWaiter(queue)
     }, capMs)
-    waiter.timer.unref?.()
+    // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+    // event loop drain while this promise is still unsettled.
     waiter.onAbort = () => {
       const index = queue.indexOf(waiter)
       if (index < 0 || waiter.settled) return
@@ -833,7 +847,39 @@ export class ConversationPool {
     this.uncertain.delete(requestFingerprint(keys, agent))
     if (model) this.uncertain.delete(this.uncertainKey(keys, agent, model))
   }
-  complete(entry, keys, answer, assistantMessage = { role: "assistant", content: answer }) {
+  complete(entry, keys, answer, assistantMessage = { role: "assistant", content: answer }, { internalToolTurn = false } = {}) {
+    // Busy/stale guard: completion is the one write that records
+    // the answer, expected history and answer count, so a late or
+    // duplicate call must never overwrite a newer turn. The entry
+    // must still be pooled (a retired entry stays retired), not a
+    // reservation still opening its tab, and not retiring. While a
+    // turn is busy only that turn may complete: its completion
+    // keys must extend (or be extended by) the in-flight keys —
+    // the runtime completes with the effective key space, which
+    // can carry one more key than the claimed presented history,
+    // but a stale completion for an unrelated transcript shares
+    // no prefix and fails closed. An idle entry may complete a
+    // landed/reconciled turn, but never the exact request it
+    // already completed (no double count, no answer overwrite).
+    const prefixOf = (short, long) => short.length <= long.length
+      && short.every((key, index) => key === long[index])
+    if (!entry || this.entries.get(entry.id) !== entry
+      || entry.reservation || entry.retiring
+      || !Array.isArray(keys)
+      || (!internalToolTurn && entry.busy && Array.isArray(entry.inFlightKeys)
+        && entry.inFlightKeys.length
+        && !prefixOf(entry.inFlightKeys, keys)
+        && !prefixOf(keys, entry.inFlightKeys)
+        // Compaction rollover: in-flight keys are the effective
+        // (compacted) key space while completion may present the
+        // host's original keys; the recorded alias binds the two
+        // exact spaces, so either exact match is this turn.
+        && !(entry.compactionAlias
+          && (same(keys, entry.compactionAlias.originalKeys)
+            || same(keys, entry.compactionAlias.effectiveKeys))))
+      || (entry.answers > 0 && Array.isArray(entry.request)
+        && entry.request.length && same(keys, entry.request)))
+      throw new Error("BROWSER_CONVERSATION_CONFLICT")
     // A recorded completion supersedes any uncertain mark for the same
     // turn (reconciliation after a CAPTCHA-delayed answer landed).
     this.clearUncertain(keys, entry.agent, entry.model)

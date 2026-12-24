@@ -88,7 +88,15 @@ const NEXT_STEP = Object.freeze({
   INVALID_DIAGNOSTICS_SITE:
     "use one of the eight site IDs: duckai, g4f, askai, t3-chat, gemma, infinall, arena, deepseek",
   PROFILE_DELETE_FAILED:
-    "verify the site/profile ID and close the browser first, then try again"
+    "verify the site/profile ID and close the browser first, then try again",
+  UNINSTALL_UNSAFE:
+    "run the uninstall dry run to see the exact targets, remove the named symlinked or wrong-type target manually, then run uninstall --confirm again; nothing was deleted",
+  UNINSTALL_UNSAFE_PIN:
+    "MAXROUTER_BROWSER_DIR / MAXROUTER_CONFIG_DIR points at a folder uninstall refuses to delete recursively (filesystem root, home itself, a parent of home or of a MaxRouter folder, or a shallow path); move the pinned folder deeper or delete it manually after checking its contents; nothing was deleted",
+  UNINSTALL_REGISTRY_FAILED:
+    "the native-messaging registry key was not removed and no folders were deleted yet; run uninstall again from your own Windows user session, or delete the named HKCU NativeMessagingHosts key manually in Registry Editor",
+  UNINSTALL_DELETE_FAILED:
+    "close Chrome/Edge and Magpie first, then run uninstall again; the dry run lists exactly what remains"
 })
 
 export function cliErrorCode(error, fallbackCode) {

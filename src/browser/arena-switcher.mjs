@@ -197,10 +197,77 @@ export const ARENA_SWITCH_CODES = freeze([
   "BROWSER_ARENA_TERMS_REQUIRED", "BROWSER_ARENA_COMPOSER_SIDE_BY_SIDE",
   "ARENA_ROUTER_REQUIRES_OWNER_CHOICE",
   "BROWSER_ARENA_SNAPSHOT_REAUTHORIZATION_REQUIRED",
+  // Driver stop codes (arena-driver.mjs / ui.mjs catalogue and
+  // layout failures): preserved exactly across the switcher and
+  // wiring boundaries, never collapsed to switch-uncertain.
+  "ARENA_TERMS_HUMAN_CHOICE_REQUIRED",
+  "BROWSER_CATALOGUE_INCOMPLETE", "BROWSER_CATALOGUE_AMBIGUOUS",
+  "BROWSER_CATALOGUE_EMPTY", "BROWSER_MODEL_UNAVAILABLE",
+  "BROWSER_LAYOUT_CHANGED",
+  // Bounded driver-call outcomes (this module's timeout/abort race).
+  "BROWSER_UI_TIMEOUT", "BROWSER_CANCELLED",
   // Production driver absent (arena-production.mjs): exact coded
   // mapping-required, never a guessed-selector fallback.
   "BROWSER_MAPPING_REQUIRED"
 ])
+
+// Precise stop classification for coded driver failures: the exact
+// stopKind checkpointed in snapshots plus the one next step the
+// owner/host should take. Derived from the code alone at every
+// boundary; driver error text (page-adjacent, untrusted) never
+// rides through. Only a failure with no allowlisted code becomes
+// BROWSER_ARENA_SWITCH_UNCERTAIN.
+const driverStop = (stopKind, nextStep) => freeze({ stopKind, nextStep })
+export const ARENA_DRIVER_STOPS = freeze({
+  BROWSER_CAPTCHA_REQUIRED: driverStop("challenge",
+    "solve the human check yourself in the browser window, then "
+    + "resume; it is never solved automatically"),
+  BROWSER_ARENA_TERMS_GATE: driverStop("terms-gate",
+    "make the Terms choice yourself in the browser window, then "
+    + "resume; Terms are never accepted automatically"),
+  ARENA_TERMS_HUMAN_CHOICE_REQUIRED: driverStop("terms-gate",
+    "make the Terms choice yourself in the browser window, then "
+    + "resume; Terms are never accepted automatically"),
+  BROWSER_ARENA_TERMS_REQUIRED: driverStop("terms-required",
+    "make the Terms choice yourself in the browser window, then "
+    + "resume; Terms are never accepted automatically"),
+  BROWSER_RATE_LIMITED: driverStop("rate-limited",
+    "wait for the rate limit to clear, then resume; no automatic "
+    + "retry or rotation"),
+  BROWSER_LOGIN_REQUIRED: driverStop("login-required",
+    "sign in manually in the browser window, then resume"),
+  BROWSER_ARENA_SECTION_LOCKED: driverStop("locked",
+    "unlock the section or pick an unlocked listed model in the "
+    + "browser window, then resume"),
+  BROWSER_ACCESS_DENIED: driverStop("access-denied",
+    "check the browser window for the access block and clear it "
+    + "manually, then resume"),
+  BROWSER_SITE_ERROR: driverStop("site-error",
+    "check the browser window for the site error, then resume "
+    + "once the site recovers"),
+  BROWSER_CATALOGUE_INCOMPLETE: driverStop("catalogue-incomplete",
+    "reopen or refresh the model picker so the full catalogue "
+    + "loads, then retry; no model was substituted"),
+  BROWSER_CATALOGUE_AMBIGUOUS: driverStop("catalogue-ambiguous",
+    "check the browser window for duplicate picker identities, "
+    + "refresh models, and pick one unique listed label"),
+  BROWSER_CATALOGUE_EMPTY: driverStop("catalogue-empty",
+    "check sign-in and the browser window, refresh models, and "
+    + "pick a listed model once the picker shows selectable rows"),
+  BROWSER_MODEL_UNAVAILABLE: driverStop("model-unavailable",
+    "refresh models and pick a listed selectable model; no other "
+    + "model was substituted"),
+  BROWSER_LAYOUT_CHANGED: driverStop("layout-changed",
+    "stop and update the reviewed selector map from a sanitized "
+    + "structural snapshot; do not guess selectors"),
+  BROWSER_UI_TIMEOUT: driverStop("driver-timeout",
+    "check the browser window, then resume so the section is "
+    + "re-verified before any further click; nothing was "
+    + "dispatched or resent"),
+  BROWSER_CANCELLED: driverStop("cancelled",
+    "resume explicitly when ready; the section is re-verified "
+    + "before any further click and nothing was dispatched or resent")
+})
 
 export function switchError(code, detail, extra = {}) {
   const error = new Error(detail ? `${code}: ${detail}` : code)
@@ -210,10 +277,54 @@ export function switchError(code, detail, extra = {}) {
     automaticRetry: { value: false, configurable: true },
     resumable: { value: extra.resumable ?? true, configurable: true },
     ...(extra.snapshot ? { snapshot: { value: extra.snapshot, configurable: true } } : {}),
-    ...(extra.stopKind ? { stopKind: { value: extra.stopKind, configurable: true } } : {})
+    ...(extra.stopKind ? { stopKind: { value: extra.stopKind, configurable: true } } : {}),
+    ...(extra.nextStep ? { nextStep: { value: extra.nextStep, configurable: true } } : {})
   })
   return error
 }
+
+// Bounded driver call: a wedged observe/activate/scroll is
+// abandoned at the timeout (or on abort) instead of being awaited
+// forever; late settlement/rejection is swallowed and the abort
+// listener and timer are removed on every settle path. Abandoning
+// the await never claims the driver action did not happen: callers
+// treat the outcome as unproven and re-verify before any click.
+export const ARENA_DRIVER_TIMEOUT_MS = 30_000
+const boundedDriverCall = (invoke, { timeoutMs, signal = null, label }) =>
+  new Promise((resolve, reject) => {
+    let settled = false
+    const finish = (settle, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener?.("abort", onAbort)
+      settle(value)
+    }
+    const onAbort = () => finish(reject, switchError("BROWSER_CANCELLED",
+      `the section driver ${label} was cancelled; `
+      + ARENA_DRIVER_STOPS.BROWSER_CANCELLED.nextStep,
+      { stopKind: "cancelled",
+        nextStep: ARENA_DRIVER_STOPS.BROWSER_CANCELLED.nextStep }))
+    const timer = setTimeout(() => finish(reject,
+      switchError("BROWSER_UI_TIMEOUT",
+        `the section driver ${label} did not answer within `
+        + `${timeoutMs}ms; `
+        + ARENA_DRIVER_STOPS.BROWSER_UI_TIMEOUT.nextStep,
+        { stopKind: "driver-timeout",
+          nextStep: ARENA_DRIVER_STOPS.BROWSER_UI_TIMEOUT.nextStep })),
+    timeoutMs)
+    if (signal?.aborted) { onAbort(); return }
+    signal?.addEventListener?.("abort", onAbort, { once: true })
+    Promise.resolve().then(() => {
+      if (settled || signal?.aborted) return undefined
+      return invoke()
+    }).then(
+      (value) => finish(resolve, value),
+      (error) => finish(reject, error))
+  })
+const sanitizeDriverTimeout = (value, fallback) =>
+  Number.isFinite(value) && value > 0
+    ? Math.min(Math.max(1, Math.floor(value)), 300_000) : fallback
 
 // ---- observation validation ------------------------------------------
 // Strict shape: a driver observation is evidence, and unknown or
@@ -245,10 +356,15 @@ function exactKeys(object, allowed, label) {
   for (const key of Object.keys(object))
     if (!allowed.has(key)) throw invalidObs(`${label} has unknown field ${key}`)
 }
+// Missing is unknown, never clear: a boolean the driver did not
+// report (challenge, locked, picker complete, ...) must not default
+// to the safe-looking false/complete value. Absence is malformed
+// evidence and fails closed like any mistyped field.
 function boolField(object, name, label) {
   const value = object[name]
-  if (value === undefined) return false
-  if (typeof value !== "boolean") throw invalidObs(`${label}.${name} must be boolean`)
+  if (typeof value !== "boolean")
+    throw invalidObs(`${label}.${name} is required and must be boolean; `
+      + "a missing boolean is unknown, never default-clear")
   return value
 }
 function labelField(value, label, { nullable = true } = {}) {
@@ -436,11 +552,9 @@ export function validateArenaPicker(raw) {
   return freeze({
     open: boolField(raw, "open", "picker"),
     virtualized, filter, searchQuery,
-    // A non-virtualized menu read is the whole menu unless the
-    // driver explicitly reports it incomplete; a virtualized
-    // window is complete only when the driver proves it.
-    complete: raw.complete === undefined ? !virtualized
-      : boolField(raw, "complete", "picker"),
+    // Completeness is proven by the driver, never inferred from a
+    // missing field or from non-virtualization alone.
+    complete: boolField(raw, "complete", "picker"),
     totalCount,
     rows: freeze(raw.rows.map((row, index) => {
       if (!isObject(row)) throw invalidObs(`picker.rows[${index}] must be an object`)
@@ -466,8 +580,10 @@ export function validateArenaPicker(raw) {
 // interface has no accept path); a bare 429 is a pacing stop; locked
 // and login never get clicked through. Returns null when clear.
 export function classifyArenaStop(observation) {
-  const obs = observation?.candidates ? observation
-    : validateArenaObservation(observation)
+  // Always validate: a raw observation carrying a candidates array
+  // is not thereby proven, and missing stop booleans must not read
+  // as clear. A validated observation revalidates unchanged.
+  const obs = validateArenaObservation(observation)
   if (obs.challenge)
     return freeze({ kind: "challenge", code: "BROWSER_CAPTCHA_REQUIRED",
       action: "solve-in-browser" })
@@ -753,7 +869,7 @@ export function arenaSectionIdentity(sectionValue, {
         slots: mentionIdentities, mentions: mentionIdentities,
         attributionMapped: false, voteRequirement: "unknown",
         scopeKey: `arena-scope-${digest(JSON.stringify(
-          ["arena", section.id, accountState, "@",
+          ["arena", section.id, accountState, accountFingerprintHash, "@",
             mentionIdentities.map((m) => m.modelIdentityId)])).slice(0, 32)}` })
     }
     if (!Array.isArray(slots) || slots.length !== 2
@@ -776,7 +892,7 @@ export function arenaSectionIdentity(sectionValue, {
     return freeze({ ...base, kind: "side-by-side", orchestratorChosen: false,
       label: null, modelIdentityId: null, slots: slotIdentities,
       scopeKey: `arena-scope-${digest(JSON.stringify(
-        ["arena", section.id, accountState,
+        ["arena", section.id, accountState, accountFingerprintHash,
           slotIdentities.map((s) => s.modelIdentityId)])).slice(0, 32)}` })
   }
   const cleanLabel = cleanIdentityLabel(label)
@@ -866,10 +982,12 @@ export function resolveArenaPickerIdentity(sectionValue, rawPicker, {
 // Collect a virtualized picker through the driver's scroll windows.
 // Rows dedupe by rowKey when present; the same label under two keys,
 // or one key changing label/state, is drift/ambiguity. Collection is
-// bounded and a repeated window without completeness fails closed
-// instead of scrolling forever.
+// bounded in windows and in total time (timeoutMs across every
+// scroll, abortable via signal) and a repeated window without
+// completeness fails closed instead of scrolling forever. A coded
+// driver stop from a scroll keeps its exact code.
 export async function collectArenaPicker(driver, initialPicker, {
-  maxWindows = 16
+  maxWindows = 16, timeoutMs = 60_000, signal = null
 } = {}) {
   let picker = validateArenaPicker(initialPicker)
   if (!picker.open)
@@ -933,9 +1051,19 @@ export async function collectArenaPicker(driver, initialPicker, {
     return true
   }
   absorb(picker)
+  const deadline = Date.now() + sanitizeDriverTimeout(timeoutMs, 60_000)
   for (let window = 0; window < bound; window++) {
     if (provenTotal !== null && byKey.size >= provenTotal) break
-    const next = await driver.scrollPicker()
+    const remaining = deadline - Date.now()
+    if (remaining <= 0)
+      throw switchError("BROWSER_UI_TIMEOUT",
+        "picker collection did not complete within its total "
+        + "bound; " + ARENA_DRIVER_STOPS.BROWSER_UI_TIMEOUT.nextStep,
+        { stopKind: "driver-timeout",
+          nextStep: ARENA_DRIVER_STOPS.BROWSER_UI_TIMEOUT.nextStep })
+    const next = await boundedDriverCall(
+      () => driver.scrollPicker(),
+      { timeoutMs: remaining, signal, label: "picker scroll" })
     if (next === null || next === undefined) break
     picker = validateArenaPicker(next)
     const fresh = absorb(picker)
@@ -1079,7 +1207,11 @@ const SNAPSHOT_KEYS = new Set([
 const DISPATCH_STATES = new Set(["not-dispatched", "dispatched", "uncertain"])
 const STOP_KINDS = new Set(["challenge", "terms-gate", "rate-limited", "locked",
   "login-required", "identity-unproven", "announce-failed", "unknown",
-  "access-denied", "site-error", "terms-required"])
+  "access-denied", "site-error", "terms-required",
+  // Precise driver stops (ARENA_DRIVER_STOPS): checkpointed exactly,
+  // never flattened to unknown/identity-unproven.
+  "catalogue-incomplete", "catalogue-ambiguous", "catalogue-empty",
+  "model-unavailable", "layout-changed", "driver-timeout", "cancelled"])
 const CHECKPOINT_PHASE_BY_STOP = {
   challenge: "paused-challenge", "login-required": "paused-login",
   // Terms stops pause for a human choice exactly like lifecycle
@@ -1090,6 +1222,7 @@ const CHECKPOINT_PHASE_BY_STOP = {
 
 export class ArenaSectionSwitcher {
   #driver; #mapped; #fixture; #onEvent; #clock; #idgen; #maxVerifyReads
+  #driverTimeoutMs = ARENA_DRIVER_TIMEOUT_MS
   #driverAbsent = false
   #phase = "idle"; #current = null; #pending = null; #lastIdentity = null
   #inFlight = false; #verified = false
@@ -1097,6 +1230,12 @@ export class ArenaSectionSwitcher {
   // needs explicit owner re-authorization in the live call, and
   // snapshot-carried explicit-choice claims are cleared on restore.
   #restoredUntrusted = false
+  // True only inside a fresh switchTo carrying explicit owner
+  // re-authorization: that call may establish an account binding
+  // from live identity verification (distrust clears only when
+  // verification succeeds). Resume/guard never set it, so an
+  // unbound restored pending switch still never clicks/verifies.
+  #restoredSwitchReauthorized = false
   #boundAccountFingerprintHash = null
 
   // sections: { [sectionId]: { mapped, evidenceSource } }. A section
@@ -1104,9 +1243,15 @@ export class ArenaSectionSwitcher {
   // evidence, or with synthetic-fixture evidence in explicit fixture
   // mode. Anything else is unmapped and fails closed; fixture mode
   // can never dispatch even for Text/Code.
+  // driverTimeoutMs bounds every single driver call (observe,
+  // activateSection) and the total picker collection, so no switch
+  // path awaits a wedged driver forever.
   constructor({ driver, sections = {}, fixture = false, onEvent = null,
     clock = Date.now, idgen = randomUUID, maxVerifyReads = 3,
-    driverAbsent = false } = {}) {
+    driverAbsent = false, driverTimeoutMs = ARENA_DRIVER_TIMEOUT_MS } = {}) {
+    if (!Number.isFinite(driverTimeoutMs) || driverTimeoutMs <= 0)
+      throw switchError("BROWSER_ARENA_DRIVER_INVALID",
+        "driverTimeoutMs must be a positive finite bound")
     if (typeof driverAbsent !== "boolean")
       throw switchError("BROWSER_ARENA_DRIVER_INVALID",
         "driverAbsent must be boolean")
@@ -1133,6 +1278,8 @@ export class ArenaSectionSwitcher {
     this.#clock = clock
     this.#idgen = idgen
     this.#maxVerifyReads = Math.min(Math.max(1, Math.floor(maxVerifyReads)), 10)
+    this.#driverTimeoutMs = sanitizeDriverTimeout(
+      driverTimeoutMs, ARENA_DRIVER_TIMEOUT_MS)
     const knownKeys = new Set([...SECTION_ALIASES.keys()])
     for (const key of Object.keys(sections))
       if (!knownKeys.has(key))
@@ -1195,7 +1342,8 @@ export class ArenaSectionSwitcher {
   // two can never disagree about a guarded section.
   dispatchEligible(sectionValue) {
     const section = arenaSection(sectionValue)
-    return !this.#driverAbsent && !this.#fixture && section.agentCandidate
+    return !this.#driverAbsent && !this.#fixture && !this.#restoredUntrusted
+      && section.agentCandidate
       && this.#mapped.get(section.id) && this.#current === section.id
       && this.#phase === "completed" && this.#verified
       && this.#pending?.to === section.id
@@ -1383,31 +1531,45 @@ export class ArenaSectionSwitcher {
 
   async #observe() {
     let raw
-    try { raw = await this.#driver.observe() }
-    catch (error) { throw this.#driverFailure(error) }
+    try {
+      raw = await boundedDriverCall(() => this.#driver.observe(),
+        { timeoutMs: this.#driverTimeoutMs, label: "observe" })
+    } catch (error) { throw this.#driverFailure(error) }
     return validateArenaObservation(raw)
   }
-  // A coded driver failure keeps its code; raw page text never rides
-  // through. Unknown failures become a precise uncertain stop.
+  // A coded driver failure keeps its exact code, precise stopKind
+  // and next step (ARENA_DRIVER_STOPS): Terms human choice,
+  // catalogue incomplete/ambiguous/empty, model unavailable and
+  // layout changed are owner-actionable stops, never collapsed to
+  // switch-uncertain. The code may ride on error.code (candidate
+  // driver) or as the message head (catalogue/layout errors); both
+  // present but disagreeing is malformed and fails closed. Raw page
+  // text never rides through. Only a failure with no allowlisted
+  // code becomes BROWSER_ARENA_SWITCH_UNCERTAIN.
   #driverFailure(error) {
     const head = typeof error?.message === "string"
-      ? error.message.match(/^([A-Z][A-Z0-9_]{2,63})(?::|\s|$)/) : null
-    const code = head && ARENA_SWITCH_CODES.includes(head[1])
-      ? head[1] : "BROWSER_ARENA_SWITCH_UNCERTAIN"
-    const stopKind = code === "BROWSER_CAPTCHA_REQUIRED" ? "challenge"
-      : code === "BROWSER_RATE_LIMITED" ? "rate-limited"
-      : code === "BROWSER_LOGIN_REQUIRED" ? "login-required"
-      : code === "BROWSER_ARENA_SECTION_LOCKED" ? "locked"
-      : code === "BROWSER_ACCESS_DENIED" ? "access-denied"
-      : code === "BROWSER_ARENA_TERMS_REQUIRED" ? "terms-required"
-      : code === "BROWSER_SITE_ERROR" ? "site-error" : "unknown"
+      ? error.message.match(/^([A-Z][A-Z0-9_]{2,63})(?::|\s|$)/)?.[1]
+        ?? null : null
+    const coded = typeof error?.code === "string"
+      && ARENA_SWITCH_CODES.includes(error.code) ? error.code : null
+    const headed = head && ARENA_SWITCH_CODES.includes(head) ? head : null
+    const code = coded && headed && coded !== headed
+      ? "BROWSER_ARENA_SWITCH_UNCERTAIN"
+      : coded ?? headed ?? "BROWSER_ARENA_SWITCH_UNCERTAIN"
+    const stop = ARENA_DRIVER_STOPS[code] ?? null
+    const nextStep = stop?.nextStep
+      ?? "check the browser window, then resume so the section is "
+        + "re-verified before any further click; nothing was "
+        + "dispatched or resent"
     return switchError(code,
-      "the section driver stopped; nothing was resent or retried",
-      { stopKind, snapshot: this.snapshot() })
+      `the section driver stopped (${stop?.stopKind ?? "unknown"}); `
+      + `${nextStep}; nothing was resent or retried`,
+      { stopKind: stop?.stopKind ?? "unknown", nextStep,
+        snapshot: this.snapshot() })
   }
   #emit(event) { this.#onEvent?.(freeze({ ...event, at: this.#clock(),
     fixture: this.#fixture })) }
-  #stall(stopKind, code, detail) {
+  #stall(stopKind, code, detail, extra = {}) {
     this.#phase = "stalled"
     this.#verified = false
     if (this.#pending) this.#pending.stopKind = stopKind
@@ -1416,7 +1578,8 @@ export class ArenaSectionSwitcher {
       switchId: this.#pending?.switchId ?? null,
       from: this.#pending?.from ?? null, to: this.#pending?.to ?? null,
       stopKind, code })
-    throw switchError(code, detail, { stopKind, snapshot })
+    throw switchError(code, detail,
+      { stopKind, snapshot, nextStep: extra.nextStep ?? null })
   }
   #requireMapped(section) {
     if (!this.#mapped.get(section.id))
@@ -1440,7 +1603,8 @@ export class ArenaSectionSwitcher {
   #stopIfPresent(obs) {
     const stop = classifyArenaStop(obs)
     if (stop) this.#stall(stop.kind, stop.code,
-      `section switch stopped: ${stop.kind}; owner action ${stop.action}, no automatic retry`)
+      `section switch stopped: ${stop.kind}; owner action ${stop.action}, no automatic retry`,
+      { nextStep: ARENA_DRIVER_STOPS[stop.code]?.nextStep ?? null })
   }
   // "@" composer side-by-side blocks switching/dispatch while
   // active: it is composer state inside the underlying modality,
@@ -1479,7 +1643,8 @@ export class ArenaSectionSwitcher {
       fail("BROWSER_ARENA_IDENTITY_DRIFT",
         "account identity changed; the checkpoint/identity scope "
         + "cannot carry across accounts")
-    if (bound === null && this.#restoredUntrusted)
+    if (bound === null && this.#restoredUntrusted
+        && !this.#restoredSwitchReauthorized)
       fail("BROWSER_ARENA_IDENTITY_UNPROVEN",
         "restored snapshot carries no account binding; unknown "
         + "account identity fails closed and cannot be established "
@@ -1581,6 +1746,7 @@ export class ArenaSectionSwitcher {
   async #assertSection(expectedValue) {
     this.#requireDriver()
     this.#verified = false
+    this.#restoredSwitchReauthorized = false
     const expected = arenaSection(expectedValue)
     this.#requireMapped(expected)
     const obs = await this.#observe()
@@ -1621,6 +1787,7 @@ export class ArenaSectionSwitcher {
   }
   async #guardDispatch(expectedValue, options = {}) {
     this.#requireDriver()
+    this.#restoredSwitchReauthorized = false
     const explicit = this.#explicitChoice(options)
     this.#verified = false
     // A restored snapshot is untrusted (unkeyed integrity): the
@@ -1733,6 +1900,9 @@ export class ArenaSectionSwitcher {
       this.#lastIdentity = identity
       this.#phase = "completed"
       this.#verified = true
+      this.#restoredUntrusted = false
+    this.#restoredSwitchReauthorized = false
+      this.#restoredSwitchReauthorized = false
       return freeze({ section: expected.id, identity,
         dispatchEligible: this.dispatchEligible(expected.id) })
     } catch (error) {
@@ -1768,9 +1938,11 @@ export class ArenaSectionSwitcher {
       else if (section.id === "side-by-side")
         identity = arenaSectionIdentity("side-by-side",
           { slots: obs.slots, mentions: obs.mentions,
-            composer: obs.composer, accountState: obs.accountState })
+            composer: obs.composer, accountState: obs.accountState,
+            accountFingerprint: obs.accountFingerprint })
       else if (obs.picker) {
-        const picker = await collectArenaPicker(this.#driver, obs.picker)
+        const picker = await collectArenaPicker(this.#driver, obs.picker,
+          { timeoutMs: this.#driverTimeoutMs })
         identity = resolveArenaPickerIdentity(section.id, picker,
           { selectedLabel: obs.selectedLabel,
             accountState: obs.accountState,
@@ -1782,15 +1954,28 @@ export class ArenaSectionSwitcher {
             accountFingerprint: obs.accountFingerprint,
             composer: obs.composer })
     } catch (error) {
+      // A coded driver stop during picker collection (Terms human
+      // choice, catalogue incomplete/ambiguous/empty, model
+      // unavailable, layout changed, driver timeout) stalls with
+      // its exact code/stopKind/next step; its message text is
+      // page-adjacent and never echoed.
+      const driverStop = ARENA_DRIVER_STOPS[error?.code] ?? null
+      if (driverStop && error.code !== "BROWSER_ARENA_SECTION_LOCKED")
+        this.#stall(driverStop.stopKind, error.code,
+          `section identity stopped (${driverStop.stopKind}); `
+          + `${driverStop.nextStep}; nothing was dispatched or resent`,
+          { nextStep: driverStop.nextStep })
       if (error?.code === "BROWSER_ARENA_SECTION_LOCKED")
-        this.#stall("locked", error.code, error.message)
+        this.#stall("locked", error.code, error.message,
+          { nextStep: driverStop?.nextStep ?? null })
       if (error?.code === "BROWSER_ARENA_SECTION_AMBIGUOUS"
         || error?.code === "BROWSER_ARENA_IDENTITY_DRIFT")
         throw switchError(error.code, error.message,
           { snapshot: this.snapshot() })
+      const known = ARENA_SWITCH_CODES.includes(error?.code)
       this.#stall("identity-unproven",
-        error?.code ?? "BROWSER_ARENA_IDENTITY_UNPROVEN",
-        error?.message ?? "section identity unproven")
+        known ? error.code : "BROWSER_ARENA_IDENTITY_UNPROVEN",
+        known ? error.message : "section identity unproven")
     }
     this.#requireExplicitIdentity(section, identity,
       explicit ?? this.#explicitChoice())
@@ -1836,6 +2021,8 @@ export class ArenaSectionSwitcher {
         + "integrity); explicit owner re-authorization is required "
         + "before a new switch may observe, click or verify dispatch",
         { snapshot: this.snapshot() })
+    if (options.explicitOwnerReauthorization === true)
+      this.#restoredSwitchReauthorized = true
     // Auto is explicit-owner-choice only, refused before the driver
     // is touched at all (no observe, no click).
     if (target.requiresExplicitOwnerChoice && !explicit.ownerChoice)
@@ -1844,14 +2031,15 @@ export class ArenaSectionSwitcher {
         + "owner choice may select it, never inference",
         { snapshot: this.snapshot() })
     const obs = await this.#observe()
-    // Restored-snapshot distrust was cleared only by the explicit
-    // owner re-authorization checked above; the account binding
-    // from the snapshot still applies either way.
+    // Restored-snapshot distrust clears only on successful live
+    // identity verification below (explicit owner re-authorization
+    // was checked above); a failed attempt must not launder the
+    // restored state into trusted state. The account binding from
+    // the snapshot still applies either way.
     if (this.#boundAccountFingerprintHash !== null
         && obs.accountState === "signed-in"
         && !classifyArenaStop(obs))
       this.#requireAccountBinding(obs)
-    this.#restoredUntrusted = false
     if (!obs.section) {
       this.#stopIfPresent(obs)
       throw switchError("BROWSER_ARENA_WRONG_SECTION",
@@ -1870,9 +2058,10 @@ export class ArenaSectionSwitcher {
       switchId: this.#idgen(), from, to, turnSequence,
       dispatchState: "not-dispatched", activationAttempted: false,
       announced: false, stopKind: null, accountState: obs.accountState,
-      accountFingerprintHash:
-        arenaAccountFingerprintHash(obs.accountFingerprint)
-        ?? this.#boundAccountFingerprintHash,
+      accountFingerprintHash: this.#boundAccountFingerprintHash
+        ?? (this.#restoredUntrusted && !this.#restoredSwitchReauthorized
+          ? null
+          : arenaAccountFingerprintHash(obs.accountFingerprint)),
       explicitOwnerChoice: explicit.ownerChoice,
       explicitModelLabel: explicit.modelLabel,
       explicitModelLabelHash: explicit.modelLabelHash })
@@ -1893,6 +2082,9 @@ export class ArenaSectionSwitcher {
       this.#current = target.id
       this.#lastIdentity = identity
       this.#verified = true
+      this.#restoredUntrusted = false
+    this.#restoredSwitchReauthorized = false
+      this.#restoredSwitchReauthorized = false
       this.#phase = "completed"
       this.#pending.stopKind = null
       // No transition happened, so no switch event is announced.
@@ -1935,6 +2127,7 @@ export class ArenaSectionSwitcher {
   }
   async #resume(options = {}) {
     this.#requireDriver()
+    this.#restoredSwitchReauthorized = false
     const { turnSequence = null, explicitRetryActivation = false,
       explicitOwnerReauthorization = false } = options
     if (typeof explicitOwnerReauthorization !== "boolean")
@@ -1987,6 +2180,9 @@ export class ArenaSectionSwitcher {
       this.#current = target.id
       this.#lastIdentity = identity
       this.#verified = true
+      this.#restoredUntrusted = false
+    this.#restoredSwitchReauthorized = false
+      this.#restoredSwitchReauthorized = false
       return freeze({ switched: this.#pending?.from !== this.#pending?.to,
         alreadyThere: this.#pending?.from === this.#pending?.to,
         section: this.#current, identity,
@@ -2037,20 +2233,25 @@ export class ArenaSectionSwitcher {
     return this.#drive(obs)
   }
 
-  // Explicit abandonment of a stalled/failed switch. Clears pending
-  // state only; it clicks nothing and resends nothing.
+  // Explicit abandonment of a stalled/failed/completed switch.
+  // Clears pending state and dispatch eligibility only; it clicks
+  // nothing and resends nothing. Abandonment is not owner
+  // re-authorization: a restored snapshot stays untrusted and its
+  // account binding survives, so abandon-then-switch/guard cannot
+  // launder restored state into trusted dispatch.
   abandon() {
     if (this.#inFlight)
       throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
         "a section operation is in flight; abandonment cannot race it",
         { snapshot: this.snapshot() })
-    if (this.#phase === "completed") return this.snapshot()
+    this.#boundAccountFingerprintHash =
+      this.#pending?.accountFingerprintHash
+      ?? this.#boundAccountFingerprintHash
+      ?? this.#lastIdentity?.accountFingerprintHash ?? null
     this.#pending = null
     this.#phase = "idle"
     this.#verified = false
-    this.#restoredUntrusted = false
-    this.#boundAccountFingerprintHash =
-      this.#lastIdentity?.accountFingerprintHash ?? null
+    this.#restoredSwitchReauthorized = false
     return this.snapshot()
   }
 
@@ -2081,6 +2282,9 @@ export class ArenaSectionSwitcher {
       this.#current = target.id
       this.#lastIdentity = identity
       this.#verified = true
+      this.#restoredUntrusted = false
+    this.#restoredSwitchReauthorized = false
+      this.#restoredSwitchReauthorized = false
       this.#phase = "completed"
       pending.stopKind = null
       return freeze({ switched: false, alreadyThere: true,
@@ -2121,11 +2325,16 @@ export class ArenaSectionSwitcher {
       // Checkpoint BEFORE the click: a crash or challenge from here
       // resumes as activation-attempted, never as a fresh click.
       pending.activationAttempted = true
-      try { await this.#driver.activateSection(target.id) }
-      catch (error) {
+      try {
+        await boundedDriverCall(
+          () => this.#driver.activateSection(target.id),
+          { timeoutMs: this.#driverTimeoutMs, label: "activateSection" })
+      } catch (error) {
         const failure = this.#driverFailure(error)
         this.#stall(failure.stopKind ?? "unknown", failure.code,
-          "activation stopped mid-switch; the checkpoint phase is preserved for resume")
+          "activation stopped mid-switch; the checkpoint phase is "
+          + `preserved for resume; ${failure.nextStep}`,
+          { nextStep: failure.nextStep ?? null })
       }
     }
     this.#phase = "target-verifying"
@@ -2202,6 +2411,9 @@ export class ArenaSectionSwitcher {
     }
     this.#phase = "completed"
     this.#verified = true
+      this.#restoredUntrusted = false
+    this.#restoredSwitchReauthorized = false
+      this.#restoredSwitchReauthorized = false
     pending.stopKind = null
     return freeze({ switched: true, alreadyThere: false,
       section: target.id, identity, snapshot: this.snapshot() })
@@ -2278,7 +2490,12 @@ export function createArenaSwitcherFixtureDom({
   const rebuild = () => { dom = buildDom() }
   const pickerObservation = () => {
     if (!state.pickerRows) return null
-    const rows = state.pickerRows
+    // Fixture rows are emitted with every boolean explicit: the
+    // observation contract treats a missing boolean as unknown.
+    const rows = state.pickerRows.map((row) => ({
+      label: row.label, rowKey: row.rowKey ?? null,
+      selected: row.selected === true,
+      disabled: row.disabled === true, locked: row.locked === true }))
     const scope = {
       filter: state.pickerFilter === undefined
         ? SECTION_BY_ID.get(state.section).pickerFilter
@@ -2326,7 +2543,7 @@ export function createArenaSwitcherFixtureDom({
         rateLimited: state.rateLimited,
         httpStatus: state.rateLimited ? 429 : null,
         locked: state.locked, loginRequired: state.loginRequired,
-        termsRequired: state.termsRequired,
+        termsRequired: state.termsRequired, termsGate: false,
         accountState: state.accountState,
         accountFingerprint: state.accountState === "signed-in"
           ? state.accountFingerprint : null,

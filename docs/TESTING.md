@@ -1,4 +1,7 @@
-# MaxRouter — test evidence — 2026-12-19
+# MaxRouter — test evidence
+
+Rounds below are dated historical records; the current version is
+0.8 (unreleased, latest published release 0.7).
 
 ## 2026-12-19 round — rename, mechanisms, probes (wave 1 + wave 2)
 

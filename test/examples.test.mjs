@@ -44,7 +44,7 @@ test("OpenCode MCP example stays a separate local companion mode", () => {
   const server = config.mcp.servers["maxrouter-browser"]
   expect(server.type).toBe("local")
   expect(server.command).toEqual(["node", "/absolute/path/to/maxrouter/bin/maxrouter-mcp.mjs"])
-  expect(server.environment.MAXROUTER_CONFIG_DIR).toBe("/absolute/path/to/private/maxrouter-config")
+  expect(server.environment.MAXROUTER_CONFIG_DIR).toBe("/absolute/path/to/.local/share/maxrouter/config")
   const guide = read("docs/INSTALL-OPENCODE.md")
   const mcpSection = guide.split("## Mode B: MCP companion")[1]
   const jsonConfig = mcpSection.match(/\x60\x60\x60json\r?\n([\s\S]*?)\r?\n\x60\x60\x60/)
@@ -324,14 +324,38 @@ test("DSH adapter validates its provider list before constructing browser resour
 })
 
 
-test("v0.7 release metadata is aligned and latest G4F evidence stays fail-closed", () => {
+test("v0.8 release metadata is aligned and latest G4F evidence stays fail-closed", () => {
   const pkg = JSON.parse(read("package.json"))
   const lock = JSON.parse(read("package-lock.json"))
   expect(pkg.version).toBe("0.8.0")
   expect(lock.version).toBe(pkg.version)
   expect(lock.packages[""].version).toBe(pkg.version)
+  // The lockfile bin map must mirror package.json (npm strips "./"),
+  // e.g. maxrouter-doctor -> bin/maxrouter-doctor.mjs, never a stale
+  // target left over from an older bin layout.
+  expect(lock.packages[""].bin).toEqual(Object.fromEntries(
+    Object.entries(pkg.bin).map(([name, target]) => [name, target.replace(/^\.\//, "")])))
   expect(read("README.md")).toContain("Current version: 0.8**")
   expect(read("CHANGELOG.md")).toContain("## [0.7] - 2026-12-23")
+
+  // Every shipped doc that states a current version must state the
+  // two-number display version (0.8). A "latest release: 0.7" or a
+  // maxrouter-0.7.tgz tarball reference is historical and allowed;
+  // a current-version claim of 0.7 is stale and fails here. Each doc
+  // must keep making the claim: deleting it also fails.
+  const displayVersion = pkg.version.split(".").slice(0, 2).join(".")
+  expect(displayVersion).toBe("0.8")
+  for (const path of ["README.md", "docs/QUICKSTART.md", "docs/INSTALL-MAGPIE.md"]) {
+    const doc = read(path)
+    expect(doc).not.toContain("Current version is 0.7")
+    expect(doc).not.toMatch(/Current version(?::| is)?\s*\**0\.7\b/)
+    const claims = [
+      ...doc.matchAll(/Current version(?::| is)?\s*\**(\d+\.\d+)\**/g),
+      ...doc.matchAll(/^Version\s+\**(\d+\.\d+)\**(?=[:\s-])/gm),
+    ].map((match) => match[1])
+    expect(claims.length).toBeGreaterThan(0)
+    for (const claim of claims) expect(claim).toBe(displayVersion)
+  }
 
   const readiness = read("docs/READINESS.md")
   expect(readiness).toContain("50481173035")

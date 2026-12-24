@@ -39,9 +39,21 @@ and Chrome remote-debugging change
   discover/select/chat/follow-up operations in that tab. It never reads
   cookies/storage and never clicks a human-verification, login or
   Terms control.
-- `open-site` focuses the existing tab for that exact origin when present;
-  otherwise it creates one tab in the already-open browser. It never closes
-  or navigates the user's other tabs.
+- `open-site` focuses the existing tab for that exact origin when present
+  so sign-in stays manual there, and watches it read-only through a
+  sign-in redirect; otherwise it creates one tab in the already-open
+  browser. It never closes or navigates the user's other tabs.
+  Discovery/chat dispatch only into the managed tab MaxRouter itself
+  opened: a pre-existing user tab is never adopted as the conversation
+  or dispatched into, and after an extension worker restart the next
+  operation opens a fresh managed tab instead of guessing ownership.
+  The state probe reports the exact gate (`challenge`,
+  `terms-required`, `rate-limited`, `login-required` with its
+  sub-cause) rather than `ready` from a visible composer beside that
+  gate. Operation timeouts share one 1000–600000 ms bound end to end
+  (outside it, refused naming `timeoutMs`, never silently clamped),
+  and a queued `open-site` past its deadline is dropped before it can
+  create or focus a tab late.
 - The native host (`com.maxrouter.browser`) is started by the browser for
   the one allowed extension ID. It bridges native messages to a local
   Unix socket/Windows named pipe authenticated by a random token file in
@@ -126,11 +138,15 @@ conversation at a time (close it before starting another).
 
 Chrome/Edge cannot silently install an extension, so this one-time
 setup is manual. It works from a plain git clone — no release
-tarball is required. The current-version release tarball
-(`maxrouter-0.8.tgz`; latest published release is still 0.7) can be
-used the same way once published, with
-its `package\extension` folder in place of the clone's `extension`
-folder; it carries the same default tab mode described here. The unpacked extension ID is
+tarball is required, and the clone is the current-version (0.8) route
+today. The 0.8 release tarball (`maxrouter-0.8.tgz`) does not exist
+yet: Route B below applies **only after the v0.8 release is
+published**. Until then, use the git clone (Route A) for current 0.8,
+or the latest published release tarball (`maxrouter-0.7.tgz`, folder
+`%USERPROFILE%\maxrouter-0.7`) with the 0.7 names substituted
+throughout Route B; either way its `package\extension` folder takes
+the place of the clone's `extension` folder and it carries the same
+default tab mode described here. The unpacked extension ID is
 pinned by the manifest `key` (`ibpmmkagcnggbcpcfpabebjlmcnlfebj`),
 not derived from the folder path, so moving or re-extracting the
 folder keeps the same ID; the native host still points into that
@@ -143,7 +159,7 @@ internal copy: it gives no path to `extension/`, the setup script
 or the CLI. Use one of the two routes below instead; both keep
 those files at a known path.
 
-### Windows: exact steps (git clone or release tarball)
+### Windows: exact steps (git clone now; 0.8 tarball only after the v0.8 release)
 
 **Route A — git clone.**
 
@@ -161,7 +177,10 @@ those files at a known path.
    `%USERPROFILE%\maxrouter\scripts\setup-existing-browser.mjs` and
    the CLI is `%USERPROFILE%\maxrouter\bin\maxrouter.mjs`.
 
-**Route B — release tarball (current version: 0.8).** Extract
+**Route B — release tarball (0.8: only after the v0.8 release is
+published; until then use Route A, or the latest published 0.7
+tarball with every `maxrouter-0.8` name below read as
+`maxrouter-0.7`).** After the v0.8 release, extract
 `maxrouter-0.8.tgz` to `%USERPROFILE%\maxrouter-0.8`, install its CLI
 dependencies before verifying:
 `npm install --prefix "$env:USERPROFILE\maxrouter-0.8\package" --omit=dev --ignore-scripts --no-audit --no-fund`,
@@ -182,7 +201,8 @@ verifies with ping:
 powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\maxrouter\scripts\setup-windows.ps1" -Browser chrome
 ```
 
-Tarball route: use
+Tarball route (after the v0.8 release; before it, the 0.7 folder):
+use
 `%USERPROFILE%\maxrouter-0.8\package\scripts\setup-windows.ps1`.
 Use `-Browser edge` for Edge. The manual steps below are the same
 sequence if you prefer doing them yourself.
@@ -245,9 +265,15 @@ then from the package root first install the CLI's dependencies:
 --browser chrome|edge`; setup installs the
 native-host manifest in the browser's per-user directory (no `.reg`
 step). Invalid input is refused before anything is written; the token
-file is owner-only and setup never writes through a symlink.
+file is owner-only and setup never writes through a symlink. Setup
+also validates that the Node executable and this package's
+native-host script exist before writing, writes each target
+atomically, and rolls a failed setup back to the exact prior files
+and permissions, naming any file rollback could not restore. On
+Windows the native-host wrapper switches cmd to UTF-8 (`chcp 65001`)
+before the quoted paths and the `.reg` file is UTF-16LE with a
+byte-order mark, so non-ASCII profile/package paths work.
 
-## Windows troubleshooting
 ## Updating from the extension
 
 An unpacked (Load unpacked) extension cannot use Chrome Web Store
@@ -323,13 +349,16 @@ shows, in one place:
   connected to that native-host process once and reported its
   version; differing known versions are named as version skew.
 - **Sites**: the state of all eight sites (`Ready`, `Tab not open`,
-  `Sign-in needed in tab`, `Human check in tab`, `Loading`,
-  `Unknown`). This probe is read-only: it never creates, focuses or
-  pins a tab, and it never reads page text.
+  `Sign-in needed in tab`, `Human check in tab`,
+  `Terms review needed in tab`, `Usage quota reached in tab`,
+  `Loading`, `Unknown`), with the exact auth/quota sub-cause when a
+  gate is showing. This probe is read-only: it never creates,
+  focuses, pins or adopts a tab, and it never reads page text.
 - **Last error**: the exact error code with its site, stage (for
-  example `bridge-discover-models`) and the exact rejected field
+  example `bridge-discover-models`), the exact rejected field
   when the bridge recorded one (for example `field: clientVersion`),
-  plus whether a turn may already be in the tab.
+  the exact inner error stage / auth sub-cause / quota gate when
+  recorded, plus whether a turn may already be in the tab.
 - **Bug monitor**: recording on/off, event/failure/success counts,
   last event time and latest stage.
 - **Copy bug export** / **Download bug export**: one click produces

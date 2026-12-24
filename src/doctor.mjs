@@ -9,7 +9,8 @@ import { browserCandidates, executableFile } from "./browser/browser-executable.
 import { buildInfo } from "./core/version.mjs"
 import { MODEL_TEST_TIERS, activeToolOptIn, toolOptInGuidance } from "./browser/model-tests.mjs"
 import { testedFlagsOf } from "./browser/provider.mjs"
-import { bugMonitorSummary, siteBugMonitorSummary } from "./browser/bug-monitor.mjs"
+import { bugMonitorEnabled, bugMonitorPaths, bugMonitorSummary, siteBugMonitorSummary } from "./browser/bug-monitor.mjs"
+import { localFileTrustIssues, readBoundedLocalText, trustIssueRefuses } from "./browser/local-text.mjs"
 import { EXISTING_BROWSER_CHAT_SITES, sendExistingBrowserCommand } from "./browser/existing-browser.mjs"
 import { existingBrowserDoctorGuidance } from "./browser/existing-browser-guidance.mjs"
 
@@ -64,9 +65,11 @@ export function securityWarnings({
   })
   for (const siteId of executablePermissionSiteIds) warnings.push({
     id: `${siteId}-executable-permissions`, ok: true, warning: true,
-    detail: "the executablePath target is owned by another user or is group/world-writable. Foreign-owned or "
-      + "world-writable targets are refused (INVALID_BROWSER_EXECUTABLE) instead of run; group-writable targets should "
-      + "be tightened. Point executablePath at a binary only you or the system can write. The path is not shown."
+    detail: "the executablePath target or its parent directory is owned by another user, is group/world-writable, "
+      + "is writable by other users under its Windows ACL, or its Windows ACL could not be verified (acl-unverified). "
+      + "Foreign-owned or writable-by-others targets are refused (INVALID_BROWSER_EXECUTABLE) instead of run; "
+      + "group-writable and acl-unverified targets still run with this warning and should be tightened/verified. "
+      + "Point executablePath at a binary only you or the system can write. The path is not shown."
   })
   for (const source of configSources) {
     const label = source.kind === "legacy" ? "legacy browser.json" : "browser.json"
@@ -100,7 +103,10 @@ export function securityWarnings({
     warnings.push({
       id: "windows-acl", ok: true, warning: true,
       detail: "Windows ACLs for the profile, checkpoint and config directories are not set or verified by this plugin; "
-        + "protect them with user-only ACLs yourself (SECURITY.md). Symlinked config files/directories are still refused."
+        + "protect them with user-only ACLs yourself (SECURITY.md). Symlinked config files/directories are still refused. "
+        + "An executablePath target and its parent directories are the exception: their ACLs are checked, a target or "
+        + "parent writable by other users is refused, and an ACL that cannot be verified warns per site instead of "
+        + "being claimed trusted."
     })
     return warnings
   }
@@ -648,6 +654,137 @@ async function bugMonitorReport() {
       latest: [], latestFailures: [] }
   }
 }
+// Bug-monitor health: folder writable, last-event age,
+// summary-file vs timeline consistency, timeline integrity,
+// self-test state. Read-only: doctor never creates the folder or
+// writes a particle; the synthetic self-test is the explicit
+// `bugs self-test` command. The summary file is read through the
+// bounded, symlink-refusing local-text helper (never an unbounded
+// readFile that follows a planted symlink), and "healthy" must
+// reflect corruption exactly: dropped/oversized timeline lines,
+// duplicate/missing/out-of-order global sequence, started-without-
+// terminal particles, and a missing/stale/oversized/untrusted/
+// invalid summary file each make the check warn with the named
+// reason instead of reading as healthy.
+const BUG_SUMMARY_MAX_BYTES = 1_048_576
+export async function bugMonitorHealthCheck(summary, now = Date.now(), { root } = {}) {
+  const paths = bugMonitorPaths(root ? { root } : {})
+  const dir = paths.events.slice(0, paths.events.length
+    - "maxrouter-bugs.jsonl".length - 1)
+  let folderState = "unknown"
+  try {
+    const dirStat = await lstat(dir)
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()
+      || localFileTrustIssues({ dir: dirStat }).some(trustIssueRefuses))
+      folderState = "unsafe"
+    else {
+      await access(dir, constants.W_OK)
+      folderState = "writable"
+    }
+  } catch (error) {
+    folderState = error?.code === "ENOENT" ? "absent"
+      : error?.code === "EACCES" || error?.code === "EPERM"
+        ? "not-writable" : "unknown"
+  }
+  let consistent = false
+  let summaryState = "unreadable"
+  try {
+    const text = readBoundedLocalText(paths.summary,
+      BUG_SUMMARY_MAX_BYTES, {
+        unreadable: "BUG_SUMMARY_UNREADABLE",
+        tooLarge: "BUG_SUMMARY_OVERSIZED",
+        untrusted: "BUG_SUMMARY_UNTRUSTED"
+      })
+    if (text === null) {
+      // No summary file: consistent only when there is also no
+      // timeline evidence it should summarize. A missing summary
+      // beside recorded events (or a timeline file at all) is
+      // corruption, named as such.
+      const timelineExists = await lstat(paths.events)
+        .then(() => true, () => false)
+      consistent = !timelineExists
+        && (summary?.totals?.events ?? 0) === 0
+        && (summary?.selfTest?.count ?? 0) === 0
+      summaryState = consistent ? "absent-empty" : "missing"
+    } else {
+      let fileSummary = null
+      try { fileSummary = JSON.parse(text) } catch { /* invalid below */ }
+      if (!fileSummary || typeof fileSummary !== "object"
+        || Array.isArray(fileSummary)) {
+        summaryState = "invalid"
+      } else {
+        // Stale means the file no longer describes the retained
+        // timeline: totals alone can coincide after rotation or a
+        // planted rewrite, so sequence range, first/last event,
+        // integrity counters, self-test count and generation time
+        // must all agree with the derived summary.
+        const integrity = summary?.integrity ?? {}
+        const fileIntegrity = fileSummary.integrity ?? {}
+        const generatedAt = Date.parse(fileSummary.generatedAt ?? "")
+        consistent = fileSummary.totals?.events === summary?.totals?.events
+          && fileSummary.totals?.failures === summary?.totals?.failures
+          && fileSummary.totals?.successes === summary?.totals?.successes
+          && (fileSummary.seqRange?.first ?? null)
+            === (summary?.seqRange?.first ?? null)
+          && (fileSummary.seqRange?.last ?? null)
+            === (summary?.seqRange?.last ?? null)
+          && (fileSummary.firstAt ?? null) === (summary?.firstAt ?? null)
+          && (fileSummary.lastAt ?? null) === (summary?.lastAt ?? null)
+          && (fileSummary.selfTest?.count ?? 0)
+            === (summary?.selfTest?.count ?? 0)
+          && ["droppedLines", "duplicateGlobalSeq", "missingGlobalSeq",
+            "outOfOrderGlobalSeq", "startedWithoutTerminal"]
+            .every((key) => (fileIntegrity[key] ?? 0)
+              === (integrity[key] ?? 0))
+          && (fileIntegrity.oversized === true)
+            === (integrity.oversized === true)
+          && !Number.isNaN(generatedAt)
+          && (!summary?.lastAt || generatedAt >= Date.parse(summary.lastAt))
+        summaryState = consistent ? "consistent" : "stale"
+      }
+    }
+  } catch (error) {
+    consistent = false
+    summaryState = error?.message === "BUG_SUMMARY_OVERSIZED" ? "oversized"
+      : error?.message === "BUG_SUMMARY_UNTRUSTED" ? "untrusted"
+      : "unreadable"
+  }
+  const integrity = summary?.integrity ?? {}
+  const integrityIssues = [
+    ...(integrity.droppedLines > 0
+      ? [`droppedLines=${integrity.droppedLines}`] : []),
+    ...(integrity.oversized === true ? ["oversized=true"] : []),
+    ...(integrity.duplicateGlobalSeq > 0
+      ? [`duplicateGlobalSeq=${integrity.duplicateGlobalSeq}`] : []),
+    ...(integrity.missingGlobalSeq > 0
+      ? [`missingGlobalSeq=${integrity.missingGlobalSeq}`] : []),
+    ...(integrity.outOfOrderGlobalSeq > 0
+      ? [`outOfOrderGlobalSeq=${integrity.outOfOrderGlobalSeq}`] : []),
+    ...(integrity.startedWithoutTerminal > 0
+      ? [`startedWithoutTerminal=${integrity.startedWithoutTerminal}`] : [])
+  ]
+  const lastAt = summary?.lastAt ?? null
+  const lastEventAgeMs = lastAt && !Number.isNaN(Date.parse(lastAt))
+    ? Math.max(0, now - Date.parse(lastAt)) : null
+  const recordingEnabled = bugMonitorEnabled()
+  const healthy = folderState === "writable" && consistent === true
+    && recordingEnabled && !summary?.error
+    && integrityIssues.length === 0
+  return {
+    id: "bug-monitor-health", ok: true,
+    warning: !healthy,
+    detail: `bug-monitor folder=${folderState} recording=${recordingEnabled ? "on" : "off"}`
+      + ` lastEventAgeMs=${lastEventAgeMs ?? "none"}`
+      + ` summaryConsistent=${consistent}`
+      + ` summaryState=${summaryState}`
+      + ` integrityIssues=${integrityIssues.length
+        ? integrityIssues.join(",") : "none"}`
+      + ` selfTests=${summary?.selfTest?.count ?? 0}`
+      + ` lastSelfTestAt=${summary?.selfTest?.lastAt ?? "never"}`
+      + (healthy ? "; run maxrouter bugs report for per-site verdicts."
+        : "; next step: run maxrouter bugs self-test, then maxrouter bugs report.")
+  }
+}
 export async function runDoctor({
   browserProbe = null, existingBrowserProbe = null,
   platform = process.platform,
@@ -705,6 +842,7 @@ export async function runDoctor({
   try { rootMigration = await ensureProfileRootMigrated() } catch { /* state reported as null */ }
   profileDirMode = await modeOf(profileRoot(), "directory").catch(() => profileDirMode)
   const bugSummary = await bugMonitorReport()
+  checks.push(await bugMonitorHealthCheck(bugSummary))
   const nodeOk = Number(process.versions.node.split(".")[0]) >= 20
   checks.push({ id: "node", ok: nodeOk, ...(nodeOk ? {} : { detail: `Node ${process.versions.node} found; Node >= 20 is required` }) })
   if (rootMigration) {
@@ -868,7 +1006,17 @@ export async function runDoctor({
         ? "ARENA_CANDIDATE_STRUCTURAL: no CSS selector map is pinned (chatReady/pickerReady stay false, liveChatVerified=false); the candidate driver lists/dispatches only when every role/accessible-name locator validates uniquely on the current signed-in page, otherwise it fails closed with zero dispatch. Do not configure guessed selectors; live plugin proof is pending owner sign-in in the isolated browser."
         : "BROWSER_CATALOGUE_UNAVAILABLE: model picker is not ready (pickerReady is false); configure a reviewed model picker (modelSelect or the complete modelTrigger/modelOptions/modelIdAttribute triple).")
     if (executableIssues.some((issue) => issue === "owner" || issue === "writable"))
-      failures.push("INVALID_BROWSER_EXECUTABLE: executablePath target is owned by another user or world-writable; it will be refused instead of run. The path is not shown.")
+      failures.push("INVALID_BROWSER_EXECUTABLE: executablePath target or its parent directory is owned by another user, world-writable, or writable by other users under its Windows ACL; it will be refused instead of run. The path is not shown.")
+    // Warning-level trust issues (group-writable, acl-unverified)
+    // still run, but the site check must carry warning:true with
+    // them named -- an ok site check beside a permissions warning
+    // reads as verified-clean, which acl-unverified explicitly is
+    // not. State and warning never disagree.
+    else if (executableIssues.some((issue) =>
+      issue === "group-writable" || issue === "acl-unverified"))
+      warnings.push(`executablePath trust warning (${executableIssues
+        .filter((issue) => issue === "group-writable"
+          || issue === "acl-unverified").join(", ")}): the target still runs, but its trust is not verified clean; see the ${site.id}-executable-permissions warning. The path is not shown.`)
     if (executableFound === false && !executableIssues.includes("relative"))
       failures.push('INVALID_BROWSER_EXECUTABLE: the configured executablePath was not found or is not an executable file, and no browser was substituted. Fix the absolute path locally (the value is not shown), or remove executablePath and set "channel": "msedge" for Microsoft Edge ("chrome" for Google Chrome) so the standard install is used; executablePath overrides channel when both are set.')
     checks.push({ id: site.id, ok: failures.length === 0,
@@ -954,6 +1102,12 @@ export function formatReport(report) {
   // Plain Persian/English first step for existing-browser sites,
   // directly under the headline: it must not be buried under the
   // per-site readiness blocks below.
+  const verdictLines = Object.values(bug?.verdicts ?? {})
+    .filter((verdict) => verdict && verdict.state !== "unknown-no-evidence")
+    .map((verdict) => `${verdict.state === "working" ? "OK" : "WARN"} verdict ${verdict.site}: ${verdict.state}`
+      + ` next=${verdict.nextStep} streak=${verdict.failureStreak}`
+      + `${verdict.lastFailure ? ` rootCause=${verdict.lastFailure.rootCause ?? verdict.lastFailure.cause} stage=${verdict.lastFailure.stage} innerStage=${verdict.lastFailure.innerStage ?? "-"}` : ""}`
+      + `${verdict.brokeAt ? ` workedBefore=true brokeAt=${verdict.brokeAt}` : ""}`)
   const ebGuidance = existingBrowserDoctorGuidance(
     (report.sites ?? []).filter((site) => site.existingBrowser)
       .map((site) => site.id))
@@ -973,6 +1127,7 @@ export function formatReport(report) {
     ...(ebGuidance ? [ebGuidance] : []),
     ...report.checks.map((check) => `${check.warning ? "WARN" : check.ok ? "OK" : "FAIL"} ${check.id}${check.detail ? `: ${check.detail}` : ""}`),
     ...bugLine,
+    ...verdictLines,
     ...bugSiteLines,
     ...(report.sites ?? []).filter((site) => site.readiness)
       .map((site) => formatReadiness(site.readiness))].join("\n")

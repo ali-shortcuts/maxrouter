@@ -22,7 +22,9 @@ export const REQUIRED_CHECKS = [
   "dependency audit (full tree incl. dev, high+ fails)",
   "dependency audit (runtime, high+ fails)",
   "DSH adapter types (0.3.0-rc.4)",
-  "installed tarball smoke",
+  "installed tarball smoke (ubuntu-latest)",
+  "installed tarball smoke (windows-latest)",
+  "real Chromium windows smoke, synthetic UI only",
   ...Array.from({ length: 9 }, (_, i) =>
     `real Chromium ui-${i + 1}/9, synthetic UI only`),
   ...Array.from({ length: 3 }, (_, i) =>

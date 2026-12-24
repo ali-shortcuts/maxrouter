@@ -1,6 +1,7 @@
 // Explicitly opted-in research: one harmless guest turn on each observed UI.
 // No login, model switching, retries, API replay, profile import or raw replies.
 import { chromium } from "playwright-core"
+import { markReviewFailure } from "./review-exit.mjs"
 import { setTimeout as delay } from "node:timers/promises"
 import { mkdir, writeFile } from "node:fs/promises"
 import { pathToFileURL } from "node:url"
@@ -114,5 +115,6 @@ export async function reviewGuestDOM() {
   } finally { await browser.close() }
   await mkdir("test-results/guest-dom", { recursive: true })
   await writeFile("test-results/guest-dom/report.json", JSON.stringify(report, null, 2) + "\n")
+  markReviewFailure(report)
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await reviewGuestDOM()

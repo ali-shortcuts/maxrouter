@@ -43,7 +43,13 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
     if (settled) return
     // Only fixed application messages are supplied; never reflect raw errors.
     const text = escapeHtml(message)
-    res.writeHead(status, { "Content-Type": "text/html; charset=utf-8" })
+    // A disconnected client must not turn this write into a throw
+    // escaping the request handler (an unhandled rejection): the
+    // page is best-effort, settlement below is the real outcome.
+    try {
+      if (!res.headersSent && !res.writableEnded && !res.destroyed)
+        res.writeHead(status, { "Content-Type": "text/html; charset=utf-8" })
+    } catch { /* client already gone; settlement still proceeds */ }
     // A terminal Observe/mapping report settles the host flow as
     // soon as the page flushes: the host must not sit in
     // "connecting" for the helper's 30-minute expiry when the
@@ -51,8 +57,16 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
     // known. The isolated profile is preserved by the caller and
     // reused by the next Connect; nothing is connected or sent.
     const body = `<!doctype html><meta charset="utf-8"><title>Connection not ready</title><h1>Connection not ready</h1><p role="status">${text}</p><p>No chat message was sent by this confirmation check.${settleError || finished ? " This attempt has finished; return to your host. The isolated profile is preserved and reused by the next Connect for this site." : " Returning to the connection page does not retry validation or start a new browser."}</p>${finished ? "" : `<a href="${route}">Back to connection</a>${settleError ? "" : `<form method="post" action="${route}/cancel"><button type="submit">Cancel connection</button></form>`}`}`
-    if (settleError) res.end(body, () => finish(settleError))
-    else res.end(body)
+    try {
+      if (res.writableEnded || res.destroyed) {
+        if (settleError) finish(settleError)
+      } else if (settleError) res.end(body, () => finish(settleError))
+      else res.end(body)
+    } catch {
+      // Write failed (client gone): a terminal report still settles
+      // the host flow instead of hanging until helper expiry.
+      if (settleError) finish(settleError)
+    }
   }
   let settle, fail, settled = false, checking = null, imported = false, timer, origin
   // Cancel/timeout aborts in-flight import/validation handlers.
@@ -62,7 +76,13 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
   const aborter = new AbortController()
   const completion = new Promise((resolve, reject) => { settle = resolve; fail = reject })
   completion.catch(() => {})
-  const close = () => { clearTimeout(timer); server.close(); server.closeAllConnections() }
+  const close = () => {
+    clearTimeout(timer)
+    // finish() runs from timer/response callbacks: a close fault
+    // there must never become an uncaught throw.
+    try { server.close() } catch { /* already closed */ }
+    try { server.closeAllConnections() } catch { /* already closed */ }
+  }
   const finish = (error) => {
     if (settled) return
     settled = true
@@ -71,7 +91,7 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
     if (error) fail(error)
     else settle()
   }
-  const server = createServer(async (req, res) => {
+  const handleRequest = async (req, res) => {
     res.setHeader("Cache-Control", "no-store")
     res.setHeader("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
     res.setHeader("X-Content-Type-Options", "nosniff")
@@ -109,7 +129,7 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
           ? "Import your own site file below first. The separate fresh browser can remain blank until import; then check the website and complete any required consent manually. Import may still reach a website login gate; it does not guarantee a valid session."
           : manualGoogle ? "Complete Google sign-in manually inside the website only if offered. If unavailable, cancel this setup. Do not enter a password or cookie into this helper."
           : guestOnly ? "Guest access: no Google sign-in is required for this connection. Complete the website's language, welcome and consent screens yourself, then open its text chat." : "Sign in on the website if required. Use its Google option only if offered, or guest access where allowed. Complete the website's language, welcome and consent screens yourself, then open its text chat."
-      res.end(`<!doctype html><meta charset="utf-8"><title>MaxRouter Confirm — ${safeLabel}</title><h1>MaxRouter Confirm — ${safeLabel}: ${mappingRequired ? "browser setup only" : candidateNotice ? "connect browser (candidate, live proof pending)" : "connect browser"}</h1>${mappingNotice}${candidateNoticeHtml}${accessNoticeHtml}${googleNotice}${pasteCookies ? "" : sessionNotice}<h2>${pasteCookies ? "Local cookie entry" : "One window, two tabs"}</h2><ol><li>This is the MaxRouter Confirm tab. It is not Google sign-in, does not accept passwords, and is not where security verification happens.</li><li>${pasteCookies ? "After a valid cookie import, switch to the website tab in this same window." : "Switch to the website tab in this same MaxRouter window for any security verification and sign-in — only there."} It uses an isolated profile, not your personal Chrome profile; an empty browser profile is expected. Your personal Chrome is not used.</li><li>Do not sign in to Chrome or enable Chrome sync. ${access}</li><li>${mappingRequired && mappingObservation === "browser" ? "Return to this Confirm tab and choose Observe page: it reports generic visible controls only and returns BROWSER_MAPPING_REQUIRED; it does not connect chat." : `Return to this Confirm tab to confirm the session and discover models${mappingRequired ? " after a verified chat map is available; confirmation is currently disabled" : ""}.`}</li></ol>${cookieForm}<form method="post" action="${route}"><button type="submit"${mappingRequired && mappingObservation !== "browser" ? ' disabled aria-disabled="true"' : ""}>${mappingRequired && mappingObservation === "browser" ? "Observe page and report (chat map missing)" : "Confirm session and discover models"}</button></form><form method="post" action="${route}/cancel"><button type="submit">Cancel connection</button></form><p>Repeated Connect clicks reuse the same pending setup in this plugin instance. Cancel closes only its temporary browser profile; it does not touch your personal Chrome profile. Confirmation reads the model picker but sends no chat message. A verified selector map is required. This page expires after ${Math.max(1, Math.round(timeoutMs / 60000))} minutes.</p>`)
+      res.end(`<!doctype html><meta charset="utf-8"><title>MaxRouter Confirm — ${safeLabel}</title><h1>MaxRouter Confirm — ${safeLabel}: ${mappingRequired ? "browser setup only" : candidateNotice ? "connect browser (candidate, live proof pending)" : "connect browser"}</h1>${mappingNotice}${candidateNoticeHtml}${accessNoticeHtml}${googleNotice}${pasteCookies ? "" : sessionNotice}<h2>${pasteCookies ? "Local cookie entry" : "One window, two tabs"}</h2><ol><li>This is the MaxRouter Confirm tab. It is not Google sign-in, does not accept passwords, and is not where security verification happens.</li><li>${pasteCookies ? "After a valid cookie import, switch to the website tab in this same window." : "Switch to the website tab in this same MaxRouter window for any security verification and sign-in — only there."} It uses an isolated profile, not your personal Chrome profile; an empty browser profile is expected. Your personal Chrome is not used.</li><li>Do not sign in to Chrome or enable Chrome sync. ${access}</li><li>${mappingRequired && mappingObservation === "browser" ? "Return to this Confirm tab and choose Observe page: it reports generic visible controls only and returns BROWSER_MAPPING_REQUIRED; it does not connect chat." : `Return to this Confirm tab to confirm the session and discover models${mappingRequired ? " after a verified chat map is available; confirmation is currently disabled" : ""}.`}</li></ol>${cookieForm}<form method="post" action="${route}"><button type="submit"${mappingRequired && mappingObservation !== "browser" ? ' disabled aria-disabled="true"' : ""}>${mappingRequired && mappingObservation === "browser" ? "Observe page and report (chat map missing)" : "Confirm session and discover models"}</button></form><form method="post" action="${route}/cancel"><button type="submit">Cancel connection</button></form><p>Repeated Connect clicks reuse the same pending setup for this site. Cancel closes this setup's browser window; a preserved signed-in profile is kept for the next Connect, and your personal Chrome profile is unchanged. Confirmation reads the model picker but sends no chat message. A verified selector map is required. This page expires after ${Math.max(1, Math.round(timeoutMs / 60000))} minutes.</p>`)
       return
     }
     if (req.method !== "POST" || req.headers.origin !== origin || !isImport && (Number(req.headers["content-length"] || 0) > 0 || req.headers["transfer-encoding"])) {
@@ -233,7 +253,8 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
         let bodyTimer
         const deadline = new Promise((resolve) => {
           bodyTimer = setTimeout(() => resolve("timeout"), bodyDeadlineMs)
-          bodyTimer.unref?.()
+          // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+          // event loop drain while this promise is still unsettled.
         })
         try {
           while (true) {
@@ -346,6 +367,22 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
         : failureMessage
       recovery(res, 409, message)
     } finally { checking = null }
+  }
+  // Containment: the async handler's inner try covers import and
+  // validation, but rendering, early rejections and socket faults
+  // sit outside it. Any throw there must fail this one request
+  // closed, never escape as an unhandled rejection that can take
+  // down the host process; request/response socket errors are
+  // likewise swallowed (the client is simply gone).
+  const server = createServer((req, res) => {
+    req.on("error", () => {})
+    res.on("error", () => {})
+    handleRequest(req, res).catch(() => {
+      try { res.destroy() } catch { /* already gone */ }
+    })
+  })
+  server.on("clientError", (error, socket) => {
+    try { socket.destroy() } catch { /* already gone */ }
   })
   server.headersTimeout = 5_000
   // Validation/import handlers legitimately run longer than 10 s
@@ -358,8 +395,12 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
     server.once("error", reject)
     server.listen(0, "127.0.0.1", resolve)
   })
+  // A late server error after listen must not throw uncaught or
+  // leave the host waiting for helper expiry: settle precisely.
+  server.on("error", () => finish(new Error("BROWSER_SIGN_IN_FAILED")))
   origin = `http://127.0.0.1:${server.address().port}`
   timer = setTimeout(() => finish(new Error("BROWSER_SIGN_IN_TIMEOUT")), timeoutMs)
-  timer.unref?.()
+  // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+  // event loop drain while this promise is still unsettled.
   return { url: `${origin}${route}`, completion, cancel: () => finish(new Error("BROWSER_SIGN_IN_CANCELLED")) }
 }

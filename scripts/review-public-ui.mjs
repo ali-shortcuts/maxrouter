@@ -3,6 +3,7 @@
 // permits one non-sensitive G4F message, with no retries, selection or fallback.
 // May open only the reviewed model-picker triggers below; no option is selected.
 import { chromium } from "playwright-core"
+import { markReviewFailure } from "./review-exit.mjs"
 import { mkdir, writeFile } from "node:fs/promises"
 import { resolve } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -382,5 +383,6 @@ export async function reviewPublicUI() {
   await mkdir(directory, { recursive: true })
   await writeFile(resolve(directory, "report.json"), JSON.stringify(report, null, 2) + "\n")
   console.log("Review artifact only. A successful job does NOT mean any integration works.")
+  markReviewFailure(report)
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await reviewPublicUI()

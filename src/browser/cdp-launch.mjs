@@ -181,6 +181,10 @@ export async function launchIsolatedBrowser({
   timeoutMs = LAUNCH_TIMEOUT_MS
 } = {}) {
   if (!profileDir) throw new Error("BROWSER_LAUNCH_FAILED: no isolated profile")
+  // A NaN/non-finite timeout makes every deadline comparison false
+  // and the launch loop spin or exit instantly; fall back bounded.
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) timeoutMs = LAUNCH_TIMEOUT_MS
+  timeoutMs = Math.min(Math.floor(timeoutMs), 600_000)
   // Chrome publishes the DevTools port by writing DevToolsActivePort
   // inside the profile; a planted symlink there would redirect that
   // write. The profile directory is owner-only, but refuse the

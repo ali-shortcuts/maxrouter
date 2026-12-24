@@ -28,7 +28,7 @@
 //   switch landing on a different label never dispatches silently.
 import { classifyArenaPickerLabel } from "./sites.mjs"
 import { isPlaceholderModelLabel } from "./model-identity.mjs"
-import { ARENA_SECTIONS } from "./arena-switcher.mjs"
+import { ARENA_SECTIONS, ARENA_DRIVER_STOPS } from "./arena-switcher.mjs"
 
 const SECTION_IDS = new Set(ARENA_SECTIONS.map((s) => s.id))
 const CANDIDATES = new Set(
@@ -56,7 +56,15 @@ export const ARENA_SWITCH_WIRING_CODES = freeze([
   "BROWSER_ACCESS_DENIED", "BROWSER_SITE_ERROR",
   "BROWSER_ARENA_TERMS_REQUIRED", "BROWSER_ARENA_COMPOSER_SIDE_BY_SIDE",
   "BROWSER_ARENA_SNAPSHOT_REAUTHORIZATION_REQUIRED",
-  "BROWSER_ARENA_OBSERVATION_INVALID",
+  "BROWSER_ARENA_OBSERVATION_INVALID", "BROWSER_ARENA_TERMS_GATE",
+  // Driver stop codes preserved exactly (ARENA_DRIVER_STOPS in
+  // arena-switcher.mjs), never collapsed to switch-uncertain.
+  "ARENA_TERMS_HUMAN_CHOICE_REQUIRED",
+  "BROWSER_CATALOGUE_INCOMPLETE", "BROWSER_CATALOGUE_AMBIGUOUS",
+  "BROWSER_CATALOGUE_EMPTY", "BROWSER_MODEL_UNAVAILABLE",
+  "BROWSER_LAYOUT_CHANGED",
+  // Bounded switch/announce outcomes at this boundary.
+  "BROWSER_UI_TIMEOUT", "BROWSER_CANCELLED",
   // Production driver absent (arena-production.mjs).
   "BROWSER_MAPPING_REQUIRED"
 ])
@@ -314,21 +322,67 @@ function wiringError(code, reason, decision, sectionSwitch, extra = {}) {
     }), configurable: true },
     sectionSwitch: { value: sectionSwitch, configurable: true },
     ...(extra.snapshot
-      ? { snapshot: { value: extra.snapshot, configurable: true } } : {})
+      ? { snapshot: { value: extra.snapshot, configurable: true } } : {}),
+    ...(extra.stopKind
+      ? { stopKind: { value: extra.stopKind, configurable: true } } : {}),
+    ...(extra.nextStep
+      ? { nextStep: { value: extra.nextStep, configurable: true } } : {})
   })
   return error
 }
+
+// Bounded await at this boundary: a wedged switcher or announcer
+// is abandoned at the timeout (or on abort) instead of awaited
+// forever; late settlement/rejection is swallowed and the abort
+// listener and timer are removed on every settle path. Abandoning
+// a switch await never claims the switch did not land: the caller
+// reports the outcome as unproven and dispatch stays refused.
+const boundedWiringCall = (invoke, { timeoutMs, signal = null }) =>
+  new Promise((resolve, reject) => {
+    let settled = false
+    const finish = (settle, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener?.("abort", onAbort)
+      settle(value)
+    }
+    const coded = (code) => {
+      const error = new Error(code)
+      Object.defineProperty(error, "code",
+        { value: code, configurable: true })
+      return error
+    }
+    const onAbort = () => finish(reject, coded("BROWSER_CANCELLED"))
+    const timer = setTimeout(
+      () => finish(reject, coded("BROWSER_UI_TIMEOUT")), timeoutMs)
+    if (signal?.aborted) { onAbort(); return }
+    signal?.addEventListener?.("abort", onAbort, { once: true })
+    Promise.resolve().then(() => {
+      if (settled || signal?.aborted) return undefined
+      return invoke()
+    }).then(
+      (value) => finish(resolve, value),
+      (error) => finish(reject, error))
+  })
+const sanitizeWiringTimeout = (value, fallback) =>
+  Number.isFinite(value) && value > 0
+    ? Math.min(Math.max(1, Math.floor(value)), 600_000) : fallback
 
 // Execute the plan against a switcher (or its absence). Resolves
 // with the enriched decision only when the section is verified and
 // dispatch-eligible; throws a coded error carrying the fail-closed
 // decision otherwise. `announce(text)` is called exactly once for a
 // landed switch, after it lands; an announcer failure refuses
-// dispatch without re-clicking.
+// dispatch without re-clicking. Both awaits are bounded
+// (timeoutMs for the switch, announceTimeoutMs for the announcer,
+// abortable via signal): a wedged switcher/announcer fails closed
+// with its precise code instead of hanging the dispatch path.
 export async function applyArenaSectionSwitch({
   decision, explicitChoice = null, currentSection = null,
   turnState = "between-turns", switcher = null, announce = null,
-  turnSequence = null, explicitOwnerReauthorization = false
+  turnSequence = null, explicitOwnerReauthorization = false,
+  timeoutMs = 180_000, announceTimeoutMs = 30_000, signal = null
 } = {}) {
   const plan = planArenaSectionSwitch(
     { decision, explicitChoice, currentSection, turnState })
@@ -349,7 +403,7 @@ export async function applyArenaSectionSwitch({
       + "failing closed without guessed selectors", decision, refused())
   let result
   try {
-    result = await switcher.switchTo(plan.to, {
+    result = await boundedWiringCall(() => switcher.switchTo(plan.to, {
       expectedFrom: plan.from, turnSequence,
       // Explicit choice crosses only from the owner choice, never
       // from the routed decision label alone.
@@ -360,15 +414,26 @@ export async function applyArenaSectionSwitch({
       // switch from a restored snapshot; routing metadata never
       // carries it.
       explicitOwnerReauthorization:
-        explicitOwnerReauthorization === true })
+        explicitOwnerReauthorization === true }),
+    { timeoutMs: sanitizeWiringTimeout(timeoutMs, 180_000), signal })
   } catch (error) {
     const code = ARENA_SWITCH_WIRING_CODES.includes(error?.code)
       ? error.code : "BROWSER_ARENA_SWITCH_UNCERTAIN"
     // Switcher error text/snapshots are untrusted page-adjacent data:
     // only the allowlisted code crosses this boundary, never an echo.
+    // A coded driver stop (Terms human choice, catalogue
+    // incomplete/ambiguous/empty, model unavailable, layout
+    // changed, driver timeout/cancelled) keeps its exact code and
+    // gains its precise stopKind/next step from the shared table;
+    // only a truly unknown failure becomes switch-uncertain.
+    const stop = ARENA_DRIVER_STOPS[code] ?? null
     throw wiringError(code,
-      "section switcher refused verification; nothing was clicked or dispatched",
-      decision, refused())
+      stop
+        ? `section switcher stopped (${stop.stopKind}); ${stop.nextStep}`
+        : "section switcher refused verification; nothing was clicked or dispatched",
+      decision, refused(),
+      { stopKind: stop?.stopKind ?? null,
+        nextStep: stop?.nextStep ?? null })
   }
   const identity = result?.identity ?? null
   // Re-check the verified identity shape at this boundary: a
@@ -443,10 +508,14 @@ export async function applyArenaSectionSwitch({
       throw wiringError("BROWSER_ARENA_SWITCH_UNCERTAIN",
         "section switch landed but the announcer is not callable; dispatch refused, switch not re-clicked",
         decision, landed)
-    try { await announce(announcement); announced = true }
-    catch {
+    try {
+      await boundedWiringCall(() => announce(announcement),
+        { timeoutMs: sanitizeWiringTimeout(announceTimeoutMs, 30_000),
+          signal })
+      announced = true
+    } catch {
       throw wiringError("BROWSER_ARENA_SWITCH_UNCERTAIN",
-        "section switch landed but announcing it failed; dispatch refused, switch not re-clicked",
+        "section switch landed but announcing it failed or did not finish within its bound; dispatch refused, switch not re-clicked",
         decision, landed)
     }
   }

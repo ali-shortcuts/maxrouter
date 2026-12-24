@@ -166,7 +166,10 @@ function textOf(message) {
 function normalizeMessages(messages, { leadingToolCallId = null } = {}) {
   if (!Array.isArray(messages) || !messages.length)
     throw compactionError("INVALID_MESSAGES", "messages must be a non-empty array")
-  const pending = new Set(leadingToolCallId ? [leadingToolCallId] : [])
+  // Pending call id -> tool name (null for a leading result whose
+  // call is outside the presented tail): a result naming a
+  // different tool than its call breaks correlation.
+  const pending = new Map(leadingToolCallId ? [[leadingToolCallId, null]] : [])
   const seenCallIds = new Set(leadingToolCallId ? [leadingToolCallId] : [])
   let previousRole = leadingToolCallId ? "assistant" : ""
   const normalized = messages.map((message, index) => {
@@ -193,7 +196,7 @@ function normalizeMessages(messages, { leadingToolCallId = null } = {}) {
         || seenCallIds.has(call.id))
         throw invalidHistory(`tool call at index ${index} is duplicated or unsafe`)
       seenCallIds.add(call.id)
-      pending.add(call.id)
+      pending.set(call.id, call.function.name)
       toolCall = { id: call.id, name: call.function.name }
       rendered = `ASSISTANT TOOL REQUEST:\n${call.function.name}\n${JSON.stringify(args)}`
       contentBytes = utf8(call.function.arguments)
@@ -201,7 +204,9 @@ function normalizeMessages(messages, { leadingToolCallId = null } = {}) {
       if (previousRole !== "assistant" || typeof message.tool_call_id !== "string"
         || !pending.has(message.tool_call_id)
         || message.name !== undefined
-          && (typeof message.name !== "string" || !TOOL_NAME.test(message.name)))
+          && (typeof message.name !== "string" || !TOOL_NAME.test(message.name)
+            || (pending.get(message.tool_call_id) !== null
+              && message.name !== pending.get(message.tool_call_id))))
         throw invalidHistory(`tool result at index ${index} does not answer the pending call`)
       pending.delete(message.tool_call_id)
       // Mirror transcriptOf exactly, including ERROR framing for
@@ -762,6 +767,8 @@ export function validateCompactionRecord(record) {
       "integrity hash mismatch; the compaction record was not modified or trusted")
   if (record.after.messageKeys.length !== record.after.messageCount
     || historyHashOfKeys(record.after.messageKeys) !== record.after.historyHash
+    || record.summarized.count
+      > record.summarized.lastIndex - record.summarized.firstIndex + 1
     || record.summarized.count + record.kept.systemIndices.length
       + record.kept.recentCount !== record.before.messageCount
     || record.after.messageCount !== record.kept.systemIndices.length + 1 + record.kept.recentCount)
@@ -800,8 +807,26 @@ export function verifyCompaction({ originalMessages, compactedMessages, record, 
   const kept = new Set([...record.kept.systemIndices, ...keptRecentIndices])
   const summarizedIndices = originalKeys.map((_, i) => i).filter((i) => !kept.has(i))
   if (summarizedIndices.length !== record.summarized.count
+    || summarizedIndices[0] !== record.summarized.firstIndex
+    || summarizedIndices.at(-1) !== record.summarized.lastIndex
+    || keptRecentIndices.length !== record.kept.recentCount
     || historyHashOfKeys(summarizedIndices.map((i) => originalKeys[i])) !== record.summarized.keysHash)
     fail("the summarized range does not match the record keys hash")
+  // Pending-call binding, both directions: the record must name
+  // exactly the original's unanswered final call (id hash + tool
+  // name), and a record claiming a pending call the original does
+  // not end in (or omitting one it does) is a proof failure even
+  // with recomputed integrity.
+  const originalLast = originalMessages.at(-1)
+  const originalPending = originalLast?.role === "assistant"
+    && Array.isArray(originalLast.tool_calls)
+    && originalLast.tool_calls.length === 1
+    ? originalLast.tool_calls[0] : null
+  if ((originalPending === null) !== (record.pendingToolCall === null)
+    || (originalPending !== null
+      && (digest(originalPending.id) !== record.pendingToolCall.idHash
+        || originalPending.function?.name !== record.pendingToolCall.name)))
+    fail("the record pending tool call does not match the original history")
   const expectedCompacted = [
     ...record.kept.systemIndices.map((i) => originalMessages[i]),
     summaryMessageOf(summary, record.summarized.count, record.summarized.keysHash, record.before.historyHash),
@@ -812,6 +837,16 @@ export function verifyCompaction({ originalMessages, compactedMessages, record, 
   if (compactedKeys.length !== expectedKeys.length
     || compactedKeys.some((key, i) => key !== expectedKeys[i]))
     fail("the compacted history is not exactly system + summary + recent from the original")
+  // The record's after-state must describe this exact compacted
+  // history, not merely be internally self-consistent.
+  if (record.after.messageCount !== compactedKeys.length
+    || record.after.messageKeys.some((key, i) => key !== compactedKeys[i])
+    || record.after.historyHash !== historyHashOfKeys(compactedKeys)
+    || record.before.transcriptBytes
+      !== accountBudget(originalMessages, { exactAccounting: true }).transcriptBytes
+    || record.after.transcriptBytes
+      !== accountBudget(compactedMessages, { exactAccounting: true }).transcriptBytes)
+    fail("the record after-state does not match the compacted history")
   return true
 }
 
@@ -830,7 +865,8 @@ export function verifyContinuation({ record, presentedMessages } = {}) {
     const first = appended[0]
     if (!isPlainObject(first) || first.role !== "tool"
       || typeof first.tool_call_id !== "string"
-      || digest(first.tool_call_id) !== record.pendingToolCall.idHash)
+      || digest(first.tool_call_id) !== record.pendingToolCall.idHash
+      || first.name !== record.pendingToolCall.name)
       throw compactionError("BROWSER_COMPACTION_PENDING_TOOL_CALL_UNPROVABLE",
         "the first turn after compaction must be the exact result of the pending tool call; remedy: deliver that tool result, or abandon the pending call explicitly and start a new conversation")
     pendingSatisfied = true

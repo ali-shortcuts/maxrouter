@@ -1,7 +1,9 @@
 // Bound local configuration reads before buffering/decoding. Not a transport.
 import { openSync, closeSync, fstatSync, lstatSync, readSync, constants } from "node:fs"
 import { rename as fsRename } from "node:fs/promises"
-import { dirname, isAbsolute } from "node:path"
+import { dirname, posix, win32 } from "node:path"
+import { homedir } from "node:os"
+import { spawnSync } from "node:child_process"
 
 // Environment-named local directories (config/profile roots, and the
 // home they are derived from) must be absolute: a relative value
@@ -10,13 +12,57 @@ import { dirname, isAbsolute } from "node:path"
 // (executablePath/selectors) or the profile root merely by being the
 // cwd. Same rationale as the absolute-executablePath rule. The
 // variable names are named; the value is never echoed.
-export function absoluteEnvPath(value, names) {
-  if (typeof value !== "string" || !value || !isAbsolute(value)
+// The platform parameter, not the host OS, decides what "absolute"
+// means and which separators apply: a win32 home ("C:\\Users\\Ali")
+// simulated on POSIX is absolute, and a POSIX home simulated on
+// Windows must not be re-rooted with backslashes. Callers that touch
+// the real filesystem pass their platform through; the default is
+// the host platform, preserving existing host-only behaviour.
+// On Windows, isAbsolute() alone is not enough: a rooted but
+// driveless value ("\mr\browser", "/tmp", "/") and a drive-relative
+// value ("C:mr\browser") both resolve against the host process's
+// current drive/directory, so the same env value names different
+// folders depending on where the host was launched. Only a fully
+// qualified drive path (C:\... or C:/...) or a UNC path
+// (\\server\share\...) is cwd-independent. Extended-length forms
+// (\\?\C:\..., \\?\UNC\server\share\...) are fully qualified too.
+export function isFullyQualifiedWindowsPath(value) {
+  return typeof value === "string" && (
+    /^[A-Za-z]:[\\/]/.test(value)
+    || /^\\\\\?\\[A-Za-z]:[\\/]/.test(value)
+    || /^\\\\\?\\UNC\\[^\\/]+\\[^\\/]+/i.test(value)
+    || /^\\\\[^\\/]+\\[^\\/]+/.test(value)
+    || /^\/\/[^/]+\/[^/]+/.test(value))
+}
+// Note: absoluteEnvPath itself keeps the platform-parameter
+// simulation contract (a win32-simulated fixture home may be
+// POSIX-shaped on a POSIX host). Callers that delete recursively
+// (uninstall pins, and the uninstall home on a real Windows host)
+// additionally require isFullyQualifiedWindowsPath above.
+export function absoluteEnvPath(value, names, platform = process.platform) {
+  const pathApi = platform === "win32" ? win32 : posix
+  if (typeof value !== "string" || !value || !pathApi.isAbsolute(value)
     || /[\u0000-\u001f\u007f]/.test(value))
     throw new Error(`INVALID_BROWSER_ENV_PATH: ${names} must be an absolute path; relative paths are refused and the value is not shown`)
   return value
 }
 
+// One canonical home for every MaxRouter root (setup, CLI, host,
+// native host, profiles, bug-monitor, config and uninstall):
+// Windows uses USERPROFILE (a stray HOME from Git Bash/MSYS must not
+// split profiles, token, bug output or the uninstall plan away from
+// the folders the rest of MaxRouter uses), POSIX uses HOME; the
+// other variable is only the fallback when the platform variable is
+// absent, and homedir() is the last resort. This lives in this leaf
+// module so profiles/uninstall can use it without an import cycle
+// through existing-browser/bug-monitor; existing-browser re-exports
+// it under the same name it always had.
+export function maxrouterHome(env = process.env, platform = process.platform) {
+  const value = platform === "win32"
+    ? env?.USERPROFILE || env?.HOME
+    : env?.HOME || env?.USERPROFILE
+  return value || homedir()
+}
 
 /**
  * Atomic replace rename with bounded Windows retry. On Windows,
@@ -68,7 +114,8 @@ function normalized(stat) {
     isSymbolicLink: flag(stat, "isSymbolicLink"),
     uid: typeof stat.uid === "number" ? stat.uid : null,
     mode: typeof stat.mode === "number" ? stat.mode : null,
-    dev: stat.dev ?? null, ino: stat.ino ?? null
+    dev: stat.dev ?? null, ino: stat.ino ?? null,
+    nlink: typeof stat.nlink === "number" ? stat.nlink : null
   }
 }
 export function localFileTrustIssues({
@@ -91,6 +138,538 @@ export function localFileTrustIssues({
   if (dirStat?.mode != null && (dirStat.mode & 0o002) !== 0) issues.push("dir-world-writable")
   return issues
 }
+/**
+ * A hardlinked file is a symlink by another name: writing through
+ * one name writes the file behind every other name. The link count
+ * is meaningful on Windows too -- NTFS maintains it and Node/libuv
+ * surfaces it as stat.nlink (NumberOfLinks) -- so this check must
+ * NOT be gated off on win32. (It was, in the bug monitor, which let
+ * a hardlinked events file be appended through on Windows while the
+ * existing-browser setup targets already refused hardlinks on every
+ * platform.) A runtime that reports nlink <= 1 for a multi-linked
+ * file cannot support this check; the bug-monitor regression test
+ * asserts the reported count so that failure is named, not silent.
+ */
+export function isHardlinked(stat) {
+  return Boolean(stat) && typeof stat.nlink === "number" && stat.nlink > 1
+}
+
+// Windows ACL trust for executablePath. POSIX mode bits say nothing
+// about Windows ACLs (chmod 0777 does not grant anyone write access
+// there, and a default mode does not prove nobody else can write),
+// so the POSIX owner/world-writable checks above return no issues
+// on win32 by design. For a binary that will be run as the user
+// that silence is not acceptable: the target and both parents (the
+// link's and the resolved target's) are inspected through their
+// real ACLs. Node exposes no ACL API, so one bounded PowerShell
+// probe using .NET GetAccessControl directly (paths via the
+// environment, never interpolated into the script) returns owner + access rules as
+// SIDs; classification below is pure and fixture-testable on POSIX.
+// Allow rules granting write-like rights to anyone other than the
+// current user, SYSTEM, Administrators or TrustedInstaller are
+// "acl-writable-by-others" (Everyone, Authenticated Users,
+// BUILTIN\Users, another local user, a custom group -- all count);
+// a foreign owner is "acl-owner". Deny rules grant nothing and are
+// ignored (an Allow+Deny pair is flagged, fail-closed).
+// Inherit-only ACEs do not apply to the object itself and are
+// ignored; they govern children the object does not yet have. If
+// the probe cannot run or its output cannot be verified, every
+// path is "acl-unverified": callers warn precisely instead of
+// claiming trust, and never silently treat it as verified.
+const WINDOWS_TRUSTED_SIDS = new Set([
+  "S-1-5-18", // SYSTEM
+  "S-1-5-32-544", // BUILTIN\Administrators
+  "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" // TrustedInstaller
+])
+const WINDOWS_WRITE_RIGHTS = new Set([
+  "FullControl", "Modify", "Write", "WriteData", "AppendData",
+  "WriteExtendedAttributes", "WriteAttributes", "Delete",
+  "DeleteSubdirectoriesAndFiles", "ChangePermissions", "TakeOwnership"
+])
+const SID_SHAPE = /^S-\d+(-\d+)+$/
+// Node's realpathSync on Windows returns extended-length paths
+// (\\?\C:\... or \\?\UNC\server\share\...). The ACL probe
+// and icacls reject that prefix, so every resolved target/parent
+// probed with it came back as a per-path error and classified
+// acl-unverified even on a clean ACL (PR #108 windows unit: a
+// trusted temp executable warned, while the un-prefixed link
+// parent in the same probe proved writable-by-others fine).
+// Strip the prefix before probing; the plain form names the same
+// object for ACL purposes.
+export function normalizeWindowsAclPath(path) {
+  if (typeof path !== "string") return path
+  if (/^\\\\\?\\UNC\\/i.test(path)) return `\\\\${path.slice(8)}`
+  if (/^\\\\\?\\[A-Za-z]:[\\/]/.test(path)) return path.slice(4)
+  return path
+}
+// ACL-probe JSON shapes vary by PowerShell version and by how the
+// entry was produced (the probe below, a fixture, an icacls
+// fallback): Access may be a single object instead of an array,
+// AccessControlType may serialize as 0/1 instead of Allow/Deny,
+// IdentityReference may be an object carrying Value, rights may be
+// a bare number, and PropagationFlags may be numeric (InheritOnly
+// is bit 2). Normalize every shape to one form before classifying
+// so a serialization difference can never silently downgrade a
+// verified ACL to acl-unverified -- or upgrade an unverified one.
+export function normalizeWindowsAclRule(rule) {
+  if (!rule || typeof rule !== "object") return null
+  const rawSid = rule.sid ?? rule.IdentityReference?.Value
+    ?? rule.IdentityReference ?? rule.identity ?? null
+  const rawType = rule.type ?? rule.AccessControlType ?? null
+  const type = rawType === 0 || rawType === "0" ? "Allow"
+    : rawType === 1 || rawType === "1" ? "Deny"
+    : typeof rawType === "string" ? rawType : null
+  const rawRights = rule.rights ?? rule.FileSystemRights ?? ""
+  const rawPropagation = rule.propagation ?? rule.PropagationFlags ?? ""
+  const propagation = typeof rawPropagation === "number"
+    ? ((rawPropagation & 2) !== 0 ? "InheritOnly" : "None")
+    : String(rawPropagation || "")
+  return {
+    sid: typeof rawSid === "string" ? rawSid : null,
+    type, rights: String(rawRights ?? ""), propagation
+  }
+}
+export function classifyWindowsAcl({ ownerSid = null, currentUserSid = null,
+  rules = [] } = {}) {
+  // ConvertTo-Json can serialize an empty rules array as null
+  // (PowerShell version/shape dependent); with a valid owner and
+  // current-user SID that is an ACL granting nobody write access,
+  // i.e. clean, not unverified. A scalar rule object is the
+  // one-rule shape. Any other non-array shape stays unverified.
+  const ruleList = Array.isArray(rules) ? rules
+    : rules === null ? []
+    : rules && typeof rules === "object" ? [rules] : null
+  if (!SID_SHAPE.test(currentUserSid || "") || ruleList === null)
+    return ["acl-unverified"]
+  const trusted = (sid) => sid === currentUserSid
+    || WINDOWS_TRUSTED_SIDS.has(sid)
+  const issues = new Set()
+  // An owner that cannot be read as a SID is unverified, but it
+  // must not mask a proven writable-by-others grant (the icacls
+  // fallback knows grants, not the owner): report both.
+  if (!SID_SHAPE.test(ownerSid || "")) issues.add("acl-unverified")
+  else if (!trusted(ownerSid)) issues.add("acl-owner")
+  for (const rawRule of ruleList) {
+    const rule = normalizeWindowsAclRule(rawRule)
+    if (!rule || rule.type !== "Allow") continue
+    if (rule.propagation.includes("InheritOnly")) continue
+    const rights = rule.rights.split(",")
+      .map((right) => right.trim())
+    // FileSystemRights.ToString() yields a bare number when the ACE
+    // mask is not an exact named combination; decode the write bits
+    // instead of treating a numeric mask as read-only.
+    const numeric = /^\d+$/.test(rights[0] || "")
+      ? Number(rights[0]) : null
+    const writeMask = 2 | 4 | 16 | 64 | 256 | 65536 | 262144 | 524288
+    if (numeric === null
+      ? !rights.some((right) => WINDOWS_WRITE_RIGHTS.has(right))
+      : (numeric & writeMask) === 0) continue
+    if (!SID_SHAPE.test(rule.sid || "")) { issues.add("acl-unverified"); continue }
+    if (!trusted(rule.sid)) issues.add("acl-writable-by-others")
+  }
+  return [...issues]
+}
+// The probe script asks .NET for SIDs directly
+// (GetOwner/GetAccessRules with SecurityIdentifier) instead of
+// reading account names and Translate()-ing them back: name
+// translation is the fragile step on a CI runner (unresolvable or
+// domain-less identities throw, leaving a name where classification
+// requires a SID, so a clean ACL reported acl-unverified and an
+// Everyone-write grant was masked the same way). SID-native output
+// also makes the JSON locale-independent. The script travels as
+// -EncodedCommand (base64 UTF-16LE), so no spawn argument quoting
+// on Windows can mangle its $, pipes or quotes, and paths still
+// arrive via the environment, never interpolated. Output encoding
+// is pinned to UTF-8 and the JSON is single-line (-Compress).
+export const WINDOWS_ACL_SCRIPT = [
+  // Setting OutputEncoding can throw when stdout is redirected
+  // with no console handle; that must never kill the probe.
+  "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}",
+  "$ErrorActionPreference = 'Stop'",
+  // Assignment-first parse, never @(... | ConvertFrom-Json):
+  // Windows PowerShell 5.1 returns a top-level JSON array as one
+  // Object[], so @() around the pipeline nests it -- foreach then
+  // iterates once with the whole array, entry.path is an array,
+  // no entry matches a wanted path, and every ACL classified
+  // acl-unverified (the PR #108 windows-unit root cause, present
+  // since the probe was written). Assigning first, then @() on
+  // the variable, flattens identically on 5.1 and PowerShell 7.
+  "$parsed = $env:MAXROUTER_ACL_PATHS | ConvertFrom-Json",
+  "$paths = @($parsed)",
+  "$sidType = [System.Security.Principal.SecurityIdentifier]",
+  "$me = [string][System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+  // Last-resort name -> SID translation, used only when the
+  // SID-native .NET calls below throw on a given host (the CI
+  // evidence after the ConvertFrom-Json fix was still zero
+  // matched entries, i.e. every per-path entry errored). A name
+  // that cannot be translated is emitted as-is; classification
+  // then reports acl-unverified for it, never trust.
+  "function ConvertTo-SidString($value) {",
+  "  $text = [string]$value",
+  "  if ($text -match '^S-\\d+(-\\d+)+$') { return $text }",
+  "  try { return [string](New-Object System.Security.Principal.NTAccount($text)).Translate($sidType).Value } catch { return $text }",
+  "}",
+  "$ntType = [System.Security.Principal.NTAccount]",
+  "$out = @()",
+  "foreach ($p in $paths) {",
+  // Stage label kept as 'get-acl' so probe summaries stay
+  // comparable across probe implementations.
+  "  $stage = 'get-acl'",
+  "  try {",
+  // .NET directly, never the Get-Acl cmdlet: CI evidence on
+  // windows-latest was psErrorStages {get-acl:2} with
+  // CommandNotFoundException -- the spawned powershell.exe had
+  // no Microsoft.PowerShell.Security cmdlet available, so every
+  // entry errored before owner/rules. File/Directory
+  // GetAccessControl needs no module and returns the same
+  // FileSecurity/DirectorySecurity object. A missing path falls
+  // to the File call and throws into the per-entry error shape.
+  "    $target = [string]$p",
+  "    if ([System.IO.Directory]::Exists($target)) { $acl = [System.IO.Directory]::GetAccessControl($target) } else { $acl = [System.IO.File]::GetAccessControl($target) }",
+  "    $stage = 'owner'",
+  "    try { $owner = [string]$acl.GetOwner($sidType).Value }",
+  "    catch { $owner = ConvertTo-SidString $acl.GetOwner($ntType).Value }",
+  "    $stage = 'rules'",
+  "    $rules = @()",
+  "    try {",
+  "      foreach ($r in $acl.GetAccessRules($true, $true, $sidType)) {",
+  "        $rules += [pscustomobject]@{ sid = [string]$r.IdentityReference.Value; type = [string]$r.AccessControlType; rights = [string]$r.FileSystemRights; propagation = [string]$r.PropagationFlags }",
+  "      }",
+  "    } catch {",
+  "      $rules = @()",
+  "      foreach ($r in $acl.GetAccessRules($true, $true, $ntType)) {",
+  "        $rules += [pscustomobject]@{ sid = ConvertTo-SidString $r.IdentityReference.Value; type = [string]$r.AccessControlType; rights = [string]$r.FileSystemRights; propagation = [string]$r.PropagationFlags }",
+  "      }",
+  "    }",
+  "    $out += [pscustomobject]@{ path = [string]$p; me = $me; owner = [string]$owner; rules = @($rules) }",
+  // Per-entry error stage + exception type name only (never the
+  // message, which can echo the path): the summary can then name
+  // exactly which stage fails on a runner instead of guessing.
+  "  } catch { $out += [pscustomobject]@{ path = [string]$p; error = $true; errorStage = $stage; errorKind = [string]$_.Exception.GetType().Name } }",
+  "}",
+  "ConvertTo-Json -InputObject @($out) -Depth 6 -Compress"
+].join("\n")
+export function windowsAclEncodedCommand(script = WINDOWS_ACL_SCRIPT) {
+  return Buffer.from(script, "utf16le").toString("base64")
+}
+// Absolute SystemRoot paths first: a bare "powershell.exe" depends
+// on PATH/PATHEXT resolution in the host runtime's spawn, which is
+// exactly what differs between Node, Bun and a stripped CI env.
+// The PATH name stays as a fallback for nonstandard installs.
+export function windowsAclProbeCandidates(env = process.env) {
+  const root = env.SystemRoot || env.windir || null
+  const candidates = []
+  if (root && /^[A-Za-z]:[\\/]/.test(root)) {
+    const base = root.replace(/[\\/]+$/, "")
+    candidates.push(
+      `${base}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`,
+      `${base}\\System32\\icacls.exe`)
+  }
+  candidates.push("powershell.exe", "icacls.exe")
+  return [...new Set(candidates)]
+}
+// PowerShell may precede the JSON with a BOM or host noise on some
+// runners; the payload is the first JSON value in stdout. Anything
+// else is a failed probe, never a guessed classification.
+export function parseWindowsAclProbeOutput(stdout) {
+  const text = String(stdout || "").replace(/^\uFEFF/, "")
+  const start = Math.min(...["[", "{"].map((mark) => {
+    const at = text.indexOf(mark)
+    return at === -1 ? Infinity : at
+  }))
+  if (!Number.isFinite(start)) throw new Error("windows acl probe failed")
+  const parsed = JSON.parse(text.slice(start).trim())
+  return Array.isArray(parsed) ? parsed : [parsed]
+}
+// icacls fallback, used only when every PowerShell candidate
+// fails or matches nothing. icacls prints grants, not the owner,
+// so its entries can prove writable-by-others but can never prove
+// a clean ACL: owner stays null and classification keeps
+// acl-unverified alongside any proven grant. icacls prints
+// resolvable identities by NAME (a grant made as *S-1-1-0 displays
+// as Everyone), so the well-known names below map to their SIDs --
+// without that map the fallback could never prove the broad grant
+// it exists to prove. Unknown names stay names and classify
+// unverified, never trusted. Real icacls output puts simple
+// rights OUTSIDE the parentheses (Everyone:(OI)(CI)W,
+// BUILTIN\Users:(OI)(CI)RX) and special rights inside
+// ((OI)(CI)(W,DC)); both shapes parse. Rights letters: F full,
+// M modify, W write, D delete; (IO) inherit-only, (DENY) is a
+// deny ACE. Read/execute letters (R, X, RX, RD...) grant no write
+// and are dropped here so they cannot mask anything.
+const ICACLS_WRITE = /^(F|M|W|D|WD|AD|WEA|WA|DC|DE)$/
+const ICACLS_WELL_KNOWN = new Map([
+  ["everyone", "S-1-1-0"],
+  ["nt authority\\authenticated users", "S-1-5-11"],
+  ["authenticated users", "S-1-5-11"],
+  ["builtin\\users", "S-1-5-32-545"],
+  ["nt authority\\system", "S-1-5-18"],
+  ["builtin\\administrators", "S-1-5-32-544"]
+])
+export function parseIcaclsAcl(stdout, path) {
+  const rules = []
+  for (const rawLine of String(stdout || "").split(/\r?\n/)) {
+    // The first line prefixes the exact probed path; strip it
+    // verbatim so paths with spaces cannot leave residue in the
+    // identity. Later lines are indented identity lines.
+    const line = path && rawLine.startsWith(path)
+      ? rawLine.slice(path.length).trim() : rawLine.trim()
+    const match = line.match(/^(.*?):((?:\([^)]*\))*)([A-Za-z,]*)\s*$/)
+    if (!match || (!match[2] && !match[3])) continue
+    // Fallback when icacls echoes the path in another form: drop
+    // leading path tokens (they carry the drive colon); identities
+    // with spaces ("NT AUTHORITY\SYSTEM") survive.
+    const identity = match[1].trim().split(/\s+/)
+      .filter((token) => !token.includes(":"))
+      .join(" ").replace(/^\*/, "")
+    if (!identity) continue
+    const groups = [...match[2].matchAll(/\(([^)]*)\)/g)]
+      .map((group) => group[1])
+    const rights = groups.filter((group) =>
+      !/^(OI|CI|IO|NP|I|DENY)$/i.test(group))
+    if (match[3]) rights.push(match[3])
+    const write = rights.some((right) =>
+      right.split(",").some((letter) => ICACLS_WRITE.test(letter.trim())))
+    if (!write) continue
+    rules.push({
+      sid: ICACLS_WELL_KNOWN.get(identity.toLowerCase()) || identity,
+      type: groups.some((group) => /^DENY$/i.test(group))
+        ? "Deny" : "Allow",
+      rights: "Write",
+      propagation: groups.some((group) => /^IO$/i.test(group))
+        ? "InheritOnly" : "None"
+    })
+  }
+  return { path, me: null, owner: null, rules, partial: true }
+}
+// Failure kinds are classified for doctor/tests without ever
+// echoing a path, stderr text or the script: spawn-enoent,
+// spawn-error, timeout, exit-nonzero, empty-stdout, parse-error,
+// no-matched-entries, icacls-failed. The last kind is retained
+// in-process only.
+let lastWindowsAclProbeFailure = null
+export function windowsAclProbeFailure() {
+  return lastWindowsAclProbeFailure
+}
+// Entry-shape summary of the last probe, for tests/diagnostics
+// only: counts and SID-shape booleans, never paths, SIDs or stderr.
+// It separates the failure branches one CI log line at a time --
+// probe threw vs entries returned but errored/unmatched vs entries
+// matched but me/owner/rules shapes classify unverified -- instead
+// of guessing which stage produced acl-unverified.
+let lastWindowsAclProbeSummary = null
+export function windowsAclProbeSummary() {
+  return lastWindowsAclProbeSummary
+}
+// PowerShell-stage summary retained across the icacls fallback:
+// without it the fallback entries overwrote the summary and CI
+// could not distinguish per-path PowerShell error entries (with
+// stage/kind) from entries whose path simply did not match.
+let lastPowerShellProbeSummary = null
+function summarizePowerShellEntries(entries, wanted) {
+  const counts = (values) => {
+    const out = {}
+    for (const value of values) {
+      const key = /^[A-Za-z0-9_.-]{1,64}$/.test(value || "")
+        ? value : "unknown"
+      out[key] = (out[key] || 0) + 1
+    }
+    return out
+  }
+  const errored = entries.filter((entry) => entry?.error)
+  return {
+    psEntries: entries.length,
+    psErrorEntries: errored.length,
+    psMatched: entries.filter((entry) =>
+      entry && !entry.error && wanted.has(entry.path)).length,
+    psUnmatchedEntries: entries.filter((entry) =>
+      entry && !entry.error && !wanted.has(entry.path)).length,
+    psErrorStages: counts(errored.map((entry) => entry.errorStage)),
+    psErrorKinds: counts(errored.map((entry) => entry.errorKind))
+  }
+}
+function probeFailureKind(result) {
+  if (result?.error?.code === "ENOENT") return "spawn-enoent"
+  if (result?.error?.code === "ETIMEDOUT"
+    || result?.signal === "SIGTERM") return "timeout"
+  if (result?.error) return "spawn-error"
+  if (result?.status !== 0) return "exit-nonzero"
+  if (!result?.stdout?.trim()) return "empty-stdout"
+  return "parse-error"
+}
+export function runWindowsAclProbe(paths, {
+  env = process.env, spawnImpl = spawnSync
+} = {}) {
+  // 30s, not 10s: a cold powershell.exe plus the ACL probe under parallel
+  // test/CI load regularly exceeds 10s, and a killed probe reports
+  // every path acl-unverified -- honest, but it made a trusted
+  // executable warn and a writable-by-Everyone parent look merely
+  // unverified on windows-latest. The result is cached (below), so
+  // the bound is paid at most once per TTL, not per site. stdin is
+  // closed (input: "") so the child can never wait on the host's
+  // pipe, and stderr is captured only to classify the failure
+  // kind, never surfaced.
+  lastPowerShellProbeSummary = null
+  const candidates = windowsAclProbeCandidates(env)
+  const powershell = candidates.filter((candidate) =>
+    /powershell\.exe$/i.test(candidate))
+  let failure = "spawn-enoent"
+  for (const exe of powershell) {
+    const result = spawnImpl(exe,
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        "-EncodedCommand", windowsAclEncodedCommand()], {
+        env: { ...env, MAXROUTER_ACL_PATHS: JSON.stringify(paths) },
+        encoding: "utf8", timeout: 30_000, windowsHide: true,
+        input: "", maxBuffer: 1024 * 1024
+      })
+    if (!result.error && result.status === 0 && result.stdout?.trim()) {
+      try {
+        const entries = parseWindowsAclProbeOutput(result.stdout)
+        // Zero entries matching a wanted path is a probe failure,
+        // not a verdict: it is exactly the shape the nested-array
+        // ConvertFrom-Json bug produced (entry.path an array), and
+        // accepting it silently disabled the icacls fallback while
+        // every path reported acl-unverified. Fall through to
+        // icacls with the failure kind named.
+        const wanted = new Set(paths)
+        lastPowerShellProbeSummary =
+          summarizePowerShellEntries(entries, wanted)
+        const matched = lastPowerShellProbeSummary.psMatched
+        if (matched > 0) {
+          lastWindowsAclProbeFailure = null
+          return entries
+        }
+        failure = "no-matched-entries"
+        break
+      } catch { failure = "parse-error"; continue }
+    }
+    failure = probeFailureKind(result)
+    // A missing binary is the only failure another candidate can
+    // fix; a timeout or nonzero exit would just repeat slower.
+    if (failure !== "spawn-enoent") break
+  }
+  // PowerShell unavailable: icacls can still prove a broad
+  // writable-by-others grant. It cannot prove trust (no owner,
+  // no current-user SID), so entries stay partial/unverified.
+  const icacls = candidates.filter((candidate) =>
+    /icacls\.exe$/i.test(candidate))
+  for (const exe of icacls) {
+    const entries = []
+    let ok = true
+    for (const path of paths) {
+      const result = spawnImpl(exe, [path], {
+        env, encoding: "utf8", timeout: 10_000,
+        windowsHide: true, input: "", maxBuffer: 256 * 1024
+      })
+      if (result.error || result.status !== 0
+        || !result.stdout?.trim()) { ok = false; break }
+      entries.push(parseIcaclsAcl(result.stdout, path))
+    }
+    if (ok) {
+      lastWindowsAclProbeFailure = failure
+      return entries
+    }
+  }
+  lastWindowsAclProbeFailure = failure
+  throw new Error("windows acl probe failed")
+}
+// Doctor checks every site in one process and optionsForSite runs
+// per connect; cache the default probe briefly so one executable
+// does not spawn PowerShell per site. An ACL changed inside the TTL
+// is picked up on the next probe after it expires.
+const windowsAclCache = new Map()
+const WINDOWS_ACL_CACHE_MS = 30_000
+export function windowsAclIssues(paths, {
+  platform = process.platform, runImpl = null, now = Date.now()
+} = {}) {
+  const wanted = [...new Set(paths.filter((path) =>
+    typeof path === "string" && path).map(normalizeWindowsAclPath))]
+  const issues = new Map(wanted.map((path) => [path, ["acl-unverified"]]))
+  if (platform !== "win32")
+    return new Map(wanted.map((path) => [path, []]))
+  if (!wanted.length) return issues
+  const cacheKey = JSON.stringify(wanted)
+  if (!runImpl) {
+    const cached = windowsAclCache.get(cacheKey)
+    if (cached && now - cached.at < WINDOWS_ACL_CACHE_MS)
+      return new Map(cached.issues)
+  }
+  // Summary state is per probe call: clear the PowerShell-stage
+  // summary before running so an injected runImpl (or a probe that
+  // never reaches PowerShell) cannot inherit stale ps* fields from
+  // an earlier real probe in the same process. runWindowsAclProbe
+  // repopulates it when its PowerShell stage actually runs.
+  lastPowerShellProbeSummary = null
+  let entries
+  try { entries = (runImpl || runWindowsAclProbe)(wanted) }
+  catch {
+    lastWindowsAclProbeSummary = { wanted: wanted.length, threw: true,
+      ...(lastPowerShellProbeSummary || {}) }
+    // Cache the unverified verdict for the same TTL: without this,
+    // doctor re-spawns the slow probe per site and each spawn makes
+    // the next timeout more likely. It still warns, never trusts.
+    if (!runImpl) windowsAclCache.set(cacheKey,
+      { at: now, issues: new Map(issues) })
+    return issues
+  }
+  if (!Array.isArray(entries)) {
+    lastWindowsAclProbeSummary = { wanted: wanted.length,
+      entriesNotArray: true }
+    return issues
+  }
+  lastWindowsAclProbeSummary = {
+    wanted: wanted.length,
+    entries: entries.length,
+    errorEntries: entries.filter((entry) => entry?.error).length,
+    matched: entries.filter((entry) =>
+      entry && !entry.error && issues.has(entry.path)).length,
+    partial: entries.filter((entry) => entry?.partial).length,
+    meSidShape: entries.some((entry) =>
+      SID_SHAPE.test(entry?.me || "")),
+    ownerSidShape: entries.some((entry) =>
+      SID_SHAPE.test(entry?.owner || "")),
+    rules: entries.reduce((count, entry) => count
+      + (Array.isArray(entry?.rules) ? entry.rules.length : 0), 0),
+    ruleSidShapes: entries.reduce((count, entry) => count
+      + (Array.isArray(entry?.rules)
+        ? entry.rules.filter((rule) =>
+          SID_SHAPE.test(normalizeWindowsAclRule(rule)?.sid || "")).length
+        : 0), 0),
+    ...(lastPowerShellProbeSummary || {})
+  }
+  if (lastWindowsAclProbeSummary.matched === 0)
+    lastWindowsAclProbeFailure = "no-matched-entries"
+  else if (lastWindowsAclProbeSummary.partial === 0)
+    lastWindowsAclProbeFailure = null
+  for (const entry of entries) {
+    if (!entry || entry.error || !issues.has(entry.path)) continue
+    const classified = classifyWindowsAcl({
+      ownerSid: entry.owner, currentUserSid: entry.me,
+      rules: entry.rules ?? null
+    })
+    if (entry.partial) {
+      // icacls fallback: no owner/current-user SID, so trust can
+      // never be claimed -- but a broad-principal write grant is
+      // proven regardless of who the current user is.
+      const broad = new Set(["S-1-1-0", "S-1-5-11", "S-1-5-32-545"])
+      const rules = Array.isArray(entry.rules) ? entry.rules : []
+      const proven = rules.some((raw) => {
+        const rule = normalizeWindowsAclRule(raw)
+        return rule?.type === "Allow" && broad.has(rule.sid)
+          && !rule.propagation.includes("InheritOnly")
+      })
+      if (proven && !classified.includes("acl-writable-by-others"))
+        classified.push("acl-writable-by-others")
+      if (!classified.includes("acl-unverified"))
+        classified.push("acl-unverified")
+    }
+    issues.set(entry.path, classified)
+  }
+  if (!runImpl) windowsAclCache.set(cacheKey,
+    { at: now, issues: new Map(issues) })
+  return issues
+}
+
 /** Group-writable warns; every other trust issue refuses the read. */
 export function trustIssueRefuses(issue) {
   return !issue.endsWith("-group-writable")

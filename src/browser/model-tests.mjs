@@ -144,6 +144,11 @@ function codedError(code, detail = "") {
 const plainObject = (value) =>
   value !== null && typeof value === "object" && !Array.isArray(value)
 const clone = (value) => JSON.parse(JSON.stringify(value))
+// A non-finite clock must never revive expired evidence (every
+// comparison against NaN is false, so expiry would silently pass):
+// fall back to the wall clock, exactly like validateClaim's
+// future-dating reference.
+const clockOf = (now) => Number.isFinite(now) ? now : Date.now()
 
 export function evidenceHash(text) {
   return createHash("sha256").update(String(text), "utf8").digest("hex")
@@ -320,7 +325,8 @@ function validateClaim(claim, now = Date.now()) {
   }
 }
 
-export function createClaim(keyInput, { now = Date.now() } = {}) {
+export function createClaim(keyInput, { now: nowInput = Date.now() } = {}) {
+  const now = clockOf(nowInput)
   const key = normalizeClaimKey(keyInput)
   return {
     version: MODEL_TEST_EVIDENCE_VERSION,
@@ -330,7 +336,8 @@ export function createClaim(keyInput, { now = Date.now() } = {}) {
 }
 
 /** Highest contiguous unexpired tier, or -1 when nothing is claimed. */
-export function effectiveLevel(claimInput, now = Date.now()) {
+export function effectiveLevel(claimInput, nowInput = Date.now()) {
+  const now = clockOf(nowInput)
   const claim = validateClaim(claimInput, now)
   let level = -1
   for (let tier = 0; tier <= 5; tier++) {
@@ -341,7 +348,8 @@ export function effectiveLevel(claimInput, now = Date.now()) {
   return level
 }
 
-export function canRunTier(claimInput, level, now = Date.now()) {
+export function canRunTier(claimInput, level, nowInput = Date.now()) {
+  const now = clockOf(nowInput)
   const claim = validateClaim(claimInput, now)
   const current = effectiveLevel(claim, now)
   if (!Number.isInteger(level) || level < 0 || level > 5)
@@ -367,7 +375,9 @@ function resolveTtl(level, ttlMs) {
  * and everything above it. Blocked changes no tier. Every transition
  * appends a bounded history entry with the reason code.
  */
-export function applyTierResult(claimInput, result, { now = Date.now(), ttlMs } = {}) {
+export function applyTierResult(claimInput, result,
+  { now: nowInput = Date.now(), ttlMs } = {}) {
+  const now = clockOf(nowInput)
   const claim = validateClaim(claimInput, now)
   if (!plainObject(result) || !["pass", "fail", "blocked"].includes(result.status))
     throw codedError("MODEL_TEST_CLAIM_INVALID", "result status is invalid")
@@ -400,7 +410,9 @@ export function applyTierResult(claimInput, result, { now = Date.now(), ttlMs } 
  * same listing) voids the whole claim: prior evidence was about a
  * different or absent model.
  */
-export function applyCatalogueDrift(claimInput, drift, { now = Date.now() } = {}) {
+export function applyCatalogueDrift(claimInput, drift,
+  { now: nowInput = Date.now() } = {}) {
+  const now = clockOf(nowInput)
   const claim = validateClaim(claimInput, now)
   if (plainObject(drift) && drift.present === true && drift.identityChanged !== true)
     return claim
@@ -410,7 +422,8 @@ export function applyCatalogueDrift(claimInput, drift, { now = Date.now() } = {}
   }, { now })
 }
 
-export function claimSummary(claimInput, { now = Date.now() } = {}) {
+export function claimSummary(claimInput, { now: nowInput = Date.now() } = {}) {
+  const now = clockOf(nowInput)
   const claim = validateClaim(claimInput, now)
   const level = effectiveLevel(claim, now)
   const recorded = Object.keys(claim.tiers).map(Number)
@@ -431,7 +444,9 @@ export function claimSummary(claimInput, { now = Date.now() } = {}) {
  * or merely listed model claims no tool or coding capability; the
  * bridge attempting tools is not a model guarantee.
  */
-export function modelTestCapabilityFlags(claimInput, { now = Date.now() } = {}) {
+export function modelTestCapabilityFlags(claimInput,
+  { now: nowInput = Date.now() } = {}) {
+  const now = clockOf(nowInput)
   const summary = claimSummary(claimInput, { now })
   const { level } = summary
   return {
@@ -450,9 +465,13 @@ export function modelTestCapabilityFlags(claimInput, { now = Date.now() } = {}) 
 }
 
 /** True when the latest recorded L4 attempt failed below L4. */
-export function markerFailedOf(claimInput, { now = Date.now() } = {}) {
+export function markerFailedOf(claimInput, { now: nowInput = Date.now() } = {}) {
+  const now = clockOf(nowInput)
   let claim
-  try { claim = validateClaim(claimInput, now) } catch { return false }
+  // An invalid claim proves nothing about the marker either way;
+  // fail closed (true blocks tool offers/opt-ins) rather than
+  // reading corruption as "never failed".
+  try { claim = validateClaim(claimInput, now) } catch { return true }
   if (effectiveLevel(claim, now) >= 4) return false
   const attempts = claim.history.filter((entry) => entry.level === 4)
   return attempts.at(-1)?.status === "fail"
@@ -470,7 +489,9 @@ export function markerFailedOf(claimInput, { now = Date.now() } = {}) {
  * (failed: true) until that exact identity re-passes L4 — an owner
  * opt-in never overrides it. Anything else reads untested.
  */
-export function combinedClaimFlags(claims, keySansAuth, { now = Date.now() } = {}) {
+export function combinedClaimFlags(claims, keySansAuth,
+  { now: nowInput = Date.now() } = {}) {
+  const now = clockOf(nowInput)
   const untested = {
     level: -1, listed: false, selectable: false, answers: false,
     continues: false, toolMarker: false, codingLoop: false,
@@ -1116,26 +1137,49 @@ const TIER_PROBE_METHODS = ["listModels", "selectModel", "sendTurn",
  * fail) and never retried; raw exception text is never stored.
  */
 export async function runModelTestTier({
-  claim: claimInput, level, probe, now = Date.now(),
+  claim: claimInput, level, probe, now: nowInput = Date.now(),
   nonceSource = createNonce, ttlMs, decoration,
   maxRepairs = MAX_TOOL_CALL_REPAIRS
 } = {}) {
+  const now = clockOf(nowInput)
   const claim = validateClaim(claimInput, now)
   const gate = canRunTier(claim, level, now)
   if (!gate.ok)
     return { status: "blocked", code: gate.code, level, claim,
       evidence: null, dispatched: false }
+  // Caller/config errors are not model evidence: a missing probe
+  // method, out-of-bounds option or malformed decoration must
+  // throw before any dispatch and never be recorded as a tier
+  // failure (a recorded L4 fail blocks tools until re-proven).
+  if (probe === null || typeof probe !== "object"
+    || typeof probe[TIER_PROBE_METHODS[level]] !== "function"
+    || (level === 4 && typeof probe.sendToolResult !== "function"))
+    throw codedError("MODEL_TEST_PROBE_INVALID", "probe method missing")
+  if (typeof nonceSource !== "function")
+    throw codedError("MODEL_TEST_NONCE_INVALID", "nonce source must be a function")
+  if (!Number.isInteger(maxRepairs) || maxRepairs < 0
+    || maxRepairs > MAX_TOOL_CALL_REPAIRS)
+    throw codedError("MODEL_TEST_OPTION_INVALID", "maxRepairs out of bounds")
+  resolveTtl(level, ttlMs)
+  if (decoration !== undefined && (!plainObject(decoration)
+    || ["stripPrefix", "stripSuffix"].some((field) =>
+      decoration[field] !== undefined
+      && (typeof decoration[field] !== "string" || !decoration[field]
+        || decoration[field].length > 256))))
+    throw codedError("MODEL_TEST_OPTION_INVALID", "decoration is invalid")
   const ctx = { dispatches: 0 }
   let outcome
   try {
-    if (probe === null || typeof probe !== "object"
-      || typeof probe[TIER_PROBE_METHODS[level]] !== "function"
-      || (level === 4 && typeof probe.sendToolResult !== "function"))
-      throw codedError("MODEL_TEST_PROBE_INVALID", "probe method missing")
     outcome = await TIER_RUNNERS[level]({
       key: claim.key, probe, nonceSource, decoration, maxRepairs, ctx
     })
   } catch (error) {
+    // A bad nonce source surfaces before the first dispatch in
+    // every runner; that is a caller error, not a model failure.
+    if (ctx.dispatches === 0
+      && ["MODEL_TEST_NONCE_INVALID", "MODEL_TEST_OPTION_INVALID",
+        "MODEL_TEST_PROBE_INVALID"].includes(error?.code))
+      throw error
     const match = /^([A-Z][A-Z0-9_]{2,63})\b/.exec(String(error?.message ?? ""))
     const code = match && CODE_RE.test(match[1]) ? match[1] : "MODEL_TEST_PROBE_FAILED"
     outcome = {
@@ -1162,12 +1206,13 @@ export async function runModelTestTier({
  * cached probe answer.
  */
 export async function runModelTestProtocol({
-  claim: claimInput, probe, upTo = 5, now = Date.now(),
+  claim: claimInput, probe, upTo = 5, now: nowInput = Date.now(),
   nonceSource = createNonce, ttlMs, decoration,
   maxRepairs = MAX_TOOL_CALL_REPAIRS
 } = {}) {
   if (!Number.isInteger(upTo) || upTo < -1 || upTo > 5)
     throw codedError("MODEL_TEST_OPTION_INVALID", "upTo out of bounds")
+  const now = clockOf(nowInput)
   let claim = validateClaim(claimInput, now)
   const results = []
   for (let level = 0; level <= upTo; level++) {

@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test"
+import { canCreateSymlink } from "../symlink-probe.mjs"
 import { chmod, link, mkdtemp, readFile, rm, stat, symlink, writeFile, mkdir } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -182,8 +183,12 @@ test("summary/doctor: latest diagnosis per site for all eight, integrity counts,
 })
 
 test("filesystem: world-readable file is tightened, hardlink and symlinked summary refused", async () => {
-  if (process.platform === "win32") return
-  await withRoot(async (root) => {
+  // Mode tightening is POSIX-only (Windows mode bits do not describe
+  // ACLs); hardlink/symlink refusal runs on every platform, Windows
+  // included: NTFS maintains the link count and stat.nlink surfaces
+  // it, so gating the check off on win32 (the PR #108 failure) let a
+  // hardlinked events file be appended through into its victim.
+  if (process.platform !== "win32") await withRoot(async (root) => {
     await appendBugEvent({ site: "duckai", operation: "chat", stage: "send-and-wait", outcome: "succeeded" }, { root })
     const paths = bugMonitorPaths({ root })
     await chmod(paths.events, 0o644)
@@ -196,11 +201,28 @@ test("filesystem: world-readable file is tightened, hardlink and symlinked summa
     await mkdir(join(root, "diagnostics"), { recursive: true })
     await writeFile(victim, "keep")
     await link(victim, paths.events)
+    // Precondition, asserted so a runtime that under-reports the
+    // link count fails by name here instead of looking like a
+    // product refusal gap below.
+    expect((await stat(paths.events)).nlink).toBeGreaterThan(1)
     await expect(appendBugEvent({ site: "duckai", operation: "chat", stage: "send", outcome: "failed" }, { root }))
       .rejects.toThrow("BROWSER_BUG_MONITOR_UNSAFE")
     expect(await readFile(victim, "utf8")).toBe("keep")
   })
+  // A hardlinked summary is refused on export too, on every
+  // platform (atomic replace would not write through it, but its
+  // contents are another file's and must not be read as ours).
   await withRoot(async (root) => {
+    const paths = bugMonitorPaths({ root })
+    const victim = join(root, "victim-summary.txt")
+    await mkdir(join(root, "diagnostics"), { recursive: true })
+    await writeFile(victim, "keep-summary")
+    await link(victim, paths.summary)
+    expect((await stat(paths.summary)).nlink).toBeGreaterThan(1)
+    await expect(exportBugMonitor({ root })).rejects.toThrow("BROWSER_BUG_MONITOR_UNSAFE")
+    expect(await readFile(victim, "utf8")).toBe("keep-summary")
+  })
+  if (canCreateSymlink) await withRoot(async (root) => {
     const paths = bugMonitorPaths({ root })
     const victim = join(root, "victim2.txt")
     await mkdir(join(root, "diagnostics"), { recursive: true })

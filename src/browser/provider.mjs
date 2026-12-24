@@ -1135,9 +1135,13 @@ export function defineBrowserProvider(siteId, accountBinding = null) {
     return {
       dispose: async () => {
         await runtime.dispose()
-        if (pendingBugRecords.size)
-          await Promise.race([Promise.allSettled([...pendingBugRecords]),
-            new Promise((resolve) => setTimeout(resolve, 1_000).unref?.())])
+        if (pendingBugRecords.size) {
+          let timer
+          try {
+            await Promise.race([Promise.allSettled([...pendingBugRecords]),
+              new Promise((resolve) => { timer = setTimeout(resolve, 1_000) })])
+          } finally { clearTimeout(timer) } // awaited bound: ref'd, never outlives the race
+        }
       },
       async "chat.headers"(input, output) {
         const provider = input?.model?.providerID ?? input?.provider?.id

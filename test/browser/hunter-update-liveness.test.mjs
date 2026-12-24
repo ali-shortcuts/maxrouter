@@ -190,7 +190,7 @@ describe("hunter update/liveness background", () => {
       guidance: "none" })
   })
 
-  test("off-origin pin re-pins to a healthy tab after the grace", async () => {
+  test("off-origin watch drops after the grace; healthy tab is never adopted", async () => {
     const opTabs = []
     const bg = loadBackground({
       tabs: [arenaTab(1), arenaTab(2, { active: false })],
@@ -204,19 +204,21 @@ describe("hunter update/liveness background", () => {
       siteId: "arena" })
     await flush()
     expect(bg.replies().at(-1).tabId).toBe(1)
-    // Pinned tab navigates off-origin for good; tab 2 is healthy.
+    // Watched tab navigates off-origin for good; tab 2 is healthy.
     bg.tabs[0].url = "https://example.com/"
     bg.tabs[0].title = "Example"
     bg.hostSend({ type: "site-state", requestId: "req-pin-2",
       siteId: "arena" })
     await flush()
-    // Inside the sign-in grace the pin is still waited on.
+    // Inside the sign-in grace the watch is still waited on.
     expect(bg.replies().at(-1)).toMatchObject({
       tabId: 1, state: "login-required" })
     bg.nowRef.value += 5 * 60 * 1000 + 1
     bg.hostSend({ type: "site-state", requestId: "req-pin-3",
       siteId: "arena" })
     await flush()
+    // Past the grace the watch drops and state reports the
+    // healthy tab read-only; it is not pinned or adopted.
     expect(bg.replies().at(-1)).toMatchObject({
       tabId: 2, state: "ready" })
     bg.hostSend({ type: "chat-turn", requestId: "req-pin-4",
@@ -224,7 +226,9 @@ describe("hunter update/liveness background", () => {
       prompt: "hi", timeoutMs: 30000 })
     await flush()
     expect(bg.replies().at(-1).ok).toBe(true)
-    expect(opTabs).toEqual([2])
+    // Dispatch goes to a fresh managed tab (3), never tab 2's
+    // pre-existing thread.
+    expect(opTabs).toEqual([3])
   })
 
   test("disconnect reconnects with bounded backoff; reply creates no port", async () => {
@@ -291,13 +295,15 @@ describe("hunter native host claim ordering", () => {
   test("stdin handling is registered only after the IPC claim", async () => {
     const source = await readFile(new URL(
       "../../bin/maxrouter-native-host.mjs", import.meta.url), "utf8")
-    const claim = source.indexOf("if (!claimed) process.exit(1)")
+    const claim = source.indexOf("if (!claimed) {")
     const stdin = source.indexOf('process.stdin.on("data"')
     expect(claim).toBeGreaterThan(-1)
     expect(stdin).toBeGreaterThan(claim)
     // Every post-claim exit path defers to in-flight applies.
     expect(source).toContain("exitWhenUpdateSettles(0)")
     expect(source).toContain("exitWhenUpdateSettles(1)")
+    // Claim lost is a distinct coded exit (4), never silent exit 1.
+    expect(source).toContain('exitNativeHostFailure("ipc-claim"')
     expect(source).not.toContain(
       'process.stdin.on("end", () => {\n  if (ownedIpcPath) {\n'
       + "    try { rmSync(ownedIpcPath, { force: true }) } catch {}\n"
@@ -353,7 +359,8 @@ describe("hunter native host claim ordering", () => {
         second.on("exit", resolve))
       second.stdin.write(encodeNativeMessage({
         type: "self-update-apply", requestId: "upd-hunter-01" }))
-      expect(await secondExit).toBe(1)
+      // Distinct claim-lost exit code (audit C), still no reply.
+      expect(await secondExit).toBe(4)
       expect(secondStdout.length).toBe(0)
     } finally {
       first.stdin.end()

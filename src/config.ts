@@ -78,12 +78,14 @@ export interface BrowserSiteOptions {
    */
   catalogueScope?: { mode: "Chat"; modality: "Text" | "Code" };
   /**
-   * Existing-browser mode: open/focus a site tab in the already-open
-   * Chrome/Edge through the reviewed extension bridge (Duck.ai,
-   * Gemma AI, Arena and DeepSeek Chat only; other sites and
-   * per-account entries fail closed). No cookie paste is used and
-   * no cookie/session is read or copied. Absent/false keeps the
-   * isolated browser profile.
+   * Existing-browser mode is the default: absent or true opens/focuses
+   * a site tab in the already-open Chrome/Edge through the reviewed
+   * extension bridge (discovery/chat wired for Duck.ai, Gemma AI,
+   * Arena and DeepSeek Chat; other sites open their tab and fail
+   * closed, and per-account entries fail closed). No cookie paste is
+   * used and no cookie/session is read or copied. Only an explicit
+   * false opts into the isolated browser profile (a second Chrome
+   * window/profile with its Confirm tab/cookie paste).
    */
   existingBrowser?: boolean;
   toolOptIns?: Array<{

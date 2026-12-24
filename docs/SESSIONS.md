@@ -22,9 +22,13 @@ For a missing chat map, the prompt (or helper fallback field) stays enabled as s
 
 The older explicit CLI --google and --cookies paths remain separate compatibility choices, not extra host methods.
 
-### Why two browser windows appear
+### Why two browser windows appear (isolated opt-in only)
 
-Connect website opens ONE isolated Chrome/Edge window with TWO tabs: the website tab (security verification and sign-in only there) and a tab titled "MaxRouter Confirm — <site>" (Confirm/Cancel only). The host is given no helper URL to open in your default/personal Chrome. Your personal Chrome session is not imported or attached. Do not sign in to Chrome, enable sync or expect the personal profile's Google session to appear automatically. Website Google login, when offered, happens in the website tab. The cookie-paste fallback helper is the only exception: no website browser exists before a valid paste, so its empty entry field may open in the default browser.
+The default Connect path opens or focuses the site tab in your
+already-open Chrome/Edge — no second window and no Confirm tab.
+The two-window flow below is only the explicit isolated opt-in
+(`"existingBrowser": false` or an account slot): Connect website
+opens ONE isolated Chrome/Edge window with TWO tabs: the website tab (security verification and sign-in only there) and a tab titled "MaxRouter Confirm — <site>" (Confirm/Cancel only). The host is given no helper URL to open in your default/personal Chrome. Your personal Chrome session is not imported or attached. Do not sign in to Chrome, enable sync or expect the personal profile's Google session to appear automatically. Website Google login, when offered, happens in the website tab. The cookie-paste fallback helper is the only exception: no website browser exists before a valid paste, so its empty entry field may open in the default browser.
 
 A website can show a first-visit language, welcome or consent screen in that clean profile (for example G4F's Language Selection page). Finish normal website setup yourself; the plugin does not remove/force-click overlays or accept consent for you. A mapping warning is different: `BROWSER_MAPPING_REQUIRED` means the adapter's chat map is missing, not that Google rejected your account. Login retries cannot supply that map.
 

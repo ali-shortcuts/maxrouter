@@ -39,6 +39,7 @@ import { spawnSync } from "node:child_process"
 import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs"
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { shimSpawn } from "./windows-shim.mjs"
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const PINNED_DSH = "0.3.0-rc.4"
@@ -127,16 +128,26 @@ function findOnPath(name) {
   }
   return null
 }
-// Bounded, shell-free, minimal environment: --version/--help need no
+// Bounded, minimal environment (shell only via the quoted cmd.exe shim path): --version/--help need no
 // MaxRouter config, credentials or proxy settings, so none are inherited.
 function runBounded(command, args) {
   const env = {}
   for (const key of ["PATH", "Path", "SystemRoot", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TMP", "TEMP", "TMPDIR"])
     if (process.env[key] !== undefined) env[key] = process.env[key]
-  const isCmdShim = process.platform === "win32" && /\.(cmd|bat)$/i.test(command)
-  return spawnSync(command, args, {
+  // A Windows .cmd shim goes through cmd.exe with every token
+  // pre-quoted; Node's shell:true concatenation does not quote, so a
+  // shim path with spaces or & would split or be interpreted.
+  // Unquotable tokens (quote/percent/newline) refuse precisely.
+  let target
+  try { target = shimSpawn(command, args) }
+  catch (error) {
+    return { status: null, stdout: "", stderr: "", error }
+  }
+  return spawnSync(target.command, target.args, {
     encoding: "utf8", timeout: 15_000, maxBuffer: 262_144, env,
-    stdio: ["ignore", "pipe", "pipe"], shell: isCmdShim, windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"], shell: target.shell,
+    windowsVerbatimArguments: target.windowsVerbatimArguments,
+    windowsHide: true,
   })
 }
 

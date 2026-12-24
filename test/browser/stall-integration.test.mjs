@@ -552,3 +552,95 @@ test("checkpoint capacity prunes terminal checkpoints; explicit close removes it
     expect(checkpoints).toHaveLength(0)
   } finally { await f.runtime.dispose() }
 })
+
+test("reconcile chain queue timeout releases its slot; next reconcile succeeds", async () => {
+  const f = await fixture()
+  try {
+    f.runtime.sendTurn = async (_page, options) => {
+      f.sends.push({ prompt: options.prompt })
+      await options.beforeSubmit?.()
+      options.onSubmit?.()
+      f.state.composerValue = ""
+      throw new Error("BROWSER_RESPONSE_TIMEOUT: completion was not confirmed; no retry was sent")
+    }
+    const first = await f.turn([{ role: "user", content: "hello" }]).catch((e) => e)
+    expect(first.message).toContain("BROWSER_TURN_UNCERTAIN")
+    expect(f.sends).toHaveLength(1)
+    f.state.answers.push("landed after queue timeout")
+    // Hold the scope reconcile chain so the retry queues behind it
+    // and its queue cap (the host-turn deadline) expires first.
+    let releaseBlocker
+    const blocker = new Promise((resolve) => { releaseBlocker = resolve })
+    const chainKey = `${f.profile}\0${AGENT}\0session-1`
+    f.runtime.reconcileChains.set(chainKey, blocker)
+    f.runtime.options = Object.freeze({ ...f.runtime.options, timeoutMs: 1_500 })
+    const timedOut = await f.turn([{ role: "user", content: "hello" }]).catch((e) => e)
+    expect(timedOut.message).toContain("BROWSER_QUEUE_TIMEOUT")
+    expect(timedOut.browserStage).toBe("reconcile-uncertain")
+    expect(f.sends).toHaveLength(1)
+    // The timed-out waiter must have released/advanced its chain
+    // slot: once the holder settles, the next reconciler proceeds
+    // and records the landed answer instead of queueing forever
+    // behind the dead slot. Nothing is resent either way.
+    releaseBlocker()
+    f.runtime.options = Object.freeze({ ...f.runtime.options, timeoutMs: 10_000 })
+    const result = await f.turn([{ role: "user", content: "hello" }])
+    expect(result.text).toBe("landed after queue timeout")
+    expect(f.sends).toHaveLength(1)
+    const checkpoints = await f.checkpointsOnDisk()
+    expect(checkpoints[0].phase).toBe("completed")
+  } finally { await f.runtime.dispose() }
+})
+
+test("challenge pause expiry leaves tracker unpaused; checkpoint stays resumable", async () => {
+  const f = await fixture({ captchaWaitMs: 1_000 })
+  try {
+    const tracker = () =>
+      f.runtime.tracker(f.profile, { agent: AGENT, key: "session-1" })
+    f.state.challengeOn = true
+    f.scriptSend(async () => "resumed after expiry")
+    const error = await f.turn([{ role: "user", content: "hello" }]).catch((e) => e)
+    expect(error.message).toContain("BROWSER_STALL_PAUSED_RESUMABLE")
+    expect(error.resumable).toBe(true)
+    // The in-call pause has ended (expiry throw): the live tracker
+    // must not stay paused, or the profile reads busy/challenge
+    // forever. Resumability lives in the durable checkpoint.
+    expect(tracker().paused).toBeNull()
+    let checkpoints = await f.checkpointsOnDisk()
+    expect(checkpoints[0].phase).toBe("paused-challenge")
+    f.state.challengeOn = false
+    const result = await f.turn([{ role: "user", content: "hello" }])
+    expect(result.text).toBe("resumed after expiry")
+    expect(f.sends).toHaveLength(1)
+    expect(tracker().paused).toBeNull()
+    checkpoints = await f.checkpointsOnDisk()
+    expect(checkpoints[0].phase).toBe("ready")
+  } finally { await f.runtime.dispose() }
+})
+
+test("re-login pause throw leaves tracker unpaused; checkpoint stays resumable", async () => {
+  const f = await fixture()
+  try {
+    const tracker = () =>
+      f.runtime.tracker(f.profile, { agent: AGENT, key: "session-1" })
+    f.state.composerEditable = false
+    f.scriptSend(async () => "resumed after relogin")
+    const error = await f.turn([{ role: "user", content: "hello" }]).catch((e) => e)
+    expect(error.message).toContain("BROWSER_LOGIN_REQUIRED")
+    expect(error.resumable).toBe(true)
+    // pauseRelogin always throws its resumable error; the live
+    // tracker must not stay paused="login" (profile busy forever)
+    // while nobody is paused in-call. The durable paused-login
+    // checkpoint carries the resume state.
+    expect(tracker().paused).toBeNull()
+    let checkpoints = await f.checkpointsOnDisk()
+    expect(checkpoints[0].phase).toBe("paused-login")
+    f.state.composerEditable = true
+    const result = await f.turn([{ role: "user", content: "hello" }])
+    expect(result.text).toBe("resumed after relogin")
+    expect(f.sends).toHaveLength(1)
+    expect(tracker().paused).toBeNull()
+    checkpoints = await f.checkpointsOnDisk()
+    expect(checkpoints[0].phase).toBe("ready")
+  } finally { await f.runtime.dispose() }
+})

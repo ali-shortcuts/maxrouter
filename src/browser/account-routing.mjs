@@ -347,7 +347,8 @@ export function planExplicitAccountSwitch(input = {}) {
 
 const defaultSleep = (ms) => new Promise((resolve) => {
   const timer = setTimeout(resolve, ms)
-  timer.unref?.()
+  // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+  // event loop drain while this promise is still unsettled.
 })
 
 // Dispatch gate keyed by account slot. Different accounts proceed in

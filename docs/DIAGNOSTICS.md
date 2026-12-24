@@ -2,7 +2,7 @@
 
 ## Bug monitor (send this first)
 
-Like OMNIX's bug monitor, MaxRouter records **one canonical timeline
+MaxRouter records **one canonical timeline
 for all eight sites** — never a separate monitor per site — in one
 bounded local file. Per-site reading is a filtered view of the same
 events, so cross-site order is never lost:
@@ -20,7 +20,8 @@ puts the folder beside it as `bug-monitor/`.)
 The JSONL keeps at most 300 events / 256 KiB, is written atomically
 under a lock with owner-only permissions, and the summary JSON is
 regenerated from the retained events. Each event has schema version,
-timestamp, MaxRouter version (`0.4`), host/runtime/platform, site,
+timestamp, MaxRouter version (`0.8`), host/runtime/platform, site,
+timestamp, MaxRouter version (for example `0.8`), host/runtime/platform, site,
 operation, exact stage, outcome, duration, canonical model identity
 (ID/label/auth/mode/modality/provider/Arena section when known),
 error class/code/name, structural page fingerprint/counts/state,
@@ -101,11 +102,23 @@ node bin/maxrouter.mjs bugs timeline --limit 50          # particle events in gl
 node bin/maxrouter.mjs bugs timeline --site duckai       # one site only, same order
 node bin/maxrouter.mjs bugs export     # rewrite summary JSON, print paths/totals
 node bin/maxrouter.mjs bugs export --json
+node bin/maxrouter.mjs bugs bundle     # write the ONE shareable bundle, print its exact path
+node bin/maxrouter.mjs bugs bundle --json
+node bin/maxrouter.mjs existing-browser discover <site-id>   # discover models in the already-open browser tab; sends no chat
 ```
 
-For support, run `bugs export`, then send
-`maxrouter-bugs-summary.json` and `maxrouter-bugs.jsonl` complete.
-Nothing is uploaded automatically.
+For support, run `bugs bundle`, then send only the single file it
+names, `maxrouter-bug-bundle.json` (sanitized monitor summary and
+events, per-site diagnostics, site status, version/commit;
+allowlist-only, no cookies/tokens/passwords/prompt or reply
+text/URLs/local paths inside the file). With no Node/CLI reachable
+(Magpie-only install), call the `maxrouter_bug_bundle` MCP tool
+instead; it writes the same bundle and returns its exact path. Do
+not send the raw timeline/summary files separately. Nothing is
+uploaded automatically. To check what a site tab in the
+already-open browser actually offers before reporting, run
+`existing-browser discover <site-id>` (model discovery only, no
+chat is sent) and include its exact output code/next step.
 
 ## Local network failures (proxy / TLS / DNS)
 
@@ -317,8 +330,10 @@ integrated detail, in each event's allowlisted `detail` object:
   window/profile state, HTTP status, observed controls, breadcrumbs
   and consecutive-repeat dedupe (`detail.repeatCount`).
 
-There is no per-site bug file: send `maxrouter-bugs.jsonl` and
-`maxrouter-bugs-summary.json` complete. `maxrouter doctor --json`
+There is no per-site bug file: send the single
+`maxrouter-bug-bundle.json` from `bugs bundle` (or the
+`maxrouter_bug_bundle` tool), which already carries the sanitized
+summary and events. `maxrouter doctor --json`
 reports the canonical summary plus Arena's last stage/code, never
 event contents. Privacy bounds above apply to every detail field;
 planted/corrupt lines are dropped on the next append and
@@ -370,3 +385,37 @@ symlink/unsafe files are refused, never followed.
   no field; a gate is a human stop, never bypassed or automated.
 
 Rotation note: the summary names `totals.evictedBeforeWindow` (also under `integrity`) — how many oldest particles were evicted before the retained window, derived from the first retained global sequence. Existing-browser CLI ping/open/state and inline cookie validation record their own particles in the same timeline.
+
+## Per-site verdicts, cause chains and evidence completeness
+
+Owner rule (2026-12-24): when a site does not work, the monitor
+itself says exactly why, where, and what to do. Every failure
+particle carries `detail.rootCause`, `detail.causeChain` (closed
+enums: stage, `innerStage`, `validationField`, `identityField`,
+`authState`, `quotaGate`, gate, `dispatchedState`), and
+`detail.evidence` (`present`/`missing` evidence fields, `complete`,
+and `completeWith`: the one action that completes evidence).
+The summary derives `verdicts` for all eight sites — `working`,
+`blocked-login`, `blocked-layout`, `blocked-catalogue`,
+`bridge-down`, `unsupported-by-design`,
+`blocked-human-verification`, `blocked-terms`, `blocked-network`,
+`blocked-uncertain`, `blocked-quota`, `blocked-owner-choice`,
+`blocked-launch`, `blocked-timeout`, `cancelled`, `blocked-other`,
+`unknown-no-evidence` — each
+with last success/failure, failure streak, `workedBefore`/`brokeAt`,
+`newCauseSinceLastSuccess`, first-seen vs repeat count, and the
+single exact next step. `maxrouter bugs report` prints the compact
+copy-paste block; `maxrouter bugs self-test` appends one marked
+synthetic particle (excluded from verdicts/stats) and reads it back;
+doctor's `bug-monitor-health` check reports folder writability,
+last-event age, summary/timeline consistency (`summaryState` from a
+bounded, symlink-refusing summary read: consistent, absent-empty,
+missing, stale, oversized, untrusted, invalid or unreadable),
+timeline integrity issues by name, and self-test state, warning
+whenever the summary or timeline is corrupt. `working` requires a
+chat-level success with no later unresolved failure (a succeeded
+sub-particle never masks a chat failure), and a user cancellation
+is the neutral `cancelled` state, never blocked or broke.
+Unknown cause remains only for an error code this build has never
+seen; its evidence block says `completeWith: send-bug-bundle`.
+Rotation note: the summary names `totals.evictedBeforeWindow` (also under `integrity`) — how many oldest particles were evicted before the retained window, derived from the first retained global sequence. Existing-browser CLI ping/open/state/discover and inline cookie validation record their own particles in the same timeline.

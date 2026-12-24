@@ -3,6 +3,7 @@
 // not a replay/fallback of the previous default-model OK/READY conversations.
 // No retries, account/session rotation, stealth, forced clicks or HTTP replay.
 import { chromium } from "playwright-core"
+import { markReviewFailure } from "./review-exit.mjs"
 import { setTimeout as delay } from "node:timers/promises"
 import { mkdirSync, writeFileSync, renameSync } from "node:fs"
 import { pathToFileURL } from "node:url"
@@ -148,6 +149,7 @@ export async function reviewDuckDiagnostic() {
   while (Buffer.byteLength(JSON.stringify(notice)) > 3400 && notice.notices?.length) notice.notices.pop()
   while (Buffer.byteLength(JSON.stringify(notice)) > 3400 && notice.network.groups.length) notice.network.groups.pop()
   console.log(`::notice title=Duck.ai focused diagnostic not runtime acceptance::${JSON.stringify(notice).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A")}`)
+  markReviewFailure(report)
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await reviewDuckDiagnostic()

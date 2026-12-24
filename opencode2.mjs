@@ -84,7 +84,7 @@ import { AccountRegistryStore } from "./src/browser/accounts.mjs"
 // Explicit eight, not the index namespace: index also exports helpers
 // (defineBrowserProvider, buildInfo, banner) that are not providers.
 const v1 = { InfinallAuthPlugin, ArenaAuthPlugin, G4FPlugin, AskAIPlugin, DuckAIPlugin, GemmaPlugin, T3ChatPlugin, DeepSeekChatPlugin }
-import { digest, validConversationKey, stripScopeHeaders, CONVERSATION_HEADER, AGENT_HEADER } from "./src/browser/conversations.mjs"
+import { digest, validConversationKey, stripScopeHeaders, setScopeHeader, CONVERSATION_HEADER, AGENT_HEADER } from "./src/browser/conversations.mjs"
 
 const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
 
@@ -244,13 +244,53 @@ export function wrapFetch(next, base, options) {
 
 // Plugin options from opencode.json(c) ({package, options} form) reach
 // ctx.options. Accept either a per-site map ({duckai: {...}, ...}) or
-// one flat browser-options object applied to every site. Anything else
-// is rejected by the provider's own option validation, failing closed.
+// one flat browser-options object applied to every site. The shape is
+// validated here, before any provider is built: a mistyped options
+// value (a string, an array, a per-site non-object, or a non-boolean
+// existingBrowser) must fail precisely instead of being coerced to {}
+// and silently taking the default existing-browser mode when the user
+// meant to opt into isolation. The error names the field only; the
+// configured value (which could be a path or secret) is never echoed.
+// Remaining field validation stays with the provider's own option
+// validation, failing closed.
+const invalidOptionsField = (field, requirement) => {
+  throw new Error(
+    `INVALID_BROWSER_OPTIONS: plugin options field "${field}" ${requirement}; ` +
+    "the configured value is not shown")
+}
+const checkExistingBrowser = (value, field) => {
+  if (value !== undefined && typeof value !== "boolean")
+    invalidOptionsField(field,
+      "must be exactly true or false (absent or true uses a tab in " +
+      "your already-open Chrome/Edge; false explicitly opts into " +
+      "the isolated browser profile)")
+}
 export function optionsFor(authID, options) {
-  const opts = record(options)
+  // Absent options are the documented default; anything present must
+  // be a plain options object.
+  if (options === undefined || options === null) return {}
+  if (typeof options !== "object" || Array.isArray(options))
+    invalidOptionsField("options", "must be an options object")
+  const opts = options
+  checkExistingBrowser(opts.existingBrowser, "options.existingBrowser")
+  for (const siteId of SITE_IDS) {
+    const perSite = opts[siteId]
+    if (perSite === undefined) continue
+    if (!perSite || typeof perSite !== "object" || Array.isArray(perSite))
+      invalidOptionsField(`options.${siteId}`,
+        "must be an options object for that site")
+    checkExistingBrowser(perSite.existingBrowser,
+      `options.${siteId}.existingBrowser`)
+  }
   const keys = Object.keys(opts)
-  if (keys.length && keys.every((k) => SITE_IDS.includes(k))) return record(opts[authID])
-  return opts
+  if (!keys.some((k) => SITE_IDS.includes(k))) return opts
+  // Mixed shape: flat keys are shared defaults for every site, the
+  // per-site map overrides them for its site only. Returning the
+  // whole object made every provider refuse the site-id keys as
+  // unknown options, so one mixed config failed all eight sites.
+  const shared = Object.fromEntries(
+    Object.entries(opts).filter(([k]) => !SITE_IDS.includes(k)))
+  return { ...shared, ...record(opts[authID]) }
 }
 
 async function setupPlugin(ctx, fn, live, options, accountId = null) {
@@ -485,7 +525,17 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
       )
       return
     }
-    event.response = await localFetch(event.request)
+    try {
+      event.response = await localFetch(event.request)
+    } catch {
+      // A throw here must still substitute a response: returning
+      // unset would let the host dispatch a real network request to
+      // the .invalid dummy base with scope headers attached.
+      event.response = Response.json(
+        { error: { code: "BROWSER_OPERATION_FAILED", message: "The local browser bridge failed before dispatch; no browser message was sent and no network fallback was used." } },
+        { status: 502 })
+      return
+    }
     // Human-needed surface (verified 2.6.4): a session form is the
     // host's non-blocking prompt. On a stall-class bridge error, ask
     // the human to act in the open browser window, then send again in
@@ -550,17 +600,17 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
     if (event.sessionID !== undefined && event.sessionID !== null
         && event.sessionID !== ""
         && !validConversationKey(event.sessionID)) {
-      event.headers[CONVERSATION_HEADER] = "invalid-conversation-identity!"
-      if (agentInvalid) event.headers[AGENT_HEADER] = "invalid-agent-identity"
+      setScopeHeader(event.headers, CONVERSATION_HEADER, "invalid-conversation-identity!")
+      if (agentInvalid) setScopeHeader(event.headers, AGENT_HEADER, "invalid-agent-identity")
       return
     }
     // Absent/empty session: no conversation header, but the agent
     // scope still rides the request (never merge agents unscoped).
     if (validConversationKey(event.sessionID))
-      event.headers[CONVERSATION_HEADER] = event.sessionID
-    if (agentInvalid) event.headers[AGENT_HEADER] = "invalid-agent-identity"
+      setScopeHeader(event.headers, CONVERSATION_HEADER, event.sessionID)
+    if (agentInvalid) setScopeHeader(event.headers, AGENT_HEADER, "invalid-agent-identity")
     else if (typeof agent === "string" && agent.trim())
-      event.headers[AGENT_HEADER] = digest(agent.trim())
+      setScopeHeader(event.headers, AGENT_HEADER, digest(agent.trim()))
   }, { providerID: authID })
 
   // Never resend a website turn: veto every host retry for this provider.
@@ -762,7 +812,8 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
   // Await the first refresh (bounded) so a fresh host process lists the
   // connected account's models instead of racing process exit; discovery
   // continues in the background past the bound and reloads when done.
-  await Promise.race([refresh(), new Promise((r) => setTimeout(r, 60_000))])
+  const firstRefresh = Promise.race(
+    [refresh(), new Promise((r) => setTimeout(r, 60_000))])
 
   if (ctx.event?.subscribe) {
     void (async () => {
@@ -781,7 +832,7 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
     })()
   }
 
-  return hooks
+  return { hooks, firstRefresh }
 }
 
 // Required host domains. Missing any of these previously produced a
@@ -838,6 +889,7 @@ export async function setup(ctx, mod = v1, options = {}) {
   }
   const live = { on: true }
   const hooks = []
+  const firstRefreshes = []
   const failures = []
   let skipped = 0
   for (const fn of [...pluginsOf(mod), ...accountPlugins]) {
@@ -858,15 +910,24 @@ export async function setup(ctx, mod = v1, options = {}) {
         return created
       }, live, fnOptions, fn.accountId ?? null)
       if (hook === null) skipped++
-      else hooks.push(hook)
+      else { hooks.push(hook.hooks); firstRefreshes.push(hook.firstRefresh) }
     } catch (e) {
       // A host registration failure must not leak the runtime/helper that was
       // already created. Cleanup failure must not stop the other providers.
       failures.push(e)
       await Promise.resolve().then(() => created?.dispose?.()).catch(() => {})
-      console.error(`${pkg.name}: browser provider setup failed for ${fn.siteId ?? "unknown site"}; check local configuration`)
+      // Surface the precise coded cause (code only, never the raw
+      // message, which can carry paths or secrets) so an invalid
+      // plugin-options shape is diagnosable from the host log.
+      const failureCode = /^[A-Z][A-Z0-9_]{2,63}/.exec(
+        String(e?.code || e?.message || ""))?.[0]
+      console.error(`${pkg.name}: browser provider setup failed for ${fn.siteId ?? "unknown site"}${failureCode ? ` (${failureCode})` : ""}; check local configuration`)
     }
   }
+  // Registration stayed serial (host transforms), but the bounded
+  // first-discovery waits run concurrently: worst case is one 60s
+  // bound for all providers, not 60s per provider in sequence.
+  await Promise.allSettled(firstRefreshes)
   if (!hooks.length && failures.length) {
     live.on = false
     throw new Error(`${pkg.name}: no browser provider registered (${failures.length} setup failure(s)); see host log`)

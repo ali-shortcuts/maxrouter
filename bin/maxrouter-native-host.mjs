@@ -22,6 +22,13 @@
 // recorded as bug-monitor particles naming the exact stage and
 // rejected field; unauthenticated handshake refusals are not
 // recorded, so a local squatter cannot flood the monitor.
+// Startup failures are never a silent exit 1: token refusal,
+// IPC claim lost and listen failure each get a precise coded
+// stderr line, a distinct exit code, and (except claim-lost,
+// which must not overwrite the serving host's record) a coded
+// native-host-status.json in the config directory that the
+// client reads to name the exact failure. No token value, path
+// or secret is ever written to stderr or the status file.
 import { createServer } from "node:net"
 import { readFileSync, rmSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
@@ -32,13 +39,13 @@ import {
   existingBrowserCommandMac, existingBrowserIpcPath,
   existingBrowserIpcTimeoutMs, existingBrowserPaths,
   existingBrowserProof, existingBrowserMacMatches,
-  listenExistingBrowserIpc,
+  listenExistingBrowserIpc, nativeHostFailure, writeNativeHostStatus,
   readExistingBrowserToken, validExistingBrowserNonce,
   validateExistingBrowserCommand, validateExistingBrowserResponse
 } from "../src/browser/existing-browser.mjs"
 import {
   bridgeBugParticle, bridgeResponseField, collectPopupExport,
-  collectPopupStatus, validatePopupRequest
+  collectPopupStatus, popupRequestRejection, validatePopupRequest
 } from "../src/browser/extension-popup.mjs"
 import { recordBugEvent } from "../src/browser/bug-monitor.mjs"
 import { ensureProfileRootMigrated } from "../src/browser/profiles.mjs"
@@ -81,13 +88,35 @@ function recordBridgeFailure(fields) {
 function sendNative(value) {
   try { process.stdout.write(encodeNativeMessage(value)) } catch {}
 }
+// Bounded popup concurrency: each request reads the monitor
+// files, so an extension-side flood must not queue unbounded
+// file reads in this host. Excess requests fail precisely.
+let popupInFlight = 0
+const MAX_POPUP_IN_FLIGHT = 4
 async function handlePopupRequest(message) {
+  if (popupInFlight >= MAX_POPUP_IN_FLIGHT) {
+    const requestId = typeof message?.requestId === "string"
+      ? message.requestId : "invalid"
+    sendNative({ type: "popup-result", requestId, ok: false,
+      error: "EXISTING_BROWSER_POPUP_BUSY" })
+    return
+  }
+  popupInFlight++
+  try { await handlePopupRequestBounded(message) }
+  finally { popupInFlight-- }
+}
+async function handlePopupRequestBounded(message) {
   let request
   try { request = validatePopupRequest(message) }
   catch {
-    recordBridgeFailure({ commandType: "popup-status",
-      code: "EXISTING_BROWSER_POPUP_REQUEST_INVALID",
-      field: "type", dispatched: false })
+    // Always answer: a silent drop left the popup waiter to time
+    // out with a generic failure instead of the precise refusal.
+    const rejection = popupRequestRejection(message)
+    recordBridgeFailure({ commandType: rejection.commandType,
+      code: rejection.error, field: rejection.field,
+      dispatched: false })
+    sendNative({ type: "popup-result", requestId: rejection.requestId,
+      ok: false, error: rejection.error })
     return
   }
   try {
@@ -140,15 +169,35 @@ function exitWhenUpdateSettles(code) {
     .then(() => process.exit(code))
 }
 process.stdin.on("end", () => {
+  // Stop accepting new IPC commands while a self-update apply
+  // settles; existing connections keep their own bounds.
+  try { server?.close() } catch {}
   if (ownedIpcPath) {
     try { rmSync(ownedIpcPath, { force: true }) } catch {}
   }
   exitWhenUpdateSettles(0)
 })
 
+// One coded line on stderr (visible in manual runs and browser
+// native-host logs), the status record for the client, and the
+// failure's distinct exit code. Guidance is fixed text from
+// existing-browser.mjs; the underlying error message (which can
+// carry paths) is never echoed.
+async function exitNativeHostFailure(stage, error, { record = true } = {}) {
+  const failure = nativeHostFailure(stage, error)
+  try {
+    process.stderr.write(`maxrouter-native-host: ${failure.code} `
+      + `stage=${failure.stage}`
+      + `${failure.errno ? ` errno=${failure.errno}` : ""}: `
+      + `${failure.guidance}\n`)
+  } catch {}
+  await writeNativeHostStatus(basePaths.configDir,
+    { state: "failed", failure, hostVersion, record })
+  process.exit(failure.exitCode)
+}
 let token
 try { token = await readExistingBrowserToken(basePaths.tokenFile) }
-catch { process.exit(1) }
+catch (error) { await exitNativeHostFailure("token", error) }
 const ipcPath = existingBrowserIpcPath(basePaths, token)
 if (process.platform !== "win32") {
   // The socket must never be group/world accessible, not even in the
@@ -156,19 +205,53 @@ if (process.platform !== "win32") {
   // inside a verified owner-only directory (listenExistingBrowserIpc).
   process.umask(0o077)
 }
+let server = null
 const MAX_CONNECTIONS = 16
 let connections = 0
-const server = createServer((socket) => {
+server = createServer((socket) => {
   if (connections >= MAX_CONNECTIONS) { socket.destroy(); return }
   connections++
   socket.on("close", () => { connections-- })
   let text = ""
   let nonce = null
   let handled = false
-  // A connection that never completes the handshake/command lines is
-  // dropped; the bound clears once a command is accepted, because a
-  // chat turn legitimately runs far longer than the handshake.
-  socket.setTimeout(15_000, () => socket.destroy())
+  let pendingRequestId = null
+  // Absolute handshake deadline, not an idle timeout: a
+  // slow-loris client dribbling one byte every few seconds
+  // previously held one of the bounded connection slots
+  // forever. The bound clears once a command is accepted,
+  // because a chat turn legitimately runs far longer.
+  const handshakeTimer = setTimeout(() => socket.destroy(), 15_000)
+  handshakeTimer.unref?.()
+  // Client went away mid-command: drop its pending waiter now
+  // instead of holding the requestId until the command timeout
+  // (up to ~10 minutes). The extension op itself is unaffected;
+  // its late reply finds no waiter and is ignored, exactly as
+  // after a timeout. Idempotent: both events below may fire.
+  const dropPendingWaiter = () => {
+    clearTimeout(handshakeTimer)
+    if (pendingRequestId !== null) {
+      const waiter = pending.get(pendingRequestId)
+      if (waiter) {
+        pending.delete(pendingRequestId)
+        waiter.reject(new Error("EXISTING_BROWSER_CLIENT_GONE"))
+      }
+      pendingRequestId = null
+    }
+  }
+  socket.on("close", dropPendingWaiter)
+  // A client that vanishes mid-command does not always surface
+  // as a clean close first: on a Windows named pipe (and on a
+  // Unix socket closed with unread data) the disconnect can
+  // arrive as an ECONNRESET/EPIPE 'error' event. With no error
+  // listener that event is thrown and kills this host, taking
+  // every other pending waiter with it; handle it as the same
+  // deterministic disconnect cleanup, then destroy so 'close'
+  // still releases the connection slot.
+  socket.on("error", () => {
+    dropPendingWaiter()
+    socket.destroy()
+  })
   socket.setEncoding("utf8")
   const refuse = (code) => {
     handled = true
@@ -178,7 +261,7 @@ const server = createServer((socket) => {
     if (handled) return
     text += chunk
     // Bounded to fit one maximal prompt/reply line, never unbounded.
-    if (text.length > EXISTING_BROWSER_LIMITS.ipcChars) return socket.destroy()
+    if (text.length > EXISTING_BROWSER_LIMITS.ipcChars) return refuse("EXISTING_BROWSER_MESSAGE_TOO_LARGE")
     let newline
     while (!handled && (newline = text.indexOf("\n")) !== -1) {
       const line = text.slice(0, newline)
@@ -197,7 +280,7 @@ const server = createServer((socket) => {
         continue
       }
       handled = true
-      socket.setTimeout(0)
+      clearTimeout(handshakeTimer)
       const startedAt = Date.now()
       let commandType = "ping"
       let commandSiteId = null
@@ -236,11 +319,20 @@ const server = createServer((socket) => {
         const response = await new Promise((resolve, reject) => {
           // The command's own bounded timeoutMs plus the bridge
           // margin (capped); tab commands keep the 15s bound.
-          const timer = setTimeout(() => { pending.delete(command.requestId); reject(new Error("EXISTING_BROWSER_TIMEOUT")) }, existingBrowserIpcTimeoutMs(command))
+          const timer = setTimeout(() => {
+            pending.delete(command.requestId)
+            pendingRequestId = null
+            reject(new Error("EXISTING_BROWSER_TIMEOUT"))
+          }, existingBrowserIpcTimeoutMs(command))
+          pendingRequestId = command.requestId
           pending.set(command.requestId, {
-            type: command.type,
-            resolve: (value) => { clearTimeout(timer); resolve(value) },
-            reject: (error) => { clearTimeout(timer); reject(error) }
+            type: command.type, socket,
+            resolve: (value) => {
+              clearTimeout(timer); pendingRequestId = null; resolve(value)
+            },
+            reject: (error) => {
+              clearTimeout(timer); pendingRequestId = null; reject(error)
+            }
           })
           try { process.stdout.write(encodeNativeMessage(command)) }
           catch (error) {
@@ -275,10 +367,27 @@ const server = createServer((socket) => {
 // a dead host is reclaimed.
 let claimed
 try { claimed = await listenExistingBrowserIpc(server, ipcPath) }
-catch { process.exit(1) }
-if (!claimed) process.exit(1)
+catch (error) { await exitNativeHostFailure("ipc-listen", error) }
+if (!claimed) {
+  // Another live host owns the bridge and keeps serving: exit
+  // distinctly, but never overwrite its serving status record.
+  await exitNativeHostFailure("ipc-claim", null, { record: false })
+}
 if (process.platform !== "win32") ownedIpcPath = ipcPath
-server.on("error", () => exitWhenUpdateSettles(1))
+await writeNativeHostStatus(basePaths.configDir,
+  { state: "serving", hostVersion })
+server.on("error", (error) => {
+  const failure = nativeHostFailure("ipc-serve", error)
+  try {
+    process.stderr.write(`maxrouter-native-host: ${failure.code} `
+      + `stage=${failure.stage}`
+      + `${failure.errno ? ` errno=${failure.errno}` : ""}: `
+      + `${failure.guidance}\n`)
+  } catch {}
+  void writeNativeHostStatus(basePaths.configDir,
+    { state: "failed", failure, hostVersion })
+    .finally(() => exitWhenUpdateSettles(failure.exitCode))
+})
 // Stdin handling starts only now, after this host owns the IPC
 // endpoint. Native messages sent before the claim stay buffered
 // in the pipe (they are small and bounded); a second host that
@@ -287,7 +396,24 @@ server.on("error", () => exitWhenUpdateSettles(1))
 process.stdin.on("data", (chunk) => {
   let messages
   try { messages = decoder.push(chunk) }
-  catch { exitWhenUpdateSettles(1); return }
+  catch (error) {
+    // A frame past the bound (or malformed) desyncs the native
+    // stream, so this host must exit — but pending IPC clients get
+    // the precise code first, never a bare closed-socket
+    // RESPONSE_INVALID for a legal-but-oversized answer.
+    const code = /^[A-Z][A-Z0-9_]{2,63}$/
+      .test(String(error?.message || "").split(":", 1)[0])
+      ? String(error.message).split(":", 1)[0]
+      : "EXISTING_BROWSER_RESPONSE_INVALID"
+    for (const [requestId, waiter] of pending) {
+      try {
+        waiter.socket?.end(`${JSON.stringify(
+          { requestId, ok: false, error: code })}\n`)
+      } catch {}
+    }
+    pending.clear()
+    exitWhenUpdateSettles(1); return
+  }
   for (const message of messages) {
     if (message?.type === "popup-status"
       || message?.type === "popup-export") {
@@ -296,6 +422,16 @@ process.stdin.on("data", (chunk) => {
     }
     if (message?.type === "self-update-check"
       || message?.type === "self-update-apply") {
+      // One self-update at a time in this host: the worker
+      // already serializes, so a second concurrent request is
+      // a flood/bug and fails precisely instead of queueing
+      // unbounded downloads behind the on-disk lock.
+      if (inFlightSelfUpdates.size > 0) {
+        sendNative({ requestId: typeof message.requestId === "string"
+            ? message.requestId : "invalid",
+          ok: false, error: "SELF_UPDATE_IN_PROGRESS" })
+        continue
+      }
       const run = handleSelfUpdateRequest(message, {
         installRoot, stateDir: updateStateDir
       }).then((reply) => {

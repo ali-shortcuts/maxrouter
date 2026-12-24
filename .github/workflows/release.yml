@@ -24,8 +24,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # CI-green gate: a release may only ship from the exact commit
-      # whose CI (all 20 required checks: unit matrix, audits,
-      # DSH types, all 16 browser shards, tarball smoke) completed green. The browser suite is
+      # whose CI (all 22 required checks: unit matrix, audits,
+      # DSH types, 12 browser shards, Windows browser smoke, tarball
+      # smoke on Ubuntu and Windows) completed green. The browser suite is
       # deliberately not re-run in this job (see below), so this
       # gate is what makes that safe: no green CI for this SHA, no
       # release. Opt-in review jobs are not required checks.
@@ -83,7 +84,7 @@ jobs:
           # Deliberately NOT the whole `npm test` here: the Chromium
           # browser suite takes ~33 minutes unsharded and would risk
           # this job's timeout. It is not skipped silently — CI
-          # (ci.yml) runs it sharded (16 browser shards) on the exact
+          # (ci.yml) runs it sharded (12 browser shards) on the exact
           # commit, and a release must only be published from a commit
           # whose CI, browser shards included, is green. This step
           # re-proves build, types and the unit suite at the tag.
@@ -146,10 +147,6 @@ jobs:
           case "$mode" in
             off)
               echo 'npm publication skipped; use the GitHub tarball. See CONTRIBUTING.md to enable npm.' >> "$GITHUB_STEP_SUMMARY"
-              if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then
-                echo '::error::A release candidate requires npm publication and registry verification.'
-                exit 1
-              fi
               exit 0
               ;;
             token)
@@ -174,6 +171,21 @@ jobs:
           version="$(node -p "require('./package.json').version")"
           tag=latest
           if [[ "$version" == *-* ]]; then tag=next; fi
+          # Rerun-safety: if a previous run published this exact
+          # version and then failed later, npm publish would refuse
+          # forever. Accept the already-published version only when
+          # its registry integrity matches this tarball byte-for-byte;
+          # a different tarball under the same version still fails.
+          existing_integrity=$(npm view "maxrouter@$version" dist.integrity --registry https://registry.npmjs.org --fetch-retries=0 --fetch-timeout=10000 --prefer-online || true)
+          if [[ -n "$existing_integrity" ]]; then
+            local_integrity=$(node -e "const c=require('node:crypto'),f=require('node:fs');console.log('sha512-'+c.createHash('sha512').update(f.readFileSync(process.argv[1])).digest('base64'))" "$tarball")
+            if [[ "$existing_integrity" == "$local_integrity" ]]; then
+              echo "maxrouter@$version already published with identical integrity; rerun is a no-op." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo '::error::maxrouter@'"$version"' already exists on npm with different integrity; refusing to overwrite.'
+            exit 1
+          fi
           if ! npm publish "$tarball" --registry https://registry.npmjs.org --provenance --access public --tag "$tag"; then
             echo 'npm publication failed; the separately uploaded GitHub tarball remains available.' >> "$GITHUB_STEP_SUMMARY"
             exit 1

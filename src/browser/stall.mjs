@@ -198,7 +198,8 @@ export function classifyStall(error, { dispatchState = "uncertain" } = {}) {
 
 const defaultSleep = (ms, signal) => new Promise((resolve, reject) => {
   const timer = setTimeout(resolve, ms)
-  timer.unref?.()
+  // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+  // event loop drain while this promise is still unsettled.
   signal?.addEventListener("abort", () => {
     clearTimeout(timer)
     reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
@@ -257,6 +258,10 @@ export async function pauseForChallenge({
     const budget = Math.max(0, clampToDeadline ? Math.min(capMs, remaining) : capMs)
     const timer = setTimeout(() => finish({ status: "timeout" }), budget)
     if (signal?.aborted) { finish({ status: "aborted" }); return }
+    // Zero budget means the human window already expired: the
+    // side effect (surface/notify/probe) must not run at all,
+    // not merely be abandoned after it started.
+    if (budget <= 0) { finish({ status: "timeout" }); return }
     signal?.addEventListener?.("abort", onAbort, { once: true })
     Promise.resolve().then(invoke).then(
       (value) => finish({ status: "ok", value }),
@@ -631,6 +636,13 @@ export async function resumeAfterRelogin({
     if (ownerDecision?.action !== "rebind-profile" || ownerDecision?.explicit !== true)
       throw checkpointError("BROWSER_CHECKPOINT_PROFILE_MISMATCH",
         "the re-login created a different isolated profile; continuing from it requires an explicit owner rebind decision")
+    // Prove the parent can retire BEFORE creating the child, like
+    // the explicit switch path: a parent that cannot reach the
+    // terminal switched phase must fail here, not after a live
+    // duplicate child exists.
+    if (!CHECKPOINT_TRANSITIONS[current.phase]?.includes("switched"))
+      throw checkpointError("BROWSER_CHECKPOINT_CONFLICT",
+        `phase transition ${current.phase} -> switched is not allowed; no rebind was performed and no child checkpoint was created`)
     const child = await store.create({
       siteId: current.siteId, profileId, modelId: current.modelId,
       phase: "preflight", messageKeys, parentCheckpointId: current.checkpointId,
@@ -646,9 +658,29 @@ export async function resumeAfterRelogin({
         next.history.answerCount = current.history.answerCount
         next.history.expectedHash = current.history.expectedHash
       })
-      return { checkpoint: carried, resumeMode: verdict.resumeMode, parentCheckpointId: current.checkpointId }
+      // Retire the parent exactly like an explicit switch: the
+      // child is the one live continuation, and a repeated resume
+      // against the terminal parent fails closed in verifyResume
+      // instead of minting a duplicate child. Same site/model;
+      // the handoff hash is the host-history hash the reseed
+      // proves, with no summary text persisted.
+      const parent = await store.transition(
+        current.siteId, current.checkpointId, "switched", {
+          stall: null,
+          switchInfo: {
+            toSiteId: current.siteId, toModelId: current.modelId,
+            handoffHash: current.history.historyHash, handoffBytes: 0,
+            decidedAt: Math.floor(now)
+          }
+        })
+      return { checkpoint: carried, parentCheckpoint: parent,
+        resumeMode: verdict.resumeMode,
+        parentCheckpointId: current.checkpointId }
     } catch (error) {
-      // No half-completed rebind: remove the orphan child.
+      // No half-completed rebind: if carrying state or retiring
+      // the parent fails (e.g. a concurrent resume retired it
+      // first), remove the child so exactly one live continuation
+      // remains.
       await store.remove(child.siteId, child.checkpointId).catch(() => {})
       throw error
     }

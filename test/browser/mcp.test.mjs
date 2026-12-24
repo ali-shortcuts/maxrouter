@@ -108,7 +108,7 @@ test("production MCP entry is stdio-only with bounded input and cleanup on stdin
   const { readFile } = await import("node:fs/promises")
   const source = await readFile(new URL("../../bin/maxrouter-mcp.mjs", import.meta.url), "utf8")
   expect(source).toContain("StdioServerTransport")
-  expect(source).toContain("maxBufferSize: 1_048_576")
+  expect(source).toContain("maxBufferSize: 8_388_608")
   expect(source).toContain('process.stdin.once("end"')
   expect(source).not.toMatch(/StreamableHTTP|SSEServerTransport|createServer|\.listen\(|\bfetch\(/)
 })

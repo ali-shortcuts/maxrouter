@@ -115,7 +115,7 @@ Four sites fail closed with zero models: G4F, AskAI, T3 and Infinall. Arena has 
 
 ## Mode B: MCP companion (advice, or host-executed tool loop)
 
-This mode is separate from Mode A. OpenCode's primary model performs coding and owns its local file, search, edit and shell tools. MaxRouter's local MCP server exposes only `maxrouter_sites`, `maxrouter_models`, `maxrouter_chat`, `maxrouter_close_conversation`, `maxrouter_model_test`, `maxrouter_accounts` and `maxrouter_status`; it does not expose site models as OpenCode providers and does not itself read/write project files or run shell commands.
+This mode is separate from Mode A. OpenCode's primary model performs coding and owns its local file, search, edit and shell tools. MaxRouter's local MCP server exposes only the eight tools `maxrouter_sites`, `maxrouter_models`, `maxrouter_chat`, `maxrouter_close_conversation`, `maxrouter_model_test`, `maxrouter_accounts`, `maxrouter_bug_bundle` and `maxrouter_status`; it does not expose site models as OpenCode providers and does not itself read/write project files or run shell commands.
 
 ### 1. Build or install the package locally
 
@@ -130,7 +130,7 @@ Keep the package at a permanent absolute path. The MCP server is stdio-only; it 
 
 ### 2. Configure OpenCode's local MCP server
 
-Merge this `mcp.servers` entry into the OpenCode configuration. Replace both example paths with absolute paths on your machine:
+Merge this `mcp.servers` entry into the OpenCode configuration. Replace both example paths with absolute paths on your machine. The config example names the one-root default config directory (`~/.local/share/maxrouter/config/`, under the single `~/.local/share/maxrouter/` root that also holds `browser/` and `bug-monitor/`); omit `MAXROUTER_CONFIG_DIR` entirely to use that default, and set it only to pin that same directory (or another private directory you deliberately choose) — a pinned directory is the sole directory read or written and is never migrated:
 
 ```json
 {
@@ -144,7 +144,7 @@ Merge this `mcp.servers` entry into the OpenCode configuration. Replace both exa
           "/absolute/path/to/maxrouter/bin/maxrouter-mcp.mjs"
         ],
         "environment": {
-          "MAXROUTER_CONFIG_DIR": "/absolute/path/to/private/maxrouter-config"
+          "MAXROUTER_CONFIG_DIR": "/absolute/path/to/.local/share/maxrouter/config"
         }
       }
     }
@@ -159,7 +159,7 @@ The matching example is [examples/opencode-mcp.json](../examples/opencode-mcp.js
 Set the same private directory, then authorize a site in a local graphical browser. For example:
 
 ```sh
-export MAXROUTER_CONFIG_DIR="$HOME/.config/maxrouter"
+export MAXROUTER_CONFIG_DIR="$HOME/.local/share/maxrouter/config"
 node /absolute/path/to/maxrouter/bin/maxrouter.mjs connect gemma
 ```
 

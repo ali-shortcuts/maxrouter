@@ -143,6 +143,17 @@ const boundedText = (text, max) => {
   const last = cut.charCodeAt(cut.length - 1)
   return last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut
 }
+// Description truncation is explicit, never silent: the marker
+// rides inside the same bound, so the model (and any reader of the
+// normalized policy) can tell the schema text was cut and by how
+// much, instead of treating a severed description as complete.
+const boundedDescription = (text) => {
+  if (text.length <= MAX_DESCRIPTION_CHARS) return text
+  const marker = `\n[description truncated by MaxRouter at `
+    + `${MAX_DESCRIPTION_CHARS} characters; original description `
+    + `was ${text.length} characters]`
+  return boundedText(text, MAX_DESCRIPTION_CHARS - marker.length) + marker
+}
 const forbiddenKeys = new Set(["__proto__", "prototype", "constructor"])
 
 function hasLoneSurrogate(text) {
@@ -350,9 +361,10 @@ export function normalizeToolRequest(request) {
       function: {
         name: fn.name,
         // Long host descriptions truncate for the site prompt
-        // instead of refusing the whole agent turn.
+        // instead of refusing the whole agent turn; the cut is
+        // marked in-band (boundedDescription), never silent.
         description: typeof fn.description === "string"
-          ? boundedText(fn.description, MAX_DESCRIPTION_CHARS) : "",
+          ? boundedDescription(fn.description) : "",
         parameters
       }
     }
@@ -408,16 +420,32 @@ const requiredFieldNames = (tool) => {
       && !/[\u0000-\u001f\u007f]/.test(name)))].slice(0, 32)
     : []
 }
+// The index/reminder bound above must not silently drop required
+// fields: count every distinct required name the bounded list
+// omits (past the 32 cap, over-long, or control-bearing) so the
+// rendered list states the omission instead of reading complete.
+const requiredFieldSummary = (tool) => {
+  const required = tool?.function?.parameters?.required
+  const names = requiredFieldNames(tool)
+  const distinct = Array.isArray(required)
+    ? new Set(required.filter((name) => typeof name === "string")).size : 0
+  return { names, omitted: Math.max(0, distinct - names.length) }
+}
 const formatRequiredField = (name) =>
   /^[A-Za-z0-9_-]{1,64}$/.test(name) ? name : JSON.stringify(name)
+const formatRequiredList = (tool) => {
+  const { names, omitted } = requiredFieldSummary(tool)
+  if (!names.length && !omitted) return ""
+  const listed = names.map(formatRequiredField).join(", ")
+  const tail = omitted
+    ? `${listed ? ", " : ""}+${omitted} more required field${omitted === 1 ? "" : "s"} (see full schema)`
+    : ""
+  return ` (required: ${listed}${tail})`
+}
 
 // One index line per tool: "- name (required: a, b)" or "- name".
-const toolIndexLines = (tools) => tools.map((tool) => {
-  const required = requiredFieldNames(tool)
-  return required.length
-    ? `- ${tool.function.name} (required: ${required.map(formatRequiredField).join(", ")})`
-    : `- ${tool.function.name}`
-})
+const toolIndexLines = (tools) => tools.map((tool) =>
+  `- ${tool.function.name}${formatRequiredList(tool)}`)
 
 // A safe placeholder value for one required field in the example, by
 // declared type first, then by common field name. Example values are
@@ -580,12 +608,8 @@ export function toolPolicySchemaHash(policy) {
 export function toolCallReminderInstructions(policy) {
   const tools = validatedPolicyTools(policy)
   if (!tools) return ""
-  const describe = (tool) => {
-    const required = requiredFieldNames(tool)
-    return required.length
-      ? `${tool.function.name} (required: ${required.map(formatRequiredField).join(", ")})`
-      : tool.function.name
-  }
+  const describe = (tool) =>
+    `${tool.function.name}${formatRequiredList(tool)}`
   return [
     "",
     "",
@@ -1223,11 +1247,18 @@ function classifyEnvelope(value, policy, family) {
   const tools = Array.isArray(policy.tools) ? policy.tools : []
   const definitions = tools.filter(
     (tool) => tool?.function?.name === name)
+  // The model-supplied name is untrusted and bounded only by the
+  // envelope size: carry it into the classification (repair
+  // prompts, logs, monitor records) only in the exact listed-name
+  // shape. A longer or control-bearing name can never be a typo of
+  // a listed tool, so nothing is lost by withholding it.
+  const carriedName = /^[A-Za-z0-9_-]{1,64}$/.test(name)
+    ? { toolName: name } : {}
   if (!definitions.length)
-    return repair("unknown-tool", "BROWSER_TOOL_CALL_NOT_ALLOWED", { toolName: name })
+    return repair("unknown-tool", "BROWSER_TOOL_CALL_NOT_ALLOWED", carriedName)
   try { validatedPolicyTools(policy) } catch {
     return repair("malformed-envelope", "BROWSER_TOOL_SCHEMA_INVALID",
-      { toolName: name })
+      carriedName)
   }
   const definition = definitions[0]
   if (policy.forcedName && name !== policy.forcedName)
@@ -1427,12 +1458,13 @@ export function toolCallRepairPrompt(classified, policy, attempt = 1, options = 
         if (editDistance(unexpected, missing) <= 2)
           lines.push(`Did you mean the exact field "${missing}" instead of "${unexpected}"? Use the exact spelling.`)
   }
-  if (classified.reason === "unknown-tool" && typeof classified.toolName === "string"
+  if (classified.reason === "unknown-tool"
+    && /^[A-Za-z0-9_-]{1,64}$/.test(classified.toolName ?? "")
     && policy?.tools?.length) {
     // Suggest the closest listed tool for a name typo; only the
     // listed (trusted) spelling is interpolated, never the model's.
     const closest = policy.tools.map((tool) => tool?.function?.name)
-      .filter((name) => typeof name === "string")
+      .filter((name) => /^[A-Za-z0-9_-]{1,64}$/.test(name ?? ""))
       .filter((name) => editDistance(classified.toolName, name) <= 2)
       .sort((a, b) => editDistance(classified.toolName, a)
         - editDistance(classified.toolName, b))[0]
@@ -1455,12 +1487,8 @@ export function toolCallRepairPrompt(classified, policy, attempt = 1, options = 
   if (Array.isArray(policy?.tools) && policy.tools.length)
     lines.push(`Available tools: ${policy.tools
       .filter((tool) => /^[A-Za-z0-9_-]{1,64}$/.test(tool?.function?.name ?? ""))
-      .map((tool) => {
-        const required = requiredFieldNames(tool)
-        return required.length
-          ? `${tool.function.name} (required: ${required.map(formatRequiredField).join(", ")})`
-          : tool.function.name
-      }).join("; ")}`)
+      .map((tool) => `${tool.function.name}${formatRequiredList(tool)}`)
+      .join("; ")}`)
   if (options?.includeToolSchema === true) {
     const schemaBlock = toolSchemaRepairInstructions(policy, classified)
     if (schemaBlock) lines.push(schemaBlock)

@@ -1,21 +1,27 @@
-import { chmod, lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises"
+import { lstat, open, readFile, realpath, rename, unlink } from "node:fs/promises"
 import { constants as fsConstants } from "node:fs"
 import { randomUUID } from "node:crypto"
-import { basename, dirname, join, resolve } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { SITES } from "./sites.mjs"
 import { buildInfo } from "../core/version.mjs"
 import { runDoctor } from "../doctor.mjs"
 import {
-  bugMonitorEnabled, bugMonitorPaths, exportBugMonitor, readBugEvents,
-  siteBugMonitorSummary
+  bugMonitorEnabled, bugMonitorPaths, ensureBugMonitorDirectory,
+  exportBugMonitor, readBugEvents, siteBugMonitorSummary
 } from "./bug-monitor.mjs"
+import {
+  configDir, legacyConfigDir, previousConfigDir
+} from "./config.mjs"
 import {
   diagnosticsLogPath, sanitizedBugRecord, sanitizedStateCounts
 } from "./diagnostics.mjs"
 import { validFingerprint } from "./hardening.mjs"
 import { ensureProfileRootMigrated } from "./profiles.mjs"
-import { localFileTrustIssues, trustIssueRefuses, renameAtomic } from "./local-text.mjs"
+import { localFileTrustIssues, trustIssueRefuses, renameAtomic, isHardlinked } from "./local-text.mjs"
+import { formatBugReport } from "./bug-report.mjs"
+import { access } from "node:fs/promises"
+import { constants as fsAccessConstants } from "node:fs"
 
 // One-command bug bundle (owner lane K): `maxrouter bugs bundle`
 // collects everything support asks for into ONE shareable file, so
@@ -215,7 +221,169 @@ function summaryOf(summary) {
       missingGlobalSeq: boundedInt(integrity.missingGlobalSeq, 1_000_000) ?? 0,
       outOfOrderGlobalSeq: boundedInt(integrity.outOfOrderGlobalSeq, 1_000_000) ?? 0
     },
-    latestBySite
+    latestBySite,
+    verdicts: verdictsOf(source.verdicts),
+    selfTest: {
+      count: boundedInt(source.selfTest?.count, 1_000_000) ?? 0,
+      lastAt: typeof source.selfTest?.lastAt === "string"
+        && !Number.isNaN(Date.parse(source.selfTest.lastAt))
+        ? new Date(source.selfTest.lastAt).toISOString() : null
+    }
+  }
+}
+
+const VERDICT_STATES = new Set(["working", "blocked-login",
+  "blocked-layout", "blocked-catalogue", "bridge-down",
+  "unsupported-by-design", "blocked-human-verification",
+  "blocked-terms", "blocked-network", "blocked-uncertain",
+  "blocked-quota", "blocked-owner-choice", "blocked-launch",
+  "blocked-timeout", "cancelled",
+  "blocked-other", "unknown-no-evidence"])
+const isoOrNull = (value) => typeof value === "string"
+  && !Number.isNaN(Date.parse(value))
+  ? new Date(value).toISOString() : null
+// Per-site verdicts re-projected field by field (allowlist only):
+// state, exact next step, last success/failure cause chain, streak,
+// regression flags. Raw summary objects never ride in as-is.
+function verdictsOf(value) {
+  const verdicts = {}
+  if (!plain(value)) return verdicts
+  for (const [site, entry] of Object.entries(value)) {
+    if (!SITE_IDS.has(site) || !plain(entry)) continue
+    const failure = plain(entry.lastFailure) ? entry.lastFailure : null
+    const evidence = plain(failure?.evidence) ? failure.evidence : null
+    const fields = (list) => Array.isArray(list)
+      ? list.filter((field) => tokenOrNull(field)).slice(0, 16) : []
+    verdicts[site] = {
+      site,
+      state: VERDICT_STATES.has(entry.state)
+        ? entry.state : "unknown-no-evidence",
+      nextStep: tokenOrNull(entry.nextStep),
+      events: boundedInt(entry.events, 1_000_000) ?? 0,
+      successes: boundedInt(entry.successes, 1_000_000) ?? 0,
+      failures: boundedInt(entry.failures, 1_000_000) ?? 0,
+      cancelled: boundedInt(entry.cancelled, 1_000_000) ?? 0,
+      lastSuccessAt: isoOrNull(entry.lastSuccessAt),
+      lastChatSuccessAt: isoOrNull(entry.lastChatSuccessAt),
+      lastCancelledAt: isoOrNull(entry.lastCancelledAt),
+      lastFailureAt: isoOrNull(entry.lastFailureAt),
+      lastFailure: failure ? {
+        timestamp: isoOrNull(failure.timestamp),
+        operation: tokenOrNull(failure.operation),
+        stage: typeof failure.stage === "string"
+          && STAGE.test(failure.stage) ? failure.stage : null,
+        outcome: tokenOrNull(failure.outcome),
+        errorCode: typeof failure.errorCode === "string"
+          && CODE.test(failure.errorCode) ? failure.errorCode : null,
+        errorClass: tokenOrNull(failure.errorClass),
+        cause: tokenOrNull(failure.cause),
+        rootCause: tokenOrNull(failure.rootCause),
+        innerStage: tokenOrNull(failure.innerStage),
+        validationField: tokenOrNull(failure.validationField),
+        identityField: tokenOrNull(failure.identityField),
+        authState: tokenOrNull(failure.authState),
+        quotaGate: tokenOrNull(failure.quotaGate),
+        dispatchedState: ["dispatched", "not-dispatched", "unknown"]
+          .includes(failure.dispatchedState)
+          ? failure.dispatchedState : "unknown",
+        evidence: evidence ? {
+          present: fields(evidence.present),
+          missing: fields(evidence.missing),
+          complete: evidence.complete === true,
+          completeWith: tokenOrNull(evidence.completeWith)
+        } : null,
+        nextAction: tokenOrNull(failure.nextAction)
+      } : null,
+      failureStreak: boundedInt(entry.failureStreak, 1_000_000) ?? 0,
+      workedBefore: entry.workedBefore === true,
+      brokeAt: isoOrNull(entry.brokeAt),
+      newCauseSinceLastSuccess: entry.newCauseSinceLastSuccess === true,
+      latestFailureFirstSeenAt: isoOrNull(entry.latestFailureFirstSeenAt),
+      latestFailureCount: boundedInt(entry.latestFailureCount, 1_000_000) ?? 0,
+      latestFailureIsRepeat: entry.latestFailureIsRepeat === true
+    }
+  }
+  return verdicts
+}
+
+// Environment fingerprint: versions/skew/runtime/platform/browser
+// kind/root kind/monitor folder state/recording/integrity. Enums and
+// bounded versions only; no local path, username or executable path.
+export async function bugEnvironmentOf({ doctorReport = null,
+  events = [], summary = null, root } = {}) {
+  const info = buildInfo()
+  const latestVersion = (key) => {
+    for (const event of [...events].reverse()) {
+      const value = event?.detail?.[key]
+      if (/^\d+\.\d+$/.test(value || "")) return value
+    }
+    return null
+  }
+  const extensionVersion = latestVersion("extensionVersion")
+  const hostVersion = latestVersion("hostVersion")
+  const compare = (a, b) => {
+    const [aMajor, aMinor] = a.split(".").map(Number)
+    const [bMajor, bMinor] = b.split(".").map(Number)
+    return aMajor - bMajor || aMinor - bMinor
+  }
+  const versionSkew = !extensionVersion || !hostVersion ? "unknown"
+    : compare(extensionVersion, hostVersion) === 0 ? "in-sync"
+    : compare(extensionVersion, hostVersion) < 0
+      ? "extension-older" : "host-older"
+  const channels = new Set((Array.isArray(doctorReport?.sites)
+    ? doctorReport.sites : [])
+    .map((site) => site?.browser?.effectiveChannel ?? site?.channel)
+    .filter((channel) => ["chrome", "msedge", "chromium"].includes(channel)))
+  const browserKind = channels.size === 1 ? [...channels][0]
+    : channels.size > 1 ? "mixed" : "unknown"
+  let bugMonitorFolderState = "unknown"
+  try {
+    const dir = dirname(bugMonitorPaths(root ? { root } : {}).events)
+    const stat = await lstat(dir)
+    if (!stat.isDirectory() || stat.isSymbolicLink()
+      || localFileTrustIssues({ dir: stat }).some(trustIssueRefuses))
+      bugMonitorFolderState = "unsafe"
+    else {
+      await access(dir, fsAccessConstants.W_OK)
+      bugMonitorFolderState = "writable"
+    }
+  } catch (error) {
+    bugMonitorFolderState = error?.code === "ENOENT" ? "absent"
+      : error?.code === "EACCES" || error?.code === "EPERM"
+        ? "not-writable" : "unknown"
+  }
+  const integrity = plain(summary?.integrity) ? summary.integrity : {}
+  return {
+    maxrouterVersion: info.version,
+    extensionVersion, hostVersion, versionSkew,
+    runtime: info.runtime, runtimeVersion: info.runtimeVersion,
+    nodeVersion: info.node,
+    bunVersion: info.runtime === "bun" ? info.runtimeVersion : null,
+    platform: process.platform, arch: process.arch,
+    browserKind,
+    rootKind: ["current", "legacy", "pinned"]
+      .includes(doctorReport?.profileRoot?.rootKind)
+      ? doctorReport.profileRoot.rootKind : "unknown",
+    rootState: tokenOrNull(doctorReport?.profileRoot?.state),
+    bugMonitorFolderState,
+    recordingEnabled: bugMonitorEnabled(),
+    eventCounts: {
+      events: boundedInt(summary?.totals?.events, 1_000_000) ?? 0,
+      failures: boundedInt(summary?.totals?.failures, 1_000_000) ?? 0,
+      successes: boundedInt(summary?.totals?.successes, 1_000_000) ?? 0,
+      selfTests: boundedInt(summary?.selfTest?.count, 1_000_000) ?? 0
+    },
+    integrity: {
+      droppedLines: boundedInt(integrity.droppedLines, 1_000_000) ?? 0,
+      oversized: integrity.oversized === true,
+      missingGlobalSeq: boundedInt(integrity.missingGlobalSeq, 1_000_000) ?? 0,
+      duplicateGlobalSeq:
+        boundedInt(integrity.duplicateGlobalSeq, 1_000_000) ?? 0,
+      outOfOrderGlobalSeq:
+        boundedInt(integrity.outOfOrderGlobalSeq, 1_000_000) ?? 0,
+      startedWithoutTerminal:
+        boundedInt(integrity.startedWithoutTerminal, 1_000_000) ?? 0
+    }
   }
 }
 
@@ -284,7 +452,7 @@ async function diagnosticsOf(root) {
     }
     view.present = true
     if (!stat.isFile() || stat.isSymbolicLink()
-      || (process.platform !== "win32" && stat.nlink > 1)
+      || isHardlinked(stat)
       || localFileTrustIssues({ file: stat }).some(trustIssueRefuses)) {
       view.status = "unsafe"
       continue
@@ -300,7 +468,7 @@ async function diagnosticsOf(root) {
       try {
         const opened = await handle.stat()
         if (!opened.isFile()
-          || (process.platform !== "win32" && opened.nlink > 1)
+          || isHardlinked(opened)
           || opened.dev !== stat.dev || opened.ino !== stat.ino
           || opened.size > MAX_DIAGNOSTICS_BYTES) {
           view.status = "unsafe"
@@ -401,6 +569,9 @@ export async function collectBugBundle({ root, doctor = runDoctor } = {}) {
     doctorError = CODE.test(code) ? code : "BROWSER_DOCTOR_FAILED"
   }
   const info = buildInfo()
+  const projectedSummary = summaryOf(exported.summary)
+  const environment = await bugEnvironmentOf({
+    doctorReport, events, summary: exported.summary, root })
   return {
     schema: BUG_BUNDLE_SCHEMA,
     generatedAt: new Date().toISOString(),
@@ -416,11 +587,13 @@ export async function collectBugBundle({ root, doctor = runDoctor } = {}) {
     monitor: {
       files: { ...BUG_MONITOR_FILENAMES },
       recordingEnabled: bugMonitorEnabled(),
-      summary: summaryOf(exported.summary),
+      summary: projectedSummary,
       events,
       droppedLines,
       oversized
     },
+    environment,
+    report: formatBugReport(projectedSummary, environment),
     diagnostics: { sites: await diagnosticsOf(root) },
     siteStatus: siteStatusOf(doctorReport, exported.summary),
     doctor: {
@@ -439,17 +612,98 @@ export async function collectBugBundle({ root, doctor = runDoctor } = {}) {
   }
 }
 
-async function privateDir(path) {
-  await mkdir(path, { recursive: true, mode: 0o700 })
-  const stat = await lstat(path)
-  if (!stat.isDirectory() || stat.isSymbolicLink()
-    || localFileTrustIssues({ dir: stat }).some(trustIssueRefuses))
-    throw unsafe()
-  if (process.platform !== "win32" && (stat.mode & 0o7777) !== 0o700) {
-    try { await chmod(path, 0o700) } catch { throw unsafe() }
-    const tightened = await lstat(path)
-    if (!tightened.isDirectory() || tightened.isSymbolicLink()
-      || (tightened.mode & 0o7777) !== 0o700) throw unsafe()
+// `--out` must never replace a canonical MaxRouter file: one flag
+// typo naming the monitor timeline, the summary, a per-site
+// diagnostics log, browser.json or the existing-browser token would
+// otherwise destroy exactly the evidence/config the bundle exists
+// to preserve, and any target inside the config directory risks the
+// same for files added later. Refusal is precise and happens before
+// the monitor export side effect; nothing is written or touched.
+const CONFIG_FILE_LABELS = Object.freeze({
+  "browser.json": "browser.json config file",
+  "existing-browser.token": "existing-browser token file",
+  "connections.json": "connections.json config file",
+  "accounts.json": "accounts.json config file",
+  "model-test-claims.json": "model-test-claims.json config file",
+  "com.maxrouter.browser.json": "native-messaging host manifest",
+  "maxrouter-native-host.bat": "native-messaging host launcher",
+  "maxrouter-native-host.sh": "native-messaging host launcher",
+  "maxrouter-existing-browser.reg": "native-messaging registry file"
+})
+const normalizePath = (path) => process.platform === "win32"
+  ? resolve(path).toLowerCase() : resolve(path)
+// Every spelling of one path that could name the same file: the
+// resolved lexical form, the realpath form when it exists, and the
+// realpath-parent form (a symlinked parent directory pointing into
+// the config/monitor folder, target not yet created).
+async function pathForms(path) {
+  const forms = new Set([normalizePath(path)])
+  try { forms.add(normalizePath(await realpath(path))) } catch { /* absent */ }
+  try {
+    forms.add(normalizePath(join(await realpath(dirname(path)),
+      basename(path))))
+  } catch { /* parent absent: lexical form already checked */ }
+  return forms
+}
+async function refuseCanonicalBundleTarget(path, root, defaultDir) {
+  const refused = (what) => new Error(
+    `BROWSER_BUG_MONITOR_TARGET_REFUSED: --out ${what}; the bundle `
+    + "was not written and that file was not touched. Choose a "
+    + "different --out path outside the MaxRouter config directory, "
+    + "then try again")
+  const configDirs = new Set()
+  for (const candidate of [
+    () => configDir(), () => previousConfigDir(), () => legacyConfigDir(),
+    () => basename(root) === "browser"
+      ? join(dirname(root), "config") : join(root, "config"),
+    () => join(dirname(defaultDir), "config")
+  ]) {
+    try {
+      const dir = candidate()
+      if (dir) configDirs.add(resolve(dir))
+    } catch { /* an unusable env dir names no canonical file here */ }
+  }
+  const canonicalFiles = new Map()
+  const addFile = (file, label) => {
+    if (file && !canonicalFiles.has(normalizePath(file)))
+      canonicalFiles.set(normalizePath(file), label)
+  }
+  for (const paths of [bugMonitorPaths({ root }),
+    (() => { try { return bugMonitorPaths() } catch { return null } })()]) {
+    if (!paths) continue
+    addFile(paths.events, "bug-monitor timeline (maxrouter-bugs.jsonl)")
+    addFile(paths.summary,
+      "bug-monitor summary (maxrouter-bugs-summary.json)")
+    const dir = dirname(paths.events)
+    addFile(join(dir, ".maxrouter-bugs.lock"), "bug-monitor lock file")
+    addFile(join(dir, ".maxrouter-diagnostics.lock"),
+      "diagnostics lock file")
+  }
+  for (const site of SITES) {
+    addFile(diagnosticsLogPath(site.id, { root }),
+      `per-site diagnostics log (${site.id}.jsonl)`)
+    try {
+      addFile(diagnosticsLogPath(site.id),
+        `per-site diagnostics log (${site.id}.jsonl)`)
+    } catch { /* default root unusable; explicit root already added */ }
+  }
+  for (const dir of configDirs)
+    for (const [name, label] of Object.entries(CONFIG_FILE_LABELS))
+      addFile(join(dir, name), label)
+  const targetForms = await pathForms(path)
+  for (const [file, label] of canonicalFiles) {
+    const fileForms = await pathForms(file)
+    if ([...targetForms].some((form) => fileForms.has(form)))
+      throw refused(`resolves to MaxRouter's canonical ${label}`)
+  }
+  for (const dir of configDirs) {
+    const dirForms = await pathForms(dir)
+    for (const form of targetForms) for (const dirForm of dirForms) {
+      const rel = relative(dirForm, form)
+      if (!rel || (rel !== ".." && !rel.startsWith(`..${sep}`)
+        && !isAbsolute(rel)))
+        throw refused("is inside MaxRouter's config directory")
+    }
   }
 }
 
@@ -458,7 +712,9 @@ async function privateDir(path) {
  * the diagnostics folder beside the monitor files; `--out` may name
  * another regular file the owner chooses (parent must already
  * exist). A symlinked/hardlinked/directory target is refused and
- * never followed or overwritten.
+ * never followed or overwritten, and so is any `--out` resolving to
+ * a canonical monitor/config/token file or inside the config
+ * directory.
  */
 export async function writeBugBundle({ root, out = null, doctor } = {}) {
   // Migrate a legacy-only root BEFORE naming the target: collecting
@@ -471,15 +727,15 @@ export async function writeBugBundle({ root, out = null, doctor } = {}) {
   if (out) {
     const stat = await lstat(dir).catch(() => null)
     if (!stat?.isDirectory() || stat.isSymbolicLink()) throw unsafe()
+    await refuseCanonicalBundleTarget(path, root, defaultDir)
   } else {
-    await privateDir(dirname(defaultDir))
-    await privateDir(defaultDir)
+    await ensureBugMonitorDirectory(defaultDir)
   }
   let existing = null
   try { existing = await lstat(path) }
   catch (error) { if (error?.code !== "ENOENT") throw unsafe() }
   if (existing && (!existing.isFile() || existing.isSymbolicLink()
-    || (process.platform !== "win32" && existing.nlink > 1)
+    || isHardlinked(existing)
     || localFileTrustIssues({ file: existing }).some(trustIssueRefuses)))
     throw unsafe()
   // Target validated first: a refused target must not trigger the

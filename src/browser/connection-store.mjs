@@ -8,6 +8,13 @@ import { AsyncLocalStorage } from "node:async_hooks"
 import { localFileTrustIssues, trustIssueRefuses, renameAtomic } from "./local-text.mjs"
 
 const STALE_LOCK_MS = 10 * 60_000
+// PID-reuse bound: a crashed writer's PID can be recycled by a live
+// unrelated process, which would make the dead-owner check below
+// report "alive" forever and deadlock every later write. The lock is
+// held only for one short local JSON write, so a lock older than this
+// hard bound cannot belong to a live holder and is reclaimed even
+// when its recorded PID currently exists.
+const HARD_STALE_LOCK_MS = 6 * STALE_LOCK_MS
 // Same-process writers queue per file instead of failing BUSY
 // against each other: parallel flows in one host (connection save
 // racing a model-test claim persist, two account saves) previously
@@ -96,7 +103,12 @@ async function acquireLock(file, io) {
         throw new Error("BROWSER_CONNECTIONS_BUSY")
       let alive = true
       try { process.kill(owner.pid, 0) } catch (killError) { alive = killError?.code === "EPERM" }
-      if (!alive && Date.now() - stat.mtimeMs > STALE_LOCK_MS
+      const lockAgeMs = Date.now() - stat.mtimeMs
+      const recordedAgeMs = Number.isInteger(owner.at)
+        ? Date.now() - owner.at : lockAgeMs
+      const hardStale = lockAgeMs > HARD_STALE_LOCK_MS
+        && recordedAgeMs > HARD_STALE_LOCK_MS
+      if ((hardStale || !alive) && lockAgeMs > STALE_LOCK_MS
         && await removeStaleLock(file, io, stat))
         return acquireLock(file, io)
     } catch {}

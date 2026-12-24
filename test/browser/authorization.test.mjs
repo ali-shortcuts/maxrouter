@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test"
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BrowserRuntime } from "../../src/browser/runtime.mjs"
@@ -499,5 +499,111 @@ test("inline cookie paste failure preserves profile; reconnect reuses it without
     await expect(second.callback()).rejects.toThrow("no re-paste is needed")
     expect(seen.profiles).toHaveLength(2)
     expect(seen.profiles[1]).toBe(seen.profiles[0])
+  }, "gemma")
+})
+
+test("pending Connect flow is shared per site across runtime instances; only its owner releases it", async () => {
+  await fixture(async (runtime, seen) => {
+    const other = new BrowserRuntime("duckai")
+    other.context = runtime.context
+    try {
+      const flow = await runtime.authorize("browser")
+      // Same mode/account from another instance returns the one
+      // pending flow: no second launch, helper or profile.
+      expect(await other.authorize("browser")).toBe(flow)
+      expect(seen.opened).toBe(1)
+      expect(runtime.helpers.size).toBe(1)
+      expect(other.helpers.size).toBe(0)
+      await expect(other.authorize("cookies")).rejects.toThrow(
+        "BROWSER_SIGN_IN_IN_PROGRESS: a browser connection is already pending")
+      await expect(other.authorize("cookie-paste", "session=fixture-only"))
+        .rejects.toThrow("BROWSER_SIGN_IN_IN_PROGRESS")
+      await expect(other.authorize("browser", undefined, {
+        accountId: "22222222-2222-4222-8222-222222222222",
+        profileId: "33333333-3333-4333-8333-333333333333"
+      })).rejects.toThrow("a connection for a different account is already pending")
+      expect(seen.opened).toBe(1)
+      // Disposing the non-owner instance must not release the
+      // owner's pending flow.
+      await other.dispose()
+      expect(runtime.authorization?.mode).toBe("browser")
+      expect(await runtime.authorize("browser")).toBe(flow)
+      expect(seen.opened).toBe(1)
+      await cancel(runtime, flow)
+      expect(runtime.authorization).toBeNull()
+      // After the owner releases, a fresh instance may start.
+      const next = new BrowserRuntime("duckai")
+      next.context = runtime.context
+      try {
+        const nextFlow = await next.authorize("browser")
+        expect(seen.opened).toBe(2)
+        await cancel(next, nextFlow)
+        expect(next.authorization).toBeNull()
+      } finally { await next.dispose() }
+    } finally { await other.dispose() }
+  })
+})
+
+test("concurrent inline cookie pastes from two instances launch only one Connect flow", async () => {
+  await fixture(async (runtime, seen) => {
+    const other = new BrowserRuntime("gemma")
+    other.context = runtime.context
+    try {
+      // Both calls start before either validation await settles:
+      // the shared claim is taken synchronously by the first, so
+      // the second paste is refused, never applied concurrently.
+      const winner = runtime.authorize("cookie-paste", "session=fixture-only")
+      const loser = other.authorize("cookie-paste", "session=fixture-only")
+      await expect(loser).rejects.toThrow("BROWSER_SIGN_IN_IN_PROGRESS")
+      const flow = await winner
+      await expect(flow.callback()).rejects.toThrow(/cookies were applied/)
+      expect(seen.opened).toBe(1)
+      expect(seen.added).toHaveLength(1)
+      expect(runtime.authorization).toBeNull()
+    } finally { await other.dispose() }
+  }, "gemma")
+})
+
+test("preserved logged-in profile survives launch failure, setup failure and cancel; fresh profile is cleaned", async () => {
+  await fixture(async (runtime, seen) => {
+    const root = process.env.MAXROUTER_BROWSER_DIR
+    const profileDir = (profile) => join(root, "gemma", profile)
+    const originalContext = runtime.context
+    // Fresh-created mapped profile: cancel still cleans it up.
+    const freshFlow = await runtime.authorize("browser")
+    const freshProfile = seen.profiles[0]
+    await cancel(runtime, freshFlow)
+    await expect(stat(profileDir(freshProfile))).rejects.toThrow()
+    // A cookie paste whose discovery cannot finish preserves its
+    // profile (the signed-in session) for the next Connect.
+    const pasteFlow = await runtime.authorize("cookie-paste", "session=fixture-only")
+    await expect(pasteFlow.callback()).rejects.toThrow(/cookies were applied/)
+    const preservedProfile = seen.profiles[1]
+    expect(preservedProfile).not.toBe(freshProfile)
+    const sentinel = join(profileDir(preservedProfile), "signed-in-session.txt")
+    await writeFile(sentinel, "preserved")
+    // Launch failure must not delete the preserved profile.
+    runtime.context = async () => { throw new Error("BROWSER_LAUNCH_FAILED") }
+    await expect(runtime.authorize("browser")).rejects.toThrow("BROWSER_LAUNCH_FAILED")
+    expect(await readFile(sentinel, "utf8")).toBe("preserved")
+    // Outer setup failure (helper tab cannot open) likewise.
+    runtime.context = async (...args) => {
+      const context = await originalContext(...args)
+      context.newPage = async () => { throw new Error("no helper tab") }
+      return context
+    }
+    await expect(runtime.authorize("browser")).rejects.toThrow("BROWSER_SIGN_IN_FAILED")
+    expect(await readFile(sentinel, "utf8")).toBe("preserved")
+    // Helper cancel likewise, and the next Connect reuses the
+    // same preserved profile instead of minting a fresh one.
+    runtime.context = originalContext
+    const flow = await runtime.authorize("browser")
+    expect(seen.profiles.at(-1)).toBe(preservedProfile)
+    await cancel(runtime, flow)
+    expect(await readFile(sentinel, "utf8")).toBe("preserved")
+    const nextFlow = await runtime.authorize("browser")
+    expect(seen.profiles.at(-1)).toBe(preservedProfile)
+    await cancel(runtime, nextFlow)
+    expect(await readFile(sentinel, "utf8")).toBe("preserved")
   }, "gemma")
 })

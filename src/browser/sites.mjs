@@ -1,6 +1,14 @@
 import { canonicalModelLabelKey, classifyModelLabel, isPlaceholderModelLabel } from "./model-identity.mjs"
 import { validateLocatorProposal } from "./hardening.mjs"
 
+// Evaluator verdicts name an unknown field only when it is a benign
+// bounded identifier. An untrusted field name can carry bidi/control
+// characters, newlines or unbounded text (log/display spoofing), so
+// anything else is withheld rather than echoed into a report.
+const safeFieldName = (name) =>
+  typeof name === "string" && /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(name)
+    ? name : "(untrusted field name withheld)"
+
 // This is a closed allowlist, not a configurable endpoint registry.
 // Conversation URLs are deliberately not defaults: never reopen somebody's old chat.
 const definitions = [
@@ -880,6 +888,12 @@ export function evaluateArenaSideBySideTurn(observation = {}) {
       // An over-long label is malformed attribution evidence: fail
       // closed with a verdict, never throw out of the evaluator.
       reasons.push(`${slot.slot}: model label exceeds the reviewed bound`)
+    else if (/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(slot.modelLabel))
+      // Bidi/control characters are display-spoofing, not label
+      // text (classifyArenaPickerLabel throws on them): the
+      // evaluator must return this verdict, never throw, and never
+      // echo the spoofing label.
+      reasons.push(`${slot.slot}: model label contains display-spoofing controls`)
     if (typeof slot.answer !== "string" || !slot.answer.trim())
       reasons.push(`${slot.slot}: answer missing`)
     if (slot.complete !== true)
@@ -1010,14 +1024,14 @@ export function evaluateArenaCandidateMapping(key, submission = {}) {
   const evidence = submission.evidence && typeof submission.evidence === "object"
     && !Array.isArray(submission.evidence) ? submission.evidence : {}
   for (const name of Object.keys(evidence))
-    if (!ARENA_CANDIDATE_EVIDENCE.includes(name)) rejected.push(`unknown evidence field: ${name}`)
+    if (!ARENA_CANDIDATE_EVIDENCE.includes(name)) rejected.push(`unknown evidence field: ${safeFieldName(name)}`)
   for (const name of ARENA_CANDIDATE_EVIDENCE)
     if (evidence[name] !== true) missing.push(`evidence:${name}`)
   const selectors = submission.selectors && typeof submission.selectors === "object"
     && !Array.isArray(submission.selectors) ? submission.selectors : {}
   for (const name of Object.keys(selectors))
     if (!ARENA_SKELETON_SELECTORS.includes(name))
-      rejected.push(`selector slot not in the ${key} skeleton: ${name}`)
+      rejected.push(`selector slot not in the ${key} skeleton: ${safeFieldName(name)}`)
   const provided = Object.fromEntries(Object.entries(selectors)
     .filter(([name, value]) => ARENA_SKELETON_SELECTORS.includes(name) && value !== null && value !== undefined))
   for (const name of ["composer", "send", "newChat", "assistant",
@@ -1370,13 +1384,13 @@ export function evaluateCandidateMapping(siteId, submission = {}) {
   for (const key of Object.keys(submission))
     if (!["evidenceSource", "evidence", "selectors", "locators",
       "catalogue", "challenge", "gates", "gateDecision"].includes(key))
-      rejected.push(`unknown submission field: ${key}`)
+      rejected.push(`unknown submission field: ${safeFieldName(key)}`)
   if (submission.evidenceSource !== "owner-machine-isolated-browser")
     missing.push("evidenceSource:owner-machine-isolated-browser (cloud, fixture and anonymous evidence never qualify)")
   const evidence = isPlainObject(submission.evidence) ? submission.evidence : {}
   for (const key of Object.keys(evidence))
     if (!candidate.requiredEvidence.includes(key))
-      rejected.push(`unknown evidence field: ${key}`)
+      rejected.push(`unknown evidence field: ${safeFieldName(key)}`)
   for (const key of candidate.requiredEvidence)
     if (evidence[key] !== true) missing.push(`evidence:${key}`)
   // Entry gates: every gate must be reported human-cleared or proven
@@ -1384,7 +1398,7 @@ export function evaluateCandidateMapping(siteId, submission = {}) {
   const gates = isPlainObject(submission.gates) ? submission.gates : {}
   const gateIds = candidate.gates.map((gate) => gate.id)
   for (const key of Object.keys(gates))
-    if (!gateIds.includes(key)) rejected.push(`unknown gate field: ${key}`)
+    if (!gateIds.includes(key)) rejected.push(`unknown gate field: ${safeFieldName(key)}`)
   for (const gate of candidate.gates) {
     if (!["human-cleared", "absent-proven"].includes(gates[gate.id]))
       missing.push(`gate:${gate.id}:${gates[gate.id] === "present"
@@ -1402,7 +1416,7 @@ export function evaluateCandidateMapping(siteId, submission = {}) {
   const selectors = isPlainObject(submission.selectors) ? submission.selectors : {}
   const allowedSlots = CANDIDATE_SELECTOR_SLOTS[siteId]
   for (const key of Object.keys(selectors))
-    if (!allowedSlots.includes(key)) rejected.push(`selector slot not in the ${siteId} candidate: ${key}`)
+    if (!allowedSlots.includes(key)) rejected.push(`selector slot not in the ${siteId} candidate: ${safeFieldName(key)}`)
   const provided = Object.fromEntries(Object.entries(selectors)
     .filter(([key, value]) => allowedSlots.includes(key)
       && value !== null && value !== undefined))
@@ -1486,7 +1500,7 @@ export function evaluateCandidateMapping(siteId, submission = {}) {
         : boundedText(entry.text)
           ? entry.text.trim().replace(/\s+/g, " ") : null
       if (!allowedSlots.includes(slot) && slot !== "modelOptions") {
-        rejected.push(`locator-spec:unknown slot ${String(slot)}`); continue
+        rejected.push(`locator-spec:unknown slot ${safeFieldName(slot)}`); continue
       }
       if (seenSlots.has(slot)) rejected.push(`locator-spec:duplicate slot ${slot}`)
       seenSlots.add(slot)
@@ -1529,7 +1543,7 @@ export function evaluateCandidateMapping(siteId, submission = {}) {
       if (!["entries", "selectable", "duplicateExact", "duplicateConflicting",
         "duplicateHandling", "groups", "showMoreState",
         "disabledSemanticsProven", "checkedSemanticsProven"].includes(key))
-        rejected.push(`unknown catalogue field: ${key}`)
+        rejected.push(`unknown catalogue field: ${safeFieldName(key)}`)
     const count = (key) => Number.isInteger(catalogue[key])
       && catalogue[key] >= 0 && catalogue[key] <= 10000
     for (const key of ["entries", "selectable", "duplicateExact", "duplicateConflicting"])
@@ -1577,7 +1591,7 @@ export function evaluateCandidateMapping(siteId, submission = {}) {
     else {
       for (const key of Object.keys(challenge))
         if (!["kind", "state", "driverAction", "dispatchedTurnResent"].includes(key))
-          rejected.push(`unknown challenge field: ${key}`)
+          rejected.push(`unknown challenge field: ${safeFieldName(key)}`)
       if (challenge.kind !== kind) rejected.push(`challenge:kind-must-be-${kind}`)
       if (!["human-cleared", "absent-proven"].includes(challenge.state))
         missing.push(`challenge:${kind}:${challenge.state === "timeout"
@@ -1616,7 +1630,7 @@ export function evaluateCandidateDriverState(siteId, observation = {}) {
       "duplicateConflicting", "providerValue", "modelSource",
       "pickerGroupsComplete", "dispatchedTurnState", "rateLimitState"]
     for (const key of Object.keys(observation))
-      if (!allowed.includes(key)) reasons.push(`unknown-observation-field:${key}`)
+      if (!allowed.includes(key)) reasons.push(`unknown-observation-field:${safeFieldName(key)}`)
     // Dialog (G4F AI/language/consent gate): proven absent only by
     // an exact false on G4F; present anywhere is a human stop.
     if (observation.dialogPresent === true)

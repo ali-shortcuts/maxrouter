@@ -425,12 +425,16 @@ export function accountSlotPlugin(siteId, slot) {
       const account = listAccounts(registry, siteId)
         .find((entry) => entry.slot === slot) ?? null
       if (!account || !account.enabled) return {}
-      return sitePlugin(siteId, {
+      // Only registry-read failures degrade to not-registered below;
+      // an inner plugin failure (bad options, profile refusal) is
+      // precise and must surface, never masquerade as an absent slot.
+      return await sitePlugin(siteId, {
         accountId: account.id, label: account.label, slot: account.slot,
         active: account.isActive,
         profileId: profileIdForAccount(registry, siteId, account.id)
-      })(input, rest)
+      })(input, rest).catch((error) => { throw Object.assign(error, { innerPluginFailure: true }) })
     } catch (error) {
+      if (error?.innerPluginFailure) throw error
       const code = /^[A-Z][A-Z0-9_]{2,63}/.exec(String(error?.message || ""))?.[0]
         ?? "ACCOUNT_REGISTRY_UNAVAILABLE"
       console.error(`maxrouter: ${siteId} account slot ${slot} not registered (${code}); legacy providers remain; fix the account registry and restart the host`)

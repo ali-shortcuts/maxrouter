@@ -3,6 +3,7 @@
 // can trigger signup/trial, not a chat composer); Arena compose-only;
 // Infinall read-only; never sign in, accept terms or trial.
 import { chromium } from "playwright-core"
+import { markReviewFailure } from "./review-exit.mjs"
 import { setTimeout as delay } from "node:timers/promises"
 import { mkdir, writeFile } from "node:fs/promises"
 import { pathToFileURL } from "node:url"
@@ -73,5 +74,6 @@ export async function reviewAccessGates() {
   } finally { await browser.close() }
   await mkdir("test-results/access-gates", { recursive: true })
   await writeFile("test-results/access-gates/report.json", JSON.stringify(report, null, 2) + "\n")
+  markReviewFailure(report)
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await reviewAccessGates()

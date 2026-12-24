@@ -6,10 +6,22 @@
   "main": "./opencode.mjs",
   "types": "./dist/plugin.d.ts",
   "exports": {
-    ".": "./opencode.mjs",
-    "./server": "./opencode2.mjs",
-    "./opencode2.mjs": "./opencode2.mjs",
-    "./index.mjs": "./index.mjs",
+    ".": {
+      "types": "./opencode.d.mts",
+      "default": "./opencode.mjs"
+    },
+    "./server": {
+      "types": "./opencode2.d.mts",
+      "default": "./opencode2.mjs"
+    },
+    "./opencode2.mjs": {
+      "types": "./opencode2.d.mts",
+      "default": "./opencode2.mjs"
+    },
+    "./index.mjs": {
+      "types": "./index.d.mts",
+      "default": "./index.mjs"
+    },
     "./plugin": {
       "types": "./dist/plugin.d.ts",
       "default": "./dist/plugin.js"
@@ -49,6 +61,7 @@
     "docs/INSTALL-DEEPSEEK-HARNESS.md",
     "docs/INSTALL-MAGPIE.md",
     "docs/INSTALL-OPENCODE.md",
+    "docs/LIVE-PROOF.md",
     "docs/ONE-BROWSER.md",
     "docs/QUICKSTART.md",
     "docs/SESSIONS.md",
@@ -63,6 +76,9 @@
     "scripts/setup-windows.ps1",
     "scripts/uninstall-windows.ps1",
     "bin/maxrouter-doctor.mjs",
+    "opencode.d.mts",
+    "opencode2.d.mts",
+    "index.d.mts",
     "!**/.env",
     "!**/.env.*",
     "!**/*.pem",

@@ -9,7 +9,7 @@
           "/absolute/path/to/maxrouter/bin/maxrouter-mcp.mjs"
         ],
         "environment": {
-          "MAXROUTER_CONFIG_DIR": "/absolute/path/to/private/maxrouter-config"
+          "MAXROUTER_CONFIG_DIR": "/absolute/path/to/.local/share/maxrouter/config"
         }
       }
     }
