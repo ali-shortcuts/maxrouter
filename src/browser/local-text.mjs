@@ -594,6 +594,12 @@ export function windowsAclIssues(paths, {
     if (cached && now - cached.at < WINDOWS_ACL_CACHE_MS)
       return new Map(cached.issues)
   }
+  // Summary state is per probe call: clear the PowerShell-stage
+  // summary before running so an injected runImpl (or a probe that
+  // never reaches PowerShell) cannot inherit stale ps* fields from
+  // an earlier real probe in the same process. runWindowsAclProbe
+  // repopulates it when its PowerShell stage actually runs.
+  lastPowerShellProbeSummary = null
   let entries
   try { entries = (runImpl || runWindowsAclProbe)(wanted) }
   catch {

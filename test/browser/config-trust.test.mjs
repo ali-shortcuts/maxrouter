@@ -645,6 +645,22 @@ test("windows ACL probe shapes: ACL serialization variants classify identically"
   })
   expect(matchedProbe).toHaveLength(1)
   expect(windowsAclProbeFailure()).toBeNull()
+  // Summary state is per probe call, order-independent: the real
+  // probe above left ps* fields behind, and a following injected
+  // runImpl summary must not inherit them (windows-latest CI:
+  // psEntries/psMatched from an earlier real probe leaked into
+  // this exact-shape assertion).
+  const afterRealProbe = windowsAclIssues(["C:\\trusted\\browser.exe"], {
+    platform: "win32",
+    runImpl: (paths) => paths.map((path) => ({ path, me, owner: me,
+      rules: [{ sid: "S-1-1-0", type: "Allow", rights: "Write",
+        propagation: "None" }] }))
+  })
+  expect(afterRealProbe.get("C:\\trusted\\browser.exe"))
+    .toEqual(["acl-writable-by-others"])
+  expect(windowsAclProbeSummary()).toEqual({ wanted: 1, entries: 1,
+    errorEntries: 0, matched: 1, partial: 0, meSidShape: true,
+    ownerSidShape: true, rules: 1, ruleSidShapes: 1 })
 
   // Extended-length paths from realpathSync (\\?\C:\...) are
   // rejected by the ACL probe/icacls, so they are probed in plain form;
