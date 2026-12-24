@@ -4,7 +4,7 @@ import { LlmAdapter, LlmError, resolveRetryPolicy } from "@deepseek-ai/dsh-llm"
 import type { GenerateOptions, LlmModelInfo, LlmResolvedModelInfo, ResolvedRetryPolicy, StreamChunk } from "@deepseek-ai/dsh-llm"
 import { createAccountBrowserHarness } from "maxrouter/harness"
 import type { BrowserHarness, HarnessChat, HarnessResult } from "maxrouter/harness"
-import { accountForProvider, browserChatRequest, createDiscoveryCoalescer, failureDescriptor, listedModelInfos, modelGateError, providerName, providerRoute, resultChunks, resolvedModelFromCatalog, sanitizedAbortReason, sanitizedFailureCause, toolUseDecision, unsupportedControls, unsupportedControlsMessage, validateProviderRoutes } from "./bridge.ts"
+import { accountForProvider, awaitWithAbort, browserChatRequest, createDiscoveryCoalescer, failureDescriptor, listedModelInfos, modelGateError, providerName, providerRoute, resultChunks, resolvedModelFromCatalog, sanitizedAbortReason, sanitizedFailureCause, toolUseDecision, unsupportedControls, unsupportedControlsMessage, validateProviderRoutes } from "./bridge.ts"
 import type { CatalogEntry, MaxRouterSite, ToolUseDecision } from "./bridge.ts"
 
 export interface Config { providers: string[] }
@@ -54,12 +54,15 @@ interface RouteContext {
   gate: string | null
 }
 
-// Positive tool evidence is cached only briefly (catalogue TTL) and
-// never past the evidence expiry, so tool turns do not rediscover
-// between steps (one-window: no catalogue-tab churn mid-task), while
-// a denial is never cached: after the owner adds an opt-in or earns
-// L4, the next explicit message re-checks immediately.
-const TOOL_EVIDENCE_CACHE_MS = 10 * 60_000
+// Positive tool evidence is cached only briefly and never past the
+// evidence expiry, so a burst of tool turns does not rediscover
+// between steps (no catalogue-tab churn mid-task), while a denial is
+// never cached. The window is deliberately short (60s, not minutes):
+// it is also the longest a revoked owner opt-in or a newly recorded
+// marker failure can stay invisible to the gate, because revocation
+// has no push signal into this adapter — the next gate check after
+// the window re-reads the catalogue and sees it.
+const TOOL_EVIDENCE_CACHE_MS = 60_000
 
 type HarnessLike = Pick<BrowserHarness,
   "listSites" | "models" | "chat" | "lastDiscoveryError" | "dispose"> & {
@@ -187,6 +190,10 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
 
   private cacheToolEvidence(context: RouteContext, catalog: CatalogEntry[]): void {
     const now = Date.now()
+    // Expired entries are pruned on every catalogue read so the map
+    // cannot grow without bound across model identities.
+    for (const [key, entry] of this.toolEvidence)
+      if (entry.until <= now) this.toolEvidence.delete(key)
     for (const entry of catalog) {
       if (!entry?.id) continue
       const decision = toolUseDecision(catalog, entry.id, now, context.site, context.accountId)
@@ -215,7 +222,11 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
     if (cached) this.toolEvidence.delete(this.evidenceKey(context, model))
     let catalog: CatalogEntry[]
     try {
-      catalog = await this.catalogue(harness, context)
+      // Abortable wait: a cancelled turn stops waiting for gate
+      // discovery promptly instead of riding it to completion. The
+      // coalesced discovery itself is not cancelled (other callers
+      // may share it; it sends no chat).
+      catalog = await awaitWithAbort(this.catalogue(harness, context), signal)
     } catch (error) {
       if (signal?.aborted) throw sanitizedAbortReason()
       throw failureOf(error, this.lastDiscoveryError(harness, context.site, context.accountId))
@@ -251,6 +262,7 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
   }
 
   async resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
+    if (signal?.aborted) throw sanitizedAbortReason()
     const harness = await this.harness().catch((error) => { throw failureOf(error) })
     const context = this.routeContext(harness, provider)
     // Same fail-closed gate as listModels: an unmapped, unconnected
@@ -270,16 +282,7 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
       // caller's discovery (discovery sends no chat and is
       // runtime-bounded), but the aborting caller stops waiting
       // promptly instead of riding the full discovery to completion.
-      models = signal
-        ? await Promise.race([
-            this.catalogue(harness, context),
-            new Promise<never>((_resolve, reject) => {
-              if (signal.aborted) reject(sanitizedAbortReason())
-              else signal.addEventListener("abort",
-                () => reject(sanitizedAbortReason()), { once: true })
-            })
-          ])
-        : await this.catalogue(harness, context)
+      models = await awaitWithAbort(this.catalogue(harness, context), signal)
     } catch (error) {
       if (signal?.aborted) throw sanitizedAbortReason()
       throw failureOf(error, this.lastDiscoveryError(harness, context.site, context.accountId))
@@ -322,6 +325,7 @@ export class MaxRouterBrowserAdapter extends LlmAdapter {
   }
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    if (options.signal?.aborted) throw sanitizedAbortReason()
     const unsupported = unsupportedControls(options)
     if (unsupported.length) {
       throw LlmError.fromFailure({

@@ -46,7 +46,8 @@ describe("package: the declared surface exists", () => {
     "docs/COOKIES.md", "docs/DEEPSEEK-CHAT.md", "docs/DIAGNOSTICS.md",
     "docs/EXISTING-BROWSER.md", "docs/HOSTS-AND-AGENTS.md",
     "docs/INSTALL-DEEPSEEK-HARNESS.md", "docs/INSTALL-MAGPIE.md",
-    "docs/INSTALL-OPENCODE.md", "docs/ONE-BROWSER.md", "docs/QUICKSTART.md",
+    "docs/INSTALL-OPENCODE.md", "docs/LIVE-PROOF.md",
+    "docs/ONE-BROWSER.md", "docs/QUICKSTART.md",
     "docs/SESSIONS.md",
     "docs/SINGLE-TAB-MODEL-TESTS.md"
   ]

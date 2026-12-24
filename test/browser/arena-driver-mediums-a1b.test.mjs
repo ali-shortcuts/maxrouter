@@ -45,7 +45,7 @@ function fakePage({
           selected: state.selected ? r.rawName === state.selected
             : r.selected })),
       noModelsFound: false,
-      scroll: { scrollable, atBottom, scrollTop: 0 }
+      scroll: { scrollable, atBottom, scrollTop: 0, scrollerDetected: true }
     } : null,
     modeOptions: state.modeOpen
       ? [{ title: "Chat", disabled: false },
@@ -90,7 +90,7 @@ function fakePage({
           state.searchValue = inner.text
           return { ok: true, count: 1 }
         case "scrollPicker":
-          return { ok: true, scrollable, atBottom, moved: false }
+          return { ok: true, scrollable, atBottom, moved: false, scrollerDetected: true }
         case "fillComposer":
           state.composerValue = inner.text
           return { ok: true, count: 1 }

@@ -192,7 +192,14 @@ test("workflows/package-smoke follow MaxRouter rename; CI guard is maxrouter-onl
   expect(release).not.toContain('npm view "opencode-multiverse-auth@')
 
   const ci = await read(".github/workflows/ci.yml")
-  expect(ci).not.toContain("opencode-multiverse-auth")
+  // Exactly one legacy-name occurrence is allowed: the
+  // windows-scripts job plants a legacy folder in its sandbox home
+  // to prove uninstall removes it. Any other occurrence is a
+  // rename regression.
+  expect(ci.split("opencode-multiverse-auth").length - 1).toBe(1)
+  const scriptsJob = ci.slice(ci.indexOf("\n  windows-scripts:"),
+    ci.indexOf("\n  # Opt-in live-review jobs"))
+  expect(scriptsJob).toContain("opencode-multiverse-auth")
   expect(ci).toContain("MAXROUTER_PUBLIC_UI_REVIEW")
   expect(ci).toContain("MAXROUTER_GUEST_DOM_REVIEW")
   expect(ci).not.toContain("MULTIVERSE_")

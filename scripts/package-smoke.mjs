@@ -7,7 +7,21 @@ import { tmpdir } from "node:os"
 import { createRequire } from "node:module"
 import { execFileSync } from "node:child_process"
 
+if (process.argv.length > 3 || (process.argv[2] ?? "").startsWith("-")) {
+  console.error("USAGE_ERROR: package-smoke takes at most one argument, the consumer directory containing the installed maxrouter package.")
+  process.exit(2)
+}
 const consumer = resolve(process.argv[2] || process.cwd())
+// Isolated from real user state: importing the installed entries and
+// invoking every provider function reads the account registry/config,
+// and the CLI doctor run below can migrate it. Point
+// MAXROUTER_CONFIG_DIR at a fresh scratch directory before any import
+// or child process so the smoke check never reads or mutates the
+// operator's real registry, and its result does not depend on which
+// accounts happen to be registered. The scratch dir is removed at the
+// end of the MCP section below (the last consumer of it).
+const scratch = await mkdtemp(join(tmpdir(), "maxrouter-package-smoke-"))
+process.env.MAXROUTER_CONFIG_DIR = scratch
 const require = createRequire(pathToFileURL(resolve(consumer, "package.json")))
 const pkgPath = require.resolve("maxrouter/package.json")
 const pkg = JSON.parse(await readFile(pkgPath, "utf8"))
@@ -64,13 +78,14 @@ for (const plugin of Object.entries(plugins).map(([, plugin]) => plugin)) {
   finally { await hook.dispose(); await isolated.dispose() }
 }
 assert.equal(authHooks, 8)
-const cliHelp = execFileSync(process.execPath, [resolve(pkgPath, "..", "bin/maxrouter.mjs"), "help"], { encoding: "utf8" })
+const cliEnv = { ...process.env, MAXROUTER_CONFIG_DIR: scratch }
+const cliHelp = execFileSync(process.execPath, [resolve(pkgPath, "..", "bin/maxrouter.mjs"), "help"], { encoding: "utf8", env: cliEnv })
 assert.match(cliHelp, /MaxRouter/)
 assert.match(cliHelp, /--google/)
 assert.match(cliHelp, /Continue with Google \(manual\)/)
 let output
 try {
-  output = execFileSync(process.execPath, [resolve(pkgPath, "..", "bin/maxrouter.mjs"), "doctor", "--json"], { encoding: "utf8" })
+  output = execFileSync(process.execPath, [resolve(pkgPath, "..", "bin/maxrouter.mjs"), "doctor", "--json"], { encoding: "utf8", env: cliEnv })
 } catch (error) {
   // Exit 1 is EXPECTED for the deliberately unmapped sites; it must still
   // produce a valid, honest diagnostic, not crash or claim live readiness.
@@ -86,7 +101,6 @@ console.log("Installed tarball: eight browser providers, declarations and offlin
 // Exercise the installed CLI using the actual MCP client/stdio protocol.
 const { Client } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/client/index.js")).href)
 const { StdioClientTransport } = await import(pathToFileURL(require.resolve("@modelcontextprotocol/sdk/client/stdio.js")).href)
-const scratch = await mkdtemp(join(tmpdir(), "maxrouter-installed-mcp-"))
 const client = new Client({ name: "installed-package-smoke", version: "1.0.0" })
 const transport = new StdioClientTransport({ command: process.execPath, args: [resolve(pkgPath, "..", "bin/maxrouter-mcp.mjs")], env: { ...process.env, MAXROUTER_CONFIG_DIR: scratch }, stderr: "pipe" })
 try {
@@ -115,7 +129,13 @@ try {
   await rm(scratch, { recursive: true, force: true })
 }
 
-const typeSmoke = resolve(consumer, "maxrouter-harness-types.mts")
+// The type-check file must live under the consumer so tsc resolves
+// "maxrouter/harness" from the consumer's node_modules, but writing a
+// fixed filename there would overwrite (and then delete) a real user
+// file of that name. A unique mkdtemp directory inside the consumer
+// can never collide with or remove pre-existing consumer files.
+const typeSmokeDir = await mkdtemp(join(consumer, ".maxrouter-package-smoke-"))
+const typeSmoke = join(typeSmokeDir, "maxrouter-harness-types.mts")
 await writeFile(typeSmoke, `import { BrowserHarness, type HarnessChat, MAX_HARNESS_CALLS, rememberConnection, type ConnectionSaveResult } from "maxrouter/harness"
 const harness = new BrowserHarness({ connections: {} })
 const save: Promise<ConnectionSaveResult> = rememberConnection("gemma", "11111111-1111-4111-8111-111111111111")
@@ -131,4 +151,4 @@ void bad
 try {
   execFileSync(process.execPath, [fileURLToPath(new URL("../node_modules/typescript/bin/tsc", import.meta.url)), "--noEmit", "--module", "NodeNext", "--moduleResolution", "NodeNext", "--target", "ES2022", "--strict", typeSmoke], { stdio: "pipe" })
   console.log("Installed harness: strict TypeScript declarations and fixed-site types OK")
-} finally { await rm(typeSmoke, { force: true }) }
+} finally { await rm(typeSmokeDir, { recursive: true, force: true }) }

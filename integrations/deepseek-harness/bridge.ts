@@ -1562,3 +1562,31 @@ export function sanitizedAbortReason(): Error {
   reason.stack = undefined
   return reason
 }
+
+/**
+ * Await `work`, but stop waiting promptly when `signal` aborts. The
+ * underlying work is NOT cancelled (catalogue discovery is coalesced
+ * across callers and sends no chat; one caller aborting must not kill
+ * another caller's discovery) — only this caller's wait ends, with the
+ * sanitized abort stub. The abort listener is always removed when the
+ * wait settles either way: a long-lived host signal reused across many
+ * turns must not accumulate one listener per resolve/gate call.
+ */
+export async function awaitWithAbort<T>(
+  work: Promise<T>, signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return work
+  if (signal.aborted) throw sanitizedAbortReason()
+  let onAbort: (() => void) | undefined
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(sanitizedAbortReason())
+        signal.addEventListener("abort", onAbort, { once: true })
+      }),
+    ])
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort)
+  }
+}

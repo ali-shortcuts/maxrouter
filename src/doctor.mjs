@@ -1,4 +1,4 @@
-import { access, lstat, readFile, stat } from "node:fs/promises"
+import { access, lstat, stat } from "node:fs/promises"
 import { constants } from "node:fs"
 import { SITES, selectorMap, mappingReport } from "./browser/sites.mjs"
 import { readBrowserConfig, configTrustReport, executablePathIssues } from "./browser/config.mjs"
@@ -10,6 +10,7 @@ import { buildInfo } from "./core/version.mjs"
 import { MODEL_TEST_TIERS, activeToolOptIn, toolOptInGuidance } from "./browser/model-tests.mjs"
 import { testedFlagsOf } from "./browser/provider.mjs"
 import { bugMonitorEnabled, bugMonitorPaths, bugMonitorSummary, siteBugMonitorSummary } from "./browser/bug-monitor.mjs"
+import { localFileTrustIssues, readBoundedLocalText, trustIssueRefuses } from "./browser/local-text.mjs"
 import { EXISTING_BROWSER_CHAT_SITES, sendExistingBrowserCommand } from "./browser/existing-browser.mjs"
 import { existingBrowserDoctorGuidance } from "./browser/existing-browser-guidance.mjs"
 
@@ -654,9 +655,18 @@ async function bugMonitorReport() {
   }
 }
 // Bug-monitor health: folder writable, last-event age,
-// summary-file vs timeline consistency, self-test state. Read-only:
-// doctor never creates the folder or writes a particle; the
-// synthetic self-test is the explicit `bugs self-test` command.
+// summary-file vs timeline consistency, timeline integrity,
+// self-test state. Read-only: doctor never creates the folder or
+// writes a particle; the synthetic self-test is the explicit
+// `bugs self-test` command. The summary file is read through the
+// bounded, symlink-refusing local-text helper (never an unbounded
+// readFile that follows a planted symlink), and "healthy" must
+// reflect corruption exactly: dropped/oversized timeline lines,
+// duplicate/missing/out-of-order global sequence, started-without-
+// terminal particles, and a missing/stale/oversized/untrusted/
+// invalid summary file each make the check warn with the named
+// reason instead of reading as healthy.
+const BUG_SUMMARY_MAX_BYTES = 1_048_576
 export async function bugMonitorHealthCheck(summary, now = Date.now(), { root } = {}) {
   const paths = bugMonitorPaths(root ? { root } : {})
   const dir = paths.events.slice(0, paths.events.length
@@ -664,7 +674,8 @@ export async function bugMonitorHealthCheck(summary, now = Date.now(), { root } 
   let folderState = "unknown"
   try {
     const dirStat = await lstat(dir)
-    if (!dirStat.isDirectory() || dirStat.isSymbolicLink())
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()
+      || localFileTrustIssues({ dir: dirStat }).some(trustIssueRefuses))
       folderState = "unsafe"
     else {
       await access(dir, constants.W_OK)
@@ -675,28 +686,99 @@ export async function bugMonitorHealthCheck(summary, now = Date.now(), { root } 
       : error?.code === "EACCES" || error?.code === "EPERM"
         ? "not-writable" : "unknown"
   }
-  let consistent = null
+  let consistent = false
+  let summaryState = "unreadable"
   try {
-    const fileSummary = JSON.parse(await readFile(paths.summary, "utf8"))
-    consistent = fileSummary?.totals?.events === summary?.totals?.events
-      && fileSummary?.totals?.failures === summary?.totals?.failures
-      && fileSummary?.totals?.successes === summary?.totals?.successes
+    const text = readBoundedLocalText(paths.summary,
+      BUG_SUMMARY_MAX_BYTES, {
+        unreadable: "BUG_SUMMARY_UNREADABLE",
+        tooLarge: "BUG_SUMMARY_OVERSIZED",
+        untrusted: "BUG_SUMMARY_UNTRUSTED"
+      })
+    if (text === null) {
+      // No summary file: consistent only when there is also no
+      // timeline evidence it should summarize. A missing summary
+      // beside recorded events (or a timeline file at all) is
+      // corruption, named as such.
+      const timelineExists = await lstat(paths.events)
+        .then(() => true, () => false)
+      consistent = !timelineExists
+        && (summary?.totals?.events ?? 0) === 0
+        && (summary?.selfTest?.count ?? 0) === 0
+      summaryState = consistent ? "absent-empty" : "missing"
+    } else {
+      let fileSummary = null
+      try { fileSummary = JSON.parse(text) } catch { /* invalid below */ }
+      if (!fileSummary || typeof fileSummary !== "object"
+        || Array.isArray(fileSummary)) {
+        summaryState = "invalid"
+      } else {
+        // Stale means the file no longer describes the retained
+        // timeline: totals alone can coincide after rotation or a
+        // planted rewrite, so sequence range, first/last event,
+        // integrity counters, self-test count and generation time
+        // must all agree with the derived summary.
+        const integrity = summary?.integrity ?? {}
+        const fileIntegrity = fileSummary.integrity ?? {}
+        const generatedAt = Date.parse(fileSummary.generatedAt ?? "")
+        consistent = fileSummary.totals?.events === summary?.totals?.events
+          && fileSummary.totals?.failures === summary?.totals?.failures
+          && fileSummary.totals?.successes === summary?.totals?.successes
+          && (fileSummary.seqRange?.first ?? null)
+            === (summary?.seqRange?.first ?? null)
+          && (fileSummary.seqRange?.last ?? null)
+            === (summary?.seqRange?.last ?? null)
+          && (fileSummary.firstAt ?? null) === (summary?.firstAt ?? null)
+          && (fileSummary.lastAt ?? null) === (summary?.lastAt ?? null)
+          && (fileSummary.selfTest?.count ?? 0)
+            === (summary?.selfTest?.count ?? 0)
+          && ["droppedLines", "duplicateGlobalSeq", "missingGlobalSeq",
+            "outOfOrderGlobalSeq", "startedWithoutTerminal"]
+            .every((key) => (fileIntegrity[key] ?? 0)
+              === (integrity[key] ?? 0))
+          && (fileIntegrity.oversized === true)
+            === (integrity.oversized === true)
+          && !Number.isNaN(generatedAt)
+          && (!summary?.lastAt || generatedAt >= Date.parse(summary.lastAt))
+        summaryState = consistent ? "consistent" : "stale"
+      }
+    }
   } catch (error) {
-    consistent = error?.code === "ENOENT"
-      ? (summary?.totals?.events ?? 0) === 0 : false
+    consistent = false
+    summaryState = error?.message === "BUG_SUMMARY_OVERSIZED" ? "oversized"
+      : error?.message === "BUG_SUMMARY_UNTRUSTED" ? "untrusted"
+      : "unreadable"
   }
+  const integrity = summary?.integrity ?? {}
+  const integrityIssues = [
+    ...(integrity.droppedLines > 0
+      ? [`droppedLines=${integrity.droppedLines}`] : []),
+    ...(integrity.oversized === true ? ["oversized=true"] : []),
+    ...(integrity.duplicateGlobalSeq > 0
+      ? [`duplicateGlobalSeq=${integrity.duplicateGlobalSeq}`] : []),
+    ...(integrity.missingGlobalSeq > 0
+      ? [`missingGlobalSeq=${integrity.missingGlobalSeq}`] : []),
+    ...(integrity.outOfOrderGlobalSeq > 0
+      ? [`outOfOrderGlobalSeq=${integrity.outOfOrderGlobalSeq}`] : []),
+    ...(integrity.startedWithoutTerminal > 0
+      ? [`startedWithoutTerminal=${integrity.startedWithoutTerminal}`] : [])
+  ]
   const lastAt = summary?.lastAt ?? null
   const lastEventAgeMs = lastAt && !Number.isNaN(Date.parse(lastAt))
     ? Math.max(0, now - Date.parse(lastAt)) : null
   const recordingEnabled = bugMonitorEnabled()
   const healthy = folderState === "writable" && consistent === true
     && recordingEnabled && !summary?.error
+    && integrityIssues.length === 0
   return {
     id: "bug-monitor-health", ok: true,
     warning: !healthy,
     detail: `bug-monitor folder=${folderState} recording=${recordingEnabled ? "on" : "off"}`
       + ` lastEventAgeMs=${lastEventAgeMs ?? "none"}`
       + ` summaryConsistent=${consistent}`
+      + ` summaryState=${summaryState}`
+      + ` integrityIssues=${integrityIssues.length
+        ? integrityIssues.join(",") : "none"}`
       + ` selfTests=${summary?.selfTest?.count ?? 0}`
       + ` lastSelfTestAt=${summary?.selfTest?.lastAt ?? "never"}`
       + (healthy ? "; run maxrouter bugs report for per-site verdicts."

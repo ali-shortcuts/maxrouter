@@ -147,23 +147,32 @@ function siteIdOf(value) {
   return typeof site === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(site)
     ? site : null
 }
+// Bidi/zero-width/format controls have no place in a display
+// label: overrides and isolates reorder the rendered title, and
+// zero-width/soft-hyphen/BOM characters make two different labels
+// look identical. Refused, never stripped-and-echoed.
+const LABEL_FORBIDDEN = /[@=;<>\\/"'`\u0000-\u001f\u007f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/
+// Checked against the raw label too: whitespace collapsing would
+// otherwise erase a BOM (JS \s matches U+FEFF) before the check.
+const LABEL_FORMAT = /[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]/
 // Display label only: bounded, and an email/cookie/URL-shaped label
 // is refused and shown as "Account N" instead of being echoed.
 export function safeAccountLabel(label, slot = 1) {
   const fallback = `Account ${Number.isInteger(slot) && slot >= 1 ? slot : 1}`
-  if (typeof label !== "string") return fallback
+  if (typeof label !== "string" || LABEL_FORMAT.test(label))
+    return fallback
   const cleaned = label.trim().replace(/\s+/g, " ")
   if (!cleaned || cleaned.length > 40
-    || /[@=;<>\\/"'`\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\u200e\u200f]/.test(cleaned)
+    || LABEL_FORBIDDEN.test(cleaned)
     || cleaned.includes("://")) return fallback
   return cleaned
 }
 function siteLabelOf(account, site) {
   const raw = account?.siteLabel
-  if (typeof raw !== "string") return site
+  if (typeof raw !== "string" || LABEL_FORMAT.test(raw)) return site
   const cleaned = raw.trim().replace(/\s+/g, " ").slice(0, 40)
-  return cleaned && !/[@=;<>\\/"'`\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\u200e\u200f]/.test(cleaned)
-    ? cleaned : site
+  return cleaned && !LABEL_FORBIDDEN.test(cleaned)
+    && !cleaned.includes("://") ? cleaned : site
 }
 // Normalise one account descriptor from either registry shape
 // ({id, slot, isActive}) or projection shape ({accountId, index,

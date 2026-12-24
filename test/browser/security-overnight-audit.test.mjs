@@ -121,6 +121,11 @@ describe("existing-browser token trust", () => {
   test.skipIf(process.platform === "win32")("wrapper quoting cannot expand a crafted install path", async () => {
     await withTemp(async (dir) => {
       const packageRoot = join(dir, "pkg-$(touch-pwned)`id`")
+      // Setup now validates the native-host script exists before
+      // writing, so the crafted install path holds a real one.
+      await mkdir(join(packageRoot, "bin"), { recursive: true })
+      await writeFile(join(packageRoot, "bin", "maxrouter-native-host.mjs"),
+        "// fixture native host\n")
       await setupExistingBrowser(setupArgs(dir, { packageRoot }))
       const wrapper = await readFile(
         join(dir, "config", "maxrouter-native-host.sh"), "utf8")

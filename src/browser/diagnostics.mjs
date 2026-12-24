@@ -1,6 +1,6 @@
 import { chmod, link, lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises"
 import { randomUUID } from "node:crypto"
-import { dirname, join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { ensureProfileRootMigrated, bugDirectoryForRoot, activeBugDirectory } from "./profiles.mjs"
 import { validFingerprint } from "./hardening.mjs"
 import { localFileTrustIssues, trustIssueRefuses, renameAtomic, isHardlinked } from "./local-text.mjs"
@@ -243,12 +243,23 @@ export function diagnosticsLogPath(siteId, { root } = {}) {
   return join(dir, `${siteId}.jsonl`)
 }
 const unsafe = () => new Error("BROWSER_DIAGNOSTICS_UNSAFE: diagnostics directory or log is a symlink, not owned by this user, or world-writable; it was not read or written")
-async function privateDir(path) {
+// Same parent-chmod ownership boundary as the bug monitor: the
+// diagnostics folder itself is tightened to 0700, but its parent
+// only when MaxRouter created it in this call or it is an owned
+// root (maxrouter/browser). A pinned root can put the folder
+// directly under $HOME or /; that pre-existing user directory is
+// verified and left exactly as found, never chmod-ed.
+const OWNED_ROOT_DIR_NAMES = new Set(["maxrouter", "browser"])
+async function privateDir(path, { parent = false } = {}) {
+  const existedBefore = await lstat(path).then(() => true,
+    (error) => error?.code === "ENOENT" ? false : true)
   await mkdir(path, { recursive: true, mode: 0o700 })
   const stat = await lstat(path)
   if (!stat.isDirectory() || stat.isSymbolicLink()
     || localFileTrustIssues({ dir: stat }).some(trustIssueRefuses)) throw unsafe()
-  if (process.platform !== "win32" && (stat.mode & 0o7777) !== 0o700) {
+  const mayTighten = !parent || !existedBefore
+    || OWNED_ROOT_DIR_NAMES.has(basename(path))
+  if (mayTighten && process.platform !== "win32" && (stat.mode & 0o7777) !== 0o700) {
     try { await chmod(path, 0o700) } catch { throw unsafe() }
     const tightened = await lstat(path)
     if (!tightened.isDirectory() || tightened.isSymbolicLink()
@@ -284,7 +295,7 @@ function appendJsonlLog(path, siteId, entry, limit, retainLine) {
   const prior = appendChains.get(path) || Promise.resolve()
   const next = prior.then(async () => {
     const dir = dirname(path)
-    await privateDir(dirname(dir))
+    await privateDir(dirname(dir), { parent: true })
     await privateDir(dir)
     return withDiagnosticsLock(dir, () =>
       appendJsonlLogNow(path, siteId, entry, limit, retainLine))
@@ -370,7 +381,7 @@ async function withDiagnosticsLock(dir, operation) {
 }
 async function appendJsonlLogNow(path, siteId, entry, limit, retainLine) {
   const dir = dirname(path)
-  await privateDir(dirname(dir))
+  await privateDir(dirname(dir), { parent: true })
   await privateDir(dir)
   let lines = []
   let existing = null

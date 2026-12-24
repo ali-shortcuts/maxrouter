@@ -1,15 +1,18 @@
-import { chmod, lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises"
+import { lstat, open, readFile, realpath, rename, unlink } from "node:fs/promises"
 import { constants as fsConstants } from "node:fs"
 import { randomUUID } from "node:crypto"
-import { basename, dirname, join, resolve } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import { SITES } from "./sites.mjs"
 import { buildInfo } from "../core/version.mjs"
 import { runDoctor } from "../doctor.mjs"
 import {
-  bugMonitorEnabled, bugMonitorPaths, exportBugMonitor, readBugEvents,
-  siteBugMonitorSummary
+  bugMonitorEnabled, bugMonitorPaths, ensureBugMonitorDirectory,
+  exportBugMonitor, readBugEvents, siteBugMonitorSummary
 } from "./bug-monitor.mjs"
+import {
+  configDir, legacyConfigDir, previousConfigDir
+} from "./config.mjs"
 import {
   diagnosticsLogPath, sanitizedBugRecord, sanitizedStateCounts
 } from "./diagnostics.mjs"
@@ -233,6 +236,8 @@ const VERDICT_STATES = new Set(["working", "blocked-login",
   "blocked-layout", "blocked-catalogue", "bridge-down",
   "unsupported-by-design", "blocked-human-verification",
   "blocked-terms", "blocked-network", "blocked-uncertain",
+  "blocked-quota", "blocked-owner-choice", "blocked-launch",
+  "blocked-timeout", "cancelled",
   "blocked-other", "unknown-no-evidence"])
 const isoOrNull = (value) => typeof value === "string"
   && !Number.isNaN(Date.parse(value))
@@ -257,7 +262,10 @@ function verdictsOf(value) {
       events: boundedInt(entry.events, 1_000_000) ?? 0,
       successes: boundedInt(entry.successes, 1_000_000) ?? 0,
       failures: boundedInt(entry.failures, 1_000_000) ?? 0,
+      cancelled: boundedInt(entry.cancelled, 1_000_000) ?? 0,
       lastSuccessAt: isoOrNull(entry.lastSuccessAt),
+      lastChatSuccessAt: isoOrNull(entry.lastChatSuccessAt),
+      lastCancelledAt: isoOrNull(entry.lastCancelledAt),
       lastFailureAt: isoOrNull(entry.lastFailureAt),
       lastFailure: failure ? {
         timestamp: isoOrNull(failure.timestamp),
@@ -604,17 +612,98 @@ export async function collectBugBundle({ root, doctor = runDoctor } = {}) {
   }
 }
 
-async function privateDir(path) {
-  await mkdir(path, { recursive: true, mode: 0o700 })
-  const stat = await lstat(path)
-  if (!stat.isDirectory() || stat.isSymbolicLink()
-    || localFileTrustIssues({ dir: stat }).some(trustIssueRefuses))
-    throw unsafe()
-  if (process.platform !== "win32" && (stat.mode & 0o7777) !== 0o700) {
-    try { await chmod(path, 0o700) } catch { throw unsafe() }
-    const tightened = await lstat(path)
-    if (!tightened.isDirectory() || tightened.isSymbolicLink()
-      || (tightened.mode & 0o7777) !== 0o700) throw unsafe()
+// `--out` must never replace a canonical MaxRouter file: one flag
+// typo naming the monitor timeline, the summary, a per-site
+// diagnostics log, browser.json or the existing-browser token would
+// otherwise destroy exactly the evidence/config the bundle exists
+// to preserve, and any target inside the config directory risks the
+// same for files added later. Refusal is precise and happens before
+// the monitor export side effect; nothing is written or touched.
+const CONFIG_FILE_LABELS = Object.freeze({
+  "browser.json": "browser.json config file",
+  "existing-browser.token": "existing-browser token file",
+  "connections.json": "connections.json config file",
+  "accounts.json": "accounts.json config file",
+  "model-test-claims.json": "model-test-claims.json config file",
+  "com.maxrouter.browser.json": "native-messaging host manifest",
+  "maxrouter-native-host.bat": "native-messaging host launcher",
+  "maxrouter-native-host.sh": "native-messaging host launcher",
+  "maxrouter-existing-browser.reg": "native-messaging registry file"
+})
+const normalizePath = (path) => process.platform === "win32"
+  ? resolve(path).toLowerCase() : resolve(path)
+// Every spelling of one path that could name the same file: the
+// resolved lexical form, the realpath form when it exists, and the
+// realpath-parent form (a symlinked parent directory pointing into
+// the config/monitor folder, target not yet created).
+async function pathForms(path) {
+  const forms = new Set([normalizePath(path)])
+  try { forms.add(normalizePath(await realpath(path))) } catch { /* absent */ }
+  try {
+    forms.add(normalizePath(join(await realpath(dirname(path)),
+      basename(path))))
+  } catch { /* parent absent: lexical form already checked */ }
+  return forms
+}
+async function refuseCanonicalBundleTarget(path, root, defaultDir) {
+  const refused = (what) => new Error(
+    `BROWSER_BUG_MONITOR_TARGET_REFUSED: --out ${what}; the bundle `
+    + "was not written and that file was not touched. Choose a "
+    + "different --out path outside the MaxRouter config directory, "
+    + "then try again")
+  const configDirs = new Set()
+  for (const candidate of [
+    () => configDir(), () => previousConfigDir(), () => legacyConfigDir(),
+    () => basename(root) === "browser"
+      ? join(dirname(root), "config") : join(root, "config"),
+    () => join(dirname(defaultDir), "config")
+  ]) {
+    try {
+      const dir = candidate()
+      if (dir) configDirs.add(resolve(dir))
+    } catch { /* an unusable env dir names no canonical file here */ }
+  }
+  const canonicalFiles = new Map()
+  const addFile = (file, label) => {
+    if (file && !canonicalFiles.has(normalizePath(file)))
+      canonicalFiles.set(normalizePath(file), label)
+  }
+  for (const paths of [bugMonitorPaths({ root }),
+    (() => { try { return bugMonitorPaths() } catch { return null } })()]) {
+    if (!paths) continue
+    addFile(paths.events, "bug-monitor timeline (maxrouter-bugs.jsonl)")
+    addFile(paths.summary,
+      "bug-monitor summary (maxrouter-bugs-summary.json)")
+    const dir = dirname(paths.events)
+    addFile(join(dir, ".maxrouter-bugs.lock"), "bug-monitor lock file")
+    addFile(join(dir, ".maxrouter-diagnostics.lock"),
+      "diagnostics lock file")
+  }
+  for (const site of SITES) {
+    addFile(diagnosticsLogPath(site.id, { root }),
+      `per-site diagnostics log (${site.id}.jsonl)`)
+    try {
+      addFile(diagnosticsLogPath(site.id),
+        `per-site diagnostics log (${site.id}.jsonl)`)
+    } catch { /* default root unusable; explicit root already added */ }
+  }
+  for (const dir of configDirs)
+    for (const [name, label] of Object.entries(CONFIG_FILE_LABELS))
+      addFile(join(dir, name), label)
+  const targetForms = await pathForms(path)
+  for (const [file, label] of canonicalFiles) {
+    const fileForms = await pathForms(file)
+    if ([...targetForms].some((form) => fileForms.has(form)))
+      throw refused(`resolves to MaxRouter's canonical ${label}`)
+  }
+  for (const dir of configDirs) {
+    const dirForms = await pathForms(dir)
+    for (const form of targetForms) for (const dirForm of dirForms) {
+      const rel = relative(dirForm, form)
+      if (!rel || (rel !== ".." && !rel.startsWith(`..${sep}`)
+        && !isAbsolute(rel)))
+        throw refused("is inside MaxRouter's config directory")
+    }
   }
 }
 
@@ -623,7 +712,9 @@ async function privateDir(path) {
  * the diagnostics folder beside the monitor files; `--out` may name
  * another regular file the owner chooses (parent must already
  * exist). A symlinked/hardlinked/directory target is refused and
- * never followed or overwritten.
+ * never followed or overwritten, and so is any `--out` resolving to
+ * a canonical monitor/config/token file or inside the config
+ * directory.
  */
 export async function writeBugBundle({ root, out = null, doctor } = {}) {
   // Migrate a legacy-only root BEFORE naming the target: collecting
@@ -636,9 +727,9 @@ export async function writeBugBundle({ root, out = null, doctor } = {}) {
   if (out) {
     const stat = await lstat(dir).catch(() => null)
     if (!stat?.isDirectory() || stat.isSymbolicLink()) throw unsafe()
+    await refuseCanonicalBundleTarget(path, root, defaultDir)
   } else {
-    await privateDir(dirname(defaultDir))
-    await privateDir(defaultDir)
+    await ensureBugMonitorDirectory(defaultDir)
   }
   let existing = null
   try { existing = await lstat(path) }

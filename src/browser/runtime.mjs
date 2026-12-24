@@ -283,13 +283,18 @@ function stashedPreciseRefusal(entry, keys) {
 // establishment and then proceed sequentially on the one tab. The last
 // instance to dispose closes the shared browsers.
 const sharedBySite = new Map()
+// Instances that have owned a started Connect flow: their
+// runtime.authorization reads null after release, exactly as the
+// former per-instance field did, while an instance that never
+// owned a flow reads undefined when none is pending.
+const authorizationOwners = new WeakSet()
 function sharedState(siteId) {
   if (!sharedBySite.has(siteId)) {
     sharedBySite.set(siteId, {
       contexts: new Map(), starting: new Map(), queues: new Map(), queueDepths: new Map(),
       cataloguePages: new Map(), catalogues: new Map(), pools: new Map(),
       discoveryInFlight: new Map(), lastDiscoveryErrorByProfile: new Map(),
-      connectedPages: new Map(), closedContexts: new Set(), probeLanes: new Map(), challengeGates: new Map(), reconcileChains: new Map(), stallTrackers: new Map(), draftResumePages: new WeakMap(), pendingSignInProfiles: new Set(), gateClosing: new Map(), closingPromises: new Map(), workLeases: new Map(), lastDiscoveryError: null, lastDiscoveryErrorProfile: null, refs: 0, reaper: null, checkpointStore: null, durableActivity: null, durableRefresh: null, durableRefreshStore: null
+      connectedPages: new Map(), closedContexts: new Set(), probeLanes: new Map(), challengeGates: new Map(), reconcileChains: new Map(), stallTrackers: new Map(), draftResumePages: new WeakMap(), pendingSignInProfiles: new Set(), gateClosing: new Map(), closingPromises: new Map(), workLeases: new Map(), authorization: undefined, bugMonitorFlows: new WeakSet(), lastDiscoveryError: null, lastDiscoveryErrorProfile: null, refs: 0, reaper: null, checkpointStore: null, durableActivity: null, durableRefresh: null, durableRefreshStore: null
     })
   }
   return sharedBySite.get(siteId)
@@ -734,6 +739,27 @@ export class BrowserRuntime {
     })
     const shared = this.shared = sharedState(siteId)
     shared.refs++
+    // The pending Connect flow is shared per site, like the
+    // contexts/queues/pools below: two runtime instances for one
+    // site must never run concurrent Connect flows against the one
+    // shared window/profile state. The accessor preserves the
+    // runtime.authorization surface; only the owning instance may
+    // release its pending flow (a non-owner assignment is ignored),
+    // and a claim never overwrites a flow already pending.
+    Object.defineProperty(this, "authorization", {
+      enumerable: true,
+      get: () => shared.authorization
+        ?? (authorizationOwners.has(this) ? null : undefined),
+      set: (value) => {
+        if (value === null) {
+          if (shared.authorization?.owner === this) {
+            shared.authorization = null
+            authorizationOwners.add(this)
+          }
+        } else if (value && !shared.authorization)
+          shared.authorization = value
+      }
+    })
     this.contexts = shared.contexts
     this.starting = shared.starting
     this.queues = shared.queues
@@ -812,7 +838,7 @@ export class BrowserRuntime {
     this.bugMonitor = null
     this.bugMonitorHost = null
     this.pendingBugRecords = new Set()
-    this.bugMonitorFlows = new WeakSet()
+    this.bugMonitorFlows = shared.bugMonitorFlows ??= new WeakSet()
     this.bugRecordedErrors = new WeakSet()
     this.stallClock = null
     this.stallSleep = null
@@ -1641,12 +1667,42 @@ export class BrowserRuntime {
     const profileHash = digest(`profile\0${this.site.id}\0${profile}`)
     const candidates = []
     for (const listed of await store.list(this.site.id)) {
-      if (listed.corrupt || listed.expired || !listed.checkpointId) continue
-      const candidate = await store.load(this.site.id, listed.checkpointId).catch(() => null)
-      if (!candidate) continue
-      if (candidate.conversationKeyHash === conversationKeyHash
-        && candidate.agentHash === agentHash && candidate.profileHash === profileHash)
-        candidates.push(candidate)
+      if (listed.corrupt || !listed.checkpointId) continue
+      // Expired records load as evidence (allowExpired) so identity
+      // can be proven before expiry is judged: skipping them here
+      // would let an expired uncertain turn be resent as fresh
+      // after a restart. A load failure is never cached as absent:
+      // only a file deleted between list and load is absent, every
+      // other failure fails closed and lookupDone stays false, so
+      // the next lookup re-scans instead of trusting a permanent
+      // negative verdict.
+      let candidate
+      try {
+        candidate = await store.load(this.site.id, listed.checkpointId,
+          { allowExpired: true })
+      } catch (error) {
+        if (error?.checkpointCode === "BROWSER_CHECKPOINT_NOT_FOUND") continue
+        throw error
+      }
+      if (candidate.conversationKeyHash !== conversationKeyHash
+        || candidate.agentHash !== agentHash
+        || candidate.profileHash !== profileHash) continue
+      if (listed.expired) {
+        // Expiry refuses resume; it does not erase the proof a
+        // turn may have landed. A reconciliation-bound checkpoint
+        // fails closed precisely (the tracker keeps its ID, so
+        // repeat lookups refuse the same way) instead of being
+        // skipped for a fresh dispatchable checkpoint. An expired
+        // clean boundary is prune-able and allows a fresh start.
+        if (requiresReconciliation(candidate)) {
+          tracker.checkpointId = candidate.checkpointId
+          throw this.tagStall(new Error(
+            "BROWSER_CHECKPOINT_EXPIRED: the checkpoint lifetime elapsed while its dispatch outcome was still unrecorded; the turn may have landed and will not be resent or replaced as fresh; start a new conversation explicitly"),
+            candidate)
+        }
+        continue
+      }
+      candidates.push(candidate)
     }
     // Restart selection is lineage-aware, not latest-wins: a switch
     // parent is retired (switched) AFTER its live child is created,
@@ -2209,49 +2265,67 @@ export class BrowserRuntime {
     tracker.paused = "challenge"
     tracker.lastStallAt = this.stallNow()
     tracker.consecutiveStalls++
-    // Shared challenge credit (lane D): repeated pauses and flaps in
-    // one host turn draw one captchaWaitMs pool in total.
-    const boundedWaitMs = deadline
-      ? Math.min(waitMs ?? deadline.challengeRemainingMs(),
-          deadline.challengeRemainingMs())
-      : waitMs ?? (this.options.captchaWaitMs || CAPTCHA_WAIT_MS)
-    if (deadline && boundedWaitMs <= 0)
-      throw stallError("BROWSER_STALL_PAUSED_RESUMABLE", {
-        checkpointId: checkpoint?.checkpointId, challengeWaiting: true,
-        detail: "the shared human-challenge pause budget for this host turn is exhausted; the checkpoint is preserved and nothing was resent" })
-    const endChallenge = deadline?.beginChallenge()
-    let result
     try {
-      result = await pauseForChallenge({
-        store: this.store(), checkpoint, page,
-        probeChallenge: () => hasVisibleChallenge(page),
-        notify: async (payload) => this.notifyPause(true, entry, "challenge", payload),
-        waitMs: boundedWaitMs,
-        pollMs: this.stallPollMs, dispatchState, signal,
-        clock: () => this.stallNow(),
-        ...(this.stallSleep ? { sleep: this.stallSleep } : {})
-      })
-    } finally { endChallenge?.() }
-    tracker.paused = null
-    tracker.checkpointId = result.checkpoint.checkpointId
-    this.notifyPause(false, entry, "challenge", { checkpointId: result.checkpoint.checkpointId })
-    return result
+      // Shared challenge credit (lane D): repeated pauses and flaps in
+      // one host turn draw one captchaWaitMs pool in total.
+      const boundedWaitMs = deadline
+        ? Math.min(waitMs ?? deadline.challengeRemainingMs(),
+            deadline.challengeRemainingMs())
+        : waitMs ?? (this.options.captchaWaitMs || CAPTCHA_WAIT_MS)
+      if (deadline && boundedWaitMs <= 0)
+        throw stallError("BROWSER_STALL_PAUSED_RESUMABLE", {
+          checkpointId: checkpoint?.checkpointId, challengeWaiting: true,
+          detail: "the shared human-challenge pause budget for this host turn is exhausted; the checkpoint is preserved and nothing was resent" })
+      const endChallenge = deadline?.beginChallenge()
+      let result
+      try {
+        result = await pauseForChallenge({
+          store: this.store(), checkpoint, page,
+          probeChallenge: () => hasVisibleChallenge(page),
+          notify: async (payload) => this.notifyPause(true, entry, "challenge", payload),
+          waitMs: boundedWaitMs,
+          pollMs: this.stallPollMs, dispatchState, signal,
+          clock: () => this.stallNow(),
+          ...(this.stallSleep ? { sleep: this.stallSleep } : {})
+        })
+      } finally { endChallenge?.() }
+      tracker.paused = null
+      tracker.checkpointId = result.checkpoint.checkpointId
+      this.notifyPause(false, entry, "challenge", { checkpointId: result.checkpoint.checkpointId })
+      return result
+    } finally {
+      // Expiry/abort/budget-exhausted throws end the in-call pause:
+      // the live tracker must not stay paused (the profile would
+      // read busy/challenge forever). Resumability is carried by
+      // the durable paused-challenge checkpoint, not this flag.
+      if (tracker.paused === "challenge") tracker.paused = null
+    }
   }
   async pauseRelogin({ profile, identity, entry, checkpoint, kind, code }) {
     const tracker = this.tracker(profile, identity)
     tracker.paused = "login"
     tracker.lastStallAt = this.stallNow()
     tracker.consecutiveStalls++
-    const plan = await pauseForRelogin({
-      store: this.store(), checkpoint, kind, clock: () => this.stallNow()
-    })
-    tracker.checkpointId = plan.checkpoint.checkpointId
-    this.notifyPause(true, entry, "login", {
-      checkpointId: plan.checkpoint.checkpointId, action: plan.action
-    })
-    const error = new Error(
-      `${code}: sign in manually in the open plugin browser window, then send the same turn again; the task checkpoint is preserved and resumes exactly where it stopped`)
-    throw this.tagStall(error, plan.checkpoint, { loginPhase: "preflight" })
+    try {
+      const plan = await pauseForRelogin({
+        store: this.store(), checkpoint, kind, clock: () => this.stallNow()
+      })
+      tracker.checkpointId = plan.checkpoint.checkpointId
+      this.notifyPause(true, entry, "login", {
+        checkpointId: plan.checkpoint.checkpointId, action: plan.action
+      })
+      const error = new Error(
+        `${code}: sign in manually in the open plugin browser window, then send the same turn again; the task checkpoint is preserved and resumes exactly where it stopped`)
+      throw this.tagStall(error, plan.checkpoint, { loginPhase: "preflight" })
+    } finally {
+      // This pause never waits in-call: it persists the durable
+      // paused-login checkpoint and throws its resumable error.
+      // Clear the live flag on every exit (including that throw
+      // and a pauseForRelogin failure) so the profile does not
+      // read busy forever; resume state stays in the checkpoint
+      // and preflight success still clears the flag as before.
+      if (tracker.paused === "login") tracker.paused = null
+    }
   }
   // Respectful serial pacing before submit: pacingDecision only ever
   // delays an explicit dispatch; it never retries anything itself.
@@ -2623,102 +2697,135 @@ export class BrowserRuntime {
   async #authorizeInner(mode = "browser", inlineCookies, bound = null) {
     if (!["browser", "cookies", "google", "cookie-paste"].includes(mode)) throw new Error("INVALID_BROWSER_AUTH_MODE")
     if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
-    if (this.authorization) {
+    const existing = this.shared.authorization
+    if (existing) {
       // A pending flow belongs to its account (or the legacy entry):
       // another account's authorize never receives its helper/profile.
-      const pendingBound = this.authorization.bound ?? null
+      // The pending flow is shared per site, so this guard also
+      // covers a flow started by another runtime instance.
+      const pendingBound = existing.bound ?? null
       if ((pendingBound?.accountId ?? null) !== (bound?.accountId ?? null)
         || (pendingBound?.profileId ?? null) !== (bound?.profileId ?? null))
         throw new Error("BROWSER_SIGN_IN_IN_PROGRESS: a connection for a different account is already pending; finish or cancel it before connecting this account — no profile was shared")
-      if (this.authorization.mode !== mode) throw new Error(`BROWSER_SIGN_IN_IN_PROGRESS: a ${this.authorization.mode} connection is already pending; finish or cancel it before starting a ${mode} connection`)
+      if (existing.mode !== mode) throw new Error(`BROWSER_SIGN_IN_IN_PROGRESS: a ${existing.mode} connection is already pending; finish or cancel it before starting a ${mode} connection`)
       // A supplied paste is a credential for a specific account: never drop
       // it silently and complete with the pending flow's earlier session.
       // The paste is neither retained nor compared; cancel first, then paste.
       if (typeof inlineCookies === "string") throw new Error("BROWSER_SIGN_IN_IN_PROGRESS: a cookie-paste connection is already pending; finish or cancel it before pasting different cookies — the new paste was not applied")
-      return this.authorization.opening
+      return existing.opening
     }
-    if (mode === "google" && manualGoogleStatus(this.site.id) !== "if-offered") {
-      // Duck.ai and G4F offer no Continue with Google button at all: this is
-      // the correct fail-closed outcome, not a missing feature. Name the site
-      // and its two real methods so the caller never guesses a Google button.
-      const reason = this.site.id === "duckai"
-        ? "Duck.ai does not offer Continue with Google; use guest access or paste own site cookies instead"
-        : this.site.id === "g4f"
-          ? "G4F Chat does not offer Continue with Google; use guest access or paste own site cookies instead"
-          : this.site.id === "t3-chat"
-            // not-observed, scoped to the guest landing/after-send
-            // page; the sign-in surface was never observed, so this
-            // is not a proven absence there.
-            ? "no Continue with Google was observed on the T3 Chat guest landing or after-send page, and its sign-in surface is unobserved; use guest access or paste own site cookies instead, and chat stays disabled until a reviewed map exists (BROWSER_MAPPING_REQUIRED)"
-            : this.site.id === "infinall"
-              // not-observed, not a proven absence: a Google GSI iframe
-              // and text were seen, but no visibly rendered button a
-              // user could click; the missing chat map is separate.
-              ? "no visibly rendered Continue with Google button has been observed on Infinall; use browser sign-in or paste own site cookies instead, and chat stays disabled until a reviewed map exists (BROWSER_MAPPING_REQUIRED)"
-              : "Google sign-in is not available in the reviewed website UI"
-      await this.recordBug({ step: "google-path", authPath: "google",
-        outcome: "not-reached", code: "BROWSER_GOOGLE_NOT_AVAILABLE",
-        googleReached: false, windowState: "not-opened",
-        profileState: "not-created", dispatchCount: 0 })
-      throw new Error(`BROWSER_GOOGLE_NOT_AVAILABLE: ${reason}. No fallback was started.`)
-    }
-    // Fail fast for the two auth paths when the chat map is missing.
-    // The browser/guest path keeps its setup-only launch for inspection, and
-    // the cookie-paste host path already opens no browser and no profile
-    // until a valid paste is accepted; Google and cookie-file paths must
-    // never create a profile and launch a browser for a connection that
-    // cannot confirm (Gaps G2, G4). No profile is created on this throw.
-    if ((mode === "google" || mode === "cookies") && this.mappingRequired()) {
-      await this.recordBug({ step: mode === "google" ? "google-path" : "cookie-import",
-        authPath: mode, outcome: "not-reached", code: "BROWSER_MAPPING_REQUIRED",
-        googleReached: mode === "google" ? false : null,
-        windowState: "not-opened", profileState: "not-created", dispatchCount: 0 })
-      throw new Error(mode === "google" && this.site.id === "arena"
-        ? "BROWSER_MAPPING_REQUIRED: the Google path cannot confirm a connection until a reviewed chat map is implemented; no browser was opened, no profile was created, and Continue with Google was not reached. For signed-in mapping, use Connect website (browser setup) and click Continue with Google yourself inside the isolated browser only if Arena offers it, or run the Arena menu inspector (npm run inspect:arena) on your own computer. No guest or cookie fallback was started. This stage was recorded in maxrouter-bugs.jsonl. See docs/ARENA-RUNBOOK.md."
-        : "BROWSER_MAPPING_REQUIRED: this path cannot confirm a connection until a reviewed chat map is implemented; no browser was opened and no profile was created; see docs/BROWSER-MAPPING.md")
-    }
-    // Inline cookie paste (owner rule): when the host passes the pasted
-    // export with the call, the whole export is validated BEFORE any
-    // browser launch or profile creation. Invalid text throws here with
-    // no pending setup, no helper server and no browser. A host that
-    // passes nothing keeps the loopback helper-page flow below.
-    const inline = mode === "cookie-paste" && typeof inlineCookies === "string"
-    if (inline) {
-      try {
-        const rows = parseSiteCookies(inlineCookies, this.site)
-        await this.recordBug({ step: "cookie-validate", authPath: "cookie-paste",
-          outcome: "succeeded", code: "COOKIE_VALIDATE_OK",
-          counts: cookieMonitorCounts(rows),
-          windowState: "not-opened", profileState: "not-created", dispatchCount: 0 })
-      } catch (error) {
-        await this.recordBug({ step: "cookie-validate", authPath: "cookie-paste",
-          outcome: "fail-closed",
-          code: String(error?.message || "COOKIE_IMPORT_INVALID").split(":", 1)[0],
-          detailRule: typeof error?.rule === "string" ? error.rule : null,
-          ...(Number.isInteger(error?.rowIndex) ? { counts: { cookieRow: error.rowIndex + 1 } } : {}),
-          windowState: "not-opened", profileState: "not-created", dispatchCount: 0 })
-        throw error
-      }
-    }
-    // Bound cookie import replaces the site session in the account's
-    // own profile (the importer clears that site's cookies first);
-    // refusing nonempty profiles made the method unusable after any
-    // Connect attempt had created the profile.
-    const opening = mode === "cookie-paste"
-      ? inline ? this.#authorizeInlineCookiePaste(inlineCookies, bound) : this.#authorizeCookiePaste(bound)
-      : this.#authorizeFresh(mode, bound)
-    const pending = this.authorization = { mode, opening, bound }
+    // Claim the shared per-site slot synchronously, before any
+    // validation await below: two instances (or two clicks) racing
+    // an inline paste would otherwise both pass the guard above
+    // while validation/recordBug awaits, then launch concurrent
+    // Connect flows. Only this claim's release may clear the slot,
+    // and only while it is still the pending flow, so a late
+    // release never clears a successor flow.
+    const priorAuthorization = this.shared.authorization
+    let settleOpening, failOpening, openingStarted = false
+    const opening = new Promise((resolve, reject) => {
+      settleOpening = resolve; failOpening = reject
+    })
+    // A fail-fast validation throw is reported to this caller
+    // directly; without a waiter the deferred rejection must not
+    // surface as an unhandled rejection. Waiters still see it.
+    opening.catch(() => {})
+    const pending = { mode, opening, bound, owner: this }
+    this.shared.authorization = pending
     const release = () => {
-      if (this.authorization === pending) this.authorization = null
-      if (this.pendingSignInProfile) {
+      if (this.shared.authorization !== pending) return
+      // A flow that actually started releases to null; a fail-fast
+      // validation throw restores the exact prior state, as if no
+      // flow had ever been pending.
+      this.shared.authorization = openingStarted ? null : priorAuthorization
+      if (openingStarted && this.pendingSignInProfile) {
         this.shared.pendingSignInProfiles.delete(this.pendingSignInProfile)
         this.pendingSignInProfile = null
       }
     }
-    // Retain the same flow until its callback settles, including startup and
-    // failure cleanup. Repeated host clicks must not create more Chrome setups.
-    opening.then((flow) => flow.callback().then(release, release), release).catch(release)
-    return opening
+    try {
+      if (mode === "google" && manualGoogleStatus(this.site.id) !== "if-offered") {
+        // Duck.ai and G4F offer no Continue with Google button at all: this is
+        // the correct fail-closed outcome, not a missing feature. Name the site
+        // and its two real methods so the caller never guesses a Google button.
+        const reason = this.site.id === "duckai"
+          ? "Duck.ai does not offer Continue with Google; use guest access or paste own site cookies instead"
+          : this.site.id === "g4f"
+            ? "G4F Chat does not offer Continue with Google; use guest access or paste own site cookies instead"
+            : this.site.id === "t3-chat"
+              // not-observed, scoped to the guest landing/after-send
+              // page; the sign-in surface was never observed, so this
+              // is not a proven absence there.
+              ? "no Continue with Google was observed on the T3 Chat guest landing or after-send page, and its sign-in surface is unobserved; use guest access or paste own site cookies instead, and chat stays disabled until a reviewed map exists (BROWSER_MAPPING_REQUIRED)"
+              : this.site.id === "infinall"
+                // not-observed, not a proven absence: a Google GSI iframe
+                // and text were seen, but no visibly rendered button a
+                // user could click; the missing chat map is separate.
+                ? "no visibly rendered Continue with Google button has been observed on Infinall; use browser sign-in or paste own site cookies instead, and chat stays disabled until a reviewed map exists (BROWSER_MAPPING_REQUIRED)"
+                : "Google sign-in is not available in the reviewed website UI"
+        await this.recordBug({ step: "google-path", authPath: "google",
+          outcome: "not-reached", code: "BROWSER_GOOGLE_NOT_AVAILABLE",
+          googleReached: false, windowState: "not-opened",
+          profileState: "not-created", dispatchCount: 0 })
+        throw new Error(`BROWSER_GOOGLE_NOT_AVAILABLE: ${reason}. No fallback was started.`)
+      }
+      // Fail fast for the two auth paths when the chat map is missing.
+      // The browser/guest path keeps its setup-only launch for inspection, and
+      // the cookie-paste host path already opens no browser and no profile
+      // until a valid paste is accepted; Google and cookie-file paths must
+      // never create a profile and launch a browser for a connection that
+      // cannot confirm (Gaps G2, G4). No profile is created on this throw.
+      if ((mode === "google" || mode === "cookies") && this.mappingRequired()) {
+        await this.recordBug({ step: mode === "google" ? "google-path" : "cookie-import",
+          authPath: mode, outcome: "not-reached", code: "BROWSER_MAPPING_REQUIRED",
+          googleReached: mode === "google" ? false : null,
+          windowState: "not-opened", profileState: "not-created", dispatchCount: 0 })
+        throw new Error(mode === "google" && this.site.id === "arena"
+          ? "BROWSER_MAPPING_REQUIRED: the Google path cannot confirm a connection until a reviewed chat map is implemented; no browser was opened, no profile was created, and Continue with Google was not reached. For signed-in mapping, use Connect website (browser setup) and click Continue with Google yourself inside the isolated browser only if Arena offers it, or run the Arena menu inspector (npm run inspect:arena) on your own computer. No guest or cookie fallback was started. This stage was recorded in maxrouter-bugs.jsonl. See docs/ARENA-RUNBOOK.md."
+          : "BROWSER_MAPPING_REQUIRED: this path cannot confirm a connection until a reviewed chat map is implemented; no browser was opened and no profile was created; see docs/BROWSER-MAPPING.md")
+      }
+      // Inline cookie paste (owner rule): when the host passes the pasted
+      // export with the call, the whole export is validated BEFORE any
+      // browser launch or profile creation. Invalid text throws here with
+      // no pending setup, no helper server and no browser. A host that
+      // passes nothing keeps the loopback helper-page flow below.
+      const inline = mode === "cookie-paste" && typeof inlineCookies === "string"
+      if (inline) {
+        try {
+          const rows = parseSiteCookies(inlineCookies, this.site)
+          await this.recordBug({ step: "cookie-validate", authPath: "cookie-paste",
+            outcome: "succeeded", code: "COOKIE_VALIDATE_OK",
+            counts: cookieMonitorCounts(rows),
+            windowState: "not-opened", profileState: "not-created", dispatchCount: 0 })
+        } catch (error) {
+          await this.recordBug({ step: "cookie-validate", authPath: "cookie-paste",
+            outcome: "fail-closed",
+            code: String(error?.message || "COOKIE_IMPORT_INVALID").split(":", 1)[0],
+            detailRule: typeof error?.rule === "string" ? error.rule : null,
+            ...(Number.isInteger(error?.rowIndex) ? { counts: { cookieRow: error.rowIndex + 1 } } : {}),
+            windowState: "not-opened", profileState: "not-created", dispatchCount: 0 })
+          throw error
+        }
+      }
+      // Bound cookie import replaces the site session in the account's
+      // own profile (the importer clears that site's cookies first);
+      // refusing nonempty profiles made the method unusable after any
+      // Connect attempt had created the profile.
+      openingStarted = true
+      authorizationOwners.add(this)
+      const flowOpening = mode === "cookie-paste"
+        ? inline ? this.#authorizeInlineCookiePaste(inlineCookies, bound) : this.#authorizeCookiePaste(bound)
+        : this.#authorizeFresh(mode, bound)
+      flowOpening.then(settleOpening, failOpening)
+      // Retain the same flow until its callback settles, including startup and
+      // failure cleanup. Repeated host clicks must not create more Chrome setups.
+      flowOpening.then((flow) => flow.callback().then(release, release), release).catch(release)
+      return opening
+    } catch (error) {
+      failOpening(error)
+      release()
+      throw error
+    }
   }
   // Success credential for one authorize flow. Bound flows name
   // their account in the refresh marker + accountId field; legacy
@@ -2734,11 +2841,17 @@ export class BrowserRuntime {
   // Preserved mapping profile: while the map is missing, Connect
   // reuses the one preserved isolated profile for this site instead
   // of minting a fresh profile and orphaning the signed-in session.
-  // Bound accounts always use their registered profile; mapped
-  // sites keep fresh-profile semantics. Deletion is explicit only
-  // (CLI forget --mapping-profile --confirm).
+  // Bound accounts always use their registered profile. Deletion
+  // of a preserved profile is explicit only (CLI forget
+  // --mapping-profile --confirm).
+  //
+  // Returns the profile plus its provenance: `preserved` is true
+  // for a pre-existing profile (bound account or preserved
+  // marker) that a cancelled/failed Connect must never delete,
+  // and false only for a profile freshly minted by this call,
+  // which failure cleanup may remove.
   async #authorizeProfile(bound, mappingRequired) {
-    if (bound) return bound.profileId
+    if (bound) return { profile: bound.profileId, preserved: true }
     // Candidate Arena is not mapping-required, but its signed-in
     // isolated profile is likewise preserved and reused by the next
     // Connect instead of orphaning the owner's session.
@@ -2747,8 +2860,8 @@ export class BrowserRuntime {
     // or not; minting a fresh profile would orphan that session and
     // make "no re-paste needed" false.
     const preserved = await readPreservedMappingProfile(this.site.id).catch(() => null)
-    if (preserved) return preserved
-    return newProfileId()
+    if (preserved) return { profile: preserved, preserved: true }
+    return { profile: newProfileId(), preserved: false }
   }
   async #preserveMappingProfile(profile, bound, mappingRequired) {
     if (!bound)
@@ -2819,7 +2932,7 @@ export class BrowserRuntime {
     // Bound: the account's registered isolated profile, in place.
     // Nothing is copied from another account and a fresh unregistered
     // profile is never created for a named account.
-    const profile = await this.#authorizeProfile(bound, preserveProfile)
+    const { profile } = await this.#authorizeProfile(bound, preserveProfile)
     let context, helper, attempted = false, finished = false
     const browserClosed = () => helper?.cancel()
     const cleanup = async () => {
@@ -3028,7 +3141,7 @@ export class BrowserRuntime {
     // the same validate/observe logic as the helper path's validate().
     const mappingRequired = this.mappingRequired()
     const preserveProfile = true
-    const profile = await this.#authorizeProfile(bound, preserveProfile)
+    const { profile } = await this.#authorizeProfile(bound, preserveProfile)
     let context
     const cleanup = async () => {
       if (context) await context.close().catch(() => {})
@@ -3146,23 +3259,34 @@ export class BrowserRuntime {
     // A missing chat map must not prevent the owner from opening the site.
     // It still blocks confirmation: browser access is not a working chat bridge.
     const mappingRequired = this.mappingRequired()
-    const profile = await this.#authorizeProfile(bound, mappingRequired)
+    const { profile, preserved: preservedProfile } =
+      await this.#authorizeProfile(bound, mappingRequired)
+    // Failure cleanup by provenance, identical on every failure
+    // path below (launch failure, helper cancel/timeout, outer
+    // setup failure): a pre-existing preserved/bound profile and
+    // a mapping-required/candidate profile survive with their
+    // signed-in session; only a profile freshly minted by this
+    // call on a mapped site is removed.
+    const keepProfile = mappingRequired || this.arenaCandidate
+      || preservedProfile
+    const settleFailedProfile = async () => {
+      if (keepProfile)
+        await this.#preserveMappingProfile(profile, bound, true)
+      else if (!bound)
+        await removeProfile(this.site.id, profile).catch(() => {})
+    }
     const connectStarted = Date.now()
     let context
     try {
       context = await this.context(profile, { create: true, signIn: true })
     }
     catch (error) {
-      // Only a fresh mapped profile may be removed on a launch
-      // failure; bound and preserved mapping profiles keep data.
-      if (mappingRequired || this.arenaCandidate)
-        await this.#preserveMappingProfile(profile, bound, true)
-      else if (!bound) await removeProfile(this.site.id, profile).catch(() => {})
+      await settleFailedProfile()
       await this.recordBug({ step: "connect-open", authPath: mode,
         outcome: "failed",
         code: String(error?.message || "BROWSER_LAUNCH_FAILED").split(":", 1)[0],
         googleReached: mode === "google" || mode === "browser" ? false : null,
-        windowState: "closed", profileState: bound || mappingRequired || this.arenaCandidate ? "preserved" : "removed",
+        windowState: "closed", profileState: keepProfile ? "preserved" : "removed",
         durationMs: Date.now() - connectStarted, dispatchCount: 0 })
       throw error
     }
@@ -3380,11 +3504,10 @@ export class BrowserRuntime {
         await context.close().catch(() => {})
         this.cataloguePages.delete(profile)
         this.invalidateCatalogues(profile)
-        // A mapping-required setup sign-in is kept for later mapping;
-        // deleting it forced the owner to sign in from zero each time.
-        if (mappingRequired || this.arenaCandidate)
-          await this.#preserveMappingProfile(profile, bound, true)
-        else if (!bound) await removeProfile(this.site.id, profile).catch(() => {})
+        // A mapping-required or preserved setup sign-in is kept
+        // for later use; deleting it forced the owner to sign in
+        // from zero each time.
+        await settleFailedProfile()
         const code = String(error?.message || "BROWSER_SIGN_IN_FAILED").split(":", 1)[0]
         if (!((mappingRequired || this.arenaCandidate) && ["BROWSER_MAPPING_REQUIRED", "BROWSER_ACCESS_DENIED",
           "BROWSER_RATE_LIMITED", "BROWSER_CAPTCHA_REQUIRED"].includes(code)))
@@ -3393,7 +3516,7 @@ export class BrowserRuntime {
             : code === "BROWSER_SIGN_IN_TIMEOUT" ? "timeout" : "failed",
           code, googleReached: navigationCode ? false : null,
           windowState: "closed",
-          profileState: mappingRequired || this.arenaCandidate || bound ? "preserved" : "removed",
+          profileState: keepProfile ? "preserved" : "removed",
           durationMs: Date.now() - connectStarted, dispatchCount: 0 })
         throw error
       }).finally(() => {
@@ -3419,15 +3542,13 @@ export class BrowserRuntime {
       }
     } catch (error) {
       await context.close().catch(() => {})
-      if (mappingRequired || this.arenaCandidate)
-        await this.#preserveMappingProfile(profile, bound, true)
-      else if (!bound) await removeProfile(this.site.id, profile).catch(() => {})
+      await settleFailedProfile()
       await this.recordBug({ step: "connect-open", authPath: mode,
         outcome: "failed",
         code: navigationFailureCode(error)
           || String(error?.message || "BROWSER_SIGN_IN_FAILED").split(":", 1)[0],
         googleReached: false, windowState: "closed",
-        profileState: bound || mappingRequired || this.arenaCandidate ? "preserved" : "removed",
+        profileState: keepProfile ? "preserved" : "removed",
         durationMs: Date.now() - connectStarted, dispatchCount: 0 })
       // Preserve only bounded application codes, never the raw page/browser
       // exception. Access denial/rate limiting is not a Google login failure.
@@ -5290,19 +5411,31 @@ export class BrowserRuntime {
         const chainTurn = new Promise((resolve) => { releaseChain = resolve })
         const chainPromise = previous.catch(() => {}).then(() => chainTurn)
         this.reconcileChains.set(chainKey, chainPromise)
-        // Chain queue cap: waiting past the host-turn deadline is a
-        // precise queue timeout; the reconcile never runs later for
-        // this caller and nothing is dispatched.
-        await Promise.race([previous.catch(() => {}),
-          new Promise((_, reject) => {
-            const timer = setTimeout(() => reject(
-              queueTimeoutError("reconcile-uncertain",
-                resolveQueueWaitMs({ deadline }))),
-              resolveQueueWaitMs({ deadline }))
-            timer.unref?.()
-            previous.catch(() => {}).then(() => clearTimeout(timer))
-          })])
+        // Forget the slot only once it settles, never when it is
+        // merely released: a queue-timed-out waiter releases its
+        // turn early (finally below) while its slot is still linked
+        // behind `previous`, so later reconcilers keep FIFO order
+        // behind the holder instead of racing it. Deleting the map
+        // entry on release would break that link; never releasing
+        // on timeout (the old shape) wedged the scope chain forever.
+        chainPromise.then(() => {
+          if (this.reconcileChains.get(chainKey) === chainPromise)
+            this.reconcileChains.delete(chainKey)
+        })
         try {
+          // Chain queue cap: waiting past the host-turn deadline is a
+          // precise queue timeout; the reconcile never runs later for
+          // this caller and nothing is dispatched. The race lives
+          // inside the try so the finally releases this chain slot
+          // on timeout exactly like on success/return/continue.
+          const capMs = resolveQueueWaitMs({ deadline })
+          await Promise.race([previous.catch(() => {}),
+            new Promise((_, reject) => {
+              const timer = setTimeout(() => reject(
+                queueTimeoutError("reconcile-uncertain", capMs)), capMs)
+              timer.unref?.()
+              previous.catch(() => {}).then(() => clearTimeout(timer))
+            })])
           if (entry.busy) {
             // Another reconciler/turn took the entry while we
             // queued; loop back through claim instead of racing it.
@@ -5380,9 +5513,10 @@ export class BrowserRuntime {
           }
           throw this.tagStall(error, checkpoint)
         } finally {
+          // Advance the chain on every exit (landed, continue,
+          // throw, queue timeout). Map cleanup runs when the slot
+          // settles, registered where the slot was created above.
           releaseChain()
-          if (this.reconcileChains.get(chainKey) === chainPromise)
-            this.reconcileChains.delete(chainKey)
         }
       }
     }
@@ -7279,7 +7413,7 @@ export class BrowserRuntime {
         markerRepairs: state.markerRepairs, guardRepairs: state.guardRepairs,
         ackRepairs: state.ackRepairs, stage: state.lastKind ?? "host" }
       entry.toolTurnState = null
-      pool.complete(entry, keys, text, assistantMessage)
+      pool.complete(entry, keys, text, assistantMessage, { internalToolTurn: true })
       entry.awaitingToolCallName = toolCall ? toolCall.function.name : null
       entry.submitted = false
       entry.resumeDraft = false
@@ -7575,10 +7709,15 @@ export class BrowserRuntime {
     const closed = await pool.close(key, agent)
     // Explicit owner close ends the task: remove its checkpoint
     // unless it is paused/uncertain evidence that must survive.
+    // Dispatch-pending is stamped before submit, so its outcome is
+    // just as unrecorded as dispatched-uncertain: retain every
+    // reconciliation-bound checkpoint, never delete the only proof
+    // a turn may have landed. A load failure retains too (null).
     if (closed && entry?.checkpointId) {
-      const checkpoint = await this.store().load(this.site.id, entry.checkpointId)
-        .catch(() => null)
-      if (checkpoint && !["paused-challenge", "paused-login", "paused-terms", "dispatched-uncertain"].includes(checkpoint.phase)) {
+      const checkpoint = await this.store().load(this.site.id, entry.checkpointId,
+        { allowExpired: true }).catch(() => null)
+      if (checkpoint && !requiresReconciliation(checkpoint)
+        && !["paused-challenge", "paused-login", "paused-terms"].includes(checkpoint.phase)) {
         await this.store().remove(this.site.id, checkpoint.checkpointId).catch(() => {})
         const tracker = this.tracker(profile, { key, agent })
         if (tracker.checkpointId === checkpoint.checkpointId) {
@@ -7643,6 +7782,13 @@ export class BrowserRuntime {
       windowGate.reservations.delete(this.site.id)
     for (const key of [...windowGate.lastUsed.keys()])
       if (key.startsWith(`${this.site.id}\0`)) windowGate.lastUsed.delete(key)
+    // Only the owning instance releases its pending Connect flow:
+    // a non-owner dispose (above, refs > 0) never clears it, and
+    // this last-instance teardown clears it only when this
+    // instance owns it. A late owner release is identity-guarded
+    // and cannot clear a successor flow.
+    if (this.shared.authorization?.owner === this)
+      this.shared.authorization = null
     this.shared.lastDiscoveryError = null
     this.shared.checkpointStore = null
     this.shared.durableActivity = null

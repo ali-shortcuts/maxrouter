@@ -4,6 +4,7 @@ import { classifyClearanceState, waitForHumanClearance, probeClearanceState,
 import { navigateSite, recordedNavigationFailure,
   clearRecordedNavigationFailure } from "../../src/browser/navigation.mjs"
 import { siteById } from "../../src/browser/sites.mjs"
+import { getEventListeners } from "node:events"
 
 test("clearance classification: challenge/unknown/drift never clear", () => {
   const chat = { composer: true, picker: true, newChat: true }
@@ -97,3 +98,62 @@ test("interstitial probe never evaluates in the challenge page", async () => {
   expect(result.state).toBe("challenge")
   expect(evaluates).toBe(0)
 })
+
+test("real sleep rhythm: probes spaced pollMs, count bounded by window", async () => {
+  // Real default sleep, short pollMs: the cap timer must not race
+  // the sleep at the same duration and turn polling into a busy
+  // loop. ~320ms window at 50ms spacing is about 7 probes, each
+  // gap at least roughly one interval.
+  const times = []
+  const started = Date.now()
+  const result = await waitForHumanClearance({}, siteById("arena"), {
+    timeoutMs: 320, pollMs: 50,
+    probe: async () => {
+      times.push(Date.now() - started)
+      return { state: "challenge" }
+    }
+  })
+  expect(result.cleared).toBe(false)
+  expect(result.polls).toBe(times.length)
+  expect(times.length).toBeGreaterThanOrEqual(3)
+  expect(times.length).toBeLessThanOrEqual(8)
+  for (let i = 1; i < times.length; i++)
+    expect(times[i] - times[i - 1]).toBeGreaterThanOrEqual(40)
+  expect(Date.now() - started).toBeGreaterThanOrEqual(300)
+  expect(Date.now() - started).toBeLessThan(2_000)
+}, 10_000)
+
+test("early-returning sleep cannot busy-loop the poll", async () => {
+  // A sleep that resolves immediately (broken/injected) must not
+  // spin probes: the remainder of each interval is waited out.
+  let probes = 0
+  const started = Date.now()
+  const result = await waitForHumanClearance({}, siteById("arena"), {
+    timeoutMs: 200, pollMs: 40,
+    sleep: async () => {},
+    probe: async () => { probes++; return { state: "challenge" } }
+  })
+  expect(result.cleared).toBe(false)
+  expect(probes).toBeLessThanOrEqual(8)
+  expect(Date.now() - started).toBeGreaterThanOrEqual(180)
+  expect(Date.now() - started).toBeLessThan(2_000)
+}, 10_000)
+
+test("abort listeners do not leak per poll or on abort", async () => {
+  const controller = new AbortController()
+  const result = await waitForHumanClearance({}, siteById("arena"), {
+    timeoutMs: 170, pollMs: 25, signal: controller.signal,
+    probe: async () => ({ state: "challenge" })
+  })
+  expect(result.polls).toBeGreaterThanOrEqual(3)
+  expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
+  const aborted = new AbortController()
+  const pending = waitForHumanClearance({}, siteById("arena"), {
+    timeoutMs: 60_000, pollMs: 5_000, signal: aborted.signal,
+    probe: async () => ({ state: "challenge" })
+  })
+  setTimeout(() => aborted.abort(), 30)
+  const abortedResult = await pending
+  expect(abortedResult.aborted).toBe(true)
+  expect(getEventListeners(aborted.signal, "abort")).toHaveLength(0)
+}, 10_000)

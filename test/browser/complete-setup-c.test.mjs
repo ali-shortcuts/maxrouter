@@ -395,7 +395,7 @@ test("extension fixtures: visibility probe + no-pin poll wired", async () => {
     new URL("../../extension/background.js", import.meta.url), "utf8")
   expect(content).toContain(".find((el) => visible(el))")
   expect(content).toContain('all("input[type=\'password\']").some(visible)')
-  expect(background).toContain("findTab(message.siteId, { pin: false })")
+  expect(background).toContain("observedTab(message.siteId)")
   expect(background).toContain("authState")
   expect(content).toContain("guest-quota")
 })

@@ -51,6 +51,7 @@ import { constants } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { shimSpawn } from "./windows-shim.mjs"
 
 const SITE_IDS = ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
 // Host provider IDs differ from site IDs only for DeepSeek Chat
@@ -83,8 +84,13 @@ for (let i = 0; i < args.length; i++) {
     process.exit(1)
   }
 }
-if (!opt.opencode || !Number.isFinite(opt.timeoutMs) || opt.timeoutMs < 5_000) {
-  console.error("OPENCODE_ACCEPTANCE_ARGUMENT_INVALID: --opencode needs a path and --timeout-ms must be >= 5000")
+// The upper bound matters: setTimeout overflows above 2^31-1 ms and
+// fires after ~1ms, so an unbounded --timeout-ms would kill every
+// command instantly instead of bounding it. One hour is far beyond
+// any per-command acceptance step.
+if (!opt.opencode || !Number.isInteger(opt.timeoutMs)
+    || opt.timeoutMs < 5_000 || opt.timeoutMs > 3_600_000) {
+  console.error("OPENCODE_ACCEPTANCE_ARGUMENT_INVALID: --opencode needs a path and --timeout-ms must be an integer between 5000 and 3600000")
   process.exit(1)
 }
 
@@ -103,9 +109,20 @@ const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*m/g, "").replace(/\x1b\][^\x07]
 // unexpected interactive prompt fails by timeout instead of hanging.
 function run(command, argv, { cwd, env, timeoutMs = opt.timeoutMs } = {}) {
   return new Promise((resolveRun) => {
-    const needsShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(command)
-    const child = spawn(command, argv, {
-      cwd, env, shell: needsShell, stdio: ["ignore", "pipe", "pipe"],
+    // A Windows .cmd shim is spawned through cmd.exe with every
+    // token pre-quoted (Node's shell:true concatenation does not
+    // quote, so paths/arguments with spaces or & would split or be
+    // interpreted by cmd.exe); unquotable tokens refuse precisely.
+    let target
+    try { target = shimSpawn(command, argv) }
+    catch (error) {
+      resolveRun({ code: null, timedOut: false, spawnError: error, out: "", err: "" })
+      return
+    }
+    const child = spawn(target.command, target.args, {
+      cwd, env, shell: target.shell,
+      windowsVerbatimArguments: target.windowsVerbatimArguments,
+      stdio: ["ignore", "pipe", "pipe"],
       detached: process.platform !== "win32"
     })
     let out = "", err = "", timedOut = false, spawnError = null
@@ -362,10 +379,19 @@ async function main() {
   // one-shot --standalone commands race it (observed on 2.6.4:
   // "Integration not found" before setup registered anything).
   const doubleLog = () => readFile(logPath, "utf8").catch(() => "")
-  server = spawn(opt.opencode, ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
+  let serverTarget
+  try {
+    serverTarget = shimSpawn(opt.opencode,
+      ["serve", "--hostname", "127.0.0.1", "--port", "0"])
+  } catch (error) {
+    fail("plugin-load", "WINDOWS_CMD_SHIM_UNSAFE_ARGUMENT", error.message)
+    return 1
+  }
+  server = spawn(serverTarget.command, serverTarget.args, {
     cwd: work, env, stdio: ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32",
-    shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(opt.opencode)
+    shell: serverTarget.shell,
+    windowsVerbatimArguments: serverTarget.windowsVerbatimArguments
   })
   let serverOut = ""
   server.stdout.on("data", (d) => { serverOut = (serverOut + d).slice(-65_536) })

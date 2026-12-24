@@ -798,3 +798,137 @@ test("simulator stops and composer/Agent state refuse switching, grade agrees", 
   }
   expect(createArenaSimulator().counters.termsAcceptancesByDriver).toBe(0)
 })
+
+const DRIVER_STOP_TABLE = [
+  ["ARENA_TERMS_HUMAN_CHOICE_REQUIRED", "terms-gate", "Terms choice yourself"],
+  ["BROWSER_CATALOGUE_INCOMPLETE", "catalogue-incomplete", "full catalogue"],
+  ["BROWSER_CATALOGUE_AMBIGUOUS", "catalogue-ambiguous", "duplicate picker"],
+  ["BROWSER_CATALOGUE_EMPTY", "catalogue-empty", "selectable rows"],
+  ["BROWSER_MODEL_UNAVAILABLE", "model-unavailable", "listed selectable model"],
+  ["BROWSER_LAYOUT_CHANGED", "layout-changed", "selector map"]
+]
+const codedDriverError = (code) => {
+  const error = new Error(`${code}: secret page text https://x`)
+  Object.defineProperties(error, {
+    code: { value: code },
+    automaticRetry: { value: false } })
+  return error
+}
+
+test("driver stop codes preserved exactly on activate, never uncertain", async () => {
+  for (const [code, stopKind, nextStepPart] of DRIVER_STOP_TABLE) {
+    const fixture = createArenaSwitcherFixtureDom()
+    const switcher = new ArenaSectionSwitcher({
+      driver: { ...fixture.driver,
+        activateSection: async () => { throw codedDriverError(code) } },
+      sections: ARENA_SWITCHER_FIXTURE_SECTIONS, fixture: true })
+    const error = await rejectsWith(switcher.switchTo("code"), code)
+    expect(error.code).toBe(code)
+    expect(error.stopKind).toBe(stopKind)
+    expect(error.nextStep).toContain(nextStepPart)
+    expect(error.message).toContain(nextStepPart)
+    expect(error.message).not.toContain("secret")
+    expect(error.snapshot).toMatchObject({ phase: "stalled", stopKind,
+      activationAttempted: true })
+    // The precise stopKind round-trips snapshot restore.
+    const restored = ArenaSectionSwitcher.restore(
+      JSON.parse(JSON.stringify(error.snapshot)),
+      { driver: fixture.driver,
+        sections: ARENA_SWITCHER_FIXTURE_SECTIONS, fixture: true })
+    expect(restored.phase).toBe("stalled")
+    expect(restored.snapshot().stopKind).toBe(stopKind)
+  }
+})
+
+test("driver stop codes preserved on observe, message-head and code forms", async () => {
+  for (const [code, stopKind, nextStepPart] of DRIVER_STOP_TABLE) {
+    const fixture = createArenaSwitcherFixtureDom()
+    // Message-head form only (catalogue/layout errors carry no .code).
+    const headOnly = new ArenaSectionSwitcher({
+      driver: { ...fixture.driver,
+        observe: async () => {
+          throw new Error(`${code}: secret page text`)
+        } },
+      sections: ARENA_SWITCHER_FIXTURE_SECTIONS, fixture: true })
+    const error = await rejectsWith(headOnly.switchTo("code"), code)
+    expect(error.stopKind).toBe(stopKind)
+    expect(error.nextStep).toContain(nextStepPart)
+    expect(error.message).not.toContain("secret")
+    expect(fixture.counters.activations).toEqual([])
+  }
+  // Truly unknown and code/message-disagreeing failures are the
+  // only switch-uncertain outcomes.
+  const fixture = createArenaSwitcherFixtureDom()
+  const disagreeing = codedDriverError("BROWSER_LAYOUT_CHANGED")
+  disagreeing.message = "BROWSER_CATALOGUE_EMPTY: secret"
+  for (const failure of [new Error("unexpected private failure"),
+      disagreeing]) {
+    const switcher = new ArenaSectionSwitcher({
+      driver: { ...fixture.driver,
+        observe: async () => { throw failure } },
+      sections: ARENA_SWITCHER_FIXTURE_SECTIONS, fixture: true })
+    const error = await rejectsWith(switcher.switchTo("code"),
+      "BROWSER_ARENA_SWITCH_UNCERTAIN")
+    expect(error.stopKind).toBe("unknown")
+    expect(error.message).not.toContain("secret")
+    expect(error.message).not.toContain("private")
+  }
+})
+
+test("wedged observe/activate bounded by driverTimeoutMs", async () => {
+  const fixture = createArenaSwitcherFixtureDom()
+  const hang = () => new Promise(() => {})
+  const observeHung = new ArenaSectionSwitcher({
+    driver: { ...fixture.driver, observe: hang },
+    sections: ARENA_SWITCHER_FIXTURE_SECTIONS, fixture: true,
+    driverTimeoutMs: 60 })
+  let started = Date.now()
+  const observeError = await rejectsWith(observeHung.switchTo("code"),
+    "BROWSER_UI_TIMEOUT")
+  expect(observeError.stopKind).toBe("driver-timeout")
+  expect(observeError.nextStep).toContain("re-verified")
+  expect(Date.now() - started).toBeLessThan(2_000)
+  const activateHung = new ArenaSectionSwitcher({
+    driver: { ...fixture.driver, activateSection: hang },
+    sections: ARENA_SWITCHER_FIXTURE_SECTIONS, fixture: true,
+    driverTimeoutMs: 60 })
+  started = Date.now()
+  const activateError = await rejectsWith(activateHung.switchTo("code"),
+    "BROWSER_UI_TIMEOUT")
+  expect(activateError.stopKind).toBe("driver-timeout")
+  expect(activateError.snapshot).toMatchObject({ phase: "stalled",
+    stopKind: "driver-timeout", activationAttempted: true })
+  expect(Date.now() - started).toBeLessThan(2_000)
+}, 10_000)
+
+test("collectArenaPicker scroll bounded by timeout and abort, codes kept", async () => {
+  const initial = { open: true, virtualized: true, complete: false,
+    totalCount: 9, filter: "Text", searchQuery: null,
+    rows: [{ label: "fixture-model-a", rowKey: "row-1",
+      selected: true, disabled: false, locked: false }] }
+  const hang = () => new Promise(() => {})
+  let started = Date.now()
+  const timeoutError = await rejectsWith(
+    collectArenaPicker({ scrollPicker: hang }, initial,
+      { timeoutMs: 60 }),
+    "BROWSER_UI_TIMEOUT")
+  expect(timeoutError.stopKind).toBe("driver-timeout")
+  expect(Date.now() - started).toBeLessThan(2_000)
+  const controller = new AbortController()
+  const pending = collectArenaPicker({ scrollPicker: hang }, initial,
+    { timeoutMs: 60_000, signal: controller.signal })
+  setTimeout(() => controller.abort(), 30)
+  started = Date.now()
+  const abortError = await rejectsWith(pending, "BROWSER_CANCELLED")
+  expect(abortError.stopKind).toBe("cancelled")
+  expect(Date.now() - started).toBeLessThan(2_000)
+  // A coded driver stop from a scroll keeps its exact code.
+  const stopError = await rejectsWith(
+    collectArenaPicker(
+      { scrollPicker: async () => {
+          throw codedDriverError("BROWSER_CATALOGUE_INCOMPLETE")
+        } },
+      initial, { timeoutMs: 5_000 }),
+    "BROWSER_CATALOGUE_INCOMPLETE")
+  expect(stopError.code).toBe("BROWSER_CATALOGUE_INCOMPLETE")
+}, 10_000)

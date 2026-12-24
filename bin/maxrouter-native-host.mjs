@@ -22,6 +22,13 @@
 // recorded as bug-monitor particles naming the exact stage and
 // rejected field; unauthenticated handshake refusals are not
 // recorded, so a local squatter cannot flood the monitor.
+// Startup failures are never a silent exit 1: token refusal,
+// IPC claim lost and listen failure each get a precise coded
+// stderr line, a distinct exit code, and (except claim-lost,
+// which must not overwrite the serving host's record) a coded
+// native-host-status.json in the config directory that the
+// client reads to name the exact failure. No token value, path
+// or secret is ever written to stderr or the status file.
 import { createServer } from "node:net"
 import { readFileSync, rmSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
@@ -32,13 +39,13 @@ import {
   existingBrowserCommandMac, existingBrowserIpcPath,
   existingBrowserIpcTimeoutMs, existingBrowserPaths,
   existingBrowserProof, existingBrowserMacMatches,
-  listenExistingBrowserIpc,
+  listenExistingBrowserIpc, nativeHostFailure, writeNativeHostStatus,
   readExistingBrowserToken, validExistingBrowserNonce,
   validateExistingBrowserCommand, validateExistingBrowserResponse
 } from "../src/browser/existing-browser.mjs"
 import {
   bridgeBugParticle, bridgeResponseField, collectPopupExport,
-  collectPopupStatus, validatePopupRequest
+  collectPopupStatus, popupRequestRejection, validatePopupRequest
 } from "../src/browser/extension-popup.mjs"
 import { recordBugEvent } from "../src/browser/bug-monitor.mjs"
 import { ensureProfileRootMigrated } from "../src/browser/profiles.mjs"
@@ -102,9 +109,14 @@ async function handlePopupRequestBounded(message) {
   let request
   try { request = validatePopupRequest(message) }
   catch {
-    recordBridgeFailure({ commandType: "popup-status",
-      code: "EXISTING_BROWSER_POPUP_REQUEST_INVALID",
-      field: "type", dispatched: false })
+    // Always answer: a silent drop left the popup waiter to time
+    // out with a generic failure instead of the precise refusal.
+    const rejection = popupRequestRejection(message)
+    recordBridgeFailure({ commandType: rejection.commandType,
+      code: rejection.error, field: rejection.field,
+      dispatched: false })
+    sendNative({ type: "popup-result", requestId: rejection.requestId,
+      ok: false, error: rejection.error })
     return
   }
   try {
@@ -166,9 +178,26 @@ process.stdin.on("end", () => {
   exitWhenUpdateSettles(0)
 })
 
+// One coded line on stderr (visible in manual runs and browser
+// native-host logs), the status record for the client, and the
+// failure's distinct exit code. Guidance is fixed text from
+// existing-browser.mjs; the underlying error message (which can
+// carry paths) is never echoed.
+async function exitNativeHostFailure(stage, error, { record = true } = {}) {
+  const failure = nativeHostFailure(stage, error)
+  try {
+    process.stderr.write(`maxrouter-native-host: ${failure.code} `
+      + `stage=${failure.stage}`
+      + `${failure.errno ? ` errno=${failure.errno}` : ""}: `
+      + `${failure.guidance}\n`)
+  } catch {}
+  await writeNativeHostStatus(basePaths.configDir,
+    { state: "failed", failure, hostVersion, record })
+  process.exit(failure.exitCode)
+}
 let token
 try { token = await readExistingBrowserToken(basePaths.tokenFile) }
-catch { process.exit(1) }
+catch (error) { await exitNativeHostFailure("token", error) }
 const ipcPath = existingBrowserIpcPath(basePaths, token)
 if (process.platform !== "win32") {
   // The socket must never be group/world accessible, not even in the
@@ -338,10 +367,27 @@ server = createServer((socket) => {
 // a dead host is reclaimed.
 let claimed
 try { claimed = await listenExistingBrowserIpc(server, ipcPath) }
-catch { process.exit(1) }
-if (!claimed) process.exit(1)
+catch (error) { await exitNativeHostFailure("ipc-listen", error) }
+if (!claimed) {
+  // Another live host owns the bridge and keeps serving: exit
+  // distinctly, but never overwrite its serving status record.
+  await exitNativeHostFailure("ipc-claim", null, { record: false })
+}
 if (process.platform !== "win32") ownedIpcPath = ipcPath
-server.on("error", () => exitWhenUpdateSettles(1))
+await writeNativeHostStatus(basePaths.configDir,
+  { state: "serving", hostVersion })
+server.on("error", (error) => {
+  const failure = nativeHostFailure("ipc-serve", error)
+  try {
+    process.stderr.write(`maxrouter-native-host: ${failure.code} `
+      + `stage=${failure.stage}`
+      + `${failure.errno ? ` errno=${failure.errno}` : ""}: `
+      + `${failure.guidance}\n`)
+  } catch {}
+  void writeNativeHostStatus(basePaths.configDir,
+    { state: "failed", failure, hostVersion })
+    .finally(() => exitWhenUpdateSettles(failure.exitCode))
+})
 // Stdin handling starts only now, after this host owns the IPC
 // endpoint. Native messages sent before the claim stay buffered
 // in the pipe (they are small and bounded); a second host that

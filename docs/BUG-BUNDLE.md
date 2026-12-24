@@ -32,7 +32,12 @@ maxrouter bugs bundle --out <path>        # write the bundle to a chosen file
 `--out` names a regular file you own in an existing folder (for
 example on the Desktop, so it is easy to attach). A symlink,
 hardlink or directory target is refused and never overwritten
-through the link.
+through the link. An `--out` that resolves to a canonical MaxRouter
+file — the monitor timeline or summary, a per-site diagnostics log,
+`browser.json`, the existing-browser token or another config file —
+or anywhere inside the MaxRouter config directory is refused with
+`BROWSER_BUG_MONITOR_TARGET_REFUSED` before anything is written, so
+one flag typo can never replace the evidence or the config.
 
 ## Canonical monitor file names
 

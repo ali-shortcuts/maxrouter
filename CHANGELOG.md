@@ -6,8 +6,8 @@ All notable changes to this project are documented here, following
 
 ## [0.8] - unreleased
 
-Version 0.8 is integrated locally on `integrate/v0.8` (not yet
-released; live Windows proof still owed). Beyond the migration entry
+Version 0.8 is integrated locally (not yet released; live
+Windows proof still owed). Beyond the migration entry
 below, 0.8 contains: empty host session ID treated as absent identity
 (guest chat dispatches; `BROWSER_INVALID_CONVERSATION` names the exact
 identity field); guest sites report not-connected instead of
@@ -24,7 +24,21 @@ fixes from the bug hunt (all 14 High findings); isolated test files
 (`bun test --isolate`). Full record:
 docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md.
 
+- Extension/misc lows verification (group 3): every hunter low in
+  this group re-verified against the current tree with file/test
+  evidence; residual gaps fixed fail-closed — popup/update sender
+  check can no longer pass on an unprovable popup URL, closePicker
+  re-checks the human gate before every dismissal attempt, Arena
+  picker discovery fails incomplete instead of returning a partial
+  catalogue past its scroll bound, popup labels are prototype-safe,
+  one-browser labels refuse the full bidi/zero-width/format set,
+  self-update requires the native host's import closure in the
+  archive, and setup-windows reinstalls half-installed runtime
+  dependencies and degrades clipboard/Explorer/registry steps to
+  manual guidance. Fixture evidence only; live Windows proof owed.
+
 - Driver-mediums A2 fixes: DeepSeek post-submit challenge time now
+- Driver fixes: DeepSeek post-submit challenge time now
   draws one shared `captchaWaitMs` credit pool past `timeoutMs`
   (flaps never mint a fresh window), `onChallenge(false)` balances
   on bound/error exits when a bounded re-probe proves clearance
@@ -39,6 +53,49 @@ docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md.
   already-aborted DeepSeek delays reject at once; the host-turn
   expiry timer is cancelled when its race settles. Live DeepSeek
   proof remains owed (owner sign-in); no live claim is made here.
+- Driver completion: Arena catalogue completeness is bound to
+  `aria-setsize` proof (missing rows are incomplete, never complete
+  at a scroll bottom), an uncertain Send failure is recorded
+  uncertain and never resent, the driver's picker search and
+  observation dialogs are always cleaned up, Arena observations
+  must report every boolean explicitly (a missing boolean is
+  unknown evidence, never default-clear), and each guard pass uses
+  one shared visible-control snapshot.
+- Host-shape completion: DSH `toolChoice:"none"` is plain chat and
+  skips the tool-evidence gate, string message content and null
+  toolChoice are accepted, `required` without tools is refused, a
+  harness load failure is not cached, and dispose never constructs
+  the harness; OpenCode2 bridge throws substitute a coded response
+  instead of leaving the host to dispatch to the dummy base,
+  first-discovery waits run concurrently under one 60s bound, mixed
+  flat/per-site config merges, and scope headers work on `Headers`
+  instances; account-slot inner failures surface precisely; the
+  `bugs` CLI refuses contradictory flags and unknown sites;
+  chunking errors carry `.code` and delivery IDs bind tool name and
+  failed state; package exports carry types for every entry; and
+  the stale `integrations/browser-extension` prototype is deleted.
+- CI truth and Windows proof: opt-in review scripts exit non-zero
+  on a recorded failure instead of green-on-failed-review, docs-only
+  PRs run the docs-truth tests, the installed-tarball smoke and a
+  synthetic Chromium smoke run on `windows-latest` as well as
+  Ubuntu, symlink-refusal tests run on Windows whenever link
+  creation is permitted instead of blanket-skipping, stale write/IPC
+  locks are reclaimed past a hard age bound so a recycled PID cannot
+  deadlock writes forever, inspector cleanup failure exits non-zero
+  and extra inspector args are refused, and the release workflow is
+  rerun-safe after a partial npm publish.
+- Setup/extension completion: one canonical home for setup, CLI,
+  host and native host, atomic setup with rollback and
+  hardlink/symlink-ancestor refusal, paste-safe guidance, bridge
+  size bounds that never kill the connection, visible-only state
+  probes, catalogue expiry, abort/dispose that quarantines instead
+  of resending, and login/quota stops carrying a closed-enum
+  sub-cause.
+- Node 20/22 compatibility: secret-prefix label matching uses split
+  case-sensitive/case-insensitive regexes instead of ES2025 inline
+  flag groups, so every module loads on Node 20/22 as well as
+  Node 24 (a guard test keeps inline flag groups out of shipped
+  source).
 
 - New-root migration (owner decision 2026-12-23): a legacy-only
   `~/.local/share/opencode-multiverse-auth/browser` root (profiles,
@@ -55,10 +112,10 @@ docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md.
   process migrates, or when the legacy root is unsafe; the legacy
   root stays authoritative and untouched until migration succeeds,
   and an env-pinned root is never migrated. Doctor gains a
-  `profile-root` check naming the active root, migration state and
-  the exact bug-bundle path. New MCP tool `maxrouter_bug_bundle`
-  writes the shareable bug
-  bundle and returns its path, so Magpie-only installs with no Node
+  `profile-root` check naming the active root in generic folder
+  terms (no absolute local path) and its migration state. New MCP
+  tool `maxrouter_bug_bundle` writes the shareable bug bundle and
+  returns its path, so Magpie-only installs with no Node
   on PATH and no clone folder no longer need the CLI for it.
   One-root layout completed: config (browser.json, connections,
   accounts, claims, native-host token/manifest/wrapper, updates)
@@ -69,9 +126,22 @@ docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md.
   [--confirm] [--json]` (dry-run by default) and
   `scripts/uninstall-windows.ps1` remove the root, legacy/previous
   folders, native-messaging manifest copies and Windows registry
-  keys, and name the two manual steps that cannot live in the
-  folder: Chrome's extension registration and the host plugin
-  registration.
+  keys, and name the three manual steps outside the folder:
+  remove Chrome's extension registration, remove the host plugin
+  registration, and restart Chrome/Edge once.
+
+- Completion and audit rounds: driver/host/setup completion lanes,
+  bug-monitor per-site verdicts with cause chain and environment
+  fingerprint (`maxrouter bugs report`, `bugs self-test`), Windows
+  unit proof (spawn paths via `fileURLToPath`, NTFS hardlink
+  refusal, platform-parameter path separators, named-pipe
+  disconnect, SID-native ACL probe for `executablePath` with the
+  PowerShell 5.1 assignment-first `ConvertFrom-Json` parse), and a
+  whole-project audit fix round (docs/version truth, DSH adapter
+  import failures fail loud instead of silently skipping, ACL test
+  timeouts above the probe bound, a skip-count budget guard, and a
+  Windows CI job that executes both PowerShell scripts in a sandbox
+  home). Live Windows proof remains owed; no live claim is made.
 
 ## [0.7] - 2026-12-23
 

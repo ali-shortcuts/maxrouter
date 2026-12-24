@@ -2,7 +2,7 @@ import { link, lstat, mkdir, open, rename, unlink } from "node:fs/promises"
 import { constants as fsConstants } from "node:fs"
 import { createHash, randomUUID } from "node:crypto"
 import { AsyncLocalStorage } from "node:async_hooks"
-import { dirname, join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { ensureProfileRootMigrated, bugDirectoryForRoot, activeBugDirectory } from "./profiles.mjs"
 import { validFingerprint } from "./hardening.mjs"
 import { sanitizedStateCounts } from "./diagnostics.mjs"
@@ -635,6 +635,8 @@ export const BUG_SITE_VERDICTS = Object.freeze(["working",
   "blocked-login", "blocked-layout", "blocked-catalogue",
   "bridge-down", "unsupported-by-design", "blocked-human-verification",
   "blocked-terms", "blocked-network", "blocked-uncertain",
+  "blocked-quota", "blocked-owner-choice", "blocked-launch",
+  "blocked-timeout", "cancelled",
   "blocked-other", "unknown-no-evidence"])
 // Evidence fields a failure particle can carry; evidenceCompleteness
 // names which are present/missing so a bundle reader knows whether
@@ -1719,12 +1721,28 @@ const unsafe = () => new Error("BROWSER_BUG_MONITOR_UNSAFE: bug monitor director
 // owner hunting symlinks/permissions when another process merely
 // held the diagnostics lock past the bounded wait.
 const lockTimeout = () => new Error("BROWSER_BUG_MONITOR_LOCK_TIMEOUT: bug monitor lock was held by another process past the bounded wait; the record was dropped, not written")
-async function privateDir(path) {
+// Directory names MaxRouter itself owns as a root: the one-root
+// folder and the isolated-browser profile root (a legacy
+// diagnostics folder lives inside it). The bug folder's
+// PARENT is tightened to 0700 only when it is one of these owned
+// roots or was created by this very call. A pinned browser dir can
+// put the bug folder directly under $HOME or even /, and chmod-ing
+// that pre-existing user directory to 0700 would break the owner's
+// home (or fail on /) for a folder MaxRouter does not own; such a
+// parent is verified (real directory, not a symlink, not foreign or
+// world-writable) and otherwise left exactly as found.
+const OWNED_ROOT_DIR_NAMES = new Set(["maxrouter", "browser"])
+async function privateDir(path, { parent = false } = {}) {
+  const existedBefore = await lstat(path).then(() => true,
+    (error) => error?.code === "ENOENT" ? false : true)
   await mkdir(path, { recursive: true, mode: 0o700 })
   const stat = await lstat(path)
   if (!stat.isDirectory() || stat.isSymbolicLink()
     || localFileTrustIssues({ dir: stat }).some(trustIssueRefuses)) throw unsafe()
-  if (process.platform !== "win32" && (stat.mode & 0o7777) !== 0o700) {
+  const mayTighten = !parent || !existedBefore
+    || OWNED_ROOT_DIR_NAMES.has(basename(path))
+  if (mayTighten && process.platform !== "win32"
+    && (stat.mode & 0o7777) !== 0o700) {
     let handle
     try {
       handle = await open(path, fsConstants.O_RDONLY
@@ -1742,6 +1760,13 @@ async function privateDir(path) {
         ? error : unsafe()
     } finally { await handle?.close().catch(() => {}) }
   }
+}
+// Create/verify the bug folder and its parent under the ownership
+// rule above. Shared with the bug bundle so both writers apply the
+// exact same parent-chmod boundary.
+export async function ensureBugMonitorDirectory(dir) {
+  await privateDir(dirname(dir), { parent: true })
+  await privateDir(dir)
 }
 async function checkedFile(path, { required = false } = {}) {
   let stat
@@ -1959,31 +1984,62 @@ function tally(events, pick) {
 
 const VERDICT_SITES = ["duckai", "g4f", "askai", "t3-chat", "gemma",
   "infinall", "arena", "deepseek"]
+// A user cancellation is not a site failure: it never counts as a
+// terminal failure, a streak step, or a brokeAt regression.
 const isTerminalFailure = (event) =>
-  ["failed", "blocked", "uncertain", "cancelled"].includes(event.outcome)
+  ["failed", "blocked", "uncertain"].includes(event.outcome)
+// Chat-level success: a whole chat/tool-loop operation succeeded, or
+// a turn reached its completion particle. A succeeded sub-particle
+// (browser launch, tab open, composer filled, model selected, a
+// discovery listing) proves only that step; it must never mask an
+// unresolved chat failure or claim the site is "working" again.
+// Turn particles carry detail.seq/turnKey, so only their terminal
+// completion stages count as chat-level.
+const isChatSuccess = (event) => event.outcome === "succeeded"
+  && ["chat", "tool-loop"].includes(event.operation)
+  && (!Number.isInteger(event.detail?.seq) && !event.detail?.turnKey
+    || ["completion", "turn-outcome"].includes(event.stage))
 // One site's health verdict from its retained particles: state,
 // last success/failure with exact cause chain, failure streak,
 // worked-before/broke-at regression flags, first-seen vs repeat for
 // the latest failure signature, and the single exact next step.
+// Order is retained-file order (index), not timestamps: particles
+// recorded in the same millisecond still have a true sequence.
 export function siteVerdictOf(events, site) {
   const own = events.filter((event) => event.site === site
     && event.detail?.selfTest !== true)
   const successes = own.filter((event) => event.outcome === "succeeded")
   const failures = own.filter(isTerminalFailure)
+  const cancelled = own.filter((event) => event.outcome === "cancelled")
   const lastSuccess = successes.at(-1) ?? null
   const lastFailure = failures.at(-1) ?? null
+  const lastCancelled = cancelled.at(-1) ?? null
+  const lastChatSuccessIndex = own.findLastIndex(isChatSuccess)
+  const lastChatSuccess = lastChatSuccessIndex >= 0
+    ? own[lastChatSuccessIndex] : null
+  // Failures no later success has resolved. A chat failure is
+  // resolved only by a chat-level success (a later launch/tab/
+  // discovery/composer particle does not prove chat works again);
+  // a non-chat failure is also resolved by a later success of the
+  // same operation (discovery listing again after a catalogue
+  // stop). A cancellation resolves nothing.
+  const unresolvedFailures = failures.filter((event) => {
+    const index = own.indexOf(event)
+    return !own.slice(index + 1).some((later) => isChatSuccess(later)
+      || (!["chat", "tool-loop"].includes(event.operation)
+        && later.outcome === "succeeded"
+        && later.operation === event.operation))
+  })
   const lastTerminal = [...own].reverse()
-    .find((event) => event.outcome === "succeeded" || isTerminalFailure(event))
+    .find((event) => event.outcome === "succeeded"
+      || isTerminalFailure(event) || event.outcome === "cancelled")
     ?? null
-  // Failure streak: terminal failures after the last success,
-  // counting dedupe repeats.
-  let streak = 0
-  for (const event of [...own].reverse()) {
-    if (event.outcome === "succeeded") break
-    if (isTerminalFailure(event))
-      streak += Number.isInteger(event.detail?.repeatCount)
-        ? event.detail.repeatCount : 1
-  }
+  // Failure streak: unresolved terminal failures, counting dedupe
+  // repeats. Cancellations and non-chat successes neither add to
+  // nor reset the streak.
+  const streak = unresolvedFailures.reduce((total, event) => total
+    + (Number.isInteger(event.detail?.repeatCount)
+      ? event.detail.repeatCount : 1), 0)
   const signature = (event) => [event.error?.code ?? "-",
     event.detail?.cause ?? "-", event.stage ?? "-"].join("|")
   const sameSignature = lastFailure
@@ -1992,31 +2048,33 @@ export function siteVerdictOf(events, site) {
   const signatureCount = sameSignature.reduce((total, event) => total
     + (Number.isInteger(event.detail?.repeatCount)
       ? event.detail.repeatCount : 1), 0)
-  const workedBefore = Boolean(lastSuccess)
-  const brokeAt = workedBefore && lastTerminal
-      && isTerminalFailure(lastTerminal)
-    ? (failures.find((event) => event.timestamp > lastSuccess.timestamp)
-        ?.timestamp ?? null) : null
+  // "Worked before" means chat itself worked, not merely that some
+  // sub-particle once succeeded.
+  const workedBefore = Boolean(lastChatSuccess)
+  const brokeAt = workedBefore && unresolvedFailures.length
+    ? unresolvedFailures[0].timestamp : null
   const causesBeforeSuccess = new Set(failures
-    .filter((event) => !lastSuccess
-      || event.timestamp <= lastSuccess.timestamp)
+    .filter((event) => own.indexOf(event) <= lastChatSuccessIndex)
     .map((event) => event.detail?.cause))
-  const newCauseSinceLastSuccess = Boolean(lastSuccess && lastFailure
-    && lastFailure.timestamp > lastSuccess.timestamp
+  const newCauseSinceLastSuccess = Boolean(lastChatSuccess && lastFailure
+    && unresolvedFailures.includes(lastFailure)
     && !causesBeforeSuccess.has(lastFailure.detail?.cause))
   let state, nextStep
   if (!own.length) {
     state = "unknown-no-evidence"; nextStep = "run-connect-once"
-  } else if (lastTerminal?.outcome === "succeeded") {
-    state = "working"; nextStep = "none"
-  } else if (lastFailure) {
-    const cause = lastFailure.detail?.cause ?? "unknown"
-    const code = lastFailure.error?.code ?? null
+  } else if (unresolvedFailures.length) {
+    // An unresolved failure outranks any later sub-particle success
+    // or cancellation: the site is blocked for exactly this cause
+    // until a chat-level success proves otherwise. Cause labels are
+    // exact: quota is not login, an owner choice is not Terms, and
+    // a launch failure or timeout is not a network failure.
+    const failure = unresolvedFailures.at(-1)
+    const cause = failure.detail?.cause ?? "unknown"
+    const code = failure.error?.code ?? null
     state = code === "EXISTING_BROWSER_SITE_UNSUPPORTED"
-        || cause === "mapping-missing"
-          && code === "EXISTING_BROWSER_SITE_UNSUPPORTED"
       ? "unsupported-by-design"
-      : ["login-required", "quota", "cookie-rejected",
+      : cause === "quota" ? "blocked-quota"
+      : ["login-required", "cookie-rejected",
           "account-disabled", "account-not-found",
           "account-model-identity-required"].includes(cause)
         ? "blocked-login"
@@ -2028,22 +2086,38 @@ export function siteVerdictOf(events, site) {
           "bridge-failed", "bridge-token-refused",
           "bridge-ipc-occupied"].includes(cause) ? "bridge-down"
       : cause === "human-verification" ? "blocked-human-verification"
-      : ["terms-required", "owner-choice-required"].includes(cause)
-        ? "blocked-terms"
+      : cause === "terms-required" ? "blocked-terms"
+      : cause === "owner-choice-required" ? "blocked-owner-choice"
+      : cause === "launch-failed" ? "blocked-launch"
+      : cause === "timeout" ? "blocked-timeout"
       : ["network", "rate-limit", "site-refused", "access-denied",
-          "site-error", "timeout", "launch-failed"].includes(cause)
+          "site-error"].includes(cause)
         ? "blocked-network"
       : cause === "uncertain-dispatch" ? "blocked-uncertain"
+      : cause === "cancelled" ? "cancelled"
       : "blocked-other"
-    nextStep = lastFailure.detail?.nextAction ?? "send-bug-monitor-file"
+    nextStep = failure.detail?.nextAction ?? "send-bug-monitor-file"
+  } else if (lastTerminal?.outcome === "cancelled") {
+    // Neutral: the owner stopped the latest attempt. Not blocked,
+    // not broke; the next step is the cancellation's own (none, or
+    // check the tab when a dispatched turn may already be there).
+    state = "cancelled"
+    nextStep = lastCancelled?.detail?.nextAction ?? "none"
+  } else if (lastChatSuccess || successes.length) {
+    // Working requires a chat-level success with no later unresolved
+    // failure (above), or, with no failure recorded at all, a
+    // succeeded operation and nothing later contradicting it.
+    state = "working"; nextStep = "none"
   } else {
     state = "unknown-no-evidence"; nextStep = "run-connect-once"
   }
   return {
     site, state, nextStep,
     events: own.length, successes: successes.length,
-    failures: failures.length,
+    failures: failures.length, cancelled: cancelled.length,
     lastSuccessAt: lastSuccess?.timestamp ?? null,
+    lastChatSuccessAt: lastChatSuccess?.timestamp ?? null,
+    lastCancelledAt: lastCancelled?.timestamp ?? null,
     lastFailureAt: lastFailure?.timestamp ?? null,
     lastFailure: lastFailure ? {
       timestamp: lastFailure.timestamp,
@@ -2309,8 +2383,7 @@ function flushAppendBatch(paths) {
       (error) => items.forEach((item) => item.reject(error)))
 }
 async function appendBatchLocked(paths, items) {
-  await privateDir(dirname(dirname(paths.events)))
-  await privateDir(dirname(paths.events))
+  await ensureBugMonitorDirectory(dirname(paths.events))
   // A batch coalesced from mixed callers waits as long as its most
   // patient item: a direct append must not be dropped because a
   // hot-path record rode along in the same microtask batch.
@@ -2490,8 +2563,7 @@ export async function exportBugMonitor({ root } = {}) {
   const paths = bugMonitorPaths({ root })
   await flushAppendBatch(paths)
   return serialized(paths.events, async () => {
-    await privateDir(dirname(dirname(paths.events)))
-    await privateDir(dirname(paths.events))
+    await ensureBugMonitorDirectory(dirname(paths.events))
     return withFileLock(dirname(paths.events), async () => {
       await checkedFile(paths.events)
       await checkedFile(paths.summary)

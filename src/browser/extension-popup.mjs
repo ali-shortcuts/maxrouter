@@ -32,6 +32,16 @@ const OUTCOMES = new Set(["started", "succeeded", "failed", "blocked",
   "cancelled", "uncertain"])
 const BRIDGE_COMMANDS = new Set(BUG_BRIDGE_COMMANDS)
 const BRIDGE_FIELDS = new Set(BUG_BRIDGE_FIELDS)
+// Exact-cause closed enums, mirroring the extension content
+// script / existing-browser validator. The monitor stores them
+// as detail.innerStage / detail.authState / detail.quotaGate;
+// projecting them here (instead of dropping them) is what lets
+// the popup name why, not just which code.
+const ERROR_STAGES = new Set(["click-target", "click-forbidden", "composer-fill", "picker-already-open", "picker-trigger", "picker-open", "picker-discover", "picker-select", "picker-select-settle", "arena-mode-trigger", "arena-mode-value", "arena-mode-option", "arena-mode-settle", "arena-modality-trigger", "arena-modality-option", "arena-modality-settle", "arena-picker-dialog", "arena-picker-trigger", "arena-picker-open", "arena-picker-search", "arena-discover", "arena-select", "arena-picker-close", "arena-prepare", "deepseek-composer", "deepseek-toggles", "deepseek-unnamed-buttons", "deepseek-verify-selection", "deepseek-toggle-settle", "deepseek-toggle-state", "deepseek-select-state", "composer", "catalogue-validate", "send"])
+const AUTH_STATES = new Set(["guest-quota", "quota-limit",
+  "login-wall", "password-form", "sign-in-control", "sign-in-page",
+  "session-expired", "off-origin-redirect"])
+const QUOTA_GATES = new Set(["guest", "limit"])
 const plain = (value) => value !== null && typeof value === "object"
   && !Array.isArray(value)
 const versionOf = (value) =>
@@ -53,6 +63,27 @@ export function validatePopupRequest(value) {
     || Object.keys(value).length !== 2)
     throw new Error("EXISTING_BROWSER_POPUP_REQUEST_INVALID")
   return Object.freeze({ type: value.type, requestId: value.requestId })
+}
+/**
+ * Precise rejection for an invalid popup request, so the native
+ * host can always answer instead of leaving the popup waiter to
+ * time out: the requestId is echoed only in its valid shape (an
+ * arbitrary string is never reflected), the rejected field is
+ * named from the closed bridge-field set, and the command type
+ * falls back to popup-status only for the monitor particle.
+ */
+export function popupRequestRejection(value) {
+  const requestId = typeof value?.requestId === "string"
+    && POPUP_REQUEST_ID.test(value.requestId) ? value.requestId
+    : "invalid"
+  const field = !plain(value) || !POPUP_TYPES.has(value.type) ? "type"
+    : requestId === "invalid" ? "requestId" : "unknown-field"
+  return Object.freeze({
+    requestId, field,
+    commandType: POPUP_TYPES.has(value?.type) ? value.type
+      : "popup-status",
+    error: "EXISTING_BROWSER_POPUP_REQUEST_INVALID"
+  })
 }
 
 function tallyOf(value, allowedKeys = null) {
@@ -92,6 +123,10 @@ function eventOf(event) {
     bridgeCommand: tokenOf(detail.bridgeCommand, BRIDGE_COMMANDS),
     bridgeField: tokenOf(detail.bridgeField, BRIDGE_FIELDS)
       ?? tokenOf(event.error?.validationField, BRIDGE_FIELDS),
+    errorStage: tokenOf(detail.innerStage, ERROR_STAGES)
+      ?? tokenOf(detail.errorStage, ERROR_STAGES),
+    authState: tokenOf(detail.authState, AUTH_STATES),
+    quotaGate: tokenOf(detail.quotaGate, QUOTA_GATES),
     extensionVersion: versionOf(detail.extensionVersion),
     hostVersion: versionOf(detail.hostVersion),
     clientVersion: versionOf(detail.clientVersion),

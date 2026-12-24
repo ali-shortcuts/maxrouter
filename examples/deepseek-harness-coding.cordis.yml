@@ -35,9 +35,9 @@
 # Web settings (readImage off, subagent maxDepth, interrupt) are changed in
 # the Web preset editor / Plugins settings, not by re-enabling root rows.
 #
-# All seven MaxRouter routes are registered. Models appear only when that
-# site's connection exists and its chat map is complete; at this revision
-# Duck.ai and Gemma pass that gate, the other five show no models.
+# All eight MaxRouter routes are registered. Models appear only when that
+# site's connection exists and its chat map is complete; a site that does
+# not pass that gate shows no models and fails closed, never a fake list.
 
 # ── Insert: MaxRouter website models as the DSH primary LLM ──────────────
 - insert:

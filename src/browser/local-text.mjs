@@ -2,6 +2,7 @@
 import { openSync, closeSync, fstatSync, lstatSync, readSync, constants } from "node:fs"
 import { rename as fsRename } from "node:fs/promises"
 import { dirname, posix, win32 } from "node:path"
+import { homedir } from "node:os"
 import { spawnSync } from "node:child_process"
 
 // Environment-named local directories (config/profile roots, and the
@@ -25,6 +26,22 @@ export function absoluteEnvPath(value, names, platform = process.platform) {
   return value
 }
 
+// One canonical home for every MaxRouter root (setup, CLI, host,
+// native host, profiles, bug-monitor, config and uninstall):
+// Windows uses USERPROFILE (a stray HOME from Git Bash/MSYS must not
+// split profiles, token, bug output or the uninstall plan away from
+// the folders the rest of MaxRouter uses), POSIX uses HOME; the
+// other variable is only the fallback when the platform variable is
+// absent, and homedir() is the last resort. This lives in this leaf
+// module so profiles/uninstall can use it without an import cycle
+// through existing-browser/bug-monitor; existing-browser re-exports
+// it under the same name it always had.
+export function maxrouterHome(env = process.env, platform = process.platform) {
+  const value = platform === "win32"
+    ? env?.USERPROFILE || env?.HOME
+    : env?.HOME || env?.USERPROFILE
+  return value || homedir()
+}
 
 /**
  * Atomic replace rename with bounded Windows retry. On Windows,
@@ -259,18 +276,43 @@ export const WINDOWS_ACL_SCRIPT = [
   "$parsed = $env:MAXROUTER_ACL_PATHS | ConvertFrom-Json",
   "$paths = @($parsed)",
   "$sidType = [System.Security.Principal.SecurityIdentifier]",
-  "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+  "$me = [string][System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+  // Last-resort name -> SID translation, used only when the
+  // SID-native .NET calls below throw on a given host (the CI
+  // evidence after the ConvertFrom-Json fix was still zero
+  // matched entries, i.e. every per-path entry errored). A name
+  // that cannot be translated is emitted as-is; classification
+  // then reports acl-unverified for it, never trust.
+  "function ConvertTo-SidString($value) {",
+  "  $text = [string]$value",
+  "  if ($text -match '^S-\\d+(-\\d+)+$') { return $text }",
+  "  try { return [string](New-Object System.Security.Principal.NTAccount($text)).Translate($sidType).Value } catch { return $text }",
+  "}",
   "$out = @()",
   "foreach ($p in $paths) {",
+  "  $stage = 'get-acl'",
   "  try {",
-  "    $acl = Get-Acl -LiteralPath $p -ErrorAction Stop",
-  "    $owner = $acl.GetOwner($sidType).Value",
+  "    $acl = Get-Acl -LiteralPath ([string]$p) -ErrorAction Stop",
+  "    $stage = 'owner'",
+  "    try { $owner = [string]$acl.GetOwner($sidType).Value }",
+  "    catch { $owner = ConvertTo-SidString $acl.Owner }",
+  "    $stage = 'rules'",
   "    $rules = @()",
-  "    foreach ($r in $acl.GetAccessRules($true, $true, $sidType)) {",
-  "      $rules += [pscustomobject]@{ sid = $r.IdentityReference.Value; type = $r.AccessControlType.ToString(); rights = $r.FileSystemRights.ToString(); propagation = $r.PropagationFlags.ToString() }",
+  "    try {",
+  "      foreach ($r in $acl.GetAccessRules($true, $true, $sidType)) {",
+  "        $rules += [pscustomobject]@{ sid = [string]$r.IdentityReference.Value; type = [string]$r.AccessControlType; rights = [string]$r.FileSystemRights; propagation = [string]$r.PropagationFlags }",
+  "      }",
+  "    } catch {",
+  "      $rules = @()",
+  "      foreach ($r in @($acl.Access)) {",
+  "        $rules += [pscustomobject]@{ sid = ConvertTo-SidString $r.IdentityReference.Value; type = [string]$r.AccessControlType; rights = [string]$r.FileSystemRights; propagation = [string]$r.PropagationFlags }",
+  "      }",
   "    }",
-  "    $out += [pscustomobject]@{ path = $p; me = $me; owner = $owner; rules = @($rules) }",
-  "  } catch { $out += [pscustomobject]@{ path = $p; error = $true } }",
+  "    $out += [pscustomobject]@{ path = [string]$p; me = $me; owner = [string]$owner; rules = @($rules) }",
+  // Per-entry error stage + exception type name only (never the
+  // message, which can echo the path): the summary can then name
+  // exactly which stage fails on a runner instead of guessing.
+  "  } catch { $out += [pscustomobject]@{ path = [string]$p; error = $true; errorStage = $stage; errorKind = [string]$_.Exception.GetType().Name } }",
   "}",
   "ConvertTo-Json -InputObject @($out) -Depth 6 -Compress"
 ].join("\n")
@@ -307,25 +349,43 @@ export function parseWindowsAclProbeOutput(stdout) {
   return Array.isArray(parsed) ? parsed : [parsed]
 }
 // icacls fallback, used only when every PowerShell candidate
-// fails. icacls prints grants, not the owner, so its entries can
-// prove writable-by-others but can never prove a clean ACL:
-// owner stays null and classification keeps acl-unverified
-// alongside any proven grant. SID-form lines (*S-1-1-0:(OI)(CI)W)
-// are language-independent; named identities are kept as names and
-// therefore classify unverified, never trusted. Rights letters:
-// F full, M modify, W write, D delete; (IO) inherit-only, (DENY)
-// is a deny ACE. Read/execute letters (R, X, RX, RD...) grant no
-// write and are dropped here so they cannot mask anything.
+// fails or matches nothing. icacls prints grants, not the owner,
+// so its entries can prove writable-by-others but can never prove
+// a clean ACL: owner stays null and classification keeps
+// acl-unverified alongside any proven grant. icacls prints
+// resolvable identities by NAME (a grant made as *S-1-1-0 displays
+// as Everyone), so the well-known names below map to their SIDs --
+// without that map the fallback could never prove the broad grant
+// it exists to prove. Unknown names stay names and classify
+// unverified, never trusted. Real icacls output puts simple
+// rights OUTSIDE the parentheses (Everyone:(OI)(CI)W,
+// BUILTIN\Users:(OI)(CI)RX) and special rights inside
+// ((OI)(CI)(W,DC)); both shapes parse. Rights letters: F full,
+// M modify, W write, D delete; (IO) inherit-only, (DENY) is a
+// deny ACE. Read/execute letters (R, X, RX, RD...) grant no write
+// and are dropped here so they cannot mask anything.
 const ICACLS_WRITE = /^(F|M|W|D|WD|AD|WEA|WA|DC|DE)$/
+const ICACLS_WELL_KNOWN = new Map([
+  ["everyone", "S-1-1-0"],
+  ["nt authority\\authenticated users", "S-1-5-11"],
+  ["authenticated users", "S-1-5-11"],
+  ["builtin\\users", "S-1-5-32-545"],
+  ["nt authority\\system", "S-1-5-18"],
+  ["builtin\\administrators", "S-1-5-32-544"]
+])
 export function parseIcaclsAcl(stdout, path) {
   const rules = []
-  for (const line of String(stdout || "").split(/\r?\n/)) {
-    const match = line.match(/^(.*?):((?:\([^)]*\))+)\s*$/)
-    if (!match) continue
-    // The first line prefixes the path; identities may contain
-    // spaces ("NT AUTHORITY\SYSTEM"). Drop leading path tokens
-    // (they carry the drive colon); a path containing spaces can
-    // leave residue, which only ever classifies unverified.
+  for (const rawLine of String(stdout || "").split(/\r?\n/)) {
+    // The first line prefixes the exact probed path; strip it
+    // verbatim so paths with spaces cannot leave residue in the
+    // identity. Later lines are indented identity lines.
+    const line = path && rawLine.startsWith(path)
+      ? rawLine.slice(path.length).trim() : rawLine.trim()
+    const match = line.match(/^(.*?):((?:\([^)]*\))*)([A-Za-z,]*)\s*$/)
+    if (!match || (!match[2] && !match[3])) continue
+    // Fallback when icacls echoes the path in another form: drop
+    // leading path tokens (they carry the drive colon); identities
+    // with spaces ("NT AUTHORITY\SYSTEM") survive.
     const identity = match[1].trim().split(/\s+/)
       .filter((token) => !token.includes(":"))
       .join(" ").replace(/^\*/, "")
@@ -334,11 +394,12 @@ export function parseIcaclsAcl(stdout, path) {
       .map((group) => group[1])
     const rights = groups.filter((group) =>
       !/^(OI|CI|IO|NP|I|DENY)$/i.test(group))
+    if (match[3]) rights.push(match[3])
     const write = rights.some((right) =>
       right.split(",").some((letter) => ICACLS_WRITE.test(letter.trim())))
     if (!write) continue
     rules.push({
-      sid: identity,
+      sid: ICACLS_WELL_KNOWN.get(identity.toLowerCase()) || identity,
       type: groups.some((group) => /^DENY$/i.test(group))
         ? "Deny" : "Allow",
       rights: "Write",
@@ -367,6 +428,33 @@ let lastWindowsAclProbeSummary = null
 export function windowsAclProbeSummary() {
   return lastWindowsAclProbeSummary
 }
+// PowerShell-stage summary retained across the icacls fallback:
+// without it the fallback entries overwrote the summary and CI
+// could not distinguish per-path PowerShell error entries (with
+// stage/kind) from entries whose path simply did not match.
+let lastPowerShellProbeSummary = null
+function summarizePowerShellEntries(entries, wanted) {
+  const counts = (values) => {
+    const out = {}
+    for (const value of values) {
+      const key = /^[A-Za-z0-9_.-]{1,64}$/.test(value || "")
+        ? value : "unknown"
+      out[key] = (out[key] || 0) + 1
+    }
+    return out
+  }
+  const errored = entries.filter((entry) => entry?.error)
+  return {
+    psEntries: entries.length,
+    psErrorEntries: errored.length,
+    psMatched: entries.filter((entry) =>
+      entry && !entry.error && wanted.has(entry.path)).length,
+    psUnmatchedEntries: entries.filter((entry) =>
+      entry && !entry.error && !wanted.has(entry.path)).length,
+    psErrorStages: counts(errored.map((entry) => entry.errorStage)),
+    psErrorKinds: counts(errored.map((entry) => entry.errorKind))
+  }
+}
 function probeFailureKind(result) {
   if (result?.error?.code === "ENOENT") return "spawn-enoent"
   if (result?.error?.code === "ETIMEDOUT"
@@ -388,6 +476,7 @@ export function runWindowsAclProbe(paths, {
   // closed (input: "") so the child can never wait on the host's
   // pipe, and stderr is captured only to classify the failure
   // kind, never surfaced.
+  lastPowerShellProbeSummary = null
   const candidates = windowsAclProbeCandidates(env)
   const powershell = candidates.filter((candidate) =>
     /powershell\.exe$/i.test(candidate))
@@ -410,8 +499,9 @@ export function runWindowsAclProbe(paths, {
         // every path reported acl-unverified. Fall through to
         // icacls with the failure kind named.
         const wanted = new Set(paths)
-        const matched = entries.filter((entry) =>
-          entry && !entry.error && wanted.has(entry.path)).length
+        lastPowerShellProbeSummary =
+          summarizePowerShellEntries(entries, wanted)
+        const matched = lastPowerShellProbeSummary.psMatched
         if (matched > 0) {
           lastWindowsAclProbeFailure = null
           return entries
@@ -474,7 +564,8 @@ export function windowsAclIssues(paths, {
   let entries
   try { entries = (runImpl || runWindowsAclProbe)(wanted) }
   catch {
-    lastWindowsAclProbeSummary = { wanted: wanted.length, threw: true }
+    lastWindowsAclProbeSummary = { wanted: wanted.length, threw: true,
+      ...(lastPowerShellProbeSummary || {}) }
     // Cache the unverified verdict for the same TTL: without this,
     // doctor re-spawns the slow probe per site and each spawn makes
     // the next timeout more likely. It still warns, never trusts.
@@ -504,7 +595,8 @@ export function windowsAclIssues(paths, {
       + (Array.isArray(entry?.rules)
         ? entry.rules.filter((rule) =>
           SID_SHAPE.test(normalizeWindowsAclRule(rule)?.sid || "")).length
-        : 0), 0)
+        : 0), 0),
+    ...(lastPowerShellProbeSummary || {})
   }
   if (lastWindowsAclProbeSummary.matched === 0)
     lastWindowsAclProbeFailure = "no-matched-entries"

@@ -1,7 +1,10 @@
 # MaxRouter quick start
 
-Version **0.7**: the normal default is a site tab in your
-already-open Chrome/Edge. No second browser window opens.
+Current version **0.8** (not yet released); latest published release
+**0.7**. The install steps below use the latest-release 0.7 tarball —
+not the current 0.8, which has no release download until v0.8 is
+published. The normal default is a site tab in your already-open
+Chrome/Edge. No second browser window opens.
 
 MaxRouter connects Magpie to eight AI chat websites through your own
 browser window: Duck.ai, G4F Chat, AskAI.free, T3 Chat, Gemma AI,
@@ -21,9 +24,10 @@ Magpie. The setup helper offers to install it, or run in PowerShell:
 `winget install --id OpenJS.NodeJS.LTS -e`, then close and reopen
 PowerShell.
 
-## Step 1 - Install in Magpie (Windows)
+## Step 1 - Install in Magpie (Windows, latest release 0.7)
 
-Download `maxrouter-0.7.tgz` from the GitHub release into Downloads,
+Download `maxrouter-0.7.tgz` (the latest published release, not the
+current 0.8) from the v0.7 GitHub release into Downloads,
 then in PowerShell:
 
 ```powershell
@@ -59,7 +63,7 @@ system tray first), and a ping check. The extension card must read
 `ibpmmkagcnggbcpcfpabebjlmcnlfebj`.
 
 If you only updated inside Magpie and have no known folder, download
-the release first:
+the latest release (0.7) first:
 
 ```powershell
 Invoke-WebRequest "https://github.com/ali-shortcuts/maxrouter/releases/download/v0.7/maxrouter-0.7.tgz" -OutFile "$env:USERPROFILE\Downloads\maxrouter-0.7.tgz"
@@ -105,12 +109,22 @@ all, or zero requests in later rounds, is a defect: report it.
 
 ## Report a problem
 
-Send together: a screenshot of the exact error (cover any private
-text first), the exact version, the site and step, and the complete
-`maxrouter-bugs.jsonl` plus `maxrouter-bugs-summary.json` from
-`%USERPROFILE%\.local\share\maxrouter\bug-monitor\`. Those
-files contain no message text, cookies, tokens or passwords and are
-never sent automatically. Never send cookies, tokens or passwords.
+Send a single bug bundle: run
+
+```powershell
+node "$env:USERPROFILE\maxrouter-0.7\package\bin\maxrouter.mjs" bugs bundle
+```
+
+(or, with no Node/CLI reachable, ask the host/agent to call the
+`maxrouter_bug_bundle` tool), then send only the one file it names,
+`maxrouter-bug-bundle.json` in
+`%USERPROFILE%\.local\share\maxrouter\bug-monitor\`, together
+with a screenshot of the exact error (cover any private text first),
+the exact version, and the site and step. Do not send the raw
+timeline/summary files separately; the single bundle already carries
+the sanitized summary and events. It contains no message text,
+cookies, tokens or passwords and is never sent automatically. Never
+send cookies, tokens or passwords.
 
 ## Update
 

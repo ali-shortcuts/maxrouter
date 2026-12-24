@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { chmod, mkdtemp, readFile, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { appendDiagnosticsLog, diagnosticsLogPath, DIAGNOSTICS_MAX_ENTRIES } from "../../src/browser/diagnostics.mjs"
@@ -51,5 +51,16 @@ test("diagnostics log keeps sanitized runtime state counts, drops the rest", asy
     expect(entry.state).toEqual({ laneActive: 4, laneWaiters: 2, gatePages: 1, entries: 8,
       warmPages: 4, uncertain: 1, guardSaturated: 1, pages: 5, queueDepth: 0 })
     expect(JSON.stringify(entry)).not.toContain("SECRET-PROFILE")
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test("diagnostics append never chmods a pre-existing parent outside owned roots", async () => {
+  if (process.platform === "win32") return
+  const root = await mkdtemp(join(tmpdir(), "oma-diagnostics-parent-"))
+  try {
+    await chmod(root, 0o755)
+    await appendDiagnosticsLog("duckai", snapshot("parent-check"), { root })
+    expect((await stat(root)).mode & 0o777).toBe(0o755)
+    expect((await stat(join(root, "diagnostics"))).mode & 0o777).toBe(0o700)
   } finally { await rm(root, { recursive: true, force: true }) }
 })

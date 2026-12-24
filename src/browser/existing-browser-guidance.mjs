@@ -65,6 +65,10 @@ export function existingBrowserResultGuidance(command, result) {
     en = `Complete "Verify you are human" yourself in the ${site} tab. MaxRouter never clicks it; then Connect again.`
   } else if (state === "login-required" || result?.guidance === "manual-sign-in") {
     en = `Sign in yourself in the ${site} tab (the site's own Google button too, by hand). No cookie is needed or read; then Connect again.`
+  } else if (state === "terms-required" || result?.guidance === "manual-terms") {
+    en = `Review and accept the website Terms yourself in the ${site} tab. MaxRouter never clicks them; then Connect again.`
+  } else if (state === "rate-limited" || result?.guidance === "quota-reset") {
+    en = `The ${site} usage quota is reached. Wait for it to reset or sign in yourself in the ${site} tab; then Connect again. Nothing was dispatched.`
   } else if (state === "reload-required"
     || result?.guidance === "reload-tab") {
     en = `Reload the ${site} tab once in the same browser (it was open while the MaxRouter extension updated), then Connect again; nothing was dispatched.`

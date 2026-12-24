@@ -110,12 +110,18 @@ export async function probeClearanceState(page, site,
   }
 }
 
+// The abort listener is removed on every settle path: a listener
+// left behind per poll would accumulate on the caller's long-lived
+// signal for the whole human window.
 const defaultSleep = (ms, signal) => new Promise((resolve) => {
   if (signal?.aborted) { resolve(); return }
-  const timer = setTimeout(resolve, ms)
-  signal?.addEventListener?.("abort", () => {
-    clearTimeout(timer); resolve()
-  }, { once: true })
+  const settle = () => {
+    clearTimeout(timer)
+    signal?.removeEventListener?.("abort", settle)
+    resolve()
+  }
+  const timer = setTimeout(settle, ms)
+  signal?.addEventListener?.("abort", settle, { once: true })
 })
 
 // Bounded structural poll. Never clicks, reloads, or navigates: the
@@ -159,7 +165,12 @@ export async function waitForHumanClearance(page, site, {
     // Zero budget: do not invoke the probe/sleep at all.
     if (capMs <= 0) { finish({ status: "timeout" }); return }
     signal?.addEventListener?.("abort", onAbort, { once: true })
-    Promise.resolve().then(invoke).then(
+    // An abort landing before the deferred invoke runs must not
+    // start the probe/sleep at all.
+    Promise.resolve().then(() => {
+      if (settled || signal?.aborted) return undefined
+      return invoke()
+    }).then(
       (value) => finish({ status: "ok", value }),
       () => finish({ status: "error" }))
   })
@@ -202,11 +213,34 @@ export async function waitForHumanClearance(page, site, {
       return { cleared: false, state: lastState, polls,
         elapsedMs: elapsed(), aborted: false }
     const sleepMs = Math.min(interval, Math.max(0, bound - elapsed()))
+    const sleepStartedAt = elapsed()
+    // The cap must not race the sleep at the same duration: a cap
+    // timer created before the sleep's own timer fires first, so
+    // every poll was abandoned as a "timeout" and the sleep's abort
+    // listener was left behind. The cap is the sleep plus a bounded
+    // slack, so a normal sleep wins its race (and settles, removing
+    // its listener) and probes stay spaced pollMs apart, while a
+    // wedged sleep is still abandoned and re-probed; only that
+    // wedged case can overshoot the bound, by at most the slack.
+    const sleepCap = sleepMs + Math.min(250, sleepMs)
     const slept = await boundedAwait(
-      () => sleep(sleepMs, signal), sleepMs)
+      () => sleep(sleepMs, signal), sleepCap)
     if (slept.status === "aborted")
       return { cleared: false, state: lastState, polls,
         elapsedMs: elapsed(), aborted: true }
+    // A sleep that returns early must not turn polling into a busy
+    // loop: wait out the remainder of the interval (bounded by the
+    // overall window and the abort signal) before re-probing.
+    const earlyBy = sleepStartedAt + sleepMs - elapsed()
+    if (earlyBy > 0 && elapsed() < bound) {
+      const remainder = Math.min(earlyBy, bound - elapsed())
+      const waited = await boundedAwait(
+        () => defaultSleep(remainder, signal),
+        remainder + Math.min(250, remainder))
+      if (waited.status === "aborted")
+        return { cleared: false, state: lastState, polls,
+          elapsedMs: elapsed(), aborted: true }
+    }
   }
 }
 

@@ -64,6 +64,11 @@ function packageFiles(version, extra = {}) {
     "package/bin/maxrouter-native-host.mjs": `// host ${version}\n`,
     "package/bin/maxrouter.mjs": `// cli ${version}\n`,
     "package/bin/maxrouter-mcp.mjs": `// mcp ${version}\n`,
+    "package/src/browser/self-update.mjs": `// self-update ${version}\n`,
+    "package/src/browser/existing-browser.mjs": `// bridge ${version}\n`,
+    "package/src/browser/extension-popup.mjs": `// popup-host ${version}\n`,
+    "package/src/browser/profiles.mjs": `// profiles ${version}\n`,
+    "package/src/browser/bug-monitor.mjs": `// monitor ${version}\n`,
     ...extra
   }
 }

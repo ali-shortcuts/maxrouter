@@ -42,7 +42,7 @@ Commands:
   existing-browser ping|open <site-id>|state <site-id>|discover <site-id>  (tab in already-open Chrome/Edge via extension; plain English next step printed after the JSON)
   forget <site-id> <profile-uuid> --confirm
   forget <site-id> --mapping-profile --confirm  (delete the preserved mapping profile reused by Connect while the chat map is missing)
-  uninstall [--confirm] [--json]  (dry-run plan by default; --confirm deletes ~/.local/share/maxrouter, old folders, native-messaging manifest copies and Windows registry keys; extension + Magpie plugin removal stay manual, named in the output)
+  uninstall [--confirm] [--json]  (dry-run plan by default, including any MAXROUTER_BROWSER_DIR / MAXROUTER_CONFIG_DIR pinned folders; --confirm deletes ~/.local/share/maxrouter, old folders, pinned folders, native-messaging manifest copies and Windows registry keys; extension + Magpie plugin removal stay manual, named in the output)
 
 ${ACCOUNTS_CLI_USAGE}
 
@@ -64,8 +64,16 @@ const bugsValid = command === "bugs" && bugsArgs[0] !== "bundle"
   && new Set(bugsArgs.filter((arg) => arg.startsWith("--"))).size
     === bugsArgs.filter((arg) => arg.startsWith("--")).length
   && (bugsLimitIndex < 0 || bugsArgs.includes("timeline"))
+  // A flag value position only counts when the flag is present:
+  // with no --site/--limit the index is -1 and index 0 would
+  // otherwise pass as a "value", silently accepting any first
+  // argument (e.g. `bugs --bogus` printed the summary, exit 0).
   && bugsArgs.every((arg, index) => ["export", "timeline", "report", "self-test", "--json", "--site", "--limit"].includes(arg)
-    || index === bugsSiteIndex + 1 || index === bugsLimitIndex + 1)
+    || (bugsSiteIndex >= 0 && index === bugsSiteIndex + 1)
+    || (bugsLimitIndex >= 0 && index === bugsLimitIndex + 1))
+  // --site is a filtered view; export writes the whole summary and
+  // would silently ignore it, so the combination is refused.
+  && (bugsSiteIndex < 0 || !bugsArgs.includes("export"))
   && (bugsSiteIndex < 0 || BUGS_SITE_IDS.includes(bugsSite))
   && (bugsLimitIndex < 0 || (Number.isInteger(bugsLimit) && bugsLimit >= 1 && bugsLimit <= 300))
 const bundleArgs = command === "bugs" ? parseBugBundleArgs(bugsArgs) : null
@@ -240,17 +248,31 @@ if (bundleArgs) {
   try {
     const result = await runUninstall({ confirm: args.includes("--confirm") })
     if (args.includes("--json")) console.log(JSON.stringify(result, null, 2))
-    else console.log([
-      result.dryRun
-        ? "MaxRouter uninstall dry run (nothing deleted). Re-run with --confirm to delete:"
-        : "MaxRouter uninstall complete. Deleted:",
-      ...(result.dryRun
-        ? [...result.plan.removeDirs, ...result.plan.manifestFiles,
-           ...result.plan.registryKeys].map((path) => `  ${path}`)
-        : result.removed.map((path) => `  ${path}`)),
-      "Manual steps that cannot live inside the root folder:",
-      ...result.plan.manualSteps.map((step) => `  - ${step}`)
-    ].join("\n"))
+    else {
+      // Env-pinned folders are labelled with the variable that pins
+      // them, in the dry run and after deletion alike, so a pinned
+      // profile/config root is never silently left behind or
+      // silently deleted.
+      const pinnedSource = new Map((result.plan.pinnedDirs ?? [])
+        .map((entry) => [entry.path, entry.source]))
+      const label = (path) => pinnedSource.has(path)
+        ? `  ${path} (pinned by ${pinnedSource.get(path)})` : `  ${path}`
+      console.log([
+        result.dryRun
+          ? "MaxRouter uninstall dry run (nothing deleted). Re-run with --confirm to delete:"
+          : "MaxRouter uninstall complete. Deleted:",
+        ...(result.dryRun
+          ? [...result.plan.removeDirs.map(label),
+             ...result.plan.manifestFiles.map((path) => `  ${path}`),
+             ...result.plan.registryKeys.map((key) => `  registry: ${key}`)]
+          : result.removed.map(label)),
+        ...(!result.dryRun && result.alreadyAbsent?.length
+          ? ["Already absent (nothing to delete):",
+             ...result.alreadyAbsent.map((path) => `  ${path}`)] : []),
+        "Manual steps that cannot live inside the root folder:",
+        ...result.plan.manualSteps.map((step) => `  - ${step}`)
+      ].join("\n"))
+    }
   } catch (error) {
     console.error(formatCliError(error, {
       fallbackCode: "UNINSTALL_FAILED",

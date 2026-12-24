@@ -51,9 +51,10 @@ test("CI browser matrix shards are distinct and complete", () => {
   expect(uiShards.sort((a, b) => a - b))
     .toEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"])
   expect(fileShards.sort()).toEqual(["1", "2", "3"])
-  // Heavy jobs fit the 20-concurrent free-plan ceiling exactly:
-  // 4 unit + 2 audit + DSH types + 12 browser + package = 20, so
-  // long shards never queue behind short ones on a single PR.
+  // Heavy jobs: 4 unit + 2 audit + DSH types + 12 browser +
+  // 2 package + windows-browser + windows-scripts = 23, three over
+  // the 20-concurrent free-plan ceiling; the short Windows legs may
+  // queue briefly, accepted for owner-platform proof.
   expect(ci).toContain("docs_only")
   expect(ci).toContain("docs gate (version, package, CI truth)")
   // Every browser node file is listed exactly once in the file shards
@@ -98,4 +99,48 @@ test("release workflow gates on exact-commit CI green", () => {
   // Gate runs before anything is packed or uploaded.
   expect(release.indexOf("exact commit CI is green"))
     .toBeLessThan(release.indexOf("- name: pack"))
+})
+
+test("CI executes both Windows PowerShell scripts in a sandbox home", () => {
+  const ci = readText("../.github/workflows/ci.yml")
+  const job = ci.slice(ci.indexOf("\n  windows-scripts:"),
+    ci.indexOf("\n  # Opt-in live-review jobs"))
+  expect(job).toContain("name: windows PowerShell scripts (sandbox home)")
+  expect(job).toContain("runs-on: windows-latest")
+  // Sandbox home: the scripts must never touch the runner profile.
+  expect(job).toContain("maxrouter-sandbox-home")
+  expect(job).toContain("$env:USERPROFILE = $sandbox")
+  // Setup runs non-interactively (manual steps printed as owed);
+  // uninstall proves dry-run deletes nothing and -Confirm removes.
+  expect(job).toContain("setup-windows.ps1 -Browser chrome -NonInteractive")
+  expect(job).toContain("maxrouter-existing-browser.reg")
+  expect(job).toContain("uninstall-windows.ps1 -Confirm")
+  expect(job).toContain("dry run deleted")
+  const setup = readText("../scripts/setup-windows.ps1")
+  expect(setup).toContain("[switch]$NonInteractive")
+  expect(setup).toContain("manual step still owed")
+})
+
+test("DSH contract tests run where the pinned packages are installed", () => {
+  const ci = readText("../.github/workflows/ci.yml")
+  const job = ci.slice(ci.indexOf("\n  dsh-adapter-types:"),
+    ci.indexOf("\n  browser:"))
+  expect(job).toContain("MAXROUTER_REQUIRE_DSH_ADAPTER: '1'")
+  expect(job).toContain("test/hosts2-agent-loop.test.mjs")
+  expect(job).toContain("test/integrations/deepseek-harness.test.mjs")
+  // The silent-skip shape stays out of both contract test files:
+  // only the exact pinned-package absence may skip.
+  for (const file of ["./hosts2-agent-loop.test.mjs",
+    "./integrations/deepseek-harness.test.mjs"]) {
+    const text = readText(file)
+    expect(text).not.toContain(".catch(() => null)")
+    expect(text).toContain("loadDshAdapter")
+    expect(text).toContain("MAXROUTER_REQUIRE_DSH_ADAPTER")
+  }
+})
+
+test("dependabot watches npm pins as well as GitHub Actions", () => {
+  const dependabot = readText("../.github/dependabot.yml")
+  expect(dependabot).toContain("package-ecosystem: github-actions")
+  expect(dependabot).toContain("package-ecosystem: npm")
 })

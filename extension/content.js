@@ -60,6 +60,11 @@
         ? evidence.authState : null;
       this.quotaGate = ["guest", "limit"].includes(evidence?.quotaGate)
         ? evidence.quotaGate : null;
+      // Exact rejected field (closed bridge vocabulary), e.g. a
+      // timeoutMs past the aligned bound is named, never clamped
+      // silently to a different deadline than the host asked for.
+      this.field = ["timeoutMs", "model", "prompt", "siteId"]
+        .includes(evidence?.field) ? evidence.field : null;
     }
   }
   const fail = (code, dispatched = false, stage = null,
@@ -465,29 +470,49 @@
       .test(gateText)) return "login";
     return null;
   }
+  // The one gate verdict shared by the op guard and the read-only
+  // state probe, in the guard's exact precedence order. The probe
+  // previously reported "ready" whenever a visible composer
+  // existed, even beside a login wall, quota banner or challenge
+  // the op guard would refuse on, so Connect proceeded on a false
+  // ready and failed later with a flattened cause. Returns
+  // { code, state, authState?, quotaGate? } or null when clear.
+  function gateState(adapter, snapshot = null) {
+    const snap = snapshot ?? controls();
+    if (challengePresent(adapter, snap))
+      return { code: "BROWSER_CAPTCHA_REQUIRED", state: "challenge" };
+    if (termsPresent(adapter.siteId, snap))
+      return { code: "BROWSER_TERMS_REQUIRED", state: "terms-required" };
+    if (arenaQuotaGate(adapter, snap))
+      return { code: "BROWSER_RATE_LIMITED", state: "rate-limited",
+        authState: "quota-limit", quotaGate: "limit" };
+    const deepseekQuota = deepseekQuotaGate(adapter, snap);
+    if (deepseekQuota === "limit")
+      return { code: "BROWSER_RATE_LIMITED", state: "rate-limited",
+        authState: "quota-limit", quotaGate: "limit" };
+    if (deepseekQuota === "login")
+      return { code: "BROWSER_LOGIN_REQUIRED", state: "login-required",
+        authState: "session-expired" };
+    const quota = gemmaQuotaGate(adapter, snap);
+    if (quota === "guest")
+      return { code: "BROWSER_LOGIN_REQUIRED", state: "login-required",
+        authState: "guest-quota", quotaGate: "guest" };
+    if (quota === "limit")
+      return { code: "BROWSER_RATE_LIMITED", state: "rate-limited",
+        authState: "quota-limit", quotaGate: "limit" };
+    const cause = loginCause(adapter, snap);
+    if (cause)
+      return { code: "BROWSER_LOGIN_REQUIRED", state: "login-required",
+        authState: cause };
+    return null;
+  }
   function guard(adapter, dispatched = false) {
     // One visible-control snapshot per guard pass, shared by every
     // sub-check; the DOM cannot change during this synchronous
     // pass, so sharing cannot stale a fail-closed decision.
-    const snapshot = controls();
-    if (challengePresent(adapter, snapshot)) fail("BROWSER_CAPTCHA_REQUIRED", dispatched);
-    if (termsPresent(adapter.siteId, snapshot)) fail("BROWSER_TERMS_REQUIRED", dispatched);
-    const arenaQuota = arenaQuotaGate(adapter, snapshot);
-    if (arenaQuota) fail("BROWSER_RATE_LIMITED", dispatched, null,
-      { authState: "quota-limit", quotaGate: "limit" });
-    const deepseekQuota = deepseekQuotaGate(adapter, snapshot);
-    if (deepseekQuota === "limit") fail("BROWSER_RATE_LIMITED",
-      dispatched, null, { authState: "quota-limit", quotaGate: "limit" });
-    if (deepseekQuota === "login") fail("BROWSER_LOGIN_REQUIRED",
-      dispatched, null, { authState: "session-expired" });
-    const quota = gemmaQuotaGate(adapter, snapshot);
-    if (quota === "guest") fail("BROWSER_LOGIN_REQUIRED", dispatched,
-      null, { authState: "guest-quota", quotaGate: "guest" });
-    if (quota === "limit") fail("BROWSER_RATE_LIMITED", dispatched,
-      null, { authState: "quota-limit", quotaGate: "limit" });
-    const cause = loginCause(adapter, snapshot);
-    if (cause) fail("BROWSER_LOGIN_REQUIRED", dispatched, null,
-      { authState: cause });
+    const gate = gateState(adapter, controls());
+    if (gate) fail(gate.code, dispatched, null,
+      { authState: gate.authState, quotaGate: gate.quotaGate });
   }
 
   // ---- composer fill (never overwrites a user draft) ----
@@ -649,14 +674,21 @@
   // closing is skipped entirely while the guard reports a gate:
   // the gate is the user's to handle, never ours to dismiss.
   async function closePicker(isOpen, trigger, deadline, guardFn = null) {
-    if (guardFn) {
-      try { guardFn(); } catch { return false; }
-    }
+    // Re-check before every dismissal attempt, not only at entry:
+    // a gate that appears in response to the first Escape (menu
+    // stays open under it) must not be dismissed by the second
+    // Escape or by the trigger click.
+    const gateUp = () => {
+      if (!guardFn) return false;
+      try { guardFn(); return false; } catch { return true; }
+    };
     for (let attempt = 0; attempt < 3 && isOpen(); attempt++) {
+      if (gateUp()) return false;
       pressEscape();
       await waitFor(() => (isOpen() ? null : true), deadline, null, 600);
     }
-    if (isOpen() && trigger && visible(trigger) && !disabledOf(trigger)) {
+    if (isOpen() && !gateUp() && trigger && visible(trigger)
+      && !disabledOf(trigger)) {
       try { clickEl(trigger); } catch {}
       await waitFor(() => (isOpen() ? null : true), deadline, null, 600);
     }
@@ -1206,6 +1238,7 @@
         const dialog = await openPickerDialog(deadline, guardFn);
         try {
           const models = new Map();
+          let reachedEnd = false;
           for (let step = 0; step < 60; step++) {
             guardFn();
             const snapshot = pickerOptions(dialog)
@@ -1220,10 +1253,15 @@
             for (const label of snapshot)
               if (!models.has(label))
                 models.set(label, { label, value: label });
-            if (models.size > MAX_MODELS) break;
-            if (!scrollPicker(dialog)) break;
+            if (models.size > MAX_MODELS) { reachedEnd = true; break; }
+            if (!scrollPicker(dialog)) { reachedEnd = true; break; }
             await sleep(120);
           }
+          // Still scrollable past the step bound: a partial window
+          // is never reported as the complete catalogue (same
+          // rule as the Duck/Gemma pickerDiscover).
+          if (!reachedEnd)
+            fail("BROWSER_CATALOGUE_INCOMPLETE", false, "arena-discover");
           if (!models.size) fail("BROWSER_CATALOGUE_UNAVAILABLE", false, "arena-discover");
           return [...models.values()];
         } finally {
@@ -1804,9 +1842,23 @@
     opRunning = true;
     try {
       const adapter = ADAPTERS[siteId]();
+      // One aligned bound end to end: the host runtime allows
+      // timeoutMs up to 600s, so the extension must not silently
+      // clamp discovery to 120s / chat to 300s and then report a
+      // timeout the host never asked for. A value past the bound
+      // is refused precisely, naming the field. The background
+      // forwards its remaining queue budget, which may legitimately
+      // be under the host's 1000ms minimum, so only the upper
+      // bound and non-positive/non-finite values refuse here.
+      if (message.timeoutMs !== undefined
+        && (!Number.isFinite(Number(message.timeoutMs))
+          || Number(message.timeoutMs) <= 0
+          || Number(message.timeoutMs) > 600000))
+        fail("BROWSER_REQUEST_INVALID", false, null,
+          { field: "timeoutMs" });
       if (message.op === "discover-models") {
         return await discoverModels(adapter,
-          clampTimeout(message.timeoutMs, 30000, 120000));
+          clampTimeout(message.timeoutMs, 30000, 600000));
       }
       if (message.op === "chat-turn") {
         const model = {
@@ -1821,7 +1873,7 @@
           || prompt.length > MAX_PROMPT_CHARS)
           fail("BROWSER_REQUEST_INVALID");
         return await chatTurn(adapter, model, prompt,
-          clampTimeout(message.timeoutMs, 180000, 300000));
+          clampTimeout(message.timeoutMs, 180000, 600000));
       }
       fail("BROWSER_REQUEST_INVALID");
     } finally {
@@ -1851,7 +1903,9 @@
           ...(error instanceof OpError && error.authState
             ? { authState: error.authState } : {}),
           ...(error instanceof OpError && error.quotaGate
-            ? { quotaGate: error.quotaGate } : {})
+            ? { quotaGate: error.quotaGate } : {}),
+          ...(error instanceof OpError && error.field
+            ? { field: error.field } : {})
         });
       });
       return true; // async response
@@ -1860,11 +1914,40 @@
     // Read-only state probe. It never clicks, types, reads cookies, or
     // solves a human-verification challenge; the user handles
     // verification manually in this same already-open browser tab.
+    const extensionVersion =
+      chrome.runtime.getManifest?.().version ?? "unknown";
+    const siteId = SITE_BY_ORIGIN[location.origin];
+    if (SUPPORTED.has(siteId)) {
+      // Mapped site: the probe verdict is the op guard's verdict.
+      // A visible composer beside a login wall, quota banner,
+      // Terms dialog or challenge is that gate, never "ready".
+      const adapter = ADAPTERS[siteId]();
+      const snapshot = controls();
+      const gate = gateState(adapter, snapshot);
+      if (gate) {
+        sendResponse({ state: gate.state,
+          ...(gate.authState ? { authState: gate.authState } : {}),
+          ...(gate.quotaGate ? { quotaGate: gate.quotaGate } : {}),
+          extensionVersion });
+        return false;
+      }
+      // Ready means the adapter's own unique, enabled composer is
+      // present, the same shape requireComposer demands; a foreign
+      // textarea or an ambiguous pair is unknown, not ready.
+      const composers = adapter.composerCandidates(snapshot)
+        .filter((el) => !disabledOf(el) && el.readOnly !== true);
+      sendResponse({ state: composers.length === 1 ? "ready"
+        : document.readyState === "complete" ? "unknown" : "loading",
+        extensionVersion });
+      return false;
+    }
+    // Unmapped site (fail-closed for ops): generic visible-control
+    // probe only, for manual sign-in observation. Visibility
+    // decides state: a hidden composer/login form (a collapsed
+    // panel, a template, an off-screen modal) must never report
+    // ready/login-required and block the gate wait.
     const title = document.title || "";
     const text = (document.body?.innerText || "").slice(0, 4000);
-    // Visibility decides state: a hidden composer/login form (a
-    // collapsed panel, a template, an off-screen modal) must never
-    // report ready/login-required and block the gate wait.
     const composer = all(
       "textarea, [contenteditable='true'], input[type='text']")
       .find((el) => visible(el)) ?? null;
@@ -1885,7 +1968,7 @@
     sendResponse({ state: challenge ? "challenge" : loginRequired ? "login-required" : composer ? "ready" : document.readyState === "complete" ? "unknown" : "loading",
       ...(loginRequired
         ? { authState: password ? "password-form" : "login-wall" } : {}),
-      extensionVersion: chrome.runtime.getManifest?.().version ?? "unknown" });
+      extensionVersion });
     return false;
   });
 })();

@@ -43,13 +43,14 @@
 //   but the new release dropped are removed (backed up first).
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
 import {
-  link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm,
+  link, lstat, mkdir, open, readdir, readFile, realpath, rm,
   stat, utimes, writeFile
 } from "node:fs/promises"
 import { constants as fsConstants } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { gunzipSync } from "node:zlib"
 import { EXISTING_BROWSER_EXTENSION_KEY } from "./existing-browser.mjs"
+import { renameAtomic } from "./local-text.mjs"
 
 export const SELF_UPDATE_REPO = "ali-shortcuts/maxrouter"
 const RELEASE_API_URL =
@@ -262,6 +263,25 @@ export function validateSbom(bytes, toVersion) {
 // the whole archive has been validated). -------------------------
 const CREDENTIAL_NAME =
   /(^|\/)(\.env(\..*)?|\.npmrc|[^/]*\.(pem|key|p12|pfx|token)|id_(rsa|ed25519)[^/]*|[^/]*(credential|secret)[^/]*)$/i
+// Windows refuses or silently rewrites these segment shapes, so an
+// archive carrying one could never apply as named on Windows (and
+// worse, could alias a different file): reserved device names
+// (CON, NUL, COM1, ... with any extension), a trailing dot or space
+// (stripped by Win32, so "file.txt." aliases "file.txt"), a colon
+// (NTFS alternate-data-stream separator, "file.txt:hidden"), and
+// the remaining Win32-invalid characters. Refuse the whole archive
+// up front instead of discovering it mid-apply on the owner's
+// machine. Applied on every platform: the same release must be
+// installable everywhere.
+const WINDOWS_RESERVED_SEGMENT =
+  /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)$/i
+export function windowsUnsafeSegment(segment) {
+  if (typeof segment !== "string" || !segment) return true
+  if (/[<>:"|?*]/.test(segment)) return true
+  if (segment.endsWith(".") || segment.endsWith(" ")) return true
+  const base = segment.split(".")[0].replace(/[. ]+$/, "")
+  return WINDOWS_RESERVED_SEGMENT.test(base)
+}
 function validateEntryPath(path) {
   if (typeof path !== "string" || !path || path.length > 512
     || path.includes("\\") || path.includes("\0")
@@ -271,7 +291,7 @@ function validateEntryPath(path) {
   const segments = path.split("/")
   if (segments[0] !== "package" || segments.length < 2
     || segments.some((segment) => !segment || segment === "."
-      || segment === ".."))
+      || segment === ".." || windowsUnsafeSegment(segment)))
     throw fail("SELF_UPDATE_ARCHIVE_INVALID")
   if (CREDENTIAL_NAME.test(path)
     || segments.includes("node_modules") || segments.includes(".git"))
@@ -376,6 +396,11 @@ function validatePackageFiles(files, toVersion) {
   // bins: a tarball missing content.js or popup.js previously
   // applied cleanly and the removal step then deleted the old
   // copies, bricking the extension with a "successful" update.
+  // The native host's own import closure is required for the same
+  // reason: a tarball missing src/browser/self-update.mjs (or the
+  // bridge/popup/profile modules the host imports) would replace
+  // the host with one that cannot start, and the removal step
+  // would delete the old working copies.
   const required = [
     "package/package.json", "package/extension/manifest.json",
     "package/extension/background.js",
@@ -386,7 +411,12 @@ function validatePackageFiles(files, toVersion) {
     "package/extension/update.css",
     "package/bin/maxrouter-native-host.mjs",
     "package/bin/maxrouter.mjs",
-    "package/bin/maxrouter-mcp.mjs"
+    "package/bin/maxrouter-mcp.mjs",
+    "package/src/browser/self-update.mjs",
+    "package/src/browser/existing-browser.mjs",
+    "package/src/browser/extension-popup.mjs",
+    "package/src/browser/profiles.mjs",
+    "package/src/browser/bug-monitor.mjs"
   ]
   if (required.some((path) => !byPath.has(path)))
     throw fail("SELF_UPDATE_PACKAGE_INVALID")
@@ -454,7 +484,8 @@ async function preflightTarget(installRoot, relPath) {
   }
   return { present: false, mode: null }
 }
-async function writeAtomically(target, data, mode = 0o644) {
+async function writeAtomically(target, data, mode = 0o644,
+  { platform = process.platform, renameImpl = undefined } = {}) {
   const temp = join(dirname(target),
     `.maxrouter-update-${randomBytes(6).toString("hex")}.tmp`)
   try {
@@ -468,7 +499,11 @@ async function writeAtomically(target, data, mode = 0o644) {
       // stop launching) and no window exposes wider bits.
       await handle.chmod(mode & 0o777)
     } finally { await handle.close() }
-    await rename(temp, target)
+    // renameAtomic retries the bounded Windows transient
+    // (EPERM/EBUSY/EACCES while antivirus/indexer/a reader holds
+    // the target) instead of failing the whole update on the
+    // first collision; POSIX behaviour is unchanged.
+    await renameAtomic(temp, target, { platform, renameImpl })
   } catch (error) {
     await rm(temp, { force: true }).catch(() => {})
     throw error
@@ -490,7 +525,7 @@ function safeInstalledRel(rel) {
     return false
   const segments = rel.split("/")
   if (segments.some((segment) => !segment || segment === "."
-      || segment === "..")
+      || segment === ".." || windowsUnsafeSegment(segment))
     || segments.includes("node_modules")
     || segments.includes(".git"))
     return false
@@ -520,7 +555,8 @@ async function readInstalledState(stateDir) {
 
 export async function applyExtractedUpdate({
   installRoot, stateDir, files, fromVersion, toVersion,
-  onFileApplied = null
+  onFileApplied = null, platform = process.platform,
+  renameImpl = undefined
 }) {
   validatePackageFiles(files, toVersion)
   const root = await realpath(resolve(installRoot))
@@ -533,19 +569,56 @@ export async function applyExtractedUpdate({
     rel: file.path.replace(/^package\//, ""), data: file.data,
     mode: Number.isInteger(file.mode) ? file.mode & 0o777 : null
   }))
+  // Path identity follows the target filesystem: on Windows a
+  // case-only rename (extension/Background.js recorded by the
+  // previous update, extension/background.js in the new release)
+  // is the SAME file. An exact-case set difference classified the
+  // old spelling as "dropped by the new release" and the removal
+  // step then deleted the file the apply step had just written,
+  // reporting a successful update with a missing file. Fold case
+  // for every identity comparison under win32 semantics; POSIX
+  // stays exact, where the two spellings really are two files.
+  const fold = (rel) => platform === "win32" ? rel.toLowerCase() : rel
   const newRels = new Set(relFiles.map((file) => file.rel))
+  const newFolded = new Set(relFiles.map((file) => fold(file.rel)))
+  if (newFolded.size !== relFiles.length)
+    throw fail("SELF_UPDATE_ARCHIVE_INVALID")
   await mkdir(stateDir, { recursive: true, mode: 0o700 })
   const stateInfo = await lstat(stateDir).catch(() => null)
   if (!stateInfo?.isDirectory() || stateInfo.isSymbolicLink())
     throw fail("SELF_UPDATE_INSTALL_INVALID")
   const previousFiles = await readInstalledState(stateDir)
-  const removals = previousFiles.filter((rel) => !newRels.has(rel))
+  const removals = previousFiles.filter((rel) => !newFolded.has(fold(rel)))
   // Preflight every target before the first write.
   const presence = new Map()
   for (const { rel } of relFiles)
     presence.set(rel, await preflightTarget(root, rel))
   for (const rel of removals)
     presence.set(rel, await preflightTarget(root, rel))
+  // The state files are part of the transaction, not an epilogue:
+  // capture their exact prior form (bytes, absence, or a non-file
+  // entry the atomic rename will refuse) so a state-write failure
+  // rolls the install AND the state back together. Previously the
+  // state writes sat after the rollback try: a throw there left
+  // new files on disk, a stale installed-files.json, no extension
+  // reload, and a SELF_UPDATE_FAILED verdict for an update that
+  // had in fact applied.
+  const stateFiles = ["installed-files.json", "last-update.json"]
+  const priorState = new Map()
+  for (const name of stateFiles) {
+    const path = join(stateDir, name)
+    const info = await lstat(path).catch(() => null)
+    if (info?.isFile() && info.size > 4 * 1024 * 1024)
+      throw fail("SELF_UPDATE_INSTALL_INVALID")
+    priorState.set(name, !info ? { kind: "absent" }
+      : info.isFile() && !info.isSymbolicLink()
+        ? { kind: "file", data: await readFile(path).catch(() => null),
+            mode: info.mode & 0o777 }
+        : { kind: "other" })
+    if (priorState.get(name).kind === "file"
+      && priorState.get(name).data === null)
+      throw fail("SELF_UPDATE_INSTALL_INVALID")
+  }
   const stamp = new Date().toISOString().replace(/[:.]/g, "-")
   const backupName = `backup-${fromVersion}-${stamp}`
   const backupDir = join(stateDir, backupName)
@@ -557,6 +630,7 @@ export async function applyExtractedUpdate({
     await writeFile(target, await readFile(join(root, ...rel.split("/"))),
       { mode: 0o600 })
   }
+  const atomic = { platform, renameImpl }
   try {
     for (const { rel, data, mode } of relFiles) {
       const target = join(root, ...rel.split("/"))
@@ -570,7 +644,7 @@ export async function applyExtractedUpdate({
       // is executable only when the archive says so.
       await writeAtomically(target, data, existing?.present
         ? existing.mode
-        : mode !== null && (mode & 0o111) ? 0o755 : 0o644)
+        : mode !== null && (mode & 0o111) ? 0o755 : 0o644, atomic)
       if (onFileApplied) await onFileApplied(rel)
     }
     for (const rel of removals) {
@@ -579,34 +653,52 @@ export async function applyExtractedUpdate({
       removed.push(rel)
       await rm(join(root, ...rel.split("/")))
     }
+    // State last, still inside the transaction, each write atomic
+    // (temp + rename in the state directory): success is reported
+    // only when files and state agree, and any failure here rolls
+    // both back instead of stranding a half-recorded update.
+    await writeAtomically(join(stateDir, "installed-files.json"),
+      `${JSON.stringify({ version: toVersion,
+        files: [...newRels].sort() }, null, 2)}\n`, 0o600, atomic)
+    await writeAtomically(join(stateDir, "last-update.json"),
+      `${JSON.stringify({ fromVersion, toVersion, backupDir: backupName,
+        at: new Date().toISOString(), replaced: replaced.length,
+        added: added.length, removed: removed.length }, null, 2)}\n`,
+      0o600, atomic)
   } catch (error) {
     // Roll back: restore replaced/removed from backup, delete
-    // added. A rollback failure is reported distinctly and the
-    // backup directory is left in place for manual recovery.
+    // added, and restore the state files to their prior form (a
+    // state file the failed transaction created is removed; one
+    // it replaced gets its exact prior bytes back; a non-file
+    // entry was never touched by the refused rename). A rollback
+    // failure is reported distinctly and the backup directory is
+    // left in place for manual recovery.
     try {
       for (const rel of [...replaced, ...removed]) {
         const target = join(root, ...rel.split("/"))
         await mkdir(dirname(target), { recursive: true })
         await writeAtomically(target,
           await readFile(join(backupDir, ...rel.split("/"))),
-          presence.get(rel)?.mode ?? 0o644)
+          presence.get(rel)?.mode ?? 0o644, atomic)
       }
       for (const rel of added)
         await rm(join(root, ...rel.split("/")), { force: true })
+      for (const name of stateFiles) {
+        const prior = priorState.get(name)
+        const path = join(stateDir, name)
+        if (prior.kind === "file")
+          await writeAtomically(path, prior.data, prior.mode, atomic)
+        else if (prior.kind === "absent")
+          await rm(path, { force: true })
+      }
     } catch { throw fail("SELF_UPDATE_ROLLBACK_FAILED") }
     if (error?.message?.startsWith("SELF_UPDATE_")) throw error
     throw fail("SELF_UPDATE_APPLY_FAILED")
   }
-  await writeFile(join(stateDir, "installed-files.json"),
-    `${JSON.stringify({ version: toVersion,
-      files: [...newRels].sort() }, null, 2)}\n`, { mode: 0o600 })
-  await writeFile(join(stateDir, "last-update.json"),
-    `${JSON.stringify({ fromVersion, toVersion, backupDir: backupName,
-      at: new Date().toISOString(), replaced: replaced.length,
-      added: added.length, removed: removed.length }, null, 2)}\n`,
-    { mode: 0o600 })
   // Keep only the newest backup; older ones are ours by name
   // pattern inside the state directory and nothing else is pruned.
+  // Pruning is best-effort housekeeping after the transaction has
+  // committed: it can never change the verdict.
   for (const entry of await readdir(stateDir).catch(() => []))
     if (entry.startsWith("backup-") && entry !== backupName)
       await rm(join(stateDir, entry), { recursive: true, force: true })
@@ -657,7 +749,7 @@ export async function withUpdateLock(stateDir, run, {
       // lock away; the loser sees ENOENT/EEXIST and retries into
       // the winner's fresh lock, which refuses it precisely.
       const trash = `${lockPath}.reclaim-${randomBytes(6).toString("hex")}`
-      try { await rename(lockPath, trash) }
+      try { await renameAtomic(lockPath, trash) }
       catch { continue }
       const moved = await stat(trash).catch(() => null)
       if (moved && Date.now() - moved.mtimeMs <= staleMs) {

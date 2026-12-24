@@ -503,6 +503,74 @@ try {
   await wall.close();
 }
 
+// Audit ext A: the state probe reports the op guard's exact gate,
+// never "ready" from a visible composer beside login/quota/
+// challenge/Terms. Fixture evidence only.
+{
+  const stateOf = async (origin, html) => {
+    const page = await pageFor(origin, html);
+    const state = await op(page, { type: "maxrouter-state" });
+    await page.close();
+    return state;
+  };
+  const arenaLogin = await stateOf("https://arena.ai", `<body>
+    <button>Sign in</button>
+    <textarea placeholder="Ask anything"></textarea></body>`);
+  check("probe arena composer+sign-in is login-required",
+    arenaLogin.state === "login-required"
+      && arenaLogin.authState === "sign-in-control",
+    JSON.stringify(arenaLogin));
+  const arenaQuota = await stateOf("https://arena.ai", `<body>
+    <div role="alert">Usage limit reached for today</div>
+    <textarea placeholder="Ask anything"></textarea></body>`);
+  check("probe arena quota banner is rate-limited",
+    arenaQuota.state === "rate-limited"
+      && arenaQuota.authState === "quota-limit"
+      && arenaQuota.quotaGate === "limit",
+    JSON.stringify(arenaQuota));
+  const arenaTerms = await stateOf("https://arena.ai", `<body>
+    <div role="dialog">Please review our Terms of service to continue</div>
+    <textarea placeholder="Ask anything"></textarea></body>`);
+  check("probe arena Terms dialog is terms-required",
+    arenaTerms.state === "terms-required",
+    JSON.stringify(arenaTerms));
+  const gemmaGuest = await stateOf("https://gemmaai.online", `<body>
+    <div><p>Guest quota exceeded. Please sign in to continue.</p>
+    <button>Continue with Google</button></div>
+    <textarea placeholder="Ask Gemma AI"></textarea></body>`);
+  check("probe gemma guest quota is login-required/guest",
+    gemmaGuest.state === "login-required"
+      && gemmaGuest.authState === "guest-quota"
+      && gemmaGuest.quotaGate === "guest",
+    JSON.stringify(gemmaGuest));
+  const duckChallenge = await stateOf("https://duck.ai", `<body>
+    <div role="dialog">Verify you are human</div>
+    <textarea name="user-prompt"></textarea></body>`);
+  check("probe challenge dialog over composer is challenge",
+    duckChallenge.state === "challenge",
+    JSON.stringify(duckChallenge));
+  const deepseekQuota = await stateOf("https://chat.deepseek.com", `<body>
+    <div role="alert">Daily limit reached, try again later</div>
+    <textarea placeholder="Message DeepSeek"></textarea></body>`);
+  check("probe deepseek daily limit is rate-limited",
+    deepseekQuota.state === "rate-limited"
+      && deepseekQuota.quotaGate === "limit",
+    JSON.stringify(deepseekQuota));
+  const page = await pageFor("https://duck.ai",
+    `<body><textarea name="user-prompt"></textarea></body>`);
+  const refused = await op(page, { type: "maxrouter-op",
+    op: "chat-turn", siteId: "duckai",
+    model: { label: "M", value: "m" }, prompt: "hi",
+    timeoutMs: 600001 });
+  check("op timeout past aligned 600s bound refused naming field",
+    refused.ok === false
+      && refused.error === "BROWSER_REQUEST_INVALID"
+      && refused.field === "timeoutMs"
+      && refused.dispatched === false,
+    JSON.stringify(refused));
+  await page.close();
+}
+
 assert.equal(failures, 0);
 } finally { await browser.close(); }
 });

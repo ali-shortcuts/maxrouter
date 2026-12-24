@@ -95,25 +95,34 @@ describe("adv background tab identity", () => {
     expect(bg.stateTabs).toEqual([7])
   })
 
-  test("ops and state stay on the pinned tab when focus moves", async () => {
+  test("ops and state stay on the managed tab when focus moves", async () => {
     const bg = loadBackground()
     bg.tabs.push(
       { id: 1, windowId: 1, url: "https://arena.ai/chat/one",
         title: "Arena", status: "complete", active: true, lastAccessed: 2 },
       { id: 2, windowId: 1, url: "https://arena.ai/chat/two",
         title: "Arena", status: "complete", active: false, lastAccessed: 1 })
+    // Connect focuses the user's existing tab for manual sign-in
+    // (watch only); it is never adopted as the conversation.
     bg.send({ type: "open-site", requestId: "req-pin-1", siteId: "arena" })
     expect((await bg.waitReply("req-pin-1")).tabId).toBe(1)
-    // User focuses the other Arena tab; the follow-up must not
+    expect(bg.creates()).toBe(0)
+    // The first op opens MaxRouter's own managed tab instead of
+    // dispatching into either user thread.
+    bg.send(chat("req-pin-2"))
+    expect((await bg.waitReply("req-pin-2")).ok).toBe(true)
+    expect(bg.creates()).toBe(1)
+    expect(bg.opTabs).toEqual([3])
+    // User focuses another Arena tab; the follow-up must not
     // silently continue in that different conversation.
     bg.tabs[0].active = false
     bg.tabs[1].active = true
     bg.tabs[1].lastAccessed = Date.now() + 1000
-    bg.send(chat("req-pin-2"))
-    expect((await bg.waitReply("req-pin-2")).ok).toBe(true)
-    expect(bg.opTabs).toEqual([1])
-    bg.send({ type: "site-state", requestId: "req-pin-3", siteId: "arena" })
-    expect((await bg.waitReply("req-pin-3")).tabId).toBe(1)
+    bg.send(chat("req-pin-3"))
+    expect((await bg.waitReply("req-pin-3")).ok).toBe(true)
+    expect(bg.opTabs).toEqual([3, 3])
+    bg.send({ type: "site-state", requestId: "req-pin-4", siteId: "arena" })
+    expect((await bg.waitReply("req-pin-4")).tabId).toBe(3)
   })
 
   test("pinned tab on a login redirect is waited on, never duplicated", async () => {

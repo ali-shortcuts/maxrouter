@@ -1,7 +1,6 @@
-import { homedir } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
 import { lstatSync, realpathSync, statSync } from "node:fs"
-import { readBoundedLocalText, inspectLocalFileTrust, localFileTrustIssues, absoluteEnvPath, windowsAclIssues, normalizeWindowsAclPath } from "./local-text.mjs"
+import { readBoundedLocalText, inspectLocalFileTrust, localFileTrustIssues, absoluteEnvPath, maxrouterHome, windowsAclIssues, normalizeWindowsAclPath } from "./local-text.mjs"
 import { validateOptions } from "./options.mjs"
 import { SITES, siteById, mergeSelectorMaps } from "./sites.mjs"
 
@@ -17,9 +16,10 @@ import { SITES, siteById, mergeSelectorMaps } from "./sites.mjs"
 // into the root and deletes the old folders, and every write goes to
 // the root config directory only. An explicitly set MAXROUTER_CONFIG_DIR
 // is pinned and is the sole directory read or written.
-const defaultHome = (env) => process.platform === "win32"
-  ? env.USERPROFILE || env.HOME || homedir()
-  : env.HOME || env.USERPROFILE || homedir()
+// The one canonical home rule shared with profiles, bug-monitor,
+// existing-browser setup and uninstall (USERPROFILE wins on win32,
+// HOME on POSIX); see maxrouterHome in local-text.mjs.
+const defaultHome = (env) => maxrouterHome(env)
 const pinnedConfigDir = (env) => {
   const value = env.MAXROUTER_CONFIG_DIR
   return value

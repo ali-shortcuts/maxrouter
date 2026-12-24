@@ -76,7 +76,11 @@ const PRECISE_CODES = new Set([
   "ACCOUNT_REGISTRY_UNTRUSTED", "ACCOUNT_SELECTION_REQUIRED",
   "BROWSER_ACCOUNT_INVALID", "BROWSER_ACCOUNT_NOT_FOUND",
   "BROWSER_ACCOUNT_DISABLED", "BROWSER_ACCOUNT_NOT_CONNECTED",
-  "BROWSER_ACCOUNT_IDENTITY_REQUIRED", "BROWSER_ACCOUNT_MODEL_MISMATCH"
+  "BROWSER_ACCOUNT_IDENTITY_REQUIRED", "BROWSER_ACCOUNT_MODEL_MISMATCH",
+  // MCP protocol-layer codes: an unknown tool name is distinct from
+  // an argument-validation failure (INVALID_MESSAGES), so a host can
+  // tell a stale tool name from malformed arguments.
+  "MCP_UNKNOWN_TOOL"
 ])
 function failureCode(error) {
   const code = String(error?.code || error?.message || "").split(":", 1)[0].trim()
@@ -85,45 +89,104 @@ function failureCode(error) {
   // model mismatch); never collapse them to a generic failure.
   return PRECISE_CODES.has(code) ? code : safeFailure(error)
 }
-// The advertised schema is the contract: exact tool names (primary
-// never stacked prefixes), plain-object
-// arguments, no keys beyond the schema and every required key
-// present. In particular `metadata` (Arena owner-choice hints),
-// sampling params and spill/compaction descriptors are not MCP
-// inputs and must not ride through to the harness, whose wider
-// allowlist serves direct local callers only.
+// The advertised schema is the contract, enforced here before the
+// harness is reached: exact tool names (primary never stacked
+// prefixes), plain-object arguments, and every advertised constraint
+// — types (including type unions), enums, string lengths, numeric
+// bounds, array lengths, required keys and
+// additionalProperties:false at every nesting level. In particular
+// `metadata` (Arena owner-choice hints), sampling params and
+// spill/compaction descriptors are not MCP inputs and must not ride
+// through to the harness, whose wider allowlist serves direct local
+// callers only. An unknown tool name fails MCP_UNKNOWN_TOOL,
+// distinct from an argument-validation failure (INVALID_MESSAGES),
+// so a host can tell a stale tool name from malformed arguments.
+// Validation messages name the schema field path only, never a
+// caller-supplied value or unknown key name.
 const TOOL_BY_NAME = new Map(MCP_TOOLS.map((tool) => [tool.name, tool]))
-// Recursive additionalProperties:false enforcement: nested message/
-// tool objects must not smuggle spill/metadata past the advertised
-// schema. Free-form objects (tool parameters) carry no properties
-// map and stay untouched.
-function schemaKeysOk(value, schemaNode) {
-  if (!schemaNode || typeof schemaNode !== "object") return true
-  if (schemaNode.type === "array" && Array.isArray(value))
-    return value.every((item) => schemaKeysOk(item, schemaNode.items))
-  if (value && typeof value === "object" && !Array.isArray(value)
-      && schemaNode.properties) {
-    const allowed = new Set(Object.keys(schemaNode.properties))
-    if (Object.keys(value).some((key) => !allowed.has(key))) return false
-    if ((schemaNode.required ?? []).some((key) => value[key] === undefined))
-      return false
-    return Object.entries(value)
-      .every(([key, item]) => schemaKeysOk(item, schemaNode.properties[key]))
+const invalidArgs = (field) => {
+  throw new Error(`INVALID_MESSAGES: argument "${field}" does not match the advertised tool schema`)
+}
+function typeMatches(value, type) {
+  switch (type) {
+    case "string": return typeof value === "string"
+    case "integer": return Number.isInteger(value)
+    case "number": return typeof value === "number" && Number.isFinite(value)
+    case "boolean": return typeof value === "boolean"
+    case "array": return Array.isArray(value)
+    case "object":
+      return value !== null && typeof value === "object" && !Array.isArray(value)
+    case "null": return value === null
+    default: return false
   }
-  return true
+}
+function validateAgainstSchema(value, schemaNode, field) {
+  if (!schemaNode || typeof schemaNode !== "object") return
+  if (schemaNode.enum !== undefined && !schemaNode.enum.includes(value))
+    invalidArgs(field)
+  if (schemaNode.type !== undefined) {
+    const types = Array.isArray(schemaNode.type)
+      ? schemaNode.type : [schemaNode.type]
+    if (!types.some((type) => typeMatches(value, type))) invalidArgs(field)
+  }
+  if (typeof value === "string") {
+    if (schemaNode.minLength !== undefined
+        && value.length < schemaNode.minLength) invalidArgs(field)
+    if (schemaNode.maxLength !== undefined
+        && value.length > schemaNode.maxLength) invalidArgs(field)
+  }
+  if (typeof value === "number") {
+    if (schemaNode.minimum !== undefined && value < schemaNode.minimum)
+      invalidArgs(field)
+    if (schemaNode.maximum !== undefined && value > schemaNode.maximum)
+      invalidArgs(field)
+  }
+  if (Array.isArray(value)) {
+    if (schemaNode.minItems !== undefined
+        && value.length < schemaNode.minItems) invalidArgs(field)
+    if (schemaNode.maxItems !== undefined
+        && value.length > schemaNode.maxItems) invalidArgs(field)
+    if (schemaNode.items !== undefined)
+      value.forEach((item, index) =>
+        validateAgainstSchema(item, schemaNode.items, `${field}[${index}]`))
+  }
+  if (value !== null && typeof value === "object" && !Array.isArray(value)
+      && schemaNode.properties) {
+    // Free-form objects (tool parameters) carry no properties map;
+    // their contents stay the caller's own schema, untouched.
+    const allowed = new Set(Object.keys(schemaNode.properties))
+    if (schemaNode.additionalProperties === false
+        && Object.keys(value).some((key) => !allowed.has(key)))
+      invalidArgs(field)
+    for (const key of schemaNode.required ?? [])
+      if (value[key] === undefined) invalidArgs(`${field}.${key}`)
+    for (const [key, item] of Object.entries(value))
+      if (allowed.has(key))
+        validateAgainstSchema(item, schemaNode.properties[key],
+          `${field}.${key}`)
+  }
 }
 function checkedArgs(name, rawArgs) {
-  const tool = TOOL_BY_NAME.get(name)
-  if (!tool) throw new Error("INVALID_MESSAGES")
-  const args = rawArgs ?? {}
+  const tool = typeof name === "string" ? TOOL_BY_NAME.get(name) : undefined
+  if (!tool) throw new Error("MCP_UNKNOWN_TOOL")
+  // Only absent arguments default to {}; an explicit null/array/
+  // scalar is a validation failure, never silently {}.
+  const args = rawArgs === undefined ? {} : rawArgs
   if (!args || typeof args !== "object" || Array.isArray(args))
-    throw new Error("INVALID_MESSAGES")
-  const allowed = new Set(Object.keys(tool.inputSchema.properties))
-  if (Object.keys(args).some((key) => !allowed.has(key))
-      || tool.inputSchema.required.some((key) => args[key] === undefined)
-      || !schemaKeysOk(args, tool.inputSchema))
-    throw new Error("INVALID_MESSAGES")
+    invalidArgs("arguments")
+  validateAgainstSchema(args, tool.inputSchema, "arguments")
   return args
+}
+// Precise startup-failure code for bin/maxrouter-mcp.mjs: the coded
+// cause (registry/config refusal) without echoing the raw message,
+// which can carry local paths or secrets. Anything without a plain
+// coded prefix collapses to the generic MCP_START_FAILED.
+export function mcpStartupFailureCode(error) {
+  for (const candidate of [error?.code,
+      String(error?.message || "").split(":", 1)[0].trim()])
+    if (typeof candidate === "string"
+        && /^[A-Z][A-Z0-9_]{2,63}$/.test(candidate)) return candidate
+  return "MCP_START_FAILED"
 }
 // Chat results cross as an allowlist: runtime/harness fields beyond
 // the documented shape (profile references, cookies, raw guard
@@ -240,7 +303,7 @@ export function createMcpServer(harness = new BrowserHarness()) {
         }
         case "maxrouter_status": result = await harness.status(args, signal); break
         case "maxrouter_accounts": result = await harness.accounts(args, signal); break
-        default: throw new Error("INVALID_MESSAGES")
+        default: throw new Error("MCP_UNKNOWN_TOOL")
       }
       return { content: [{ type: "text", text: JSON.stringify(result) }] }
     } catch (error) {

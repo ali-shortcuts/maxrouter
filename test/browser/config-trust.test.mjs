@@ -98,7 +98,10 @@ test.skipIf(!posix)("world-writable legacy config carrying executablePath+select
   })
 })
 
-test("trusted legacy executablePath/selectors warn in doctor even when shadowed by current config", async () => {
+// Explicit timeout above the 30s ACL probe bound: on Windows this
+// test spawns the real PowerShell probe, and Bun's 5s default would
+// kill it before any verdict (audit 2026-12-24).
+test("trusted legacy executablePath/selectors warn in doctor even when shadowed by current config", { timeout: 45_000 }, async () => {
   await withHome(async (home) => {
     const exe = join(home, "private-browser-binary")
     await writeFile(exe, "#!/bin/sh\nexit 0\n")
@@ -470,28 +473,42 @@ test("windows ACL probe shapes: Get-Acl serialization variants classify identica
   expect(normalizeWindowsAclRule(null)).toBeNull()
   expect(normalizeWindowsAclRule({ sid: 42 })).toMatchObject({ sid: null })
 
-  // icacls fallback parsing: SID-form Everyone write grant is
-  // proven writable; read-only, deny and inherit-only lines are
-  // not; named identities stay unverified, never trusted.
+  // icacls fallback parsing, in the shape real icacls prints:
+  // simple rights OUTSIDE the parentheses, resolvable identities
+  // by NAME (a *S-1-1-0 grant displays as Everyone). Well-known
+  // names map to SIDs so the fallback can prove the broad grant;
+  // read-only, deny and inherit-only lines are not write grants;
+  // unknown names stay unverified, never trusted.
   const writable = parseIcaclsAcl([
-    "C:\\Temp\\writable NT AUTHORITY\\SYSTEM:(OI)(CI)(F)",
-    "                  BUILTIN\\Administrators:(OI)(CI)(F)",
-    "                  *S-1-1-0:(OI)(CI)(W)",
+    "C:\\Temp\\writable NT AUTHORITY\\SYSTEM:(OI)(CI)F",
+    "                  BUILTIN\\Administrators:(OI)(CI)F",
+    "                  Everyone:(OI)(CI)W",
+    "                  NT AUTHORITY\\Authenticated Users:(OI)(CI)(W,DC)",
+    "                  BUILTIN\\Users:(OI)(CI)RX",
     "Successfully processed 1 files; Failed processing 0 files"
   ].join("\r\n"), "C:\\Temp\\writable")
   expect(writable.partial).toBe(true)
   expect(writable.rules).toEqual([
-    { sid: "NT AUTHORITY\\SYSTEM", type: "Allow", rights: "Write", propagation: "None" },
-    { sid: "BUILTIN\\Administrators", type: "Allow", rights: "Write", propagation: "None" },
-    { sid: "S-1-1-0", type: "Allow", rights: "Write", propagation: "None" }])
+    { sid: "S-1-5-18", type: "Allow", rights: "Write", propagation: "None" },
+    { sid: "S-1-5-32-544", type: "Allow", rights: "Write", propagation: "None" },
+    { sid: "S-1-1-0", type: "Allow", rights: "Write", propagation: "None" },
+    { sid: "S-1-5-11", type: "Allow", rights: "Write", propagation: "None" }])
+  // A probed path containing spaces is stripped verbatim from the
+  // first line, so the identity is not polluted by path residue.
+  const spaced = parseIcaclsAcl(
+    "C:\\Temp Dir\\writable Everyone:(OI)(CI)W\r\n"
+    + "                      BUILTIN\\Users:(OI)(CI)M",
+    "C:\\Temp Dir\\writable")
+  expect(spaced.rules.map((rule) => rule.sid))
+    .toEqual(["S-1-1-0", "S-1-5-32-545"])
   const partial = windowsAclIssues(["C:\\Temp\\writable"], {
     platform: "win32", runImpl: () => [writable] })
   expect(partial.get("C:\\Temp\\writable"))
     .toEqual(["acl-unverified", "acl-writable-by-others"])
   const readOnly = parseIcaclsAcl(
-    "C:\\Temp\\clean *S-1-1-0:(OI)(CI)(RX)\r\n"
-    + "                  *S-1-1-0:(DENY)(W)\r\n"
-    + "                  *S-1-3-0:(OI)(CI)(IO)(F)",
+    "C:\\Temp\\clean Everyone:(OI)(CI)RX\r\n"
+    + "                  Everyone:(DENY)(W)\r\n"
+    + "                  *S-1-3-0:(OI)(CI)(IO)F",
     "C:\\Temp\\clean")
   expect(readOnly.rules).toEqual([
     { sid: "S-1-1-0", type: "Deny", rights: "Write", propagation: "None" },
@@ -526,6 +543,15 @@ test("windows ACL probe shapes: Get-Acl serialization variants classify identica
   expect(WINDOWS_ACL_SCRIPT).toContain(
     "$parsed = $env:MAXROUTER_ACL_PATHS | ConvertFrom-Json\n"
     + "$paths = @($parsed)")
+  // Round 6: SID-native calls keep an in-script fallback to
+  // $acl.Owner/$acl.Access with name translation as last resort,
+  // plain-string fields, exact path echo, and per-entry error
+  // stage/kind (never the exception message, which echoes paths).
+  expect(WINDOWS_ACL_SCRIPT).toContain("ConvertTo-SidString $acl.Owner")
+  expect(WINDOWS_ACL_SCRIPT).toContain("@($acl.Access)")
+  expect(WINDOWS_ACL_SCRIPT).toContain("path = [string]$p")
+  expect(WINDOWS_ACL_SCRIPT).toContain("errorStage = $stage")
+  expect(WINDOWS_ACL_SCRIPT).not.toContain("Exception.Message")
 
   // Empty-rules shapes: ConvertTo-Json may emit rules as null or
   // []; with valid owner/current-user SIDs both are a clean ACL
@@ -546,19 +572,38 @@ test("windows ACL probe shapes: Get-Acl serialization variants classify identica
   // nested-array shape (entry.path an array) must fall through to
   // the icacls fallback with the failure kind named, instead of
   // silently reporting every path acl-unverified.
+  const nestedSpawn = (exe) => /powershell\.exe$/i.test(exe)
+    ? { status: 0, stdout: JSON.stringify(
+        [{ path: "C:\\Temp\\writable", error: true,
+          errorStage: "rules", errorKind: "MethodInvocationException" },
+         { path: "C:\\elsewhere", me, owner: me, rules: [] }]) }
+    : { status: 0, stdout:
+        "C:\\Temp\\writable Everyone:(OI)(CI)W\r\n" }
   const nestedShape = runWindowsAclProbe(["C:\\Temp\\writable"], {
-    env: { SystemRoot: "C:\\Windows" },
-    spawnImpl: (exe) => /powershell\.exe$/i.test(exe)
-      ? { status: 0, stdout: JSON.stringify(
-          [{ path: ["C:\\Temp\\writable"], error: true }]) }
-      : { status: 0, stdout:
-          "C:\\Temp\\writable *S-1-1-0:(OI)(CI)(W)\r\n" }
+    env: { SystemRoot: "C:\\Windows" }, spawnImpl: nestedSpawn
   })
   expect(nestedShape).toHaveLength(1)
   expect(nestedShape[0].partial).toBe(true)
   expect(nestedShape[0].rules.map((rule) => rule.sid))
     .toContain("S-1-1-0")
   expect(windowsAclProbeFailure()).toBe("no-matched-entries")
+  // The summary distinguishes PowerShell error entries (with
+  // stage/kind) from unmatched entries, and survives the icacls
+  // fallback instead of being overwritten by it; the fallback
+  // proves writable from the Everyone name while unverified (no
+  // owner) stays alongside.
+  const fallbackIssues = windowsAclIssues(["C:\\Temp\\writable"], {
+    platform: "win32",
+    runImpl: (paths) => runWindowsAclProbe(paths, {
+      env: { SystemRoot: "C:\\Windows" }, spawnImpl: nestedSpawn })
+  })
+  expect(fallbackIssues.get("C:\\Temp\\writable"))
+    .toEqual(["acl-unverified", "acl-writable-by-others"])
+  expect(windowsAclProbeSummary()).toMatchObject({
+    partial: 1, psEntries: 2, psErrorEntries: 1, psMatched: 0,
+    psUnmatchedEntries: 1,
+    psErrorStages: { rules: 1 },
+    psErrorKinds: { MethodInvocationException: 1 } })
   // A matched PowerShell entry returns directly and clears the
   // failure kind; icacls is never spawned.
   const matchedProbe = runWindowsAclProbe(["C:\\trusted\\browser.exe"], {

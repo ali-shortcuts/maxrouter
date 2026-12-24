@@ -111,7 +111,8 @@ test("A3-4 tool-turn planner refuses unknown source and null model label", () =>
   }
 })
 
-test("A3-5 executable trust checks the resolved target parent", () => {
+// Explicit timeout above the 30s ACL probe bound (see config-trust).
+test("A3-5 executable trust checks the resolved target parent", { timeout: 45_000 }, () => {
   // The link sits in a trusted directory; only the RESOLVED
   // target's parent is writable by others, so a check of the link's
   // own parent alone would miss the swap risk. "Writable by

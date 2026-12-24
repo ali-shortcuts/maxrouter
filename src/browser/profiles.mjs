@@ -1,11 +1,10 @@
 import { mkdir, chmod, lstat, realpath, rm, rmdir, open, rename, unlink, readdir, appendFile, readFile } from "node:fs/promises"
 import { constants as fsConstants } from "node:fs"
 import { existsSync } from "node:fs"
-import { homedir } from "node:os"
-import { join, resolve, dirname, basename } from "node:path"
+import { join, resolve, dirname, basename, posix, win32 } from "node:path"
 import { randomUUID } from "node:crypto"
 import { siteById } from "./sites.mjs"
-import { absoluteEnvPath, renameAtomic } from "./local-text.mjs"
+import { absoluteEnvPath, maxrouterHome, renameAtomic } from "./local-text.mjs"
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 export function newProfileId() { return randomUUID() }
@@ -20,19 +19,31 @@ export function validProfileId(id) { return typeof id === "string" && UUID.test(
 // succeeds the legacy root stays authoritative, so signed-in
 // profiles/cookies are never orphaned or moved under a running
 // browser; once the new root exists it is authoritative.
-export function profileRoots(env = process.env, home = env.HOME || env.USERPROFILE || homedir()) {
+// The home every root below derives from is the one canonical
+// maxrouterHome() rule (USERPROFILE wins on win32, HOME on POSIX) --
+// the same rule existing-browser setup, config and uninstall use.
+// A stray HOME from Git Bash/MSYS on Windows must not split the
+// profile/bug roots away from the token/manifest folders. The
+// platform parameter (default: host) decides both the home rule and
+// the path separators, so a simulated win32 environment resolves
+// exactly as it would on Windows; on the matching host this is
+// unchanged.
+const pathApiFor = (platform) => platform === "win32" ? win32 : posix
+export function profileRoots(env = process.env, home, platform = process.platform) {
+  const pathApi = pathApiFor(platform)
   const pinned = env.MAXROUTER_BROWSER_DIR
-  if (pinned) return { pinned: resolve(absoluteEnvPath(pinned,
-    "MAXROUTER_BROWSER_DIR")), current: null, legacy: null }
-  const base = absoluteEnvPath(home, "HOME/USERPROFILE")
+  if (pinned) return { pinned: pathApi.resolve(absoluteEnvPath(pinned,
+    "MAXROUTER_BROWSER_DIR", platform)), current: null, legacy: null }
+  const base = absoluteEnvPath(home ?? maxrouterHome(env, platform),
+    "HOME/USERPROFILE", platform)
   return {
     pinned: null,
-    current: resolve(join(base, ".local", "share", "maxrouter", "browser")),
-    legacy: resolve(join(base, ".local", "share", "opencode-multiverse-auth", "browser"))
+    current: pathApi.resolve(pathApi.join(base, ".local", "share", "maxrouter", "browser")),
+    legacy: pathApi.resolve(pathApi.join(base, ".local", "share", "opencode-multiverse-auth", "browser"))
   }
 }
-export function profileRoot(env = process.env, home = env.HOME || env.USERPROFILE || homedir()) {
-  const { pinned, current, legacy } = profileRoots(env, home)
+export function profileRoot(env = process.env, home, platform = process.platform) {
+  const { pinned, current, legacy } = profileRoots(env, home, platform)
   if (pinned) return pinned
   return !existsSync(current) && existsSync(legacy) ? legacy : current
 }
@@ -42,59 +53,67 @@ export function profileRoot(env = process.env, home = env.HOME || env.USERPROFIL
 // Nothing bug/log-related is written under browser/diagnostics or
 // the legacy root after migration; old diagnostics folders are moved
 // out and deleted by ensureProfileRootMigrated().
-export function bugMonitorDirectory(env = process.env, home = env.HOME || env.USERPROFILE || homedir()) {
-  const { pinned, current } = profileRoots(env, home)
-  if (pinned) return basename(pinned) === "browser"
-    ? join(dirname(pinned), "bug-monitor") : join(pinned, "diagnostics")
-  return join(dirname(current), "bug-monitor")
+export function bugMonitorDirectory(env = process.env, home, platform = process.platform) {
+  const pathApi = pathApiFor(platform)
+  const { pinned, current } = profileRoots(env, home, platform)
+  if (pinned) return pathApi.basename(pinned) === "browser"
+    ? pathApi.join(pathApi.dirname(pinned), "bug-monitor")
+    : pathApi.join(pinned, "diagnostics")
+  return pathApi.join(pathApi.dirname(current), "bug-monitor")
 }
 // Bug folder for an explicit browser root. A root named "browser"
 // (the default/pinned layout) keeps bug output in the sibling
 // bug-monitor folder; any other explicit root (test fixtures, pinned
 // stores) keeps the historical <root>/diagnostics layout.
-export function bugDirectoryForRoot(root) {
-  const resolved = resolve(root)
-  return basename(resolved) === "browser"
-    ? join(dirname(resolved), "bug-monitor")
-    : join(resolved, "diagnostics")
+export function bugDirectoryForRoot(root, platform = process.platform) {
+  const pathApi = pathApiFor(platform)
+  const resolved = pathApi.resolve(root)
+  return pathApi.basename(resolved) === "browser"
+    ? pathApi.join(pathApi.dirname(resolved), "bug-monitor")
+    : pathApi.join(resolved, "diagnostics")
 }
 // Sync default bug folder, state-aware for read-only callers: while
 // migration is still pending the files physically live in the old
 // diagnostics folder and reads must find them there; once migrated
 // (or fresh) the single bug-monitor folder is authoritative.
-export function activeBugDirectory(env = process.env, home = env.HOME || env.USERPROFILE || homedir()) {
-  const { pinned, current, legacy } = profileRoots(env, home)
-  const target = bugMonitorDirectory(env, home)
+export function activeBugDirectory(env = process.env, home, platform = process.platform) {
+  const pathApi = pathApiFor(platform)
+  const { pinned, current, legacy } = profileRoots(env, home, platform)
+  const target = bugMonitorDirectory(env, home, platform)
   if (existsSync(target)) return target
   const old = pinned
-    ? (basename(pinned) === "browser" ? join(pinned, "diagnostics") : null)
-    : existsSync(join(current, "diagnostics")) ? join(current, "diagnostics")
-    : legacy && existsSync(join(legacy, "diagnostics"))
-      ? join(legacy, "diagnostics") : null
+    ? (pathApi.basename(pinned) === "browser"
+      ? pathApi.join(pinned, "diagnostics") : null)
+    : existsSync(pathApi.join(current, "diagnostics"))
+      ? pathApi.join(current, "diagnostics")
+    : legacy && existsSync(pathApi.join(legacy, "diagnostics"))
+      ? pathApi.join(legacy, "diagnostics") : null
   return old ?? target
 }
 // Sync, read-only view of which root is active and why. Doctor and
 // the bug-bundle surface report this; it creates and moves nothing.
-export function profileRootState(env = process.env, home = env.HOME || env.USERPROFILE || homedir()) {
-  const { pinned, current, legacy } = profileRoots(env, home)
+export function profileRootState(env = process.env, home, platform = process.platform) {
+  const pathApi = pathApiFor(platform)
+  const { pinned, current, legacy } = profileRoots(env, home, platform)
   if (pinned) return { state: "pinned", root: pinned, rootKind: "pinned",
     current: null, legacy: null, legacyExists: false, migrated: false,
-    bugMonitorDir: bugMonitorDirectory(env, home),
-    bugMonitorState: activeBugDirectory(env, home)
-      === bugMonitorDirectory(env, home) ? "current" : "legacy-pending-migration" }
+    bugMonitorDir: bugMonitorDirectory(env, home, platform),
+    bugMonitorState: activeBugDirectory(env, home, platform)
+      === bugMonitorDirectory(env, home, platform)
+      ? "current" : "legacy-pending-migration" }
   const currentExists = existsSync(current)
   const legacyExists = existsSync(legacy)
   const marker = currentExists
-    && existsSync(join(current, ".maxrouter-migrated.json"))
+    && existsSync(pathApi.join(current, ".maxrouter-migrated.json"))
   const state = currentExists
     ? (legacyExists ? "both-exist" : marker ? "migrated" : "current")
     : legacyExists ? "legacy-pending-migration" : "fresh"
-  const bugDir = bugMonitorDirectory(env, home)
+  const bugDir = bugMonitorDirectory(env, home, platform)
   return { state, root: currentExists || !legacyExists ? current : legacy,
     rootKind: currentExists || !legacyExists ? "current" : "legacy",
     current, legacy, legacyExists, migrated: marker,
     bugMonitorDir: bugDir,
-    bugMonitorState: activeBugDirectory(env, home) === bugDir
+    bugMonitorState: activeBugDirectory(env, home, platform) === bugDir
       ? "current" : "legacy-pending-migration" }
 }
 // Verify one profile directory component, creating it first when
@@ -279,10 +298,11 @@ async function migrateConfigFilesFrom(sourceDir, targetDir) {
   return { moved, code: null }
 }
 export async function ensureProfileRootMigrated(
-  { env = process.env, home = env.HOME || env.USERPROFILE || homedir() } = {}) {
-  const before = profileRootState(env, home)
-  const { pinned, current, legacy } = profileRoots(env, home)
-  const bugTarget = bugMonitorDirectory(env, home)
+  { env = process.env, platform = process.platform,
+    home = maxrouterHome(env, platform) } = {}) {
+  const before = profileRootState(env, home, platform)
+  const { pinned, current, legacy } = profileRoots(env, home, platform)
+  const bugTarget = bugMonitorDirectory(env, home, platform)
   const bugSources = pinned
     ? (basename(pinned) === "browser" ? [join(pinned, "diagnostics")] : [])
     : [join(current, "diagnostics"),
@@ -331,7 +351,7 @@ export async function ensureProfileRootMigrated(
     }
     let migratedNow = false
     // Re-check under the lock: another process may have finished.
-    if (profileRootState(env, home).state === "legacy-pending-migration") {
+    if (profileRootState(env, home, platform).state === "legacy-pending-migration") {
       try { await privateDirectory(legacy, { create: false }) }
       catch {
         return { ...before, migratedNow: false, bugFilesMoved: 0,
@@ -386,7 +406,7 @@ export async function ensureProfileRootMigrated(
         if (result.code) { bugCode = result.code; break }
       }
     }
-    return { ...profileRootState(env, home), migratedNow,
+    return { ...profileRootState(env, home, platform), migratedNow,
       bugFilesMoved, configFilesMoved, code: bugCode }
   } finally {
     if (lock) {

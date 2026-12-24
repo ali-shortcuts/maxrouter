@@ -8,7 +8,7 @@ L0–L5 claims, and there is no automatic rotation, retry or failover
 between accounts — a turn always goes to the account you selected, or
 fails precisely.
 
-> Status (v0.3): accounts 2–5 are activatable end to end on the
+> Status (carried into 0.8; first shipped in v0.3): accounts 2–5 are activatable end to end on the
 > OpenCode 2.x, MCP/harness and DeepSeek Harness surfaces. The
 > registry is wired into the MCP/harness surface
 > (`src/browser/host-accounts.mjs`, `src/browser/harness.mjs`,

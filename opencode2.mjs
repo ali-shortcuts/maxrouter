@@ -244,10 +244,44 @@ export function wrapFetch(next, base, options) {
 
 // Plugin options from opencode.json(c) ({package, options} form) reach
 // ctx.options. Accept either a per-site map ({duckai: {...}, ...}) or
-// one flat browser-options object applied to every site. Anything else
-// is rejected by the provider's own option validation, failing closed.
+// one flat browser-options object applied to every site. The shape is
+// validated here, before any provider is built: a mistyped options
+// value (a string, an array, a per-site non-object, or a non-boolean
+// existingBrowser) must fail precisely instead of being coerced to {}
+// and silently taking the default existing-browser mode when the user
+// meant to opt into isolation. The error names the field only; the
+// configured value (which could be a path or secret) is never echoed.
+// Remaining field validation stays with the provider's own option
+// validation, failing closed.
+const invalidOptionsField = (field, requirement) => {
+  throw new Error(
+    `INVALID_BROWSER_OPTIONS: plugin options field "${field}" ${requirement}; ` +
+    "the configured value is not shown")
+}
+const checkExistingBrowser = (value, field) => {
+  if (value !== undefined && typeof value !== "boolean")
+    invalidOptionsField(field,
+      "must be exactly true or false (absent or true uses a tab in " +
+      "your already-open Chrome/Edge; false explicitly opts into " +
+      "the isolated browser profile)")
+}
 export function optionsFor(authID, options) {
-  const opts = record(options)
+  // Absent options are the documented default; anything present must
+  // be a plain options object.
+  if (options === undefined || options === null) return {}
+  if (typeof options !== "object" || Array.isArray(options))
+    invalidOptionsField("options", "must be an options object")
+  const opts = options
+  checkExistingBrowser(opts.existingBrowser, "options.existingBrowser")
+  for (const siteId of SITE_IDS) {
+    const perSite = opts[siteId]
+    if (perSite === undefined) continue
+    if (!perSite || typeof perSite !== "object" || Array.isArray(perSite))
+      invalidOptionsField(`options.${siteId}`,
+        "must be an options object for that site")
+    checkExistingBrowser(perSite.existingBrowser,
+      `options.${siteId}.existingBrowser`)
+  }
   const keys = Object.keys(opts)
   if (!keys.some((k) => SITE_IDS.includes(k))) return opts
   // Mixed shape: flat keys are shared defaults for every site, the
@@ -882,7 +916,12 @@ export async function setup(ctx, mod = v1, options = {}) {
       // already created. Cleanup failure must not stop the other providers.
       failures.push(e)
       await Promise.resolve().then(() => created?.dispose?.()).catch(() => {})
-      console.error(`${pkg.name}: browser provider setup failed for ${fn.siteId ?? "unknown site"}; check local configuration`)
+      // Surface the precise coded cause (code only, never the raw
+      // message, which can carry paths or secrets) so an invalid
+      // plugin-options shape is diagnosable from the host log.
+      const failureCode = /^[A-Z][A-Z0-9_]{2,63}/.exec(
+        String(e?.code || e?.message || ""))?.[0]
+      console.error(`${pkg.name}: browser provider setup failed for ${fn.siteId ?? "unknown site"}${failureCode ? ` (${failureCode})` : ""}; check local configuration`)
     }
   }
   // Registration stayed serial (host transforms), but the bounded

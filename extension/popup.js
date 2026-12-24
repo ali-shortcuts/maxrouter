@@ -16,15 +16,39 @@ const SITE_LABELS = {
 };
 const STATE_LABELS = {
   ready: "Ready", challenge: "Human check in tab",
-  "login-required": "Sign-in needed in tab", loading: "Loading",
+  "login-required": "Sign-in needed in tab",
+  "terms-required": "Terms review needed in tab",
+  "rate-limited": "Usage quota reached in tab", loading: "Loading",
   unknown: "Unknown", "not-open": "Tab not open",
   "reload-required": "Reload the site tab (extension updated)"
 };
+// Exact-cause closed enums (mirroring the content script): the
+// popup renders them only when they match exactly, never as
+// free text from a reply.
+const ERROR_STAGES = new Set(["click-target", "click-forbidden", "composer-fill", "picker-already-open", "picker-trigger", "picker-open", "picker-discover", "picker-select", "picker-select-settle", "arena-mode-trigger", "arena-mode-value", "arena-mode-option", "arena-mode-settle", "arena-modality-trigger", "arena-modality-option", "arena-modality-settle", "arena-picker-dialog", "arena-picker-trigger", "arena-picker-open", "arena-picker-search", "arena-discover", "arena-select", "arena-picker-close", "arena-prepare", "deepseek-composer", "deepseek-toggles", "deepseek-unnamed-buttons", "deepseek-verify-selection", "deepseek-toggle-settle", "deepseek-toggle-state", "deepseek-select-state", "composer", "catalogue-validate", "send"]);
+const AUTH_STATES = new Set(["guest-quota", "quota-limit",
+  "login-wall", "password-form", "sign-in-control", "sign-in-page",
+  "session-expired", "off-origin-redirect"]);
+const QUOTA_GATES = new Set(["guest", "limit"]);
+const causeParts = (error) => [
+  ...(ERROR_STAGES.has(error?.errorStage)
+    ? [`error stage: ${error.errorStage}`] : []),
+  ...(AUTH_STATES.has(error?.authState)
+    ? [`auth: ${error.authState}`] : []),
+  ...(QUOTA_GATES.has(error?.quotaGate)
+    ? [`quota gate: ${error.quotaGate}`] : [])
+];
 const VERSION = /^(?:\d+\.\d+|unknown)$/;
 const CODE = /^[A-Z][A-Z0-9_]{2,63}$/;
 const STAGE = /^[a-z][a-z0-9-]{0,63}$/;
 const FIELD = /^[A-Za-z][A-Za-z0-9-]{0,63}$/;
 
+// Own-property label lookup only: a site/state value of
+// "constructor" or "__proto__" must never resolve through
+// Object.prototype into a rendered label.
+const labelOf = (labels, key) =>
+  typeof key === "string" && Object.hasOwn(labels, key)
+    ? labels[key] : null;
 const versionOf = (value) =>
   typeof value === "string" && VERSION.test(value) ? value : "unknown";
 const codeOf = (value) =>
@@ -47,12 +71,14 @@ function lastErrorText(error) {
   const code = codeOf(error.errorCode) || codeOf(error.code);
   if (!code) return null;
   const parts = [code];
-  const site = SITE_LABELS[error.site] || SITE_LABELS[error.siteId];
+  const site = labelOf(SITE_LABELS, error.site)
+    || labelOf(SITE_LABELS, error.siteId);
   if (site) parts.push(`site: ${site}`);
   const stage = stageOf(error.stage);
   if (stage) parts.push(`stage: ${stage}`);
   const field = fieldOf(error.bridgeField) || fieldOf(error.field);
   if (field) parts.push(`field: ${field}`);
+  parts.push(...causeParts(error));
   if (error.dispatched === true)
     parts.push("the turn may already be in the tab; do not resend");
   else if (error.dispatched === false)
@@ -131,7 +157,7 @@ if (typeof document !== "undefined"
     }
     if (versionSkew(status)) {
       const staleContent = contentVersionSkew(status)
-        .map((entry) => `${SITE_LABELS[entry.siteId] || "site"} tab `
+        .map((entry) => `${labelOf(SITE_LABELS, entry.siteId) || "site"} tab `
           + `content ${entry.version}`).join(", ");
       bridge.append(row("Version skew",
         `Extension ${versionOf(status?.extensionVersion)}, native host `
@@ -158,14 +184,17 @@ if (typeof document !== "undefined"
     for (const site of rows) {
       const li = document.createElement("li");
       const name = document.createElement("span");
-      name.textContent = SITE_LABELS[site?.siteId] || "Unknown site";
+      name.textContent = labelOf(SITE_LABELS, site?.siteId)
+        || "Unknown site";
       const state = document.createElement("span");
       state.className = "state "
         + (site?.state === "ready" ? "ok"
           : site?.state === "not-open" ? "" : "warn");
       const contentVersion = versionOf(site?.contentExtensionVersion);
       const extensionVersion = versionOf(status?.extensionVersion);
-      state.textContent = (STATE_LABELS[site?.state] || "Unknown")
+      const siteCause = causeParts(site).join(", ");
+      state.textContent = (labelOf(STATE_LABELS, site?.state) || "Unknown")
+        + (siteCause ? ` (${siteCause})` : "")
         + (contentVersion !== "unknown"
             && extensionVersion !== "unknown"
             && contentVersion !== extensionVersion

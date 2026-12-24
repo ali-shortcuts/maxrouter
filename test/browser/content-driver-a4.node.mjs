@@ -251,6 +251,93 @@ try {
   await page.close();
 }
 
+// ---------- closePicker: gate appearing after first Escape ----------
+// The first Escape raises a Terms gate and leaves the menu open
+// under it; a second Escape (or the trigger click) would dismiss
+// the gate. closePicker must re-check the guard before every
+// dismissal attempt and stop, leaving the gate standing.
+{
+  const page = await pageFor("https://duck.ai", `
+  <body>
+    <button data-testid="model-picker-button" aria-expanded="false">Other</button>
+    <div id="menu" style="display:none">
+      <button role="menuitemradio" data-testid="other" aria-checked="true">Other</button>
+      <button role="menuitemradio" data-testid="target">Target</button>
+    </div>
+    <div id="terms" role="dialog" style="display:none">
+      <p>Terms of service update</p><button>Agree</button>
+    </div>
+    <form><textarea name="user-prompt"></textarea></form>
+    <script>
+      window.__escapes = 0;
+      const menu = document.getElementById('menu');
+      const terms = document.getElementById('terms');
+      const trigger = document.querySelector('[data-testid=model-picker-button]');
+      trigger.onclick = () => { menu.style.display = 'block';
+        trigger.setAttribute('aria-expanded', 'true'); };
+      document.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape') return;
+        window.__escapes++;
+        if (window.__escapes === 1) { terms.style.display = 'block'; }
+        else { menu.style.display = 'none';
+          terms.style.display = 'none';
+          trigger.setAttribute('aria-expanded', 'false'); } });
+    </script>
+  </body>`);
+  const res = await op(page, { type: "maxrouter-op", op: "discover-models",
+    siteId: "duckai", timeoutMs: 10000 });
+  const state = await page.evaluate(() => ({
+    termsVisible: document.getElementById('terms').style.display !== 'none',
+    escapes: window.__escapes }));
+  check("closePicker stops when gate appears mid-close",
+    res.ok && state.termsVisible === true && state.escapes === 1,
+    JSON.stringify(res) + " " + JSON.stringify(state));
+  await page.close();
+}
+
+// ---------- Arena discover: scroll bound is never partial-complete ----------
+// A virtualized Arena picker still scrollable past the step bound
+// must fail incomplete, exactly like Duck/Gemma pickerDiscover,
+// instead of returning the partial window as the catalogue.
+{
+  const page = await pageFor("https://arena.ai", `
+  <body>
+    <button role="combobox" aria-label="Mode">Chat</button>
+    <button aria-label="Modality: Text">Modality</button>
+    <button aria-label="Model">Model</button>
+    <div id="picker" style="display:none" role="dialog" aria-label="Mention a model">
+      <input role="combobox" aria-label="Search models">
+      <div id="scroller" style="height:60px;overflow-y:auto">
+        <div style="height:60000px;position:relative">
+          <div id="rows" style="position:sticky;top:0"></div>
+        </div>
+      </div>
+    </div>
+    <textarea aria-label="Ask anything"></textarea>
+    <script>
+      const picker = document.getElementById('picker');
+      const scroller = document.getElementById('scroller');
+      const rows = document.getElementById('rows');
+      const render = () => {
+        const start = Math.floor(scroller.scrollTop / 50);
+        rows.innerHTML = [start, start + 1]
+          .map((i) => '<div role="option">model-' + i + '</div>').join('');
+      };
+      scroller.addEventListener('scroll', render);
+      document.querySelector('button[aria-label=Model]').onclick =
+        () => { picker.style.display = 'block'; render(); };
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') picker.style.display = 'none'; });
+    </script>
+  </body>`);
+  const res = await op(page, { type: "maxrouter-op", op: "discover-models",
+    siteId: "arena", timeoutMs: 25000 });
+  check("arena picker scroll exhaustion fails incomplete",
+    !res.ok && res.error === "BROWSER_CATALOGUE_INCOMPLETE"
+      && res.dispatched === false, JSON.stringify(res));
+  await page.close();
+}
+
 // ---------- M9: Arena guard cost is not quadratic in answer count ----------
 {
   const answers = Array.from({ length: 40 }, (_, i) =>

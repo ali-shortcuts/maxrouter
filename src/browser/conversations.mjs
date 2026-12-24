@@ -846,7 +846,39 @@ export class ConversationPool {
     this.uncertain.delete(requestFingerprint(keys, agent))
     if (model) this.uncertain.delete(this.uncertainKey(keys, agent, model))
   }
-  complete(entry, keys, answer, assistantMessage = { role: "assistant", content: answer }) {
+  complete(entry, keys, answer, assistantMessage = { role: "assistant", content: answer }, { internalToolTurn = false } = {}) {
+    // Busy/stale guard: completion is the one write that records
+    // the answer, expected history and answer count, so a late or
+    // duplicate call must never overwrite a newer turn. The entry
+    // must still be pooled (a retired entry stays retired), not a
+    // reservation still opening its tab, and not retiring. While a
+    // turn is busy only that turn may complete: its completion
+    // keys must extend (or be extended by) the in-flight keys —
+    // the runtime completes with the effective key space, which
+    // can carry one more key than the claimed presented history,
+    // but a stale completion for an unrelated transcript shares
+    // no prefix and fails closed. An idle entry may complete a
+    // landed/reconciled turn, but never the exact request it
+    // already completed (no double count, no answer overwrite).
+    const prefixOf = (short, long) => short.length <= long.length
+      && short.every((key, index) => key === long[index])
+    if (!entry || this.entries.get(entry.id) !== entry
+      || entry.reservation || entry.retiring
+      || !Array.isArray(keys)
+      || (!internalToolTurn && entry.busy && Array.isArray(entry.inFlightKeys)
+        && entry.inFlightKeys.length
+        && !prefixOf(entry.inFlightKeys, keys)
+        && !prefixOf(keys, entry.inFlightKeys)
+        // Compaction rollover: in-flight keys are the effective
+        // (compacted) key space while completion may present the
+        // host's original keys; the recorded alias binds the two
+        // exact spaces, so either exact match is this turn.
+        && !(entry.compactionAlias
+          && (same(keys, entry.compactionAlias.originalKeys)
+            || same(keys, entry.compactionAlias.effectiveKeys))))
+      || (entry.answers > 0 && Array.isArray(entry.request)
+        && entry.request.length && same(keys, entry.request)))
+      throw new Error("BROWSER_CONVERSATION_CONFLICT")
     // A recorded completion supersedes any uncertain mark for the same
     // turn (reconciliation after a CAPTCHA-delayed answer landed).
     this.clearUncertain(keys, entry.agent, entry.model)

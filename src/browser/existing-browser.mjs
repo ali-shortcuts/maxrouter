@@ -1,9 +1,9 @@
 import { createConnection } from "node:net"
-import { homedir, tmpdir } from "node:os"
+import { tmpdir } from "node:os"
 import { dirname, join, posix, win32 } from "node:path"
 import { fileURLToPath } from "node:url"
 import { existingBrowserNotSetUpGuidance } from "./existing-browser-guidance.mjs"
-import { chmod, lstat, mkdir, open, readFile, rm } from "node:fs/promises"
+import { chmod, lstat, mkdir, open, readFile, rm, writeFile } from "node:fs/promises"
 import { constants as fsConstants } from "node:fs"
 import {
   createHash, createHmac, randomBytes, randomUUID, timingSafeEqual
@@ -11,7 +11,7 @@ import {
 import { createModelIdentity, legacyModelId } from "./model-identity.mjs"
 import { validateOptions } from "./options.mjs"
 import { messageKeys, invalidConversationError } from "./conversations.mjs"
-import { absoluteEnvPath, isHardlinked } from "./local-text.mjs"
+import { absoluteEnvPath, isHardlinked, maxrouterHome, renameAtomic } from "./local-text.mjs"
 import { buildInfo } from "../core/version.mjs"
 import { bugMonitorEnabled, currentBugFlowKey, newBugFlowKey, recordBugEvent, recordBugOperation, validBugFlowKey } from "./bug-monitor.mjs"
 
@@ -270,10 +270,10 @@ export function validateExistingBrowserResponse(value, requestId, commandType = 
   if (value.siteId !== undefined && !isExistingBrowserSiteId(value.siteId)) throw invalidResponse("siteId")
   if (value.origin !== undefined && value.origin !== EXISTING_BROWSER_SITES[value.siteId]?.origin)
     throw invalidResponse("origin")
-  if (value.state !== undefined && !["ready", "challenge", "login-required", "loading", "unknown", "not-open", "reload-required"].includes(value.state))
+  if (value.state !== undefined && !["ready", "challenge", "login-required", "terms-required", "rate-limited", "loading", "unknown", "not-open", "reload-required"].includes(value.state))
     throw invalidResponse("state")
   if (value.session !== undefined && value.session !== "browser-managed") throw invalidResponse("session")
-  if (value.guidance !== undefined && !["none", "manual-verification", "manual-sign-in", "open-tab", "reload-tab"].includes(value.guidance))
+  if (value.guidance !== undefined && !["none", "manual-verification", "manual-sign-in", "manual-terms", "quota-reset", "open-tab", "reload-tab"].includes(value.guidance))
     throw invalidResponse("guidance")
   if (value.error !== undefined && !ERROR_CODE.test(value.error))
     throw invalidResponse("error")
@@ -288,9 +288,12 @@ export function validateExistingBrowserResponse(value, requestId, commandType = 
   if (value.quotaGate !== undefined
     && !EXISTING_BROWSER_QUOTA_GATES.has(value.quotaGate))
     throw invalidResponse("quotaGate")
-  // Quota evidence rides only on a failed reply; a successful turn
-  // claiming a quota gate is incoherent and never trusted.
-  if (value.ok && value.quotaGate !== undefined)
+  // Quota evidence rides on a failed reply, or on a successful
+  // state probe naming the exact gate state it observed
+  // (rate-limited / guest-quota login-required); a successful
+  // turn claiming a quota gate is incoherent and never trusted.
+  if (value.ok && value.quotaGate !== undefined
+    && !["rate-limited", "login-required"].includes(value.state))
     throw invalidResponse("quotaGate")
   if (value.ok && value.error !== undefined) throw invalidResponse("error")
   if (!value.ok && value.error === undefined) throw invalidResponse("error")
@@ -348,7 +351,13 @@ export function validateExistingBrowserResponse(value, requestId, commandType = 
   } else if (commandType !== null && commandType !== undefined) {
     if (models !== undefined || value.text !== undefined
       || value.dispatched !== undefined) throw invalidResponse("dispatched")
-    if (value.quotaGate !== undefined) throw invalidResponse("quotaGate")
+    // Tab-state replies may carry quota evidence only with the
+    // exact gate state that observed it; ping/other tab replies
+    // claiming a quota gate are incoherent.
+    if (value.quotaGate !== undefined
+      && !(["open-site", "site-state"].includes(commandType)
+        && ["rate-limited", "login-required"].includes(value.state)))
+      throw invalidResponse("quotaGate")
     if (commandType !== "ping" && (value.extensionId !== undefined
       || value.extensionVersion !== undefined
       || value.hostVersion !== undefined)) throw invalidResponse("hostVersion")
@@ -438,16 +447,15 @@ export function existingBrowserSocketPath(dataDir, env = process.env) {
   return posix.join("/tmp", `maxrouter-${suffix}`, "existing-browser.sock")
 }
 
-// One canonical home for setup, CLI, host and native host (M1):
-// Windows uses USERPROFILE (a stray HOME from Git Bash/MSYS must not
-// split the token from the manifest), POSIX uses HOME; homedir() is
-// only the fallback when the platform variable is absent.
-export function maxrouterHome(env = process.env, platform = process.platform) {
-  const value = platform === "win32"
-    ? env?.USERPROFILE || env?.HOME
-    : env?.HOME || env?.USERPROFILE
-  return value || homedir()
-}
+// One canonical home for setup, CLI, host, native host, profiles,
+// bug-monitor, config and uninstall (M1): the helper itself lives in
+// local-text.mjs (a leaf module, so profiles/uninstall share it
+// without an import cycle) and is re-exported here under the name
+// this module has always exported. Windows uses USERPROFILE (a
+// stray HOME from Git Bash/MSYS must not split the token from the
+// manifest), POSIX uses HOME; homedir() is only the fallback when
+// the platform variable is absent.
+export { maxrouterHome }
 export function existingBrowserPaths({ home = null, platform = process.platform, env = process.env, token = null } = {}) {
   home ??= maxrouterHome(env, platform)
   // Same env contract as config/profile roots: the new name wins,
@@ -693,6 +701,157 @@ export async function readExistingBrowserToken(tokenFile) {
   } finally { await handle.close().catch(() => {}) }
 }
 
+// Native-host startup verdicts. Chrome/Edge discard a native
+// host's stderr and exit code, so a host that died on an invalid
+// token, lost the IPC claim to another host, or failed to listen
+// used to be indistinguishable from "browser closed": every path
+// was a silent exit 1 and the client could only guess. The host
+// now classifies each startup failure to a precise existing code
+// plus a distinct exit code (for manual runs and logs), writes a
+// coded status file in the config directory (state, stage, code,
+// exit code, host version, timestamp, errno name only -- never a
+// path, token value or guidance text), and the client reads that
+// file when the bridge is unreachable so its guidance names the
+// exact last failure instead of generic setup advice. A claim
+// lost to a live host is the one failure that must NOT overwrite
+// the status file: the serving host's record is the truth, and
+// the loser is distinguished by stderr + exit code alone.
+export const NATIVE_HOST_STATUS_FILE = "native-host-status.json"
+export const NATIVE_HOST_STATUS_MAX_AGE_MS = 60 * 60_000
+const NATIVE_HOST_GUIDANCE = Object.freeze({
+  "token:EXISTING_BROWSER_NOT_SET_UP":
+    "the native host found no setup token; run maxrouter "
+    + "existing-browser setup once, restart Chrome/Edge, then "
+    + "try again",
+  "token:EXISTING_BROWSER_UNAUTHORIZED":
+    "the native host refused the setup token file (invalid or "
+    + "untrusted form; no token value is shown); re-run maxrouter "
+    + "existing-browser setup, restart Chrome/Edge, then try again",
+  "ipc-claim:EXISTING_BROWSER_IPC_OCCUPIED":
+    "another MaxRouter native host already owns the local bridge; "
+    + "close the other browser/profile using it, then try again",
+  "ipc-listen:EXISTING_BROWSER_IPC_OCCUPIED":
+    "the local bridge endpoint is occupied by something that is "
+    + "not a live MaxRouter native host; close the other "
+    + "browser/profile, then try again",
+  "ipc-listen:EXISTING_BROWSER_IPC_UNTRUSTED":
+    "the local bridge directory is not a trusted owner-only "
+    + "directory; re-run maxrouter existing-browser setup and "
+    + "restart Chrome/Edge; nothing was sent",
+  "ipc-listen:EXISTING_BROWSER_FAILED":
+    "the native host could not listen on the local bridge "
+    + "endpoint; restart Chrome/Edge, and if it repeats re-run "
+    + "maxrouter existing-browser setup",
+  "ipc-serve:EXISTING_BROWSER_FAILED":
+    "the native host bridge failed while serving; restart "
+    + "Chrome/Edge with the MaxRouter extension enabled, then "
+    + "try again; nothing was resent"
+})
+const NATIVE_HOST_EXIT_CODES = Object.freeze({
+  "token:EXISTING_BROWSER_NOT_SET_UP": 2,
+  "token:EXISTING_BROWSER_UNAUTHORIZED": 3,
+  "ipc-claim:EXISTING_BROWSER_IPC_OCCUPIED": 4,
+  "ipc-listen:EXISTING_BROWSER_IPC_OCCUPIED": 4,
+  "ipc-listen:EXISTING_BROWSER_IPC_UNTRUSTED": 5,
+  "ipc-listen:EXISTING_BROWSER_FAILED": 6,
+  "ipc-serve:EXISTING_BROWSER_FAILED": 6
+})
+export function nativeHostFailure(stage, error) {
+  const raw = String(error?.message || "").split(":", 1)[0]
+  let code = "EXISTING_BROWSER_FAILED"
+  if (stage === "token")
+    code = raw === "EXISTING_BROWSER_NOT_SET_UP" ? raw
+      : "EXISTING_BROWSER_UNAUTHORIZED"
+  else if (stage === "ipc-claim") code = "EXISTING_BROWSER_IPC_OCCUPIED"
+  else if (stage === "ipc-listen"
+    && ["EXISTING_BROWSER_IPC_OCCUPIED",
+      "EXISTING_BROWSER_IPC_UNTRUSTED"].includes(raw)) code = raw
+  const key = `${stage}:${code}`
+  const errno = typeof error?.code === "string"
+    && /^[A-Z][A-Z0-9]{1,19}$/.test(error.code) ? error.code : null
+  return Object.freeze({
+    stage, code,
+    exitCode: NATIVE_HOST_EXIT_CODES[key] ?? 6,
+    guidance: NATIVE_HOST_GUIDANCE[key]
+      ?? NATIVE_HOST_GUIDANCE["ipc-serve:EXISTING_BROWSER_FAILED"],
+    ...(errno && code === "EXISTING_BROWSER_FAILED" ? { errno } : {})
+  })
+}
+// Best-effort and never throws: recording the verdict must not
+// become a new startup failure. A symlinked config directory is
+// refused (the record is skipped, stderr/exit code still speak);
+// the rename replaces a planted symlink file itself, never its
+// target. Claim-lost callers pass record:false (see above).
+export async function writeNativeHostStatus(configDir, {
+  state, failure = null, hostVersion = "unknown", record = true
+} = {}) {
+  if (!record || typeof configDir !== "string" || !configDir) return false
+  try {
+    const existing = await lstat(configDir).catch(() => null)
+    if (existing && (!existing.isDirectory()
+      || existing.isSymbolicLink())) return false
+    await mkdir(configDir, { recursive: true, mode: 0o700 })
+    const recordBody = {
+      schema: "maxrouter-native-host-status-v1",
+      state: state === "serving" ? "serving" : "failed",
+      stage: failure?.stage ?? "ipc-claim",
+      code: failure?.code ?? null,
+      exitCode: failure?.exitCode ?? 0,
+      ...(failure?.errno ? { errno: failure.errno } : {}),
+      hostVersion: /^\d+\.\d+$/.test(hostVersion || "")
+        ? hostVersion : "unknown",
+      at: new Date().toISOString()
+    }
+    const temp = join(configDir,
+      `.native-host-status-${randomBytes(6).toString("hex")}.tmp`)
+    try {
+      await writeFile(temp, `${JSON.stringify(recordBody)}\n`,
+        { mode: 0o600, flag: "wx" })
+      await renameAtomic(temp, join(configDir, NATIVE_HOST_STATUS_FILE))
+    } catch (error) {
+      await rm(temp, { force: true }).catch(() => {})
+      throw error
+    }
+    return true
+  } catch { return false }
+}
+// Client side: a fresh, closed-shape status record only. Guidance
+// is derived from this module's own map by stage+code, never read
+// from the file, so a planted record cannot inject instructions;
+// stale or future-dated records are ignored rather than shown as
+// current truth.
+export async function readNativeHostStatus(configDir, {
+  now = Date.now()
+} = {}) {
+  try {
+    const path = join(configDir, NATIVE_HOST_STATUS_FILE)
+    const info = await lstat(path)
+    if (!info.isFile() || info.isSymbolicLink() || info.size > 4096)
+      return null
+    const record = JSON.parse(await readFile(path, "utf8"))
+    const at = Date.parse(record?.at || "")
+    if (record?.schema !== "maxrouter-native-host-status-v1"
+      || !Number.isFinite(at) || at > now + 5 * 60_000
+      || now - at > NATIVE_HOST_STATUS_MAX_AGE_MS) return null
+    if (record.state === "serving")
+      return Object.freeze({ state: "serving", stage: "ipc-claim",
+        code: null, exitCode: 0, at: new Date(at).toISOString(),
+        guidance: "the native host last recorded itself serving "
+          + "the bridge; the browser may since have closed or the "
+          + "extension been disabled" })
+    const key = `${record.stage}:${record.code}`
+    if (record.state !== "failed" || !NATIVE_HOST_GUIDANCE[key]
+      || record.exitCode !== NATIVE_HOST_EXIT_CODES[key]) return null
+    return Object.freeze({ state: "failed", stage: record.stage,
+      code: record.code, exitCode: record.exitCode,
+      ...(typeof record.errno === "string"
+        && /^[A-Z][A-Z0-9]{1,19}$/.test(record.errno)
+        ? { errno: record.errno } : {}),
+      at: new Date(at).toISOString(),
+      guidance: NATIVE_HOST_GUIDANCE[key] })
+  } catch { return null }
+}
+
 // IPC authentication never sends the token itself. The client opens
 // with a fresh nonce; the native host proves token knowledge with an
 // HMAC over it before the client sends anything else, so a squatter
@@ -851,10 +1010,28 @@ export async function sendExistingBrowserCommand(command, { paths = existingBrow
         } catch (error) { return finish(error) }
       }
     })
-    socket.on("error", (error) => finish(
-      error?.code === "ENOENT" || error?.code === "ECONNREFUSED"
-        ? new Error(`EXISTING_BROWSER_NOT_CONNECTED: the extension bridge is not reachable; ${EXISTING_BROWSER_SETUP_GUIDANCE}. If setup is already done, keep Chrome/Edge open with the MaxRouter extension enabled and try again`)
-        : error))
+    socket.on("error", (error) => {
+      if (error?.code !== "ENOENT" && error?.code !== "ECONNREFUSED")
+        return finish(error)
+      // Name the native host's own last recorded startup verdict
+      // when a fresh one exists (token refused, listen failed,
+      // serving-then-gone) instead of flattening every dead
+      // bridge into generic setup guidance.
+      void readNativeHostStatus(paths.configDir).then((status) => {
+        if (status?.state === "failed")
+          return finish(new Error(`${status.code}: the extension `
+            + `bridge is not reachable and the native host last `
+            + `failed to start at stage ${status.stage} `
+            + `(${status.at})`
+            + `${status.errno ? ` with ${status.errno}` : ""}; `
+            + status.guidance))
+        finish(new Error(`EXISTING_BROWSER_NOT_CONNECTED: the extension bridge is not reachable; ${EXISTING_BROWSER_SETUP_GUIDANCE}. If setup is already done, keep Chrome/Edge open with the MaxRouter extension enabled and try again`
+          + (status ? `; ${status.guidance} (${status.at})` : "")))
+      }).catch(() => finish(new Error(
+        "EXISTING_BROWSER_NOT_CONNECTED: the extension bridge is "
+        + "not reachable; keep Chrome/Edge open with the MaxRouter "
+        + "extension enabled and try again")))
+    })
     socket.on("end", () => finish(new Error(proven
       ? "EXISTING_BROWSER_RESPONSE_INVALID"
       : "EXISTING_BROWSER_UNAUTHORIZED: the local bridge closed "
@@ -906,6 +1083,19 @@ export function existingBrowserCliBugRecord(type, {
       code: "BROWSER_LOGIN_REQUIRED",
       ...(EXISTING_BROWSER_AUTH_STATES.has(result?.authState)
         ? { detail: { authState: result.authState } } : {}) } }
+  if (state === "terms-required" || result?.guidance === "manual-terms")
+    return { siteId: site, record: { ...base, outcome: "blocked",
+      code: "BROWSER_TERMS_REQUIRED" } }
+  if (state === "rate-limited" || result?.guidance === "quota-reset")
+    return { siteId: site, record: { ...base, outcome: "blocked",
+      code: "BROWSER_RATE_LIMITED",
+      ...(EXISTING_BROWSER_AUTH_STATES.has(result?.authState)
+        || EXISTING_BROWSER_QUOTA_GATES.has(result?.quotaGate)
+        ? { detail: {
+            ...(EXISTING_BROWSER_AUTH_STATES.has(result?.authState)
+              ? { authState: result.authState } : {}),
+            ...(EXISTING_BROWSER_QUOTA_GATES.has(result?.quotaGate)
+              ? { quotaGate: result.quotaGate } : {}) } } : {}) } }
   if (type === "site-state" && state === "not-open")
     return { siteId: site, record: { ...base, outcome: "blocked",
       code: "EXISTING_BROWSER_TAB_FAILED" } }
@@ -1390,7 +1580,8 @@ export class ExistingBrowserRuntime {
       ? Math.min(Math.max(raw, 1_000), 900_000) : 300_000
   }
   async #waitForHumanGate({ signal = undefined, operation = "connect",
-    initialState = null, initialAuthState = null } = {}) {
+    initialState = null, initialAuthState = null,
+    initialQuotaGate = null } = {}) {
     const budgetMs = this.#humanGateWaitMs()
     const pollMs = Math.min(2_000, Math.max(25, Math.floor(budgetMs / 20)))
     // unknown/loading is only a short grace (content script may be
@@ -1401,6 +1592,8 @@ export class ExistingBrowserRuntime {
     let seenGate = null
     let lastAuthState = EXISTING_BROWSER_AUTH_STATES
       .has(initialAuthState) ? initialAuthState : null
+    let lastQuotaGate = EXISTING_BROWSER_QUOTA_GATES
+      .has(initialQuotaGate) ? initialQuotaGate : null
     for (;;) {
       signal?.throwIfAborted()
       if (state === null) {
@@ -1409,11 +1602,14 @@ export class ExistingBrowserRuntime {
         state = reply.state ?? "unknown"
         if (EXISTING_BROWSER_AUTH_STATES.has(reply.authState))
           lastAuthState = reply.authState
+        if (EXISTING_BROWSER_QUOTA_GATES.has(reply.quotaGate))
+          lastQuotaGate = reply.quotaGate
       }
       if (state === "ready") {
         if (seenGate) this.bugRecord({ operation,
           stage: seenGate === "challenge"
-            ? "verification-cleared" : "login-state",
+            ? "verification-cleared"
+            : seenGate === "terms" ? "terms-cleared" : "login-state",
           outcome: "succeeded", durationMs: Date.now() - started,
           counts: { dispatchCount: 0 },
           ...(seenGate === "challenge" ? { challenge: false } : {}) })
@@ -1435,15 +1631,27 @@ export class ExistingBrowserRuntime {
           "the website tab was closed while waiting for the human "
           + "check; reopen it in your already-open browser and reconnect",
           { dispatchAttempted: false, notDispatched: true })
+      // A quota gate is not human-clearable in the tab: stop
+      // precisely with its exact sub-cause instead of waiting out
+      // the grace and then dispatching discovery into the banner.
+      if (state === "rate-limited")
+        throw codedError("BROWSER_RATE_LIMITED",
+          `the usage quota on ${this.site.label} is reached; wait for it to reset or sign in manually in the tab in your already-open browser, then reconnect. Nothing was dispatched`,
+          { dispatchAttempted: false, notDispatched: true,
+            automaticRetry: false,
+            ...(lastAuthState ? { authState: lastAuthState } : {}),
+            ...(lastQuotaGate ? { quotaGate: lastQuotaGate } : {}) })
       const gate = state === "challenge" ? "challenge"
-        : state === "login-required" ? "login" : null
+        : state === "login-required" ? "login"
+        : state === "terms-required" ? "terms" : null
       if (gate && seenGate && seenGate !== gate) {
         // Gate transition (e.g. verification cleared, sign-in now
         // showing): record the cleared gate before the new one so
         // the monitor timeline matches ground truth exactly.
         this.bugRecord({ operation,
           stage: seenGate === "challenge"
-            ? "verification-cleared" : "login-state",
+            ? "verification-cleared"
+            : seenGate === "terms" ? "terms-cleared" : "login-state",
           outcome: "succeeded", durationMs: Date.now() - started,
           counts: { dispatchCount: 0 },
           ...(seenGate === "challenge" ? { challenge: false } : {}) })
@@ -1452,12 +1660,15 @@ export class ExistingBrowserRuntime {
       if (gate && seenGate !== gate) {
         seenGate = gate
         this.bugRecord({ operation,
-          stage: gate === "challenge" ? "verification-seen" : "login-state",
+          stage: gate === "challenge" ? "verification-seen"
+            : gate === "terms" ? "terms-seen" : "login-state",
           outcome: "blocked", durationMs: Date.now() - started,
           ...(gate === "login" && lastAuthState
             ? { detail: { authState: lastAuthState } } : {}),
           error: codedError(gate === "challenge"
-            ? "BROWSER_CAPTCHA_REQUIRED" : "BROWSER_LOGIN_REQUIRED",
+            ? "BROWSER_CAPTCHA_REQUIRED"
+            : gate === "terms" ? "BROWSER_TERMS_REQUIRED"
+            : "BROWSER_LOGIN_REQUIRED",
             null, gate === "login" && lastAuthState
               ? { authState: lastAuthState } : {}),
           counts: { dispatchCount: 0 },
@@ -1469,9 +1680,13 @@ export class ExistingBrowserRuntime {
         if (!seenGate) return { cleared: false, gate: null,
           waitedMs: elapsed }
         throw codedError(seenGate === "challenge"
-          ? "BROWSER_CAPTCHA_REQUIRED" : "BROWSER_LOGIN_REQUIRED",
+          ? "BROWSER_CAPTCHA_REQUIRED"
+          : seenGate === "terms" ? "BROWSER_TERMS_REQUIRED"
+          : "BROWSER_LOGIN_REQUIRED",
           seenGate === "challenge"
             ? `complete the website check yourself in the ${this.site.label} tab in your already-open browser; MaxRouter waited in that same tab and dispatched nothing. Reconnect after verifying and it resumes discovery automatically`
+            : seenGate === "terms"
+            ? `review and accept the website Terms yourself in the ${this.site.label} tab in your already-open browser; MaxRouter waited in that same tab, never clicked them, and dispatched nothing. Reconnect after accepting and it resumes discovery automatically`
             : `sign in manually in the ${this.site.label} tab in your already-open browser; MaxRouter waited in that same tab and dispatched nothing. Reconnect after signing in and it resumes discovery automatically`,
           { dispatchAttempted: false, notDispatched: true,
             challengeWaiting: seenGate === "challenge",
@@ -1495,7 +1710,8 @@ export class ExistingBrowserRuntime {
   #isHumanGateError(error) {
     const code = String(error?.message || "").split(":", 1)[0]
     return (code === "BROWSER_CAPTCHA_REQUIRED"
-      || code === "BROWSER_LOGIN_REQUIRED")
+      || code === "BROWSER_LOGIN_REQUIRED"
+      || code === "BROWSER_TERMS_REQUIRED")
       && error?.dispatchAttempted !== true
   }
   // Started+terminal particles under one flowKey, like the
@@ -1617,7 +1833,8 @@ export class ExistingBrowserRuntime {
       if (opened.state !== "ready")
         await this.#waitForHumanGate({ operation: "connect",
           initialState: opened.state ?? "unknown",
-          initialAuthState: opened.authState ?? null })
+          initialAuthState: opened.authState ?? null,
+          initialQuotaGate: opened.quotaGate ?? null })
       // All eight sites open as a tab in the same browser and allow
       // manual sign-in there. The four without a reviewed
       // discover/chat driver then fail closed precisely, with zero
