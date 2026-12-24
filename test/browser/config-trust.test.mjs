@@ -240,3 +240,120 @@ test.skipIf(!posix)("group-writable config is honored with a doctor warning, not
     expect(checkOf(report, "config").ok).toBe(true)
   })
 })
+
+test("windows ACL classification: writable-by-others and foreign owner, simulated on POSIX", async () => {
+  const { classifyWindowsAcl, windowsAclIssues, isHardlinked } =
+    await import("../../src/browser/local-text.mjs")
+  const { executablePathIssues } = await import("../../src/browser/config.mjs")
+  const me = "S-1-5-21-1000-2000-3000-1001"
+  const allow = (sid, rights, propagation = "None") =>
+    ({ sid, type: "Allow", rights, propagation })
+  const base = { ownerSid: me, currentUserSid: me }
+  // A normal user-profile / Program Files shape: owner + SYSTEM +
+  // Administrators write, BUILTIN\Users only read/execute.
+  expect(classifyWindowsAcl({ ...base, rules: [
+    allow(me, "FullControl"), allow("S-1-5-18", "FullControl"),
+    allow("S-1-5-32-544", "FullControl"),
+    allow("S-1-5-32-545", "ReadAndExecute, Synchronize"),
+    allow("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+      "ReadAndExecute, Synchronize")
+  ] })).toEqual([])
+  // Everyone / Authenticated Users / BUILTIN\Users / another user
+  // with any write-like right can swap or rewrite the binary.
+  for (const sid of ["S-1-1-0", "S-1-5-11", "S-1-5-32-545",
+    "S-1-5-21-1000-2000-3000-1002"]) {
+    expect(classifyWindowsAcl({ ...base,
+      rules: [allow(sid, "Write, Synchronize")] }), sid)
+      .toEqual(["acl-writable-by-others"])
+    expect(classifyWindowsAcl({ ...base,
+      rules: [allow(sid, "Modify, Synchronize")] }), sid)
+      .toEqual(["acl-writable-by-others"])
+    expect(classifyWindowsAcl({ ...base,
+      rules: [allow(sid, "DeleteSubdirectoriesAndFiles")] }), sid)
+      .toEqual(["acl-writable-by-others"])
+  }
+  // Deny grants nothing; inherit-only ACEs do not apply to the
+  // object itself (the CREATOR OWNER shape on Program Files).
+  expect(classifyWindowsAcl({ ...base, rules: [
+    { sid: "S-1-1-0", type: "Deny", rights: "FullControl", propagation: "None" },
+    allow("S-1-3-0", "FullControl", "InheritOnly")
+  ] })).toEqual([])
+  // Foreign owner, and unverifiable shapes never claim trust.
+  expect(classifyWindowsAcl({ ownerSid: "S-1-5-32-545",
+    currentUserSid: me, rules: [] })).toEqual(["acl-owner"])
+  expect(classifyWindowsAcl({ ownerSid: "BUILTIN\\Users",
+    currentUserSid: me, rules: [] })).toEqual(["acl-unverified"])
+  expect(classifyWindowsAcl({ ...base,
+    rules: [allow("Everyone", "FullControl")] })).toEqual(["acl-unverified"])
+  expect(classifyWindowsAcl({})).toEqual(["acl-unverified"])
+
+  // Probe plumbing: entries classify, missing/error entries and a
+  // failing probe are acl-unverified, never silently trusted.
+  const probed = windowsAclIssues(["C:\\trusted\\browser.exe"], {
+    platform: "win32",
+    runImpl: (paths) => paths.map((path) => ({ path, me, owner: me,
+      rules: [allow("S-1-1-0", "Write")] }))
+  })
+  expect(probed.get("C:\\trusted\\browser.exe"))
+    .toEqual(["acl-writable-by-others"])
+  const failed = windowsAclIssues(["C:\\trusted\\browser.exe"], {
+    platform: "win32", runImpl: () => { throw new Error("no powershell") }
+  })
+  expect(failed.get("C:\\trusted\\browser.exe")).toEqual(["acl-unverified"])
+  const missing = windowsAclIssues(["C:\\trusted\\browser.exe"], {
+    platform: "win32", runImpl: () => []
+  })
+  expect(missing.get("C:\\trusted\\browser.exe")).toEqual(["acl-unverified"])
+  expect(windowsAclIssues(["/usr/bin/browser"], { platform: "linux" })
+    .get("/usr/bin/browser")).toEqual([])
+
+  // Hardlink detection is platform-independent.
+  expect(isHardlinked({ nlink: 2 })).toBe(true)
+  expect(isHardlinked({ nlink: 1 })).toBe(false)
+  expect(isHardlinked({})).toBe(false)
+  expect(isHardlinked(null)).toBe(false)
+
+  // Simulated win32 executable trust: the resolved target parent's
+  // ACL decides, a probe failure is acl-unverified (doctor warning,
+  // never a silent pass), and doctor names it precisely.
+  const root = await mkdtemp(join(tmpdir(), "maxrouter-win32-acl-"))
+  try {
+    const writable = join(root, "writable")
+    await mkdir(writable)
+    const exe = join(writable, "browser.exe")
+    await writeFile(exe, "MZ")
+    const seen = []
+    const writableParent = executablePathIssues(exe, {
+      platform: "win32",
+      aclProbe: (paths) => {
+        seen.push(...paths)
+        return new Map(paths.map((path) => [path,
+          path === writable ? ["acl-writable-by-others"] : []]))
+      }
+    })
+    expect(seen).toContain(writable)
+    expect(seen).toContain(exe)
+    expect(writableParent).toContain("writable")
+    const unverified = executablePathIssues(exe, {
+      platform: "win32",
+      aclProbe: () => { throw new Error("probe unavailable") }
+    })
+    expect(unverified).toEqual(["acl-unverified"])
+    const foreignOwner = executablePathIssues(exe, {
+      platform: "win32",
+      aclProbe: (paths) => new Map(paths.map((path) =>
+        [path, path === exe ? ["acl-owner"] : []]))
+    })
+    expect(foreignOwner).toContain("owner")
+    const warnings = securityWarnings({ platform: "win32",
+      executablePermissionSiteIds: ["gemma"] })
+    const permissions = warnings.find((warning) =>
+      warning.id === "gemma-executable-permissions")
+    expect(permissions?.warning).toBe(true)
+    expect(permissions.detail).toContain("acl-unverified")
+    expect(permissions.detail).toContain("Windows ACL")
+    const acl = warnings.find((warning) => warning.id === "windows-acl")
+    expect(acl.detail).toContain("not set or verified")
+    expect(acl.detail).toContain("executablePath")
+  } finally { await rm(root, { recursive: true, force: true }) }
+})

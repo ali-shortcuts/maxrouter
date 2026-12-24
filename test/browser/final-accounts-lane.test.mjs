@@ -13,6 +13,7 @@ import { mkdtemp, rm, mkdir, writeFile, readFile, chmod } from "node:fs/promises
 import { existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { randomUUID, randomBytes } from "node:crypto"
 import {
   AccountRegistryStore, createAccountRegistry, mergeLegacyConnections,
@@ -144,7 +145,7 @@ unixOnly("second native host cannot steal the live IPC socket; stale socket is r
   await writeFile(join(configDir, "existing-browser.token"), token + "\n",
     { mode: 0o600 })
   await chmod(join(configDir, "existing-browser.token"), 0o600)
-  const hostScript = new URL("bin/maxrouter-native-host.mjs", root).pathname
+  const hostScript = fileURLToPath(new URL("bin/maxrouter-native-host.mjs", root))
   const env = {
     ...process.env,
     MAXROUTER_CONFIG_DIR: configDir,

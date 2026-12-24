@@ -2,8 +2,9 @@
 // executable-path trust, model-test caller errors, guard repair/restore,
 // compaction proof. Pure fixtures only; no website traffic.
 import { test, expect } from "bun:test"
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, chmodSync }
-  from "node:fs"
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, chmodSync,
+  rmSync, unlinkSync } from "node:fs"
+import { spawnSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -110,6 +111,14 @@ test("A3-4 tool-turn planner refuses unknown source and null model label", () =>
 })
 
 test("A3-5 executable trust checks the resolved target parent", () => {
+  // The link sits in a trusted directory; only the RESOLVED
+  // target's parent is writable by others, so a check of the link's
+  // own parent alone would miss the swap risk. "Writable by
+  // others" is made real per platform: chmod 0777 on POSIX, and on
+  // Windows an actual Everyone-write ACL grant via icacls (SID
+  // form, language-independent) -- chmod there changes no ACL, so
+  // the old fixture proved nothing on the owner's platform and the
+  // POSIX-only check silently returned no issues (PR #108).
   const root = mkdtempSync(join(tmpdir(), "maxrouter-a3-"))
   const trusted = join(root, "trusted")
   const writable = join(root, "writable")
@@ -117,13 +126,33 @@ test("A3-5 executable trust checks the resolved target parent", () => {
   const target = join(writable, "browser")
   writeFileSync(target, "#!/bin/sh\n")
   chmodSync(target, 0o755)
-  chmodSync(writable, 0o777)
-  const link = join(trusted, "browser")
-  symlinkSync(target, link)
+  let link = join(trusted, "browser")
+  let junction = null
+  try {
+    symlinkSync(target, link)
+  } catch {
+    // File symlinks need a privilege/Developer Mode on Windows;
+    // a directory junction is the unprivileged link form and
+    // realpath still resolves through it to the writable parent.
+    junction = join(root, "trusted-link")
+    symlinkSync(writable, junction, "junction")
+    link = join(junction, "browser")
+  }
+  const win32 = process.platform === "win32"
+  if (win32) {
+    const grant = spawnSync("icacls",
+      [writable, "/grant", "*S-1-1-0:(OI)(CI)W"], { encoding: "utf8" })
+    if (grant.status !== 0)
+      throw new Error(`icacls grant failed: ${grant.stderr || grant.stdout}`)
+  } else chmodSync(writable, 0o777)
   try {
     expect(executablePathIssues(link)).toContain("writable")
   } finally {
-    chmodSync(writable, 0o755)
+    if (win32) spawnSync("icacls",
+      [writable, "/remove:g", "*S-1-1-0"], { encoding: "utf8" })
+    else chmodSync(writable, 0o755)
+    if (junction) unlinkSync(junction)
+    rmSync(root, { recursive: true, force: true })
   }
 })
 

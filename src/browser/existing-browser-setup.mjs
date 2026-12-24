@@ -7,7 +7,7 @@
 import { randomBytes } from "node:crypto"
 import { lstat, mkdir, open, readFile, rm } from "node:fs/promises"
 import { constants as fsConstants } from "node:fs"
-import { dirname, join, resolve } from "node:path"
+import { dirname, join, posix, resolve, win32 } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
   EXISTING_BROWSER_EXTENSION_ID, EXISTING_BROWSER_HOST,
@@ -163,8 +163,12 @@ export async function setupExistingBrowser({
   if (!["chrome", "edge"].includes(browser))
     throw new Error("EXISTING_BROWSER_HOST_PATH_INVALID: --browser must be chrome or edge")
   const paths = existingBrowserPaths({ home, platform, env })
+  // Paths derived from the platform-shaped configDir/home keep that
+  // platform's separators (see existingBrowserPaths); packageRoot is
+  // a real host path and keeps host join().
+  const pathApi = platform === "win32" ? win32 : posix
   const hostScript = join(packageRoot, "bin", "maxrouter-native-host.mjs")
-  const wrapper = join(paths.configDir,
+  const wrapper = pathApi.join(paths.configDir,
     platform === "win32" ? "maxrouter-native-host.bat" : "maxrouter-native-host.sh")
   // nativeHostManifest validates the extension ID; the wrapper body
   // quotes both paths (see shellQuote / the batch refusal below).
@@ -175,20 +179,20 @@ export async function setupExistingBrowser({
   if (unquotable.test(execPath) || unquotable.test(hostScript)
     || /[\u0000-\u001f\u007f]/.test(wrapper))
     throw new Error("EXISTING_BROWSER_HOST_PATH_INVALID: the Node or package path cannot be quoted safely in the native-host wrapper")
-  const manifestPath = join(paths.configDir, `${EXISTING_BROWSER_HOST}.json`)
+  const manifestPath = pathApi.join(paths.configDir, `${EXISTING_BROWSER_HOST}.json`)
   const installedDir = platform === "win32" ? null
     : platform === "darwin"
-      ? join(absoluteEnvPath(home, "HOME/USERPROFILE"), "Library",
+      ? pathApi.join(absoluteEnvPath(home, "HOME/USERPROFILE", platform), "Library",
         "Application Support",
         browser === "edge" ? "Microsoft Edge" : "Google/Chrome",
         "NativeMessagingHosts")
-      : join(absoluteEnvPath(home, "HOME/USERPROFILE"), ".config",
+      : pathApi.join(absoluteEnvPath(home, "HOME/USERPROFILE", platform), ".config",
         browser === "edge" ? "microsoft-edge" : "google-chrome",
         "NativeMessagingHosts")
   const installedManifest = installedDir
-    ? join(installedDir, `${EXISTING_BROWSER_HOST}.json`) : null
+    ? pathApi.join(installedDir, `${EXISTING_BROWSER_HOST}.json`) : null
   const registryFile = platform === "win32"
-    ? join(paths.configDir, "maxrouter-existing-browser.reg") : null
+    ? pathApi.join(paths.configDir, "maxrouter-existing-browser.reg") : null
   for (const target of [paths.tokenFile, wrapper, manifestPath,
     ...(installedManifest ? [installedManifest] : []),
     ...(registryFile ? [registryFile] : [])])

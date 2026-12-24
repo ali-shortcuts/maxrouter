@@ -6,7 +6,7 @@ import { dirname, join } from "node:path"
 import { ensureProfileRootMigrated, bugDirectoryForRoot, activeBugDirectory } from "./profiles.mjs"
 import { validFingerprint } from "./hardening.mjs"
 import { sanitizedStateCounts } from "./diagnostics.mjs"
-import { localFileTrustIssues, trustIssueRefuses, renameAtomic } from "./local-text.mjs"
+import { localFileTrustIssues, trustIssueRefuses, renameAtomic, isHardlinked } from "./local-text.mjs"
 import { buildInfo } from "../core/version.mjs"
 import { NETWORK_FAILURE_CODES } from "./network-errors.mjs"
 
@@ -1751,9 +1751,10 @@ async function checkedFile(path, { required = false } = {}) {
     throw unsafe()
   }
   // A hardlink is a symlink by another name: appending through it
-  // would write the linked victim file. Refuse multi-linked files.
+  // would write the linked victim file. Refuse multi-linked files
+  // on every platform, Windows included (see isHardlinked).
   if (!stat.isFile() || stat.isSymbolicLink()
-    || (process.platform !== "win32" && stat.nlink > 1)
+    || isHardlinked(stat)
     || localFileTrustIssues({ file: stat }).some(trustIssueRefuses)) throw unsafe()
   return stat
 }
@@ -1870,7 +1871,7 @@ async function readBoundedNoFollow(path, maxBytes) {
   try {
     const stat = await handle.stat()
     if (!stat.isFile() || stat.size > maxBytes
-      || (process.platform !== "win32" && stat.nlink > 1)
+      || isHardlinked(stat)
       || localFileTrustIssues({ file: stat }).some(trustIssueRefuses)) throw unsafe()
     const buffer = Buffer.alloc(maxBytes + 1)
     let bytes = 0
@@ -2422,7 +2423,7 @@ async function appendBatchLocked(paths, items) {
         const opened = await handle.stat()
         if (!opened.isFile()
           || opened.size !== priorBytes
-          || (process.platform !== "win32" && opened.nlink > 1)
+          || isHardlinked(opened)
           || (stat && (opened.dev !== stat.dev || opened.ino !== stat.ino))
           || localFileTrustIssues({ file: opened }).some(trustIssueRefuses))
           throw unsafe()

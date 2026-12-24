@@ -8,6 +8,9 @@ import { accountSlotPlugin } from "../index.mjs"
 import { createAccountRegistry, mergeLegacyConnections, addAccount }
   from "../src/browser/accounts.mjs"
 import { randomUUID } from "node:crypto"
+import { fileURLToPath } from "node:url"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 const dshBase = {
   provider: "maxrouter-gemma", model: "ui2-x", sessionId: "s1",
@@ -74,9 +77,12 @@ test("account slot: inner plugin failure surfaces, absent slot stays empty", asy
 })
 
 test("CLI bugs: contradictory flags and unknown site are usage errors", () => {
+  // fileURLToPath, not URL.pathname: on Windows pathname is
+  // "/D:/a/..." and Node cannot find that module path.
+  const cli = fileURLToPath(new URL("../bin/maxrouter.mjs", import.meta.url))
   const run = (args) => spawnSync("node",
-    [new URL("../bin/maxrouter.mjs", import.meta.url).pathname, ...args],
-    { encoding: "utf8", timeout: 20_000, env: { ...process.env, MAXROUTER_BROWSER_DIR: "/tmp/maxrouter-host-shape-test" } })
+    [cli, ...args],
+    { encoding: "utf8", timeout: 20_000, env: { ...process.env, MAXROUTER_BROWSER_DIR: join(tmpdir(), "maxrouter-host-shape-test") } })
   for (const args of [
     ["bugs", "export", "timeline"], ["bugs", "--json", "--json"],
     ["bugs", "--limit", "5"], ["bugs", "--site", "nope"],

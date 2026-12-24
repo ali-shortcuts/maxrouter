@@ -194,13 +194,13 @@ server = createServer((socket) => {
   // because a chat turn legitimately runs far longer.
   const handshakeTimer = setTimeout(() => socket.destroy(), 15_000)
   handshakeTimer.unref?.()
-  socket.on("close", () => {
+  // Client went away mid-command: drop its pending waiter now
+  // instead of holding the requestId until the command timeout
+  // (up to ~10 minutes). The extension op itself is unaffected;
+  // its late reply finds no waiter and is ignored, exactly as
+  // after a timeout. Idempotent: both events below may fire.
+  const dropPendingWaiter = () => {
     clearTimeout(handshakeTimer)
-    // Client went away mid-command: drop its pending waiter now
-    // instead of holding the requestId until the command
-    // timeout (up to ~10 minutes). The extension op itself is
-    // unaffected; its late reply finds no waiter and is ignored,
-    // exactly as after a timeout.
     if (pendingRequestId !== null) {
       const waiter = pending.get(pendingRequestId)
       if (waiter) {
@@ -209,6 +209,19 @@ server = createServer((socket) => {
       }
       pendingRequestId = null
     }
+  }
+  socket.on("close", dropPendingWaiter)
+  // A client that vanishes mid-command does not always surface
+  // as a clean close first: on a Windows named pipe (and on a
+  // Unix socket closed with unread data) the disconnect can
+  // arrive as an ECONNRESET/EPIPE 'error' event. With no error
+  // listener that event is thrown and kills this host, taking
+  // every other pending waiter with it; handle it as the same
+  // deterministic disconnect cleanup, then destroy so 'close'
+  // still releases the connection slot.
+  socket.on("error", () => {
+    dropPendingWaiter()
+    socket.destroy()
   })
   socket.setEncoding("utf8")
   const refuse = (code) => {

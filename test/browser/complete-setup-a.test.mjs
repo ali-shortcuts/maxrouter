@@ -5,6 +5,7 @@ import { join } from "node:path"
 import { existingBrowserPaths, maxrouterHome } from "../../src/browser/existing-browser.mjs"
 import { setupExistingBrowser } from "../../src/browser/existing-browser-setup.mjs"
 import { existingBrowserNotSetUpGuidance } from "../../src/browser/existing-browser-guidance.mjs"
+import { uninstallPlan } from "../../src/browser/uninstall.mjs"
 
 describe("complete setup A", () => {
   test("M1 canonical home: USERPROFILE wins on win32, HOME on POSIX", () => {
@@ -13,6 +14,45 @@ describe("complete setup A", () => {
     expect(maxrouterHome(env, "linux")).toBe("/gitbash/home")
     const paths = existingBrowserPaths({ env: { HOME: "/home/ali" }, platform: "linux" })
     expect(paths.configDir).toBe("/home/ali/.local/share/maxrouter/config")
+    expect(paths.dataDir).toBe("/home/ali/.local/share/maxrouter/browser")
+    expect(paths.tokenFile)
+      .toBe("/home/ali/.local/share/maxrouter/config/existing-browser.token")
+  })
+  test("path separators follow the platform parameter, not the host OS", () => {
+    // Simulated win32 on any host: backslash joins, USERPROFILE home,
+    // and a drive-letter path is absolute (host POSIX join/isAbsolute
+    // previously refused or mangled both directions).
+    const win = existingBrowserPaths({
+      env: { HOME: "/gitbash/home", USERPROFILE: "C:\\Users\\Ali" },
+      platform: "win32" })
+    expect(win.configDir)
+      .toBe("C:\\Users\\Ali\\.local\\share\\maxrouter\\config")
+    expect(win.dataDir)
+      .toBe("C:\\Users\\Ali\\.local\\share\\maxrouter\\browser")
+    expect(win.tokenFile).toBe(
+      "C:\\Users\\Ali\\.local\\share\\maxrouter\\config\\existing-browser.token")
+    expect(win.ipcPath).toBe("\\\\.\\pipe\\maxrouter-existing-browser")
+    // Pinned dirs are validated against the simulated platform too.
+    const pinned = existingBrowserPaths({
+      platform: "win32",
+      env: { MAXROUTER_CONFIG_DIR: "D:\\mr\\config",
+        MAXROUTER_BROWSER_DIR: "D:\\mr\\browser" } })
+    expect(pinned.configDir).toBe("D:\\mr\\config")
+    expect(pinned.tokenFile).toBe("D:\\mr\\config\\existing-browser.token")
+    // A relative home is still refused under either simulation.
+    expect(() => existingBrowserPaths({
+      env: { USERPROFILE: "Users\\Ali" }, platform: "win32" }))
+      .toThrow(/absolute path/)
+    expect(() => existingBrowserPaths({
+      env: { HOME: "home/ali" }, platform: "linux" }))
+      .toThrow(/absolute path/)
+    // Uninstall plan honours the same platform separators.
+    expect(uninstallPlan({
+      env: {}, home: "C:\\Users\\Ali", platform: "win32" }).root)
+      .toBe("C:\\Users\\Ali\\.local\\share\\maxrouter")
+    expect(uninstallPlan({
+      env: {}, home: "/home/ali", platform: "linux" }).root)
+      .toBe("/home/ali/.local/share/maxrouter")
   })
   test("M15/M17 setup refuses symlinked ancestor and writes nothing", async () => {
     const root = await mkdtemp(join(tmpdir(), "mr-a-"))

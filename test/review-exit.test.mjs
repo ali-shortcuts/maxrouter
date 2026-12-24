@@ -1,6 +1,7 @@
 import { test, expect } from "bun:test"
 import { readFileSync } from "node:fs"
 import { spawnSync } from "node:child_process"
+import { fileURLToPath } from "node:url"
 import { reviewFailed, markReviewFailure } from "../scripts/review-exit.mjs"
 
 // Regression (hunter lane, CI truth): the opt-in review scripts recorded
@@ -69,7 +70,7 @@ test("review scripts without opt-in exit non-zero, never green", () => {
     delete env.MAXROUTER_NEW_LIVE_FLOW
     delete env.MAXROUTER_DUCK_DIAGNOSTIC
     const run = spawnSync(process.execPath,
-      [new URL(`../scripts/${name}`, import.meta.url).pathname],
+      [fileURLToPath(new URL(`../scripts/${name}`, import.meta.url))],
       { env, encoding: "utf8", timeout: 30_000 })
     expect(run.status).not.toBe(0)
   }

@@ -1,7 +1,8 @@
 // Bound local configuration reads before buffering/decoding. Not a transport.
 import { openSync, closeSync, fstatSync, lstatSync, readSync, constants } from "node:fs"
 import { rename as fsRename } from "node:fs/promises"
-import { dirname, isAbsolute } from "node:path"
+import { dirname, posix, win32 } from "node:path"
+import { spawnSync } from "node:child_process"
 
 // Environment-named local directories (config/profile roots, and the
 // home they are derived from) must be absolute: a relative value
@@ -10,8 +11,15 @@ import { dirname, isAbsolute } from "node:path"
 // (executablePath/selectors) or the profile root merely by being the
 // cwd. Same rationale as the absolute-executablePath rule. The
 // variable names are named; the value is never echoed.
-export function absoluteEnvPath(value, names) {
-  if (typeof value !== "string" || !value || !isAbsolute(value)
+// The platform parameter, not the host OS, decides what "absolute"
+// means and which separators apply: a win32 home ("C:\\Users\\Ali")
+// simulated on POSIX is absolute, and a POSIX home simulated on
+// Windows must not be re-rooted with backslashes. Callers that touch
+// the real filesystem pass their platform through; the default is
+// the host platform, preserving existing host-only behaviour.
+export function absoluteEnvPath(value, names, platform = process.platform) {
+  const pathApi = platform === "win32" ? win32 : posix
+  if (typeof value !== "string" || !value || !pathApi.isAbsolute(value)
     || /[\u0000-\u001f\u007f]/.test(value))
     throw new Error(`INVALID_BROWSER_ENV_PATH: ${names} must be an absolute path; relative paths are refused and the value is not shown`)
   return value
@@ -68,7 +76,8 @@ function normalized(stat) {
     isSymbolicLink: flag(stat, "isSymbolicLink"),
     uid: typeof stat.uid === "number" ? stat.uid : null,
     mode: typeof stat.mode === "number" ? stat.mode : null,
-    dev: stat.dev ?? null, ino: stat.ino ?? null
+    dev: stat.dev ?? null, ino: stat.ino ?? null,
+    nlink: typeof stat.nlink === "number" ? stat.nlink : null
   }
 }
 export function localFileTrustIssues({
@@ -91,6 +100,145 @@ export function localFileTrustIssues({
   if (dirStat?.mode != null && (dirStat.mode & 0o002) !== 0) issues.push("dir-world-writable")
   return issues
 }
+/**
+ * A hardlinked file is a symlink by another name: writing through
+ * one name writes the file behind every other name. The link count
+ * is meaningful on Windows too -- NTFS maintains it and Node/libuv
+ * surfaces it as stat.nlink (NumberOfLinks) -- so this check must
+ * NOT be gated off on win32. (It was, in the bug monitor, which let
+ * a hardlinked events file be appended through on Windows while the
+ * existing-browser setup targets already refused hardlinks on every
+ * platform.) A runtime that reports nlink <= 1 for a multi-linked
+ * file cannot support this check; the bug-monitor regression test
+ * asserts the reported count so that failure is named, not silent.
+ */
+export function isHardlinked(stat) {
+  return Boolean(stat) && typeof stat.nlink === "number" && stat.nlink > 1
+}
+
+// Windows ACL trust for executablePath. POSIX mode bits say nothing
+// about Windows ACLs (chmod 0777 does not grant anyone write access
+// there, and a default mode does not prove nobody else can write),
+// so the POSIX owner/world-writable checks above return no issues
+// on win32 by design. For a binary that will be run as the user
+// that silence is not acceptable: the target and both parents (the
+// link's and the resolved target's) are inspected through their
+// real ACLs. Node exposes no ACL API, so one bounded PowerShell
+// Get-Acl probe (paths passed via the environment, never
+// interpolated into the script) returns owner + access rules as
+// SIDs; classification below is pure and fixture-testable on POSIX.
+// Allow rules granting write-like rights to anyone other than the
+// current user, SYSTEM, Administrators or TrustedInstaller are
+// "acl-writable-by-others" (Everyone, Authenticated Users,
+// BUILTIN\Users, another local user, a custom group -- all count);
+// a foreign owner is "acl-owner". Deny rules grant nothing and are
+// ignored (an Allow+Deny pair is flagged, fail-closed).
+// Inherit-only ACEs do not apply to the object itself and are
+// ignored; they govern children the object does not yet have. If
+// the probe cannot run or its output cannot be verified, every
+// path is "acl-unverified": callers warn precisely instead of
+// claiming trust, and never silently treat it as verified.
+const WINDOWS_TRUSTED_SIDS = new Set([
+  "S-1-5-18", // SYSTEM
+  "S-1-5-32-544", // BUILTIN\Administrators
+  "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" // TrustedInstaller
+])
+const WINDOWS_WRITE_RIGHTS = new Set([
+  "FullControl", "Modify", "Write", "WriteData", "AppendData",
+  "WriteExtendedAttributes", "WriteAttributes", "Delete",
+  "DeleteSubdirectoriesAndFiles", "ChangePermissions", "TakeOwnership"
+])
+const SID_SHAPE = /^S-\d+(-\d+)+$/
+export function classifyWindowsAcl({ ownerSid = null, currentUserSid = null,
+  rules = [] } = {}) {
+  if (!SID_SHAPE.test(currentUserSid || "")
+    || !SID_SHAPE.test(ownerSid || "") || !Array.isArray(rules))
+    return ["acl-unverified"]
+  const trusted = (sid) => sid === currentUserSid
+    || WINDOWS_TRUSTED_SIDS.has(sid)
+  const issues = new Set()
+  if (!trusted(ownerSid)) issues.add("acl-owner")
+  for (const rule of rules) {
+    if (!rule || rule.type !== "Allow") continue
+    if (String(rule.propagation || "").includes("InheritOnly")) continue
+    const rights = String(rule.rights || "").split(",")
+      .map((right) => right.trim())
+    if (!rights.some((right) => WINDOWS_WRITE_RIGHTS.has(right))) continue
+    if (!SID_SHAPE.test(rule.sid || "")) { issues.add("acl-unverified"); continue }
+    if (!trusted(rule.sid)) issues.add("acl-writable-by-others")
+  }
+  return [...issues]
+}
+const WINDOWS_ACL_SCRIPT = [
+  "$paths = @($env:MAXROUTER_ACL_PATHS | ConvertFrom-Json)",
+  "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+  "$out = @()",
+  "foreach ($p in $paths) {",
+  "  try {",
+  "    $acl = Get-Acl -LiteralPath $p -ErrorAction Stop",
+  "    $owner = $acl.Owner",
+  "    try { $owner = (New-Object System.Security.Principal.NTAccount($acl.Owner)).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}",
+  "    $rules = @()",
+  "    foreach ($r in $acl.Access) {",
+  "      $sid = $r.IdentityReference.Value",
+  "      try { $sid = $r.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch {}",
+  "      $rules += [pscustomobject]@{ sid = $sid; type = $r.AccessControlType.ToString(); rights = $r.FileSystemRights.ToString(); propagation = $r.PropagationFlags.ToString() }",
+  "    }",
+  "    $out += [pscustomobject]@{ path = $p; me = $me; owner = $owner; rules = @($rules) }",
+  "  } catch { $out += [pscustomobject]@{ path = $p; error = $true } }",
+  "}",
+  "@($out) | ConvertTo-Json -Depth 5 -Compress"
+].join("\n")
+function runWindowsAclProbe(paths) {
+  const result = spawnSync("powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_ACL_SCRIPT], {
+      env: { ...process.env, MAXROUTER_ACL_PATHS: JSON.stringify(paths) },
+      encoding: "utf8", timeout: 10_000, windowsHide: true,
+      maxBuffer: 1024 * 1024
+    })
+  if (result.error || result.status !== 0 || !result.stdout?.trim())
+    throw new Error("windows acl probe failed")
+  const parsed = JSON.parse(result.stdout)
+  return Array.isArray(parsed) ? parsed : [parsed]
+}
+// Doctor checks every site in one process and optionsForSite runs
+// per connect; cache the default probe briefly so one executable
+// does not spawn PowerShell per site. An ACL changed inside the TTL
+// is picked up on the next probe after it expires.
+const windowsAclCache = new Map()
+const WINDOWS_ACL_CACHE_MS = 30_000
+export function windowsAclIssues(paths, {
+  platform = process.platform, runImpl = null, now = Date.now()
+} = {}) {
+  const wanted = [...new Set(paths.filter((path) =>
+    typeof path === "string" && path))]
+  const issues = new Map(wanted.map((path) => [path, ["acl-unverified"]]))
+  if (platform !== "win32")
+    return new Map(wanted.map((path) => [path, []]))
+  if (!wanted.length) return issues
+  const cacheKey = JSON.stringify(wanted)
+  if (!runImpl) {
+    const cached = windowsAclCache.get(cacheKey)
+    if (cached && now - cached.at < WINDOWS_ACL_CACHE_MS)
+      return new Map(cached.issues)
+  }
+  let entries
+  try { entries = (runImpl || runWindowsAclProbe)(wanted) }
+  catch { return issues }
+  if (!Array.isArray(entries)) return issues
+  for (const entry of entries) {
+    if (!entry || entry.error || !issues.has(entry.path)) continue
+    issues.set(entry.path, classifyWindowsAcl({
+      ownerSid: entry.owner, currentUserSid: entry.me,
+      rules: Array.isArray(entry.rules) ? entry.rules
+        : entry.rules ? [entry.rules] : null
+    }))
+  }
+  if (!runImpl) windowsAclCache.set(cacheKey,
+    { at: now, issues: new Map(issues) })
+  return issues
+}
+
 /** Group-writable warns; every other trust issue refuses the read. */
 export function trustIssueRefuses(issue) {
   return !issue.endsWith("-group-writable")

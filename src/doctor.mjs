@@ -64,9 +64,11 @@ export function securityWarnings({
   })
   for (const siteId of executablePermissionSiteIds) warnings.push({
     id: `${siteId}-executable-permissions`, ok: true, warning: true,
-    detail: "the executablePath target is owned by another user or is group/world-writable. Foreign-owned or "
-      + "world-writable targets are refused (INVALID_BROWSER_EXECUTABLE) instead of run; group-writable targets should "
-      + "be tightened. Point executablePath at a binary only you or the system can write. The path is not shown."
+    detail: "the executablePath target or its parent directory is owned by another user, is group/world-writable, "
+      + "is writable by other users under its Windows ACL, or its Windows ACL could not be verified (acl-unverified). "
+      + "Foreign-owned or writable-by-others targets are refused (INVALID_BROWSER_EXECUTABLE) instead of run; "
+      + "group-writable and acl-unverified targets still run with this warning and should be tightened/verified. "
+      + "Point executablePath at a binary only you or the system can write. The path is not shown."
   })
   for (const source of configSources) {
     const label = source.kind === "legacy" ? "legacy browser.json" : "browser.json"
@@ -100,7 +102,10 @@ export function securityWarnings({
     warnings.push({
       id: "windows-acl", ok: true, warning: true,
       detail: "Windows ACLs for the profile, checkpoint and config directories are not set or verified by this plugin; "
-        + "protect them with user-only ACLs yourself (SECURITY.md). Symlinked config files/directories are still refused."
+        + "protect them with user-only ACLs yourself (SECURITY.md). Symlinked config files/directories are still refused. "
+        + "An executablePath target and its parent directories are the exception: their ACLs are checked, a target or "
+        + "parent writable by other users is refused, and an ACL that cannot be verified warns per site instead of "
+        + "being claimed trusted."
     })
     return warnings
   }
@@ -919,7 +924,7 @@ export async function runDoctor({
         ? "ARENA_CANDIDATE_STRUCTURAL: no CSS selector map is pinned (chatReady/pickerReady stay false, liveChatVerified=false); the candidate driver lists/dispatches only when every role/accessible-name locator validates uniquely on the current signed-in page, otherwise it fails closed with zero dispatch. Do not configure guessed selectors; live plugin proof is pending owner sign-in in the isolated browser."
         : "BROWSER_CATALOGUE_UNAVAILABLE: model picker is not ready (pickerReady is false); configure a reviewed model picker (modelSelect or the complete modelTrigger/modelOptions/modelIdAttribute triple).")
     if (executableIssues.some((issue) => issue === "owner" || issue === "writable"))
-      failures.push("INVALID_BROWSER_EXECUTABLE: executablePath target is owned by another user or world-writable; it will be refused instead of run. The path is not shown.")
+      failures.push("INVALID_BROWSER_EXECUTABLE: executablePath target or its parent directory is owned by another user, world-writable, or writable by other users under its Windows ACL; it will be refused instead of run. The path is not shown.")
     if (executableFound === false && !executableIssues.includes("relative"))
       failures.push('INVALID_BROWSER_EXECUTABLE: the configured executablePath was not found or is not an executable file, and no browser was substituted. Fix the absolute path locally (the value is not shown), or remove executablePath and set "channel": "msedge" for Microsoft Edge ("chrome" for Google Chrome) so the standard install is used; executablePath overrides channel when both are set.')
     checks.push({ id: site.id, ok: failures.length === 0,

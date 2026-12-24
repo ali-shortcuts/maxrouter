@@ -1,7 +1,7 @@
 import { lstat, rm } from "node:fs/promises"
 import { execFile } from "node:child_process"
 import { homedir } from "node:os"
-import { join } from "node:path"
+import { posix, win32 } from "node:path"
 import { absoluteEnvPath } from "./local-text.mjs"
 import { EXISTING_BROWSER_HOST } from "./existing-browser.mjs"
 
@@ -24,7 +24,10 @@ export function uninstallPlan({
   env = process.env, home = env.HOME || env.USERPROFILE || homedir(),
   platform = process.platform
 } = {}) {
-  const base = absoluteEnvPath(home, "HOME/USERPROFILE")
+  // Separators follow the platform parameter, not the host OS
+  // (same rule as existingBrowserPaths).
+  const { join } = platform === "win32" ? win32 : posix
+  const base = absoluteEnvPath(home, "HOME/USERPROFILE", platform)
   const root = join(base, ".local", "share", "maxrouter")
   const removeDirs = [
     root,

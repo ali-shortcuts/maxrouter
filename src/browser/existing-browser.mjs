@@ -1,6 +1,6 @@
 import { createConnection } from "node:net"
 import { homedir, tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { dirname, join, posix, win32 } from "node:path"
 import { fileURLToPath } from "node:url"
 import { existingBrowserNotSetUpGuidance } from "./existing-browser-guidance.mjs"
 import { chmod, lstat, mkdir, open, readFile, rm } from "node:fs/promises"
@@ -11,7 +11,7 @@ import {
 import { createModelIdentity, legacyModelId } from "./model-identity.mjs"
 import { validateOptions } from "./options.mjs"
 import { messageKeys, invalidConversationError } from "./conversations.mjs"
-import { absoluteEnvPath } from "./local-text.mjs"
+import { absoluteEnvPath, isHardlinked } from "./local-text.mjs"
 import { buildInfo } from "../core/version.mjs"
 import { bugMonitorEnabled, currentBugFlowKey, newBugFlowKey, recordBugEvent, recordBugOperation, validBugFlowKey } from "./bug-monitor.mjs"
 
@@ -423,16 +423,19 @@ export class NativeMessageDecoder {
 // native host compute the same path from the same dataDir.
 const UNIX_SOCKET_PATH_MAX_BYTES = 100
 export function existingBrowserSocketPath(dataDir, env = process.env) {
-  const natural = join(dataDir, "existing-browser.sock")
+  // A Unix socket path is POSIX-shaped by definition, even when a
+  // linux platform is simulated on a Windows host: host join() there
+  // would rewrite it with backslashes.
+  const natural = posix.join(dataDir, "existing-browser.sock")
   if (Buffer.byteLength(natural) <= UNIX_SOCKET_PATH_MAX_BYTES)
     return natural
   const suffix = createHash("sha256").update(dataDir).digest("hex").slice(0, 16)
   const tmp = typeof env?.TMPDIR === "string" && env.TMPDIR.startsWith("/")
     ? env.TMPDIR : tmpdir()
-  const shortened = join(tmp, `maxrouter-${suffix}`, "existing-browser.sock")
+  const shortened = posix.join(tmp, `maxrouter-${suffix}`, "existing-browser.sock")
   if (Buffer.byteLength(shortened) <= UNIX_SOCKET_PATH_MAX_BYTES)
     return shortened
-  return join("/tmp", `maxrouter-${suffix}`, "existing-browser.sock")
+  return posix.join("/tmp", `maxrouter-${suffix}`, "existing-browser.sock")
 }
 
 // One canonical home for setup, CLI, host and native host (M1):
@@ -455,17 +458,23 @@ export function existingBrowserPaths({ home = null, platform = process.platform,
   // project checkout). The value is never echoed.
   const pinnedConfig = env.MAXROUTER_CONFIG_DIR
   const pinnedData = env.MAXROUTER_BROWSER_DIR
+  // Separators follow the platform parameter, never the host OS:
+  // host join() on Windows rewrote a simulated linux home
+  // ("/home/ali") as "\home\ali\...", and on POSIX a simulated
+  // win32 home was refused as relative. path.win32/path.posix keep
+  // both simulations exact; on the matching host this is unchanged.
+  const pathApi = platform === "win32" ? win32 : posix
   const base = pinnedConfig && pinnedData ? null
-    : absoluteEnvPath(home, "HOME/USERPROFILE")
+    : absoluteEnvPath(home, "HOME/USERPROFILE", platform)
   const configDir = pinnedConfig
-    ? absoluteEnvPath(pinnedConfig, "MAXROUTER_CONFIG_DIR")
-    : join(base, ".local", "share", "maxrouter", "config")
+    ? absoluteEnvPath(pinnedConfig, "MAXROUTER_CONFIG_DIR", platform)
+    : pathApi.join(base, ".local", "share", "maxrouter", "config")
   const dataDir = pinnedData
-    ? absoluteEnvPath(pinnedData, "MAXROUTER_BROWSER_DIR")
-    : join(base, ".local", "share", "maxrouter", "browser")
+    ? absoluteEnvPath(pinnedData, "MAXROUTER_BROWSER_DIR", platform)
+    : pathApi.join(base, ".local", "share", "maxrouter", "browser")
   const paths = {
     configDir, dataDir,
-    tokenFile: join(configDir, "existing-browser.token"),
+    tokenFile: pathApi.join(configDir, "existing-browser.token"),
     ipcPath: platform === "win32"
       ? "\\\\.\\pipe\\maxrouter-existing-browser"
       : existingBrowserSocketPath(dataDir, env)
@@ -664,8 +673,8 @@ export async function readExistingBrowserToken(tokenFile) {
     const stat = await handle.stat()
     if (!stat.isFile() || stat.dev !== entry.dev || stat.ino !== entry.ino
       || stat.size > 256
-      || (process.platform !== "win32" && (stat.nlink > 1
-        || (stat.mode & 0o077) !== 0
+      || isHardlinked(stat)
+      || (process.platform !== "win32" && ((stat.mode & 0o077) !== 0
         || (typeof process.getuid === "function"
           && stat.uid !== process.getuid()))))
       throw tokenRefusal()

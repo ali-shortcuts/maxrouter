@@ -318,7 +318,11 @@ Ubuntu, symlink-refusal tests run on Windows whenever link creation
 is permitted instead of blanket-skipping, stale write/IPC locks are
 reclaimed past a hard age bound so a recycled PID cannot deadlock
 writes forever, inspector cleanup failure exits non-zero and extra
-inspector args are refused, and the release workflow is rerun-safe
+inspector args are refused, spawned CLI/script paths are built with
+`fileURLToPath` (never `URL.pathname`, which is `/D:/...` on Windows),
+home/config/data path helpers honour their platform parameter's
+separators (`path.win32`/`path.posix`) instead of the host OS, and
+the release workflow is rerun-safe
 after a partial npm publish); setup/extension completion (one
 canonical home for setup, CLI, host and native host, atomic setup
 with rollback and hardlink/symlink-ancestor refusal, paste-safe
@@ -563,9 +567,18 @@ for both the current and legacy `browser.json`: a symlinked file/directory,
 another owner's file, or a world-writable file/directory is refused with
 `BROWSER_CONFIG_UNTRUSTED` and nothing from it is honored (no path or value
 is echoed); group-writable config is honored but warned about by `doctor`,
-and a foreign-owned or world-writable `executablePath` target is refused
-instead of run. On Windows, ACLs are not verified (symlinks still are), so
-keep the config owner-only yourself. See
+and a foreign-owned or world-writable `executablePath` target — or a
+writable parent directory that could swap it, including the resolved
+target's parent behind a link — is refused instead of run. On Windows
+that executable check reads the real ACLs of the target and both
+parents (mode bits do not describe ACLs there): a target or parent
+writable by other users, or owned by another user, is refused, and an
+ACL that cannot be verified warns in `doctor` as `acl-unverified`
+instead of being claimed trusted. Config/profile/checkpoint ACLs are
+still not set or verified on Windows (symlinked config files and
+directories still are refused), so keep the config owner-only
+yourself. Hardlinked bug-monitor/diagnostics files are likewise
+refused on every platform, Windows included, via the NTFS link count. See
 [examples/browser.json](examples/browser.json) and
 [docs/BROWSER-MAPPING.md](docs/BROWSER-MAPPING.md).
 

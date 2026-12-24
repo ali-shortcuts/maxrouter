@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises"
 import { createServer } from "node:net"
 import { tmpdir } from "node:os"
-import { join, sep } from "node:path"
+import { join } from "node:path"
 import {
   EXISTING_BROWSER_EXTENSION_ID, EXISTING_BROWSER_EXTENSION_KEY,
   EXISTING_BROWSER_SITES, NativeMessageDecoder, encodeNativeMessage,
@@ -45,15 +45,16 @@ describe("existing-browser mode", () => {
   })
   test("unix socket path shortens deterministically past the sun_path limit", () => {
     // Short natural path is kept exactly.
+    // A Unix socket path is POSIX-shaped on every host.
     expect(existingBrowserSocketPath("/tmp/mr/data", {}))
-      .toBe(join("/tmp/mr/data", "existing-browser.sock"))
+      .toBe("/tmp/mr/data/existing-browser.sock")
     // Deep data dir: natural path would exceed sun_path and bind
     // would fail EINVAL (native host exits, CLI sees unknown state).
     const deep = "/home/someone/workspace/maxrouter-arena-urgent/evidence/home/.local/share/maxrouter/browser"
     const shortened = existingBrowserSocketPath(deep, { TMPDIR: "/tmp" })
     expect(Buffer.byteLength(shortened)).toBeLessThanOrEqual(100)
-    expect(shortened.endsWith(`${sep}existing-browser.sock`)).toBe(true)
-    expect(shortened).toContain(`${sep}tmp${sep}maxrouter-`)
+    expect(shortened.endsWith("/existing-browser.sock")).toBe(true)
+    expect(shortened).toContain("/tmp/maxrouter-")
     // Deterministic for the same dataDir (CLI and native host must
     // agree) and distinct across dataDirs.
     expect(existingBrowserSocketPath(deep, { TMPDIR: "/tmp" })).toBe(shortened)

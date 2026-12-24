@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import { dirname, join } from "node:path"
 import { ensureProfileRootMigrated, bugDirectoryForRoot, activeBugDirectory } from "./profiles.mjs"
 import { validFingerprint } from "./hardening.mjs"
-import { localFileTrustIssues, trustIssueRefuses, renameAtomic } from "./local-text.mjs"
+import { localFileTrustIssues, trustIssueRefuses, renameAtomic, isHardlinked } from "./local-text.mjs"
 import { NETWORK_FAILURE_CODES } from "./network-errors.mjs"
 
 const NETWORK_CODES = new Set(NETWORK_FAILURE_CODES)
@@ -378,7 +378,7 @@ async function appendJsonlLogNow(path, siteId, entry, limit, retainLine) {
   catch (error) { if (error?.code !== "ENOENT") throw unsafe() }
   if (existing) {
     if (!existing.isFile() || existing.isSymbolicLink()
-      || (process.platform !== "win32" && existing.nlink > 1)
+      || isHardlinked(existing)
       || localFileTrustIssues({ file: existing }).some(trustIssueRefuses)) throw unsafe()
     // An oversized log is not read into memory and none of it is
     // retained; rotation restarts from this entry.

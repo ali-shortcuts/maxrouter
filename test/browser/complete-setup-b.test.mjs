@@ -641,6 +641,24 @@ describe("popup skew and invented defaults", () => {
 })
 
 describe("native-host pending/slow-loris bounds", () => {
+  test("windows pipe path is the token-bound name the host claims",
+    async () => {
+      const { existingBrowserIpcPath, existingBrowserPaths } =
+        await import("../../src/browser/existing-browser.mjs")
+      const env = { MAXROUTER_CONFIG_DIR: "/cfg",
+        MAXROUTER_BROWSER_DIR: "/data" }
+      const token = "b".repeat(64)
+      const base = existingBrowserPaths({ platform: "win32", env })
+      // The host listens on the token-hash-suffixed pipe name,
+      // never the bare base name: a client (or test) resolving
+      // paths without the token connects to a pipe nobody owns.
+      expect(base.ipcPath)
+        .toBe("\\\\.\\pipe\\maxrouter-existing-browser")
+      expect(existingBrowserPaths({ platform: "win32", env, token })
+        .ipcPath).toBe(existingBrowserIpcPath(base, token))
+      expect(existingBrowserIpcPath(base, token))
+        .not.toBe(base.ipcPath)
+    })
   test("client disconnect drops its pending waiter promptly",
     async () => {
       const { spawn } = await import("node:child_process")
@@ -662,24 +680,45 @@ describe("native-host pending/slow-loris bounds", () => {
         { env: { ...process.env, MAXROUTER_CONFIG_DIR: configDir,
             MAXROUTER_BROWSER_DIR: dataDir },
           stdio: ["pipe", "pipe", "pipe"] })
+      host.stdin.on("error", () => {})
+      let hostStderr = ""
+      host.stderr.on("data", (chunk) => { hostStderr += chunk })
+      let hostExit = null
+      const hostExited = new Promise((resolve) => {
+        host.once("exit", (code, signal) => {
+          hostExit = { code, signal }
+          resolve(hostExit)
+        })
+      })
       const forwarded = []
       const decoder = new NativeMessageDecoder()
       host.stdout.on("data", (chunk) => {
         forwarded.push(...decoder.push(chunk))
       })
+      // Token-bound endpoint: on Windows this is the hashed pipe
+      // name the host actually claims; resolving without the
+      // token yields the bare pipe name nobody listens on.
       const ipcPath = existingBrowserPaths({
         env: { MAXROUTER_CONFIG_DIR: configDir,
-          MAXROUTER_BROWSER_DIR: dataDir } }).ipcPath
+          MAXROUTER_BROWSER_DIR: dataDir }, token }).ipcPath
+      const hostGone = () => new Error(
+        `native host exited ${JSON.stringify(hostExit)} `
+        + `before the disconnect scenario completed: ${hostStderr}`)
       const sendPing = async () => {
         const nonce = "c".repeat(64)
         const socket = createConnection(ipcPath)
         socket.setEncoding("utf8")
         let text = ""
         await new Promise((resolve, reject) => {
+          let settled = false
+          const fail = (error) => {
+            if (!settled) { settled = true; reject(error) }
+          }
           socket.on("connect", () => socket.write(
             `${JSON.stringify({
               hello: "maxrouter-existing-browser", nonce })}\n`))
           socket.on("data", (chunk) => {
+            if (settled) return
             text += chunk
             if (!text.includes("\n")) return
             const command = { type: "ping",
@@ -689,31 +728,68 @@ describe("native-host pending/slow-loris bounds", () => {
               mac: createHmac("sha256", token)
                 .update(`client:${nonce}:`
                   + JSON.stringify(command)).digest("hex") })}\n`)
+            settled = true
             resolve()
           })
-          socket.on("error", reject)
+          socket.on("error", fail)
+          // A socket that closes before the proof line must fail
+          // this wait at once, not hang to the test timeout.
+          socket.on("close", () => fail(new Error(
+            "IPC socket closed before the host proof line")))
         })
         return socket
       }
+      // Real-signal wait: the forwarded native message itself,
+      // with a bounded deadline that fails precisely instead of
+      // a fixed sleep that is too short on a slow Windows runner
+      // and pure delay everywhere else.
+      const waitForwarded = async (count) => {
+        const deadline = Date.now() + 3_000
+        while (forwarded.filter(
+          (m) => m.requestId === "request-pending-1").length < count) {
+          if (hostExit) throw hostGone()
+          if (Date.now() > deadline)
+            throw new Error(
+              `only ${forwarded.length} command(s) forwarded, `
+              + `wanted ${count}; host stderr: ${hostStderr}`)
+          await sleep(10)
+        }
+      }
       try {
-        // Wait for the host to claim the IPC endpoint.
-        for (let i = 0; i < 100; i++) {
-          try { await lstat(ipcPath); break }
-          catch { await sleep(50) }
+        // Wait for the host to claim the IPC endpoint by probing
+        // a real connection. A named pipe has no filesystem path
+        // to lstat: the old lstat loop never succeeded on
+        // Windows and burned its full 100 x 50ms = the 5000ms
+        // test timeout before the first client even connected.
+        const probeDeadline = Date.now() + 3_000
+        for (;;) {
+          if (hostExit) throw hostGone()
+          const ready = await new Promise((resolve) => {
+            const probe = createConnection(ipcPath)
+            probe.once("connect", () => {
+              probe.destroy(); resolve(true)
+            })
+            probe.once("error", () => {
+              probe.destroy(); resolve(false)
+            })
+          })
+          if (ready) break
+          if (Date.now() > probeDeadline)
+            throw new Error(
+              "native host IPC endpoint never became ready; "
+              + `host stderr: ${hostStderr}`)
+          await sleep(25)
         }
         const first = await sendPing()
-        await sleep(200)
-        expect(forwarded.filter(
-          (m) => m.requestId === "request-pending-1")).toHaveLength(1)
+        await waitForwarded(1)
         // Client vanishes before the extension replies: the
         // pending waiter (and its requestId) must be released
-        // now, not at the command timeout minutes later.
+        // now, not at the command timeout minutes later, and
+        // the disconnect must not kill the host.
         first.destroy()
-        await sleep(200)
         const second = await sendPing()
-        await sleep(200)
-        expect(forwarded.filter(
-          (m) => m.requestId === "request-pending-1")).toHaveLength(2)
+        await waitForwarded(2)
+        expect(hostExit).toBeNull()
         second.destroy()
         // Slow-loris bound is an absolute deadline, not idle time.
         const source = await readFile(new URL(
@@ -723,7 +799,13 @@ describe("native-host pending/slow-loris bounds", () => {
         expect(source).not.toContain("socket.setTimeout(15_000")
       } finally {
         host.stdin.end()
-        host.kill()
+        const graceful = await Promise.race([
+          hostExited.then(() => true),
+          sleep(2_000).then(() => false)])
+        if (!graceful) {
+          host.kill()
+          await Promise.race([hostExited, sleep(2_000)])
+        }
         await rm(root, { recursive: true, force: true })
       }
     })

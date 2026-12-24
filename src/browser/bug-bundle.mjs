@@ -15,7 +15,7 @@ import {
 } from "./diagnostics.mjs"
 import { validFingerprint } from "./hardening.mjs"
 import { ensureProfileRootMigrated } from "./profiles.mjs"
-import { localFileTrustIssues, trustIssueRefuses, renameAtomic } from "./local-text.mjs"
+import { localFileTrustIssues, trustIssueRefuses, renameAtomic, isHardlinked } from "./local-text.mjs"
 import { formatBugReport } from "./bug-report.mjs"
 import { access } from "node:fs/promises"
 import { constants as fsAccessConstants } from "node:fs"
@@ -444,7 +444,7 @@ async function diagnosticsOf(root) {
     }
     view.present = true
     if (!stat.isFile() || stat.isSymbolicLink()
-      || (process.platform !== "win32" && stat.nlink > 1)
+      || isHardlinked(stat)
       || localFileTrustIssues({ file: stat }).some(trustIssueRefuses)) {
       view.status = "unsafe"
       continue
@@ -460,7 +460,7 @@ async function diagnosticsOf(root) {
       try {
         const opened = await handle.stat()
         if (!opened.isFile()
-          || (process.platform !== "win32" && opened.nlink > 1)
+          || isHardlinked(opened)
           || opened.dev !== stat.dev || opened.ino !== stat.ino
           || opened.size > MAX_DIAGNOSTICS_BYTES) {
           view.status = "unsafe"
@@ -644,7 +644,7 @@ export async function writeBugBundle({ root, out = null, doctor } = {}) {
   try { existing = await lstat(path) }
   catch (error) { if (error?.code !== "ENOENT") throw unsafe() }
   if (existing && (!existing.isFile() || existing.isSymbolicLink()
-    || (process.platform !== "win32" && existing.nlink > 1)
+    || isHardlinked(existing)
     || localFileTrustIssues({ file: existing }).some(trustIssueRefuses)))
     throw unsafe()
   // Target validated first: a refused target must not trigger the

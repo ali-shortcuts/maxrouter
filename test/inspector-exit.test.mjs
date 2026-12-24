@@ -1,6 +1,7 @@
 import { test, expect } from "bun:test"
 import { readFileSync } from "node:fs"
 import { spawnSync } from "node:child_process"
+import { fileURLToPath } from "node:url"
 
 // Regression (hunter lane, CI truth): inspector cleanup failure exited
 // 0 and extra CLI args were silently ignored.
@@ -23,7 +24,7 @@ test("inspector cleanup failure sets a non-zero exit code", () => {
 test("inspector extra args are refused with non-zero exit", () => {
   for (const [name, args] of INSPECTORS) {
     const run = spawnSync(process.execPath,
-      [new URL(`../bin/${name}`, import.meta.url).pathname, ...args],
+      [fileURLToPath(new URL(`../bin/${name}`, import.meta.url)), ...args],
       { encoding: "utf8", timeout: 30_000, input: "" })
     expect(run.status).not.toBe(0)
   }
