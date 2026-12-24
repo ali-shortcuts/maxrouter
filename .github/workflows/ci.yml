@@ -64,7 +64,10 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: ./node_modules/.bin/bun test test/version.test.mjs test/ci-security.test.mjs test/package.test.mjs test/release-ci-gate.test.mjs
+# Docs-truth tests run here too: a docs-only PR must not skip
+      # the examples/language/rename/version-consistency checks that
+      # exist precisely to catch documentation drift.
+      - run: ./node_modules/.bin/bun test test/version.test.mjs test/ci-security.test.mjs test/package.test.mjs test/release-ci-gate.test.mjs test/examples.test.mjs test/project-language.test.mjs test/legacy-purge.test.mjs test/rename-maxrouter.test.mjs test/version-consistency.test.mjs
 
   test:
     needs: changes
@@ -189,7 +192,10 @@ jobs:
     # 7-9.5m long pole (8 machines) while files shards finished in
     # 0.7-2.5m (8 machines), and 24 heavy jobs exceeded the 20-job
     # free-plan ceiling so long shards queued minutes before starting.
-    # Now ui gets 9 machines, files 3, total heavy jobs = 20.
+    # Now ui gets 9 machines, files 3. With the Windows package and
+    # Windows browser legs the total is 22 heavy jobs, two over the
+    # free-plan ceiling: the short Windows legs may queue briefly,
+    # which is accepted for owner-platform proof.
     # 30 keeps >3x headroom for slow runners/install retries.
     # names itself in half the previous 60-minute budget.
     timeout-minutes: 30
@@ -224,9 +230,8 @@ jobs:
             [ "$attempt" = 3 ] && exit 1
             sleep $((attempt * 15))
           done
-      # 12 browser runners + 8 unit/audit/types/package jobs = 20,
-      # exactly the free-plan concurrent ceiling, so no long shard
-      # queues behind short ones. One file at
+      # 12 browser runners + 10 unit/audit/types/package/windows
+      # jobs = 22. One file at
       # a time per runner. ui.node.mjs is the long pole, so it is
       # sharded by test registration; other files shard by file.
       - if: matrix.ui_shard
@@ -258,6 +263,7 @@ jobs:
             test/browser/agent-proof-arena-deepseek.node.mjs \
             test/browser/arena-driver.node.mjs \
             test/browser/cdp-launch.node.mjs \
+            test/browser/content-driver-a4.node.mjs \
             test/browser/cookie-synthetic-chrome.node.mjs \
             test/browser/deepseek-driver.node.mjs \
             test/browser/deepseek-extension-audit.node.mjs \
@@ -283,9 +289,13 @@ jobs:
   package:
     needs: changes
     if: needs.changes.outputs.docs_only != 'true' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
-    name: installed tarball smoke
-    runs-on: ubuntu-latest
+    name: installed tarball smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -296,6 +306,7 @@ jobs:
       - name: declared files exist
         run: node -e "const fs=require('node:fs'); for (const f of require('./package.json').files) if (!f.startsWith('!') && !fs.existsSync(f)) throw Error('Missing '+f)"
       - name: pack, install and load all public entry points
+        shell: bash
         run: |
           set -euo pipefail
           TARBALL=$(npm pack --silent)
@@ -303,7 +314,30 @@ jobs:
           cd "$CONSUMER"
           npm init -y > /dev/null
           npm install "$GITHUB_WORKSPACE/$TARBALL" --silent
+          # Windows node needs a native path for the consumer dir.
+          if [ "$RUNNER_OS" = "Windows" ]; then CONSUMER=$(cygpath -w "$CONSUMER"); fi
           node "$GITHUB_WORKSPACE/scripts/package-smoke.mjs" "$CONSUMER"
+
+  # Windows Chromium leg: the owner's platform previously had unit
+  # coverage only; browser fixtures and the tarball ran Ubuntu-only.
+  # A bounded synthetic subset (simulator + extension content) proves
+  # Chromium launch and the content-script surface on Windows; the
+  # full sharded suite stays on Ubuntu.
+  windows-browser:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
+    name: real Chromium windows smoke, synthetic UI only
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npx playwright-core install chromium
+      - run: node --test --test-concurrency=1 --test-reporter=spec test/browser/simulator.node.mjs test/browser/existing-browser-content.node.mjs
 
   # Opt-in live-review jobs below are guarded to ali-shortcuts/maxrouter.
   # Their MAXROUTER_*_REVIEW opt-in env names are read by the
