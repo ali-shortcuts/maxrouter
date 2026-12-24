@@ -67,7 +67,7 @@ jobs:
 # Docs-truth tests run here too: a docs-only PR must not skip
       # the examples/language/rename/version-consistency checks that
       # exist precisely to catch documentation drift.
-      - run: ./node_modules/.bin/bun test test/version.test.mjs test/ci-security.test.mjs test/package.test.mjs test/release-ci-gate.test.mjs test/examples.test.mjs test/project-language.test.mjs test/legacy-purge.test.mjs test/rename-maxrouter.test.mjs test/version-consistency.test.mjs
+      - run: ./node_modules/.bin/bun test test/version.test.mjs test/ci-security.test.mjs test/package.test.mjs test/release-ci-gate.test.mjs test/examples.test.mjs test/project-language.test.mjs test/legacy-purge.test.mjs test/rename-maxrouter.test.mjs test/version-consistency.test.mjs test/skip-budget.test.mjs
 
   test:
     needs: changes
@@ -182,6 +182,14 @@ jobs:
           @deepseek-ai/cordis@4.2.1
           @deepseek-ai/schemastery@3.20.1
       - run: npm run typecheck:dsh
+      # The adapter contract tests skip in the unit matrix only for
+      # the exact absence of these pinned packages; here they are
+      # installed, so require them and run the tests for real. Any
+      # import failure is red, never a silent skip.
+      - name: DSH adapter contract tests (packages required)
+        env:
+          MAXROUTER_REQUIRE_DSH_ADAPTER: '1'
+        run: ./node_modules/.bin/bun test test/hosts2-agent-loop.test.mjs test/integrations/deepseek-harness.test.mjs
 
   browser:
     needs: changes
@@ -192,8 +200,9 @@ jobs:
     # 7-9.5m long pole (8 machines) while files shards finished in
     # 0.7-2.5m (8 machines), and 24 heavy jobs exceeded the 20-job
     # free-plan ceiling so long shards queued minutes before starting.
-    # Now ui gets 9 machines, files 3. With the Windows package and
-    # Windows browser legs the total is 22 heavy jobs, two over the
+    # Now ui gets 9 machines, files 3. With the Windows package,
+    # Windows browser and Windows scripts legs the total is 23 heavy
+    # jobs, three over the
     # free-plan ceiling: the short Windows legs may queue briefly,
     # which is accepted for owner-platform proof.
     # 30 keeps >3x headroom for slow runners/install retries.
@@ -230,8 +239,8 @@ jobs:
             [ "$attempt" = 3 ] && exit 1
             sleep $((attempt * 15))
           done
-      # 12 browser runners + 10 unit/audit/types/package/windows
-      # jobs = 22. One file at
+      # 12 browser runners + 11 unit/audit/types/package/windows
+      # jobs = 23. One file at
       # a time per runner. ui.node.mjs is the long pole, so it is
       # sharded by test registration; other files shard by file.
       - if: matrix.ui_shard
@@ -261,6 +270,7 @@ jobs:
             --test-shard=${{ matrix.file_shard }} \
             test/browser/adv-drivers-content.node.mjs \
             test/browser/agent-proof-arena-deepseek.node.mjs \
+            test/browser/arena-auditfix-a.node.mjs \
             test/browser/arena-driver.node.mjs \
             test/browser/cdp-launch.node.mjs \
             test/browser/content-driver-a4.node.mjs \
@@ -338,6 +348,65 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npx playwright-core install chromium
       - run: node --test --test-concurrency=1 --test-reporter=spec test/browser/simulator.node.mjs test/browser/existing-browser-content.node.mjs
+
+  # Windows PowerShell scripts leg: setup-windows.ps1 and
+  # uninstall-windows.ps1 are the owner's actual install/uninstall
+  # path and were previously only string-matched, never executed
+  # (audit 2026-12-24). Both run here in a sandbox USERPROFILE:
+  # setup in -NonInteractive mode (manual Load unpacked / registry
+  # Yes / restart / ping printed as still-owed, never faked), then
+  # uninstall dry-run and -Confirm against planted folders. This
+  # job is not in the release gate's required set yet; see the
+  # release-gate decision in README Testing.
+  windows-scripts:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
+    name: windows PowerShell scripts (sandbox home)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: setup-windows.ps1 -NonInteractive in a sandbox home
+        shell: pwsh
+        run: |
+          $sandbox = Join-Path $env:RUNNER_TEMP "maxrouter-sandbox-home"
+          New-Item -ItemType Directory -Force $sandbox | Out-Null
+          $env:USERPROFILE = $sandbox
+          $env:HOME = $sandbox
+          Remove-Item Env:MAXROUTER_CONFIG_DIR -ErrorAction SilentlyContinue
+          Remove-Item Env:MAXROUTER_BROWSER_DIR -ErrorAction SilentlyContinue
+          & ./scripts/setup-windows.ps1 -Browser chrome -NonInteractive
+          if ($LASTEXITCODE -ne 0) { throw "setup-windows.ps1 exited $LASTEXITCODE" }
+          $config = Join-Path $sandbox ".local\share\maxrouter\config"
+          foreach ($name in @("maxrouter-existing-browser.reg")) {
+            if (-not (Test-Path (Join-Path $config $name))) {
+              throw "setup did not write $name under the sandbox config dir"
+            }
+          }
+          Write-Host "setup sandbox config: $config"
+          Get-ChildItem $config | ForEach-Object { Write-Host "  $($_.Name)" }
+      - name: uninstall-windows.ps1 dry-run deletes nothing, -Confirm removes planted folders
+        shell: pwsh
+        run: |
+          $sandbox = Join-Path $env:RUNNER_TEMP "maxrouter-sandbox-home"
+          $env:USERPROFILE = $sandbox
+          $env:HOME = $sandbox
+          $root = Join-Path $sandbox ".local\share\maxrouter"
+          $legacy = Join-Path $sandbox ".local\share\opencode-multiverse-auth"
+          New-Item -ItemType Directory -Force $legacy | Out-Null
+          Set-Content (Join-Path $legacy "planted.txt") "planted"
+          & ./scripts/uninstall-windows.ps1
+          if (-not (Test-Path $root)) { throw "dry run deleted the root" }
+          if (-not (Test-Path $legacy)) { throw "dry run deleted the legacy folder" }
+          & ./scripts/uninstall-windows.ps1 -Confirm
+          if (Test-Path $root) { throw "-Confirm left the root behind" }
+          if (Test-Path $legacy) { throw "-Confirm left the legacy folder behind" }
+          Write-Host "uninstall sandbox proof complete"
 
   # Opt-in live-review jobs below are guarded to ali-shortcuts/maxrouter.
   # Their MAXROUTER_*_REVIEW opt-in env names are read by the
