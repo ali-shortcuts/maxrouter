@@ -925,6 +925,16 @@ export async function runDoctor({
         : "BROWSER_CATALOGUE_UNAVAILABLE: model picker is not ready (pickerReady is false); configure a reviewed model picker (modelSelect or the complete modelTrigger/modelOptions/modelIdAttribute triple).")
     if (executableIssues.some((issue) => issue === "owner" || issue === "writable"))
       failures.push("INVALID_BROWSER_EXECUTABLE: executablePath target or its parent directory is owned by another user, world-writable, or writable by other users under its Windows ACL; it will be refused instead of run. The path is not shown.")
+    // Warning-level trust issues (group-writable, acl-unverified)
+    // still run, but the site check must carry warning:true with
+    // them named -- an ok site check beside a permissions warning
+    // reads as verified-clean, which acl-unverified explicitly is
+    // not. State and warning never disagree.
+    else if (executableIssues.some((issue) =>
+      issue === "group-writable" || issue === "acl-unverified"))
+      warnings.push(`executablePath trust warning (${executableIssues
+        .filter((issue) => issue === "group-writable"
+          || issue === "acl-unverified").join(", ")}): the target still runs, but its trust is not verified clean; see the ${site.id}-executable-permissions warning. The path is not shown.`)
     if (executableFound === false && !executableIssues.includes("relative"))
       failures.push('INVALID_BROWSER_EXECUTABLE: the configured executablePath was not found or is not an executable file, and no browser was substituted. Fix the absolute path locally (the value is not shown), or remove executablePath and set "channel": "msedge" for Microsoft Edge ("chrome" for Google Chrome) so the standard install is used; executablePath overrides channel when both are set.')
     checks.push({ id: site.id, ok: failures.length === 0,

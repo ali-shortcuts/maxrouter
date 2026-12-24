@@ -1,7 +1,7 @@
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
 import { lstatSync, realpathSync, statSync } from "node:fs"
-import { readBoundedLocalText, inspectLocalFileTrust, localFileTrustIssues, absoluteEnvPath, windowsAclIssues } from "./local-text.mjs"
+import { readBoundedLocalText, inspectLocalFileTrust, localFileTrustIssues, absoluteEnvPath, windowsAclIssues, normalizeWindowsAclPath } from "./local-text.mjs"
 import { validateOptions } from "./options.mjs"
 import { SITES, siteById, mergeSelectorMaps } from "./sites.mjs"
 
@@ -214,7 +214,11 @@ export function executablePathIssues(value, {
   if (platform === "win32") {
     let resolved = value
     try { resolved = realpathSync(value) } catch { /* raced removal */ }
-    const aclPaths = [...new Set([resolved, ...parents])]
+    // realpathSync returns \\?\ extended-length paths on Windows;
+    // Get-Acl/icacls reject that prefix, so probe the plain form
+    // or a clean ACL classifies acl-unverified (PR #108).
+    const aclPaths = [...new Set([resolved, ...parents]
+      .map(normalizeWindowsAclPath))]
     let acl = null
     try {
       acl = aclProbe ? aclProbe(aclPaths)

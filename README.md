@@ -581,7 +581,12 @@ the absolute SystemRoot `powershell.exe`, and falls back to
 `icacls` grant parsing when PowerShell cannot run — the fallback
 can prove a broad writable-by-others grant but never claims a
 clean ACL, so it stays `acl-unverified` alongside any proven
-grant. Config/profile/checkpoint ACLs are
+grant. Extended-length `\\?\` paths from realpath resolution are
+probed in plain form, since `Get-Acl`/`icacls` reject that prefix
+and would otherwise report a clean ACL as unverified; doctor's
+per-site check also carries the warning whenever trust is
+warning-level (`group-writable`/`acl-unverified`), never a silent
+ok beside the permissions warning. Config/profile/checkpoint ACLs are
 still not set or verified on Windows (symlinked config files and
 directories still are refused), so keep the config owner-only
 yourself. Hardlinked bug-monitor/diagnostics files are likewise

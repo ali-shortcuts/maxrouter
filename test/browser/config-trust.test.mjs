@@ -1,9 +1,10 @@
 import { test, expect } from "bun:test"
 import { mkdtemp, mkdir, writeFile, chmod, symlink, rm } from "node:fs/promises"
+import { spawnSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { runDoctor, securityWarnings } from "../../src/doctor.mjs"
-import { readBrowserConfig, optionsForSite } from "../../src/browser/config.mjs"
+import { readBrowserConfig, optionsForSite, executablePathIssues } from "../../src/browser/config.mjs"
 import { readBoundedLocalText, localFileTrustIssues } from "../../src/browser/local-text.mjs"
 
 // WAVE5-13 (reaudit H1): executablePath/selectors in the legacy config
@@ -45,6 +46,29 @@ async function writeConfig(dir, sites, { dirMode = 0o700, fileMode = 0o600 } = {
 }
 const checkOf = (report, id) => report.checks.find((check) => check.id === id)
 
+// A "trusted" fixture on Windows must be genuinely verified-clean:
+// a runner temp directory can inherit Authenticated Users/Users
+// write from its ancestors, which is real writable-by-others and
+// must warn/refuse, not be whitewashed. Remove inheritance and
+// grant only the current user, SYSTEM and Administrators (the
+// trusted SIDs), so trusted means the ACL probe verifies clean.
+// Fails loudly if icacls/whoami cannot do it.
+function tightenWindowsAcl(path, isDir) {
+  const who = spawnSync("whoami", ["/user", "/fo", "csv", "/nh"],
+    { encoding: "utf8" })
+  const sid = who.stdout?.match(/S-\d+(?:-\d+)+/)?.[0]
+  if (who.status !== 0 || !sid)
+    throw new Error(`whoami /user failed: ${who.stderr || who.stdout}`)
+  const suffix = isDir ? ":(OI)(CI)F" : ":F"
+  const grants = [sid, "S-1-5-18", "S-1-5-32-544"]
+    .map((grantSid) => `*${grantSid}${suffix}`)
+  const result = spawnSync("icacls",
+    [path, "/inheritance:r", "/grant:r", ...grants],
+    { encoding: "utf8" })
+  if (result.status !== 0)
+    throw new Error(`icacls tighten failed: ${result.stderr || result.stdout}`)
+}
+
 test.skipIf(!posix)("world-writable legacy config carrying executablePath+selectors is refused and doctor warns for legacy", async () => {
   await withHome(async (home) => {
     await writeConfig(legacyDir(home), {
@@ -78,6 +102,13 @@ test("trusted legacy executablePath/selectors warn in doctor even when shadowed 
     const exe = join(home, "private-browser-binary")
     await writeFile(exe, "#!/bin/sh\nexit 0\n")
     if (posix) await chmod(exe, 0o700)
+    else { tightenWindowsAcl(home, true); tightenWindowsAcl(exe, false) }
+    // Trusted means verified-clean on every platform; name the
+    // exact issue codes if not (writable vs acl-unverified vs
+    // owner), so a Windows failure is diagnosable from the log.
+    expect(executablePathIssues(exe),
+      `trusted fixture issues: ${executablePathIssues(exe).join(",")}`)
+      .toEqual([])
     await writeConfig(legacyDir(home), {
       gemma: { executablePath: exe, selectors: { composer: "#private-selector-value" } },
       duckai: { executablePath: exe }
@@ -472,4 +503,44 @@ test("windows ACL probe shapes: Get-Acl serialization variants classify identica
     windowsAclEncodedCommand("Get-Acl $env:X | ConvertTo-Json"),
     "base64").toString("utf16le")
   expect(decoded).toBe("Get-Acl $env:X | ConvertTo-Json")
+
+  // Extended-length paths from realpathSync (\\?\C:\...) are
+  // rejected by Get-Acl/icacls, so they are probed in plain form;
+  // otherwise a clean resolved target/parent classifies
+  // acl-unverified while the plain link parent verifies fine.
+  const { normalizeWindowsAclPath } =
+    await import("../../src/browser/local-text.mjs")
+  expect(normalizeWindowsAclPath("\\\\?\\C:\\Users\\Ali\\browser.exe"))
+    .toBe("C:\\Users\\Ali\\browser.exe")
+  expect(normalizeWindowsAclPath("\\\\?\\UNC\\server\\share\\browser.exe"))
+    .toBe("\\\\server\\share\\browser.exe")
+  expect(normalizeWindowsAclPath("C:\\Users\\Ali\\browser.exe"))
+    .toBe("C:\\Users\\Ali\\browser.exe")
+  expect(normalizeWindowsAclPath("\\\\server\\share\\browser.exe"))
+    .toBe("\\\\server\\share\\browser.exe")
+  const extended = windowsAclIssues(["\\\\?\\C:\\trusted\\browser.exe"], {
+    platform: "win32",
+    runImpl: (paths) => {
+      expect(paths).toEqual(["C:\\trusted\\browser.exe"])
+      return paths.map((path) => ({ path, me, owner: me, rules: [] }))
+    }
+  })
+  expect(extended.get("C:\\trusted\\browser.exe")).toEqual([])
+})
+
+test.skipIf(!posix)("doctor site check warns with warning-level executable trust issues, never silent ok", async () => {
+  await withHome(async (home) => {
+    const exe = join(home, "private-browser-binary")
+    await writeFile(exe, "#!/bin/sh\nexit 0\n")
+    // Group-writable: still runs, but trust is not verified clean.
+    await chmod(exe, 0o770)
+    await writeConfig(currentDir(home), { gemma: { executablePath: exe } })
+    const report = await runDoctor()
+    expect(checkOf(report, "gemma-executable-permissions")?.warning)
+      .toBe(true)
+    const site = checkOf(report, "gemma")
+    expect(site.warning).toBe(true)
+    expect(site.detail).toContain("group-writable")
+    expect(site.detail).toContain("not verified clean")
+  })
 })

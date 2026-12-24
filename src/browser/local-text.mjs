@@ -149,6 +149,21 @@ const WINDOWS_WRITE_RIGHTS = new Set([
   "DeleteSubdirectoriesAndFiles", "ChangePermissions", "TakeOwnership"
 ])
 const SID_SHAPE = /^S-\d+(-\d+)+$/
+// Node's realpathSync on Windows returns extended-length paths
+// (\\?\C:\... or \\?\UNC\server\share\...). Get-Acl -LiteralPath
+// and icacls reject that prefix, so every resolved target/parent
+// probed with it came back as a per-path error and classified
+// acl-unverified even on a clean ACL (PR #108 windows unit: a
+// trusted temp executable warned, while the un-prefixed link
+// parent in the same probe proved writable-by-others fine).
+// Strip the prefix before probing; the plain form names the same
+// object for ACL purposes.
+export function normalizeWindowsAclPath(path) {
+  if (typeof path !== "string") return path
+  if (/^\\\\\?\\UNC\\/i.test(path)) return `\\\\${path.slice(8)}`
+  if (/^\\\\\?\\[A-Za-z]:[\\/]/.test(path)) return path.slice(4)
+  return path
+}
 // Get-Acl JSON shapes vary by PowerShell version and by how the
 // entry was produced (the probe below, a fixture, an icacls
 // fallback): Access may be a single object instead of an array,
@@ -223,7 +238,9 @@ export function classifyWindowsAcl({ ownerSid = null, currentUserSid = null,
 // arrive via the environment, never interpolated. Output encoding
 // is pinned to UTF-8 and the JSON is single-line (-Compress).
 const WINDOWS_ACL_SCRIPT = [
-  "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+  // Setting OutputEncoding can throw when stdout is redirected
+  // with no console handle; that must never kill the probe.
+  "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}",
   "$ErrorActionPreference = 'Stop'",
   "$paths = @($env:MAXROUTER_ACL_PATHS | ConvertFrom-Json)",
   "$sidType = [System.Security.Principal.SecurityIdentifier]",
@@ -404,7 +421,7 @@ export function windowsAclIssues(paths, {
   platform = process.platform, runImpl = null, now = Date.now()
 } = {}) {
   const wanted = [...new Set(paths.filter((path) =>
-    typeof path === "string" && path))]
+    typeof path === "string" && path).map(normalizeWindowsAclPath))]
   const issues = new Map(wanted.map((path) => [path, ["acl-unverified"]]))
   if (platform !== "win32")
     return new Map(wanted.map((path) => [path, []]))
