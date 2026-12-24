@@ -305,16 +305,12 @@ jobs:
           npm install "$GITHUB_WORKSPACE/$TARBALL" --silent
           node "$GITHUB_WORKSPACE/scripts/package-smoke.mjs" "$CONSUMER"
 
-  # Opt-in live-review jobs below are guarded to this repository under BOTH
-  # its pre-rename name (ali-shortcuts/opencode-multiverse-auth) and its
-  # MaxRouter name (ali-shortcuts/maxrouter), so they keep working before and
-  # after the GitHub repository rename. The MULTIVERSE_*_REVIEW opt-in env
-  # names (and MULTIVERSE_NEW_LIVE_FLOW / MULTIVERSE_DUCK_DIAGNOSTIC) are kept
-  # deliberately for compatibility: the scripts/review-*.mjs gates read those
-  # exact names; do not rename them for branding without updating every gate.
+  # Opt-in live-review jobs below are guarded to ali-shortcuts/maxrouter.
+  # Their MAXROUTER_*_REVIEW opt-in env names are read by the
+  # scripts/review-*.mjs gates; keep both sides in sync.
   public-review:
     name: public browser review (NOT chat acceptance)
-    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && (contains(github.event.head_commit.message, '[public-ui-review]') || contains(github.event.head_commit.message, '[guest-chat-review]'))
+    if: github.repository == 'ali-shortcuts/maxrouter' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[public-ui-review]') || contains(github.event.head_commit.message, '[guest-chat-review]'))
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -327,8 +323,8 @@ jobs:
       - name: Review public pages (one G4F guest message only on separate opt-in)
         env:
           CI: 'true'
-          MULTIVERSE_PUBLIC_UI_REVIEW: 'yes'
-          MULTIVERSE_GUEST_CHAT_REVIEW: ${{ contains(github.event.head_commit.message, '[guest-chat-review]') && 'yes' || 'no' }}
+          MAXROUTER_PUBLIC_UI_REVIEW: 'yes'
+          MAXROUTER_GUEST_CHAT_REVIEW: ${{ contains(github.event.head_commit.message, '[guest-chat-review]') && 'yes' || 'no' }}
         run: xvfb-run --auto-servernum node scripts/review-public-ui.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -340,7 +336,7 @@ jobs:
 
   arena-surface-review:
     name: Arena public modes and model pickers (read-only)
-    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && contains(github.event.head_commit.message, '[arena-surface-review]')
+    if: github.repository == 'ali-shortcuts/maxrouter' && github.event_name == 'push' && contains(github.event.head_commit.message, '[arena-surface-review]')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -353,8 +349,8 @@ jobs:
       - name: Inspect only the five Arena views previously returning HTTP 200
         env:
           CI: 'true'
-          MULTIVERSE_PUBLIC_UI_REVIEW: 'yes'
-          MULTIVERSE_ARENA_SURFACE_REVIEW: 'yes'
+          MAXROUTER_PUBLIC_UI_REVIEW: 'yes'
+          MAXROUTER_ARENA_SURFACE_REVIEW: 'yes'
         run: xvfb-run --auto-servernum node scripts/review-public-ui.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -366,7 +362,7 @@ jobs:
 
   guest-dom-review:
     name: opted-in guest DOM research (NOT full acceptance)
-    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && contains(github.event.head_commit.message, '[guest-dom-review]')
+    if: github.repository == 'ali-shortcuts/maxrouter' && github.event_name == 'push' && contains(github.event.head_commit.message, '[guest-dom-review]')
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
@@ -379,7 +375,7 @@ jobs:
       - name: One non-sensitive guest message per reviewed site, no retries
         env:
           CI: 'true'
-          MULTIVERSE_GUEST_DOM_REVIEW: 'yes'
+          MAXROUTER_GUEST_DOM_REVIEW: 'yes'
         run: xvfb-run --auto-servernum node scripts/review-guest-dom.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -391,7 +387,7 @@ jobs:
 
   gemma-bridge-review:
     name: opted-in Gemma two-turn runtime research
-    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && (contains(github.event.head_commit.message, '[gemma-bridge-review]') || contains(github.event.head_commit.message, '[gemma-prepare-review]'))
+    if: github.repository == 'ali-shortcuts/maxrouter' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[gemma-bridge-review]') || contains(github.event.head_commit.message, '[gemma-prepare-review]'))
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
@@ -404,7 +400,7 @@ jobs:
       - name: Two guest turns through BrowserRuntime, no replay on failure
         env:
           CI: 'true'
-          MULTIVERSE_GEMMA_BRIDGE_REVIEW: ${{ contains(github.event.head_commit.message, '[gemma-prepare-review]') && 'prepare' || 'yes' }}
+          MAXROUTER_GEMMA_BRIDGE_REVIEW: ${{ contains(github.event.head_commit.message, '[gemma-prepare-review]') && 'prepare' || 'yes' }}
         run: xvfb-run --auto-servernum node scripts/review-gemma-bridge.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -416,7 +412,7 @@ jobs:
 
   gemma-second-model-review:
     name: opted-in independent Gemma second-model guest acceptance
-    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && contains(github.event.head_commit.message, '[gemma-second-model-review]')
+    if: github.repository == 'ali-shortcuts/maxrouter' && github.event_name == 'push' && contains(github.event.head_commit.message, '[gemma-second-model-review]')
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
@@ -429,7 +425,7 @@ jobs:
       - name: Independent alternate enabled model, no fallback or rerun
         env:
           CI: 'true'
-          MULTIVERSE_GEMMA_SECOND_MODEL_REVIEW: 'yes'
+          MAXROUTER_GEMMA_SECOND_MODEL_REVIEW: 'yes'
         run: xvfb-run --auto-servernum node scripts/review-gemma-second-model.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -441,7 +437,7 @@ jobs:
 
   duckai-ui-review:
     name: opted-in Duck.ai catalogue and idle-new-chat research
-    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && contains(github.event.head_commit.message, '[duckai-ui-review]')
+    if: github.repository == 'ali-shortcuts/maxrouter' && github.event_name == 'push' && contains(github.event.head_commit.message, '[duckai-ui-review]')
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
@@ -454,7 +450,7 @@ jobs:
       - name: Observe Duck.ai models and checked choice, no message or switch
         env:
           CI: 'true'
-          MULTIVERSE_DUCKAI_UI_REVIEW: 'yes'
+          MAXROUTER_DUCKAI_UI_REVIEW: 'yes'
         run: xvfb-run --auto-servernum node scripts/review-duckai-ui.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -466,7 +462,7 @@ jobs:
 
   live-flow-review:
     name: opted-in new guest flow, no replay of uncertain turns
-    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && (contains(github.event.head_commit.message, '[new-live-flow]') || contains(github.event.head_commit.message, '[prepare-flow-review]') || contains(github.event.head_commit.message, '[gemma-runtime-flow]'))
+    if: github.repository == 'ali-shortcuts/maxrouter' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[new-live-flow]') || contains(github.event.head_commit.message, '[prepare-flow-review]') || contains(github.event.head_commit.message, '[gemma-runtime-flow]'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -479,7 +475,7 @@ jobs:
       - name: New READY scenario, no retries, current model only
         env:
           CI: 'true'
-          MULTIVERSE_NEW_LIVE_FLOW: ${{ contains(github.event.head_commit.message, '[prepare-flow-review]') && 'prepare' || contains(github.event.head_commit.message, '[gemma-runtime-flow]') && 'gemma' || 'yes' }}
+          MAXROUTER_NEW_LIVE_FLOW: ${{ contains(github.event.head_commit.message, '[prepare-flow-review]') && 'prepare' || contains(github.event.head_commit.message, '[gemma-runtime-flow]') && 'gemma' || 'yes' }}
         run: xvfb-run --auto-servernum node scripts/review-live-flow.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -491,7 +487,7 @@ jobs:
 
   access-gates-review:
     name: opted-in remaining public access gates
-    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && (contains(github.event.head_commit.message, '[access-gates-review]') || contains(github.event.head_commit.message, '[arena-send-review]'))
+    if: github.repository == 'ali-shortcuts/maxrouter' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[access-gates-review]') || contains(github.event.head_commit.message, '[arena-send-review]'))
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
@@ -504,7 +500,7 @@ jobs:
       - name: One AskAI form attempt, Arena compose-only, Infinall read-only
         env:
           CI: 'true'
-          MULTIVERSE_ACCESS_GATE_REVIEW: ${{ contains(github.event.head_commit.message, '[arena-send-review]') && 'arena' || 'yes' }}
+          MAXROUTER_ACCESS_GATE_REVIEW: ${{ contains(github.event.head_commit.message, '[arena-send-review]') && 'arena' || 'yes' }}
         run: xvfb-run --auto-servernum node scripts/review-access-gates.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -516,7 +512,7 @@ jobs:
 
   duckai-diagnostic:
     name: opted-in Duck.ai model choice and passive browser diagnosis
-    if: (github.repository == 'ali-shortcuts/opencode-multiverse-auth' || github.repository == 'ali-shortcuts/maxrouter') && github.event_name == 'push' && (contains(github.event.head_commit.message, '[duckai-diagnostic]') || contains(github.event.head_commit.message, '[duckai-diagnostic-prepare]'))
+    if: github.repository == 'ali-shortcuts/maxrouter' && github.event_name == 'push' && (contains(github.event.head_commit.message, '[duckai-diagnostic]') || contains(github.event.head_commit.message, '[duckai-diagnostic-prepare]'))
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
@@ -529,7 +525,7 @@ jobs:
       - name: One independent reviewed-model UI test, no retry or HTTP replay
         env:
           CI: 'true'
-          MULTIVERSE_DUCK_DIAGNOSTIC: ${{ contains(github.event.head_commit.message, '[duckai-diagnostic-prepare]') && 'prepare' || 'yes' }}
+          MAXROUTER_DUCK_DIAGNOSTIC: ${{ contains(github.event.head_commit.message, '[duckai-diagnostic-prepare]') && 'prepare' || 'yes' }}
         run: timeout --signal=TERM --kill-after=5s 240s xvfb-run --auto-servernum node scripts/review-duckai-diagnostic.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
