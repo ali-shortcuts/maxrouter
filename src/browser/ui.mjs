@@ -23,7 +23,7 @@ export async function withBoundedRead(operation, timeoutMs, fallback) {
   try {
     return await Promise.race([
       Promise.resolve().then(operation),
-      new Promise((resolve) => { timer = setTimeout(() => resolve(fallback), bound); timer.unref?.() })
+      new Promise((resolve) => { timer = setTimeout(() => resolve(fallback), bound) }) // awaited bound: ref'd, cleared in finally
     ])
   } catch { return fallback } finally { if (timer) clearTimeout(timer) }
 }
@@ -3606,7 +3606,18 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
       throw captchaError("pre-submit")
     prepSignal?.throwIfAborted()
   }
-  await assertReady(page, site, selectors, { signal: prepSignal })
+  // Deadline-aware prep bounds: the composer settle window (2s by
+  // default) plus challenge/quota/busy reads and the fill hold must
+  // land INSIDE the host budget, or a gate page on a slower host
+  // (Windows CI simulator smoke, 3s budget) expired as a generic
+  // BROWSER_HOST_TURN_TIMEOUT at composer-fill instead of the precise
+  // gate code. Cap the settle so the layout/login decision is made
+  // with reserve left for the fill and the gate recheck below; the
+  // normal 120s budget keeps the full 2s settle unchanged.
+  const prepSettleMs = () => Math.min(2000,
+    Math.max(250, turnDeadline.remainingMs() - 750))
+  await assertReady(page, site, selectors,
+    { signal: prepSignal, settleMs: prepSettleMs() })
   turnDeadline.assert("turn-prepare", { dispatched: false })
   // Quota gate already up (e.g. it appeared beside the previous
   // answer): refuse before fill/dispatch so an internal repair turn
@@ -3653,13 +3664,13 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     return (await trigger.innerText({ timeout: 2_000 }).catch(() => "")).replace(/\s+/g, " ").trim() || null
   }
   const labelBeforeFill = await triggerLabel()
-  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal: prepSignal, editable: true, nearSelector: selectors.send, requireNear: true })
+  const input = await usableVisible(page, selectors.composer, { stage: "composer", signal: prepSignal, editable: true, nearSelector: selectors.send, requireNear: true, settleMs: prepSettleMs() })
   // The trial click only probes actionability; it returns immediately as
   // soon as the bare textarea can be focused. It is not a hydration-settle
   // delay. Fresh Gemma probe tabs wait after navigation in BrowserRuntime;
   // this 10 s timeout remains only an actionability bound. A composer that
   // never becomes actionable still fails staged, with no submit.
-  await clickUIControl(input, { timeoutMs: 10_000, trial: true, stage: "composer-trial-click" })
+  await clickUIControl(input, { timeoutMs: Math.min(10_000, Math.max(250, turnDeadline.remainingMs())), trial: true, stage: "composer-trial-click" })
   // Foreign-draft guard, immediately before the fill that would
   // replace the composer contents. Preflight already proved the
   // composer empty-or-exactly-ours, but the user shares this tab:
@@ -3694,7 +3705,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
   // normalization) still fails closed at the read-back gate below.
   const normalizeFill = (text) => String(text ?? "").replace(/\r\n?/g, "\n").replace(/\s+$/, "")
   for (let attempt = 0; ; attempt++) {
-    await withUiTimeoutStage("composer-fill", () => input.fill(prompt, { timeout: 10_000 }))
+    await withUiTimeoutStage("composer-fill", () => input.fill(prompt, { timeout: Math.min(10_000, Math.max(250, turnDeadline.remainingMs())) }))
     await delay(300, undefined, { signal: prepSignal })
     const held = await withUiTimeoutStage("composer-readback", () =>
       input.evaluate((node) => node.isContentEditable ? node.innerText : node.value)).catch(() => null)
@@ -3707,7 +3718,22 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
   // one usable control. No Send even after fill fails precisely here,
   // pre-submit; the runtime clears our exact-match draft on failure.
   emit("composer-filled", { counts: { expected: expectedAnswers } })
-  turnDeadline.assert("composer-fill", { dispatched: false })
+  // Expired budget at this boundary must not mask a gate that is
+  // actually on the page: a challenge, login wall or duplicated /
+  // missing composer that slipped the first readiness read (or
+  // appeared during a slow fill) fails with its precise code and
+  // zero dispatch, never as a generic host timeout. Only a page
+  // that re-proves ready keeps the BROWSER_HOST_TURN_TIMEOUT.
+  if (turnDeadline.expired()) {
+    if (await hasVisibleChallenge(page, { timeoutMs: 1000 }))
+      throw captchaError("pre-submit")
+    const rechecked = await usableVisible(page, selectors.composer,
+      { stage: "composer", signal: prepSignal, editable: true,
+        nearSelector: selectors.send, requireNear: true, settleMs: 250 })
+    if (!await rechecked.isEditable())
+      throw loginRequiredError(null, "composer is not editable")
+    turnDeadline.assert("composer-fill", { dispatched: false })
+  }
   const send = await resolveSendControl(page, selectors, { settleMs: Math.min(5000, Math.max(250, turnDeadline.remainingMs())), signal: prepSignal })
   emit("send-resolved", { counts: { expected: expectedAnswers } })
   // React/debounced composers can enable Send after the input event returns.

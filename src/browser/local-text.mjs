@@ -18,6 +18,27 @@ import { spawnSync } from "node:child_process"
 // Windows must not be re-rooted with backslashes. Callers that touch
 // the real filesystem pass their platform through; the default is
 // the host platform, preserving existing host-only behaviour.
+// On Windows, isAbsolute() alone is not enough: a rooted but
+// driveless value ("\mr\browser", "/tmp", "/") and a drive-relative
+// value ("C:mr\browser") both resolve against the host process's
+// current drive/directory, so the same env value names different
+// folders depending on where the host was launched. Only a fully
+// qualified drive path (C:\... or C:/...) or a UNC path
+// (\\server\share\...) is cwd-independent. Extended-length forms
+// (\\?\C:\..., \\?\UNC\server\share\...) are fully qualified too.
+export function isFullyQualifiedWindowsPath(value) {
+  return typeof value === "string" && (
+    /^[A-Za-z]:[\\/]/.test(value)
+    || /^\\\\\?\\[A-Za-z]:[\\/]/.test(value)
+    || /^\\\\\?\\UNC\\[^\\/]+\\[^\\/]+/i.test(value)
+    || /^\\\\[^\\/]+\\[^\\/]+/.test(value)
+    || /^\/\/[^/]+\/[^/]+/.test(value))
+}
+// Note: absoluteEnvPath itself keeps the platform-parameter
+// simulation contract (a win32-simulated fixture home may be
+// POSIX-shaped on a POSIX host). Callers that delete recursively
+// (uninstall pins, and the uninstall home on a real Windows host)
+// additionally require isFullyQualifiedWindowsPath above.
 export function absoluteEnvPath(value, names, platform = process.platform) {
   const pathApi = platform === "win32" ? win32 : posix
   if (typeof value !== "string" || !value || !pathApi.isAbsolute(value)
@@ -141,8 +162,8 @@ export function isHardlinked(stat) {
 // that silence is not acceptable: the target and both parents (the
 // link's and the resolved target's) are inspected through their
 // real ACLs. Node exposes no ACL API, so one bounded PowerShell
-// Get-Acl probe (paths passed via the environment, never
-// interpolated into the script) returns owner + access rules as
+// probe using .NET GetAccessControl directly (paths via the
+// environment, never interpolated into the script) returns owner + access rules as
 // SIDs; classification below is pure and fixture-testable on POSIX.
 // Allow rules granting write-like rights to anyone other than the
 // current user, SYSTEM, Administrators or TrustedInstaller are
@@ -167,7 +188,7 @@ const WINDOWS_WRITE_RIGHTS = new Set([
 ])
 const SID_SHAPE = /^S-\d+(-\d+)+$/
 // Node's realpathSync on Windows returns extended-length paths
-// (\\?\C:\... or \\?\UNC\server\share\...). Get-Acl -LiteralPath
+// (\\?\C:\... or \\?\UNC\server\share\...). The ACL probe
 // and icacls reject that prefix, so every resolved target/parent
 // probed with it came back as a per-path error and classified
 // acl-unverified even on a clean ACL (PR #108 windows unit: a
@@ -181,7 +202,7 @@ export function normalizeWindowsAclPath(path) {
   if (/^\\\\\?\\[A-Za-z]:[\\/]/.test(path)) return path.slice(4)
   return path
 }
-// Get-Acl JSON shapes vary by PowerShell version and by how the
+// ACL-probe JSON shapes vary by PowerShell version and by how the
 // entry was produced (the probe below, a fixture, an icacls
 // fallback): Access may be a single object instead of an array,
 // AccessControlType may serialize as 0/1 instead of Allow/Deny,
@@ -288,14 +309,26 @@ export const WINDOWS_ACL_SCRIPT = [
   "  if ($text -match '^S-\\d+(-\\d+)+$') { return $text }",
   "  try { return [string](New-Object System.Security.Principal.NTAccount($text)).Translate($sidType).Value } catch { return $text }",
   "}",
+  "$ntType = [System.Security.Principal.NTAccount]",
   "$out = @()",
   "foreach ($p in $paths) {",
+  // Stage label kept as 'get-acl' so probe summaries stay
+  // comparable across probe implementations.
   "  $stage = 'get-acl'",
   "  try {",
-  "    $acl = Get-Acl -LiteralPath ([string]$p) -ErrorAction Stop",
+  // .NET directly, never the Get-Acl cmdlet: CI evidence on
+  // windows-latest was psErrorStages {get-acl:2} with
+  // CommandNotFoundException -- the spawned powershell.exe had
+  // no Microsoft.PowerShell.Security cmdlet available, so every
+  // entry errored before owner/rules. File/Directory
+  // GetAccessControl needs no module and returns the same
+  // FileSecurity/DirectorySecurity object. A missing path falls
+  // to the File call and throws into the per-entry error shape.
+  "    $target = [string]$p",
+  "    if ([System.IO.Directory]::Exists($target)) { $acl = [System.IO.Directory]::GetAccessControl($target) } else { $acl = [System.IO.File]::GetAccessControl($target) }",
   "    $stage = 'owner'",
   "    try { $owner = [string]$acl.GetOwner($sidType).Value }",
-  "    catch { $owner = ConvertTo-SidString $acl.Owner }",
+  "    catch { $owner = ConvertTo-SidString $acl.GetOwner($ntType).Value }",
   "    $stage = 'rules'",
   "    $rules = @()",
   "    try {",
@@ -304,7 +337,7 @@ export const WINDOWS_ACL_SCRIPT = [
   "      }",
   "    } catch {",
   "      $rules = @()",
-  "      foreach ($r in @($acl.Access)) {",
+  "      foreach ($r in $acl.GetAccessRules($true, $true, $ntType)) {",
   "        $rules += [pscustomobject]@{ sid = ConvertTo-SidString $r.IdentityReference.Value; type = [string]$r.AccessControlType; rights = [string]$r.FileSystemRights; propagation = [string]$r.PropagationFlags }",
   "      }",
   "    }",
@@ -467,7 +500,7 @@ function probeFailureKind(result) {
 export function runWindowsAclProbe(paths, {
   env = process.env, spawnImpl = spawnSync
 } = {}) {
-  // 30s, not 10s: a cold powershell.exe plus Get-Acl under parallel
+  // 30s, not 10s: a cold powershell.exe plus the ACL probe under parallel
   // test/CI load regularly exceeds 10s, and a killed probe reports
   // every path acl-unverified -- honest, but it made a trusted
   // executable warn and a writable-by-Everyone parent look merely

@@ -253,7 +253,8 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
         let bodyTimer
         const deadline = new Promise((resolve) => {
           bodyTimer = setTimeout(() => resolve("timeout"), bodyDeadlineMs)
-          bodyTimer.unref?.()
+          // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+          // event loop drain while this promise is still unsettled.
         })
         try {
           while (true) {
@@ -399,6 +400,7 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
   server.on("error", () => finish(new Error("BROWSER_SIGN_IN_FAILED")))
   origin = `http://127.0.0.1:${server.address().port}`
   timer = setTimeout(() => finish(new Error("BROWSER_SIGN_IN_TIMEOUT")), timeoutMs)
-  timer.unref?.()
+  // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+  // event loop drain while this promise is still unsettled.
   return { url: `${origin}${route}`, completion, cancel: () => finish(new Error("BROWSER_SIGN_IN_CANCELLED")) }
 }

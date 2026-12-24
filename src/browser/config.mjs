@@ -215,7 +215,7 @@ export function executablePathIssues(value, {
     let resolved = value
     try { resolved = realpathSync(value) } catch { /* raced removal */ }
     // realpathSync returns \\?\ extended-length paths on Windows;
-    // Get-Acl/icacls reject that prefix, so probe the plain form
+    // the ACL probe/icacls reject that prefix, so probe the plain form
     // or a clean ACL classifies acl-unverified (PR #108).
     const aclPaths = [...new Set([resolved, ...parents]
       .map(normalizeWindowsAclPath))]

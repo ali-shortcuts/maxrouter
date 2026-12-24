@@ -349,7 +349,8 @@ function gateSerial(operation, { queueTimeoutMs = null, deadline = null } = {}) 
     timer = setTimeout(() => {
       if (!started) { expired = true; reject(queueTimeoutError("window-gate", capMs)) }
     }, capMs)
-    timer.unref?.()
+    // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+    // event loop drain while this promise is still unsettled.
   })
   return Promise.race([run, queueCap])
     .finally(() => clearTimeout(timer))
@@ -368,7 +369,8 @@ async function waitForGateClose(shared, profile) {
       timer = setTimeout(() => reject(new Error(
         "ONE_BROWSER_WINDOW_CLOSE_FAILED: the site window is still closing; nothing was opened in its place — close it manually, then retry")),
         GATE_CLOSE_WAIT_MS)
-      timer.unref?.()
+      // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+      // event loop drain while this promise is still unsettled.
     })])
   } finally { clearTimeout(timer) }
 }
@@ -601,7 +603,8 @@ async function closeGateContext(siteId, profile) {
   try {
     await Promise.race([closing, new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("close-timeout")), 10_000)
-      timer.unref?.()
+      // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+      // event loop drain while this promise is still unsettled.
     })])
   } catch {
     // A hung close keeps its gate marker and settle promise so the
@@ -943,8 +946,11 @@ export class BrowserRuntime {
     // Bounded: shutdown must not hang on a contended diagnostics
     // lock; records still in flight after the bound are abandoned
     // (they may still land; nothing waits on them).
-    await Promise.race([Promise.allSettled([...this.pendingBugRecords]),
-      new Promise((resolve) => setTimeout(resolve, 1_000).unref?.())])
+    let timer
+    try {
+      await Promise.race([Promise.allSettled([...this.pendingBugRecords]),
+        new Promise((resolve) => { timer = setTimeout(resolve, 1_000) })])
+    } finally { clearTimeout(timer) } // awaited bound: ref'd, never outlives the race
   }
   async bugOperation(base, operation, options = {}) {
     return recordBugOperation(async (event) => {
@@ -3611,7 +3617,8 @@ export class BrowserRuntime {
           reject(queueTimeoutError("queued", capMs))
         }
       }, capMs)
-      queueTimer.unref?.()
+      // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+      // event loop drain while this promise is still unsettled.
     })
     if (!signal) {
       try { return await Promise.race([current, queueCap]) }
@@ -3674,7 +3681,8 @@ export class BrowserRuntime {
           lane.waiters.splice(index, 1)
           reject(queueTimeoutError("probe-lane-wait", capMs))
         }, capMs)
-        waiter.timer.unref?.()
+        // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+        // event loop drain while this promise is still unsettled.
         const settleResolve = waiter.resolve
         waiter.resolve = () => { clearTimeout(waiter.timer); settleResolve() }
         lane.waiters.push(waiter)
@@ -3840,7 +3848,8 @@ export class BrowserRuntime {
         gateExpired = true
         reject(queueTimeoutError("dispatch-gate", capMs))
       }, Math.max(1, capMs))
-      gateTimer.unref?.()
+      // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+      // event loop drain while this promise is still unsettled.
     })
     return Promise.race([turn, gateCap])
       .finally(() => { clearTimeout(gateTimer); endQueuePacing?.() })
@@ -3888,7 +3897,8 @@ export class BrowserRuntime {
           reject(queueTimeoutError("reconcile-uncertain", capMs))
         }
       }, capMs)
-      timer.unref?.()
+      // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+      // event loop drain while this promise is still unsettled.
     })
     return Promise.race([current, queueCap])
       .finally(() => clearTimeout(timer))
@@ -4895,7 +4905,8 @@ export class BrowserRuntime {
     const expiry = expiryTimer.catch(async (error) => {
       const grace = new Promise((resolve) => {
         const timer = setTimeout(() => resolve(null), 2_500)
-        timer.unref?.()
+        // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+        // event loop drain while this promise is still unsettled.
       })
       const settled = await Promise.race([
         inner.then((value) => ({ value }), (innerError) => ({ innerError })),
@@ -5433,7 +5444,8 @@ export class BrowserRuntime {
             new Promise((_, reject) => {
               const timer = setTimeout(() => reject(
                 queueTimeoutError("reconcile-uncertain", capMs)), capMs)
-              timer.unref?.()
+              // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+              // event loop drain while this promise is still unsettled.
               previous.catch(() => {}).then(() => clearTimeout(timer))
             })])
           if (entry.busy) {
@@ -7736,8 +7748,11 @@ export class BrowserRuntime {
     // browsers/queues: disposing this instance must not close the tab
     // its queued probes are waiting on.
     if (--this.shared.refs > 0) {
-      await Promise.race([Promise.allSettled([...this.inflight]),
-        new Promise((resolve) => setTimeout(resolve, 15_000).unref?.())])
+      let timer
+      try {
+        await Promise.race([Promise.allSettled([...this.inflight]),
+          new Promise((resolve) => { timer = setTimeout(resolve, 15_000) })])
+      } finally { clearTimeout(timer) } // awaited bound: ref'd, never outlives the race
       await this.flushBugRecords()
       return
     }
@@ -7750,7 +7765,11 @@ export class BrowserRuntime {
       ...this.inflight,
       ...(this.authorization ? [this.authorization.opening.then((flow) => flow.callback())] : [])
     ])
-    await Promise.race([settling, new Promise((resolve) => setTimeout(resolve, 15_000).unref?.())])
+    let settleTimer
+    try {
+      await Promise.race([settling,
+        new Promise((resolve) => { settleTimer = setTimeout(resolve, 15_000) })])
+    } finally { clearTimeout(settleTimer) } // awaited bound: ref'd, never outlives the race
     // Teardown is bounded too: a hung launch or context close must
     // not hang host shutdown forever. State is cleared regardless;
     // a still-closing browser keeps its profile lock, so a later
@@ -7760,8 +7779,11 @@ export class BrowserRuntime {
       await Promise.allSettled([...this.pools.values()].map((pool) => pool.dispose()))
       await Promise.allSettled([...this.contexts.values()].map((context) => context.close()))
     })()
-    await Promise.race([teardown,
-      new Promise((resolve) => setTimeout(resolve, 15_000).unref?.())])
+    let teardownTimer
+    try {
+      await Promise.race([teardown,
+        new Promise((resolve) => { teardownTimer = setTimeout(resolve, 15_000) })])
+    } finally { clearTimeout(teardownTimer) } // awaited bound: ref'd, never outlives the race
     this.contexts.clear()
     this.catalogues.clear()
     this.cataloguePages.clear()

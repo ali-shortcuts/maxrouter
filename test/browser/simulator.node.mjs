@@ -74,9 +74,14 @@ test("simulator happy + slow-stream pass through the real driver, one dispatch e
 test("simulator gates dispatch zero times and stay inconclusive", async () => {
   for (const id of ["gate-403", "gate-429", "challenge", "login-gate", "duplicate-composer"]) {
     await run(id, async (page) => {
+      // 3s budget is deliberate: prep settle is deadline-capped and an
+      // expired budget rechecks the gate, so every gate must fail with
+      // its precise code inside the budget even on a slow Windows
+      // runner — never BROWSER_HOST_TURN_TIMEOUT, never a dispatch.
       await assert.rejects(
         sendChat(page, site, SIMULATOR_SELECTORS, { prompt: "hello", timeoutMs: 3000 }),
-        /BROWSER_(CAPTCHA_REQUIRED|LOGIN_REQUIRED|LAYOUT_CHANGED|UI_TIMEOUT|CATALOGUE_UNAVAILABLE)/)
+        /BROWSER_(CAPTCHA_REQUIRED|LOGIN_REQUIRED|LAYOUT_CHANGED|UI_TIMEOUT|CATALOGUE_UNAVAILABLE)/,
+        `${id}: gate must fail precise inside the 3s budget`)
       return byId[id].expectedOutcome
     })
   }

@@ -92,4 +92,6 @@ test("CLI bugs: contradictory flags and unknown site are usage errors", () => {
     expect(result.status).toBe(1)
     expect(result.stderr).toContain("USAGE_ERROR")
   }
-})
+  // Five sequential Node CLI spawns: the 5s default test timeout
+  // is below their honest worst case under CI load.
+}, 30_000)

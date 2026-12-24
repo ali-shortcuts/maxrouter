@@ -1393,8 +1393,11 @@ export class ExistingBrowserRuntime {
   }
   async flushBugRecords() {
     if (!this.pendingBugRecords.size) return
-    await Promise.race([Promise.allSettled([...this.pendingBugRecords]),
-      new Promise((resolve) => setTimeout(resolve, 1_000).unref?.())])
+    let timer
+    try {
+      await Promise.race([Promise.allSettled([...this.pendingBugRecords]),
+        new Promise((resolve) => { timer = setTimeout(resolve, 1_000) })])
+    } finally { clearTimeout(timer) } // awaited bound: ref'd, never outlives the race
   }
   #assertUsable() {
     if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")

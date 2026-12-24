@@ -198,7 +198,8 @@ export function classifyStall(error, { dispatchState = "uncertain" } = {}) {
 
 const defaultSleep = (ms, signal) => new Promise((resolve, reject) => {
   const timer = setTimeout(resolve, ms)
-  timer.unref?.()
+  // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+  // event loop drain while this promise is still unsettled.
   signal?.addEventListener("abort", () => {
     clearTimeout(timer)
     reject(signal.reason ?? new DOMException("Aborted", "AbortError"))

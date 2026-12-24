@@ -110,6 +110,16 @@ test("defect 1: unsafe env pins are refused by name, nothing planned for deletio
         env: { MAXROUTER_BROWSER_DIR: pin, USERPROFILE: winHome },
         platform: "win32" }))
         .toThrow(/UNINSTALL_UNSAFE_PIN|INVALID_BROWSER_ENV_PATH/)
+    // Driveless rooted pins must refuse by the pin code itself, on
+    // every host: on a real Windows host resolve() roots them on
+    // the current drive ("\mr\browser" -> "D:\mr\browser"), which
+    // used to pass confinement as a deep fully qualified folder.
+    for (const pin of ["\\mr\\browser", "/mr/browser", "/", "/tmp",
+      "C:mr\\browser", "\\\\srv\\share"])
+      expect(() => uninstallPlan({
+        env: { MAXROUTER_BROWSER_DIR: pin, USERPROFILE: winHome },
+        platform: "win32" }))
+        .toThrow(/UNINSTALL_UNSAFE_PIN/)
     // A deep, own pinned folder is accepted on simulated win32.
     const win = uninstallPlan({
       env: { MAXROUTER_BROWSER_DIR: "D:\\maxrouter\\browser",
@@ -233,23 +243,34 @@ test("defect 5: preflight validates every target before deleting anything", asyn
     await mkdir(victim, { recursive: true })
     await writeFile(join(victim, "keep.txt"), "keep me")
     // Two unsafe targets late in the list: a symlinked legacy folder
-    // and a symlinked manifest file. The valid root comes first in
-    // the plan, so the old code deleted it before throwing.
+    // and (off Windows, where manifest copies exist) a symlinked
+    // manifest file. The valid root comes first in the plan, so
+    // the old code deleted it before throwing. The platform is the
+    // HOST platform: the home is a real host temp path, and forcing
+    // "linux" on a Windows host made absoluteEnvPath refuse the
+    // drive-letter home as a relative POSIX path
+    // (INVALID_BROWSER_ENV_PATH) before preflight ever ran.
+    const platform = process.platform
     await mkdir(join(home, ".local", "share"), { recursive: true })
     await symlink(victim,
       join(home, ".local", "share", "opencode-multiverse-auth"), "junction")
-    const manifestDir = join(home, ".config", "google-chrome",
-      "NativeMessagingHosts")
-    await mkdir(manifestDir, { recursive: true })
-    await symlink(join(victim, "keep.txt"),
-      join(manifestDir, "com.maxrouter.browser.json"))
+    if (platform !== "win32") {
+      const manifestDir = platform === "darwin"
+        ? join(home, "Library", "Application Support", "Google",
+            "Chrome", "NativeMessagingHosts")
+        : join(home, ".config", "google-chrome", "NativeMessagingHosts")
+      await mkdir(manifestDir, { recursive: true })
+      await symlink(join(victim, "keep.txt"),
+        join(manifestDir, "com.maxrouter.browser.json"))
+    }
     let failure
     try {
-      await runUninstall({ confirm: true, env: {}, home, platform: "linux" })
+      await runUninstall({ confirm: true, env: {}, home, platform })
     } catch (error) { failure = error }
     expect(failure?.message).toContain("UNINSTALL_UNSAFE")
     expect(failure?.message).toContain("opencode-multiverse-auth")
-    expect(failure?.message).toContain("com.maxrouter.browser.json")
+    if (platform !== "win32")
+      expect(failure?.message).toContain("com.maxrouter.browser.json")
     expect(failure?.message).toContain("Nothing was deleted")
     // Nothing was deleted: root, victim and links all intact.
     expect(existsSync(join(maxrouterRoot, "browser"))).toBe(true)

@@ -281,7 +281,8 @@ test.skipIf(!posix)("group-writable config is honored with a doctor warning, not
 
 test("windows ACL classification: writable-by-others and foreign owner, simulated on POSIX", async () => {
   const { classifyWindowsAcl, windowsAclIssues, isHardlinked,
-    parseWindowsAclProbeOutput, absoluteEnvPath } =
+    parseWindowsAclProbeOutput, absoluteEnvPath,
+    isFullyQualifiedWindowsPath } =
     await import("../../src/browser/local-text.mjs")
   const { executablePathIssues } = await import("../../src/browser/config.mjs")
   const me = "S-1-5-21-1000-2000-3000-1001"
@@ -382,6 +383,17 @@ test("windows ACL classification: writable-by-others and foreign owner, simulate
     .toBe("C:\\Users\\Ali")
   expect(() => absoluteEnvPath("relative/home", "HOME", "win32"))
     .toThrow("INVALID_BROWSER_ENV_PATH")
+  // Windows rooted-but-driveless and drive-relative values resolve
+  // against the current drive/directory on a real Windows host;
+  // recursive-delete callers (uninstall) refuse them via this
+  // helper, while fully qualified drive and UNC forms pass.
+  for (const driveless of ["\\Users\\Ali", "/Users/Ali", "/",
+    "C:Users\\Ali", "relative\\home", ""])
+    expect(isFullyQualifiedWindowsPath(driveless)).toBe(false)
+  for (const qualified of ["C:\\Users\\Ali", "C:/Users/Ali",
+    "\\\\srv\\share\\Ali", "//srv/share/Ali",
+    "\\\\?\\C:\\Users\\Ali"])
+    expect(isFullyQualifiedWindowsPath(qualified)).toBe(true)
 
   // Hardlink detection is platform-independent.
   expect(isHardlinked({ nlink: 2 })).toBe(true)
@@ -434,7 +446,7 @@ test("windows ACL classification: writable-by-others and foreign owner, simulate
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
-test("windows ACL probe shapes: Get-Acl serialization variants classify identically", async () => {
+test("windows ACL probe shapes: ACL serialization variants classify identically", async () => {
   const { classifyWindowsAcl, windowsAclIssues, parseIcaclsAcl,
     windowsAclProbeCandidates, windowsAclEncodedCommand,
     normalizeWindowsAclRule, WINDOWS_ACL_SCRIPT, runWindowsAclProbe } =
@@ -527,9 +539,9 @@ test("windows ACL probe shapes: Get-Acl serialization variants classify identica
   expect(windowsAclProbeCandidates({})).toEqual(
     ["powershell.exe", "icacls.exe"])
   const decoded = Buffer.from(
-    windowsAclEncodedCommand("Get-Acl $env:X | ConvertTo-Json"),
+    windowsAclEncodedCommand("Write-Output $env:X | ConvertTo-Json"),
     "base64").toString("utf16le")
-  expect(decoded).toBe("Get-Acl $env:X | ConvertTo-Json")
+  expect(decoded).toBe("Write-Output $env:X | ConvertTo-Json")
   expect(Buffer.from(windowsAclEncodedCommand(), "base64")
     .toString("utf16le")).toBe(WINDOWS_ACL_SCRIPT)
 
@@ -543,12 +555,28 @@ test("windows ACL probe shapes: Get-Acl serialization variants classify identica
   expect(WINDOWS_ACL_SCRIPT).toContain(
     "$parsed = $env:MAXROUTER_ACL_PATHS | ConvertFrom-Json\n"
     + "$paths = @($parsed)")
-  // Round 6: SID-native calls keep an in-script fallback to
-  // $acl.Owner/$acl.Access with name translation as last resort,
-  // plain-string fields, exact path echo, and per-entry error
-  // stage/kind (never the exception message, which echoes paths).
-  expect(WINDOWS_ACL_SCRIPT).toContain("ConvertTo-SidString $acl.Owner")
-  expect(WINDOWS_ACL_SCRIPT).toContain("@($acl.Access)")
+  // Round 6: SID-native calls keep an in-script fallback with
+  // name translation as last resort, plain-string fields, exact
+  // path echo, and per-entry error stage/kind (never the
+  // exception message, which echoes paths).
+  // Regression (windows-latest CI): psErrorStages {get-acl:2} /
+  // CommandNotFoundException -- the spawned powershell.exe had
+  // no Get-Acl cmdlet (Microsoft.PowerShell.Security not loaded),
+  // so every entry errored before owner/rules. The probe must
+  // read the ACL through .NET File/Directory.GetAccessControl
+  // directly, with NTAccount fallbacks, and must not depend on
+  // the cmdlet or its PowerShell-only Owner/Access properties.
+  expect(WINDOWS_ACL_SCRIPT).not.toContain("Get-Acl")
+  expect(WINDOWS_ACL_SCRIPT).not.toContain("$acl.Owner")
+  expect(WINDOWS_ACL_SCRIPT).not.toContain("$acl.Access")
+  expect(WINDOWS_ACL_SCRIPT).toContain(
+    "[System.IO.Directory]::GetAccessControl($target)")
+  expect(WINDOWS_ACL_SCRIPT).toContain(
+    "[System.IO.File]::GetAccessControl($target)")
+  expect(WINDOWS_ACL_SCRIPT).toContain(
+    "ConvertTo-SidString $acl.GetOwner($ntType).Value")
+  expect(WINDOWS_ACL_SCRIPT).toContain(
+    "$acl.GetAccessRules($true, $true, $ntType)")
   expect(WINDOWS_ACL_SCRIPT).toContain("path = [string]$p")
   expect(WINDOWS_ACL_SCRIPT).toContain("errorStage = $stage")
   expect(WINDOWS_ACL_SCRIPT).not.toContain("Exception.Message")
@@ -619,7 +647,7 @@ test("windows ACL probe shapes: Get-Acl serialization variants classify identica
   expect(windowsAclProbeFailure()).toBeNull()
 
   // Extended-length paths from realpathSync (\\?\C:\...) are
-  // rejected by Get-Acl/icacls, so they are probed in plain form;
+  // rejected by the ACL probe/icacls, so they are probed in plain form;
   // otherwise a clean resolved target/parent classifies
   // acl-unverified while the plain link parent verifies fine.
   const { normalizeWindowsAclPath } =

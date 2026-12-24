@@ -65,7 +65,7 @@ and [docs/SEVEN-SITE-COMPLETION-AUDIT.md](https://github.com/ali-shortcuts/maxro
 
 ## Arena: owner-local read-only menu inspection
 
-For an optional local inspection of your own Arena account, run `npm run inspect:arena` from the package checkout. It opens a fresh isolated browser so you can sign in manually and open Arena's Mode, Modality or Model menu yourself. Capture each surface with `view direct`, `view text`, `view side`, `view agent`, `view code`, `view image`, `view video` or `view search`; these are one-shot navigations, and any HTTP 429, challenge or access error is a stop condition with no retry. `summary` then prints a per-surface inventory and a deduplicated label index across the latest capture for each surface. Earlier captures remain in the history but are not merged into the current catalogue, because Arena's menu changes between views/sessions. `clear` resets the in-memory captures. The inspector only reads visible menu labels/states; it never clicks, selects, sends, uploads, reads chat text, or exports credentials/cookies. Its temporary profile is removed on exit. This gathers UI catalogue evidence only and has **not yet been proven on the owner's machine** — it is separate from the candidate structural driver above, which still needs live plugin proof with the owner's sign-in in the isolated browser. It does not make Arena chat-ready, reveal backend IDs, or turn Agent Mode's hidden orchestrator into a selectable model. For the full owner procedure — manual sign-in capture for Chat + Text, Chat + Code and Side-by-Side, the L0–L5 evidence bar, `MaxRouter` label proof, 403/429/challenge stop rules, and what evidence to send or never send — follow [docs/ARENA-RUNBOOK.md](docs/ARENA-RUNBOOK.md). Token harvesting, cookie forwarding and direct internal-API (arena2api-style) access are rejected there and by project policy; Arena's candidate driver stays fail-closed on any ambiguity/drift/Terms/challenge with `liveChatVerified=false` until live plugin evidence exists. Its picker catalogue is complete only when collected rows satisfy any `aria-setsize` proof within a 512-row bound (missing rows are incomplete, never complete at a scroll bottom); a Send-click evaluate failure after dispatch is claimed is recorded uncertain and never resent; the driver's own exact-selection picker search is cleared on every exit and observation dialogs are closed on success and on throw, so neither wedges later discovery; and Arena observations must report every boolean explicitly, since a missing boolean is unknown evidence, never default-clear. The Arena driver honors the shared runtime turn contract: the host deadline bounds preparation and observation (invalid/NaN timeout values clamp to finite windows, never an unbounded loop), every page evaluate is capped by the remaining budget or abort, a challenge after submit pauses bounded for the human under `captchaPause`/`onChallenge` and then resumes observation without resending, and `onDispatch` fires once the Send click settles. A virtualized picker row proven by collection is scrolled back into the rendered window before clicking; catalogue completeness requires `aria-setsize` proof or a detected scroller proven at its bottom, and dropped identity rows mark the catalogue incomplete instead of complete. Programmatic clicks fail closed on overlay obstruction, clipping, off-viewport, `aria-hidden`, inert or `pointer-events:none` targets, and a composer matching neither reviewed Ask pattern is never used. Coded driver stops keep their exact code, stop kind and next step across the section switcher and its wiring boundary — `ARENA_TERMS_HUMAN_CHOICE_REQUIRED`, `BROWSER_CATALOGUE_INCOMPLETE`/`BROWSER_CATALOGUE_AMBIGUOUS`/`BROWSER_CATALOGUE_EMPTY`, `BROWSER_MODEL_UNAVAILABLE` and `BROWSER_LAYOUT_CHANGED` are never collapsed to `BROWSER_ARENA_SWITCH_UNCERTAIN` (only a failure with no allowlisted code is), and every driver observe/activate/picker-scroll, switch and announce await is time-bounded (`BROWSER_UI_TIMEOUT`/`BROWSER_CANCELLED` on expiry or abort) so a wedged page or announcer fails closed and re-verifies instead of hanging or re-clicking. The human-clearance watch after a 403 polls at its configured interval (an early-returning sleep cannot busy-loop it) and removes its abort listeners on every settle.
+For an optional local inspection of your own Arena account, run `npm run inspect:arena` from the package checkout. It opens a fresh isolated browser so you can sign in manually and open Arena's Mode, Modality or Model menu yourself. Capture each surface with `view direct`, `view text`, `view side`, `view agent`, `view code`, `view image`, `view video` or `view search`; these are one-shot navigations, and any HTTP 429, challenge or access error is a stop condition with no retry. `summary` then prints a per-surface inventory and a deduplicated label index across the latest capture for each surface. Earlier captures remain in the history but are not merged into the current catalogue, because Arena's menu changes between views/sessions. `clear` resets the in-memory captures. The inspector only reads visible menu labels/states; it never clicks, selects, sends, uploads, reads chat text, or exports credentials/cookies. Its temporary profile is removed on exit. This gathers UI catalogue evidence only and has **not yet been proven on the owner's machine** — it is separate from the candidate structural driver above, which still needs live plugin proof with the owner's sign-in in the isolated browser. It does not make Arena chat-ready, reveal backend IDs, or turn Agent Mode's hidden orchestrator into a selectable model. For the full owner procedure — manual sign-in capture for Chat + Text, Chat + Code and Side-by-Side, the L0–L5 evidence bar, `MaxRouter` label proof, 403/429/challenge stop rules, and what evidence to send or never send — follow [docs/ARENA-RUNBOOK.md](docs/ARENA-RUNBOOK.md). Token harvesting, cookie forwarding and direct internal-API (arena2api-style) access are rejected there and by project policy; Arena's candidate driver stays fail-closed on any ambiguity/drift/Terms/challenge with `liveChatVerified=false` until live plugin evidence exists. Its picker catalogue is complete only when collected rows satisfy any `aria-setsize` proof within a 512-row bound (missing rows are incomplete, never complete at a scroll bottom); a Send-click evaluate failure after dispatch is claimed is recorded uncertain and never resent; the driver's own exact-selection picker search is cleared on every exit and observation dialogs are closed on success and on throw, so neither wedges later discovery; and Arena observations must report every boolean explicitly, since a missing boolean is unknown evidence, never default-clear. The Arena driver honors the shared runtime turn contract: the host deadline bounds preparation and observation (invalid/NaN timeout values clamp to finite windows, never an unbounded loop), every page evaluate is capped by the remaining budget or abort, a challenge after submit pauses bounded for the human under `captchaPause`/`onChallenge` and then resumes observation without resending, and `onDispatch` fires once the Send click settles. A virtualized picker row proven by collection is scrolled back into the rendered window before clicking; catalogue completeness requires `aria-setsize` proof or a detected scroller proven at its bottom, and dropped identity rows mark the catalogue incomplete instead of complete. Programmatic clicks fail closed on overlay obstruction, clipping, off-viewport, `aria-hidden`, inert or `pointer-events:none` targets, and a composer matching neither reviewed Ask pattern is never used. Coded driver stops keep their exact code, stop kind and next step across the section switcher and its wiring boundary — `ARENA_TERMS_HUMAN_CHOICE_REQUIRED`, `BROWSER_CATALOGUE_INCOMPLETE`/`BROWSER_CATALOGUE_AMBIGUOUS`/`BROWSER_CATALOGUE_EMPTY`, `BROWSER_MODEL_UNAVAILABLE` and `BROWSER_LAYOUT_CHANGED` are never collapsed to `BROWSER_ARENA_SWITCH_UNCERTAIN` (only a failure with no allowlisted code is), and every driver observe/activate/picker-scroll, switch and announce await is time-bounded (`BROWSER_UI_TIMEOUT`/`BROWSER_CANCELLED` on expiry or abort) so a wedged page or announcer fails closed and re-verifies instead of hanging or re-clicking. The human-clearance watch after a 403 polls at its configured interval (an early-returning sleep cannot busy-loop it) and removes its abort listeners on every settle. Awaited bound timers (Arena evaluate cap, host-deadline expiry) are ref'd, never unref'd: with a page evaluate that never settles and no other handle holding the event loop, an unref'd bound lets the process drain with the turn promise still pending instead of rejecting at the bound; each such timer is cleared on settle.
 
 ## Install (Magpie)
 
@@ -682,7 +682,11 @@ that executable check reads the real ACLs of the target and both
 parents (mode bits do not describe ACLs there): a target or parent
 writable by other users, or owned by another user, is refused, and an
 ACL that cannot be verified warns in `doctor` as `acl-unverified`
-instead of being claimed trusted. The probe reads SIDs directly
+instead of being claimed trusted. The probe reads the ACL through
+.NET `File`/`Directory.GetAccessControl` directly — never the
+`Get-Acl` cmdlet, which the spawned `powershell.exe` on
+windows-latest did not have (`CommandNotFoundException` at the
+get-acl stage) — and reads SIDs directly
 from .NET (`GetOwner`/`GetAccessRules` with `SecurityIdentifier`;
 account-name translation only as an in-script last resort if those
 calls throw on a given host), travels as an encoded command to
@@ -702,7 +706,7 @@ grant. Probe diagnostics name the failure kind and entry-shape
 summary (including per-entry PowerShell error stage/kind, never
 paths or exception messages) so a failing runner is identified
 from one log line. Extended-length `\\?\` paths from realpath resolution are
-probed in plain form, since `Get-Acl`/`icacls` reject that prefix
+probed in plain form, since the ACL probe/`icacls` reject that prefix
 and would otherwise report a clean ACL as unverified; doctor's
 per-site check also carries the warning whenever trust is
 warning-level (`group-writable`/`acl-unverified`), never a silent
@@ -726,7 +730,12 @@ Queue waits (profile serial queue, probe lane, conversation claim,
 dispatch gate) are time-capped; expired queued work is removed and
 never dispatches later (`BROWSER_QUEUE_TIMEOUT`). Deadline expiry
 before dispatch (queue, preparation, repair/chunk gate) is a precise
-`BROWSER_HOST_TURN_TIMEOUT` and nothing was sent; expiry during
+`BROWSER_HOST_TURN_TIMEOUT` and nothing was sent. Preparation bounds
+(composer settle, trial click, fill) are capped by the remaining
+budget, and an expired budget at the composer-fill boundary rechecks
+the page gate first: a visible challenge, login wall or duplicated
+composer fails with its precise gate code and zero dispatch, never
+masked as a generic host timeout on a slow machine; expiry during
 generation observation is the precise `BROWSER_RESPONSE_TIMEOUT`
 stall diagnostic (shape, diagnosis, counts), with the expired shared
 budget noted on the same error. Either way a dispatched turn is
@@ -950,7 +959,10 @@ exact pinned folders labelled with the variable that pins them
 root), and `--confirm` / `-Confirm` deletes them too — a pinned
 profile or config folder never survives an "uninstall complete". A
 pin is safety-confined before it enters the plan: it must be an
-absolute path at least two folders below the filesystem root, never
+absolute path (on Windows a fully qualified drive or UNC path —
+relative, drive-relative and driveless rooted values such as
+`\mr\browser` are refused, because they resolve against the current
+drive/directory) at least two folders below the filesystem root, never
 the home folder itself and never a parent of home or of a default
 MaxRouter folder; an unsafe pin is refused by name and nothing is
 deleted. Every target is validated (folder, not a symlink/junction)
@@ -1011,6 +1023,10 @@ the unit matrix only for the exact absence of the pinned
 `@deepseek-ai` packages; the DSH CI job installs them, sets
 `MAXROUTER_REQUIRE_DSH_ADAPTER=1` and runs those files, and any
 other import failure is red.
+Awaited bound timers stay ref'd (`test/browser/unref-sweep.test.mjs`):
+an `unref`'d bound lets the event loop drain while the awaited
+promise is still unsettled, so only background intervals whose work
+is not awaited (lock heartbeats, the idle reaper) may `unref`.
 Release-gate decision (recorded 2026-12-24, owner to revisit): a
 release requires the 22 checks in `scripts/release-ci-gate.mjs`
 (unit matrix, both dependency audits at high+, DSH adapter types,

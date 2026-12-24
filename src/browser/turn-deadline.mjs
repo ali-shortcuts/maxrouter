@@ -240,7 +240,10 @@ export function createHostTurnDeadline({
           if (expired()) { reject(timeoutError(stage, options)); return }
           const wait = Math.min(Math.max(10, remainingMs()), 250)
           timer = setTimeout(check, wait)
-          timer.unref?.()
+          // No unref: expiryPromise is raced by an awaiting
+          // caller; an unref'd poll lets the event loop drain
+          // while the race is still pending when nothing else
+          // holds it. cancel() clears the timer on settle.
         }
         check()
       })

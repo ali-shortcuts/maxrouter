@@ -7,6 +7,8 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { chromium } from "playwright-core"
 import { getEventListeners } from "node:events"
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
 import { arenaFixtureHtml } from "../fixtures/arena-signed-in-fixture.mjs"
 import { createArenaCandidateDriver, arenaObservationBounds }
   from "../../src/browser/arena-driver.mjs"
@@ -379,4 +381,36 @@ test("challenge after submit without pause still notifies onChallenge",
       assert.deepEqual(events, [true])
       assert.equal(await dispatches(page), 1)
     } finally { await browser.close() }
+  })
+
+test("stuck evaluate bound settles in a bare child process (no loop drain)",
+  async () => {
+    // Regression for CI files-3/3: the evaluate-bound and deadline
+    // timers were unref'd, so with no browser handle holding the
+    // event loop the process drained with the turn still pending
+    // and node:test cancelled this and every later test in the
+    // file. A bare child process has no test-runner keepalive to
+    // mask it: it must print the bound verdict and exit 0.
+    const driverUrl = new URL(
+      "../../src/browser/arena-driver.mjs", import.meta.url).href
+    const deadlineUrl = new URL(
+      "../../src/browser/turn-deadline.mjs", import.meta.url).href
+    const script = `
+      import { createArenaCandidateDriver } from ${JSON.stringify(driverUrl)}
+      import { createHostTurnDeadline } from ${JSON.stringify(deadlineUrl)}
+      const stuckPage = { isClosed: () => false,
+        url: () => "https://arena.ai/text",
+        evaluate: () => new Promise(() => {}),
+        keyboard: { press: async () => {} } }
+      const driver = createArenaCandidateDriver()
+      const error = await driver.sendTurn(stuckPage, {
+        prompt: "hi", expectedAnswers: 0, section: "text",
+        deadline: createHostTurnDeadline(
+          { timeoutMs: 600, captchaWaitMs: 0 }) })
+        .then(() => null, (e) => e)
+      console.log("settled:" + (error?.message ?? "none").split(":")[0])
+    `
+    const { stdout } = await promisify(execFile)(process.execPath,
+      ["--input-type=module", "-e", script], { timeout: 20_000 })
+    assert.match(stdout, /settled:BROWSER_UI_TIMEOUT/)
   })

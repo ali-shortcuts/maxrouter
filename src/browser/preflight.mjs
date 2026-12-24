@@ -277,7 +277,8 @@ export async function runPreflight({ probe, expectation, signal, timeoutMs = PRE
   try {
     observation = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("preflight probe bound expired")), boundMs)
-      timer.unref?.()
+      // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+      // event loop drain while this promise is still unsettled.
       const onAbort = () => {
         clearTimeout(timer)
         reject(signal.reason ?? new DOMException("Aborted", "AbortError"))

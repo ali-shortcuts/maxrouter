@@ -466,7 +466,8 @@ export class ConversationPool {
       waiter.reject(queueTimeoutError(stage, capMs))
       this._wakeWaiter(queue)
     }, capMs)
-    waiter.timer.unref?.()
+    // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+    // event loop drain while this promise is still unsettled.
     waiter.onAbort = () => {
       const index = queue.indexOf(waiter)
       if (index < 0 || waiter.settled) return

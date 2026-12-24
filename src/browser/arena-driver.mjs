@@ -872,7 +872,14 @@ export class ArenaCandidateDriver {
             "BROWSER_UI_TIMEOUT",
             `Arena page evaluate (${action}) exceeded its ${Math.round(capMs)}ms bound; the page is stuck or drifted and this step did not complete`,
             { notDispatched: ctx?.dispatched !== true })), capMs)
-          timer.unref?.()
+          // No unref: this timer is the awaited bound itself. With
+          // an unref'd timer and a page evaluate that never
+          // settles, nothing else may hold the event loop (no
+          // browser handle in a stuck-page host), so the process
+          // drains with the turn promise still pending instead of
+          // rejecting at the bound (CI files-3/3 cancelled tests).
+          // The timer is cleared on settle, so a ref'd bound can
+          // delay exit by at most capMs for an abandoned turn.
           if (ctx?.signal) {
             onAbort = () => reject(ctx.signal.reason)
             if (ctx.signal.aborted) onAbort()

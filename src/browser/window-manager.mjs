@@ -399,7 +399,8 @@ export class WindowManager {
           this.#settle(waiter, fail("BROWSER_WINDOW_QUEUE_TIMEOUT",
             "timed out waiting for a tab; nothing was opened or sent"))
         }, request.queueTimeoutMs)
-        waiter.timer.unref?.()
+        // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+        // event loop drain while this promise is still unsettled.
       }
       if (request.signal) {
         waiter.onAbort = () => {

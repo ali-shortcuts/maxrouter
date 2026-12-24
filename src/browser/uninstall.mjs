@@ -1,7 +1,9 @@
 import { lstat, rm } from "node:fs/promises"
 import { execFile } from "node:child_process"
 import { posix, win32 } from "node:path"
-import { absoluteEnvPath, maxrouterHome } from "./local-text.mjs"
+import {
+  absoluteEnvPath, isFullyQualifiedWindowsPath, maxrouterHome
+} from "./local-text.mjs"
 import { EXISTING_BROWSER_HOST } from "./existing-browser.mjs"
 
 // One-root uninstall (owner design 2026-12-23): everything MaxRouter
@@ -37,34 +39,46 @@ const normalizeForCompare = (pathApi, platform, value) => {
   return platform === "win32" ? trimmed.toLowerCase() : trimmed
 }
 function assertPinnedDirSafe(source, value, { pathApi, platform, base, protectedPaths }) {
-  const resolved = pathApi.resolve(
-    absoluteEnvPath(value, source, platform))
-  const refuse = (reason) => {
-    throw new Error(`UNINSTALL_UNSAFE_PIN: ${source} points at ${resolved}, `
+  const refuse = (shown, reason) => {
+    throw new Error(`UNINSTALL_UNSAFE_PIN: ${source} points at ${shown}, `
       + `which uninstall refuses to delete recursively (${reason}). `
       + "Move the pinned MaxRouter folder to its own deeper folder, or "
       + "delete that folder manually after checking its contents. "
       + "Nothing was deleted.")
   }
+  // Check the value as given, BEFORE resolve(): on a real Windows
+  // host resolve() silently roots a driveless value ("\mr\browser",
+  // "/tmp", "/") on the current drive, so the resolved form looks
+  // fully qualified and deep enough and the confinement below
+  // accepted a pin whose folder depends on the launch drive. A
+  // drive-relative value ("C:mr\browser") is cwd-dependent the
+  // same way. Only fully qualified drive/UNC pins are confined.
+  if (platform === "win32" && !isFullyQualifiedWindowsPath(value))
+    refuse(value, "not a fully qualified drive or UNC path; "
+      + "relative, drive-relative and driveless rooted paths resolve "
+      + "against the current drive/directory")
+  const resolved = pathApi.resolve(
+    absoluteEnvPath(value, source, platform))
+  const refuseResolved = (reason) => refuse(resolved, reason)
   const { root } = pathApi.parse(resolved)
   if (platform === "win32" && !/^[A-Za-z]:\\$/.test(root)
     && !root.startsWith("\\\\"))
-    refuse("not a fully qualified drive or UNC path")
-  if (resolved === root) refuse("the filesystem root")
+    refuseResolved("not a fully qualified drive or UNC path")
+  if (resolved === root) refuseResolved("the filesystem root")
   const segments = resolved.slice(root.length)
     .split(pathApi.sep).filter(Boolean)
   if (segments.length < 2)
-    refuse("a shallow path fewer than two folders below the filesystem root")
+    refuseResolved("a shallow path fewer than two folders below the filesystem root")
   const key = normalizeForCompare(pathApi, platform, resolved)
   const homeKey = normalizeForCompare(pathApi, platform, base)
-  if (key === homeKey) refuse("your home folder itself")
+  if (key === homeKey) refuseResolved("your home folder itself")
   const isAncestorOf = (other) => {
     const otherKey = normalizeForCompare(pathApi, platform, other)
     return otherKey.startsWith(key + pathApi.sep)
   }
-  if (isAncestorOf(base)) refuse("a parent folder of your home folder")
+  if (isAncestorOf(base)) refuseResolved("a parent folder of your home folder")
   if (protectedPaths.some((other) => isAncestorOf(other)))
-    refuse("a parent folder of a default MaxRouter folder")
+    refuseResolved("a parent folder of a default MaxRouter folder")
   return resolved
 }
 
@@ -79,6 +93,16 @@ export function uninstallPlan({
   // (profiles, bug-monitor, config, setup, uninstall) shares.
   const pathApi = platform === "win32" ? win32 : posix
   const { join } = pathApi
+  // On a real Windows host the home anchors recursive deletes, so
+  // it must be fully qualified: a driveless USERPROFILE would root
+  // the whole plan on the current drive. Simulated win32 on a
+  // POSIX host keeps the fixture contract (POSIX-shaped fake home).
+  if (platform === "win32" && platform === process.platform
+    && !isFullyQualifiedWindowsPath(home))
+    throw new Error("INVALID_BROWSER_ENV_PATH: HOME/USERPROFILE must be "
+      + "a fully qualified drive or UNC path on Windows; relative, "
+      + "drive-relative and driveless rooted paths are refused and "
+      + "the value is not shown. Nothing was deleted.")
   const base = absoluteEnvPath(home, "HOME/USERPROFILE", platform)
   const root = join(base, ".local", "share", "maxrouter")
   const defaultDirs = [

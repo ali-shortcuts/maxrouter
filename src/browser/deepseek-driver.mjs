@@ -235,7 +235,8 @@ async function boundedDeepSeekRead(invoke, capMs, fallback) {
       Promise.resolve().then(invoke),
       new Promise((resolve) => {
         timer = setTimeout(() => resolve(fallback), capMs)
-        timer.unref?.()
+        // Awaited bound: keep the timer ref'd. An unref'd bound lets the
+        // event loop drain while this promise is still unsettled.
       })
     ])
   } finally { if (timer) clearTimeout(timer) }

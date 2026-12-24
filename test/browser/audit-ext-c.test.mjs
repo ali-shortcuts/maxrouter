@@ -157,9 +157,16 @@ describe("audit C: state writes are part of the transaction", () => {
 describe("audit C: Windows case-only rename is not a removal", () => {
   test("win32 folds case in the removal set; POSIX stays exact",
     async () => {
-    for (const [platform, removedCount, survives] of [
-      ["win32", 0, true], ["linux", 1, false]
-    ]) {
+    // The win32 row runs on every host (folding is pure set logic).
+    // The linux row needs a case-sensitive filesystem: on a real
+    // Windows host Background.js and background.js are the SAME
+    // NTFS file, so simulating POSIX exact-case removal there
+    // deleted the file the apply step had just written and the
+    // read-back failed ENOENT -- a test-host mismatch, not product
+    // behaviour (in production the platform parameter is the host).
+    const rows = [["win32", 0, true]]
+    if (process.platform !== "win32") rows.push(["linux", 1, false])
+    for (const [platform, removedCount, survives] of rows) {
       const { root, installRoot, stateDir, installed } =
         await makeInstall({ "package/extension/Background.js":
           "// old case spelling\n" })
