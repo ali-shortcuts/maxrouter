@@ -1,9 +1,24 @@
 # Keeps the SHA-pinned GitHub Actions in .github/workflows current:
 # Dependabot opens PRs bumping both the commit SHA and its version
 # comment, so pinning does not mean freezing on stale actions.
+# The npm ecosystem watches the exact-pinned runtime/dev
+# dependencies the same way: a bump PR updates package.json and
+# package-lock.json together (package.test enforces pin = lockfile),
+# so exact pinning stays reproducible without freezing on a stale
+# or vulnerable pin that only the audit jobs would catch later.
+# The npm ecosystem covers the pinned runtime dependencies
+# (@modelcontextprotocol/sdk, playwright-core) and dev tooling, which
+# otherwise only moved when someone remembered to check. A
+# playwright-core bump still needs the browser-compatibility review
+# in CONTRIBUTING.md before merge; Dependabot only opens the PR.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
