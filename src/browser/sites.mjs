@@ -69,6 +69,10 @@ const definitions = [
     // re-pinning the map to "Ask" on one sighting would only pin the
     // opposite drift. Candidate-tier safety is ui.mjs territory; no
     // selector change is justified by this observation alone.
+    // newChat is a substring (:has-text) selector: freshChat in
+    // ui.mjs resolves it exact-label-only outside history lists
+    // (H85-2), so a history entry "New Chat ideas" is never the
+    // clicked control; the map selector itself stays as reviewed.
     selectors: {
       composer: 'textarea[name="user-prompt"]', send: 'button[aria-label="Send"]',
       newChat: 'button:has-text("New Chat")', busy: 'button[aria-label="Stop generating"]',
@@ -288,9 +292,10 @@ const definitions = [
     // The pin is role-based only (no hashed class pinned) and changes
     // error surfacing only. A second sighting would strengthen it.
     // assistant/done are still MISSING: completion is UNPROVEN — no
-    // reply ever rendered in any probe. requireChatMapping still FAILS
-    // correctly, naming only assistant, until a completed reply supplies
-    // assistant/done. Do NOT run another VM load/send without fresh
+    // reply ever rendered in any probe. The site gate still FAILS
+    // correctly, naming assistant and the model picker, until a
+    // completed reply supplies assistant/done and the picker triple
+    // is reviewed. Do NOT run another VM load/send without fresh
     // user authorization; the corrected re-run already consumed load #4
     // / send #3.
     // Google NOT OBSERVED in that scope: zero Google buttons/links
@@ -412,6 +417,121 @@ export function siteById(id) {
   if (!site) throw new Error("UNKNOWN_SITE: only the eight browser sites are supported")
   return site
 }
+// Fail-closed-by-design sites (lane 5): G4F/AskAI/T3/Infinall have no
+// reviewed discover/chat driver on either surface. Connect may open
+// the tab/window and watch manual sign-in for mapping, but discovery
+// and chat must refuse with this exact descriptor — site, operation,
+// innerStage, why, and what evidence/wiring would enable it — with
+// zero models advertised and zero dispatch. A login, layout, quota or
+// catalogue observation must never mask this predetermined stop, and
+// switching browser mode alone never enables any of the four: the
+// isolated surface is missing the same reviewed map/driver.
+export const FAIL_CLOSED_SITE_IDS = Object.freeze(
+  ["g4f", "askai", "t3-chat", "infinall"])
+export const FAIL_CLOSED_OPERATIONS = Object.freeze(
+  ["connect", "discovery", "chat"])
+export const FAIL_CLOSED_INNER_STAGES = Object.freeze(
+  FAIL_CLOSED_SITE_IDS.flatMap((siteId) =>
+    FAIL_CLOSED_OPERATIONS.map(
+      (operation) => `${siteId}-unsupported-${operation}`)))
+const FAIL_CLOSED_FACTS = Object.freeze({
+  g4f: Object.freeze({
+    why: "no reviewed assistant-answer extraction exists: the last "
+      + "reviewed catalogue check showed zero enabled model values, "
+      + "one dispatch produced two assistant messages through provider "
+      + "fallback, and multi-turn alternation is unproven, so neither "
+      + "a model list nor an answer can be trusted",
+    evidence: "enabled model values in the model select, one "
+      + "successful turn on a human-chosen provider yielding exactly "
+      + "one assistant message, and a two-user/two-assistant snapshot "
+      + "proving multi-turn alternation"
+  }),
+  askai: Object.freeze({
+    why: "only the guest landing page is reviewed: it has no chat "
+      + "composer, no model picker and no assistant/busy markers, and "
+      + "the signed-in chat surface is unobserved, so there is no "
+      + "reviewed control to discover from or dispatch to",
+    evidence: "manual sign-in observation of the signed-in chat "
+      + "surface proving the composer, send, new-chat, assistant, "
+      + "busy/completion and model-picker controls"
+  }),
+  "t3-chat": Object.freeze({
+    why: "no completed reply has ever been observed (the reviewed "
+      + "send stalled on an invisible hCaptcha token), so the "
+      + "assistant/completion markers are unproven and the model "
+      + "picker items are unmapped",
+    evidence: "a completed reply in a manually cleared session "
+      + "proving the assistant and completion markers, plus the "
+      + "reviewed model-picker trigger/options/identity triple"
+  }),
+  infinall: Object.freeze({
+    why: "only the email sign-in gate is reviewed and the signed-in "
+      + "chat surface is unobserved, so no composer, picker, assistant "
+      + "or completion control is known",
+    evidence: "manual sign-in observation of the signed-in chat "
+      + "surface proving the composer, send, new-chat, assistant, "
+      + "busy/completion and model-picker controls"
+  })
+})
+export function failClosedSiteDetail(siteId, operation = "discovery",
+  surface = "existing-browser") {
+  if (!FAIL_CLOSED_SITE_IDS.includes(siteId)) return null
+  const op = FAIL_CLOSED_OPERATIONS.includes(operation)
+    ? operation : "discovery"
+  const existing = surface !== "isolated"
+  const site = siteById(siteId)
+  const facts = FAIL_CLOSED_FACTS[siteId]
+  const code = existing
+    ? "EXISTING_BROWSER_SITE_UNSUPPORTED" : "BROWSER_MAPPING_REQUIRED"
+  const surfaceLabel = existing
+    ? "existing-browser" : "isolated-browser"
+  const nextStep = existing
+    ? `collect ${facts.evidence}, then wire a reviewed `
+      + `existing-browser discover/chat driver for ${site.label}; `
+      + "until that driver exists, use a wired site (Duck.ai, Gemma "
+      + "AI, Arena or DeepSeek Chat)"
+    : `collect ${facts.evidence}, then add the reviewed selector `
+      + `map/driver for ${site.label} (docs/BROWSER-MAPPING.md); `
+      + "Connect/Observe or cookie entry only preserves the session "
+      + "for that mapping work"
+  const message = `${code}: ${site.label} ${op} is unsupported by `
+    + `design in ${surfaceLabel} mode: ${facts.why}. Zero models are `
+    + "listed and nothing was dispatched. Signing in, refreshing, "
+    + "or switching browser mode alone will not enable it. "
+    + `Next step: ${nextStep}. `
+    + `Inner stage: ${siteId}-unsupported-${op}.`
+  return Object.freeze({
+    site: siteId, label: site.label, operation: op,
+    surface: surfaceLabel, code,
+    innerStage: `${siteId}-unsupported-${op}`,
+    why: facts.why, nextStep, message,
+    models: 0, dispatchAttempted: false, notDispatched: true,
+    automaticRetry: false
+  })
+}
+export function failClosedSiteError(siteId, operation = "discovery",
+  surface = "existing-browser", extra = {}) {
+  const detail = failClosedSiteDetail(siteId, operation, surface)
+  if (!detail) return null
+  const suffix = typeof extra?.messageSuffix === "string"
+    && extra.messageSuffix ? ` ${extra.messageSuffix}` : ""
+  const { messageSuffix: _suffix, ...fields } = extra ?? {}
+  // Descriptor wins: caller extras (observedGateCode, authState,
+  // quotaGate) only fill gaps. Spreading them last let an extra
+  // override code/site/innerStage/nextStep and the fail-closed
+  // flags, and the bug monitor classifies by code, so the exact
+  // why/where/next-step would be silently lost.
+  return Object.assign(new Error(detail.message + suffix), fields, {
+    name: "Error", message: detail.message + suffix,
+    code: detail.code, innerStage: detail.innerStage,
+    siteId: detail.site, site: detail.site, label: detail.label,
+    operation: detail.operation, surface: detail.surface,
+    why: detail.why, models: detail.models,
+    nextStep: detail.nextStep, unsupportedByDesign: true,
+    dispatchAttempted: false, notDispatched: true,
+    automaticRetry: false
+  })
+}
 // Availability of a manual method is not proof of a completed Google login.
 // Do not invent Google support for the reviewed guest-only/email-only UIs.
 export function manualGoogleStatus(id) {
@@ -489,6 +609,44 @@ const ENUM_FIELDS = { turnMode: ["assistant", "turn-pair"], doneScope: ["answer"
 const ENUM_ERRORS = { pickerSearchFact: "INVALID_PICKER_SEARCH_FACT" }
 const PICKER_KEYS = ["modelTrigger", "modelOptions", "modelIdAttribute"]
 const TURN_KEYS = ["turn", "turnAnswer", "turnExclude"]
+// Playwright engine selectors are not CSS and the duplicate/alias
+// gate below cannot judge what they match (cycle 79 H79-6):
+// text=Send, role=button[name="Send"], xpath=//button[...],
+// css=/id=/data-testid=/label=/placeholder=/alt=/title= engines,
+// internal:* engines, bare // or .. XPath, >> chaining (including
+// >> nth=0, which hid the Send compound from the gate) and regex
+// text pseudos (:text-matches, :has-text(/.../)) all aliased the
+// Send control as e.g. modelTrigger, so a discovery click could
+// send the held draft. The documented map is CSS only (the
+// reviewed :has-text("...")/ :text("...") quoted forms stay: the
+// gate judges those phrases), so every engine form refuses here
+// in every layer, before merging. Quoted attribute/text values
+// are stripped first, so a CSS selector whose quoted value merely
+// contains "text=" or ">>" is judged by its structure, never by
+// its data; CSS escapes decode after stripping, so an escaped
+// engine name (t\65xt=Send) refuses exactly like the plain form.
+// The refusal names the slot only, never the selector text.
+function selectorUsesPlaywrightEngine(value) {
+  const unquoted = value
+    .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '""')
+    .replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_match, hex) => {
+      const code = Number.parseInt(hex, 16)
+      return code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code) : "\uFFFD"
+    })
+    .replace(/\\(.)/g, "$1")
+  // Attribute groups are CSS structure, never an engine: a
+  // spaced [ aria-label = "Send" ] must not read as an engine
+  // assignment, and role=button[name="Send"] is already caught
+  // by its leading engine name outside the brackets.
+  const unbracketed = unquoted.replace(/\[[^\]]*\]/g, "[]")
+  return unquoted.includes(">>")
+    || /(^|[,(\s>+~])(?:\/\/|\.\.)/.test(unbracketed)
+    || /(^|[,(\s>+~])[a-z][a-z0-9-]*\s*=/i.test(unbracketed)
+    || /(^|[,(\s>+~])internal:/i.test(unbracketed)
+    || /:text-matches\(/i.test(unquoted)
+    || /:(?:has-text|text-is|text)\(\s*\//i.test(unquoted)
+}
 function validateSelectorFields(selectors) {
   if (!selectors || typeof selectors !== "object" || Array.isArray(selectors)) throw new Error("INVALID_SELECTORS")
   for (const [key, value] of Object.entries(selectors)) {
@@ -498,6 +656,22 @@ function validateSelectorFields(selectors) {
     }
     if (!SELECTORS.has(key) || typeof value !== "string" || !value.trim() || value.length > 512) {
       throw new Error("INVALID_SELECTORS: use only documented CSS selector fields")
+    }
+    if (key !== "modelIdAttribute"
+        && selectorUsesPlaywrightEngine(value)) {
+      const error = new Error(
+        `INVALID_SELECTORS: Playwright engine selector for ${key} `
+        + "is not a documented CSS selector; engine, XPath, "
+        + "chained and regex-text forms bypass the duplicate/"
+        + "alias gate and could point a discovery or dispatch "
+        + "click at another control such as Send")
+      Object.defineProperties(error, {
+        innerStage: { value: "selector-map", configurable: true },
+        nextStep: { configurable: true, value:
+          `point ${key} at its distinct reviewed element with a `
+          + "documented CSS selector, then retry" }
+      })
+      throw error
     }
   }
   if (selectors.modelIdAttribute && selectors.modelIdAttribute !== "text" && !/^(?:data-[a-z0-9-]+|value|id)$/.test(selectors.modelIdAttribute)) throw new Error("INVALID_MODEL_ATTRIBUTE")
@@ -584,51 +758,340 @@ export function mergeSelectorMaps(base = {}, custom = {}) {
 // stayed the provider scope: discovery would then read provider
 // options as models under a provider scope read from the model
 // select. Judge the id the browser would match, escapes decoded.
+// A bare-namespace spelling ([|id="provider"], [|aria-label=...])
+// names the same no-namespace HTML attribute as the plain form,
+// and a named prefix is judged the same fail-closed way (H83-10:
+// [|id=...] and [|aria-label="Send"] aliased past this gate).
+// The pattern operators are judged by what they can match, not by
+// exact text: [id^="prov"], [id$="vider"] and [id*="rovid"] all
+// match the provider element, so each aliases it exactly like
+// #provider does (an empty pattern matches nothing in CSS and is
+// the one exception). The i flag folds case the same way.
 function selectorReferencesId(selector, id) {
   if (typeof selector !== "string") return false
-  const decoded = selector
+  // :not(#provider) excludes the element and :has(#provider)
+  // scopes to a descendant; neither references it as the target.
+  const decoded = stripExcludedPseudos(selector
     .replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_match, hex) => {
       const code = Number.parseInt(hex, 16)
       return code > 0 && code <= 0x10ffff
         ? String.fromCodePoint(code) : "\uFFFD"
     })
-    .replace(/\\(.)/g, "$1")
+    .replace(/\\(.)/g, "$1"))
   const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  return new RegExp(`#${escaped}(?![A-Za-z0-9_-])`).test(decoded)
-    || new RegExp(`\\[\\s*id\\s*=\\s*(?:"${escaped}"|'${escaped}'|${escaped})\\s*\\]`)
-      .test(decoded)
+  if (new RegExp(`#${escaped}(?![A-Za-z0-9_-])`).test(decoded)
+    || new RegExp(`\\[\\s*(?:\\*\\|)?id\\s*(?:=|~=|\\|=)\\s*(?:"${escaped}"|'${escaped}'|${escaped})(?:\\s+[is])?\\s*\\]`, "i")
+      .test(decoded)) return true
+  for (const match of decoded.matchAll(
+    /\[\s*(?:(?:\*|[\w-]+)?\|)?id\s*(\^=|\$=|\*=)\s*(?:"([^"]*)"|'([^']*)'|([^\s\]]+))(?:\s+([is]))?\s*\]/gi)) {
+    const pattern = match[2] ?? match[3] ?? match[4]
+    if (!pattern) continue
+    const fold = match[5]?.toLowerCase() === "i"
+    const haystack = fold ? id.toLowerCase() : id
+    const needle = fold ? pattern.toLowerCase() : pattern
+    if (match[1] === "^=" ? haystack.startsWith(needle)
+      : match[1] === "$=" ? haystack.endsWith(needle)
+        : haystack.includes(needle)) return true
+  }
+  return false
 }
 const selectorIdOf = (selector) =>
   typeof selector === "string"
     && /^#([A-Za-z][A-Za-z0-9_-]*)$/.test(selector.trim())
     ? selector.trim().slice(1) : null
-// Element ids a single-compound selector targets (#userInput,
-// textarea#userInput, [id="userInput"]). A selector with a
-// combinator outside []/() scopes under an ancestor instead
-// (#chat textarea): that ancestor id is shared scope, not the
-// control identity, so it yields no target id.
+// The control a selector branch actually targets is its LAST
+// compound: "main > button[aria-label=\"Send\"]", "body #sendButton"
+// and "form ~ #sendButton" click the same Send element as the bare
+// compound, so descendant/child/sibling spelling must not hide the
+// alias from the duplicate gate (cycle 62 H61-3: a discovery click
+// on a descendant-spelled modelTrigger sent the draft). Ancestor
+// compounds are shared scope, never the control identity. Splitting
+// respects []/() nesting and quoted text (:has-text("New Chat")).
+const decodeCssEscapes = (selector) => selector
+  .replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_match, hex) => {
+    const code = Number.parseInt(hex, 16)
+    return code > 0 && code <= 0x10ffff
+      ? String.fromCodePoint(code) : "\uFFFD"
+  })
+  .replace(/\\(.)/g, "$1")
+function selectorTargetCompound(branch) {
+  let depth = 0, quote = null, start = 0, target = branch
+  for (let i = 0; i < branch.length; i++) {
+    const char = branch[i]
+    if (quote) { if (char === quote) quote = null; continue }
+    if (char === '"' || char === "'") quote = char
+    else if (char === "[" || char === "(") depth++
+    else if (char === "]" || char === ")") depth--
+    else if (depth === 0 && /[\s>+~]/.test(char)) {
+      const segment = branch.slice(start, i).trim()
+      if (segment) target = segment
+      start = i + 1
+    }
+  }
+  const last = branch.slice(start).trim()
+  return last || target.trim()
+}
+// :not(...) excludes and :has(...) scopes to descendants; neither
+// names the target element, so their contents are not identity
+// evidence. :is()/:where() alternatives ARE the target and stay.
+function stripExcludedPseudos(compound) {
+  let result = "", i = 0
+  while (i < compound.length) {
+    const match = /^:(?:not|has)\(/i.exec(compound.slice(i))
+    if (!match) { result += compound[i++]; continue }
+    let depth = 0, quote = null, j = i + match[0].length - 1
+    for (; j < compound.length; j++) {
+      const char = compound[j]
+      if (quote) { if (char === quote) quote = null; continue }
+      if (char === '"' || char === "'") quote = char
+      else if (char === "(") depth++
+      else if (char === ")" && --depth === 0) { j++; break }
+    }
+    i = j
+  }
+  return result
+}
+// Element ids the target compound names (#userInput,
+// textarea#userInput, [id="userInput"], body > #sendButton).
 function selectorTargetIds(selector) {
   if (typeof selector !== "string") return []
-  const decoded = selector.trim()
-    .replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_match, hex) => {
-      const code = Number.parseInt(hex, 16)
-      return code > 0 && code <= 0x10ffff
-        ? String.fromCodePoint(code) : "\uFFFD"
-    })
-    .replace(/\\(.)/g, "$1")
-  let depth = 0
-  for (const char of decoded) {
-    if (char === "[" || char === "(") depth++
-    else if (char === "]" || char === ")") depth--
-    else if (depth === 0 && /[\s>+~,]/.test(char)) return []
-  }
+  const target = stripExcludedPseudos(decodeCssEscapes(
+    selectorTargetCompound(selector.trim())))
   const ids = new Set()
-  for (const match of decoded.matchAll(/#([A-Za-z][A-Za-z0-9_-]*)/g))
+  for (const match of target.matchAll(/#([A-Za-z][A-Za-z0-9_-]*)/g))
     ids.add(match[1])
-  for (const match of decoded.matchAll(
-    /\[\s*id\s*=\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z][A-Za-z0-9_-]*))\s*\]/g))
+  for (const match of target.matchAll(
+    /\[\s*(?:(?:\*|[\w-]+)?\|)?id\s*(?:=|~=|\|=)\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z][A-Za-z0-9_-]*))(?:\s+[is])?\s*\]/gi))
     ids.add(match[1] ?? match[2] ?? match[3])
   return [...ids]
+}
+// Duplicate/alias gate for the GENERATED map (cycle 53 H52-7):
+// candidate submissions already refused one selector in two
+// slots, but selectorMap merged production + custom layers with
+// no such check, so modelTrigger could be the Send button,
+// composer could be send, or a picker field could alias another
+// control (exact string, one branch of a selector list, an id
+// spelling/pattern, or a shared identity attribute such as
+// aria-label/data-testid/name) and discovery/dispatch would
+// click/read the wrong element as two controls. Distinct
+// control slots must name distinct elements; the refusal names
+// both slots at the selector-map stage and never echoes the
+// selector text. Enum/attribute-name fields are not selectors.
+// Cycle 62 H61-3: the gate judged only exact identity-attribute
+// values on a bare compound, so pattern operators
+// ([aria-label^="Se"], [aria-label*="en"], [aria-label~="Send"]),
+// case variants ([aria-label="send" i]) and descendant/combinator
+// spelling (main button[aria-label="Send"], body #sendButton)
+// aliased Send as the discovery trigger and the discovery click
+// sent the draft. Identity constraints are now judged on the
+// target compound by what they can match, case-folded, exactly
+// like id patterns already were.
+const SELECTOR_CONTROL_SLOTS = ["composer", "send", "newChat",
+  "assistant", "busy", "done", "error", "modelSelect",
+  "providerSelect", "modelTrigger", "modelOptions", "turn",
+  "turnAnswer", "turnExclude"]
+function selectorBranches(selector) {
+  const branches = []
+  let depth = 0, quote = null, start = 0
+  for (let i = 0; i < selector.length; i++) {
+    const char = selector[i]
+    if (quote) { if (char === quote) quote = null; continue }
+    if (char === '"' || char === "'") quote = char
+    else if (char === "[" || char === "(") depth++
+    else if (char === "]" || char === ")") depth--
+    else if (char === "," && depth === 0) {
+      branches.push(selector.slice(start, i)); start = i + 1
+    }
+  }
+  branches.push(selector.slice(start))
+  return branches.map((branch) => branch.trim()
+    .replace(/\s+/g, " ")
+    .replace(/\s*([>+~])\s*/g, "$1")).filter(Boolean)
+}
+// Identity constraints of the target compound: identity
+// attributes with ANY operator (or bare presence), #id, .class
+// tokens and :has-text phrases, all case-folded. Tag names are
+// case-insensitive in HTML and a namespace prefix (*|button)
+// names the same element, so both normalize away.
+function selectorIdentityAttrs(branch) {
+  const target = stripExcludedPseudos(decodeCssEscapes(
+    selectorTargetCompound(branch)))
+  const tagMatch = target.match(
+    /^(?:\*|[a-zA-Z][\w-]*)(?:\|(\*|[a-zA-Z][\w-]*))?/)
+  const rawTag = tagMatch ? (tagMatch[1] ?? tagMatch[0]) : null
+  const tag = rawTag && rawTag !== "*" ? rawTag.toLowerCase() : null
+  const identities = []
+  for (const match of target.matchAll(
+    /\[\s*(?:(?:\*|[\w-]+)?\|)?(aria-label|data-testid|data-test|name|title|id|class)\s*(?:(\^=|\$=|\*=|~=|\|=|=)\s*(?:"([^"]*)"|'([^']*)'|([^\s\]]+?))(?:\s+[is])?)?\s*\]/gi))
+    identities.push({ tag, attr: match[1].toLowerCase(),
+      op: match[2] ?? null,
+      value: (match[3] ?? match[4] ?? match[5] ?? "").toLowerCase() })
+  for (const match of target.matchAll(/#([A-Za-z][A-Za-z0-9_-]*)/g))
+    identities.push({ tag, attr: "id", op: "=",
+      value: match[1].toLowerCase() })
+  const classScan = target
+    .replace(/"[^"]*"|'[^']*'/g, '""')
+    .replace(/\[[^\]]*\]/g, "")
+  for (const match of classScan.matchAll(/\.(-?[A-Za-z_][\w-]*)/g))
+    identities.push({ tag, attr: "class", op: "class-token",
+      value: match[1].toLowerCase() })
+  // Quoted and unquoted phrases alike: Playwright accepts
+  // :has-text(Send) with no quotes, and that spelling named the
+  // Send button while the quoted-only scan saw no text identity
+  // (H83-10). A /regex/ phrase is judged by its literal body.
+  for (const match of target.matchAll(
+    /:(?:has-text|text-is|text)\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)/gi)) {
+    const raw = (match[1] ?? match[2] ?? match[3] ?? "").trim()
+    const regexBody = /^\/(.*)\/[a-z]*$/s.exec(raw)
+    identities.push({ tag, attr: "text", op: "text",
+      value: (regexBody ? regexBody[1] : raw)
+        .trim().replace(/\s+/g, " ").toLowerCase() })
+  }
+  return identities
+}
+const constraintImpossible = (constraint) =>
+  (["^=", "$=", "*="].includes(constraint.op) && !constraint.value)
+  || (constraint.op === "~="
+    && (!constraint.value || /\s/.test(constraint.value)))
+function constraintMatchesValue(constraint, value) {
+  const needle = constraint.value
+  switch (constraint.op) {
+    case null: return true
+    case "=": return value === needle
+    case "~=": return value.split(/\s+/).includes(needle)
+    case "|=": return value === needle || value.startsWith(`${needle}-`)
+    case "^=": return needle !== "" && value.startsWith(needle)
+    case "$=": return needle !== "" && value.endsWith(needle)
+    case "*=": return needle !== "" && value.includes(needle)
+    default: return false
+  }
+}
+// Can one element satisfy both identity constraints? Judged by
+// what the operators can match, not by exact text: a prefix,
+// suffix, substring, word or dash constraint that can land on
+// the other control's value aliases it, and two compatible
+// patterns ([aria-label^="Se"] vs [aria-label$="nd"]) alias
+// each other. Class tokens and :has-text phrases are the
+// exception: classes are shared by design and text phrases are
+// substring searches, so those alias only on token equality /
+// phrase containment, never merely for coexisting.
+function identityConstraintsOverlap(left, right) {
+  if (left.tag && right.tag && left.tag !== right.tag) return false
+  // A :has-text phrase can land on the same button its aria-label
+  // names (has-text("Send") vs aria-label="Send message"), so text
+  // is judged against the label attributes too, not only itself.
+  if (left.attr !== right.attr) {
+    const [text, label] = left.op === "text" ? [left, right]
+      : right.op === "text" ? [right, left] : [null, null]
+    if (!text || !["aria-label", "title"].includes(label.attr)
+      || !text.value || constraintImpossible(label)) return false
+    if (label.op === null) return true
+    if (label.op === "=")
+      return label.value.includes(text.value)
+        || text.value.includes(label.value)
+    // A label pattern aliases the phrase only on direct evidence
+    // (has-text("Send") vs [aria-label^="Se"]); a pattern naming a
+    // different control ([aria-label^="Select model"] beside
+    // has-text("Cancel message")) stays a distinct control.
+    return label.value !== ""
+      && (text.value.includes(label.value)
+        || label.value.includes(text.value))
+  }
+  if (constraintImpossible(left) || constraintImpossible(right))
+    return false
+  if (left.op === "text" || right.op === "text")
+    return left.op === right.op && left.value !== ""
+      && (left.value.includes(right.value)
+        || right.value.includes(left.value))
+  if (left.op === "class-token" || right.op === "class-token") {
+    const [token, other] = left.op === "class-token"
+      ? [left, right] : [right, left]
+    if (other.op === "class-token") return token.value === other.value
+    if (other.op === null) return true
+    return constraintMatchesValue(other, token.value)
+      || (other.op === "=" && other.value.split(/\s+/)
+        .includes(token.value))
+  }
+  if (left.op === null || right.op === null) return true
+  if (left.op === "=") return constraintMatchesValue(right, left.value)
+  if (right.op === "=") return constraintMatchesValue(left, right.value)
+  const [a, b] = [left, right]
+  if (a.op === "~=" || b.op === "~=") return true
+  if (a.op === "|=" && b.op === "|=")
+    return a.value === b.value
+      || a.value.startsWith(`${b.value}-`)
+      || b.value.startsWith(`${a.value}-`)
+  if (a.op === "|=" || b.op === "|=") {
+    const [dash, pattern] = a.op === "|=" ? [a, b] : [b, a]
+    if (pattern.op !== "^=") return true
+    return `${dash.value}-`.startsWith(pattern.value)
+      || pattern.value.startsWith(`${dash.value}-`)
+  }
+  if (a.op === "^=" && b.op === "^=")
+    return a.value.startsWith(b.value) || b.value.startsWith(a.value)
+  if (a.op === "$=" && b.op === "$=")
+    return a.value.endsWith(b.value) || b.value.endsWith(a.value)
+  return true
+}
+// Spelling-normalized selector text for equality: case, quote
+// style, spacing around operators/combinators, namespace prefix
+// and attribute-group order never make one element two controls.
+function normalizeSelectorText(text) {
+  return decodeCssEscapes(text).trim().toLowerCase()
+    .replace(/'([^']*)'/g, '"$1"')
+    .replace(/\s+/g, " ")
+    .replace(/\s*([>+~])\s*/g, "$1")
+    .replace(/\[\s+/g, "[").replace(/\s+\]/g, "]")
+    .replace(/\s*(\^=|\$=|\*=|~=|\|=|=)\s*/g, "$1")
+    .replace(/\[\s*(?:\*|[\w-]+)?\|/g, "[")
+    .replace(/(^|[\s>+~,(])(?:\*|[\w-]+)?\|/g, "$1")
+    .replace(/(\[[^\]]*\])+/g, (groups) =>
+      groups.match(/\[[^\]]*\]/g).sort().join(""))
+}
+function normalizeTargetCompound(branch) {
+  let target = selectorTargetCompound(branch).trim()
+  const wrapped = target.match(/^:(?:is|where)\((.*)\)$/is)
+  if (wrapped && selectorBranches(wrapped[1]).length === 1)
+    target = wrapped[1].trim()
+  return normalizeSelectorText(target)
+}
+function assertNoDuplicateSelectors(merged) {
+  const entries = SELECTOR_CONTROL_SLOTS
+    .filter((slot) => typeof merged[slot] === "string")
+    .map((slot) => ({ slot, branches: selectorBranches(merged[slot]) }))
+  for (let i = 0; i < entries.length; i++)
+    for (let j = i + 1; j < entries.length; j++) {
+      const a = entries[i], b = entries[j]
+      const branchShared = a.branches.some((branch) =>
+        b.branches.some((other) =>
+          normalizeSelectorText(branch) === normalizeSelectorText(other)
+          || normalizeTargetCompound(branch)
+            === normalizeTargetCompound(other)))
+      const aIds = a.branches.flatMap(selectorTargetIds)
+      const bIds = b.branches.flatMap(selectorTargetIds)
+      const aTargets = a.branches.map(selectorTargetCompound)
+      const bTargets = b.branches.map(selectorTargetCompound)
+      const idShared = aIds.some((id) =>
+          bIds.some((other) => other.toLowerCase() === id.toLowerCase()))
+        || aTargets.some((target) =>
+          bIds.some((id) => selectorReferencesId(target, id)))
+        || bTargets.some((target) =>
+          aIds.some((id) => selectorReferencesId(target, id)))
+      const aIdentities = a.branches.flatMap(selectorIdentityAttrs)
+      const bIdentities = b.branches.flatMap(selectorIdentityAttrs)
+      const identityShared = aIdentities.some((left) =>
+        bIdentities.some((right) =>
+          identityConstraintsOverlap(left, right)))
+      if (!branchShared && !idShared && !identityShared) continue
+      const error = new Error(
+        `INVALID_SELECTORS: duplicate or aliased selector for distinct controls ${a.slot} and ${b.slot}; one element cannot be two controls; point each control at its reviewed element`)
+      Object.defineProperties(error, {
+        innerStage: { value: "selector-map", configurable: true },
+        nextStep: { value: `point ${a.slot} and ${b.slot} at distinct reviewed elements, then retry`,
+          configurable: true }
+      })
+      throw error
+    }
 }
 export function selectorMap(site, custom = {}) {
   // Provider-as-model gate: a provider control's options are
@@ -641,13 +1104,57 @@ export function selectorMap(site, custom = {}) {
     throw new Error("INVALID_SELECTORS: providerSelect is reviewed only where the site map declares it")
   const providerId = selectorIdOf(site.selectors.providerSelect)
   const modelId = selectorIdOf(site.selectors.modelSelect)
+  // Every model-picker field is judged, not only modelSelect: a
+  // custom trigger/options selector aliasing the provider element
+  // (exact, prefix, suffix or substring id pattern) is the same
+  // provider-as-model alias, and a custom provider/model id is
+  // protected exactly like the reviewed site ids.
+  const pickerSelectors = [custom.modelSelect, custom.modelTrigger,
+    custom.modelOptions]
+  const providerIds = [providerId, selectorIdOf(custom.providerSelect)]
+    .filter(Boolean)
+  const modelIds = [modelId, selectorIdOf(custom.modelSelect)]
+    .filter(Boolean)
   if (providerSelect && (custom.modelSelect === providerSelect
       || custom.providerSelect !== undefined
         && custom.providerSelect === (custom.modelSelect ?? site.selectors.modelSelect)
-      || providerId && selectorReferencesId(custom.modelSelect, providerId)
-      || modelId && selectorReferencesId(custom.providerSelect, modelId)))
-    throw new Error("INVALID_SELECTORS: the provider control can never be the model picker; provider options are not models")
+      || providerIds.some((id) => pickerSelectors
+        .some((selector) => selectorReferencesId(selector, id)))
+      || modelIds.some((id) =>
+        selectorReferencesId(custom.providerSelect, id))))
+    {
+      const error = new Error("INVALID_SELECTORS: the provider control can never be the model picker; provider options are not models; point the model picker at the reviewed model control and providerSelect at the reviewed provider control")
+      Object.defineProperties(error, {
+        innerStage: { value: "selector-map", configurable: true },
+        nextStep: { value: "point the model picker at the reviewed model control and providerSelect at the reviewed provider control, then retry",
+          configurable: true }
+      })
+      throw error
+    }
+  // Reviewed provider/model elements keep their identity even
+  // when their own slot is overridden away: send/composer/
+  // newChat (or any other slot) pointing at the reviewed
+  // #provider/#model element is the same alias the picker gate
+  // above refuses, through a slot that gate never judged.
+  for (const [slot, value] of Object.entries(custom)) {
+    if (typeof value !== "string") continue
+    if (providerId && slot !== "providerSelect"
+      && selectorReferencesId(value, providerId)
+      || modelId && slot !== "modelSelect"
+        && slot !== "providerSelect"
+        && selectorReferencesId(value, modelId)) {
+      const error = new Error(
+        `INVALID_SELECTORS: duplicate or aliased selector for distinct controls ${slot} and ${providerId && slot !== "providerSelect" && selectorReferencesId(value, providerId) ? "providerSelect" : "modelSelect"}; one element cannot be two controls; point each control at its reviewed element`)
+      Object.defineProperties(error, {
+        innerStage: { value: "selector-map", configurable: true },
+        nextStep: { value: `point ${slot} at its distinct reviewed element, then retry`,
+          configurable: true }
+      })
+      throw error
+    }
+  }
   const merged = mergeSelectorMaps(site.selectors, custom)
+  assertNoDuplicateSelectors(merged)
   const picker = PICKER_KEYS.filter((key) => merged[key])
   if (picker.length && (picker.length !== 3 || merged.modelSelect)) throw new Error("INVALID_MODEL_PICKER: configure either modelSelect or the complete custom picker")
   if (merged.pickerSearchFact && picker.length !== 3)
@@ -655,28 +1162,54 @@ export function selectorMap(site, custom = {}) {
   validateTurnMode(merged)
   return merged
 }
+// Reviewed model picker present: native modelSelect or the
+// complete modelTrigger/modelOptions/modelIdAttribute triple.
+export function pickerMapped(selectors) {
+  return Boolean(selectors?.modelSelect
+    || selectors?.modelTrigger && selectors?.modelOptions
+      && selectors?.modelIdAttribute)
+}
 // Closed-enum missing-control list for diagnostics/bug records:
-// control names only, never selector text. "busy or done" is the one
-// compound entry, exactly as requireChatMapping names it.
+// control names only, never selector text. "busy or done" and
+// "model picker" are the compound entries. A chat-shaped map
+// without a reviewed model picker is not chat-ready: no model
+// identity can be proven or selected, so reporting chatReady for
+// it (T3/AskAI/Infinall custom maps with only the chat controls
+// filled in) advertised a dispatchable surface with no catalogue
+// behind it. This full list is the site-readiness truth used by
+// mappingReport, requireSiteChatMapping and bug records.
 export function missingChatControls(selectors) {
   validateTurnMode(selectors)
   const answerKeys = turnModeOf(selectors) === "turn-pair" ? ["turn", "turnAnswer"] : ["assistant"]
   const missing = ["composer", "send", "newChat", ...answerKeys].filter((key) => !selectors[key])
   if (!selectors.busy && !selectors.done) missing.push("busy or done")
+  if (!pickerMapped(selectors)) missing.push("model picker")
   return Object.freeze(missing)
 }
+// Chat-lifecycle gate only (composer/send/newChat/answer/busy):
+// the ui.mjs lifecycle functions judge the turn surface, while
+// picker readiness is the site gate below — every runtime
+// dispatch/discovery/confirm path goes through
+// requireSiteChatMapping plus a catalogue-minted model, so a
+// picker-less map can never dispatch or confirm through them.
 export function requireChatMapping(selectors) {
   const missing = missingChatControls(selectors)
+    .filter((entry) => entry !== "model picker")
   if (missing.length) throw new Error(`BROWSER_MAPPING_REQUIRED: configure ${missing.join(", ")}; see docs/BROWSER-MAPPING.md`)
 }
 // Site-aware mapping gate. DeepSeek's reviewed map is the structural
 // driver, not CSS: it counts only with the untouched empty selector
 // map, so a partial custom CSS map can never half-enable or shadow
 // the driver, and generic CSS dispatch never fires for DeepSeek.
+// Every other site counts mapped only with the full chat lifecycle
+// AND a reviewed model picker.
 export function siteChatMapped(site, selectors = site?.selectors ?? {}) {
   if (site?.driver === "deepseek-structural")
     return Object.keys(selectors ?? {}).length === 0
-  try { requireChatMapping(selectors); return true } catch { return false }
+  try {
+    requireChatMapping(selectors)
+    return pickerMapped(selectors)
+  } catch { return false }
 }
 export function requireSiteChatMapping(site, selectors = site?.selectors ?? {}) {
   if (!siteChatMapped(site, selectors))
@@ -1529,9 +2062,49 @@ export function evaluateCandidateMapping(siteId, submission = {}) {
         rejected.push("locator-spec:modelSelect:label names the provider control, not a model picker")
       if (slot === "modelTrigger" && name && !/^select model\b/i.test(name))
         rejected.push("locator-spec:modelTrigger:label must be the Select model trigger")
+      // Role/label coherence per slot (H27-11): a bundle whose
+      // composer locator is a button labelled "Delete account" or
+      // whose send locator is a textbox previously read ready, so
+      // the reviewed-map change it justified could pin a destructive
+      // or non-dispatch control as the chat surface.
+      const ROLE_COHERENCE = {
+        composer: ["textbox"], send: ["button"],
+        newChat: ["button", "link"], assistant: ["group", "status"],
+        busy: ["button", "status"], error: ["alert", "status", "group"],
+        modelSelect: ["combobox", "listbox"],
+        providerSelect: ["combobox", "listbox"],
+        modelTrigger: ["button", "combobox"],
+        modelOptions: ["option", "menuitem", "menuitemradio", "group"],
+        turn: ["group"], turnAnswer: ["group"]
+      }
+      if (ROLE_COHERENCE[slot] && !ROLE_COHERENCE[slot].includes(role))
+        rejected.push(`locator-spec:${slot}:role-must-be-${ROLE_COHERENCE[slot].join("-or-")}`)
+      const LABEL_COHERENCE = {
+        composer: /\b(message|prompt|ask|chat|input|type)\b/i,
+        send: /\b(send|ask|submit)\b/i,
+        newChat: /\bnew (chat|conversation|thread)\b|start a new/i,
+        assistant: /\b(assistant|answer|response|reply)\b/i,
+        busy: /\b(stop|cancel|generating|in progress)\b/i,
+        error: /\b(error|alert|failed|failure)\b/i,
+        modelOptions: /\bmodel\b/i,
+        turnAnswer: /\b(assistant|answer|response|reply)\b/i
+      }
+      if (name && LABEL_COHERENCE[slot]
+          && !LABEL_COHERENCE[slot].test(name))
+        rejected.push(`locator-spec:${slot}:label-does-not-name-the-${slot}-control`)
     }
     for (const slot of CANDIDATE_REQUIRED_LOCATORS[siteId])
       if (!seenSlots.has(slot)) missing.push(`locator-spec:${slot}`)
+    // Picker locator evidence must match the selector mechanism
+    // (H27-11): AskAI/Infinall bundles previously needed no picker
+    // locator at all, so a complete bundle could justify a reviewed
+    // map whose model picker had never been located by role/label.
+    if (provided.modelSelect && !seenSlots.has("modelSelect"))
+      missing.push("locator-spec:modelSelect")
+    if (provided.modelTrigger && !seenSlots.has("modelTrigger"))
+      missing.push("locator-spec:modelTrigger")
+    if (provided.modelOptions && !seenSlots.has("modelOptions"))
+      missing.push("locator-spec:modelOptions")
   }
   // Catalogue shape: duplicates/groups are identity facts, not counts
   // to hardcode. Conflicting duplicates or an incomplete grouped
@@ -1581,12 +2154,19 @@ export function evaluateCandidateMapping(siteId, submission = {}) {
         missing.push("catalogue:showMoreState:expanded-or-absent-proven (partial grouped picker fails incomplete)")
     }
   }
-  // Challenge/dialog outcome: human-cleared or proven absent only.
+  // Challenge/dialog outcome: human-cleared or proven absent only,
+  // for every candidate site. AskAI/Infinall bundles previously
+  // skipped this block entirely, so a supplied challenge outcome
+  // (present, driver-solved, dispatched turn resent) was ignored
+  // and a bundle with no challenge evidence at all read ready.
+  // Their kinds are their entry-gate ids, so gate/challenge
+  // coherence below judges the same gate in both places.
   // Present/timeout is a stop; driver solving/bypassing or resending
   // a dispatched turn is rejected outright.
-  if (siteId === "g4f" || siteId === "t3-chat") {
+  {
     const challenge = isPlainObject(submission.challenge) ? submission.challenge : null
-    const kind = siteId === "g4f" ? "ai-dialog" : "invisible-hcaptcha"
+    const kind = { g4f: "ai-dialog", "t3-chat": "invisible-hcaptcha",
+      askai: "signup-trial", infinall: "cloudflare-verifying" }[siteId]
     if (!challenge) missing.push(`challenge:${kind}-outcome-unproven`)
     else {
       for (const key of Object.keys(challenge))
@@ -1650,12 +2230,16 @@ export function evaluateCandidateDriverState(siteId, observation = {}) {
     else if (observation.gatePresent !== undefined
         && typeof observation.gatePresent !== "boolean")
       reasons.push("entry-gate-state-unproven:owner-decision-required")
-    // Challenge (T3 invisible hCaptcha): only human-cleared or
-    // absent-proven clears it; present/timeout/unknown and every
-    // malformed/absent state on T3 stop, never solved or resent.
+    // Challenge (T3 invisible hCaptcha, Infinall Cloudflare
+    // verifying, AskAI's unobserved signed-in challenge surface):
+    // only human-cleared or absent-proven clears it;
+    // present/timeout/unknown and every malformed/absent state on
+    // those sites stop, never solved or resent. An omitted
+    // challengeState on AskAI/Infinall is unproven, not clear.
+    // (G4F's dialog is judged by dialogPresent above.)
     if (["present", "timeout", "unknown"].includes(observation.challengeState))
       reasons.push(`challenge-${observation.challengeState}:stop-report-never-resend`)
-    else if (siteId === "t3-chat"
+    else if (siteId !== "g4f"
         && !["human-cleared", "absent-proven"].includes(observation.challengeState))
       reasons.push("challenge-state-unproven:stop-report-never-resend")
     else if (observation.challengeState !== undefined
@@ -2030,11 +2614,10 @@ export const SITE_SURFACES = Object.freeze({
 // anonymous landing page even though no guest chat exists there.
 export function mappingReport(site, selectors) {
   const surface = SITE_SURFACES[site.id]
-  let missing = []
-  try { requireChatMapping(selectors) } catch (error) {
-    const match = /configure ([^;]+);/.exec(String(error?.message || ""))
-    missing = match ? match[1].split(", ") : [String(error?.message || "INVALID").split(":")[0]]
-  }
+  // Full readiness list, picker included: a chat-shaped map with
+  // no reviewed picker is missing "model picker" and never
+  // chatReady, however complete its chat controls are.
+  let missing = [...missingChatControls(selectors)]
   const driverReady = site.driver === "deepseek-structural"
     && Object.keys(selectors).length === 0
   if (driverReady) missing = []
@@ -2046,14 +2629,13 @@ export function mappingReport(site, selectors) {
   if (structuralOnly && !driverReady && !missing.length)
     missing = ["deepseek-structural-driver"]
   const pickerReady = driverReady || (!structuralOnly
-    && Boolean(selectors.modelSelect
-      || selectors.modelTrigger && selectors.modelOptions && selectors.modelIdAttribute))
+    && pickerMapped(selectors))
   const guestChat = surface?.auth.guestChat ?? "unknown"
   return {
     site: site.id,
     turnMode: turnModeOf(selectors),
     chatReady: driverReady
-      || (!structuralOnly && missing.length === 0),
+      || (!structuralOnly && missing.length === 0 && pickerReady),
     missing,
     pickerReady,
     driver: driverReady ? site.driver : null,

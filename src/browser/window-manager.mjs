@@ -101,6 +101,17 @@ const CONVERSATION_KEY = /^[A-Za-z0-9._:-]{1,256}$/
 const CONTROL = /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\u200e\u200f]/
 
 const fail = (code, detail) => new Error(`${code}: ${detail}`)
+// W2: no host/tab/checkpoint await may wedge the serial admission
+// chain or dispose forever.
+async function bounded(promise, ms, fallback) {
+  let timer
+  try {
+    return await Promise.race([
+      Promise.resolve(promise).catch(() => fallback),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(fallback), ms) })
+    ])
+  } finally { clearTimeout(timer) }
+}
 const digest16 = (text) =>
   createHash("sha256").update(text).digest("hex").slice(0, 16)
 
@@ -243,6 +254,15 @@ export class WindowManager {
   // operation ends: restore the single window, front the exact tab,
   // re-assert its label. Never navigates, never clicks, never solves.
   async surfaceForChallenge(leaseOrRef) {
+    // H82-8: a released/stale lease must never front the tab a
+    // successor lease now owns. A lease object is honoured only
+    // while it is still the record's current lease; a plain
+    // {siteId, accountSlot} ref keeps the lookup path.
+    if (leaseOrRef?._record
+        && (leaseOrRef.released
+          || leaseOrRef._record.leasedBy !== leaseOrRef))
+      throw fail("BROWSER_WINDOW_CLOSED",
+        "this tab lease was released or superseded; it cannot surface a challenge on a tab another lease owns")
     const record = leaseOrRef?._record
       ?? this.#tabs.get(siteTabKey(leaseOrRef?.siteId, leaseOrRef?.accountSlot ?? "default"))
     if (!this.#window || !record || record.dead || record.tab.isClosed?.())
@@ -250,7 +270,7 @@ export class WindowManager {
         "the browser window is closed; it cannot surface a challenge or drive the UI")
     await this.focusWindow()
     await record.tab.bringToFront()
-    await record.tab.setTitle?.(record.label).catch(() => {})
+    await bounded(record.tab.setTitle?.(record.label), 2_000, null)
     return { surfaced: true, windowState: "normal", label: record.label }
   }
 
@@ -287,7 +307,7 @@ export class WindowManager {
         throw fail("BROWSER_WINDOW_TAB_BUSY",
           "the site tab is leased to active work; release it before closing")
       if (record.checkpoint) {
-        const id = await record.checkpoint().catch(() => null)
+        const id = await bounded(record.checkpoint(), 10_000, null)
         if (!id) throw fail("BROWSER_WINDOW_CHECKPOINT_REQUIRED",
           "the tab's checkpoint did not complete; the tab was kept")
         this.#rememberResumable(record, id)
@@ -369,7 +389,7 @@ export class WindowManager {
     for (const record of this.#tabs.values()) record.dead = true
     this.#tabs.clear()
     this.#unmanaged.clear()
-    await win?.close?.().catch(() => {})
+    await bounded(win?.close?.(), 10_000, null)
   }
 
   // ---- queue + admission ---------------------------------------------------
@@ -470,6 +490,20 @@ export class WindowManager {
       }
       const outcome = await this.#tryAdmit(request, blockedOn,
         launchError)
+      // W1: abort/timeout during admission settled the waiter;
+      // a lease minted meanwhile must be released, never orphaned
+      // holding the tab forever.
+      if (waiter.settled) {
+        // H82-7/9: the lease was minted for a waiter that already
+        // timed out/aborted, so it was never delivered: release it
+        // (never orphaned holding the tab), restore any resumable
+        // descriptor it consumed, and clear the never-started
+        // request's per-lease record state so its checkpoint hook /
+        // conversation claim cannot gate the tab forever.
+        if (outcome.lease) await this.#abandonLease(outcome.lease)
+          .catch(() => {})
+        continue
+      }
       if (outcome.lease) {
         this.#removeWaiter(waiter)
         this.#settle(waiter, null, outcome.lease)
@@ -515,7 +549,7 @@ export class WindowManager {
       return { error: fail("BROWSER_WINDOW_CLOSED",
         "the window manager was disposed; nothing was opened") }
     let tab
-    try { tab = await win.newTab() }
+    try { tab = await bounded(win.newTab(), 15_000, null); if (!tab) throw new Error('new-tab-timeout') }
     catch {
       return { error: fail("BROWSER_WINDOW_LAUNCH_FAILED",
         "a tab could not be opened in the browser window; nothing was sent"),
@@ -547,34 +581,78 @@ export class WindowManager {
   async #lease(record, request) {
     if (this.#disposed)
       throw fail("BROWSER_WINDOW_CLOSED", "the window manager was disposed")
-    // Every lease binds the site's cookie jar to its account,
-    // including catalogue reuse relabeling the shared tab.
-    this.#jarOwner.set(request.siteId, request.accountSlot)
-    // Catalogue reuse relabels the shared tab for the new site/account.
-    record.siteId = request.siteId
-    record.accountSlot = request.accountSlot
-    // Record state is per-lease, never inherited: a stale model
-    // label, conversation identity or checkpoint hook from the
-    // previous lease/account must not leak into this one (a stale
-    // checkpoint hook would gate suspend/close on the wrong
-    // account's checkpoint, a stale conversationKey would
-    // checkpoint-gate a tab holding no conversation).
-    record.modelLabel = request.modelLabel
-    record.conversationKey = request.conversationKey
-    record.holdsConversation = request.conversationKey !== null
-    record.checkpoint = request.checkpoint ?? null
-    record.label = tabLabel(record)
-    record.lastUsedAt = this.#clock()
-    record.seq = ++this.#seq
-    await record.tab.setTitle?.(record.label).catch(() => {})
-    if (this.#disposed || record.dead)
-      throw fail("BROWSER_WINDOW_CLOSED", "the window manager was disposed")
-    const descriptorKey = this.#descriptorKey(record)
-    const descriptor = this.#resumable.get(descriptorKey)
-    if (descriptor) this.#resumable.delete(descriptorKey)
+    // H82-7: capture the record's prior per-lease state so a lease
+    // that fails mid-mint (dispose/tab death during relabel)
+    // restores it instead of leaving the dead request's
+    // conversation/checkpoint claim gating the tab forever.
+    const prior = {
+      siteId: record.siteId, accountSlot: record.accountSlot,
+      modelLabel: record.modelLabel,
+      conversationKey: record.conversationKey,
+      holdsConversation: record.holdsConversation,
+      checkpoint: record.checkpoint, label: record.label,
+      lastUsedAt: record.lastUsedAt, seq: record.seq
+    }
+    try {
+      // Every lease binds the site's cookie jar to its account,
+      // including catalogue reuse relabeling the shared tab.
+      this.#jarOwner.set(request.siteId, request.accountSlot)
+      // Catalogue reuse relabels the shared tab for the new site/account.
+      record.siteId = request.siteId
+      record.accountSlot = request.accountSlot
+      // Record state is per-lease, never inherited: a stale model
+      // label, conversation identity or checkpoint hook from the
+      // previous lease/account must not leak into this one (a stale
+      // checkpoint hook would gate suspend/close on the wrong
+      // account's checkpoint, a stale conversationKey would
+      // checkpoint-gate a tab holding no conversation).
+      record.modelLabel = request.modelLabel
+      record.conversationKey = request.conversationKey
+      record.holdsConversation = request.conversationKey !== null
+      record.checkpoint = request.checkpoint ?? null
+      record.label = tabLabel(record)
+      record.lastUsedAt = this.#clock()
+      record.seq = ++this.#seq
+      await bounded(record.tab.setTitle?.(record.label), 2_000, null)
+      if (this.#disposed || record.dead)
+        throw fail("BROWSER_WINDOW_CLOSED", "the window manager was disposed")
+    } catch (error) {
+      Object.assign(record, prior)
+      throw error
+    }
+    // H82-9: only a site (conversation) lease may consume the
+    // resumable checkpoint descriptor. A catalogue or parallel
+    // lease naming the same site/account/conversation deleted the
+    // descriptor, so the real conversation reopened with no
+    // resumedFromCheckpoint proof.
+    let descriptor = null
+    if (record.kind === "site") {
+      const descriptorKey = this.#descriptorKey(record)
+      descriptor = this.#resumable.get(descriptorKey) ?? null
+      if (descriptor) this.#resumable.delete(descriptorKey)
+    }
     const lease = new TabLease(this, record, descriptor?.checkpointId ?? null)
     record.leasedBy = lease
     return lease
+  }
+
+  // Release a lease minted for an already-settled waiter (queue
+  // timeout/abort during admission): restore its consumed
+  // descriptor and clear the never-delivered request's per-lease
+  // state once the tab is unleased again.
+  async #abandonLease(lease) {
+    const record = lease._record
+    if (lease.resumedFromCheckpoint && record.kind === "site")
+      this.#rememberResumable(record, lease.resumedFromCheckpoint)
+    await lease.release().catch(() => {})
+    if (!record.leasedBy && !record.dead && record.kind !== "parallel") {
+      record.modelLabel = null
+      record.conversationKey = null
+      record.holdsConversation = false
+      record.checkpoint = null
+      record.label = tabLabel(record)
+      await bounded(record.tab.setTitle?.(record.label), 2_000, null)
+    }
   }
 
   // ---- window lifecycle ----------------------------------------------------
@@ -584,7 +662,7 @@ export class WindowManager {
     if (this.#launching) return this.#launching
     this.#launching = (async () => {
       let win
-      try { win = await this.#host.launch() }
+      try { win = await bounded(this.#host.launch(), 30_000, null); if (!win) throw new Error('launch-timeout') }
       catch {
         throw fail("BROWSER_WINDOW_LAUNCH_FAILED",
           "the browser window could not be opened; check the local Chrome/Edge install and graphical desktop. Nothing was sent.")
@@ -656,7 +734,7 @@ export class WindowManager {
     // holding a conversation without one can never suspend.
     if (record.holdsConversation || record.checkpoint) {
       checkpointId = record.checkpoint
-        ? await record.checkpoint().catch(() => null) : null
+        ? await bounded(record.checkpoint(), 10_000, null) : null
       if (!checkpointId) return null
     }
     this.#rememberResumable(record, checkpointId)
@@ -680,7 +758,7 @@ export class WindowManager {
   async #closeRecord(record) {
     record.dead = true
     if (this.#tabs.get(record.key) === record) this.#tabs.delete(record.key)
-    await record.tab.close?.().catch(() => {})
+    await bounded(record.tab.close?.(), 5_000, null)
   }
 
   // ---- lease callbacks (called by TabLease) ----------------------------------
@@ -749,22 +827,34 @@ class TabLease {
       throw fail("BROWSER_WINDOW_CLOSED",
         "the browser window or tab is closed; it cannot drive the UI and nothing was resent. Reopen and resume from the checkpoint.")
   }
+  // H82-8: mutators require CURRENT ownership, not just a live
+  // tab: a released lease whose tab was reused by a successor
+  // must not relabel it, replace its checkpoint hook, or claim
+  // its conversation identity.
+  assertCurrent() {
+    this.assertLive()
+    if (this._record.leasedBy !== this)
+      throw fail("BROWSER_WINDOW_CLOSED",
+        "this tab lease was released or superseded; it cannot mutate a tab another lease owns")
+  }
   // Model switching happens inside the site tab: relabel only, the
   // caller then selects the model in the site's own picker. Never a
   // new tab, never a new window.
   async switchModel(modelLabel) {
-    this.assertLive()
+    this.assertCurrent()
     this._record.modelLabel = cleanModelLabel(modelLabel)
     this._record.label = tabLabel(this._record)
-    await this._record.tab.setTitle?.(this._record.label).catch(() => {})
+    await bounded(this._record.tab.setTitle?.(this._record.label), 2_000, null)
     return this._record.label
   }
   setCheckpoint(checkpoint) {
+    this.assertCurrent()
     if (typeof checkpoint !== "function")
       throw fail("INVALID_WINDOW_TAB_REQUEST", "checkpoint must be a function")
     this._record.checkpoint = checkpoint
   }
   markConversation(conversationKey) {
+    this.assertCurrent()
     if (typeof conversationKey !== "string" || !CONVERSATION_KEY.test(conversationKey))
       throw fail("INVALID_WINDOW_TAB_REQUEST",
         "conversationKey must be a bounded opaque token")

@@ -1,6 +1,7 @@
 import { access, lstat, stat } from "node:fs/promises"
 import { constants } from "node:fs"
-import { SITES, selectorMap, mappingReport } from "./browser/sites.mjs"
+import { join } from "node:path"
+import { SITES, selectorMap, mappingReport, failClosedSiteDetail } from "./browser/sites.mjs"
 import { readBrowserConfig, configTrustReport, executablePathIssues } from "./browser/config.mjs"
 import { profileRoot, ensureProfileRootMigrated } from "./browser/profiles.mjs"
 import { validateOptions } from "./browser/runtime.mjs"
@@ -14,6 +15,60 @@ import { localFileTrustIssues, readBoundedLocalText, trustIssueRefuses } from ".
 import { EXISTING_BROWSER_CHAT_SITES, sendExistingBrowserCommand } from "./browser/existing-browser.mjs"
 import { existingBrowserDoctorGuidance } from "./browser/existing-browser-guidance.mjs"
 
+// Exact config-migration refusal evidence (profiles.mjs
+// migrationDetail), allowlisted before doctor shows it: only the
+// known code/inner stages/config file names pass, and why/nextStep
+// must be bounded single-line text with no path separator, so a
+// config value interpolated into the producer's why (e.g. an
+// unknown site key) can never smuggle a local path or secret into
+// doctor output. Anything else degrades to a precise generic
+// why/next step at the same inner stage, never to silence.
+const MIGRATION_DETAIL_STAGES = new Set(["config-migration-parse",
+  "config-migration-shape", "config-migration-accounts-conflict"])
+const MIGRATION_DETAIL_FILES = new Set(["browser.json",
+  "connections.json", "accounts.json"])
+const MIGRATION_SECRETISH = /(?:bearer|cookie|token|password|passwd|secret|api[-_ ]?key|authorization|credential|session|private[-_ ]?key|\bsk-[A-Za-z0-9]|(?:sk|rk|pk|whsec|npm|pypi|dapi)[_-][A-Za-z0-9])/i
+const boundedMigrationText = (value) => {
+  if (typeof value !== "string" || !value.length || value.length > 400
+    || /[\u0000-\u001f\u007f/\\]/.test(value)) return null
+  // H70-7: the producer interpolates an unknown config site key
+  // into why; a quoted segment is kept only when it is a known
+  // site id, anything else (a secret phrase planted as a key)
+  // is redacted, and secret-shaped wording anywhere degrades the
+  // whole text to the generic why/next step.
+  const redacted = value.replace(/'[^']*'/g, (quoted) =>
+    SITES.some((site) => site.id === quoted.slice(1, -1))
+      ? quoted : "'[redacted]'")
+  if (MIGRATION_SECRETISH.test(redacted)
+    || /(?:\p{Nd}[\p{Nd} ()._-]*){5,}\p{Nd}/u.test(redacted)) return null
+  // H81-9/H23-7: unquoted PII/secret shapes are not guidance either:
+  // an email, URL or long opaque run interpolated into why/nextStep
+  // (a config site key need not be quoted to leak) degrades the
+  // whole text to the generic why/next step at the same stage.
+  if (/@|https?:|www\./i.test(redacted)) return null
+  for (const part of redacted.split(/\s+/)) {
+    const core = part.replace(/[^\p{L}\p{N}]/gu, "")
+    if (core.length >= 16 && /\p{L}/u.test(core)
+      && /\p{Nd}/u.test(core)) return null
+    if (core.length >= 24) return null
+  }
+  return redacted
+}
+export function sanitizedMigrationDetail(rootMigration) {
+  const raw = rootMigration?.migrationDetail
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null
+  if (rootMigration.code !== "BROWSER_PROFILE_MIGRATION_CONFLICT"
+    || raw.code !== "BROWSER_PROFILE_MIGRATION_CONFLICT") return null
+  const innerStage = MIGRATION_DETAIL_STAGES.has(raw.innerStage)
+    ? raw.innerStage : "config-migration"
+  const file = MIGRATION_DETAIL_FILES.has(raw.file) ? raw.file : null
+  const why = boundedMigrationText(raw.why)
+    ?? "the old and current config files could not be merged safely, so both were left untouched"
+  const nextStep = boundedMigrationText(raw.nextStep)
+    ?? "compare the old and current config files, keep the one you want as current and move the other aside yourself (both files were left untouched), then run doctor again"
+  return { code: raw.code, innerStage, file, why, nextStep }
+}
+
 // Security warnings are checks with ok:true and warning:true: they
 // never fail the report by themselves, but they are always shown.
 // Pure and exported so the Windows branch is fixture-testable.
@@ -21,7 +76,7 @@ import { existingBrowserDoctorGuidance } from "./browser/existing-browser-guidan
 // and the legacy browser.json (kind + issue codes + site IDs only);
 // doctor warns about legacy executablePath/selectors and about trust
 // problems in either file, even when the legacy values are shadowed
-// per-site or the file is refused. Paths/values are never shown.
+// per option or the file is refused. Paths/values are never shown.
 const ISSUE_PHRASES = {
   "file-symlink": "the file is a symlink",
   "dir-symlink": "its directory is a symlink",
@@ -88,13 +143,13 @@ export function securityWarnings({
     if (source.executableSiteIds?.length) warnings.push({
       id: "legacy-config-executable-path", ok: true, warning: true,
       detail: `executablePath is present in the legacy browser.json for site(s) ${source.executableSiteIds.join(", ")}: `
-        + "legacy config is still read under the current config (new config wins per site), and executablePath is code-adjacent. "
+        + "legacy config is still read under the current config (new config wins per option), and executablePath is code-adjacent. "
         + "Migrate it into the current browser.json yourself or remove it from the legacy file. The value is not shown."
     })
     if (source.selectorSiteIds?.length) warnings.push({
       id: "legacy-config-selectors", ok: true, warning: true,
       detail: `custom selectors are present in the legacy browser.json for site(s) ${source.selectorSiteIds.join(", ")}: `
-        + "legacy config is still read under the current config (new config wins per site), and selectors steer clicks and "
+        + "legacy config is still read under the current config (new config wins per option), and selectors steer clicks and "
         + "answer extraction. Migrate only reviewed selectors into the current browser.json yourself or remove them from the "
         + "legacy file. The values are not shown."
     })
@@ -219,7 +274,21 @@ export function modelReadiness({
     : null
 
   let toolCall, nextAction
-  if (mapState === "invalid") {
+  // H39-5: a supplied-but-invalid account selector fails closed
+  // here too, not only in accountReadiness: dropping it would
+  // offer the omitted (default-account) model-test command for a
+  // different account than the caller named.
+  const invalidAccountSelector = accountId !== undefined
+    && accountId !== null && identity.accountId === null
+  if (invalidAccountSelector) {
+    toolCall = { advertised: false, reason: "account-id-invalid",
+      detail: `the supplied account selector for ${siteId} is not a valid account id (inner stage account-default-selection), so no default-account command is offered and nothing is advertised; the invalid value is not shown` }
+    nextAction = { id: "fix-account-selector",
+      summary: "Use the exact account id from the accounts list, or omit the selector only for the one active account",
+      command: null,
+      steps: ["List accounts in your host and copy the exact account id",
+        "Retry with that exact selector; do not omit it unless this is the single active account"] }
+  } else if (mapState === "invalid") {
     toolCall = { advertised: false, reason: "map-invalid",
       detail: `site options/selectors are invalid (${mapError}); defaults are not substituted and nothing is advertised` }
     nextAction = { id: "fix-browser-config",
@@ -229,19 +298,22 @@ export function modelReadiness({
         "Run: maxrouter doctor --json",
         "Only continue when this site's map state is ready"] }
   } else if (mapState === "missing" || mapState === "unknown") {
+    const failClosed = existingUnsupported
+      ? failClosedSiteDetail(siteId, "discovery")
+      : mapError === "BROWSER_MAPPING_REQUIRED"
+        ? failClosedSiteDetail(siteId, "discovery", "isolated") : null
     toolCall = { advertised: false, reason: "map-missing",
       detail: mapState === "unknown"
         ? "site map state is unknown here, so no model or tool_call is advertised"
-        : existingUnsupported
-          ? `existing-browser mode is not wired for ${siteId} (no reviewed chat map on that surface); chat and model discovery fail closed there`
-          : `no reviewed chat map for ${siteId} (missing: ${missing.join(", ") || "chat selectors"}); chat and model discovery fail closed` }
-    nextAction = existingUnsupported
-      ? { id: "remove-existing-browser-or-complete-map",
-          summary: `Set existingBrowser to false for ${siteId} in browser.json to explicitly use the isolated browser (a second Chrome window), or complete a reviewed selector map first; existing-browser discovery/chat fail closed until that wiring exists`,
-          command: "maxrouter doctor --json",
-          steps: [`Set existingBrowser to false for ${siteId} in browser.json (or keep the default tab mode and accept fail-closed on that surface)`,
-            "Run: maxrouter doctor --json",
-            `Only continue when ${siteId}'s map state is ready`] }
+        : failClosed ? failClosed.message
+        : `no reviewed chat map for ${siteId} (missing: ${missing.join(", ") || "chat selectors"}); chat and model discovery fail closed` }
+    nextAction = failClosed
+      ? { id: "complete-reviewed-map",
+          summary: `Next step: ${failClosed.nextStep}. Inner stage: ${failClosed.innerStage}. Zero models are advertised until then; signing in or switching browser mode alone will not enable ${siteId}`,
+          command: `maxrouter inspect ${siteId}`,
+          steps: [`Collect the reviewed evidence named in the next step for ${siteId} (manual sign-in/Observe only preserves the session for mapping)`,
+            "Add only evidenced selectors/driver wiring in a reviewed change (docs/BROWSER-MAPPING.md)",
+            "Run: maxrouter doctor --json and confirm this site's map state is ready"] }
       : { id: "complete-reviewed-map",
           summary: `Complete a reviewed selector map for ${siteId}; no model test can run before that`,
           command: `maxrouter inspect ${siteId}`,
@@ -257,6 +329,19 @@ export function modelReadiness({
       steps: [`Run: maxrouter inspect ${siteId} and review the model picker controls`,
         "Add the evidenced picker selectors to browser.json (docs/BROWSER-MAPPING.md)",
         "Run: maxrouter doctor --json and confirm pickerReady is true"] }
+  } else if (mapState === "candidate" && identityExact) {
+    // M34-8: a candidate structural driver is not a reviewed map;
+    // neither an owner tool opt-in nor a tier claim read beside it
+    // advertises tool_call until the map/driver is reviewed and
+    // live-proven for this exact identity.
+    toolCall = { advertised: false, reason: "candidate-driver-unreviewed",
+      detail: "candidate structural driver only (not a reviewed map, liveChatVerified=false, live plugin proof pending owner sign-in), so no tool_call is advertised for this identity even with an owner opt-in or a recorded tier; opt-in is not a reviewed-map claim" }
+    nextAction = { id: "complete-reviewed-map",
+      summary: `Complete the reviewed map/driver proof for ${siteId} before enabling tools; do not rely on the candidate driver or an opt-in alone`,
+      command: `maxrouter inspect ${siteId}`,
+      steps: [`Run: maxrouter inspect ${siteId} signed in manually and review the observed controls`,
+        "Add only evidenced selectors/driver wiring in a reviewed change (docs/BROWSER-MAPPING.md)",
+        "Run: maxrouter doctor --json and confirm this site's map state is ready, then re-check this exact identity"] }
   } else if (!identityExact) {
     toolCall = { advertised: false, reason: "identity-required",
       detail: (mapState === "candidate"
@@ -392,10 +477,41 @@ function accountProjection(account = {}) {
  * `state: "unknown"` (offline doctor) delegates without inventing a
  * connection state.
  */
-export function accountReadiness({ site, account = {}, ...rest } = {}) {
-  const projected = accountProjection(account)
-  const base = modelReadiness({ site,
-    accountId: projected.isDefault ? null : projected.accountId, ...rest })
+export function accountReadiness({ site, account = {},
+  ambiguousDefaultCount = null, accountId: _sharedAccountId, ...rest } = {}) {
+  // H43-9: a shared/top-level accountId never overrides this
+  // account's own selector; the projected account is the only
+  // identity a per-account readiness command may name.
+  const rawProjected = accountProjection(account)
+  // H70 beyond-cap: a supplied-but-invalid account selector must
+  // never fall back to the omitted (default-account) selector in
+  // readiness commands; fail closed naming the selector stage.
+  const suppliedId = account?.accountId ?? account?.id
+  if (suppliedId !== undefined && suppliedId !== null
+    && rawProjected.accountId === null) {
+    const base = modelReadiness({ site, ...rest, accountId: null })
+    return { ...base, account: { ...rawProjected, isDefault: false },
+      toolCall: { advertised: false, reason: "account-id-invalid",
+        detail: `the supplied account selector for ${base.site} is not a valid account id (inner stage account-default-selection), so no default-account command is offered and nothing is advertised; the invalid value is not shown` },
+      nextAction: { id: "fix-account-selector",
+        summary: "Use the exact account id from the accounts list, or omit the selector only for the one active account",
+        command: null,
+        steps: ["List accounts in your host and copy the exact account id",
+          "Retry with that exact selector; do not omit it unless this is the single active account"] } }
+  }
+  // Ambiguous default selection (cycle 57 H56-11): when the site
+  // does not have exactly one active account, the omitted MCP
+  // `account` selector does not name this account, so it is never
+  // projected as the default and its readiness is keyed by the
+  // exact accountId selector instead of the omitted one.
+  const ambiguousDefault = Number.isInteger(ambiguousDefaultCount)
+    && ambiguousDefaultCount >= 0 && ambiguousDefaultCount !== 1
+  const projected = ambiguousDefault
+    ? { ...rawProjected, isDefault: false, ambiguousDefault: true,
+        activeAccountCount: ambiguousDefaultCount }
+    : rawProjected
+  const base = modelReadiness({ site, ...rest,
+    accountId: projected.isDefault ? null : projected.accountId })
   const named = { ...base, account: projected }
   const siteId = base.site
   const label = projected.label
@@ -427,6 +543,16 @@ export function accountReadiness({ site, account = {}, ...rest } = {}) {
         "Complete the website's own sign-in yourself (including its Google button where offered); the plugin never asks for your password",
         "Or choose Paste own-site cookies and use the masked prompt for this site only",
         "After signing in, refresh models; other accounts are not affected"] } }
+  if (ambiguousDefault) return { ...named,
+    toolCall: { advertised: false,
+      reason: "ambiguous-default-account",
+      detail: `${ambiguousDefaultCount} accounts on ${siteId} are marked active/default (inner stage account-default-selection), so the omitted account selector does not prove ${label} is the account a host call would use; no model or tool_call is advertised for ${label} until exactly one account is active or every call names its exact selector` },
+    nextAction: { id: "select-account-explicitly",
+      summary: `${label}: make exactly one ${siteId} account active, or select this account explicitly on every call`,
+      command: null,
+      steps: [`Select this account explicitly with account: ${JSON.stringify(projected.accountId)} on MaxRouter model/status/chat calls for ${siteId}; do not omit the account selector while ${ambiguousDefaultCount} accounts are marked active`,
+        `Or in your host, open MaxRouter · ${siteId} and make exactly one account active (the omitted selector then names that one account)`,
+        "Then refresh models and follow the readiness next step for the exact model on that one account"] } }
   return { ...named,
     nextAction: { ...base.nextAction,
       summary: `${label}: ${base.nextAction.summary}` } }
@@ -435,7 +561,10 @@ export function accountReadiness({ site, account = {}, ...rest } = {}) {
  * Project every account of one site, in index order. Each account may
  * carry its own model/auth/tested identity; the site map is shared.
  * Duplicate or missing accountIds/indexes fail closed
- * (BROWSER_ACCOUNT_INVALID) instead of merging two accounts.
+ * (BROWSER_ACCOUNT_INVALID) instead of merging two accounts. A site
+ * without exactly one active account (H56-11) never projects two
+ * defaults: the affected accounts fail closed above with the exact
+ * selector next step instead of a false-green default readiness.
  */
 export function accountsReadiness({ site, accounts = [], ...shared } = {}) {
   if (!Array.isArray(accounts)) throw new Error("BROWSER_ACCOUNT_INVALID")
@@ -449,8 +578,15 @@ export function accountsReadiness({ site, accounts = [], ...shared } = {}) {
     seenIds.add(projected.accountId); seenIndexes.add(projected.index)
     return { projected, account, identity: { model, auth, mode, modality, provider, tested, toolOptIn } }
   })
+  const activeCount = entries
+    .filter((entry) => entry.projected.active).length
+  const defaultBroken = entries.length > 1 && activeCount !== 1
   return entries.sort((a, b) => a.projected.index - b.projected.index)
-    .map(({ account, identity }) => accountReadiness({ site, account, ...shared, ...identity }))
+    .map(({ projected, account, identity }) => accountReadiness({
+      site, account, ...shared, ...identity,
+      ambiguousDefaultCount: defaultBroken
+        && (activeCount > 1 ? projected.active : projected.enabled)
+        ? activeCount : null }))
 }
 /**
  * Host/MCP naming design (docs/ACCOUNTS.md): Account 1 keeps the
@@ -587,13 +723,12 @@ export function browserPresenceCheck({
       + "and Google Chrome was found on this computer. To use Microsoft Edge instead, "
       + 'set "channel": "msedge" for the site in browser.json.' }
   if (chrome === false && msedge === true) return {
-    id: "browser", ok: true, warning: true,
+    id: "browser", ok: true,
     detail: `No browser is configured for site(s) ${sites} and Google Chrome was not found on this computer, `
-      + "but Microsoft Edge was found. Either install Google Chrome, or "
-      + 'set "channel": "msedge" for the site in browser.json so Microsoft Edge is used explicitly, '
-      + "then run doctor again." }
+      + "but Microsoft Edge was found, so the unconfigured Chrome default falls back to Microsoft Edge. "
+      + 'To pin it explicitly, set "channel": "msedge" for the site in browser.json.' }
   if (chrome === false && msedge === false) return {
-    id: "browser", ok: true, warning: true,
+    id: "browser", ok: false,
     detail: `No browser is configured for site(s) ${sites}, and neither Google Chrome nor Microsoft Edge `
       + "was found on this computer. Connect will fail with BROWSER_LAUNCH_FAILED until you "
       + "install Google Chrome or Microsoft Edge (or, if one is installed somewhere unusual, "
@@ -624,7 +759,7 @@ export function browserChannelChecks({
     const sites = edgeSites.join(", ")
     if (msedge === true) checks.push({ id: "browser-msedge", ok: true,
       detail: `Site(s) ${sites} explicitly use "channel": "msedge", and Microsoft Edge was found on this computer. No executablePath is needed for a standard Edge install; if you set one it overrides the channel.` })
-    else if (msedge === false) checks.push({ id: "browser-msedge", ok: true, warning: true,
+    else if (msedge === false) checks.push({ id: "browser-msedge", ok: false,
       detail: `Site(s) ${sites} explicitly use "channel": "msedge", but Microsoft Edge was not found on this computer, and an explicit channel is never silently substituted, so Connect will fail with BROWSER_LAUNCH_FAILED. Install Microsoft Edge, or change the site to "channel": "chrome" if you use Google Chrome, or set an absolute executablePath to your Edge binary (executablePath overrides channel), then run doctor again.` })
     else checks.push({ id: "browser-msedge", ok: true, warning: true,
       detail: `Site(s) ${sites} explicitly use "channel": "msedge", but Microsoft Edge presence could not be checked on this computer. Confirm Microsoft Edge is installed (a standard install needs no executablePath), or set "channel": "chrome" for Google Chrome, then run doctor again.` })
@@ -634,7 +769,7 @@ export function browserChannelChecks({
     const sites = chromeSites.join(", ")
     if (chrome === true) checks.push({ id: "browser-chrome", ok: true,
       detail: `Site(s) ${sites} explicitly use "channel": "chrome", and Google Chrome was found on this computer.` })
-    else if (chrome === false) checks.push({ id: "browser-chrome", ok: true, warning: true,
+    else if (chrome === false) checks.push({ id: "browser-chrome", ok: false,
       detail: `Site(s) ${sites} explicitly use "channel": "chrome", but Google Chrome was not found on this computer, and an explicit channel is never silently substituted, so Connect will fail with BROWSER_LAUNCH_FAILED. Install Google Chrome, or change the site to "channel": "msedge" if you use Microsoft Edge, or set an absolute executablePath to your Chrome binary (executablePath overrides channel), then run doctor again.` })
     else checks.push({ id: "browser-chrome", ok: true, warning: true,
       detail: `Site(s) ${sites} explicitly use "channel": "chrome", but Google Chrome presence could not be checked on this computer. Confirm Google Chrome is installed, or set "channel": "msedge" for Microsoft Edge, then run doctor again.` })
@@ -716,14 +851,39 @@ export async function bugMonitorHealthCheck(summary, now = Date.now(), { root } 
         // Stale means the file no longer describes the retained
         // timeline: totals alone can coincide after rotation or a
         // planted rewrite, so sequence range, first/last event,
-        // integrity counters, self-test count and generation time
-        // must all agree with the derived summary.
+        // integrity counters, self-test count, every tally,
+        // per-site detail, latest rows and verdicts must all agree
+        // with the derived summary (H81-13/M34-9: a tampered
+        // verdict/tally beside matching totals is stale, never
+        // consistent). Quarantine counters are excluded: they
+        // record a past compaction of evidence that is no longer
+        // in the timeline, so the derived summary legitimately
+        // reads them as zero (H81-12). generatedAt must parse but
+        // is not compared with lastAt: a future-dated retained
+        // event would otherwise make every exact compaction
+        // summary stale forever.
         const integrity = summary?.integrity ?? {}
         const fileIntegrity = fileSummary.integrity ?? {}
         const generatedAt = Date.parse(fileSummary.generatedAt ?? "")
+        const canonical = (value, depth = 0) => {
+          if (depth > 12) return '"<deep>"'
+          if (value === null || typeof value !== "object")
+            return JSON.stringify(value ?? null)
+          if (Array.isArray(value))
+            return `[${value.map((entry) =>
+              canonical(entry, depth + 1)).join(",")}]`
+          return `{${Object.keys(value).sort().map((key) =>
+            `${JSON.stringify(key)}:${canonical(value[key], depth + 1)}`)
+            .join(",")}}`
+        }
+        const sameField = (key) =>
+          canonical(fileSummary[key] ?? null)
+            === canonical(summary?.[key] ?? null)
         consistent = fileSummary.totals?.events === summary?.totals?.events
           && fileSummary.totals?.failures === summary?.totals?.failures
           && fileSummary.totals?.successes === summary?.totals?.successes
+          && (fileSummary.totals?.evictedBeforeWindow ?? 0)
+            === (summary?.totals?.evictedBeforeWindow ?? 0)
           && (fileSummary.seqRange?.first ?? null)
             === (summary?.seqRange?.first ?? null)
           && (fileSummary.seqRange?.last ?? null)
@@ -732,14 +892,23 @@ export async function bugMonitorHealthCheck(summary, now = Date.now(), { root } 
           && (fileSummary.lastAt ?? null) === (summary?.lastAt ?? null)
           && (fileSummary.selfTest?.count ?? 0)
             === (summary?.selfTest?.count ?? 0)
-          && ["droppedLines", "duplicateGlobalSeq", "missingGlobalSeq",
-            "outOfOrderGlobalSeq", "startedWithoutTerminal"]
+          && (fileSummary.selfTest?.lastAt ?? null)
+            === (summary?.selfTest?.lastAt ?? null)
+          && ["droppedLines", "deepNestedLines", "duplicateGlobalSeq",
+            "missingGlobalSeq", "outOfOrderGlobalSeq",
+            "startedWithoutTerminal", "evictedBeforeWindow"]
             .every((key) => (fileIntegrity[key] ?? 0)
               === (integrity[key] ?? 0))
           && (fileIntegrity.oversized === true)
             === (integrity.oversized === true)
+          && ["bySite", "byOperation", "byOutcome", "byStage",
+            "byErrorCode", "byErrorClass", "bySection", "byRoute",
+            "byRouteTemplate", "byPhase", "byToolLoopStage",
+            "byDiagnosis", "byRetrySafety", "byGuardReason", "byGate",
+            "byCause", "byInnerStage", "byNextAction", "bySiteDetail",
+            "latestBySite", "latest", "latestFailures", "verdicts",
+            "unknownSite"].every(sameField)
           && !Number.isNaN(generatedAt)
-          && (!summary?.lastAt || generatedAt >= Date.parse(summary.lastAt))
         summaryState = consistent ? "consistent" : "stale"
       }
     }
@@ -770,8 +939,19 @@ export async function bugMonitorHealthCheck(summary, now = Date.now(), { root } 
   const healthy = folderState === "writable" && consistent === true
     && recordingEnabled && !summary?.error
     && integrityIssues.length === 0
+  // H23-4: corruption is a failed check, not a warning beside a
+  // green report: an unsafe/not-writable folder, a summary error,
+  // a missing/stale/invalid/oversized/untrusted/unreadable summary
+  // file or timeline integrity issues fail doctor. Recording off
+  // and a fresh absent-empty folder stay warnings only.
+  const severe = folderState === "unsafe"
+    || folderState === "not-writable"
+    || Boolean(summary?.error)
+    || integrityIssues.length > 0
+    || ["missing", "stale", "invalid", "oversized", "untrusted",
+      "unreadable"].includes(summaryState)
   return {
-    id: "bug-monitor-health", ok: true,
+    id: "bug-monitor-health", ok: !severe,
     warning: !healthy,
     detail: `bug-monitor folder=${folderState} recording=${recordingEnabled ? "on" : "off"}`
       + ` lastEventAgeMs=${lastEventAgeMs ?? "none"}`
@@ -783,6 +963,58 @@ export async function bugMonitorHealthCheck(summary, now = Date.now(), { root } 
       + ` lastSelfTestAt=${summary?.selfTest?.lastAt ?? "never"}`
       + (healthy ? "; run maxrouter bugs report for per-site verdicts."
         : "; next step: run maxrouter bugs self-test, then maxrouter bugs report.")
+  }
+}
+// U9 (doctor root): while root migration is blocked, bug evidence
+// can still live in the legacy diagnostics folder beside the
+// active root. If doctor's summary read a different folder, name
+// that instead of presenting the other folder's verdicts as the
+// whole timeline. Paths are compared, never echoed.
+export async function bugMonitorRootCheck(rootMigration, summary) {
+  const root = rootMigration?.root
+  const eventsPath = summary?.paths?.events
+  if (!root || typeof root !== "string" || !eventsPath) return null
+  if (!rootMigration.code
+    && rootMigration.bugMonitorState !== "legacy-pending-migration")
+    return null
+  const legacyTimeline = join(root, "diagnostics", "maxrouter-bugs.jsonl")
+  if (eventsPath === legacyTimeline) return null
+  const legacyExists = await lstat(legacyTimeline)
+    .then((stat) => stat.isFile(), () => false)
+  if (!legacyExists) return null
+  return { id: "bug-monitor-root", ok: true, warning: true,
+    detail: "bug-monitor evidence also exists in the legacy diagnostics folder beside the still-active root (inner stage profile-root-migration), but the summary above read the current bug-monitor folder, so legacy events are not included in those verdicts. Next step: close the isolated MaxRouter browser windows and Magpie, run doctor again to finish migration, then run maxrouter bugs report. No path is shown." }
+}
+// M30-11: exact why/where/next step per bridge failure code. A
+// timeout, unauthorized, occupied or cancelled bridge is not
+// "setup still missing"; only not-connected/not-set-up earns the
+// one-time setup path.
+export function bridgeFailureGuidance(code, siteIds = []) {
+  const sites = siteIds.length ? siteIds.join(", ") : "existing-browser sites"
+  const setup = "One-time setup still missing: load the MaxRouter extension folder unpacked in your already-open Chrome/Edge (chrome://extensions, Developer mode, Load unpacked), run the existing-browser setup (extension ID is pinned; --extension-id may be omitted), confirm the registry file once (Windows), restart the browser once, keep it open, then re-run doctor. Exact steps: docs/EXISTING-BROWSER.md."
+  switch (code) {
+    case "EXISTING_BROWSER_NOT_CONNECTED":
+    case "EXISTING_BROWSER_NOT_SET_UP":
+      return `extension bridge not reachable at inner stage bridge-connect, so Connect for ${sites} will fail precisely instead of opening a second Chrome window. ${setup}`
+    case "EXISTING_BROWSER_TIMEOUT":
+      return `the extension bridge did not answer the doctor ping in time at inner stage op-deadline, so reachability for ${sites} is unproven; this is not proof setup is missing. Next step: check the already-open Chrome/Edge is responsive with the MaxRouter extension enabled, close any hung tab, then run doctor again; nothing was sent.`
+    case "EXISTING_BROWSER_UNAUTHORIZED":
+    case "EXISTING_BROWSER_IPC_UNTRUSTED":
+      return `the local bridge refused the connection as unauthorized/untrusted at inner stage bridge-auth, so Connect for ${sites} will fail there. Next step: re-run maxrouter existing-browser setup for the browser that holds the extension, restart that browser once, keep it open, then run doctor again; nothing was sent.`
+    case "EXISTING_BROWSER_IPC_OCCUPIED":
+      return `another MaxRouter native host already owns the local bridge at inner stage bridge-listen, so this doctor ping could not prove Connect for ${sites}. Next step: close the other browser/profile using the bridge, keep the one Chrome/Edge with the extension open, then run doctor again; nothing was sent.`
+    case "BROWSER_CANCELLED":
+    case "BROWSER_OPERATION_CANCELLED":
+      return `the doctor bridge ping was cancelled at inner stage bridge-connect before reachability for ${sites} was proven; no setup conclusion can be drawn from a cancelled probe. Next step: run doctor again and let the ping finish; nothing was sent.`
+    case "EXISTING_BROWSER_RESPONSE_INVALID":
+      return `the extension bridge reply failed shape validation at inner stage reply-shape, so reachability for ${sites} is unproven. Next step: reload the MaxRouter extension in chrome://extensions (or edge://extensions), restart the browser once, keep it open, then run doctor again; nothing was sent.`
+    case "EXISTING_BROWSER_EXTENSION_ID_MISMATCH":
+    case "EXISTING_BROWSER_EXTENSION_ID_INVALID":
+      return `the loaded extension is an old or wrong copy at inner stage bridge-identity, so Connect for ${sites} must not use it. Next step: remove it in chrome://extensions (or edge://extensions), Load unpacked this package's extension folder, confirm the pinned identity, run setup again, restart the browser once, then run doctor again; nothing was sent.`
+    case "EXISTING_BROWSER_TAB_FAILED":
+      return `the bridge answered but could not open/focus a tab at inner stage tab-open, so Connect for ${sites} will fail there. Next step: open a regular (non-incognito) window in the already-open Chrome/Edge, check it can open a new tab, then run doctor again; nothing was sent.`
+    default:
+      return `the extension bridge probe failed at inner stage bridge-connect, so reachability for ${sites} is unproven and the exact cause is the code above, not an assumed missing setup. Next step: keep the already-open Chrome/Edge with the MaxRouter extension enabled open, run maxrouter existing-browser ping, then run doctor again; nothing was sent.`
   }
 }
 export async function runDoctor({
@@ -800,7 +1032,10 @@ export async function runDoctor({
   // which root is active. A blocked migration (running isolated
   // browser, another migrator, unsafe legacy root) is a warning
   // check with the precise code; the legacy root stays in use.
-  let rootMigration = null
+  // A migration that THROWS is different: doctor could not confirm
+  // the active root at all, so it is a failed check below and the
+  // report can never be ok:true with the failure swallowed.
+  let rootMigration = null, rootMigrationError = null
   try {
     trust = configTrustReport()
     profileDirMode = await modeOf(profileRoot(), "directory")
@@ -839,23 +1074,71 @@ export async function runDoctor({
   // broken/untrusted old config is reported exactly as found instead
   // of being silently moved first; a clean config then migrates and
   // the bug summary below reads the new bug-monitor folder.
-  try { rootMigration = await ensureProfileRootMigrated() } catch { /* state reported as null */ }
+  try { rootMigration = await ensureProfileRootMigrated() } catch (error) {
+    // Keep only an allowlisted migration code (or the raw errno as a
+    // bounded suffix); raw error text can carry local paths and is
+    // never echoed. Anything else is the precise migration failure.
+    const raw = errorCode(error, "")
+    const known = ["BROWSER_PROFILE_MIGRATION_FAILED",
+      "UNSAFE_BROWSER_PROFILE_DIRECTORY", "INVALID_BROWSER_ENV_PATH"]
+    rootMigrationError = { code: known.includes(raw)
+        ? raw : "BROWSER_PROFILE_MIGRATION_FAILED",
+      errno: raw && !known.includes(raw) && /^[A-Z][A-Z0-9_]{1,31}$/.test(raw)
+        ? raw : null }
+  }
   profileDirMode = await modeOf(profileRoot(), "directory").catch(() => profileDirMode)
   const bugSummary = await bugMonitorReport()
   checks.push(await bugMonitorHealthCheck(bugSummary))
+  const bugRootCheck = await bugMonitorRootCheck(rootMigration, bugSummary)
+    .catch(() => null)
+  if (bugRootCheck) checks.push(bugRootCheck)
   const nodeOk = Number(process.versions.node.split(".")[0]) >= 20
   checks.push({ id: "node", ok: nodeOk, ...(nodeOk ? {} : { detail: `Node ${process.versions.node} found; Node >= 20 is required` }) })
-  if (rootMigration) {
+  if (rootMigrationError) {
+    checks.push({ id: "profile-root", ok: false,
+      detail: `${rootMigrationError.code}${rootMigrationError.errno ? ` (${rootMigrationError.errno})` : ""} at inner stage profile-root-migration: the one-time legacy -> maxrouter profile/diagnostics root migration failed before doctor could confirm which root is active, so configuration is not ready and nothing is reported as migrated. Next step: close the isolated MaxRouter browser windows and Magpie, check that ~/.local/share/maxrouter can exist as a directory you own (a file or symlink in its place blocks migration; move it aside yourself, doctor deletes nothing), then run doctor again; if it still fails, run maxrouter bugs bundle and send that file. No path or raw error text is shown.` })
+  } else if (rootMigration) {
     // State and root kind only: doctor output never echoes local
     // paths (the MCP maxrouter_bug_bundle tool and `bugs bundle`
     // return the exact bundle path to the owner locally).
     const blocked = rootMigration.code !== null && rootMigration.code !== undefined
-    checks.push({ id: "profile-root", ok: true, ...(blocked || rootMigration.state === "both-exist" ? { warning: true } : {}),
-      detail: blocked
-        ? `${rootMigration.code}: profile/diagnostics root is still the legacy opencode-multiverse-auth root because migration to the new maxrouter root could not run yet (close the isolated MaxRouter browser windows and Magpie, then run doctor again; nothing was moved or deleted).`
-        : rootMigration.state === "both-exist"
-          ? "Active profile root is the new maxrouter root (~/.local/share/maxrouter/browser); all bug-monitor output lives in the one folder ~/.local/share/maxrouter/bug-monitor/ (maxrouter-bug-bundle.json inside it). A legacy opencode-multiverse-auth profile root also exists and is no longer used (left untouched; its old diagnostics folder was migrated out and deleted)."
-          : `Active profile root is ${rootMigration.rootKind === "pinned" ? "the pinned root" : "the new maxrouter root (~/.local/share/maxrouter/browser)"}${rootMigration.migratedNow ? " (migrated from the legacy opencode-multiverse-auth root just now)" : ""}; all bug-monitor output for all sites lives in the one folder ~/.local/share/maxrouter/bug-monitor/ (timeline, summary, bundle, per-site logs; old diagnostics folders migrated there and deleted). No Node needed for the bundle: ask the host/agent to call the maxrouter_bug_bundle tool for the exact path.` })
+    // A refused config migration carries exact evidence: surface
+    // why/where (innerStage)/next step instead of the generic
+    // blocked-root text, which would also wrongly claim the legacy
+    // root is still active when only the config merge refused.
+    const migrationDetail = blocked
+      ? sanitizedMigrationDetail(rootMigration) : null
+    // H74-7: a blocked migration is not a green check with one
+    // generic why. Transient blocks (browser running, another
+    // migrator) warn with their exact next step; unsafe/failed/
+    // conflict blocks fail, and no branch claims the legacy root
+    // is active when only a config/bug-file step refused.
+    const transientBlock = ["BROWSER_PROFILE_MIGRATION_BROWSER_RUNNING",
+      "BROWSER_PROFILE_MIGRATION_IN_PROGRESS"].includes(rootMigration.code)
+    const bugFolderText = rootMigration.rootKind === "pinned"
+      || platform === "win32"
+      ? "the one bug-monitor folder beside the active root (run maxrouter bugs for its exact path)"
+      : "the one folder ~/.local/share/maxrouter/bug-monitor/"
+    const blockedDetail = migrationDetail
+      ? `${migrationDetail.code} at inner stage ${migrationDetail.innerStage}${migrationDetail.file ? ` (file ${migrationDetail.file})` : ""}: ${migrationDetail.why}. Next step: ${migrationDetail.nextStep}. No path or file content is shown.`
+      : rootMigration.code === "BROWSER_PROFILE_MIGRATION_BROWSER_RUNNING"
+      ? `${rootMigration.code} at inner stage profile-root-migration: an isolated MaxRouter browser is running under the legacy root, so migration did not run and the legacy root stays active; nothing was moved or deleted. Next step: close the isolated MaxRouter browser windows and Magpie, then run doctor again.`
+      : rootMigration.code === "BROWSER_PROFILE_MIGRATION_IN_PROGRESS"
+      ? `${rootMigration.code} at inner stage profile-root-migration: another MaxRouter process is migrating the profile root, so this doctor run changed nothing. Next step: wait for that process to finish, then run doctor again.`
+      : rootMigration.code === "UNSAFE_BROWSER_PROFILE_DIRECTORY"
+      ? `${rootMigration.code} at inner stage profile-root-migration: a legacy/current profile, diagnostics or config directory or file is a symlink, not owned by this user, or otherwise unsafe, so migration refused and the affected files were left untouched. Next step: replace any symlink with a real directory/file you own (doctor deletes nothing), then run doctor again; if it persists, run maxrouter bugs bundle and send that file.`
+      : blocked
+      ? `${rootMigration.code} at inner stage profile-root-migration: the one-time migration step failed, so the active root is not confirmed migrated and affected files were left as found. Next step: close the isolated MaxRouter browser windows and Magpie, then run doctor again; if it persists, run maxrouter bugs bundle and send that file.`
+      : null
+    checks.push({ id: "profile-root",
+      ok: !blocked || transientBlock,
+      ...((blocked && transientBlock)
+        || rootMigration.state === "both-exist" ? { warning: true } : {}),
+      ...(migrationDetail ? { innerStage: migrationDetail.innerStage,
+        nextStep: migrationDetail.nextStep, migrationDetail } : {}),
+      detail: blockedDetail ?? (rootMigration.state === "both-exist"
+          ? `Active profile root is the new maxrouter root; all bug-monitor output lives in ${bugFolderText} (maxrouter-bug-bundle.json inside it). A legacy opencode-multiverse-auth profile root also exists and is no longer used (left untouched; its old diagnostics folder was migrated out and deleted).`
+          : `Active profile root is ${rootMigration.rootKind === "pinned" ? "the pinned root" : "the new maxrouter root"}${rootMigration.migratedNow ? " (migrated from the legacy opencode-multiverse-auth root just now)" : ""}; all bug-monitor output for all sites lives in ${bugFolderText} (timeline, summary, bundle, per-site logs; old diagnostics folders migrated there and deleted). No Node needed for the bundle: ask the host/agent to call the maxrouter_bug_bundle tool for the exact path.`) })
   }
   const sites = []
   const executableSiteIds = []
@@ -864,6 +1147,7 @@ export async function runDoctor({
   const unconfiguredSiteIds = []
   const chromeSiteIds = []
   const msedgeSiteIds = []
+  const chromiumSiteIds = []
   for (const site of SITES) {
     let optionsValid = false, optionsError = null, mapping
     const options = Object.hasOwn(config.sites, site.id) ? config.sites[site.id] : {}
@@ -878,13 +1162,38 @@ export async function runDoctor({
     if (hasExecutable) executableSiteIds.push(site.id)
     if (hasSelectors) selectorSiteIds.push(site.id)
     const executableIssues = hasExecutable ? executablePathIssues(options.executablePath) : []
+    // H81-8/M34-5/H43-4: channel/executablePath/selectors are
+    // isolated-browser facts. On the default existing-browser path
+    // a stale invalid value there must not fail doctor or flip the
+    // site to isolated: it is a named warning, and the site stays
+    // existing-browser. Every other option error stays a failure.
+    const staleIsolated = []
+    const intendedExisting = Boolean(options
+      && typeof options === "object" && !Array.isArray(options)
+      && options.existingBrowser !== false
+      && (options.existingBrowser === undefined
+        || options.existingBrowser === true))
     try {
       validateOptions(options)
       // A relative executablePath depends on the working directory
       // and is refused at use (optionsForSite); name it here too.
       if (executableIssues.includes("relative")) throw new Error("INVALID_BROWSER_EXECUTABLE")
       optionsValid = true
-    } catch (error) { optionsError = errorCode(error, "INVALID_BROWSER_OPTIONS") }
+    } catch (error) {
+      const code = errorCode(error, "INVALID_BROWSER_OPTIONS")
+      if (intendedExisting && ["INVALID_BROWSER_CHANNEL",
+        "INVALID_BROWSER_EXECUTABLE", "INVALID_SELECTORS"].includes(code)) {
+        const { channel: _c, executablePath: _e, selectors: _s,
+          ...restOptions } = options
+        try {
+          validateOptions(restOptions)
+          optionsValid = true
+          staleIsolated.push(code)
+        } catch (restError) {
+          optionsError = errorCode(restError, "INVALID_BROWSER_OPTIONS")
+        }
+      } else optionsError = code
+    }
     if (executableIssues.some((issue) => issue !== "relative"))
       executablePermissionSiteIds.push(site.id)
     // Unconfigured = valid options with no browser choice at all;
@@ -894,10 +1203,15 @@ export async function runDoctor({
       unconfiguredSiteIds.push(site.id)
     // Explicit channel (no executablePath overriding it): presence of
     // exactly that browser is checked; it is never substituted.
-    if (optionsValid && !hasExecutable && options.channel === "chrome")
+    // Channel presence is an isolated-browser fact: on the
+    // default existing-browser path a stale channel value must
+    // not false-FAIL doctor (H70 beyond-cap).
+    if (optionsValid && !existingBrowser && !hasExecutable && options.channel === "chrome")
       chromeSiteIds.push(site.id)
-    if (optionsValid && !hasExecutable && options.channel === "msedge")
+    if (optionsValid && !existingBrowser && !hasExecutable && options.channel === "msedge")
       msedgeSiteIds.push(site.id)
+    if (optionsValid && !existingBrowser && !hasExecutable && options.channel === "chromium")
+      chromiumSiteIds.push(site.id)
     if (!optionsValid) mapping = unusableMapping(site, optionsError)
     else if (existingBrowser) {
       // Existing-browser mode needs no isolated selector map, channel
@@ -907,11 +1221,12 @@ export async function runDoctor({
       try {
         report = mappingReport(site, selectorMap(site, options.selectors))
       } catch (error) {
-        // A stale/broken selector map must be diagnosed by name in
-        // the report, never crash doctor on the default path.
-        mapping = unusableMapping(site,
-          errorCode(error, "INVALID_SELECTORS"), true)
-        report = null
+        // A stale/broken isolated selector map is diagnosed by
+        // name as a warning on the existing-browser path (the
+        // extension driver is the map there), never a failure and
+        // never a crash; defaults describe the site inventory.
+        staleIsolated.push(errorCode(error, "INVALID_SELECTORS"))
+        report = mappingReport(site, site.selectors)
       }
       if (report) mapping = EXISTING_BROWSER_CHAT_SITES.includes(site.id)
         ? { ...report, chatReady: true, pickerReady: true, missing: [],
@@ -920,12 +1235,19 @@ export async function runDoctor({
         : { ...report, chatReady: false, pickerReady: false,
             missing: ["EXISTING_BROWSER_SITE_UNSUPPORTED"],
             error: "EXISTING_BROWSER_SITE_UNSUPPORTED",
+            unsupportedByDesign: true,
+            innerStage: failClosedSiteDetail(site.id, "discovery")?.innerStage ?? null,
+            why: failClosedSiteDetail(site.id, "discovery")?.why ?? null,
+            nextStep: failClosedSiteDetail(site.id, "discovery")?.nextStep ?? null,
             existingBrowser: true, authModes: ["existing-browser"] }
       checks.push({ id: `${site.id}-existing-browser`, ok: true,
         warning: true,
         detail: EXISTING_BROWSER_CHAT_SITES.includes(site.id)
           ? `${site.id} uses the default existing-browser mode: a tab in your already-open Chrome/Edge via the MaxRouter extension, no second Chrome window, no isolated profile, no cookie paste and no Confirm tab; after manual sign-in, models are discovered in the background and listed automatically. Live proof in your signed-in browser is still required; doctor cannot prove it offline.`
-          : `${site.id} opens as a tab in your already-open browser by default, but existing-browser chat is wired only for Duck.ai, Gemma AI, Arena and DeepSeek Chat; discovery/chat fail closed with zero models. Set existingBrowser to false for ${site.id} only to explicitly use the isolated browser.` })
+          // failClosedSiteDetail's message already ends with its
+          // exact "Inner stage: ..." clause; appending it again
+          // printed the stage twice in doctor warnings.
+          : `${site.id} opens as a tab in your already-open browser by default for manual sign-in/watch. ${failClosedSiteDetail(site.id, "connect")?.message ?? "Discovery/chat fail closed with zero models."}` })
     }
     else try {
       const report = mappingReport(site, selectorMap(site, options.selectors))
@@ -942,7 +1264,7 @@ export async function runDoctor({
     // mappingReady is exactly mapping.chatReady: one source of truth.
     const mappingReady = mapping.chatReady
     let executableFound = null
-    if (hasExecutable) {
+    if (hasExecutable && !existingBrowser) {
       // A relative path is refused, never probed against the cwd.
       if (executableIssues.includes("relative")) executableFound = false
       else try {
@@ -966,10 +1288,10 @@ export async function runDoctor({
     // channel silently overridden by executablePath warn: pages can
     // load while Duck.ai refuses chat POSTs with HTTP 418.
     const browser = optionsValid ? effectiveBrowser(options) : null
-    if (browser?.bundledChromium) checks.push({
+    if (!existingBrowser && browser?.bundledChromium) checks.push({
       id: `${site.id}-browser-class`, ok: true, warning: true,
       detail: `${site.id} uses bundled Chromium (effective channel: ${browser.effectiveChannel ?? "custom executable"}), not Google Chrome/Microsoft Edge: sites such as Duck.ai may load and list models yet refuse chat requests (HTTP 418). Install Google Chrome or set "channel": "chrome" (or "msedge" for Edge) for ${site.id} in browser.json, then reconnect. The executable path is not shown.` })
-    if (browser?.channelOverridden) checks.push({
+    if (!existingBrowser && browser?.channelOverridden) checks.push({
       id: `${site.id}-browser-override`, ok: true, warning: true,
       detail: `${site.id}: executablePath overrides the configured channel "${browser.configuredChannel}", so that channel is not used; the effective browser class is ${browser.browserClass}. Remove executablePath to use the channel, or remove the channel to keep the custom executable. The path is not shown.` })
     if (site.id === "deepseek" && mappingReady) checks.push({
@@ -986,18 +1308,29 @@ export async function runDoctor({
     // broken selector map already names its own error.
     const failures = []
     const warnings = []
+    if (staleIsolated.length) warnings.push(
+      `${[...new Set(staleIsolated)].join(", ")}: stale isolated-browser `
+      + `config (channel/executablePath/selectors) for ${site.id} is invalid `
+      + "but irrelevant on the default existing-browser path, so it does "
+      + "not fail doctor and no isolated browser is launched for it. "
+      + "Next step: remove or fix that isolated config in browser.json "
+      + "before ever setting existingBrowser:false for this site; "
+      + "no raw value is shown.")
     if (!optionsValid) failures.push(optionsError === "INVALID_BROWSER_CHANNEL"
       ? 'INVALID_BROWSER_CHANNEL: channel must be exactly "chrome" (Google Chrome), "msedge" (Microsoft Edge, not "edge") or "chromium" (bundled Chromium); or remove channel and set an absolute executablePath instead (executablePath overrides channel). Check browser.json locally; no raw option value is shown.'
       : optionsError === "INVALID_BROWSER_EXECUTABLE"
         ? 'INVALID_BROWSER_EXECUTABLE: executablePath must be a non-empty absolute path to a trusted local browser binary (it overrides channel); for a standard Microsoft Edge install remove executablePath and set "channel": "msedge" instead ("chrome" for Google Chrome). Check browser.json locally; no raw option value is shown.'
         : `${optionsError}: Invalid site options; check browser.json locally. No raw option value is shown.`)
     else if (mapping.error === "BROWSER_MAPPING_REQUIRED")
-      failures.push(`BROWSER_MAPPING_REQUIRED: configure ${mapping.missing.join(", ")}; follow docs/BROWSER-MAPPING.md`)
+      failures.push(failClosedSiteDetail(site.id, "discovery", "isolated")
+        ? `${failClosedSiteDetail(site.id, "discovery", "isolated").message} Missing controls: ${mapping.missing.join(", ")}.`
+        : `BROWSER_MAPPING_REQUIRED: configure ${mapping.missing.join(", ")}; follow docs/BROWSER-MAPPING.md`)
     else if (mapping.error === "EXISTING_BROWSER_SITE_UNSUPPORTED")
       // By-design fail-closed, not a broken install: a warning, so
       // a correctly set-up machine can reach a green doctor. The
       // runtime still refuses discovery/chat for this site.
-      warnings.push(`EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser mode is not wired for ${site.id} (no reviewed chat map on that surface), so discovery/chat fail closed there; set existingBrowser to false for ${site.id} in browser.json to explicitly use the isolated browser, or complete a reviewed selector map first (docs/BROWSER-MAPPING.md).`)
+      warnings.push(failClosedSiteDetail(site.id, "discovery")?.message
+        ?? "EXISTING_BROWSER_SITE_UNSUPPORTED: discovery/chat fail closed with zero models.")
     else if (mapping.error)
       failures.push(`${mapping.error}: custom selectors are invalid; fix browser.json locally. Site defaults are not substituted.`)
     if (optionsValid && !mapping.pickerReady
@@ -1005,19 +1338,19 @@ export async function runDoctor({
       failures.push(site.id === "arena" && !hasSelectors
         ? "ARENA_CANDIDATE_STRUCTURAL: no CSS selector map is pinned (chatReady/pickerReady stay false, liveChatVerified=false); the candidate driver lists/dispatches only when every role/accessible-name locator validates uniquely on the current signed-in page, otherwise it fails closed with zero dispatch. Do not configure guessed selectors; live plugin proof is pending owner sign-in in the isolated browser."
         : "BROWSER_CATALOGUE_UNAVAILABLE: model picker is not ready (pickerReady is false); configure a reviewed model picker (modelSelect or the complete modelTrigger/modelOptions/modelIdAttribute triple).")
-    if (executableIssues.some((issue) => issue === "owner" || issue === "writable"))
+    if (!existingBrowser && executableIssues.some((issue) => issue === "owner" || issue === "writable"))
       failures.push("INVALID_BROWSER_EXECUTABLE: executablePath target or its parent directory is owned by another user, world-writable, or writable by other users under its Windows ACL; it will be refused instead of run. The path is not shown.")
     // Warning-level trust issues (group-writable, acl-unverified)
     // still run, but the site check must carry warning:true with
     // them named -- an ok site check beside a permissions warning
     // reads as verified-clean, which acl-unverified explicitly is
     // not. State and warning never disagree.
-    else if (executableIssues.some((issue) =>
+    else if (!existingBrowser && executableIssues.some((issue) =>
       issue === "group-writable" || issue === "acl-unverified"))
       warnings.push(`executablePath trust warning (${executableIssues
         .filter((issue) => issue === "group-writable"
           || issue === "acl-unverified").join(", ")}): the target still runs, but its trust is not verified clean; see the ${site.id}-executable-permissions warning. The path is not shown.`)
-    if (executableFound === false && !executableIssues.includes("relative"))
+    if (!existingBrowser && executableFound === false && !executableIssues.includes("relative"))
       failures.push('INVALID_BROWSER_EXECUTABLE: the configured executablePath was not found or is not an executable file, and no browser was substituted. Fix the absolute path locally (the value is not shown), or remove executablePath and set "channel": "msedge" for Microsoft Edge ("chrome" for Google Chrome) so the standard install is used; executablePath overrides channel when both are set.')
     checks.push({ id: site.id, ok: failures.length === 0,
       ...(failures.length === 0 && warnings.length ? { warning: true } : {}),
@@ -1025,6 +1358,9 @@ export async function runDoctor({
         : warnings.length ? warnings.join(" | ")
         : "Mapping and model picker present, not live-verified. Browser/site access must be checked locally." })
   }
+  if (chromiumSiteIds.length) checks.push({
+    id: "browser-chromium", ok: true, warning: true,
+    detail: `Site(s) ${chromiumSiteIds.join(", ")} explicitly use "channel": "chromium" (bundled Chromium): its presence is not probed by doctor and sites such as Duck.ai may refuse chat requests (HTTP 418) on it. Install Google Chrome and set "channel": "chrome" (or "msedge" for Edge) for a supported browser, then run doctor again.` })
   if (unconfiguredSiteIds.length || chromeSiteIds.length || msedgeSiteIds.length) {
     // A failed probe warns as unknown; it never crashes doctor or
     // silently claims a browser is present.
@@ -1061,26 +1397,124 @@ export async function runDoctor({
         : () => sendExistingBrowserCommand(
           { type: "ping", requestId: "doctor-ping-1" },
           { timeoutMs: 3_000 })
-      await probe()
-      existingBrowserBridge = { reachable: true, code: null,
-        siteIds: existingSiteIds }
-      checks.push({ id: "existing-browser-bridge", ok: true,
-        detail: `Extension bridge reachable: Connect opens ${existingSiteIds.join(", ")} as a tab in your already-open Chrome/Edge; sign in manually there (including Continue with Google) and models are discovered in the background and listed automatically, with no Confirm tab and no second Chrome window.` })
+      const ping = await probe()
+      // Fail closed on a malformed/unexpected ping reply (cycle 16
+      // U1): only a plain object with a boolean ok, a matching
+      // requestId when present, coherent error/version fields may
+      // pass as reachable. Garbage (null, a string, {}, ok:"yes",
+      // versionSkew without ok, ok:true carrying an error) is a
+      // named reply-shape failure, never reachable.
+      const pingPlain = ping && typeof ping === "object"
+        && !Array.isArray(ping)
+      const versionShape = (v) => v === undefined
+        || /^(?:\d+\.\d+|unknown)$/.test(v || "")
+      const pingMalformed = !pingPlain || typeof ping.ok !== "boolean"
+        || (ping.requestId !== undefined
+          && ping.requestId !== "doctor-ping-1")
+        || (ping.versionSkew !== undefined
+          && typeof ping.versionSkew !== "boolean")
+        || (ping.identityMismatch !== undefined
+          && typeof ping.identityMismatch !== "boolean")
+        || (ping.extensionId !== undefined
+          && !/^[a-p]{32}$/.test(ping.extensionId || ""))
+        || (ping.expectedExtensionId !== undefined
+          && !/^[a-p]{32}$/.test(ping.expectedExtensionId || ""))
+        || !versionShape(ping.extensionVersion)
+        || !versionShape(ping.hostVersion)
+        || !versionShape(ping.clientVersion)
+        || (ping.ok === true && (ping.error !== undefined
+          || ping.errorStage !== undefined || ping.field !== undefined))
+        || (ping.ok === false
+          && !/^[A-Z][A-Z0-9_]{2,63}$/.test(ping.error || ""))
+        || (ping.errorStage !== undefined
+          && !/^[a-z][a-z0-9-]{0,63}$/.test(ping.errorStage || ""))
+      if (pingMalformed) {
+        const code = "EXISTING_BROWSER_RESPONSE_INVALID"
+        existingBrowserBridge = { reachable: false, code,
+          innerStage: "reply-shape", siteIds: existingSiteIds }
+        checks.push({ id: "existing-browser-bridge", ok: false,
+          detail: `${code} at inner stage reply-shape: the extension bridge answered the doctor ping with a malformed or unexpected reply, so reachability is unproven and Connect for ${existingSiteIds.join(", ")} must not be treated as ready. Next step: reload the MaxRouter extension in chrome://extensions (or edge://extensions), restart the browser once, keep it open, then run doctor again; nothing was sent.` })
+      } else if (ping.ok === false) {
+        const code = ping.error
+        const stage = ping.errorStage || null
+        existingBrowserBridge = { reachable: false, code,
+          ...(stage ? { innerStage: stage } : {}),
+          siteIds: existingSiteIds }
+        checks.push({ id: "existing-browser-bridge", ok: false,
+          detail: `${code}${stage ? ` at inner stage ${stage}` : ""}: ${bridgeFailureGuidance(code, existingSiteIds)}` })
+      } else {
+        // M30-7: the versionSkew boolean alone proves nothing.
+        // Pairing is proven only when extension and host versions
+        // are both reported, equal, not "unknown", the skew flag
+        // agrees, and any identity/client fields present agree;
+        // anything less is reachable-but-unproven (warning), and
+        // a contradiction is named skew even when the boolean
+        // claims otherwise.
+        const ver = (v) => /^(?:\d+\.\d+)$/.test(v || "") ? v : "unknown"
+        const extensionVersion = ver(ping.extensionVersion)
+        const hostVersion = ver(ping.hostVersion)
+        const clientVersion = ping.clientVersion === undefined
+          ? null : ver(ping.clientVersion)
+        const identityMismatch = ping.identityMismatch === true
+          || (ping.extensionId && ping.expectedExtensionId
+            && ping.extensionId !== ping.expectedExtensionId)
+        const versionsDiffer = extensionVersion !== "unknown"
+          && hostVersion !== "unknown"
+          && extensionVersion !== hostVersion
+        const clientDiffers = clientVersion !== null
+          && (clientVersion === "unknown"
+            || (extensionVersion !== "unknown"
+              && clientVersion !== extensionVersion)
+            || (hostVersion !== "unknown"
+              && clientVersion !== hostVersion))
+        const skew = ping.versionSkew === true || identityMismatch
+          || versionsDiffer || clientDiffers
+        const pairingProven = !skew && ping.versionSkew === false
+          && extensionVersion !== "unknown"
+          && hostVersion !== "unknown"
+          && extensionVersion === hostVersion
+        if (skew) {
+          existingBrowserBridge = { reachable: true, code: null,
+            versionPairing: "skew", siteIds: existingSiteIds }
+          checks.push({ id: "existing-browser-bridge", ok: true, warning: true,
+            detail: `Extension bridge reachable but version/identity skew detected at inner stage bridge-identity (extension ${extensionVersion} vs host ${hostVersion}${clientVersion ? ` vs client ${clientVersion}` : ""}${identityMismatch ? ", extension identity mismatch" : ""}${ping.versionSkew === false && (versionsDiffer || identityMismatch || clientDiffers) ? ", despite versionSkew=false" : ""}): replace the loaded extension folder with this package's extension folder in chrome://extensions (or edge://extensions), reload it, restart the browser once, then run doctor again.` })
+        } else if (!pairingProven) {
+          existingBrowserBridge = { reachable: true, code: null,
+            versionPairing: "unproven", siteIds: existingSiteIds }
+          checks.push({ id: "existing-browser-bridge", ok: true, warning: true,
+            detail: `Extension bridge reachable, but version/identity pairing is unproven at inner stage bridge-identity (extension ${extensionVersion}, host ${hostVersion}, versionSkew ${ping.versionSkew === undefined ? "not reported" : String(ping.versionSkew)}): an old extension/host copy may not report its version. Next step: reload the MaxRouter extension from this package's extension folder in chrome://extensions (or edge://extensions), restart the browser once, then run doctor again.` })
+        } else {
+          existingBrowserBridge = { reachable: true, code: null,
+            versionPairing: "proven", siteIds: existingSiteIds }
+          checks.push({ id: "existing-browser-bridge", ok: true,
+            detail: `Extension bridge reachable (extension/host version ${extensionVersion} paired): Connect opens ${existingSiteIds.join(", ")} as a tab in your already-open Chrome/Edge; sign in manually there (including Continue with Google) and models are discovered in the background and listed automatically, with no Confirm tab and no second Chrome window.` })
+        }
+      }
     } catch (error) {
       const code = errorCode(error, "EXISTING_BROWSER_NOT_CONNECTED")
       existingBrowserBridge = { reachable: false, code,
         siteIds: existingSiteIds }
       checks.push({ id: "existing-browser-bridge", ok: false,
-        detail: `${code}: extension bridge not reachable, so Connect for ${existingSiteIds.join(", ")} will fail precisely instead of opening a second Chrome window. One-time setup still missing: load the MaxRouter extension folder unpacked in your already-open Chrome/Edge (chrome://extensions, Developer mode, Load unpacked), run the existing-browser setup (extension ID is pinned; --extension-id may be omitted), confirm the registry file once (Windows), restart the browser once, keep it open, then re-run doctor. Exact steps: docs/EXISTING-BROWSER.md.` })
+        detail: `${code}: ${bridgeFailureGuidance(code, existingSiteIds)}` })
     }
   }
+  const reportMigrationDetail = rootMigration
+    ? sanitizedMigrationDetail(rootMigration) : null
   return { ok: checks.every((check) => check.ok), version: buildInfo().version, transport: "browser-ui-only", sites, checks,
     existingBrowserBridge,
     profileRoot: rootMigration ? { state: rootMigration.state,
       rootKind: rootMigration.rootKind,
       legacyExists: rootMigration.legacyExists === true,
       migratedNow: rootMigration.migratedNow === true,
-      code: rootMigration.code ?? null } : null,
+      code: rootMigration.code ?? null,
+      ...(reportMigrationDetail
+        ? { migrationDetail: reportMigrationDetail,
+          innerStage: reportMigrationDetail.innerStage,
+          nextStep: reportMigrationDetail.nextStep }
+        : {}) }
+      : rootMigrationError ? { state: "migration-failed", rootKind: null,
+        legacyExists: null, migratedNow: false,
+        code: rootMigrationError.code } : null,
     bugMonitor: bugSummary }
 }
 export function formatReport(report) {
@@ -1107,6 +1541,7 @@ export function formatReport(report) {
     .map((verdict) => `${verdict.state === "working" ? "OK" : "WARN"} verdict ${verdict.site}: ${verdict.state}`
       + ` next=${verdict.nextStep} streak=${verdict.failureStreak}`
       + `${verdict.lastFailure ? ` rootCause=${verdict.lastFailure.rootCause ?? verdict.lastFailure.cause} stage=${verdict.lastFailure.stage} innerStage=${verdict.lastFailure.innerStage ?? "-"}` : ""}`
+      + `${verdict.openOperation ? ` openOperation=${verdict.openOperation.operation}/${verdict.openOperation.stage} since=${verdict.openOperation.timestamp} startedWithoutTerminal=${verdict.openOperation.startedWithoutTerminal}` : ""}`
       + `${verdict.brokeAt ? ` workedBefore=true brokeAt=${verdict.brokeAt}` : ""}`)
   const ebGuidance = existingBrowserDoctorGuidance(
     (report.sites ?? []).filter((site) => site.existingBrowser)
@@ -1114,6 +1549,8 @@ export function formatReport(report) {
   // One precise ordered setup path on a clean machine, directly
   // under the headline — never buried under per-site blocks.
   const setupPath = report.existingBrowserBridge?.reachable === false
+    && /NOT_CONNECTED|NOT_INSTALLED|SET_?UP|UNREACHABLE/.test(
+      report.existingBrowserBridge?.code ?? "")
     ? ["Setup path (in order):",
       "1) Open your one Chrome/Edge and load the extension: chrome://extensions (Edge: edge://extensions), Developer mode on, Load unpacked, choose the extension folder from this MaxRouter package.",
       "2) Run the one-time setup: maxrouter existing-browser setup --browser chrome (use --browser edge for Edge; the extension ID is pinned and may be omitted).",
@@ -1125,7 +1562,7 @@ export function formatReport(report) {
   return [`MaxRouter doctor: ${report.ok ? "configuration ready (not a live test)" : "setup required"}`,
     ...setupPath,
     ...(ebGuidance ? [ebGuidance] : []),
-    ...report.checks.map((check) => `${check.warning ? "WARN" : check.ok ? "OK" : "FAIL"} ${check.id}${check.detail ? `: ${check.detail}` : ""}`),
+    ...report.checks.map((check) => `${!check.ok ? "FAIL" : check.warning ? "WARN" : "OK"} ${check.id}${check.detail ? `: ${check.detail}` : ""}`),
     ...bugLine,
     ...verdictLines,
     ...bugSiteLines,

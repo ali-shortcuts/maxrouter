@@ -128,6 +128,8 @@ export const TOOL_BRIDGE_CODES = Object.freeze([
 ])
 const MAX_JSON_DEPTH = 100
 const MAX_JSON_NODES = 100_000
+const MAX_JSON_ARRAY_ITEMS = 10_000
+const MAX_JSON_OBJECT_ENTRIES = 5_000
 const MAX_DESCRIPTION_CHARS = 16_000
 
 const plainObject = (value) => {
@@ -154,7 +156,10 @@ const boundedDescription = (text) => {
     + `was ${text.length} characters]`
   return boundedText(text, MAX_DESCRIPTION_CHARS - marker.length) + marker
 }
-const forbiddenKeys = new Set(["__proto__", "prototype", "constructor"])
+// C16: constructor/prototype/__proto__ are legitimate schema and
+// argument names (JSON.parse makes them own properties); they are
+// not forbidden. Accessor/symbol/sparse/-0 values below are the
+// real silent-rewrite hazards (H24-9/C29).
 
 function hasLoneSurrogate(text) {
   for (let i = 0; i < text.length; i++) {
@@ -171,18 +176,66 @@ function hasLoneSurrogate(text) {
 // Pure-JSON validation for host-supplied schemas: values JSON.stringify
 // would silently alter or drop (NaN, Infinity, functions, undefined, class
 // instances, lone surrogates) are refused instead of reaching the prompt
-// in altered form.
-function safeJsonValue(value, depth = 0, budget = { nodes: 0 }) {
-  if (depth > MAX_JSON_DEPTH || ++budget.nodes > MAX_JSON_NODES) return false
-  if (value === null || typeof value === "boolean") return true
-  if (typeof value === "number") return Number.isFinite(value)
-  if (typeof value === "string") return !hasLoneSurrogate(value)
-  if (Array.isArray(value))
-    return value.length <= 10_000 && value.every((item) => safeJsonValue(item, depth + 1, budget))
-  if (!plainObject(value)) return false
+// in altered form. The problem kind stays exact: a value that is valid
+// JSON but past a size bound (array items, object entries, depth, node
+// count) is a size problem naming that bound, never "malformed"; a
+// provably malformed part still wins over a size problem elsewhere.
+// Traversal stays bounded by the same depth/node budget.
+function jsonValueProblem(value, depth = 0, budget = { nodes: 0 }) {
+  if (depth > MAX_JSON_DEPTH)
+    return { kind: "size", limit: "depth", max: MAX_JSON_DEPTH }
+  if (++budget.nodes > MAX_JSON_NODES)
+    return { kind: "size", limit: "nodes", max: MAX_JSON_NODES }
+  if (value === null || typeof value === "boolean") return null
+  if (typeof value === "number")
+    return Number.isFinite(value) && !Object.is(value, -0)
+      ? null : { kind: "malformed" }
+  if (typeof value === "string")
+    return hasLoneSurrogate(value) ? { kind: "malformed" } : null
+  if (Array.isArray(value)) {
+    if (Object.getOwnPropertySymbols(value).length)
+      return { kind: "malformed" }
+    let size = value.length > MAX_JSON_ARRAY_ITEMS
+      ? { kind: "size", limit: "array-items",
+        actual: value.length, max: MAX_JSON_ARRAY_ITEMS }
+      : null
+    for (let index = 0; index < value.length; index++) {
+      if (!(index in value)) return { kind: "malformed" }
+      const descriptor = Object.getOwnPropertyDescriptor(value, index)
+      if (descriptor && (descriptor.get || descriptor.set))
+        return { kind: "malformed" }
+      const item = value[index]
+      const problem = jsonValueProblem(item, depth + 1, budget)
+      if (problem?.kind === "malformed") return problem
+      if (problem && !size) size = problem
+      if (size?.limit === "nodes") break
+    }
+    return size
+  }
+  if (!plainObject(value)) return { kind: "malformed" }
+  if (Object.getOwnPropertySymbols(value).length)
+    return { kind: "malformed" }
   const entries = Object.entries(value)
-  return entries.length <= 5_000 && entries.every(([key, item]) =>
-    !forbiddenKeys.has(key) && !hasLoneSurrogate(key) && safeJsonValue(item, depth + 1, budget))
+  let size = entries.length > MAX_JSON_OBJECT_ENTRIES
+    ? { kind: "size", limit: "object-entries",
+      actual: entries.length, max: MAX_JSON_OBJECT_ENTRIES }
+    : null
+  for (const [key, item] of entries) {
+    if (key === "__proto__" || hasLoneSurrogate(key))
+      return { kind: "malformed" }
+    const descriptor = Object.getOwnPropertyDescriptor(value, key)
+    if (descriptor && (descriptor.get || descriptor.set))
+      return { kind: "malformed" }
+    const problem = jsonValueProblem(item, depth + 1, budget)
+    if (problem?.kind === "malformed") return problem
+    if (problem && !size) size = problem
+    if (size?.limit === "nodes") break
+  }
+  return size
+}
+
+function safeJsonValue(value) {
+  return jsonValueProblem(value) === null
 }
 
 function toolError(code, classified, extra) {
@@ -199,6 +252,41 @@ function toolError(code, classified, extra) {
  * range (precision lost), non-finite numbers (re-serialize as null) and
  * lone surrogates. Returns a problem tag or null. Assumes valid JSON.
  */
+// Exact decimal form of a JSON number literal (or of a double's
+// shortest re-serialization): sign * digits * 10^exp, with digits
+// free of leading/trailing zeros. Two literals are the same number
+// exactly when all three parts match, whatever notation wrote them.
+function exactDecimal(text) {
+  const match = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text)
+  const fraction = match[3] ?? ""
+  let digits = (match[2] + fraction).replace(/^0+/, "")
+  let exp = BigInt(match[4] ?? "0") - BigInt(fraction.length)
+  const trailing = /0*$/.exec(digits)[0].length
+  if (trailing) {
+    digits = digits.slice(0, -trailing)
+    exp += BigInt(trailing)
+  }
+  if (!digits) return { sign: 0, digits: "0", exp: 0n, integer: true,
+    absExceeds: () => false,
+    equals: (other) => other.digits === "0" }
+  const sign = match[1] === "-" ? -1 : 1
+  return {
+    sign, digits, exp, integer: exp >= 0n,
+    absExceeds(limit) {
+      if (exp > 10_000n) return true
+      const limitText = limit.toString()
+      const totalDigits = BigInt(digits.length) + exp
+      if (totalDigits !== BigInt(limitText.length))
+        return totalDigits > BigInt(limitText.length)
+      return (digits + "0".repeat(Number(exp))) > limitText
+    },
+    equals(other) {
+      return sign === other.sign && digits === other.digits
+        && exp === other.exp
+    }
+  }
+}
+
 function scanJsonText(raw) {
   let index = 0
   const skipSpace = () => { while (index < raw.length && " \t\n\r".includes(raw[index])) index++ }
@@ -251,6 +339,7 @@ function scanJsonText(raw) {
         skipSpace()
         const key = scanString()
         if (key === null) return "lone-surrogate"
+        if (key === "__proto__") return "forbidden-key"
         if (keys.has(key)) return "duplicate-key"
         keys.add(key)
         skipSpace()
@@ -285,12 +374,24 @@ function scanJsonText(raw) {
     if (/^-?\d/.test(literal[0])) {
       const value = Number(literal[0])
       if (!Number.isFinite(value)) return "non-finite-number"
-      if (/^-?\d+$/.test(literal[0]) && Math.abs(value) > Number.MAX_SAFE_INTEGER)
+      // Notation must not bypass the lossy guard: 9007199254740993,
+      // 9007199254740993.0 and 9.007199254740993e15 are the same
+      // unsafe integer, and 1.0000000000000001 silently re-serializes
+      // as 1. Compare the literal's exact decimal value against the
+      // exact decimal of the double's shortest re-serialization;
+      // any difference is a silent rewrite. Ordinary decimals whose
+      // shortest form round-trips (0.1, 1.50, 1e3, 2.5e-1) pass.
+      const exact = exactDecimal(literal[0])
+      if (exact.integer
+          && exact.absExceeds(BigInt(Number.MAX_SAFE_INTEGER)))
         return "unsafe-integer"
-      // -0 re-serializes as 0 and a tiny literal underflows to 0:
-      // both silently rewrite the model's number, so refuse them
-      // like the other lossy forms instead of dispatching 0.
-      if (value === 0 && (/[1-9]/.test(literal[0]) || literal[0].startsWith("-")))
+      // -0 re-serializes as 0: refuse it like the other lossy forms
+      // instead of dispatching 0. A tiny literal underflowing to 0
+      // is caught by the exact comparison below.
+      if (value === 0 && literal[0].startsWith("-")
+          && exact.digits === "0")
+        return "lossy-number"
+      if (!exact.equals(exactDecimal(String(value))))
         return "lossy-number"
     }
     return null
@@ -344,8 +445,11 @@ export function normalizeToolRequest(request) {
     // arguments object and cannot be bridged precisely.
     if (fn.parameters.type !== undefined && fn.parameters.type !== "object")
       throw toolError("BROWSER_TOOL_SCHEMA_INVALID")
-    const parameters = fn.parameters.type === "object"
-      ? fn.parameters : { ...fn.parameters, type: "object" }
+    // Snapshot: the policy must not retain a host reference the
+    // host can mutate after validation (H24-9).
+    const cloned = JSON.parse(JSON.stringify(fn.parameters))
+    const parameters = cloned.type === "object"
+      ? cloned : { ...cloned, type: "object" }
     if (parameters.properties !== undefined && !plainObject(parameters.properties))
       throw toolError("BROWSER_TOOL_SCHEMA_INVALID")
     if (parameters.required !== undefined
@@ -444,8 +548,35 @@ const formatRequiredList = (tool) => {
 }
 
 // One index line per tool: "- name (required: a, b)" or "- name".
-const toolIndexLines = (tools) => tools.map((tool) =>
-  `- ${tool.function.name}${formatRequiredList(tool)}`)
+// K28-11: the index/reminder/repair tool list had no aggregate cap:
+// 32 tools x 32 long required names rendered a 111k reminder and a
+// 357k instruction block although the schemas themselves were
+// inside their 262k bound. The list is presentation (full schemas
+// follow in instructions; the reminder names unchanged schemas),
+// so it is budgeted with an explicit omission count, never a
+// silent cut that reads as the complete tool list.
+export const MAX_TOOL_LIST_CHARS = 16_384
+const boundedToolList = (entries, separator) => {
+  const shown = []
+  let used = 0
+  for (const entry of entries) {
+    const omitted = entries.length - shown.length - 1
+    const suffix = omitted > 0
+      ? `${separator}(+${omitted} more tools; see the full schemas)` : ""
+    const cost = entry.length + (shown.length ? separator.length : 0)
+    if (used + cost + suffix.length > MAX_TOOL_LIST_CHARS) break
+    shown.push(entry)
+    used += cost
+  }
+  if (!shown.length && entries.length)
+    return [`(+${entries.length} tools; see the full schemas)`]
+  const omitted = entries.length - shown.length
+  if (omitted > 0)
+    shown.push(`(+${omitted} more tools; see the full schemas)`)
+  return shown
+}
+const toolIndexLines = (tools) => boundedToolList(tools.map((tool) =>
+  `- ${tool.function.name}${formatRequiredList(tool)}`), "\n")
 
 // A safe placeholder value for one required field in the example, by
 // declared type first, then by common field name. Example values are
@@ -470,6 +601,33 @@ function exampleValue(tool, field) {
   if (/command|cmd|script/i.test(field)) return "ls"
   return "example"
 }
+
+// Repair-template placeholder for one required field (H71-3). The
+// template is presented as exact lines to copy, so every placeholder
+// must be a recognizable sentinel the classifier refuses verbatim.
+// A typed example value (1, true, [], {}, null, a numeric enum head)
+// is indistinguishable from a real value the model meant, so copying
+// the template unchanged dispatched invented arguments. Non-string
+// fields therefore carry their declared type inside the sentinel
+// ("<count:integer>"): the model still learns the type, and must
+// replace the whole quoted placeholder with a real typed value.
+const PLACEHOLDER_TYPES = ["string", "integer", "number", "boolean",
+  "array", "object", "null"]
+function repairPlaceholder(tool, field) {
+  const schema = tool.function.parameters?.properties?.[field]
+  const declared = Array.isArray(schema?.type)
+    ? schema.type.find((type) => type !== "null") ?? "null"
+    : schema?.type
+  return typeof declared === "string" && declared !== "string"
+    && PLACEHOLDER_TYPES.includes(declared)
+    ? `<${field}:${declared}>` : `<${field}>`
+}
+// Exact own-field sentinel only: bracketed text naming another
+// field, or a typed sentinel for another field, remains ordinary
+// data (the pre-existing "<path>" rule, extended to typed forms).
+const isRepairPlaceholder = (name, value) => typeof value === "string"
+  && (value === `<${name}>`
+    || PLACEHOLDER_TYPES.some((type) => value === `<${name}:${type}>`))
 
 // Few-shot example: the forced tool when one is required (a weak
 // model copies the example name), else a read-like tool (the common
@@ -614,7 +772,7 @@ export function toolCallReminderInstructions(policy) {
     "",
     "",
     "LOCAL AGENT TOOL BRIDGE (reminder): the tool schemas from earlier in this conversation are unchanged.",
-    `Available tools: ${tools.map(describe).join("; ")}`,
+    `Available tools: ${boundedToolList(tools.map(describe), "; ").join("; ")}`,
     "To request exactly ONE tool call, make your entire answer exactly:",
     TOOL_CALL_OPEN,
     '{"name":"EXACT_TOOL_NAME","arguments":{}}',
@@ -707,9 +865,76 @@ export function toolCallInstructionsFor(policy, options = {}) {
 // bridge never invents, drops or coerces an argument.
 function argumentIssues(definition, args) {
   const parameters = definition.function.parameters
+  // A repair-template placeholder copied verbatim ("<path>",
+  // "<count:integer>") is not a value: dispatching it would run the
+  // tool on a literal placeholder. This holds whatever shape the
+  // schema takes, so it is checked before the rich-schema bail-out
+  // below (H71-3: a typed placeholder must never dispatch, and an
+  // anyOf-wrapped schema must not skip the string form either).
+  // H84-6: the scan is recursive. A placeholder nested in an
+  // object (config:{path:"<path>"}) or inside an array
+  // (items:["<path>"]) dispatched exactly like the top-level form.
+  // Top level keeps the own-field rule (another field's sentinel
+  // there is ordinary data); below the top level a sentinel naming
+  // any field the schema declares (at any depth) or its own key /
+  // parent array field is an unfilled placeholder, never a value.
+  const declaredNames = new Set(Object.keys(args))
+  {
+    const stack = [parameters]
+    let budget = 10_000
+    while (stack.length && budget-- > 0) {
+      const node = stack.pop()
+      if (Array.isArray(node)) { stack.push(...node); continue }
+      if (!plainObject(node)) continue
+      if (plainObject(node.properties))
+        for (const name of Object.keys(node.properties)) declaredNames.add(name)
+      if (Array.isArray(node.required))
+        for (const name of node.required)
+          if (typeof name === "string") declaredNames.add(name)
+      stack.push(...Object.values(node))
+    }
+  }
+  const placeholderNameOf = (value) => {
+    if (typeof value !== "string") return null
+    const match = /^<([^<>:]{1,128})(?::([a-z]+))?>$/.exec(value)
+    return match && (match[2] === undefined
+      || PLACEHOLDER_TYPES.includes(match[2])) ? match[1] : null
+  }
+  const placeholderIssues = []
+  const seenPlaceholderIssues = new Set()
+  {
+    // Iterative: argument depth is bounded by the JSON guard, but
+    // the scan must not depend on that for stack safety.
+    const stack = Object.entries(args).reverse().map(([name, value]) =>
+      ({ name, value, path: name, top: true }))
+    let budget = 100_000
+    while (stack.length && budget-- > 0
+      && placeholderIssues.length < 20) {
+      const { name, value, path, top } = stack.pop()
+      if (typeof value === "string") {
+        const named = placeholderNameOf(value)
+        if (named !== null && (named === name
+          || (!top && declaredNames.has(named)))) {
+          const issue = `placeholder:${path}`
+          if (!seenPlaceholderIssues.has(issue)) {
+            seenPlaceholderIssues.add(issue)
+            placeholderIssues.push(issue)
+          }
+        }
+      } else if (Array.isArray(value)) {
+        for (let i = value.length - 1; i >= 0; i--)
+          stack.push({ name, value: value[i], path: `${path}[${i}]`, top: false })
+      } else if (plainObject(value)) {
+        const entries = Object.entries(value)
+        for (let i = entries.length - 1; i >= 0; i--)
+          stack.push({ name: entries[i][0], value: entries[i][1],
+            path: `${path}.${entries[i][0]}`, top: false })
+      }
+    }
+  }
   if (!plainObject(parameters)
     || ["anyOf", "oneOf", "allOf", "$ref", "not"].some((key) => parameters[key] !== undefined))
-    return []
+    return placeholderIssues.slice(0, 20)
   const issues = []
   const properties = plainObject(parameters.properties) ? parameters.properties : {}
   if (Array.isArray(parameters.required))
@@ -736,12 +961,7 @@ function argumentIssues(definition, args) {
     for (const name of new Set(parameters.required))
       if (typeof name === "string" && !Object.hasOwn(properties, name))
         issues.push(`schema-conflict:${/^[A-Za-z0-9_-]{1,64}$/.test(name) ? name : "(unnamed)"}`)
-  // A repair template placeholder copied verbatim ("<path>") is not
-  // a value: dispatching it would run the tool on a literal
-  // placeholder. Only the exact own-field placeholder is refused;
-  // bracketed text for another field remains ordinary data.
-  for (const [name, value] of Object.entries(args))
-    if (value === `<${name}>`) issues.push(`placeholder:${name}`)
+  issues.push(...placeholderIssues)
   const typeMatches = (type, value) => {
     switch (type) {
       case "string": return typeof value === "string"
@@ -754,8 +974,14 @@ function argumentIssues(definition, args) {
       default: return true
     }
   }
+  const placeholderFields = new Set(
+    placeholderIssues.map((issue) => issue.slice("placeholder:".length)))
   for (const [name, schema] of Object.entries(properties)) {
     if (!Object.hasOwn(args, name) || !plainObject(schema)) continue
+    // The placeholder issue already names the exact fix for this
+    // field; a second wrong-type issue for the sentinel string
+    // would only duplicate it in the repair prompt.
+    if (placeholderFields.has(name)) continue
     if (["anyOf", "oneOf", "allOf", "$ref", "enum", "const"].some((key) => schema[key] !== undefined))
       continue
     const types = typeof schema.type === "string" ? [schema.type]
@@ -796,7 +1022,10 @@ function quotedRanges(text) {
     if (/^(?: {4}|\t)/.test(line)) { ranges.push([lineStart, lineEnd]); continue }
     let i = 0
     while (i < line.length) {
-      if (line[i] !== "`") { i++; continue }
+      // Native jump to the next backtick: a char-by-char walk makes
+      // every long line cost a full JS loop even with no code span.
+      i = line.indexOf("`", i)
+      if (i === -1) break
       let run = 0
       while (line[i + run] === "`") run++
       const closer = line.indexOf("`".repeat(run), i + run)
@@ -810,12 +1039,28 @@ function quotedRanges(text) {
   return ranges
 }
 
+// quotedRanges emits sorted, non-overlapping ranges, so containment
+// is a binary search. A linear ranges.some() per marker occurrence
+// is quadratic on hostile answers (many quoted lines x many
+// markers: ~200k chars took seconds), and site text is untrusted.
+function inQuotedRanges(ranges, index, end) {
+  let lo = 0
+  let hi = ranges.length - 1
+  let candidate = -1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    if (ranges[mid][0] <= index) { candidate = mid; lo = mid + 1 }
+    else hi = mid - 1
+  }
+  return candidate !== -1 && end <= ranges[candidate][1]
+}
+
 function allMarkersQuoted(text) {
   const ranges = quotedRanges(text)
   for (const marker of ALL_MARKERS) {
     let index = text.indexOf(marker)
     while (index !== -1) {
-      if (!ranges.some(([start, end]) => index >= start && index + marker.length <= end)) return false
+      if (!inQuotedRanges(ranges, index, index + marker.length)) return false
       index = text.indexOf(marker, index + marker.length)
     }
   }
@@ -828,39 +1073,156 @@ function allMarkersQuoted(text) {
 // slash, or zero-width characters inside the marker token. Detection
 // is for classification only — a near-marker is never normalized into
 // an execution, and exact markers keep their existing handling.
-const ZERO_WIDTH = "[\\u200b\\u200c\\u200d\\u2060\\ufeff\\ufe0f]"
-const nearLetter = (char) => {
-  const upper = char
-  const lower = char.toLowerCase()
-  const fullUpper = String.fromCharCode(0xff21 + char.charCodeAt(0) - 0x41)
-  const fullLower = String.fromCharCode(0xff41 + char.charCodeAt(0) - 0x41)
-  return `[${upper}${lower}${fullUpper}${fullLower}]`
+// Hand scanner for the near-marker grammar, not a regex: the
+// grammar's adjacent zero-width runs (ZW* before/after the optional
+// second bracket and slash, and between every letter) let a regex
+// partition one long zero-width run among many quantifiers, which
+// is polynomial — "[" plus 50k zero-width characters took seconds
+// of backtracking on untrusted answer text. The grammar is
+// deterministic, so a maximal-run scan matches exactly the same
+// spans in linear time: every zero-width run is followed by a
+// required non-zero-width token (bracket, slash, letter,
+// underscore), so consuming less than the whole run can never turn
+// a failure into a match; the optional second open bracket, slash
+// and second close bracket are greedy, and dropping any of them
+// when present leaves a bracket/slash where a letter is required,
+// so the greedy choice is the only successful parse. The trailing
+// optional close is included only when its zero-width run actually
+// reaches a close bracket, exactly like regex backtracking.
+const NEAR_ZERO_WIDTH = new Set(
+  ["\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\ufe0f"])
+const NEAR_OPEN = new Set(["[", "\uFF3B", "\u3010", "\u00ab"])
+const NEAR_SECOND_OPEN = new Set(["[", "\uFF3B"])
+const NEAR_CLOSE = new Set(["]", "\uFF3D", "\u3011", "\u00bb"])
+const skipNearZeroWidth = (text, index) => {
+  while (index < text.length && NEAR_ZERO_WIDTH.has(text[index])) index++
+  return index
 }
-const nearWord = (word) => [...word].map(nearLetter).join(`${ZERO_WIDTH}*`)
-const NEAR_UNDERSCORE = `[_\\uFF3F]`
-const NEAR_MARKER = new RegExp(
-  "[\\[\\uFF3B\\u3010\\u00ab]" +
-  `(?:${ZERO_WIDTH}*[\\[\\uFF3B])?` +
-  `${ZERO_WIDTH}*([/\\uFF0F])?${ZERO_WIDTH}*` +
-  `(?:${nearWord("MAXROUTER")}|${nearWord("MULTIVERSE")})` +
-  `${ZERO_WIDTH}*${NEAR_UNDERSCORE}${ZERO_WIDTH}*${nearWord("TOOL")}` +
-  `${ZERO_WIDTH}*${NEAR_UNDERSCORE}${ZERO_WIDTH}*${nearWord("CALL")}` +
-  `${ZERO_WIDTH}*[\\]\\uFF3D\\u3011\\u00bb]` +
-  `(?:${ZERO_WIDTH}*[\\]\\uFF3D\\u3011\\u00bb])?`, "g")
+// One marker letter in upper/lower/fullwidth-upper/fullwidth-lower.
+const nearLetterAt = (text, index, char) => {
+  const code = text.charCodeAt(index)
+  const upper = char.charCodeAt(0)
+  return code === upper || code === upper + 0x20
+    || code === 0xff21 + upper - 0x41 || code === 0xff41 + upper - 0x41
+}
+const matchNearWord = (text, index, word) => {
+  for (let k = 0; k < word.length; k++) {
+    if (k > 0) index = skipNearZeroWidth(text, index)
+    if (!nearLetterAt(text, index, word[k])) return -1
+    index++
+  }
+  return index
+}
+// Match one near-marker starting at `start` (an opening bracket),
+// or null. Returns { index, end, closing } with the same span and
+// slash flag the former regex produced.
+function matchNearMarkerAt(text, start) {
+  let index = skipNearZeroWidth(text, start + 1)
+  if (NEAR_SECOND_OPEN.has(text[index])) index++
+  index = skipNearZeroWidth(text, index)
+  let closing = false
+  if (text[index] === "/" || text[index] === "\uFF0F") {
+    closing = true
+    index++
+  }
+  index = skipNearZeroWidth(text, index)
+  let after = matchNearWord(text, index, "MAXROUTER")
+  if (after === -1) after = matchNearWord(text, index, "MULTIVERSE")
+  if (after === -1) return null
+  index = after
+  for (const word of ["TOOL", "CALL"]) {
+    index = skipNearZeroWidth(text, index)
+    if (text[index] !== "_" && text[index] !== "\uFF3F") return null
+    index = skipNearZeroWidth(text, index + 1)
+    after = matchNearWord(text, index, word)
+    if (after === -1) return null
+    index = after
+  }
+  index = skipNearZeroWidth(text, index)
+  if (!NEAR_CLOSE.has(text[index])) return null
+  index++
+  const trailing = skipNearZeroWidth(text, index)
+  const end = NEAR_CLOSE.has(text[trailing]) ? trailing + 1 : index
+  return { index: start, end, closing }
+}
+// Every non-overlapping near-marker span, leftmost first — the
+// matchAll order of the former global regex.
+const NEAR_OPEN_RE = /[[\uFF3B\u3010\u00ab]/g
+function nearMarkerMatches(text) {
+  const matches = []
+  // Native candidate jump: attempts only ever start at an opening
+  // bracket, so scanning every char in JS just taxes long answers.
+  NEAR_OPEN_RE.lastIndex = 0
+  let candidate
+  while ((candidate = NEAR_OPEN_RE.exec(text)) !== null) {
+    const match = matchNearMarkerAt(text, candidate.index)
+    if (match) {
+      matches.push(match)
+      NEAR_OPEN_RE.lastIndex = match.end
+    }
+  }
+  return matches
+}
 
 function nearMarkerDriftKinds(text) {
+  // One char pass instead of a dozen regex scans per occurrence:
+  // marker-dense hostile answers carry thousands of occurrences,
+  // and a marker span can itself hold a long zero-width run.
+  let fullwidthBrackets = false
+  let smartBrackets = false
+  let zeroWidth = false
+  let fullwidthUnderscore = false
+  let fullwidthSlash = false
+  let fullwidthLetters = false
+  let lowercase = false
+  let hasOpen = false
+  let hasFullwidthOpen = false
+  let hasClose = false
+  let hasFullwidthClose = false
+  // First/last chars of the zero-width-stripped text (the strip set
+  // excludes U+FE0F), for the single-brackets check.
+  let first = -1
+  let second = -1
+  let last = -1
+  let beforeLast = -1
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code === 0xff3b || code === 0xff3d) fullwidthBrackets = true
+    if (code === 0x3010 || code === 0x3011 || code === 0x00ab || code === 0x00bb)
+      smartBrackets = true
+    if (code === 0x200b || code === 0x200c || code === 0x200d
+      || code === 0x2060 || code === 0xfeff || code === 0xfe0f)
+      zeroWidth = true
+    if (code === 0xff3f) fullwidthUnderscore = true
+    if (code === 0xff0f) fullwidthSlash = true
+    if ((code >= 0xff21 && code <= 0xff3a) || (code >= 0xff41 && code <= 0xff5a))
+      fullwidthLetters = true
+    if ((code >= 0x61 && code <= 0x7a) || (code >= 0xff41 && code <= 0xff5a))
+      lowercase = true
+    if (code === 0x5b) hasOpen = true
+    if (code === 0xff3b) hasFullwidthOpen = true
+    if (code === 0x5d) hasClose = true
+    if (code === 0xff3d) hasFullwidthClose = true
+    if (code !== 0x200b && code !== 0x200c && code !== 0x200d
+      && code !== 0x2060 && code !== 0xfeff) {
+      if (first === -1) first = code
+      else if (second === -1) second = code
+      beforeLast = last
+      last = code
+    }
+  }
   const kinds = []
-  if (/[\uFF3B\uFF3D]/.test(text)) kinds.push("fullwidth-brackets")
-  if (/[\u3010\u3011\u00ab\u00bb]/.test(text)) kinds.push("smart-brackets")
-  if (/[\u200b\u200c\u200d\u2060\ufeff\ufe0f]/.test(text)) kinds.push("zero-width-inside-marker")
-  if (/\uFF3F/.test(text)) kinds.push("fullwidth-underscore")
-  if (/\uFF0F/.test(text)) kinds.push("fullwidth-slash")
-  if (/[\uFF21-\uFF3A\uFF41-\uFF5A]/.test(text)) kinds.push("fullwidth-letters")
-  if (/[a-z\uFF41-\uFF5A]/.test(text)) kinds.push("lowercase-marker")
-  if ((text.includes("[") && text.includes("\uFF3B"))
-    || (text.includes("]") && text.includes("\uFF3D"))) kinds.push("mixed-brackets")
-  const stripped = text.replace(/[\u200b\u200c\u200d\u2060\ufeff]/g, "")
-  if (/^\[(?![\[\uFF3B])/.test(stripped) || /(?<![\]\uFF3D])\]$/.test(stripped))
+  if (fullwidthBrackets) kinds.push("fullwidth-brackets")
+  if (smartBrackets) kinds.push("smart-brackets")
+  if (zeroWidth) kinds.push("zero-width-inside-marker")
+  if (fullwidthUnderscore) kinds.push("fullwidth-underscore")
+  if (fullwidthSlash) kinds.push("fullwidth-slash")
+  if (fullwidthLetters) kinds.push("fullwidth-letters")
+  if (lowercase) kinds.push("lowercase-marker")
+  if ((hasOpen && hasFullwidthOpen) || (hasClose && hasFullwidthClose))
+    kinds.push("mixed-brackets")
+  if ((first === 0x5b && second !== 0x5b && second !== 0xff3b)
+    || (last === 0x5d && beforeLast !== 0x5d && beforeLast !== 0xff3d))
     kinds.push("single-brackets")
   return kinds.length ? kinds : ["near-marker"]
 }
@@ -871,22 +1233,34 @@ function nearMarkerDriftKinds(text) {
 // Classification only — a typo marker is never normalized into a call.
 function editDistance(a, b, limit = 2) {
   if (Math.abs(a.length - b.length) > limit) return limit + 1
-  let previous = Array.from({ length: b.length + 1 }, (_, i) => i)
+  // Banded DP (H78-10): only cells within `limit` of the diagonal
+  // can hold a value <= limit, so a marker-dense answer (tens of
+  // thousands of bracketed tokens) pays O(limit x length) per
+  // token instead of the full quadratic table. Cells outside the
+  // band read as limit+1, which preserves the <=limit verdict.
+  const INF = limit + 1
+  let previous = Array.from({ length: b.length + 1 },
+    (_, j) => (j <= limit ? j : INF))
   for (let i = 1; i <= a.length; i++) {
-    const current = [i]
-    let rowMin = i
-    for (let j = 1; j <= b.length; j++) {
+    const current = new Array(b.length + 1).fill(INF)
+    current[0] = i <= limit ? i : INF
+    let rowMin = current[0]
+    const from = Math.max(1, i - limit)
+    const to = Math.min(b.length, i + limit)
+    for (let j = from; j <= to; j++) {
       current[j] = Math.min(previous[j] + 1, current[j - 1] + 1,
         previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1))
+      if (current[j] > INF) current[j] = INF
       rowMin = Math.min(rowMin, current[j])
     }
-    if (rowMin > limit) return limit + 1
+    if (rowMin > limit) return INF
     previous = current
   }
   return previous[b.length]
 }
 
 const MARKER_NAMES = ["MAXROUTER_TOOL_CALL", "MULTIVERSE_TOOL_CALL"]
+const MARKER_NAMES_STRIPPED = MARKER_NAMES.map((name) => name.replace(/_/g, ""))
 // Bracketed marker-shaped tokens the near-marker regex does not cover:
 // typo'd/truncated/swapped names, padded/hyphenated/spaced/dotted/
 // slash-separated separators, soft hyphens, variation selectors,
@@ -897,14 +1271,137 @@ const MARKER_NAMES = ["MAXROUTER_TOOL_CALL", "MULTIVERSE_TOOL_CALL"]
 // a drifted marker is never normalized into a call, and truncated
 // names are whole-envelope gated in driftAttemptKinds so merely
 // discussing a generic [[TOOL_CALL]] stays plain text.
-const OPEN_BRACKET = String.raw`(?:&(?:lsqb|lbrack);?|&#0*91;?|&#x0*5b;?|\[\[|\(\(|\{\{|<<|\[)`
-const CLOSE_BRACKET = String.raw`(?:&(?:rsqb|rbrack);?|&#0*93;?|&#x0*5d;?|\]\]|\)\)|\}\}|>>|\])`
-const BRACKETED_TOKEN = new RegExp(
-  OPEN_BRACKET +
-  String.raw`([\s\u00a0]*\/?[\s\u00a0]*)` +
-  String.raw`([A-Za-z\u0370-\u03ff\u0400-\u04ff][A-Za-z0-9 _\-.:/\u00ad\ufe0f\u2013\u2014\s\u0370-\u03ff\u0400-\u04ff]{5,40}?)` +
-  String.raw`([\s\u00a0]*)` +
-  CLOSE_BRACKET, "gi")
+// Hand scanner for the bracketed-token grammar, not a regex: the
+// grammar's adjacent whitespace runs (padding before/after the
+// optional slash, whitespace inside the lazy token, padding before
+// the close bracket) let a regex partition one long space run
+// among many quantifiers, which is polynomial — "[[" plus 16k
+// spaces plus a marker name took seconds of backtracking on
+// untrusted site text. The grammar is deterministic, so a
+// maximal-run scan matches exactly the same spans in linear time:
+// padding must consume every space before the slash/token (a token
+// cannot start with a space or slash), the token is the shortest
+// 6..41 chars after which only spaces precede a close bracket
+// (the lazy quantifier's choice, found with one forward space
+// pointer), and bracket alternatives that could backtrack into
+// each other ("[[" vs "[", entity with vs without ";") can never
+// turn a failure into a match, because the shorter alternative
+// leaves "[" or ";" where a space, slash or letter is required.
+// Grammar: open (entity | [[ | (( | {{ | << | [), padding, optional
+// "/", padding, token (letter + 5..40 token chars), padding,
+// close (entity | ]] | )) | }} | >> | ]), case-insensitive entities.
+const isSpaceCode = (code) => code === 0x20 || (code >= 0x09 && code <= 0x0d)
+  || code === 0x00a0 || code === 0x1680 || (code >= 0x2000 && code <= 0x200a)
+  || code === 0x2028 || code === 0x2029 || code === 0x202f
+  || code === 0x205f || code === 0x3000 || code === 0xfeff
+const isTokenLetterCode = (code) =>
+  (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)
+  || (code >= 0x0370 && code <= 0x03ff) || (code >= 0x0400 && code <= 0x04ff)
+const isTokenCharCode = (code) => isTokenLetterCode(code)
+  || (code >= 0x30 && code <= 0x39) || isSpaceCode(code)
+  || code === 0x5f || code === 0x2d || code === 0x2e || code === 0x3a
+  || code === 0x2f || code === 0x00ad || code === 0xfe0f
+  || code === 0x2013 || code === 0x2014
+// Case-insensitive ASCII word at `index`, or -1.
+const matchAsciiWord = (text, index, word) => {
+  for (let k = 0; k < word.length; k++)
+    if ((text.charCodeAt(index + k) | 0x20) !== word.charCodeAt(k)) return -1
+  return index + word.length
+}
+// HTML-escaped bracket entity at `index` ("&lsqb;", "&#091",
+// "&#x5B;" and friends, semicolon optional), or -1.
+function matchBracketEntity(text, index, names, decimal, hex) {
+  if (text[index] !== "&") return -1
+  for (const name of names) {
+    const end = matchAsciiWord(text, index + 1, name)
+    if (end !== -1) return text[end] === ";" ? end + 1 : end
+  }
+  if (text[index + 1] !== "#") return -1
+  let cursor = index + 2
+  const isHex = (text.charCodeAt(cursor) | 0x20) === 0x78
+  if (isHex) cursor++
+  while (text[cursor] === "0") cursor++
+  const digits = isHex ? hex : decimal
+  const end = matchAsciiWord(text, cursor, digits)
+  if (end === -1) return -1
+  return text[end] === ";" ? end + 1 : end
+}
+function matchOpenBracket(text, index) {
+  const entity = matchBracketEntity(text, index, ["lsqb", "lbrack"], "91", "5b")
+  if (entity !== -1) return entity
+  const pair = text.slice(index, index + 2)
+  if (pair === "[[" || pair === "((" || pair === "{{" || pair === "<<")
+    return index + 2
+  return text[index] === "[" ? index + 1 : -1
+}
+function matchCloseBracket(text, index) {
+  const entity = matchBracketEntity(text, index, ["rsqb", "rbrack"], "93", "5d")
+  if (entity !== -1) return entity
+  const pair = text.slice(index, index + 2)
+  if (pair === "]]" || pair === "))" || pair === "}}" || pair === ">>")
+    return index + 2
+  return text[index] === "]" ? index + 1 : -1
+}
+// One bracketed token starting at `start`, or null:
+// { index, end, token, closing, padded }.
+function matchBracketedTokenAt(text, start) {
+  let index = matchOpenBracket(text, start)
+  if (index === -1) return null
+  let padded = false
+  while (index < text.length && isSpaceCode(text.charCodeAt(index))) {
+    padded = true
+    index++
+  }
+  let closing = false
+  if (text[index] === "/") { closing = true; index++ }
+  while (index < text.length && isSpaceCode(text.charCodeAt(index))) {
+    padded = true
+    index++
+  }
+  if (!isTokenLetterCode(text.charCodeAt(index))) return null
+  const tokenStart = index
+  // Every token is at least 6 chars, so the first five token chars
+  // after the letter must all be token chars whatever length wins.
+  for (let k = 1; k <= 5; k++)
+    if (!isTokenCharCode(text.charCodeAt(tokenStart + k))) return null
+  // Shortest token (6..41 chars, the lazy quantifier) after which
+  // only spaces precede a close bracket. `after` only moves
+  // forward, so the trailing space run is scanned once.
+  let after = tokenStart + 6
+  for (let end = tokenStart + 6; end <= tokenStart + 41; end++) {
+    if (end > text.length) return null
+    if (!isTokenCharCode(text.charCodeAt(end - 1))) return null
+    if (after < end) after = end
+    while (after < text.length && isSpaceCode(text.charCodeAt(after))) after++
+    const closeEnd = matchCloseBracket(text, after)
+    if (closeEnd !== -1)
+      return {
+        index: start, end: closeEnd, closing,
+        padded: padded || after > end,
+        token: text.slice(tokenStart, end)
+      }
+  }
+  return null
+}
+// Every non-overlapping bracketed token, leftmost first — the
+// matchAll order of the former global regex. A failed attempt
+// advances one char; each space run is scanned by at most the
+// attempts whose open bracket directly precedes it, so the whole
+// scan stays linear in the answer length.
+const BRACKETED_OPEN_RE = /[&[({<]/g
+function bracketedTokenMatches(text) {
+  const matches = []
+  BRACKETED_OPEN_RE.lastIndex = 0
+  let candidate
+  while ((candidate = BRACKETED_OPEN_RE.exec(text)) !== null) {
+    const match = matchBracketedTokenAt(text, candidate.index)
+    if (match) {
+      matches.push(match)
+      BRACKETED_OPEN_RE.lastIndex = match.end
+    }
+  }
+  return matches
+}
 // Bounded confusable map: letters a website UI or weak model may
 // substitute that render like the ASCII marker letters.
 const CONFUSABLES = {
@@ -930,24 +1427,34 @@ const SWAPPED_MARKER_NAMES = new Set([
 
 function bracketedTokenOccurrences(value, ranges) {
   const occurrences = []
-  for (const match of value.matchAll(BRACKETED_TOKEN)) {
-    const text = match[0]
+  // H78-10: marker-dense answers repeat the same typo token
+  // thousands of times; cache its verdict per normalized token.
+  const typoCache = new Map()
+  for (const match of bracketedTokenMatches(value)) {
+    const text = value.slice(match.index, match.end)
     if (ALL_MARKERS.includes(text)) continue
-    const token = match[2]
-    const confusable = [...token].some((char) => CONFUSABLES[char] !== undefined)
-    const normalized = [...token]
-      .map((char) => CONFUSABLES[char] ?? char).join("")
+    const token = match.token
+    let confusable = false
+    let mapped = ""
+    for (const char of token) {
+      if (CONFUSABLES[char] !== undefined) confusable = true
+      mapped += CONFUSABLES[char] ?? char
+    }
+    const normalized = mapped
       .toUpperCase().replace(/[ _\-.:/\u00a0\u00ad\ufe0f\u2013\u2014\s]/g, "")
-    const exactName = MARKER_NAMES.some(
-      (name) => normalized === name.replace(/_/g, ""))
+    const exactName = MARKER_NAMES_STRIPPED.includes(normalized)
     const truncated = TRUNCATED_MARKER_NAMES.has(normalized)
     const swapped = SWAPPED_MARKER_NAMES.has(normalized)
     // Distance 3 on a long token is still recognizably the marker;
     // classification is attempt-gated (a JSON body must follow), so
     // discussed near-misses without a call body remain text.
-    const typo = !exactName && !truncated && !swapped
-      && normalized.length >= 14 && MARKER_NAMES.some(
-        (name) => editDistance(normalized, name.replace(/_/g, ""), 3) <= 3)
+    let typo = typoCache.get(normalized)
+    if (typo === undefined) {
+      typo = !exactName && !truncated && !swapped
+        && normalized.length >= 14 && MARKER_NAMES_STRIPPED.some(
+          (name) => editDistance(normalized, name, 3) <= 3)
+      if (typoCache.size < 1024) typoCache.set(normalized, typo)
+    }
     if (!exactName && !typo && !truncated && !swapped) continue
     const kinds = []
     if (typo) kinds.push("marker-typo")
@@ -959,7 +1466,7 @@ function bracketedTokenOccurrences(value, ranges) {
     if (/[.:]/.test(token)) kinds.push("dotted-marker")
     if (token.includes("/")) kinds.push("slash-separated-marker")
     if (/[\u00ad\ufe0f]/.test(token)) kinds.push("zero-width-inside-marker")
-    if (match[1].replace("/", "").length || match[3].length) kinds.push("padded-marker")
+    if (match.padded) kinds.push("padded-marker")
     if (text.startsWith("&")) kinds.push("html-escaped-brackets")
     if (/^\(\(|^\{\{|^<</.test(text)) kinds.push("wrong-brackets")
     if (/[a-z]/.test(token)) kinds.push("lowercase-marker")
@@ -967,13 +1474,12 @@ function bracketedTokenOccurrences(value, ranges) {
       || (text.endsWith("]") && !text.endsWith("]]"))) kinds.push("single-brackets")
     occurrences.push({
       index: match.index,
-      end: match.index + text.length,
+      end: match.end,
       text,
-      closing: match[1].includes("/"),
+      closing: match.closing,
       exact: false,
       truncated,
-      quoted: ranges.some(([start, end]) =>
-        match.index >= start && match.index + text.length <= end),
+      quoted: inQuotedRanges(ranges, match.index, match.end),
       driftKinds: kinds.length ? kinds : ["near-marker"]
     })
   }
@@ -986,23 +1492,29 @@ function bracketedTokenOccurrences(value, ranges) {
 function findMarkerOccurrences(value) {
   const ranges = quotedRanges(value)
   const occurrences = []
-  for (const match of value.matchAll(NEAR_MARKER)) {
-    const text = match[0]
+  for (const match of nearMarkerMatches(value)) {
+    const text = value.slice(match.index, match.end)
     occurrences.push({
       index: match.index,
-      end: match.index + text.length,
+      end: match.end,
       text,
-      closing: match[1] !== undefined,
+      closing: match.closing,
       exact: ALL_MARKERS.includes(text),
-      quoted: ranges.some(([start, end]) =>
-        match.index >= start && match.index + text.length <= end),
+      quoted: inQuotedRanges(ranges, match.index, match.end),
       driftKinds: nearMarkerDriftKinds(text)
     })
   }
-  for (const occurrence of bracketedTokenOccurrences(value, ranges))
-    if (!occurrences.some((seen) => seen.index === occurrence.index
-      && seen.end === occurrence.end))
+  // Set dedupe, not occurrences.some() per bracketed token: both
+  // lists grow with the answer, so the nested scan was quadratic.
+  const seenSpans = new Set(
+    occurrences.map((seen) => `${seen.index}:${seen.end}`))
+  for (const occurrence of bracketedTokenOccurrences(value, ranges)) {
+    const span = `${occurrence.index}:${occurrence.end}`
+    if (!seenSpans.has(span)) {
+      seenSpans.add(span)
       occurrences.push(occurrence)
+    }
+  }
   return occurrences.sort((a, b) => a.index - b.index)
 }
 
@@ -1022,8 +1534,16 @@ function wholeQuotedEnvelope(value) {
   // Blockquotes stay plain text even as a whole answer (quoted
   // markers are talked about, not issued); only code wrappers
   // (fence, inline code, indented code) are wrong-wrapper attempts.
-  const lines = value.split("\n").filter((line) => line.trim())
-  if (lines.length && lines.every((line) => /^(?: {4}|\t)/.test(line)))
+  // Non-empty lines only, without trim() copies of every line: a
+  // single huge line must not be duplicated just to learn it is
+  // not indented code.
+  const lines = []
+  for (const line of value.split("\n")) {
+    if (!/\S/.test(line)) continue
+    if (!/^(?: {4}|\t)/.test(line)) return null
+    lines.push(line)
+  }
+  if (lines.length)
     return {
       inner: lines.map((line) => line.replace(/^(?: {4}|\t)/, "")).join("\n").trim(),
       wrapper: "indented-envelope"
@@ -1161,6 +1681,102 @@ function jsonPrefixScan(inner) {
   return { end: inner.length, complete: false }
 }
 
+// Original arguments serialization (H71-11). JSON.stringify of the
+// parsed arguments rewrites the model's JSON: JS objects order
+// integer-like keys first in ascending numeric order, so
+// {"2":..,"10":..,"1":..} dispatched as {"1":..,"2":..,"10":..} --
+// a different call identity (and number/string literal spellings
+// were normalized too), against this module's never-rewrite rule.
+// The dispatched arguments text is therefore the model's own
+// arguments JSON, minified only (whitespace outside strings
+// removed): key order and literal spellings survive exactly.
+// Inputs here are already JSON.parse- and scanJsonText-validated,
+// so these scanners may assume well-formed JSON; any surprise
+// returns null and the caller falls back to JSON.stringify.
+function minifyJsonText(raw) {
+  let out = ""
+  let inString = false
+  for (let i = 0; i < raw.length; i++) {
+    const char = raw[i]
+    if (inString) {
+      out += char
+      if (char === "\\") out += raw[++i] ?? ""
+      else if (char === '"') inString = false
+    } else if (char === '"') { inString = true; out += char }
+    else if (!" \t\n\r".includes(char)) out += char
+  }
+  return out
+}
+// End index (exclusive) of the JSON value starting at `start`.
+function jsonValueEnd(raw, start) {
+  let i = start
+  while (i < raw.length && " \t\n\r".includes(raw[i])) i++
+  const first = raw[i]
+  if (first === '"') {
+    for (i++; i < raw.length; i++) {
+      if (raw[i] === "\\") i++
+      else if (raw[i] === '"') return i + 1
+    }
+    return -1
+  }
+  if (first === "{" || first === "[") {
+    let depth = 0
+    let inString = false
+    for (; i < raw.length; i++) {
+      const char = raw[i]
+      if (inString) {
+        if (char === "\\") i++
+        else if (char === '"') inString = false
+      } else if (char === '"') inString = true
+      else if (char === "{" || char === "[") depth++
+      else if (char === "}" || char === "]") {
+        if (--depth === 0) return i + 1
+        if (depth < 0) return -1
+      }
+    }
+    return -1
+  }
+  const literal = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|^true|^false|^null/
+    .exec(raw.slice(i))
+  return literal ? i + literal[0].length : -1
+}
+// Minified raw text of the top-level "arguments" value in the
+// envelope JSON, or null when it cannot be located exactly.
+function rawArgumentsText(inner) {
+  let i = 0
+  const skipSpace = () => {
+    while (i < inner.length && " \t\n\r".includes(inner[i])) i++
+  }
+  skipSpace()
+  if (inner[i] !== "{") return null
+  i++
+  skipSpace()
+  if (inner[i] === "}") return null
+  while (i < inner.length) {
+    skipSpace()
+    if (inner[i] !== '"') return null
+    const keyEnd = jsonValueEnd(inner, i)
+    if (keyEnd < 0) return null
+    let key
+    try { key = JSON.parse(inner.slice(i, keyEnd)) } catch { return null }
+    i = keyEnd
+    skipSpace()
+    if (inner[i] !== ":") return null
+    i++
+    skipSpace()
+    const valueStart = i
+    const valueEnd = jsonValueEnd(inner, i)
+    if (valueEnd < 0) return null
+    if (key === "arguments")
+      return minifyJsonText(inner.slice(valueStart, valueEnd))
+    i = valueEnd
+    skipSpace()
+    if (inner[i] === ",") { i++; continue }
+    return null
+  }
+  return null
+}
+
 function classifyEnvelope(value, policy, family) {
   if (!policy?.enabled) return repair("tools-disabled-call", "BROWSER_TOOL_CALL_INVALID")
   // Zero-width characters a site UI injected between the markers and
@@ -1169,6 +1785,20 @@ function classifyEnvelope(value, policy, family) {
   const inner = trimEnvelopeBoundary(
     value.slice(family.open.length, -family.close.length))
   if (!inner) return repair("malformed-envelope", "BROWSER_TOOL_CALL_INVALID")
+  // Valid JSON past an exact structural bound is too-large naming
+  // that bound, never a malformed envelope: the repair must say
+  // split/shrink/flatten, not fix quotes and commas. Carry the
+  // name only when it is a listed tool, exactly like the
+  // oversize-body leg below.
+  const sizeRepair = (limit, candidate) => {
+    const toolName = typeof candidate === "string" ? candidate.trim() : null
+    const listed = toolName && Array.isArray(policy.tools)
+      && policy.tools.some((tool) => tool?.function?.name === toolName)
+    return repair("too-large", "BROWSER_TOOL_CALL_TOO_LARGE", {
+      shapeHint: `${limit}-too-large`,
+      ...(listed ? { toolName } : {})
+    })
+  }
   if (utf8Size(inner) > MAX_TOOL_ARGUMENT_BYTES) {
     // Keep the listed tool name when it is provable from a bounded
     // parse, so the repair turn resends that one schema and a
@@ -1203,7 +1833,10 @@ function classifyEnvelope(value, policy, family) {
         { shapeHint: "fenced-json" })
     return repair("malformed-envelope", "BROWSER_TOOL_CALL_INVALID")
   }
-  if (scanJsonText(inner)) return repair("malformed-envelope", "BROWSER_TOOL_CALL_INVALID")
+  const innerScan = scanJsonText(inner)
+  if (innerScan === "too-deep")
+    return sizeRepair("depth", plainObject(call) ? call.name : null)
+  if (innerScan) return repair("malformed-envelope", "BROWSER_TOOL_CALL_INVALID")
   // Parallel shapes weak models emit instead of one call object: an
   // array of calls, or a tool_calls/calls list. More than one entry
   // is multiple-calls; a single entry is still not the exact format.
@@ -1231,9 +1864,16 @@ function classifyEnvelope(value, policy, family) {
     try { args = JSON.parse(args) } catch {
       return repair("malformed-envelope", "BROWSER_TOOL_CALL_INVALID")
     }
-    if (scanJsonText(call.arguments)) return repair("malformed-envelope", "BROWSER_TOOL_CALL_INVALID")
+    const argsScan = scanJsonText(call.arguments)
+    if (argsScan === "too-deep") return sizeRepair("depth", name)
+    if (argsScan) return repair("malformed-envelope", "BROWSER_TOOL_CALL_INVALID")
   }
-  if (!plainObject(args) || !safeJsonValue(args))
+  if (!plainObject(args))
+    return repair("malformed-envelope", "BROWSER_TOOL_CALL_INVALID")
+  const argsProblem = jsonValueProblem(args)
+  if (argsProblem?.kind === "size")
+    return sizeRepair(argsProblem.limit, name)
+  if (argsProblem)
     return repair("malformed-envelope", "BROWSER_TOOL_CALL_INVALID")
 
   // A hand-assembled policy that bypassed normalizeToolRequest
@@ -1267,7 +1907,14 @@ function classifyEnvelope(value, policy, family) {
   if (issues.length)
     return repair("arguments-invalid", "BROWSER_TOOL_ARGUMENTS_INVALID", { toolName: name, issues })
 
-  const argsText = JSON.stringify(args)
+  // Dispatch the model's own arguments serialization (minified),
+  // never a JSON.stringify rewrite that reorders integer-like keys
+  // (H71-11). Double-encoded arguments keep their decoded text the
+  // same way; an omitted arguments field is the empty object.
+  const argsText = typeof call.arguments === "string"
+    ? minifyJsonText(call.arguments)
+    : call.arguments === undefined ? "{}"
+    : rawArgumentsText(inner) ?? JSON.stringify(args)
   if (utf8Size(argsText) > MAX_TOOL_ARGUMENT_BYTES)
     return repair("too-large", "BROWSER_TOOL_CALL_TOO_LARGE", { toolName: name })
   return {
@@ -1289,6 +1936,21 @@ function classifyEnvelope(value, policy, family) {
  */
 export function classifySiteToolResponse(text, policy) {
   const raw = typeof text === "string" ? text : ""
+  // C27/H78-10: a huge answer that is not one exact envelope is
+  // scanned for drift/parallel shapes on bounded head+tail
+  // windows only; marker-dense megabytes must not stall classify.
+  // An exact envelope (starts/ends with a family marker) always
+  // takes the full path, where size bounds apply precisely.
+  if (raw.length > 262_144) {
+    const trimmed = trimEnvelopeBoundary(raw)
+    const exactEnvelope = MARKER_FAMILIES.some(({ open, close }) =>
+      trimmed.startsWith(open) && trimmed.endsWith(close))
+    if (!exactEnvelope) {
+      const window = `${raw.slice(0, 32_768)}\n${raw.slice(-32_768)}`
+      const scanned = classifySiteToolResponse(window, policy)
+      return scanned.kind === "text" ? { kind: "text", text: raw } : scanned
+    }
+  }
   // Site UIs may inject BOM/zero-width characters around the answer; they
   // carry no meaning at the envelope boundary.
   const value = trimEnvelopeBoundary(raw)
@@ -1382,6 +2044,17 @@ const REPAIR_HINTS = {
   "tools-disabled-call": "No tools are available this turn. Answer in normal text, with no markers."
 }
 
+// Exact size-bound hints for a too-large call whose JSON was valid
+// but past one structural bound: naming that bound (and its exact
+// limit) is the next step, not the generic byte bound the call may
+// already be under.
+const SIZE_REPAIR_HINTS = {
+  "array-items-too-large": `Your tool call was valid JSON, but one array in the arguments had more than ${MAX_JSON_ARRAY_ITEMS} items. Send smaller calls, one at a time, each array with at most ${MAX_JSON_ARRAY_ITEMS} items.`,
+  "object-entries-too-large": `Your tool call was valid JSON, but one object in the arguments had more than ${MAX_JSON_OBJECT_ENTRIES} fields. Send smaller calls, one at a time, each object with at most ${MAX_JSON_OBJECT_ENTRIES} fields.`,
+  "depth-too-large": `Your tool call was valid JSON, but it was nested more than ${MAX_JSON_DEPTH} levels deep. Send a flatter call, at most ${MAX_JSON_DEPTH} levels deep.`,
+  "nodes-too-large": `Your tool call was valid JSON, but the arguments had more than ${MAX_JSON_NODES} values in total. Send smaller calls, one at a time.`
+}
+
 // The exact 3 lines to copy. When the wanted tool is known (forced, or
 // the listed tool the model just tried), its name and required fields
 // are already filled in as "<field>" placeholders to replace; the
@@ -1395,12 +2068,13 @@ function repairTemplate(classified, policy) {
     : null
   if (!tool) return '{"name":"EXACT_TOOL_NAME","arguments":{}}'
   const args = Object.create(null)
-  for (const field of requiredFieldNames(tool)) {
-    // A "<field>" string placeholder for a numeric/boolean/object
-    // field teaches the wrong type; those get a typed placeholder.
-    const placeholder = exampleValue(tool, field)
-    args[field] = typeof placeholder === "string" ? `<${field}>` : placeholder
-  }
+  for (const field of requiredFieldNames(tool))
+    // Never a typed example value here (H71-3): 1/true/[]/{} copied
+    // verbatim is indistinguishable from a meant value and would
+    // dispatch invented arguments. The sentinel names the declared
+    // type instead ("<count:integer>") and classify refuses it
+    // verbatim, so an unfilled template repair-loops, never runs.
+    args[field] = repairPlaceholder(tool, field)
   return JSON.stringify({ name: tool.function.name, arguments: args })
 }
 
@@ -1423,7 +2097,9 @@ export function toolCallRepairPrompt(classified, policy, attempt = 1, options = 
   if (!Number.isInteger(attempt) || attempt < 1 || attempt > MAX_TOOL_CALL_REPAIRS) return null
   const lines = [
     "Stop. Your last answer was not a good tool call. No tool was executed. Nothing was changed.",
-    REPAIR_HINTS[classified.reason] || REPAIR_HINTS["malformed-envelope"]
+    (classified.reason === "too-large"
+      && SIZE_REPAIR_HINTS[classified.shapeHint])
+      || REPAIR_HINTS[classified.reason] || REPAIR_HINTS["malformed-envelope"]
   ]
   if (classified.reason === "arguments-invalid" && classified.issues?.length) {
     // Only bounded, control-free field spellings are interpolated
@@ -1440,12 +2116,16 @@ export function toolCallRepairPrompt(classified, policy, attempt = 1, options = 
       if (kind === "schema-conflict")
         return `field "${field}" is required by the schema but also forbidden by it (schema conflict in the tool definition)`
       if (kind === "placeholder")
-        return `field "${field}" still contains the placeholder "<${field}>" instead of a real value`
+        return `field "${field}" still contains its placeholder instead of a real value (replace the whole placeholder, quotes included, with a real value of the named type)`
       if (kind === "missing") return `missing required field "${field}"`
       if (kind === "unexpected") return `unexpected field "${field}" (not in the schema)`
       return `field "${field}" has the wrong type`
     }
-    lines.push(`Fix the arguments for ${/^[A-Za-z0-9_-]{1,64}$/.test(classified.toolName ?? "") ? classified.toolName : "the tool"}: ${classified.issues.map(describe).join("; ")}. Fix only those fields. Do not invent values.`)
+    // Aggregate cap (K28-11): a hand-assembled classification with
+    // thousands of issues must not render an unbounded prompt.
+    const shownIssues = classified.issues.slice(0, 20)
+    const omittedIssues = classified.issues.length - shownIssues.length
+    lines.push(`Fix the arguments for ${/^[A-Za-z0-9_-]{1,64}$/.test(classified.toolName ?? "") ? classified.toolName : "the tool"}: ${shownIssues.map(describe).join("; ")}${omittedIssues > 0 ? `; (+${omittedIssues} more issues)` : ""}. Fix only those fields. Do not invent values.`)
     // A field-name typo (unexpected "contnet", missing "content")
     // gets an exact-spelling suggestion; only strict identifiers
     // from the issues are interpolated.
@@ -1463,11 +2143,14 @@ export function toolCallRepairPrompt(classified, policy, attempt = 1, options = 
     && policy?.tools?.length) {
     // Suggest the closest listed tool for a name typo; only the
     // listed (trusted) spelling is interpolated, never the model's.
+    // Precompute each distance once (H78-11): recomputing inside
+    // the sort comparator made enumeration quadratic in tool
+    // count x name length (~0.8s for 128 long-named tools).
     const closest = policy.tools.map((tool) => tool?.function?.name)
       .filter((name) => /^[A-Za-z0-9_-]{1,64}$/.test(name ?? ""))
-      .filter((name) => editDistance(classified.toolName, name) <= 2)
-      .sort((a, b) => editDistance(classified.toolName, a)
-        - editDistance(classified.toolName, b))[0]
+      .map((name) => ({ name, distance: editDistance(classified.toolName, name) }))
+      .filter(({ distance }) => distance <= 2)
+      .sort((a, b) => a.distance - b.distance)[0]?.name
     if (closest)
       lines.push(`The closest listed tool is "${closest}". If that is the tool you meant, use that exact spelling.`)
   }
@@ -1485,16 +2168,16 @@ export function toolCallRepairPrompt(classified, policy, attempt = 1, options = 
     && policy.tools.some((tool) => tool?.function?.name === policy.forcedName))
     lines.push(`The required tool for this turn is: ${policy.forcedName}.`)
   if (Array.isArray(policy?.tools) && policy.tools.length)
-    lines.push(`Available tools: ${policy.tools
+    lines.push(`Available tools: ${boundedToolList(policy.tools
       .filter((tool) => /^[A-Za-z0-9_-]{1,64}$/.test(tool?.function?.name ?? ""))
-      .map((tool) => `${tool.function.name}${formatRequiredList(tool)}`)
+      .map((tool) => `${tool.function.name}${formatRequiredList(tool)}`), "; ")
       .join("; ")}`)
   if (options?.includeToolSchema === true) {
     const schemaBlock = toolSchemaRepairInstructions(policy, classified)
     if (schemaBlock) lines.push(schemaBlock)
   }
   lines.push(
-    "Now send exactly ONE tool call. Copy these 3 lines. Replace each <field> with a real value. Send nothing else:",
+    "Now send exactly ONE tool call. Copy these 3 lines. Replace each placeholder (\"<field>\" or \"<field:type>\") with a real value of that type; never send a placeholder itself. Send nothing else:",
     TOOL_CALL_OPEN,
     repairTemplate(classified, policy),
     TOOL_CALL_CLOSE,
@@ -1533,6 +2216,8 @@ function validateToolResultMessage(messages, expectedCallId, expectedName) {
   if (!Array.isArray(messages) || messages.length !== 1 || !plainObject(messages[0])
     || typeof expectedCallId !== "string"
     || !/^[^\s\u0000-\u001f\u007f]{1,128}$/.test(expectedCallId)
+    || expectedCallId.includes("[[") || expectedCallId.includes("]]")
+    || /MAXROUTER|MULTIVERSE/i.test(expectedCallId)
     || Buffer.byteLength(expectedCallId, "utf8") > 128)
     throw toolError("BROWSER_TOOL_RESULT_INVALID")
   const message = messages[0]
@@ -1541,10 +2226,14 @@ function validateToolResultMessage(messages, expectedCallId, expectedName) {
     throw toolError("BROWSER_TOOL_RESULT_INVALID")
   if (expectedName !== undefined && message.name !== undefined && message.name !== expectedName)
     throw toolError("BROWSER_TOOL_RESULT_INVALID")
+  // H84-7: content parts are fragments of one result text, not
+  // lines: joining with "\n" corrupted split content
+  // ("{\"a\":" + "1}" gained a newline; "a\n" + "b" gained a blank
+  // line) and changed the delivered bytes/hash. Concatenate exact.
   const content = typeof message.content === "string" ? message.content
     : message.content.every((part) => ["text", "output_text"].includes(part?.type)
         && typeof part.text === "string")
-      ? message.content.map((part) => part.text).join("\n") : null
+      ? message.content.map((part) => part.text).join("") : null
   if (content === null || hasLoneSurrogate(content))
     throw toolError("BROWSER_TOOL_RESULT_INVALID")
   const name = typeof expectedName === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(expectedName)

@@ -49,7 +49,7 @@ function duckPage({ menuRows = "", baseline = "OLD ANSWER", extra = "",
     <div id="answers">${baseline
       ? `<div><h3 data-response-heading="active">Duck.ai said</h3><div><div class="space-y-4 whitespace-normal"><p>${baseline}</p></div></div></div>`
       : ""}</div>
-    <form><textarea name="user-prompt"></textarea><span id="sendSlot"></span></form>
+    <form method="post"><textarea name="user-prompt"></textarea><span id="sendSlot"></span></form>
     <script>
       window.__sends = 0;
       const menu = document.getElementById('menu');
@@ -246,7 +246,7 @@ try {
     const page = await pageFor("https://gemmaai.online", `<body>
       <button aria-label="Stopwatch">Stopwatch</button>
       <div id="answers"><div class="chat-markdown bg-transparent text-foreground">OLD</div></div>
-      <form>
+      <form method="post">
         <button type="button" aria-haspopup="menu" aria-expanded="false">Gemma 4 26B</button>
         <div id="menu" style="display:none"><div role="menuitem">Gemma 4 26B</div></div>
         <textarea placeholder="Ask Gemma AI"></textarea>
@@ -273,7 +273,7 @@ try {
       <div style="position:relative;width:700px;margin:200px auto">
         <div>Guest quota exceeded — sign in to continue.
           <button>Continue with Google</button></div>
-        <form>
+        <form method="post">
           <button type="button" aria-haspopup="menu">Gemma 4 26B</button>
           <textarea placeholder="Ask Gemma AI" style="width:680px;height:60px"></textarea>
           <button type="submit" aria-label="Send message">Send</button>

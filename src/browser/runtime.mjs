@@ -1,19 +1,20 @@
 import { setTimeout as delay } from "node:timers/promises"
-import { siteById, selectorMap, requireChatMapping, requireSiteChatMapping, missingChatControls, manualGoogleStatus, isSitePage } from "./sites.mjs"
+import { siteById, selectorMap, requireChatMapping, requireSiteChatMapping, missingChatControls, manualGoogleStatus, isSitePage, failClosedSiteDetail, failClosedSiteError, SITE_SURFACES } from "./sites.mjs"
 import { navigateSite, navigationFailureCode, navigationFailureMessage, recordedNavigationFailure, clearRecordedNavigationFailure } from "./navigation.mjs"
 import { probeClearanceState, waitForHumanClearance, clearanceInstructions } from "./human-clearance.mjs"
-import { newProfileId, profilePath, validProfileId, removeProfile, readPreservedMappingProfile, rememberPreservedMappingProfile, forgetPreservedMappingProfile } from "./profiles.mjs"
+import { newProfileId, profilePath, validProfileId, removeProfile, readPreservedMappingProfile, rememberPreservedMappingProfile } from "./profiles.mjs"
 import { assertReady, freshChat, waitForIdle, discoverModels, selectModel, sendChat, transcriptOf, assertAnswerHistory, observeAuthenticatedSession, describeSessionObservation, attachLayoutDiagnostics, attachSnifferDiagnostics, inspectTurnState, captchaError, hasVisibleChallenge, waitChallengeClear } from "./ui.mjs"
 import { confirmationPage } from "./confirmation.mjs"
 import { discoverDeepSeekModels, selectDeepSeekMode, freshDeepSeekChat, assertDeepSeekReady, assertDeepSeekAnswerHistory, inspectDeepSeekTurnState, sendDeepSeekChat } from "./deepseek-driver.mjs"
 import { cookieMonitorCounts, createSiteCookieImporter, parseSiteCookies } from "./cookies.mjs"
 import { ConversationPool, messageKeys, validConversationKey, digest, appendAnswerHash, invalidConversationError } from "./conversations.mjs"
+import { conversationConflict } from "./hardening.mjs"
 import { normalizeToolRequest, toolCallInstructionsFor, classifySiteToolResponse, toolCallRepairPrompt, MAX_TOOL_CALL_REPAIRS, toolResultPrompt, toolResultDelivery, hostAssistantMessage, TOOL_CALL_OPEN, TOOL_CALL_CLOSE } from "./tool-calls.mjs"
 import { createModelIdentity, classifyModelId, legacyModelId, matchesLegacyModelId, modelScopeKey } from "./model-identity.mjs"
 import { accountBudget, assessExactContinuation, planCompaction, compactionError, MAX_SUMMARY_BYTES } from "./compaction.mjs"
 import { chunkToolResult, parseToolResultChunkAck, toolResultChunkAckLine } from "./tool-result-chunking.mjs"
 import { createAgentGuardState, snapshotGuardState, observeAnswer, observeToolCall, observeToolResult } from "./agent-guards.mjs"
-import { CheckpointStore, verifyResume, requiresReconciliation, historyHashOf, profileHashOf, internalPhaseFrom, INTERNAL_RESUME_KINDS } from "./checkpoint.mjs"
+import { CheckpointStore, checkpointError, verifyResume, requiresReconciliation, isInternalResumeEvidence, historyHashOf, profileHashOf, internalPhaseFrom, INTERNAL_RESUME_KINDS } from "./checkpoint.mjs"
 import { runPreflight, pageObservation, pacingDecision, preflightError } from "./preflight.mjs"
 import { pauseForChallenge, pauseForRelogin, reconcileAfterStall, applyOwnerChoice, stallError } from "./stall.mjs"
 import { routeArenaRequest } from "./arena-routing.mjs"
@@ -23,6 +24,9 @@ import { ArenaSectionSwitcher } from "./arena-switcher.mjs"
 import { ArenaSwitchStore } from "./arena-switch-store.mjs"
 import { createArenaCandidateDriver, ARENA_CANDIDATE_SECTIONS, ARENA_CANDIDATE_STATUS } from "./arena-driver.mjs"
 import { createHash, randomUUID } from "node:crypto"
+import { join } from "node:path"
+import { configDir, legacyConfigDir, previousConfigDir } from "./config.mjs"
+import { readBoundedLocalText } from "./local-text.mjs"
 
 import { validateOptions, effectiveBrowser } from "./options.mjs"
 import { launchIsolatedBrowser } from "./cdp-launch.mjs"
@@ -94,6 +98,8 @@ export const CAPTCHA_WAIT_MS = 300_000
 // outer turn catches both see the same error; a frozen error cannot
 // carry the pacingRecorded tag, so identity dedupes it here).
 const hardStopRecorded = new WeakSet()
+// C24: frozen errors cannot carry diagnosticsRecorded; identity set.
+const diagnosticsRecordedErrors = new WeakSet()
 // Gemma can expose its controls before the page's chat handlers are
 // hydrated. Its reviewed guest flow needs an approximately 10 s settle
 // after a fresh navigation; Playwright's action timeout is only a bound,
@@ -156,6 +162,72 @@ export function internalProtocolText(text) {
 }
 const sameKeys = (a, b) => Array.isArray(a) && Array.isArray(b)
   && a.length === b.length && a.every((key, index) => key === b[index])
+
+// H75-7: chatTurn results cross host faces (provider sanitizes,
+// harness forwards). The raw guard decision carries a repair
+// prompt, call hash and free-text notes; only the coded shape may
+// leave the runtime in a result. The entry keeps the raw decision
+// internally for refusal handling. Malformed decisions drop whole.
+const GUARD_RESULT_ACTIONS = new Set(["allow", "accept", "repair",
+  "stop", "warn"])
+const GUARD_RESULT_KINDS = new Set(["tool-call", "text",
+  "tool-result", "tool-call-candidate"])
+export function codedGuardDecision(decision) {
+  if (!decision || typeof decision !== "object"
+      || Array.isArray(decision)
+      || !GUARD_RESULT_ACTIONS.has(decision.action)
+      || !GUARD_RESULT_KINDS.has(decision.kind)) return null
+  const boundedInt = (value) => Number.isInteger(value)
+    && value >= 0 && value <= 100_000 ? value : undefined
+  const notes = (raw) => (Array.isArray(raw) ? raw : [])
+    .filter((note) => note && typeof note === "object"
+      && typeof note.code === "string"
+      && /^[A-Z][A-Z0-9_]{2,63}$/.test(note.code)
+      && typeof note.keyword === "string"
+      && /^\$?[A-Za-z][A-Za-z0-9]{0,63}$/.test(note.keyword)
+      && typeof note.path === "string" && note.path.length <= 256
+      && /^\$(?:\.[A-Za-z0-9_-]{1,64}|\.\[redacted\]|\[\d{1,6}\])*$/
+        .test(note.path))
+    .slice(0, 20)
+    .map((note) => ({ code: note.code, keyword: note.keyword,
+      path: note.path,
+      ...(typeof note.coveredByDeepValidator === "boolean"
+        ? { coveredByDeepValidator: note.coveredByDeepValidator }
+        : {}) }))
+  return {
+    action: decision.action, kind: decision.kind,
+    reason: typeof decision.reason === "string"
+      && /^[a-z][a-z0-9-]{0,63}$/.test(decision.reason)
+      ? decision.reason : null,
+    code: typeof decision.code === "string"
+      && /^[A-Z][A-Z0-9_]{2,63}$/.test(decision.code)
+      ? decision.code : null,
+    ...(typeof decision.toolName === "string"
+      && /^[A-Za-z0-9_-]{1,64}$/.test(decision.toolName)
+      ? { toolName: decision.toolName } : {}),
+    ...(typeof decision.acceptedAsDone === "boolean"
+      ? { acceptedAsDone: decision.acceptedAsDone
+          && decision.action === "accept"
+          && decision.kind === "text" && !decision.code } : {}),
+    ...(boundedInt(decision.repeats) !== undefined
+      ? { repeats: boundedInt(decision.repeats) } : {}),
+    ...(boundedInt(decision.period) !== undefined
+      ? { period: boundedInt(decision.period) } : {}),
+    ...(boundedInt(decision.toolSteps) !== undefined
+      ? { toolSteps: boundedInt(decision.toolSteps) } : {}),
+    ...(boundedInt(decision.attempt) !== undefined
+      ? { attempt: boundedInt(decision.attempt) } : {}),
+    ...(notes(decision.issues).length
+      ? { issues: notes(decision.issues) } : {}),
+    escalations: notes(decision.escalations)
+  }
+}
+export function codedGuardEscalations(decision, escalations) {
+  const coded = codedGuardDecision(decision)
+  if (coded) return coded.escalations
+  return codedGuardDecision({ action: "accept", kind: "text",
+    escalations })?.escalations ?? []
+}
 
 // Account-bound credential: the refresh marker names the account
 // (`browser:<site>:account:<accountId>`) and access is that
@@ -233,6 +305,44 @@ function stampPreciseRefusal(error) {
     })
   return error
 }
+// Dispatch-truth correction (bug-hunt Z1): a later internal send
+// (repair/chunk) can fail before its own dispatch and arrive stamped
+// notDispatched, but an earlier send in the same host turn already
+// reached the website and landed. Forwarding notDispatched /
+// dispatchAttempted:false for the whole turn launders that truth: a
+// host reading "never sent" resends a turn the site already received
+// (duplicate dispatch). Once a prior send is proven, the error must
+// read dispatchAttempted:true with automaticRetry:false and a
+// do-not-resend next step; the exact innerStage is preserved and
+// resumable/checkpoint stamps are left untouched. Truly-never-sent
+// turns (no prior send) keep their notDispatched stamp unchanged.
+const PRIOR_DISPATCH_NEXT_STEP = "an earlier send in this turn already "
+  + "reached the website; inspect the website tab to see where the "
+  + "turn stands and do not resend this turn"
+function stampPriorDispatchTruth(error, dispatchCount = null) {
+  // Preserve the per-item proof separately: the current internal
+  // send may be proven never dispatched (preflight/challenge before
+  // the click) even though an earlier send landed. Whole-turn
+  // notDispatched must still read false above, but checkpoint
+  // normalization needs the item proof, or a dispatch-pending stamp
+  // for a never-sent repair item strands the checkpoint.
+  const itemNotDispatched = error?.notDispatched === true
+    || error?.itemNotDispatched === true
+  if (error instanceof Error && Object.isExtensible(error))
+    Object.defineProperties(error, {
+      notDispatched: { value: false, configurable: true },
+      ...(itemNotDispatched
+        ? { itemNotDispatched: { value: true, configurable: true } }
+        : {}),
+      dispatchAttempted: { value: true, configurable: true },
+      automaticRetry: { value: false, configurable: true },
+      ...(Number.isInteger(dispatchCount) && dispatchCount > 0
+        ? { dispatchCount: { value: dispatchCount, configurable: true } }
+        : {}),
+      nextStep: { value: PRIOR_DISPATCH_NEXT_STEP, configurable: true }
+    })
+  return error
+}
 // Memory-only stash so an identical host retry reconciling in this
 // process re-surfaces the same precise refusal instead of a generic
 // uncertain/site error. Generated message + closed metadata only;
@@ -291,10 +401,10 @@ const authorizationOwners = new WeakSet()
 function sharedState(siteId) {
   if (!sharedBySite.has(siteId)) {
     sharedBySite.set(siteId, {
-      contexts: new Map(), starting: new Map(), queues: new Map(), queueDepths: new Map(),
+      contexts: new Map(), starting: new Map(), queues: new Map(), queueDepths: new Map(), serialQueues: new Map(),
       cataloguePages: new Map(), catalogues: new Map(), pools: new Map(),
       discoveryInFlight: new Map(), lastDiscoveryErrorByProfile: new Map(),
-      connectedPages: new Map(), closedContexts: new Set(), probeLanes: new Map(), challengeGates: new Map(), reconcileChains: new Map(), stallTrackers: new Map(), draftResumePages: new WeakMap(), pendingSignInProfiles: new Set(), gateClosing: new Map(), closingPromises: new Map(), workLeases: new Map(), authorization: undefined, bugMonitorFlows: new WeakSet(), lastDiscoveryError: null, lastDiscoveryErrorProfile: null, refs: 0, reaper: null, checkpointStore: null, durableActivity: null, durableRefresh: null, durableRefreshStore: null
+      connectedPages: new Map(), closedContexts: new Set(), probeLanes: new Map(), challengeGates: new Map(), reconcileChains: new Map(), stallTrackers: new Map(), draftResumePages: new WeakMap(), pendingSignInProfiles: new Set(), gateClosing: new Map(), closingPromises: new Map(), workLeases: new Map(), authorization: undefined, bugMonitorFlows: new WeakSet(), lastDiscoveryError: null, lastDiscoveryErrorProfile: null, refs: 0, reaper: null, checkpointStore: null, durableActivity: null, durableRefresh: null, durableRefreshStore: null, pendingOperations: 0, reconcileChainDepths: new Map()
     })
   }
   return sharedBySite.get(siteId)
@@ -329,8 +439,17 @@ function forgetWindow(siteId, profile) {
   windowGate.lastUsed.delete(windowKey(siteId, profile))
 }
 function gateSerial(operation, { queueTimeoutMs = null, deadline = null } = {}) {
-  if (windowGate.depth >= MAX_WINDOW_GATE_QUEUE)
-    return Promise.reject(new Error("BROWSER_SESSION_CAPACITY: too many site-window operations are already queued; finish or close one, then retry"))
+  if (windowGate.depth >= MAX_WINDOW_GATE_QUEUE) {
+    const error = new Error("BROWSER_SESSION_CAPACITY: too many site-window operations are already queued; nothing was dispatched; finish or close one, then retry")
+    Object.defineProperties(error, {
+      innerStage: { value: "queue-capacity", configurable: true },
+      browserStage: { value: "window-gate", configurable: true },
+      notDispatched: { value: true, configurable: true },
+      dispatchAttempted: { value: false, configurable: true },
+      nextStep: { value: "finish or close a queued site-window operation, then retry", configurable: true }
+    })
+    return Promise.reject(error)
+  }
   windowGate.depth++
   const capMs = resolveQueueWaitMs({ queueTimeoutMs, deadline })
   let started = false, expired = false
@@ -354,6 +473,109 @@ function gateSerial(operation, { queueTimeoutMs = null, deadline = null } = {}) 
   })
   return Promise.race([run, queueCap])
     .finally(() => clearTimeout(timer))
+}
+// ---- Per-profile serial queue (cycle 41 H40-1) ----
+// Explicit FIFO, not a promise chain: a waiter that expires or is
+// aborted while queued is REMOVED from the list and its capacity
+// slot freed at once. The old chain kept dead waiters in the queue
+// depth until every predecessor settled, so new work failed
+// BROWSER_SESSION_CAPACITY behind only-expired work; merely
+// decrementing the depth on expiry would instead let dead chain
+// nodes accumulate without bound behind a hung predecessor.
+// shared.queues still holds the latest waiter's promise as the
+// profile tail (busy checks, drain waits); it is cleared only when
+// the queue fully drains and the tail is still ours. A tail found
+// with no queue state (maintenance queued outside this mechanism)
+// is awaited before the first waiter runs. The idle reaper's pool
+// sweep enqueues here too, so sweep and serial work stay mutually
+// exclusive in FIFO order; a queued/running sweep coalesces the
+// next interval's sweep instead of accumulating behind stuck work.
+function serialQueueState(shared, profile) {
+  shared.serialQueues ??= new Map()
+  let state = shared.serialQueues.get(profile)
+  if (!state) {
+    const external = shared.queues.get(profile) || null
+    state = { waiters: [], running: false, scheduled: false,
+      external, tail: external, sweepQueued: false, sweepPromise: null }
+    shared.serialQueues.set(profile, state)
+  }
+  return state
+}
+function finishSerialWaiter(waiter) {
+  if (waiter.finished) return
+  waiter.finished = true
+  waiter.finish?.()
+}
+function scheduleSerialPump(shared, profile, state) {
+  if (state.running || state.scheduled) return
+  state.scheduled = true
+  queueMicrotask(() => {
+    state.scheduled = false
+    void pumpSerialQueue(shared, profile, state)
+  })
+}
+async function pumpSerialQueue(shared, profile, state) {
+  if (state.running) return
+  state.running = true
+  try {
+    if (state.external) {
+      const external = state.external
+      state.external = null
+      await external.catch(() => {})
+    }
+    while (state.waiters.length) {
+      const waiter = state.waiters.shift()
+      waiter.started = true
+      try { waiter.resolve(await waiter.execute()) }
+      catch (error) { waiter.reject(error) }
+      finally { finishSerialWaiter(waiter) }
+    }
+  } finally {
+    state.running = false
+    if (!state.waiters.length) {
+      if (shared.serialQueues?.get(profile) === state)
+        shared.serialQueues.delete(profile)
+      if (state.tail && shared.queues.get(profile) === state.tail)
+        shared.queues.delete(profile)
+    } else scheduleSerialPump(shared, profile, state)
+  }
+}
+function enqueueSerialWaiter(shared, profile, waiter) {
+  const state = serialQueueState(shared, profile)
+  waiter.state = state
+  waiter.started = false
+  waiter.finished = false
+  waiter.promise = new Promise((resolve, reject) => {
+    waiter.resolve = resolve
+    waiter.reject = reject
+  })
+  state.waiters.push(waiter)
+  state.tail = waiter.promise
+  shared.queues.set(profile, waiter.promise)
+  scheduleSerialPump(shared, profile, state)
+  return waiter
+}
+// Remove a not-yet-started waiter (queue expiry / abort): it never
+// runs, its slot frees immediately, FIFO order of the rest holds.
+function removeSerialWaiter(waiter, error) {
+  const state = waiter.state
+  if (!state || waiter.started || waiter.finished) return false
+  const index = state.waiters.indexOf(waiter)
+  if (index < 0) return false
+  state.waiters.splice(index, 1)
+  waiter.reject(error)
+  finishSerialWaiter(waiter)
+  return true
+}
+function enqueueSerialMaintenance(shared, profile, operation) {
+  const state = serialQueueState(shared, profile)
+  if (state.sweepQueued) return state.sweepPromise
+  state.sweepQueued = true
+  const waiter = { execute: operation,
+    finish: () => { state.sweepQueued = false; state.sweepPromise = null } }
+  enqueueSerialWaiter(shared, profile, waiter)
+  state.sweepPromise = waiter.promise
+  return waiter.promise
 }
 // Wait (boundedly) for a planner-initiated close of this profile to
 // settle. New work must never be handed the dying context: it waits
@@ -465,6 +687,16 @@ async function refreshDurableActivityForOpenSites(ownSiteId, ownStore) {
   }
   await Promise.all(jobs)
 }
+// A challenge gate whose pages are all closed is stale evidence
+// from a crashed/closed window, not a live human challenge: it
+// must not block switching, eviction, idle cleanup, Arena routing
+// or error classification forever. Only a page still open proves a
+// challenge is waiting; a page whose state cannot be read proves
+// nothing and does not count.
+function challengeGateLive(gate) {
+  return [...(gate?.pages ?? [])]
+    .some((page) => { try { return !page.isClosed() } catch { return false } })
+}
 // Live-work activity for one open profile, in planner flag shape.
 // Sign-in pending counts as busy (the helper flow owns the window);
 // the acquiring sign-in profile itself is exempt so its own
@@ -475,13 +707,11 @@ function profileActivity(siteId, shared, profile, exceptSignInProfile = null) {
   const lane = shared.probeLanes.get(profile)
   const paused = [...shared.stallTrackers.values()]
     .filter((tracker) => tracker.profile === profile && tracker.paused)
-  const signInPending = [...shared.pendingSignInProfiles]
-    .some((pending) => pending !== exceptSignInProfile)
-  // A challenge gate whose pages are all closed is stale evidence
-  // from a crashed/closed window, not a live human challenge: it
-  // must not block switching, eviction or idle cleanup forever.
-  const challengeLive = [...(shared.challengeGates.get(profile)?.pages ?? [])]
-    .some((page) => { try { return !page.isClosed() } catch { return false } })
+  // H40-10: a pending sign-in owns only its own profile window;
+  // another profile of the same site is not busy because of it.
+  const signInPending = shared.pendingSignInProfiles.has(profile)
+    && profile !== exceptSignInProfile
+  const challengeLive = challengeGateLive(shared.challengeGates.get(profile))
   const durable = shared.durableActivity
   const durableFlags = durable?.byProfileHash
     ?.get(profileHashOf(siteId, profile)) ?? {}
@@ -491,7 +721,7 @@ function profileActivity(siteId, shared, profile, exceptSignInProfile = null) {
       // reaper's pool sweep) has no queue depth; it still owns the
       // window until it settles.
       || shared.queues.has(profile)
-      || (shared.workLeases.get(profile) || 0) > 0
+      || (shared.workLeases.get(profile)?.size || 0) > 0
       || (lane?.active || 0) > 0
       || entries.some((entry) => entry.busy || entry.reservation)
       || shared.starting.has(profile)
@@ -543,7 +773,7 @@ function siteWindowSnapshot(exceptSignIn = null) {
     windows.push({
       site: siteId, profiles, activity,
       lastUsedAt: stamps.length
-        ? Math.min(...stamps.map((stamp) => stamp.sequence)) : 0,
+        ? Math.max(...stamps.map((stamp) => stamp.sequence)) : 0,
       lastUsedMs: stamps.length
         ? Math.max(...stamps.map((stamp) => stamp.at)) : null
     })
@@ -767,7 +997,14 @@ export class BrowserRuntime {
     this.starting = shared.starting
     this.queues = shared.queues
     this.queueDepths = shared.queueDepths
-    this.pendingOperations = 0
+    // C25/H40-3: runtime queue cap is shared per site, like the
+    // queues themselves; per-instance counting let N instances
+    // each admit MAX_RUNTIME_QUEUE against the one shared queue.
+    Object.defineProperty(this, "pendingOperations", {
+      enumerable: true,
+      get: () => shared.pendingOperations ?? 0,
+      set: (value) => { shared.pendingOperations = Math.max(0, value) }
+    })
     this.helpers = new Set()
     this.cataloguePages = shared.cataloguePages
     this.catalogues = shared.catalogues
@@ -832,6 +1069,9 @@ export class BrowserRuntime {
     this.arenaCandidate = this.site.id === "arena"
       && Object.keys(this.selectors).length === 0
     this.arenaCandidateDriver = null
+    // A1 residual: profile the shared candidate driver is bound
+    // to; page resolution is scoped to exactly this profile.
+    this.arenaBoundProfile = null
     this.arenaCandidateStatus = this.arenaCandidate
       ? ARENA_CANDIDATE_STATUS : null
     this.checkpointStore = null
@@ -877,14 +1117,9 @@ export class BrowserRuntime {
     if (!shared.reaper) {
       shared.reaper = setInterval(() => {
         const sweeps = []
-        for (const [profile, pool] of shared.pools) {
-          const previous = shared.queues.get(profile) || Promise.resolve()
-          const current = previous.catch(() => {}).then(() => pool.sweep())
-          shared.queues.set(profile, current)
-          sweeps.push(current)
-          current.then(() => { if (shared.queues.get(profile) === current) shared.queues.delete(profile) },
-            () => { if (shared.queues.get(profile) === current) shared.queues.delete(profile) })
-        }
+        for (const [profile, pool] of shared.pools)
+          sweeps.push(enqueueSerialMaintenance(shared, profile,
+            () => pool.sweep()))
         // Idle-window cleanup runs after the sweeps settle: a queued
         // sweep owns its window (profileActivity counts it busy), so
         // reaping concurrently would either close under the sweep or
@@ -930,13 +1165,19 @@ export class BrowserRuntime {
           ? { challengeKind: event.error.challengeKind } : {}),
         ...(String(event.error?.message || "").startsWith("BROWSER_MAPPING_REQUIRED")
           && !event.detail?.missingControls
-          ? { missingControls: missingChatControls(this.selectors) } : {}) } }
+          ? { missingControls: missingChatControls(this.selectors) } : {}),
+        ...(typeof event.error?.innerStage === "string"
+          && !event.detail?.innerStage
+          ? { innerStage: event.error.innerStage } : {}) } }
     let recording
     try {
       recording = typeof this.bugMonitor === "function"
         ? this.bugMonitor(enriched)
         : recordBugEvent(enriched)
     } catch { return /* bug monitor never replaces the real outcome */ }
+    // Z15: diagnostics backlog is bounded; a hung sink drops new
+    // records instead of retaining them without limit.
+    if (this.pendingBugRecords.size >= 256) return
     const pending = Promise.resolve(recording).catch(() => {})
     this.pendingBugRecords.add(pending)
     pending.then(() => this.pendingBugRecords.delete(pending))
@@ -1034,6 +1275,26 @@ export class BrowserRuntime {
       durationMs: Date.now() - started, dispatchCount: 0,
       ...(code === "BROWSER_CAPTCHA_REQUIRED" ? { challenge: true } : {}) })
   }
+  // Arena section for one catalogue row / expected model (C36-4):
+  // identity is authoritative over the legacy scope alias, exactly
+  // as arenaRoutingDecision's sectionForScope(row.identity ??
+  // row.scope) and resolveKeyModel read it. Reading scope alone (or
+  // scope first) dispatched a Code-identity model in the Text
+  // section whenever scope was absent or stale. Returns null when
+  // the row carries no recognised modality, so callers keep their
+  // documented fallback instead of inventing a section here; a
+  // recognised non-text/code modality returns its own section so
+  // the driver refuses it precisely instead of silently using Text.
+  arenaSectionForModel(model) {
+    const scope = model?.identity ?? model?.scope ?? null
+    const modality = String(scope?.modality ?? "").trim()
+      .replace(/[-_]+/g, " ").replace(/\s+/g, " ").toLowerCase()
+    if (modality === "text") return "text"
+    if (modality === "code") return "code"
+    if (modality === "web search") return "search"
+    if (["auto", "image", "video"].includes(modality)) return modality
+    return null
+  }
   bugModel(modelId, profile = null) {
     let row = null
     try {
@@ -1056,11 +1317,10 @@ export class BrowserRuntime {
         ?? this.resolveCatalogueModel(catalogue, modelId) : null
     } catch { row = null }
     const scope = row?.identity ?? row?.scope ?? {}
-    const modality = String(scope.modality ?? this.options.catalogueScope?.modality ?? "").toLowerCase()
     const section = this.site.id !== "arena" ? null
-      : modality === "text" ? "text" : modality === "code" ? "code"
-      : modality === "web search" ? "search"
-      : ["auto", "image", "video"].includes(modality) ? modality : null
+      : this.arenaSectionForModel(row)
+        ?? this.arenaSectionForModel(
+          { identity: { modality: this.options.catalogueScope?.modality } })
     return { id: typeof modelId === "string" ? modelId : null,
       label: typeof row?.name === "string" ? row.name : null,
       auth: scope.auth ?? null,
@@ -1082,14 +1342,29 @@ export class BrowserRuntime {
       ?? (this.arenaCandidate ? { mode: "Chat", modality: "Text" } : null)
     return scope ? { ...extra, scope: { ...scope } } : { ...extra }
   }
-  // Current Arena page for candidate validation: the connected
-  // anchor / catalogue tab first, then any managed conversation tab.
-  // No page is opened here; absence fails closed in the driver.
-  arenaCandidatePage() {
-    for (const page of [...this.connectedPages.values(),
-      ...this.cataloguePages.values()])
+  // Bind the shared candidate driver to one profile and record
+  // that binding for page resolution. A refused rebind (driver
+  // operation in flight) leaves the recorded profile untouched.
+  bindArenaProfile(profile) {
+    this.arenaCandidateDriver.bindProfile(profile)
+    this.arenaBoundProfile = profile
+  }
+  // Current Arena page for candidate validation: the bound
+  // profile's connected anchor / catalogue tab first, then its
+  // managed conversation tab. No page is opened here.
+  arenaCandidatePage(profile = this.arenaBoundProfile) {
+    // A1 residual: never hand the driver another profile's page.
+    // The shared driver is bound to one profile; resolving any
+    // connected/catalogue/pool page profile-blind could validate,
+    // select or dispatch in a different account's tab while the
+    // turn is attributed to the bound profile. No bound profile
+    // (or no page for it) fails closed in the driver.
+    if (!profile) return null
+    for (const page of [this.connectedPages.get(profile),
+      this.cataloguePages.get(profile)])
       if (page && !page.isClosed?.()) return page
-    for (const pool of this.pools.values())
+    const pool = this.pools.get(profile)
+    if (pool)
       for (const entry of pool.entries.values())
         if (entry.page && !entry.page.isClosed?.()) return entry.page
     return null
@@ -1100,7 +1375,7 @@ export class BrowserRuntime {
   // across modalities. The page modality is restored afterwards.
   async arenaCandidateDiscover(page, profile, signal) {
     const driver = this.arenaCandidateDriver
-    driver.bindProfile(profile)
+    this.bindArenaProfile(profile)
     const scopes = this.options.catalogueScope
       ? [{ ...this.options.catalogueScope }]
       : [{ mode: "Chat", modality: "Text" },
@@ -1143,6 +1418,19 @@ export class BrowserRuntime {
     try { requireSiteChatMapping(this.site, this.selectors) } catch { return true }
     return this.site.id === "arena" && !this.options.catalogueScope
   }
+  // Exact fail-closed descriptor for the four unsupported-by-design
+  // sites on this (isolated) surface; other mapping stops keep the
+  // established generic code with their missing-controls detail.
+  mappingDetail(operation = "connect") {
+    return this.mappingRequired()
+      ? failClosedSiteDetail(this.site.id, operation, "isolated") : null
+  }
+  mappingError(operation = "discovery", extra = {}) {
+    return failClosedSiteError(this.site.id, operation, "isolated", extra)
+      ?? new Error("BROWSER_MAPPING_REQUIRED: configure "
+        + `${missingChatControls(this.selectors).join(", ")}; `
+        + "see docs/BROWSER-MAPPING.md")
+  }
   // Site-aware lifecycle dispatch: DeepSeek's reviewed structural
   // driver replaces CSS locator resolution only; checkpoint,
   // tool-loop, bug-monitor and host machinery stay shared. Generic
@@ -1168,9 +1456,11 @@ export class BrowserRuntime {
     return this.isDeepSeek ? assertDeepSeekAnswerHistory(page, hashes, options)
       : assertAnswerHistory(page, this.selectors, hashes, options)
   }
-  inspectOnPage(page) {
-    return this.isDeepSeek ? inspectDeepSeekTurnState(page)
-      : inspectTurnState(page, this.selectors, this.site)
+  inspectOnPage(page, prompt = null, { promptHash = null } = {}) {
+    return this.isDeepSeek
+      ? inspectDeepSeekTurnState(page, { prompt })
+      : inspectTurnState(page, this.selectors, this.site,
+        { prompt, promptHash })
   }
   // Bug monitor (OMNIX-style): every site's stages append one
   // sanitized, structured event under its OWN site id to the
@@ -1191,9 +1481,17 @@ export class BrowserRuntime {
       this.lastBugStageFailure = { code: record.code, at: Date.now(),
         flowKey: currentBugFlowKey() }
     try {
+      const failClosed = record?.code === "BROWSER_MAPPING_REQUIRED"
+        ? failClosedSiteDetail(this.site.id,
+            record.step === "model-discovery" ? "discovery"
+              : record.step === "chat-dispatch" ? "chat" : "connect",
+            "isolated") : null
       const enriched = record?.code === "BROWSER_MAPPING_REQUIRED"
-        && !Array.isArray(record.missingControls)
-        ? { ...record, missingControls: missingChatControls(this.selectors) }
+        ? { ...record,
+            ...(!Array.isArray(record.missingControls)
+              ? { missingControls: missingChatControls(this.selectors) } : {}),
+            ...(failClosed && !record.innerStage
+              ? { innerStage: failClosed.innerStage } : {}) }
         : record
       await this.bugRecord(sanitizedBugRecord(this.site.id, enriched))
       return null
@@ -1225,6 +1523,7 @@ export class BrowserRuntime {
     this.arenaDriverConfig = driver
       ? { driver, sections, fixture, onEvent } : null
     this.arenaSwitchersByProfile = new Map()
+    this.arenaSwitcherLoads = new Map()
     this.arenaLifecycleObserver = driver ? lifecycleObserver : null
     this.arenaSectionAnnouncer = driver ? announce : null
     return switcher
@@ -1241,27 +1540,47 @@ export class BrowserRuntime {
     const profileHash = profileHashOf(this.site.id, profile)
     const cached = this.arenaSwitchersByProfile.get(profileHash)
     if (cached) return cached
-    const { driver, sections, fixture, onEvent } = this.arenaDriverConfig
-    // Fixture mode proves logic offline only: it never reads or
-    // writes the durable production record (a fixture snapshot
-    // must never be restored into, or pollute, production state).
-    if (fixture === true || driver?.candidate === true) {
-      // Candidate driver revalidates live on every page; a restored
-      // untrusted switch snapshot must never brick or launder it.
-      driver.bindProfile?.(profile)
-      const switcher = createArenaProductionSwitcher(
-        { driver, sections, fixture, onEvent })
-      this.arenaSwitchersByProfile.set(profileHash, switcher)
-      return switcher
-    }
-    if (!this.arenaSwitchStore) this.arenaSwitchStore = new ArenaSwitchStore()
-    const snapshot = await this.arenaSwitchStore.load(profileHash)
-    const switcher = snapshot
-      ? ArenaSectionSwitcher.restore(snapshot,
+    // H84-9: concurrent first calls for one profile share ONE
+    // load/creation. Both missing the cache minted two switchers,
+    // the second overwriting the first in the registry while the
+    // first caller kept switching/persisting through the orphan.
+    this.arenaSwitcherLoads ??= new Map()
+    const inFlight = this.arenaSwitcherLoads.get(profileHash)
+    if (inFlight) return inFlight
+    const config = this.arenaDriverConfig
+    const { driver, sections, fixture, onEvent } = config
+    const load = (async () => {
+      // Fixture mode proves logic offline only: it never reads or
+      // writes the durable production record (a fixture snapshot
+      // must never be restored into, or pollute, production state).
+      if (fixture === true || driver?.candidate === true) {
+        // Candidate driver revalidates live on every page; a restored
+        // untrusted switch snapshot must never brick or launder it.
+        if (driver === this.arenaCandidateDriver)
+          this.bindArenaProfile(profile)
+        else driver.bindProfile?.(profile)
+        return createArenaProductionSwitcher(
           { driver, sections, fixture, onEvent })
-      : createArenaProductionSwitcher({ driver, sections, fixture, onEvent })
-    this.arenaSwitchersByProfile.set(profileHash, switcher)
-    return switcher
+      }
+      if (!this.arenaSwitchStore) this.arenaSwitchStore = new ArenaSwitchStore()
+      const snapshot = await this.arenaSwitchStore.load(profileHash)
+      return snapshot
+        ? ArenaSectionSwitcher.restore(snapshot,
+            { driver, sections, fixture, onEvent })
+        : createArenaProductionSwitcher({ driver, sections, fixture, onEvent })
+    })()
+    this.arenaSwitcherLoads.set(profileHash, load)
+    try {
+      const switcher = await load
+      // A driver reinstall during the load invalidates this
+      // creation: never register a switcher built from stale config.
+      if (this.arenaDriverConfig === config)
+        this.arenaSwitchersByProfile.set(profileHash, switcher)
+      return switcher
+    } finally {
+      if (this.arenaSwitcherLoads.get(profileHash) === load)
+        this.arenaSwitcherLoads.delete(profileHash)
+    }
   }
   // Write-ahead persist of one profile's switch snapshot before
   // dispatch. No-op without an installed driver (absent-driver
@@ -1395,8 +1714,9 @@ export class BrowserRuntime {
       : this.shared.lastDiscoveryError
     if (recorded) return {
       state: "failed", partial: false, site: this.site.id,
-      operation: "models", code: recorded.code, at: recorded.at,
-      automaticRetry: false
+      operation: "models", code: recorded.code,
+      ...(recorded.innerStage ? { innerStage: recorded.innerStage } : {}),
+      at: recorded.at, automaticRetry: false
     }
     return {
       state: "idle", partial: false, site: this.site.id,
@@ -1407,8 +1727,14 @@ export class BrowserRuntime {
     const raw = typeof error === "string" ? error
       : String(error?.message || "").split(":", 1)[0]
     const code = /^[A-Z][A-Z0-9_]{2,63}$/.test(raw) ? raw : "BROWSER_OPERATION_FAILED"
+    const detail = code === "BROWSER_MAPPING_REQUIRED"
+      ? failClosedSiteDetail(this.site.id, "discovery", "isolated")
+      : code === "EXISTING_BROWSER_SITE_UNSUPPORTED"
+        ? failClosedSiteDetail(this.site.id, "discovery") : null
     this.shared.lastDiscoveryError = {
       code, site: this.site.id, operation: "models",
+      ...(detail ? { innerStage: detail.innerStage,
+        nextStep: detail.nextStep } : {}),
       at: this.catalogueNow(), automaticRetry: false
     }
     this.shared.lastDiscoveryErrorProfile = profile ?? null
@@ -1432,6 +1758,7 @@ export class BrowserRuntime {
       if (!last || last.code !== code || now - last.at >= 6 * 3_600_000) {
         this.lastDiscoveryBugNote = { code, at: now }
         void this.recordBug({ step: "model-discovery", outcome: "failed", code,
+          ...(detail ? { innerStage: detail.innerStage } : {}),
           dispatchCount: 0 })
       }
     }
@@ -1588,8 +1915,20 @@ export class BrowserRuntime {
   // write checkpoints (no identity to resume, capacity stays for
   // real agent tasks).
   durableTurn(identity, parallel) { return !parallel && !!(identity.key || identity.agent) }
+  // H62-1: an agent-only (keyless) identity has no host conversation
+  // key, so profile+agent alone is NOT a conversation identity: two
+  // keyless conversations (or two models) under one agent shared one
+  // tracker, and the first conversation's checkpointId/lookupDone
+  // verdict was served to the second. Keyless trackers are therefore
+  // scoped to the exact presented transcript + model; the durable
+  // checkpoint (found by the lineage scan in lookupCheckpoint) is
+  // the cross-turn truth, the tracker is only a per-turn cache.
   tracker(profile, identity) {
-    const key = `${profile}\0${identity.agent || ""}\0${identity.key || ""}`
+    const key = identity.key
+      ? `${profile}\0${identity.agent || ""}\0key:${identity.key}`
+      : identity.agent && Array.isArray(identity.keys) && identity.keys.length
+        ? `${profile}\0${identity.agent}\0agent-only:${identity.model || ""}\0${digest(JSON.stringify(identity.keys))}`
+        : `${profile}\0${identity.agent || ""}\0key:`
     let tracker = this.stallTrackers.get(key)
     if (!tracker) {
       // Bounded like every other guard set: evict oldest non-paused.
@@ -1642,6 +1981,19 @@ export class BrowserRuntime {
     const tracker = this.tracker(profile, identity)
     tracker.lastStallAt = this.stallNow()
     tracker.consecutiveStalls++
+    // K28-4: a 403/429 is an account/site hard stop, not a
+    // per-conversation one. Recording it only on this identity's
+    // tracker let a new conversation key on the same profile
+    // dispatch immediately (waitMs 0) into the same stop. The
+    // profile record is shared by every identity on the profile;
+    // it only ever delays an explicit dispatch, never retries,
+    // rotates accounts, or evades the stop.
+    this.shared.profilePacing ??= new Map()
+    const profilePacing = this.shared.profilePacing.get(profile)
+      ?? { lastStallAt: null, consecutiveStalls: 0 }
+    profilePacing.lastStallAt = tracker.lastStallAt
+    profilePacing.consecutiveStalls++
+    this.shared.profilePacing.set(profile, profilePacing)
     if (error instanceof Error && Object.isExtensible(error))
       Object.defineProperties(error, {
         pacingRecorded: { value: true, configurable: true },
@@ -1651,6 +2003,74 @@ export class BrowserRuntime {
       })
     return error
   }
+  // H62-1 lineage proof for agent-only / managed-alias candidates:
+  // the presented transcript must be the checkpointed history, the
+  // expected history, or exactly one new turn on top of it (the
+  // verifyResume history states), under the same model. Anything
+  // else is a different keyless conversation of the same agent and
+  // must never inherit this checkpoint (or its uncertainty).
+  checkpointLineageMatches(candidate, identity) {
+    const keys = identity.keys
+    if (!Array.isArray(keys) || !keys.length) return false
+    if (identity.model && candidate.modelId !== identity.model) return false
+    const stored = candidate.history
+    if (!stored) return false
+    const presentedHash = historyHashOf(keys)
+    return (keys.length === stored.messageCount
+        && presentedHash === stored.historyHash)
+      || (!!stored.expectedHash && presentedHash === stored.expectedHash)
+      || (keys.length === stored.messageCount + 1
+        && historyHashOf(keys.slice(0, -1)) === stored.historyHash)
+  }
+  // Whether a checkpoint may be served to this identity at all:
+  // exact conversation-key hash for keyed identities; for keyless
+  // agent-only identities the empty-key hash PLUS model+lineage
+  // (several keyless conversations share the empty-key hash), and
+  // the legacy forms (checkpoint minted under the managed entry id
+  // before H62-1, or minted keyless and later presented under the
+  // managed conversationId) only with the same lineage proof.
+  checkpointBelongsTo(candidate, profile, identity) {
+    if (!candidate) return false
+    const agentHash = digest(`agent\0${identity.agent || ""}`)
+    const profileHash = digest(`profile\0${this.site.id}\0${profile}`)
+    if (candidate.agentHash !== agentHash
+      || candidate.profileHash !== profileHash) return false
+    const exactHash = digest(
+      `conversation\0${identity.agent || ""}\0${identity.key || ""}`)
+    const emptyHash = digest(`conversation\0${identity.agent || ""}\0`)
+    if (identity.key) {
+      if (candidate.conversationKeyHash === exactHash) return true
+      const managed = /^conv-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+        .test(identity.key)
+      return managed && candidate.conversationKeyHash === emptyHash
+        && this.checkpointLineageMatches(candidate, identity)
+    }
+    // Explicit compaction rollover re-keys the transcript, so the
+    // effective keys alone cannot prove which conversation a
+    // checkpoint belongs to. H71-4: agent+model+empty-key hash is
+    // NOT a conversation identity (every keyless conversation of
+    // one agent shares it), so a rollover candidate must prove
+    // lineage against the original (pre-compaction) keys the host
+    // presented, or against the effective keys when the checkpoint
+    // was already minted for the compacted seed. A foreign
+    // checkpoint is ignored exactly like any other non-belonging
+    // candidate: it is never adopted, superseded, parent-linked or
+    // allowed to block this rollover with its uncertainty, while a
+    // same-conversation uncertain checkpoint still reaches
+    // ensureCheckpoint's verdict and refuses (never a silent fresh
+    // dispatch over an uncertain checkpoint).
+    if (identity.compactionRollover) {
+      if (!identity.model || candidate.modelId !== identity.model)
+        return false
+      const originalKeys = identity.compactionOriginalKeys
+        ?? identity.compactionRollover?.originalKeys
+      return this.checkpointLineageMatches(candidate, identity)
+        || (Array.isArray(originalKeys) && originalKeys.length > 0
+          && this.checkpointLineageMatches(candidate,
+            { ...identity, keys: originalKeys }))
+    }
+    return this.checkpointLineageMatches(candidate, identity)
+  }
   // Find the durable checkpoint for this exact identity, including
   // after a host restart (new runtime, empty pool): scan the bounded
   // per-site store and match identity hashes only. Corrupt files are
@@ -1659,19 +2079,76 @@ export class BrowserRuntime {
   async lookupCheckpoint(profile, identity) {
     const tracker = this.tracker(profile, identity)
     const store = this.store()
+    // Precise expired-evidence refusal (H66-1): reconciliation-bound
+    // and internal-resume checkpoints fail closed with the exact
+    // kind/phase, dispatch proof and next step, on the first scan
+    // and on every repeat lookup alike. A completed internal turn
+    // landed (dispatched); any other expired evidence may have
+    // landed, so unknown stays unknown (dispatched null, never a
+    // proven not-dispatched the monitor could advise resending).
+    const expiredEvidenceError = (candidate) => {
+      const internalKind = candidate.internalPhase?.kind ?? null
+      const internal = isInternalResumeEvidence(candidate)
+      const landed = internal && candidate.phase === "completed"
+        && !requiresReconciliation(candidate)
+      return this.tagStall(new Error(internal
+        ? `BROWSER_CHECKPOINT_EXPIRED: the checkpoint lifetime elapsed with an internal ${internalKind} turn recorded durably (phase ${candidate.phase}); its state machine cannot be resumed after restart and the exact request will not be resent or replaced as fresh; start a new conversation explicitly`
+        : "BROWSER_CHECKPOINT_EXPIRED: the checkpoint lifetime elapsed while its dispatch outcome was still unrecorded; the turn may have landed and will not be resent or replaced as fresh; start a new conversation explicitly"),
+      candidate, {
+        innerStage: "reconcile-uncertain",
+        nextStep: internal
+          ? "do-not-resend: check the site tab for the internal turn, then start a new conversation explicitly; never resend the exact request as fresh"
+          : "do-not-resend: check the site tab and reconcile the turn from tab evidence before any new dispatch; start a new conversation explicitly if it cannot be reconciled",
+        automaticRetry: false,
+        ...(internal ? { internalKind,
+          internalPhase: candidate.internalPhase } : {}),
+        ...(landed
+          ? { dispatchState: "dispatched", dispatchAttempted: true }
+          : { dispatchState: "uncertain", dispatched: null })
+      })
+    }
     if (tracker.checkpointId) {
-      try { return await store.load(this.site.id, tracker.checkpointId) }
-      catch (error) {
+      try {
+        const known = await store.load(this.site.id, tracker.checkpointId)
+        // Never serve a tracker-cached checkpoint to a different
+        // conversation/model (H62-1 collision): re-prove belonging
+        // on every fast-path return, else fall through to the scan.
+        if (this.checkpointBelongsTo(known, profile, identity)) return known
+        tracker.checkpointId = null
+        tracker.lookupDone = false
+      } catch (error) {
+        if (error?.checkpointCode === "BROWSER_CHECKPOINT_EXPIRED") {
+          // Repeat lookup of expired evidence refuses with the same
+          // precision as the scan, not the generic load expiry.
+          const known = await store.load(this.site.id,
+            tracker.checkpointId, { allowExpired: true })
+            .catch(() => null)
+          if (known && this.checkpointBelongsTo(known, profile, identity)
+            && (requiresReconciliation(known)
+              || isInternalResumeEvidence(known)))
+            throw expiredEvidenceError(known)
+          // H24-5: an expired CLEAN tracker-known checkpoint is
+          // prune-able, not a brick until restart: clear the
+          // tracker and fall through to the scan (which may find
+          // a live successor, C32-5).
+          tracker.checkpointId = null
+          tracker.lookupDone = false
+        }
         if (error?.checkpointCode !== "BROWSER_CHECKPOINT_NOT_FOUND") throw error
         tracker.checkpointId = null
         tracker.lookupDone = false
       }
     }
-    if (tracker.lookupDone) return null
-    const conversationKeyHash = digest(`conversation\0${identity.agent || ""}\0${identity.key || ""}`)
-    const agentHash = digest(`agent\0${identity.agent || ""}`)
-    const profileHash = digest(`profile\0${this.site.id}\0${profile}`)
+    // H84-2: a negative verdict is never cached. Another host or
+    // process sharing this store can record a dispatched-uncertain
+    // checkpoint after a lookup found nothing; serving the cached
+    // null forever let ensureCheckpoint mint a fresh dispatchable
+    // checkpoint over that uncertainty and resend the turn. The
+    // store is bounded per site, so re-scan whenever no checkpoint
+    // is tracker-known. lookupDone still records that a scan ran
+    // (diagnostics/close paths), it just proves nothing about now.
     const candidates = []
+    const expiredEvidence = []
     for (const listed of await store.list(this.site.id)) {
       if (listed.corrupt || !listed.checkpointId) continue
       // Expired records load as evidence (allowExpired) so identity
@@ -1690,38 +2167,53 @@ export class BrowserRuntime {
         if (error?.checkpointCode === "BROWSER_CHECKPOINT_NOT_FOUND") continue
         throw error
       }
-      if (candidate.conversationKeyHash !== conversationKeyHash
-        || candidate.agentHash !== agentHash
-        || candidate.profileHash !== profileHash) continue
+      if (!this.checkpointBelongsTo(candidate, profile, identity)) continue
       if (listed.expired) {
         // Expiry refuses resume; it does not erase the proof a
         // turn may have landed. A reconciliation-bound checkpoint
-        // fails closed precisely (the tracker keeps its ID, so
-        // repeat lookups refuse the same way) instead of being
-        // skipped for a fresh dispatchable checkpoint. An expired
-        // clean boundary is prune-able and allows a fresh start.
-        if (requiresReconciliation(candidate)) {
-          tracker.checkpointId = candidate.checkpointId
-          throw this.tagStall(new Error(
-            "BROWSER_CHECKPOINT_EXPIRED: the checkpoint lifetime elapsed while its dispatch outcome was still unrecorded; the turn may have landed and will not be resent or replaced as fresh; start a new conversation explicitly"),
-            candidate)
-        }
+        // or internal-resume evidence (H66-1: a completed
+        // chunk-part, a ready repair stamp) fails closed precisely
+        // (the tracker keeps its ID, so repeat lookups refuse the
+        // same way) instead of being skipped for a fresh
+        // dispatchable checkpoint. An expired clean boundary is
+        // prune-able and allows a fresh start.
+        if (requiresReconciliation(candidate)
+          || isInternalResumeEvidence(candidate))
+          expiredEvidence.push(candidate)
         continue
       }
       candidates.push(candidate)
     }
-    // Restart selection is lineage-aware, not latest-wins: a switch
-    // parent is retired (switched) AFTER its live child is created,
-    // and a superseded checkpoint is the parent of its successor,
-    // so either can carry the newest updatedAt. Resurrecting one
-    // bricks or replays the task. Live non-parent checkpoints win;
-    // terminal state is returned only when nothing live exists, so
-    // ensureCheckpoint can still name it precisely.
-    const parentIds = new Set(candidates
+    // Restart selection is safety- then lineage-aware, never
+    // latest-wins (H84-1). A reconciliation-bound record
+    // (dispatched-uncertain, dispatch-pending, dispatched/unknown
+    // stall) outranks every dispatchable record however new: a
+    // newer ready checkpoint must never hide an unrecorded
+    // dispatch outcome behind a resend. Next, a leaf (non-parent)
+    // outranks its parent in either direction: a completed child
+    // is the exact-retry guard for the turn its stale ready parent
+    // would resend, while a live child of a completed/switched
+    // parent is the current turn and must not be bricked by the
+    // retired parent. Internal-resume evidence then outranks plain
+    // records, live outranks terminal among unrelated leaves, and
+    // only then does recency decide.
+    // C32-5: expired evidence superseded by a live successor
+    // child does not brick lookup; only unsuperseded expired
+    // evidence refuses.
+    const successorParents = new Set(candidates
       .map((candidate) => candidate.parentCheckpointId).filter(Boolean))
+    const blockingExpired = expiredEvidence.find((candidate) =>
+      !successorParents.has(candidate.checkpointId))
+    if (blockingExpired) {
+      tracker.checkpointId = blockingExpired.checkpointId
+      throw expiredEvidenceError(blockingExpired)
+    }
+    const parentIds = successorParents
     const rank = (candidate) => [
-      ["completed", "switched"].includes(candidate.phase) ? 1 : 0,
+      requiresReconciliation(candidate) ? 0 : 1,
       parentIds.has(candidate.checkpointId) ? 1 : 0,
+      isInternalResumeEvidence(candidate) ? 0 : 1,
+      ["completed", "switched"].includes(candidate.phase) ? 1 : 0,
       -candidate.updatedAt, -candidate.createdAt
     ]
     candidates.sort((a, b) => {
@@ -1730,6 +2222,21 @@ export class BrowserRuntime {
       return a.checkpointId < b.checkpointId ? -1 : 1
     })
     const best = candidates[0] ?? null
+    if (best && candidates.length > 1)
+      this.lastCheckpointLookupSelection = {
+        innerStage: "checkpoint-selection",
+        where: "durable checkpoint store for this conversation",
+        why: requiresReconciliation(best)
+          ? "a reconciliation-bound checkpoint outranks every dispatchable record, so an unrecorded dispatch outcome is never hidden behind a resend"
+          : parentIds.size
+            ? "the leaf successor outranks its parent checkpoint, so neither a completed exact-retry guard nor a live child turn is hidden by the retired parent"
+            : "the safest, then newest, checkpoint for this conversation was selected",
+        checkpointId: best.checkpointId, phase: best.phase,
+        candidateCount: candidates.length,
+        nextStep: requiresReconciliation(best)
+          ? "do-not-resend: reconcile the selected checkpoint from tab evidence before any new dispatch"
+          : "continue from the selected checkpoint; do not dispatch from a superseded parent record"
+      }
     tracker.lookupDone = true
     if (best) tracker.checkpointId = best.checkpointId
     return best
@@ -1846,7 +2353,12 @@ export class BrowserRuntime {
     const lockedModelLabels = modelLabel
       && (row.locked === true || row.disabled === true || row.upgrade === true)
       ? [modelLabel] : []
-    const challenge = (this.challengeGates.get(profile)?.pages.size ?? 0) > 0
+    // Closed gate pages are stale evidence, not a live challenge:
+    // routing must not fail closed as captcha forever after the
+    // challenged window closed. A live gate page or a paused
+    // challenge tracker still fails closed with the exact next
+    // step (solve it in the browser window; never bypassed).
+    const challenge = challengeGateLive(this.challengeGates.get(profile))
       || [...this.stallTrackers.values()].some((tracker) =>
         tracker.profile === profile && tracker.paused === "challenge")
     const pool = this.pools.get(profile)
@@ -1952,7 +2464,8 @@ export class BrowserRuntime {
         && ownerChoice.modelLabel !== modelLabel)
         ? "explicit owner model label does not match the selected catalogue model; select that label's model explicitly, nothing was substituted"
         : (rowSection && decision.targetSection !== rowSection
-          && decision.substitution !== "announced-fallback")
+          && !(decision.substitution === "announced-fallback"
+            && decision.targetSection === "text"))
           ? `selected model is scoped to Arena section ${rowSection}, not ${decision.targetSection}; select a model from the target section explicitly, nothing was substituted`
           : null)
     if (conflict) {
@@ -1976,6 +2489,10 @@ export class BrowserRuntime {
   // while nothing is paused/uncertain, which supersedes with a
   // parent-linked checkpoint instead of bricking the session.
   async ensureCheckpoint(profile, identity, entry, keys, messages) {
+    // Agent-only lineage proof needs the presented keys on the
+    // identity; callers that pass them separately still bind.
+    if (!identity.keys?.length && keys?.length)
+      identity = { ...identity, keys }
     const tracker = this.tracker(profile, identity)
     const store = this.store()
     let checkpoint = await this.lookupCheckpoint(profile, identity)
@@ -1998,11 +2515,50 @@ export class BrowserRuntime {
           internalPhase: checkpoint.internalPhase })
     }
     if (checkpoint?.phase === "completed") {
-      if (internalResume && !stateMatches) {
-        const verdict = this.checkpointVerdict(
-          checkpoint, profile, identity, keys, messages)
-        if (["exact", "expected"].includes(verdict.historyState)) refuseInternal()
-      }
+      const verdict = this.checkpointVerdict(
+        checkpoint, profile, identity, keys, messages)
+      const stored = checkpoint.history
+      const prefixOfStored = Array.isArray(keys) && keys.length > 0
+        && stored.messageHashes?.length === stored.messageCount
+        && keys.length === stored.messageCount - 1
+        && keys.every((key, index) => key === stored.messageHashes[index])
+      if (internalResume && !stateMatches
+        && (["exact", "expected"].includes(verdict.historyState)
+          || prefixOfStored))
+        refuseInternal()
+      // H78-3: a completed checkpoint proves the presented turn
+      // already landed (a recorded answer exists). Superseding it
+      // unconditionally minted a fresh dispatchable checkpoint for
+      // an exact retry, so the landed turn was resent as fresh
+      // after a restart (the in-process cached retry never reaches
+      // here). Refuse the exact retry precisely: presented keys
+      // equal to the checkpointed history ("exact"), equal to the
+      // dispatched request ("expected"), or the checkpointed
+      // history minus its final recorded turn (history stored
+      // including the assistant key, presented without it; only
+      // provable while the full hash tail is stored). A live
+      // internal state machine for this exact turn still resumes
+      // (stateMatches), a deliberate model change still
+      // supersedes, and a new deliberate message (history grows
+      // past the completed turn) or a fresh transcript reusing
+      // the key still supersedes below.
+      const recordedAnswer = stored.answerCount > 0
+        || stored.answerHashes?.length > 0
+      const exactRetry = recordedAnswer && !stateMatches
+        && !verdict.mismatches.includes("BROWSER_CHECKPOINT_MODEL_MISMATCH")
+        && (["exact", "expected"].includes(verdict.historyState)
+          || prefixOfStored)
+      if (exactRetry)
+        throw this.tagStall(new Error(
+          "BROWSER_CHECKPOINT_TERMINAL: this exact request already completed and its answer landed; it will not be superseded or resent as fresh; send a new deliberate message including the completed answer, or start a new conversation explicitly"),
+          checkpoint, {
+            innerStage: "checkpoint-completed-exact-retry",
+            where: "durable checkpoint for this conversation",
+            why: "the completed checkpoint records a landed answer for exactly the presented history, so a fresh checkpoint would dispatch the same turn again",
+            dispatchState: "dispatched", dispatchAttempted: true,
+            automaticRetry: false,
+            nextStep: "do-not-resend: continue with a new deliberate message that includes the completed answer in the history, or start a new conversation explicitly"
+          })
       tracker.parentCheckpointId = checkpoint.checkpointId
       tracker.checkpointId = null
       checkpoint = null
@@ -2025,7 +2581,15 @@ export class BrowserRuntime {
       if (entry) entry.checkpointRequiresReconciliation =
         verdict.requiresReconciliation
       if (!verdict.ok) {
-        const supersedable = identity.freshStart
+        // H71-4: an explicit rollover seeds a new conversation, so
+        // a clean same-identity checkpoint (proven by key hash or
+        // original/effective lineage in checkpointBelongsTo) is
+        // parent-linked and superseded instead of bricking the
+        // rollover on the expected history mismatch. Uncertain,
+        // paused and internal-resume checkpoints are never
+        // superseded: their verdict refusal stands exactly.
+        const supersedable = (identity.freshStart
+            || (identity.compactionRollover && !internalResume))
           && !verdict.requiresReconciliation
           && ["preflight", "ready", "awaiting-tool-result", "failed-resumable"].includes(checkpoint.phase)
           && verdict.mismatches.every((code) =>
@@ -2054,7 +2618,14 @@ export class BrowserRuntime {
     if (!checkpoint) {
       const createInput = {
         siteId: this.site.id, profileId: profile,
-        conversationKey: identity.key || entry?.id || "",
+        // H62-1: never mint under the managed entry id. An agent-only
+        // host never re-presents that id, so the checkpoint was
+        // unfindable after a restart and the uncertain turn was
+        // resent as fresh. The empty key is what lookupCheckpoint
+        // hashes for keyless identities; model+lineage proof there
+        // keeps distinct keyless conversations apart, and a later
+        // managed-conversationId presentation alias-matches it.
+        conversationKey: identity.key || "",
         agent: identity.agent || "", modelId: identity.model,
         phase: "preflight",
         messageKeys: keys.slice(0, -1), expectedMessageKeys: keys,
@@ -2064,25 +2635,46 @@ export class BrowserRuntime {
           ? { id: entry.awaitingToolCallId, name: entry.awaitingToolCallName } : null,
         parentCheckpointId: tracker.parentCheckpointId
       }
-      try {
-        checkpoint = await store.create(createInput)
-      } catch (error) {
-        if (error?.checkpointCode !== "BROWSER_CHECKPOINT_CAPACITY") throw error
-        // Terminal checkpoints have no resume value; pruning them
-        // (never paused/uncertain/corrupt evidence) keeps a long-lived
-        // host from bricking on the per-site capacity bound.
-        let pruned = 0
-        for (const listed of await store.list(this.site.id)) {
-          if (listed.corrupt || !listed.checkpointId) continue
-          if (["completed", "switched"].includes(listed.phase)
-            && !(listed.phase === "completed"
-              && INTERNAL_RESUME_KINDS.includes(listed.internalKind))) {
-            await store.remove(this.site.id, listed.checkpointId)
-            pruned++
+      // H84-3: capacity pressure frees exactly the slots each
+      // failed create proves it needs, one terminal guard at a
+      // time. The old prune deleted EVERY completed/switched
+      // checkpoint site-wide, erasing other conversations'
+      // exact-retry and switched guards so their landed turns
+      // could be resent as fresh. Expired terminal records go
+      // first, then the oldest; this conversation's parent guard
+      // and internal-resume evidence (H66-1) are kept while any
+      // other candidate exists, and paused/uncertain/corrupt
+      // records are never pruned here.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          checkpoint = await store.create(createInput)
+          break
+        } catch (error) {
+          if (error?.checkpointCode !== "BROWSER_CHECKPOINT_CAPACITY"
+            || attempt >= 8) throw error
+          const candidates = (await store.list(this.site.id))
+            .filter((listed) => !listed.corrupt && listed.checkpointId
+              && ["completed", "switched"].includes(listed.phase)
+              && !listed.internalResumeEvidence)
+            .sort((a, b) =>
+              (b.expired ? 1 : 0) - (a.expired ? 1 : 0)
+              || (a.checkpointId === tracker.parentCheckpointId ? 1 : 0)
+                - (b.checkpointId === tracker.parentCheckpointId ? 1 : 0)
+              || (a.updatedAt ?? 0) - (b.updatedAt ?? 0)
+              || (a.checkpointId < b.checkpointId ? -1 : 1))
+          if (!candidates.length) throw error
+          const victim = candidates[0]
+          await store.remove(this.site.id, victim.checkpointId)
+          this.lastCheckpointCapacityPrune = {
+            innerStage: "checkpoint-capacity-prune",
+            where: "durable checkpoint store for this site",
+            why: "checkpoint creation hit the per-site capacity bound, so exactly one terminal guard was pruned to free the one slot this create needs; every other conversation's guard was kept",
+            checkpointId: victim.checkpointId, phase: victim.phase,
+            expired: !!victim.expired,
+            remainingTerminalGuards: candidates.length - 1,
+            nextStep: "no action: creation retries once per pruned guard; if capacity still refuses, finish or explicitly delete a stored task instead of pruning more guards"
           }
         }
-        if (!pruned) throw error
-        checkpoint = await store.create(createInput)
       }
       tracker.checkpointId = checkpoint.checkpointId
       tracker.lookupDone = true
@@ -2095,9 +2687,196 @@ export class BrowserRuntime {
     return checkpoint
   }
   async checkpointTransition(profile, identity, checkpoint, phase, patch = {}) {
-    const next = await this.store().transition(this.site.id, checkpoint.checkpointId, phase, patch)
+    // Compare-and-swap on the exact checkpoint version this
+    // decision was based on (same pattern as stall.mjs): without
+    // it, store.update retry-merges a stale phase/stall patch over
+    // a concurrent writer's dispatched-uncertain record through a
+    // legal edge (dispatched-uncertain -> ready/paused-challenge)
+    // and erases the uncertainty, allowing a duplicate send. A CAS
+    // mismatch fails closed as BROWSER_CHECKPOINT_CONFLICT with
+    // innerStage checkpoint-cas on the first read and every retry;
+    // the caller re-reads and re-decides with uncertainty intact.
+    const next = await this.store().transition(
+      this.site.id, checkpoint.checkpointId, phase, patch,
+      { expectedSequence: checkpoint.sequence })
     this.tracker(profile, identity).checkpointId = next.checkpointId
     return next
+  }
+  // Persist the challenge pause as soon as a challenge is seen, so a
+  // host timeout/restart mid-pause still resumes exactly (C32-1).
+  // Persists are chained on the entry and snapshot `submitted` at
+  // signal time: a pre-submit persist queued before the click must
+  // never land after (and overwrite) the submit upgrade, and a
+  // challenge flapping back after submit must upgrade a paused
+  // not-dispatched record to dispatched. The old persist only acted
+  // on dispatch-pending, so the flap left not-dispatched durable
+  // and a crash after submit resurrected a resendable duplicate
+  // send. `upgradeOnly` (the onSubmit hook) only fixes an existing
+  // paused not-dispatched record; a plain dispatch-pending submit
+  // with no challenge seen invents no pause. A genuinely
+  // undispatched pause is left exactly resendable.
+  // H71-1: the success path never awaits this persist, so a queued
+  // persist whose lookup was delayed could land during the NEXT
+  // turn on the reused entry/checkpoint and overwrite that turn's
+  // dispatch-pending or paused not-dispatched record with the
+  // stale turn's snapshot (a not-dispatched claim behind a real
+  // submit is a duplicate-send invite). The persist therefore
+  // captures the turn generation, checkpoint ID, presented keys
+  // and dispatch count at signal time and refuses as an exact
+  // no-op when the checkpoint it finds is no longer that turn's:
+  // a replaced checkpoint or a history that no longer lineage-
+  // matches the captured keys is always stale, and a generation/
+  // dispatch advance blocks any not-dispatched claim (the one
+  // submit a pre-submit signal may legitimately precede is
+  // allowed, and a dispatched upgrade on the same lineage stays
+  // truthful for an exact retry of the same turn).
+  queueChallengeStallPersist(profile, identity, entry,
+    { captchaWaitMs = CAPTCHA_WAIT_MS, deadline = null,
+      upgradeOnly = false } = {}) {
+    const submitted = entry?.submitted === true
+    const turnGeneration = entry?.stallPersistTurnGeneration ?? null
+    const capturedCheckpointId = entry?.checkpointId
+      ?? this.tracker(profile, identity).checkpointId ?? null
+    const capturedKeys = Array.isArray(identity.keys)
+        && identity.keys.length ? [...identity.keys]
+      : Array.isArray(entry?.inFlightKeys) && entry.inFlightKeys.length
+        ? [...entry.inFlightKeys] : null
+    const capturedDispatches = Number.isInteger(entry?.dispatches)
+      ? entry.dispatches : null
+    const refuseStale = (reason) => {
+      this.lastStallPersistRefusal = {
+        innerStage: "gate-challenge",
+        reason,
+        where: "durable checkpoint for the turn that signalled "
+          + "the challenge",
+        nextStep: "no action: the stale challenge-stall persist "
+          + "was refused as a no-op and the current turn's "
+          + "checkpoint record was left unchanged; do not resend "
+          + "the earlier turn from this record"
+      }
+    }
+    const staleReason = (current) => {
+      if (capturedCheckpointId
+        && current.checkpointId !== capturedCheckpointId)
+        return "checkpoint-replaced"
+      const lineageProven = !!(capturedKeys && current.history
+        && this.checkpointLineageMatches(current,
+          { ...identity, keys: capturedKeys,
+            model: identity.model ?? current.modelId }))
+      if (capturedKeys && current.history && !lineageProven)
+        return "checkpoint-history-advanced"
+      const generationAdvanced = turnGeneration !== null
+        && entry.stallPersistTurnGeneration !== turnGeneration
+      const dispatchesAdvanced = capturedDispatches !== null
+        && Number.isInteger(entry.dispatches)
+        && entry.dispatches
+          > capturedDispatches + (submitted ? 0 : 1)
+      if (!generationAdvanced && !dispatchesAdvanced) return null
+      // Same-lineage dispatched truth (paused upgrade, or a
+      // dispatched pause) remains exact for this turn even across
+      // an exact-retry generation; only a not-dispatched claim
+      // from a stale snapshot is refused, and without lineage
+      // proof nothing stale may write at all.
+      if (lineageProven && submitted) return null
+      if (lineageProven && current.phase !== "dispatch-pending")
+        return null
+      return generationAdvanced
+        ? "turn-generation-advanced" : "dispatch-count-advanced"
+    }
+    const run = async () => {
+      // A newer turn already claimed this entry for different
+      // keys: refuse before the lookup can touch its checkpoint.
+      if (turnGeneration !== null
+        && entry.stallPersistTurnGeneration !== turnGeneration
+        && capturedKeys && Array.isArray(entry.inFlightKeys)
+        && entry.inFlightKeys.length
+        && !sameKeys(entry.inFlightKeys, capturedKeys)) {
+        refuseStale("turn-generation-advanced")
+        return
+      }
+      for (let attempt = 0; ; attempt++) {
+        const current = await this.lookupCheckpoint(profile, identity)
+        if (!current) return
+        const stale = staleReason(current)
+        if (stale) { refuseStale(stale); return }
+        const now = this.stallNow()
+        const stallDeadline = now
+          + (deadline ? deadline.challengeRemainingMs() : captchaWaitMs)
+        try {
+          if (current.phase === "dispatch-pending" && !upgradeOnly) {
+            await this.checkpointTransition(profile, identity, current,
+              "paused-challenge", {
+                stall: {
+                  kind: "challenge",
+                  atPhase: submitted ? "during-generation" : "before-send",
+                  dispatchState: submitted
+                    ? "dispatched" : "not-dispatched",
+                  since: now, deadline: stallDeadline
+                },
+                lastErrorCode: "BROWSER_CAPTCHA_REQUIRED"
+              })
+          } else if (current.phase === "paused-challenge" && submitted
+            && (!current.stall
+              || current.stall.dispatchState === "not-dispatched")) {
+            // Flap/submit upgrade: submission is proven in this
+            // process, so the durable record must stop claiming
+            // not-dispatched before any crash can resurrect it as
+            // resendable. Keep the original pause start.
+            await this.checkpointTransition(profile, identity, current,
+              "paused-challenge", {
+                stall: {
+                  kind: "challenge",
+                  atPhase: "during-generation",
+                  dispatchState: "dispatched",
+                  since: current.stall?.since ?? now,
+                  deadline: stallDeadline
+                },
+                lastErrorCode: "BROWSER_CAPTCHA_REQUIRED"
+              })
+          }
+          return
+        } catch (error) {
+          // A concurrent writer moved the checkpoint first: re-read
+          // and re-decide once from the stored state (uncertainty
+          // intact) instead of overwriting it or giving up.
+          if (attempt >= 1
+            || !(error?.casConflict || error?.sequenceConflict))
+            throw error
+        }
+      }
+    }
+    const prior = entry.stallPersistPromise ?? Promise.resolve()
+    entry.stallPersistPromise = prior.catch(() => {}).then(run)
+      .catch((error) => {
+        // Exact why/where/innerStage/next step: a failed upgrade
+        // can leave a stale not-dispatched record behind a real
+        // submit, so the guidance is do-not-resend, never retry.
+        const detail = String(error?.message || error).slice(0, 200)
+        this.lastCheckpointError =
+          `challenge stall persist failed at gate-challenge `
+          + `(innerStage gate-challenge): ${detail}; where: durable `
+          + `checkpoint for this turn; next step: do not resend this `
+          + `turn; check the site tab/thread and reconcile from tab `
+          + `evidence before any new dispatch`
+        const recorded = new Error(
+          `BROWSER_CAPTCHA_REQUIRED: challenge stall persist failed `
+          + `at gate-challenge; do not resend this turn; check the `
+          + `site tab/thread and reconcile from tab evidence before `
+          + `any new dispatch`)
+        Object.defineProperties(recorded, {
+          innerStage: { value: "gate-challenge", configurable: true },
+          challengeWaiting: { value: true, configurable: true },
+          nextStep: { value: "do-not-resend: check the site "
+            + "tab/thread and reconcile from tab evidence before "
+            + "any new dispatch", configurable: true }
+        })
+        return this.bugRecord({
+          operation: "chat", stage: "chat-dispatch",
+          outcome: "failed", error: recorded,
+          detail: { innerStage: "gate-challenge" }
+        }).catch(() => {})
+      })
+    return entry.stallPersistPromise
   }
   checkpointHistory(keys, entry, expectedKeys = null) {
     return {
@@ -2146,10 +2925,25 @@ export class BrowserRuntime {
   // that the turn is resumable.
   async recordCheckpointBoundary(profile, identity, entry, keys, {
     pendingToolCall = null, phase = null, lastErrorCode = null, event = null,
-    preservePendingToolCall = false, internalPhase = undefined
+    preservePendingToolCall = false, internalPhase = undefined,
+    outcomeObserved = false, expectedSequence = null
   } = {}) {
     let checkpoint = await this.lookupCheckpoint(profile, identity)
-    if (!checkpoint) return null
+    // H84-5: a boundary requested for a checkpoint that vanished
+    // (capacity prune / explicit deletion) must fail precise,
+    // never silently succeed: callers claimed a durable boundary
+    // (repair stamp, turn-complete) that was never persisted.
+    if (!checkpoint) {
+      const error = new Error("BROWSER_CHECKPOINT_BOUNDARY_FAILED: the durable checkpoint vanished before its boundary could be recorded; success is not claimed and the turn will not be resent")
+      Object.defineProperties(error, {
+        innerStage: { value: "checkpoint-boundary", configurable: true },
+        checkpointCode: { value: "BROWSER_CHECKPOINT_BOUNDARY_FAILED",
+          configurable: true },
+        automaticRetry: { value: false, configurable: true },
+        nextStep: { value: "do-not-resend: check the site tab/thread for the landed answer, then send a new deliberate message", configurable: true }
+      })
+      throw error
+    }
     // Checkpoint transition table has no dispatch-pending ->
     // awaiting-tool-result edge (lane 7 module, not edited here):
     // pass through ready, which is legal from both sides.
@@ -2158,7 +2952,32 @@ export class BrowserRuntime {
         profile, identity, checkpoint, "ready", { stall: null, lastErrorCode: null })
     let next
     if (phase) {
+      // Same reconciliation guard as store.recordBoundary, checked
+      // on the draft inside update so a concurrent move is
+      // re-proven on every retry, plus CAS on the version read
+      // here (or the caller's pre-guard version): the phase branch
+      // must never overwrite a dispatched-uncertain record, nor
+      // clear other reconciliation proof (dispatch-pending, a
+      // dispatched/uncertain stall record, a paused phase) into a
+      // clean phase unless this process observed the landed
+      // outcome. A target that itself stays reconciliation-bound
+      // (dispatch-pending, a paused phase keeping its stall)
+      // preserves the proof and is allowed.
       next = await this.store().update(this.site.id, checkpoint.checkpointId, (draft) => {
+        if (draft.phase === "dispatched-uncertain"
+          && phase !== "dispatched-uncertain")
+          throw checkpointError("BROWSER_CHECKPOINT_CONFLICT",
+            "an uncertain dispatched turn must be reconciled from tab evidence before a new boundary is recorded; it is never overwritten or resent",
+            { innerStage: "checkpoint-cas", dispatchState: "uncertain",
+              nextStep: "re-read the checkpoint and reconcile the uncertain turn from tab evidence before any new dispatch; do not resend it" })
+        const pausedTarget = ["paused-challenge", "paused-login", "paused-terms"].includes(phase)
+        if (!outcomeObserved && requiresReconciliation(draft)
+          && !requiresReconciliation({
+            phase, stall: pausedTarget ? draft.stall : null }))
+          throw checkpointError("BROWSER_CHECKPOINT_CONFLICT",
+            "this checkpoint still requires reconciliation from tab evidence; a new boundary was not recorded over it",
+            { innerStage: "checkpoint-cas", dispatchState: "uncertain",
+              nextStep: "re-read the checkpoint and reconcile the uncertain turn from tab evidence before any new dispatch; do not resend it" })
         draft.history = this.checkpointHistory(keys, entry)
         if (!preservePendingToolCall)
           draft.pendingToolCall = pendingToolCall
@@ -2175,7 +2994,7 @@ export class BrowserRuntime {
         if (internalPhase !== undefined)
           draft.internalPhase = internalPhaseFrom(internalPhase)
         draft.lastErrorCode = lastErrorCode
-      })
+      }, { expectedSequence: expectedSequence ?? checkpoint.sequence })
     } else {
       next = await this.store().recordBoundary(this.site.id, checkpoint.checkpointId, {
         messageKeys: entry.expected?.length ? entry.expected : keys,
@@ -2209,26 +3028,47 @@ export class BrowserRuntime {
   // BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY and is never cleared.
   // There is deliberately no blanket empty-check bypass: a resume
   // flag alone must not let the fill clobber a user's draft.
-  async turnPreflight(page, profile, identity, signal, { expectedDrafts = [] } = {}) {
+  async turnPreflight(page, profile, identity, signal, { expectedDrafts = [], section: routedSection = null, catalogue = null } = {}) {
+    // H84-5: a missing identity/page is a precise preflight
+    // refusal, never a TypeError masking the real stop.
+    if (!identity || typeof identity.model !== "string"
+        || !page || page.isClosed?.())
+      return { ok: false,
+        code: !page || page.isClosed?.()
+          ? "BROWSER_SESSION_TAB_CLOSED" : "BROWSER_PREFLIGHT_UNKNOWN",
+        innerStage: "preflight",
+        nextStep: "reconnect the site tab and retry deliberately; nothing was dispatched",
+        dispatched: false, resumable: true,
+        automaticRetry: false, checks: [] }
     if (this.arenaCandidate) {
       // Candidate preflight: every locator validates uniquely on
       // this page, signed-in, no Terms/challenge/quota, composer
       // empty or exactly our expected draft. Read-only.
       const driver = this.arenaCandidateDriver
-      driver.bindProfile(profile)
-      const section = this.bugModel(identity.model, profile).section
-        ?? "text"
+      this.bindArenaProfile(profile)
+      // H56-1: the routed targetSection (incl. the announced
+      // Code->Text fallback) decides preflight, never the selected
+      // row's scoped section; an unrouted/non-candidate section
+      // fails closed exact instead of validating the wrong section.
+      const section = routedSection
+        ?? this.bugModel(identity.model, profile).section ?? "text"
+      if (!["text", "code"].includes(section))
+        return { ok: false, code: "BROWSER_ARENA_WRONG_SECTION",
+          innerStage: "arena-preflight-section",
+          nextStep: "select a model from the routed Arena section explicitly, then retry; nothing was dispatched",
+          dispatched: false, resumable: true,
+          automaticRetry: false, checks: [] }
       try {
         const snap = await driver.snapshot(page)
-        if (snap.challenge)
+        if (snap?.challenge)
           return { ok: false, code: "BROWSER_CAPTCHA_REQUIRED",
             challengeWaiting: true, dispatched: false, resumable: true,
             automaticRetry: false, checks: [] }
-        if (snap.loginCount > 0)
+        if (snap?.loginCount > 0)
           return { ok: false, code: "BROWSER_LOGIN_REQUIRED",
             dispatched: false, resumable: true, automaticRetry: false,
             checks: [] }
-        const held = snap.composer.value ?? ""
+        const held = snap?.composer?.value ?? ""
         if (held.trim() && !expectedDrafts.some((draft) =>
           String(draft).trim() === held.trim()))
           return { ok: false,
@@ -2251,7 +3091,16 @@ export class BrowserRuntime {
     return runPreflight({
       probe: () => pageObservation(page, this.site, this.selectors, {
         modelId: identity.model,
-        catalogue: this.catalogueContaining(profile, identity.model),
+        // The catalogue this turn already resolved its model from
+        // is the availability proof; re-deriving it from the cache
+        // alone read unknown (and refused dispatch) whenever that
+        // catalogue was not cached, had expired, or was invalidated
+        // between resolution and preflight, even though the exact
+        // model was proven selectable moments earlier in this turn.
+        // No catalogue supplied: the cache read stands, and an
+        // absent/unknown membership still fails closed.
+        catalogue: catalogue instanceof Map ? catalogue
+          : this.catalogueContaining(profile, identity.model),
         expectedDrafts
       }),
       expectation: {
@@ -2320,9 +3169,27 @@ export class BrowserRuntime {
       this.notifyPause(true, entry, "login", {
         checkpointId: plan.checkpoint.checkpointId, action: plan.action
       })
-      const error = new Error(
-        `${code}: sign in manually in the open plugin browser window, then send the same turn again; the task checkpoint is preserved and resumes exactly where it stopped`)
-      throw this.tagStall(error, plan.checkpoint, { loginPhase: "preflight" })
+      // Preserve the exact stall message and dispatch proof from
+      // pauseForRelogin: a missing/unknown dispatch state is
+      // uncertain, never not-dispatched. Only a provably
+      // undispatched turn may be sent again after sign-in; an
+      // uncertain (or confirmed-dispatched, outcome unrecorded)
+      // turn is reconciled from tab evidence and never resent, so
+      // its guidance and next step say do-not-resend exactly and
+      // carry no dispatchAttempted boolean when uncertain.
+      const dispatchState = ["not-dispatched", "dispatched", "uncertain"]
+        .includes(plan.checkpoint.stall?.dispatchState)
+        ? plan.checkpoint.stall.dispatchState : "uncertain"
+      const nextStep = dispatchState === "not-dispatched"
+        ? "sign in manually in the open plugin browser window, then send the same turn again"
+        : "do-not-resend: sign in manually in the open plugin browser window, then reconcile this turn from tab evidence before any new dispatch"
+      const error = new Error(`${code}: ${plan.message} Next step: ${nextStep}.`)
+      throw this.tagStall(error, plan.checkpoint, {
+        loginPhase: "preflight", dispatchState, nextStep,
+        automaticRetry: false,
+        ...(dispatchState === "uncertain" ? {}
+          : { dispatchAttempted: dispatchState === "dispatched" })
+      })
     } finally {
       // This pause never waits in-call: it persists the durable
       // paused-login checkpoint and throws its resumable error.
@@ -2344,9 +3211,15 @@ export class BrowserRuntime {
     const lastDispatchAt = Math.max(
       tracker.lastDispatchAt ?? 0,
       Number.isFinite(gateDispatchAt) ? gateDispatchAt : 0) || null
+    // K28-4: merge the profile hard-stop record so a fresh
+    // conversation key waits out the same quiet period.
+    const profilePacing = this.shared.profilePacing?.get(profile)
     const decision = pacingDecision({
       now: this.stallNow(), lastDispatchAt,
-      lastStallAt: tracker.lastStallAt, consecutiveStalls: tracker.consecutiveStalls
+      lastStallAt: Math.max(tracker.lastStallAt ?? 0,
+        profilePacing?.lastStallAt ?? 0) || null,
+      consecutiveStalls: Math.max(tracker.consecutiveStalls,
+        profilePacing?.consecutiveStalls ?? 0)
     })
     if (decision.waitMs > 0) {
       const boundedWait = deadline
@@ -2367,36 +3240,164 @@ export class BrowserRuntime {
     const normalize = (text) => String(text ?? "").replace(/\r\n?/g, "\n").replace(/\s+$/, "")
     try {
       const expectedAnswers = entry?.answersAtDispatch ?? checkpoint.history.answerCount
-      return await reconcileAfterStall({
+      // Prior answer hashes are the thread binding; the checkpoint
+      // copy covers restart, where the entry was just rehydrated.
+      const priorHashes = entry?.answerHashes?.length
+        ? entry.answerHashes : checkpoint.history.answerHashes ?? []
+      // H62-3 (runtime side): capture the binding of the evidence
+      // reads so a site-refused outcome can be checked before any
+      // caller clears the uncertain guard. Contract with stall.mjs:
+      // reconcileAfterStall should itself require binding for the
+      // site-refused branch and return it as `binding` (a bound
+      // kind: thread-history/prompt-echo/user-turn) or throw the
+      // unbound uncertain refusal; until/unless it does, the
+      // post-check below restores uncertainty durably instead of
+      // letting a foreign banner clear the guard.
+      let lastBinding = null
+      const promptHash = prompt ? digest(normalize(prompt))
+        : checkpoint.internalPhase?.promptHash ?? null
+      const bindingOf = (state) => {
+        if (state?.binding?.kind === "conflict") return "conflict"
+        if (state?.binding?.bound === true
+          && ["thread-history", "prompt-echo", "user-turn"]
+            .includes(state.binding.kind)) return state.binding.kind
+        const echo = state?.promptEcho
+        if (Number.isInteger(echo?.exact) && Number.isInteger(echo?.body)
+          && (echo.exact >= 1 || echo.body >= 1)) return "prompt-echo"
+        if (promptHash && typeof state?.lastUserHash === "string"
+          && state.lastUserHash === promptHash) return "user-turn"
+        if (promptHash && typeof state?.composerValue === "string"
+          && digest(normalize(state.composerValue)) === promptHash)
+          return "exact-draft"
+        return null
+      }
+      const reconciled = await reconcileAfterStall({
         store: this.store(), checkpoint,
         inspect: async () => {
           const state = this.arenaCandidate
-            ? await this.arenaCandidateDriver.inspectTurnState(page)
-            : await this.inspectOnPage(page)
-          // A landed answer is only evidence for THIS conversation
-          // if the prior answer history still matches exactly: an
-          // externally edited/replaced earlier answer (drift during
-          // generation) must not let reconciliation accept an answer
-          // produced in a changed thread. Conflict, never replay.
-          if (state && entry?.answerHashes?.length
-            && state.answers > expectedAnswers) {
-            if (this.arenaCandidate)
-              await this.arenaCandidateDriver.assertContinuation(page, {
-                sectionId: this.bugModel(identity.model, profile).section
-                  ?? "text",
-                expectedAnswers: state.answers,
-                expectedAnswerHashes: entry.answerHashes })
-            else
-              await this.historyOnPage(page, entry.answerHashes,
-                { answerCount: expectedAnswers,
-                  additional: state.answers - expectedAnswers })
+            ? await this.arenaCandidateDriver.inspectTurnState(page,
+              { prompt })
+            : await this.inspectOnPage(page, prompt, { promptHash })
+          if (!state) return state
+          // H56-4: a landed answer serves only bound to this
+          // dispatch. Prior-history drift is positive foreign
+          // evidence (conflict, never outvoted by an echo); a
+          // verified history binds the thread; otherwise the
+          // prompt-echo / user-turn legs in stall.mjs must bind.
+          // H56-1: Arena history is asserted in the routed section
+          // the turn dispatched in (entry.arenaSection), not the
+          // selected row's scoped section.
+          if (state.answers > expectedAnswers) {
+            if (this.arenaCandidate && state.arenaSection
+              && entry?.arenaSection
+              && state.arenaSection !== entry.arenaSection) {
+              lastBinding = "conflict"
+              return { ...state, binding: { kind: "conflict" } }
+            }
+            if (priorHashes.length) {
+              try {
+                if (this.arenaCandidate)
+                  await this.arenaCandidateDriver.assertContinuation(page, {
+                    sectionId: entry?.arenaSection
+                      ?? this.bugModel(identity.model, profile).section
+                      ?? "text",
+                    expectedAnswers: state.answers,
+                    expectedAnswerHashes: priorHashes })
+                else
+                  await this.historyOnPage(page, priorHashes,
+                    { answerCount: expectedAnswers,
+                      additional: state.answers - expectedAnswers })
+              } catch {
+                lastBinding = "conflict"
+                return { ...state, binding: { kind: "conflict" } }
+              }
+              lastBinding = "thread-history"
+              return { ...state,
+                binding: { kind: "thread-history", bound: true } }
+            }
           }
+          // Refused/draft shapes (answers unchanged): prior-history
+          // verification binds the thread exactly like the landed
+          // shape; drift is conflict. Without prior hashes the
+          // prompt-echo/user-turn/exact-draft legs decide.
+          if (state.answers === expectedAnswers && priorHashes.length
+            && !this.arenaCandidate) {
+            try {
+              await this.historyOnPage(page, priorHashes,
+                { answerCount: expectedAnswers, additional: 0 })
+              lastBinding = "thread-history"
+              return { ...state,
+                binding: { kind: "thread-history", bound: true } }
+            } catch {
+              lastBinding = "conflict"
+              return { ...state, binding: { kind: "conflict" } }
+            }
+          }
+          lastBinding = bindingOf(state)
           return state
         },
         expectedAnswers,
         draftHash: prompt ? digest(normalize(prompt)) : null,
+        promptHash: prompt ? digest(normalize(prompt)) : null,
+        requireBinding: true,
         clock: () => this.stallNow()
       })
+      if (reconciled.outcome === "site-refused") {
+        const bound = ["thread-history", "prompt-echo", "user-turn",
+          "exact-draft"].includes(reconciled.binding ?? lastBinding)
+          || !!stashedPreciseRefusal(entry, identity.keys)
+        if (!bound) {
+          // Foreign/unbound banner: stall already recorded
+          // failed-resumable, which would clear the guard and
+          // enable a resend of a possibly-landed turn. Restore
+          // dispatched-uncertain durably (failed-resumable -> ready
+          // -> dispatch-pending -> dispatched-uncertain, stall dispatchState uncertain
+          // throughout) and refuse uncertain; nothing is cleared
+          // by callers because this throws.
+          let restored = reconciled.checkpoint
+          try {
+            if (restored.phase === "failed-resumable")
+              restored = await this.checkpointTransition(
+                profile, identity, restored, "ready", {
+                  stall: { kind: "site-error",
+                    atPhase: "after-dispatch-uncertain",
+                    dispatchState: "uncertain",
+                    since: this.stallNow(), deadline: null },
+                  lastErrorCode: "BROWSER_TURN_UNCERTAIN" })
+            if (restored.phase === "ready")
+              restored = await this.checkpointTransition(
+                profile, identity, restored, "dispatch-pending", {
+                  stall: { kind: "site-error",
+                    atPhase: "after-dispatch-uncertain",
+                    dispatchState: "uncertain",
+                    since: this.stallNow(), deadline: null },
+                  lastErrorCode: "BROWSER_TURN_UNCERTAIN" })
+            if (restored.phase === "dispatch-pending")
+              restored = await this.checkpointTransition(
+                profile, identity, restored, "dispatched-uncertain", {
+                  stall: { kind: "site-error",
+                    atPhase: "after-dispatch-uncertain",
+                    dispatchState: "uncertain",
+                    since: this.stallNow(), deadline: null },
+                  lastErrorCode: "BROWSER_TURN_UNCERTAIN" })
+          } catch { /* refusal below stands either way */ }
+          const error = new Error(
+            "BROWSER_TURN_UNCERTAIN: an error banner is visible but it is not bound to the dispatched thread/prompt (no thread-history, prompt-echo or user-turn proof), so it may belong to a foreign thread and does not clear the uncertain guard; the dispatched turn will not be replayed")
+          Object.defineProperties(error, {
+            dispatchState: { value: "uncertain", configurable: true },
+            automaticRetry: { value: false, configurable: true },
+            resumable: { value: true, configurable: true },
+            innerStage: { value: "reconcile-unbound-refusal",
+              configurable: true },
+            nextStep: { value: "do-not-resend: return the tab to the dispatched thread, then reconcile this turn from tab evidence before any new dispatch",
+              configurable: true }
+          })
+          throw this.tagStall(error, restored)
+        }
+        return { ...reconciled,
+          binding: reconciled.binding ?? lastBinding }
+      }
+      return reconciled
     } catch (error) {
       throw this.tagStall(error, checkpoint)
     }
@@ -2458,10 +3459,25 @@ export class BrowserRuntime {
   // chatTurn acquires its own.
   acquireProfileWork(profile) {
     if (!validProfileId(profile)) throw new Error("BROWSER_LOGIN_REQUIRED")
-    const count = this.shared.workLeases.get(profile) || 0
-    if (count >= MAX_PROFILE_WORK_LEASES)
-      throw new Error("BROWSER_SESSION_CAPACITY: too much concurrent work is already held on this account")
-    this.shared.workLeases.set(profile, count + 1)
+    // C32-4: leases are identity tokens, not a bare count. A stale
+    // release after dispose cleared the map must not decrement a
+    // successor lease acquired since.
+    let leases = this.shared.workLeases.get(profile)
+    if (!leases || typeof leases === "number") {
+      leases = new Set(); this.shared.workLeases.set(profile, leases)
+    }
+    if (leases.size >= MAX_PROFILE_WORK_LEASES) {
+      const error = new Error("BROWSER_SESSION_CAPACITY: too much concurrent work is already held on this account; nothing was dispatched; wait for held work to finish, then retry")
+      Object.defineProperties(error, {
+        innerStage: { value: "queue-capacity", configurable: true },
+        notDispatched: { value: true, configurable: true },
+        dispatchAttempted: { value: false, configurable: true },
+        nextStep: { value: "wait for held work on this account to finish, then retry", configurable: true }
+      })
+      throw error
+    }
+    const token = {}
+    leases.add(token)
     touchWindow(this.site.id, profile)
     let released = false
     return Object.freeze({
@@ -2469,13 +3485,68 @@ export class BrowserRuntime {
         if (released) return
         released = true
         touchWindow(this.site.id, profile)
-        const remaining = (this.shared.workLeases.get(profile) || 1) - 1
-        if (remaining > 0) this.shared.workLeases.set(profile, remaining)
-        else this.shared.workLeases.delete(profile)
+        const current = this.shared.workLeases.get(profile)
+        if (current instanceof Set) {
+          current.delete(token)
+          if (!current.size) this.shared.workLeases.delete(profile)
+        }
       }
     })
   }
-  async context(profile, { create = false, signIn = false } = {}) {
+  // C36-5: join an in-flight context opening without losing this
+  // caller's intent. A signIn joiner marks the pending sign-in
+  // (the starter may be a plain acquisition); a create joiner
+  // whose starter cannot create waits for it to settle and then
+  // acquires fresh instead of inheriting its profile-unavailable
+  // failure; a joiner abort stops only the joiner waiting, never
+  // the shared opening.
+  async joinStartingContext(profile,
+    { create = false, signIn = false, signal = null,
+      deadline = null, joinAttempt = 0 } = {}) {
+    const opening = this.starting.get(profile)
+    if (!opening) return this.context(profile,
+      { create, signIn, signal, deadline })
+    const intent = this.shared.startingIntents?.get(profile)
+      ?? { create: false, signIn: false }
+    if (signIn && !intent.signIn) {
+      this.shared.pendingSignInProfiles.add(profile)
+      this.pendingSignInProfile = profile
+      opening.catch(() => {
+        this.shared.pendingSignInProfiles.delete(profile)
+        if (this.pendingSignInProfile === profile)
+          this.pendingSignInProfile = null
+      })
+    }
+    const strongerIntent = (create && !intent.create)
+      || (signIn && !intent.signIn)
+    let onAbort = null
+    const aborted = new Promise((_, reject) => {
+      if (!signal) return
+      onAbort = () => reject(signal.reason
+        ?? new DOMException("Aborted", "AbortError"))
+      signal.addEventListener("abort", onAbort, { once: true })
+      if (signal.aborted) onAbort()
+    })
+    try {
+      const context = await Promise.race([opening, aborted])
+      deadline?.assert("queued", { dispatched: false })
+      signal?.throwIfAborted()
+      return context
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (strongerIntent && joinAttempt < 3)
+        return this.context(profile, { create, signIn, signal,
+          deadline, joinAttempt: joinAttempt + 1 })
+      throw error
+    } finally {
+      if (onAbort) signal?.removeEventListener("abort", onAbort)
+    }
+  }
+  async context(profile, { create = false, signIn = false, signal = null, deadline = null, joinAttempt = 0 } = {}) {
+    // H40-2: a cancelled/expired turn must not switch, evict or
+    // launch a window after its caller gave up.
+    signal?.throwIfAborted()
+    deadline?.assert("queued", { dispatched: false })
     if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
     // Validate before any planner action: an invalid or (without
     // create) nonexistent profile must never close the open account
@@ -2484,7 +3555,8 @@ export class BrowserRuntime {
       throw new Error("BROWSER_PROFILE_UNAVAILABLE: check local directory permissions; do not share profiles")
     if (this.shared.gateClosing.has(profile)) {
       await waitForGateClose(this.shared, profile)
-      return this.context(profile, { create, signIn })
+      return this.context(profile,
+        { create, signIn, signal, deadline, joinAttempt })
     }
     const existing = this.contexts.get(profile) ?? null
     const otherOpen = [...this.contexts.keys(), ...this.starting.keys()]
@@ -2492,13 +3564,19 @@ export class BrowserRuntime {
       || (windowGate.reservations.has(this.site.id)
         && windowGate.reservations.get(this.site.id) !== profile)
     if (existing && !otherOpen) {
+      if (signIn) {
+        this.shared.pendingSignInProfiles.add(profile)
+        this.pendingSignInProfile = profile
+      }
       touchWindow(this.site.id, profile)
       return existing
     }
     if (!existing && !create && this.reuseConnectedTab
       && this.closedContexts.has(profile))
       throw new Error("BROWSER_SESSION_TAB_CLOSED: reopen the connection explicitly; no browser was restarted")
-    if (this.starting.has(profile)) return this.starting.get(profile)
+    if (this.starting.has(profile))
+      return this.joinStartingContext(profile,
+        { create, signIn, signal, deadline, joinAttempt })
     if (!existing && !create) {
       try { await profilePath(this.site.id, profile, { create: false }) }
       catch { throw new Error("BROWSER_PROFILE_UNAVAILABLE: check local directory permissions; do not share profiles") }
@@ -2507,12 +3585,19 @@ export class BrowserRuntime {
       if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
       if (this.shared.gateClosing.has(profile)) {
         await waitForGateClose(this.shared, profile)
-        return this.context(profile, { create, signIn })
+        return this.context(profile,
+          { create, signIn, signal, deadline, joinAttempt })
       }
-      if (this.starting.has(profile)) return this.starting.get(profile)
+      if (this.starting.has(profile))
+        return this.joinStartingContext(profile,
+          { create, signIn, signal, deadline, joinAttempt })
       const opened = this.contexts.get(profile)
       if (opened && ![...this.contexts.keys()]
         .some((candidate) => candidate !== profile)) {
+        if (signIn) {
+          this.shared.pendingSignInProfiles.add(profile)
+          this.pendingSignInProfile = profile
+        }
         touchWindow(this.site.id, profile)
         return opened
       }
@@ -2531,6 +3616,8 @@ export class BrowserRuntime {
       // count as live for every concurrent acquisition.
       let reuse = null
       await gateSerial(async () => {
+        signal?.throwIfAborted()
+        deadline?.assert("queued", { dispatched: false })
         await refreshDurableActivityForOpenSites(this.site.id,
           this.store())
         const exceptSignIn = signIn ? { site: this.site.id, profile } : null
@@ -2562,7 +3649,9 @@ export class BrowserRuntime {
         windowGate.reservations.set(this.site.id, profile)
         touchWindow(this.site.id, profile)
         reuse = this.contexts.get(profile) ?? null
-      })
+      }, { deadline })
+      signal?.throwIfAborted()
+      deadline?.assert("queued", { dispatched: false })
       if (reuse) {
         // Already-open profile whose legacy sibling window(s) the
         // gate just closed: reuse the live context, never relaunch.
@@ -2640,6 +3729,8 @@ export class BrowserRuntime {
       return context
     })().finally(() => {
       this.starting.delete(profile)
+      if (this.shared.startingIntents?.get(profile)?.opening === opening)
+        this.shared.startingIntents.delete(profile)
       if (windowGate.reservations.get(this.site.id) === profile)
         windowGate.reservations.delete(this.site.id)
       // A failed sign-in acquisition must not leave a pending
@@ -2651,6 +3742,9 @@ export class BrowserRuntime {
       }
     })
     this.starting.set(profile, opening)
+    this.shared.startingIntents ??= new Map()
+    this.shared.startingIntents.set(profile,
+      { create, signIn, opening })
     return opening
   }
   async authorize(mode = "browser", inlineCookies, bound = null) {
@@ -2786,9 +3880,10 @@ export class BrowserRuntime {
           authPath: mode, outcome: "not-reached", code: "BROWSER_MAPPING_REQUIRED",
           googleReached: mode === "google" ? false : null,
           windowState: "not-opened", profileState: "not-created", dispatchCount: 0 })
-        throw new Error(mode === "google" && this.site.id === "arena"
-          ? "BROWSER_MAPPING_REQUIRED: the Google path cannot confirm a connection until a reviewed chat map is implemented; no browser was opened, no profile was created, and Continue with Google was not reached. For signed-in mapping, use Connect website (browser setup) and click Continue with Google yourself inside the isolated browser only if Arena offers it, or run the Arena menu inspector (npm run inspect:arena) on your own computer. No guest or cookie fallback was started. This stage was recorded in maxrouter-bugs.jsonl. See docs/ARENA-RUNBOOK.md."
-          : "BROWSER_MAPPING_REQUIRED: this path cannot confirm a connection until a reviewed chat map is implemented; no browser was opened and no profile was created; see docs/BROWSER-MAPPING.md")
+        throw mode === "google" && this.site.id === "arena"
+          ? new Error("BROWSER_MAPPING_REQUIRED: the Google path cannot confirm a connection until a reviewed chat map is implemented; no browser was opened, no profile was created, and Continue with Google was not reached. For signed-in mapping, use Connect website (browser setup) and click Continue with Google yourself inside the isolated browser only if Arena offers it, or run the Arena menu inspector (npm run inspect:arena) on your own computer. No guest or cookie fallback was started. This stage was recorded in maxrouter-bugs.jsonl. See docs/ARENA-RUNBOOK.md.")
+          : this.mappingError("connect", { messageSuffix:
+              "This path cannot confirm a connection; no browser was opened and no profile was created." })
       }
       // Inline cookie paste (owner rule): when the host passes the pasted
       // export with the call, the whole export is validated BEFORE any
@@ -2867,6 +3962,18 @@ export class BrowserRuntime {
     // make "no re-paste needed" false.
     const preserved = await readPreservedMappingProfile(this.site.id).catch(() => null)
     if (preserved) return { profile: preserved, preserved: true }
+    // P3: a legacy reconnect must reuse the profile the saved
+    // legacy connection already names. Minting a fresh profile
+    // overwrote connections.json with a new reference, and the
+    // next legacy merge then created a duplicate account slot
+    // for it while the active slot kept pointing at the stale
+    // profile. The saved profile is preserved (never deleted by
+    // a failed reconnect); an unreadable/invalid connections
+    // file mints nothing and fails closed via the read below
+    // only when it names this site unusably -- absence is the
+    // ordinary first-connect shape.
+    const legacy = this.#legacyConnectionProfile()
+    if (legacy) return { profile: legacy, preserved: true }
     return { profile: newProfileId(), preserved: false }
   }
   async #preserveMappingProfile(profile, bound, mappingRequired) {
@@ -2879,9 +3986,50 @@ export class BrowserRuntime {
   // not thrown away and re-challenged from a fresh profile.
   async #settlePreservedProfile(profile, bound, mappingRequired) {
     if (bound) return
-    if (mappingRequired || this.arenaCandidate)
-      await rememberPreservedMappingProfile(this.site.id, profile).catch(() => {})
-    else await forgetPreservedMappingProfile(this.site.id).catch(() => {})
+    // P3: remember the connected profile for every unbound
+    // success, mapped or not. Forgetting it on a mapped site
+    // made the next legacy reconnect mint a fresh profile and
+    // duplicate the account (see #authorizeProfile). Explicit
+    // deletion stays available via forget --mapping-profile.
+    await rememberPreservedMappingProfile(this.site.id, profile).catch(() => {})
+  }
+  // Saved legacy connection profile for this site, merged across
+  // the same config layers readHarnessConnections reads (legacy,
+  // previous, current; current wins), with the same trust
+  // refusal. Returns null when no layer names this site; a
+  // malformed/untrusted file throws coded instead of minting a
+  // duplicate profile over it.
+  #legacyConnectionProfile() {
+    const files = []
+    const legacyDir = legacyConfigDir()
+    if (legacyDir) files.push(join(legacyDir, "connections.json"))
+    const previousDir = previousConfigDir()
+    if (previousDir) files.push(join(previousDir, "connections.json"))
+    files.push(join(configDir(), "connections.json"))
+    let profile = null
+    for (const file of files) {
+      const text = readBoundedLocalText(file, 32_768,
+        { unreadable: "BROWSER_CONNECTIONS_UNREADABLE",
+          tooLarge: "BROWSER_CONNECTIONS_INVALID",
+          untrusted: "BROWSER_CONNECTIONS_UNTRUSTED" })
+      if (text === null) continue
+      let data
+      try { data = JSON.parse(text) } catch {
+        throw new Error("BROWSER_CONNECTIONS_INVALID") }
+      if (!data || typeof data !== "object" || Array.isArray(data)
+        || Object.keys(data).length !== 1
+        || !Object.hasOwn(data, "connections")
+        || !data.connections || typeof data.connections !== "object"
+        || Array.isArray(data.connections))
+        throw new Error("BROWSER_CONNECTIONS_INVALID")
+      const named = data.connections[this.site.id]
+      if (named !== undefined) {
+        if (!validProfileId(named))
+          throw new Error("BROWSER_CONNECTIONS_INVALID")
+        profile = named
+      }
+    }
+    return profile
   }
   // Human-in-loop clearance resume for a recorded 403: if the owner
   // cleared the site's check in the visible isolated window and the
@@ -2954,6 +4102,7 @@ export class BrowserRuntime {
     }
     helper = await confirmationPage({
       label: this.site.label, mappingRequired, pasteCookies: true, cookieFirst: mappingRequired, candidateNotice: this.arenaCandidate,
+      mappingDetail: this.mappingDetail("connect"),
       importCookies: async (text, signal) => {
         signal?.throwIfAborted()
         if (attempted) throw new Error("COOKIE_IMPORT_RESTART_REQUIRED")
@@ -3134,7 +4283,7 @@ export class BrowserRuntime {
     return {
       url: helper.url, method: "auto",
       instructions: mappingRequired
-        ? "Cookie entry is step 1 for this site: paste your own selected-site cookie into the empty local field (name=value, or the JSON export), never into host credentials or chat. No website browser or Google is opened by selecting this method. Only a valid own-site paste starts the isolated browser on the authenticated site so the map can be observed. Confirming reports what the live page shows; it does not connect chat. Chat stays unavailable until a reviewed map exists. This method never clicks Google or falls back to browser login."
+        ? "Cookie entry is step 1 for this site: paste your own selected-site cookie into the empty local field (name=value, or the JSON export), never into host credentials or chat. No website browser or Google is opened by selecting this method. Only a valid own-site paste starts the isolated browser on the authenticated site so the map can be observed. Confirming reports what the live page shows; it does not connect chat. Chat stays unavailable until a reviewed map exists. This method never clicks Google or falls back to browser login." + (this.mappingDetail("connect") ? ` ${this.mappingDetail("connect").message} Inner stage: ${this.mappingDetail("connect").innerStage}.` : "")
         : "Paste your own selected-site cookie into the empty local field (name=value, or the JSON export), never into host credentials or chat. No website browser or Google is opened by selecting this method. Only a valid own-site paste starts the isolated browser; cookies are applied before visiting the fixed website. This method never clicks Google or falls back to browser login. Confirm only after usable chat/models are visible." + (this.arenaCandidate ? " Candidate driver: connection confirms only when every locator validates uniquely on the current signed-in page; ambiguity, drift, Terms or challenge fail closed with zero dispatch. liveChatVerified is false and live plugin proof is pending owner sign-in; no model is claimed before that validation." : ""),
       callback: () => completed
     }
@@ -3190,6 +4339,20 @@ export class BrowserRuntime {
         if (String(error?.message || "").startsWith("ONE_BROWSER_")) throw error
         if (error?.message === "COOKIE_IMPORT_RESTART_REQUIRED") {
           const access = navigationFailureMessage(error.browserAccessCode)
+          // A missing chat map is known before entry and cookie
+          // entry cannot repair it: a landing that cannot be
+          // observed on the site (off-site redirect / no usable
+          // document, BROWSER_NAVIGATION_FAILED) must not mask that
+          // predetermined verdict as a generic navigation failure
+          // inviting a fresh-profile re-paste. The navigation code
+          // rides in the suffix; a proven access stop (403/429)
+          // keeps its precise headline below.
+          if (mappingRequired
+            && error.browserAccessCode === "BROWSER_NAVIGATION_FAILED")
+            return { type: "failed", error: this.mappingError("connect", {
+              messageSuffix: "Cookie entry cannot repair the missing chat map. The page could not be observed on the site (it may have redirected to a login page; BROWSER_NAVIGATION_FAILED), so no controls are reported. No chat was sent. The isolated profile is preserved and reused by the next Connect.",
+              observedGateCode: "BROWSER_NAVIGATION_FAILED"
+            }).message }
           if (error.browserAccessCode === "BROWSER_RATE_LIMITED")
             throw new Error(`${access} Cookie import stopped at the rate limit. Wait until normal access is restored, then explicitly reconnect; do not rotate session, profile or account, do not re-paste cookies, and do not resend to evade the limit.`)
           throw new Error(`${access ? `${access} ` : ""}Cookie import could not finish safely. Cancel and start a new connection with a fresh profile; no second import can be applied to this profile.`)
@@ -3216,7 +4379,9 @@ export class BrowserRuntime {
             // still requires a reviewed map. Report directly, never
             // finish as a connection; profile preserved for reuse.
             await cleanup()
-            return { type: "failed", error: `BROWSER_MAPPING_REQUIRED: Cookie paste applied (sign-in state not proven), but chat is unavailable until a reviewed chat map is configured. ${describeSessionObservation(observed)} No chat was sent. The isolated profile is preserved and reused by the next Connect.` }
+            return { type: "failed", error: this.mappingError("connect", {
+              messageSuffix: `Cookie paste applied (sign-in state not proven). ${describeSessionObservation(observed)} No chat was sent. The isolated profile is preserved and reused by the next Connect.`
+            }).message }
           } catch {}
           continue
         }
@@ -3242,7 +4407,9 @@ export class BrowserRuntime {
       // As in the helper path: an unobservable landing (off-site
       // redirect) must not mask the known missing map.
       if (mappingRequired)
-        return { type: "failed", error: "BROWSER_MAPPING_REQUIRED: Cookie paste applied (sign-in state not proven), but chat is unavailable until a reviewed chat map is configured. The page could not be observed on the site (it may have redirected to a login page), so no controls are reported. No chat was sent. The isolated profile is preserved and reused by the next Connect." }
+        return { type: "failed", error: this.mappingError("connect", {
+          messageSuffix: "Cookie paste applied (sign-in state not proven). The page could not be observed on the site (it may have redirected to a login page), so no controls are reported. No chat was sent. The isolated profile is preserved and reused by the next Connect."
+        }).message }
       if (!confirmFailureRecorded)
         await this.recordConfirmFailure("cookie-paste", "cookie-paste",
           new Error("BROWSER_NOT_READY"), validateStarted)
@@ -3256,7 +4423,7 @@ export class BrowserRuntime {
       // Finish call invokes this callback and completes the sign-in.
       url: "", method: "auto",
       instructions: mappingRequired
-        ? "Cookie entry is step 1 for this site: applying your pasted cookies in the plugin's isolated browser so the page can be observed (sign-in state not proven). The chat map is still missing, so this reports what the live page shows and does not connect chat; no chat is sent. No helper page was opened and no browser link is needed."
+        ? "Cookie entry is step 1 for this site: applying your pasted cookies in the plugin's isolated browser so the page can be observed (sign-in state not proven). The chat map is still missing, so this reports what the live page shows and does not connect chat; no chat is sent. No helper page was opened and no browser link is needed." + (this.mappingDetail("connect") ? ` ${this.mappingDetail("connect").message} Inner stage: ${this.mappingDetail("connect").innerStage}.` : "")
         : "Applying your pasted cookies in the plugin's isolated browser and discovering models. No helper page was opened and no browser link is needed; this sign-in finishes on its own." + (this.arenaCandidate ? " Candidate driver: connection confirms only when every locator validates uniquely on the current signed-in page; ambiguity, drift, Terms or challenge fail closed with zero dispatch. liveChatVerified is false and live plugin proof is pending owner sign-in; no model is claimed before that validation." : ""),
       callback: () => completed
     }
@@ -3283,6 +4450,15 @@ export class BrowserRuntime {
     }
     const connectStarted = Date.now()
     let context
+    // C1: authorize must never navigate/close a window holding
+    // live work for this profile.
+    const preExistingContext = this.contexts.has(profile)
+    if (preExistingContext) {
+      const blockers = liveBlockers(profileActivity(
+        this.site.id, this.shared, profile, profile))
+      if (blockers.length)
+        throw new Error(`BROWSER_SIGN_IN_IN_PROGRESS: ${this.site.label} has live work (${blockers.join(", ")}); the open window was not navigated or closed — finish it, then connect explicitly`)
+    }
     try {
       context = await this.context(profile, { create: true, signIn: true })
     }
@@ -3340,6 +4516,7 @@ export class BrowserRuntime {
         ? createSiteCookieImporter(context, page, this.site) : null
       const helper = await confirmationPage({
         label: this.site.label, mappingRequired, candidateNotice: this.arenaCandidate, guestOnly: this.site.id === "duckai", manualGoogle: mode === "google",
+        mappingDetail: this.mappingDetail("connect"),
         // Browser setup observation: while the map is missing the
         // owner may sign in manually (Continue with Google if offered)
         // and Observe reports generic controls + the access stop,
@@ -3507,7 +4684,9 @@ export class BrowserRuntime {
         // Record which path actually confirmed (Gap G9).
         return this.#credential(profile, mode, bound)
       }).catch(async (error) => {
-        await context.close().catch(() => {})
+        // C1: only close a context this flow opened; a reused
+        // live context stays for its work.
+        if (!preExistingContext) await context.close().catch(() => {})
         this.cataloguePages.delete(profile)
         this.invalidateCatalogues(profile)
         // A mapping-required or preserved setup sign-in is kept
@@ -3536,7 +4715,7 @@ export class BrowserRuntime {
         // site + confirmation tabs are already in one window.
         url: "", method: "auto",
         instructions: `ONE MaxRouter window with TWO tabs is open. Tab 1 is ${this.site.label}: do any security verification and sign-in ONLY there. Tab 2 is titled "MaxRouter Confirm — ${this.site.label}": switch to it only to Confirm or Cancel. Your personal Chrome is not used and no second Chrome window is needed. ` + navigationNote + (mode === "google" ? "Manual Google sign-in: open the website's Google option yourself, only if offered, and complete sign-in manually in the isolated website browser. The plugin never clicks Google, handles Google tokens or imports cookies for this method. If the website does not offer Google, cancel rather than using a different method silently. Confirmation checks usable chat/models, not Google identity. " : "") + (mappingRequired
-          ? "Chat integration is not configured for this site. This is setup/inspection only, not a Google sign-in error. Sign in manually in the isolated browser if you choose, including Continue with Google only if the website offers it; the plugin never clicks Google. Then switch to the MaxRouter Confirm tab in the same window and choose Observe page: it reports generic visible controls and returns BROWSER_MAPPING_REQUIRED without connecting chat or sending anything. Cookie-file import is unavailable until a reviewed chat map is implemented; do not extract cookies or repeat sign-in to repair this missing map. Choosing Observe or cancelling finishes this attempt promptly and keeps this isolated profile on your computer; the next Connect for this site reuses it for later mapping. Delete it only explicitly with: maxrouter forget <site> --mapping-profile --confirm. " + (this.site.id === "arena" ? "See docs/ARENA-RUNBOOK.md." : "See docs/BROWSER-MAPPING.md.")
+          ? "Chat integration is not configured for this site. This is setup/inspection only, not a Google sign-in error. Sign in manually in the isolated browser if you choose, including Continue with Google only if the website offers it; the plugin never clicks Google. Then switch to the MaxRouter Confirm tab in the same window and choose Observe page: it reports generic visible controls and returns BROWSER_MAPPING_REQUIRED without connecting chat or sending anything. Cookie-file import is unavailable until a reviewed chat map is implemented; do not extract cookies or repeat sign-in to repair this missing map. Choosing Observe or cancelling finishes this attempt promptly and keeps this isolated profile on your computer; the next Connect for this site reuses it for later mapping. Delete it only explicitly with: maxrouter forget <site> --mapping-profile --confirm. " + (this.site.id === "arena" ? "See docs/ARENA-RUNBOOK.md." : "See docs/BROWSER-MAPPING.md.") + (this.mappingDetail("connect") ? ` ${this.mappingDetail("connect").message} Inner stage: ${this.mappingDetail("connect").innerStage}.` : "")
           : mode === "cookies"
             ? "Select your own site's JSON cookie file on the MaxRouter Confirm tab in the same window. The website tab may stay blank until import. It is imported only into that separate browser, never into host credentials or an API client. Check the website, then confirm to discover models. Never provide Google cookies or share this file in chat."
             : mode === "google"
@@ -3579,61 +4758,88 @@ export class BrowserRuntime {
     }
     touchWindow(this.site.id, profile)
     const depth = this.queueDepths.get(profile) || 0
-    if (depth >= MAX_PROFILE_QUEUE || this.pendingOperations >= MAX_RUNTIME_QUEUE) throw new Error("BROWSER_SESSION_CAPACITY")
+    if (depth >= MAX_PROFILE_QUEUE
+      || this.pendingOperations >= MAX_RUNTIME_QUEUE) {
+      // Exact capacity diagnosis: which bound, the live counts, and
+      // the next step. innerStage queue-capacity is the existing
+      // allowlisted stamp the bug monitor maps to
+      // conversation-busy / wait-for-current-operation; nothing was
+      // dispatched, so a later retry is safe.
+      const bound = depth >= MAX_PROFILE_QUEUE
+        ? "profile queue" : "runtime queue"
+      const error = new Error(
+        `BROWSER_SESSION_CAPACITY: serial ${bound} is full `
+        + `(profile depth ${depth}/${MAX_PROFILE_QUEUE}, `
+        + `runtime pending ${this.pendingOperations}/${MAX_RUNTIME_QUEUE}); `
+        + "nothing was dispatched; wait for queued work to finish "
+        + "or cancel it, then retry")
+      Object.defineProperties(error, {
+        innerStage: { value: "queue-capacity", configurable: true },
+        browserStage: { value: "queued", configurable: true },
+        notDispatched: { value: true, configurable: true },
+        dispatchAttempted: { value: false, configurable: true },
+        nextStep: { value: "wait for queued work to finish or cancel it, then retry", configurable: true }
+      })
+      throw error
+    }
     this.queueDepths.set(profile, depth + 1)
     this.pendingOperations++
-    const previous = this.queues.get(profile) || Promise.resolve()
     // Queue time cap (lane D): work that waits past its cap (or the
-    // host-turn deadline) never starts later.
+    // host-turn deadline) never starts later. Expiry/abort while
+    // queued removes the waiter and frees its slot at once
+    // (H40-1); abort after start only stops the caller waiting,
+    // the operation continues and frees its slot on completion.
     const capMs = resolveQueueWaitMs({ queueTimeoutMs, deadline })
-    let started = false, queueExpired = false
-    const current = previous.catch(() => {}).then(() => {
-      if (queueExpired) throw queueTimeoutError("queued", capMs)
-      if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
-      signal?.throwIfAborted()
-      deadline?.assert("queued", { dispatched: false })
-      started = true
-      return operation()
-    })
-    this.queues.set(profile, current)
+    const waiter = {
+      started: false,
+      execute: () => {
+        if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
+        signal?.throwIfAborted()
+        deadline?.assert("queued", { dispatched: false })
+        return operation()
+      },
+      finish: () => {
+        // Completion is window use: a long turn must not look idle
+        // from its start instant and be closed immediately after.
+        // A dead queued waiter never used the window.
+        if (waiter.started) touchWindow(this.site.id, profile)
+        this.pendingOperations--
+        const remaining = (this.queueDepths.get(profile) || 1) - 1
+        if (remaining > 0) this.queueDepths.set(profile, remaining)
+        else this.queueDepths.delete(profile)
+      }
+    }
+    enqueueSerialWaiter(this.shared, profile, waiter)
+    const current = waiter.promise
     this.inflight.add(current)
-    current.then(() => this.inflight.delete(current), () => this.inflight.delete(current))
-    const clear = () => {
-      // Completion is window use: a long turn must not look idle
-      // from its start instant and be closed immediately after.
-      touchWindow(this.site.id, profile)
-      this.pendingOperations--
-      const remaining = this.queueDepths.get(profile) - 1
-      if (remaining) this.queueDepths.set(profile, remaining)
-      else this.queueDepths.delete(profile)
-      if (this.queues.get(profile) === current) this.queues.delete(profile)
+    current.then(() => this.inflight.delete(current),
+      () => this.inflight.delete(current))
+    const queueTimer = setTimeout(() => {
+      // Awaited bound: keep the timer ref'd. An unref'd bound lets
+      // the event loop drain while this promise is still unsettled.
+      if (!waiter.started)
+        removeSerialWaiter(waiter, queueTimeoutError("queued", capMs))
+    }, capMs)
+    const onAbortRemove = () => {
+      if (!waiter.started)
+        removeSerialWaiter(waiter,
+          signal.reason ?? new DOMException("Aborted", "AbortError"))
     }
-    current.then(clear, clear)
-    let queueTimer = null
-    const queueCap = new Promise((_, reject) => {
-      queueTimer = setTimeout(() => {
-        if (!started) {
-          queueExpired = true
-          reject(queueTimeoutError("queued", capMs))
-        }
-      }, capMs)
-      // Awaited bound: keep the timer ref'd. An unref'd bound lets the
-      // event loop drain while this promise is still unsettled.
-    })
-    if (!signal) {
-      try { return await Promise.race([current, queueCap]) }
-      finally { clearTimeout(queueTimer) }
-    }
+    signal?.addEventListener("abort", onAbortRemove, { once: true })
     let onAbort
-    const cancelled = new Promise((_, reject) => {
-      onAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
-      signal.addEventListener("abort", onAbort, { once: true })
-      if (signal.aborted) onAbort()
-    })
-    try { return await Promise.race([current, cancelled, queueCap]) }
-    finally {
+    try {
+      if (!signal) return await current
+      const cancelled = new Promise((_, reject) => {
+        onAbort = () => reject(
+          signal.reason ?? new DOMException("Aborted", "AbortError"))
+        signal.addEventListener("abort", onAbort, { once: true })
+        if (signal.aborted) onAbort()
+      })
+      return await Promise.race([current, cancelled])
+    } finally {
       clearTimeout(queueTimer)
-      signal.removeEventListener("abort", onAbort)
+      signal?.removeEventListener("abort", onAbortRemove)
+      if (onAbort) signal?.removeEventListener("abort", onAbort)
     }
   }
   // Caller-visible cancellation race shared by both lanes: the host
@@ -3665,7 +4871,23 @@ export class BrowserRuntime {
     touchWindow(this.site.id, profile)
     let lane = this.probeLanes.get(profile)
     if (!lane) { lane = { active: 0, waiters: [] }; this.probeLanes.set(profile, lane) }
-    if (lane.active + lane.waiters.length >= MAX_PROFILE_QUEUE) throw new Error("BROWSER_SESSION_CAPACITY")
+    if (lane.active + lane.waiters.length >= MAX_PROFILE_QUEUE
+      || this.pendingOperations >= MAX_RUNTIME_QUEUE) {
+      const error = new Error(
+        `BROWSER_SESSION_CAPACITY: probe lane is full `
+        + `(lane ${lane.active + lane.waiters.length}/${MAX_PROFILE_QUEUE}, `
+        + `runtime pending ${this.pendingOperations}/${MAX_RUNTIME_QUEUE}); `
+        + "nothing was dispatched; wait for queued probes to finish, then retry")
+      Object.defineProperties(error, {
+        innerStage: { value: "queue-capacity", configurable: true },
+        browserStage: { value: "probe-lane-wait", configurable: true },
+        notDispatched: { value: true, configurable: true },
+        dispatchAttempted: { value: false, configurable: true },
+        nextStep: { value: "wait for queued probes to finish, then retry", configurable: true }
+      })
+      throw error
+    }
+    this.pendingOperations++
     if (lane.active >= MAX_PARALLEL_PROBES) {
       const capMs = resolveQueueWaitMs({ queueTimeoutMs, deadline })
       const endLanePacing = deadline?.beginPacing?.()
@@ -3684,9 +4906,13 @@ export class BrowserRuntime {
         // Awaited bound: keep the timer ref'd. An unref'd bound lets the
         // event loop drain while this promise is still unsettled.
         const settleResolve = waiter.resolve
-        waiter.resolve = () => { clearTimeout(waiter.timer); settleResolve() }
+        waiter.resolve = () => {
+          clearTimeout(waiter.timer)
+          if (waiter.onAbort) signal?.removeEventListener("abort", waiter.onAbort)
+          settleResolve()
+        }
         lane.waiters.push(waiter)
-        signal?.addEventListener("abort", () => {
+        waiter.onAbort = () => {
           // Host per-probe timeout must not drop a queued probe: it
           // stays queued, dispatches once when a slot frees, and its
           // completion is recorded (same rule as a filled probe).
@@ -3700,13 +4926,14 @@ export class BrowserRuntime {
             if (error instanceof Error && Object.isExtensible(error))
               Object.defineProperties(error, {
                 browserStage: { value: "probe-lane-wait", configurable: true },
-                ...(this.challengeGates.get(profile)?.pages.size
+                ...(challengeGateLive(this.challengeGates.get(profile))
                   ? { challengeWaiting: { value: true, configurable: true } } : {})
               })
             reject(error)
           }
-        }, { once: true })
-      }) } finally { endLanePacing?.() }
+        }
+        signal?.addEventListener("abort", waiter.onAbort, { once: true })
+      }) } catch (error) { this.pendingOperations--; throw error } finally { endLanePacing?.() }
       // Slot was handed off by the releaser; active already counts us.
     } else lane.active++
     const current = (async () => {
@@ -3716,6 +4943,7 @@ export class BrowserRuntime {
       return operation()
     })()
     const release = () => {
+      this.pendingOperations--
       touchWindow(this.site.id, profile)
       const waiter = lane.waiters.shift()
       if (waiter) waiter.resolve()
@@ -3803,8 +5031,22 @@ export class BrowserRuntime {
         if (gate.pages.size && Date.now() - lastRecheck >= 500) {
           lastRecheck = Date.now()
           confirmedActive = false
-          for (const challenged of [...gate.pages]) {
-            if (await hasVisibleChallenge(challenged).catch(() => true)) {
+          // G4/Z12: rechecks run in parallel, each bounded; one
+          // hung page read must not poison the gate chain forever
+          // (a timed-out read counts as still-challenged).
+          const reads = await Promise.all([...gate.pages].map(
+            async (challenged) => {
+              let timer
+              const active = await Promise.race([
+                hasVisibleChallenge(challenged).catch(() => true),
+                new Promise((resolve) => {
+                  timer = setTimeout(() => resolve(true), 2_000)
+                })
+              ]).finally(() => clearTimeout(timer))
+              return [challenged, active]
+            }))
+          for (const [challenged, active] of reads) {
+            if (active) {
               confirmedActive = true
               clearReads.delete(challenged)
             } else if ((clearReads.get(challenged) || 0) + 1 >= 2) { gate.pages.delete(challenged); clearReads.delete(challenged) }
@@ -3826,7 +5068,8 @@ export class BrowserRuntime {
         // confirmed present on the latest recheck. A stale note whose
         // challenge already cleared must prune and release, not throw
         // on the first waiter that arrives after the old deadline.
-        if (gate.pages.size && confirmedActive && Date.now() >= gateDeadline()) throw captchaError()
+        if (gate.pages.size && confirmedActive && Date.now() >= gateDeadline()) throw captchaError("dispatch-gate", "visible-interactive",
+          { dispatched: false })
         if (Date.now() - gateStartedAt >= capMs)
           throw queueTimeoutError("dispatch-gate", capMs)
         deadline?.assert("dispatch-gate", { dispatched: false })
@@ -3837,6 +5080,7 @@ export class BrowserRuntime {
       // waiters re-read it every poll, so submit instants (not
       // gate releases) end up at least PROBE_STAGGER_MS apart
       // even when post-gate checks delay the first click.
+      if (gateExpired) throw queueTimeoutError("dispatch-gate", capMs)
       gate.lastDispatchAt = Date.now()
       } finally { endChallenge?.(); endStaggerPacing?.() }
     })
@@ -3851,8 +5095,31 @@ export class BrowserRuntime {
       // Awaited bound: keep the timer ref'd. An unref'd bound lets the
       // event loop drain while this promise is still unsettled.
     })
-    return Promise.race([turn, gateCap])
-      .finally(() => { clearTimeout(gateTimer); endQueuePacing?.() })
+    // H71-7: a user cancel while QUEUED in the gate chain rejects
+    // the caller (and frees its probe-lane slot) at once instead
+    // of holding it until every predecessor's challenge/stagger
+    // wait ends. The chain node itself stays linked for FIFO
+    // order and, marked expired, never dispatches or stamps a
+    // dispatch instant when its turn comes. A host TimeoutError
+    // keeps the dispatch-after-timeout rule and does not cancel.
+    let onGateAbort = null
+    const gateAbort = new Promise((_, reject) => {
+      if (!signal) return
+      onGateAbort = () => {
+        if (signal.reason?.name === "TimeoutError") return
+        gateExpired = true
+        reject(signal.reason
+          ?? new DOMException("Aborted", "AbortError"))
+      }
+      signal.addEventListener("abort", onGateAbort, { once: true })
+      if (signal.aborted) onGateAbort()
+    })
+    return Promise.race([turn, gateCap, gateAbort])
+      .finally(() => {
+        clearTimeout(gateTimer)
+        if (onGateAbort) signal?.removeEventListener("abort", onGateAbort)
+        endQueuePacing?.()
+      })
   }
   noteProbeDispatch(profile) {
     this.challengeGate(profile).lastDispatchAt = Date.now()
@@ -3871,13 +5138,29 @@ export class BrowserRuntime {
   // answer serves this probe, null when the caller should proceed
   // with a fresh dispatch, and throws BROWSER_TURN_UNCERTAIN when the
   // refusal stands. Keyed/continuation semantics never reach here.
-  async reconcileUncertain(profile, identity, prompt, signal, deadline = null) {
+  async reconcileUncertain(profile, identity, prompt, signal, deadline = null,
+    toolPolicy = null) {
     // Serialize reconciliation per profile: identical probes share one
     // uncertain fingerprint, and concurrent reconcilers raced — the
     // winner recorded the landed answer while losers saw the entry
     // already completed, matched neither evidence branch, and died
     // TURN_UNCERTAIN at the bound (round-2 partial failure). Queued
     // reconcilers re-read the record after the winner clears it.
+    // H40-7: bound queued reconcilers per profile; each queued
+    // entry retains identity/prompt closures behind a hung head.
+    this.shared.reconcileChainDepths ??= new Map()
+    const chainDepth = this.shared.reconcileChainDepths.get(profile) || 0
+    if (chainDepth >= 32) {
+      const error = new Error("BROWSER_SESSION_CAPACITY: too many uncertain-turn reconciliations are already queued for this account; nothing was dispatched; reconcile the queued turn from tab evidence first, then retry")
+      Object.defineProperties(error, {
+        innerStage: { value: "reconcile-uncertain", configurable: true },
+        dispatchState: { value: "uncertain", configurable: true },
+        automaticRetry: { value: false, configurable: true },
+        nextStep: { value: "do-not-resend: reconcile the queued uncertain turn from tab evidence before any new dispatch", configurable: true }
+      })
+      throw error
+    }
+    this.shared.reconcileChainDepths.set(profile, chainDepth + 1)
     const previous = this.reconcileChains.get(profile) || Promise.resolve()
     // Reconcile-chain queue cap: a queued reconciler past its cap
     // never runs later (and never dispatches anything either way).
@@ -3886,7 +5169,8 @@ export class BrowserRuntime {
     const current = previous.catch(() => {}).then(() => {
       if (queueExpired) throw queueTimeoutError("reconcile-uncertain", capMs)
       started = true
-      return this.reconcileUncertainOnce(profile, identity, prompt, signal, deadline)
+      return this.reconcileUncertainOnce(profile, identity, prompt, signal, deadline,
+        toolPolicy)
     })
     this.reconcileChains.set(profile, current.catch(() => {}))
     let timer = null
@@ -3901,9 +5185,15 @@ export class BrowserRuntime {
       // event loop drain while this promise is still unsettled.
     })
     return Promise.race([current, queueCap])
-      .finally(() => clearTimeout(timer))
+      .finally(() => {
+        clearTimeout(timer)
+        const depth = (this.shared.reconcileChainDepths?.get(profile) || 1) - 1
+        if (depth > 0) this.shared.reconcileChainDepths.set(profile, depth)
+        else this.shared.reconcileChainDepths?.delete(profile)
+      })
   }
-  async reconcileUncertainOnce(profile, identity, prompt, signal, hostDeadline = null) {
+  async reconcileUncertainOnce(profile, identity, prompt, signal, hostDeadline = null,
+    toolPolicy = null) {
     const pool = this.pool(profile)
     // Bounded by the host-turn deadline when present; otherwise a
     // finite reconcile bound long enough for the busy-stuck silence
@@ -3937,7 +5227,21 @@ export class BrowserRuntime {
         if (inFlight.answers > 0 && inFlight.answer
           && inFlight.request.length === identity.keys.length
           && inFlight.request.every((key, index) => key === identity.keys[index])) {
-          return { text: inFlight.answer, conversationId: inFlight.id, cached: true }
+          // Replayed completion re-checks the current tool policy
+          // before serving, exactly like the cached claim (H59-4).
+          this.assertCachedToolPolicy(inFlight, toolPolicy,
+            "reconcile-cached")
+          const cachedToolCall = inFlight.assistantMessage
+            ?.tool_calls?.[0] ?? null
+          if (cachedToolCall && inFlight.guardDecision
+            && (["stop", "repair"].includes(inFlight.guardDecision.action)
+              || (Array.isArray(inFlight.guardDecision.escalations)
+                && inFlight.guardDecision.escalations.length)))
+            throw this.guardRefusalError(inFlight.guardDecision)
+          return { text: inFlight.answer, toolCall: cachedToolCall,
+            assistantMessage: inFlight.assistantMessage ?? null,
+            guardDecision: codedGuardDecision(inFlight.guardDecision),
+            conversationId: inFlight.id, cached: true }
         }
         if (!pool.uncertainRecord(identity.keys, identity.agent, identity.model)) return null
       } else return null
@@ -3949,11 +5253,45 @@ export class BrowserRuntime {
     // tab: an uncertain probe that silently never dispatches again
     // (owner Luna zero-dispatch, rounds 5-6 zero) must name its
     // ans/busy/err counts in the banner and diagnostics log.
-    const uncertainError = async () => {
+    const uncertainError = async (evidenceKind = null) => {
       // A proven precise refusal (Duck 418 / quota) for this exact
       // probe is never masked as generic uncertainty on retry.
       const error = stashedPreciseRefusal(entry, identity.keys)
-        ?? new Error("BROWSER_TURN_UNCERTAIN")
+        ?? new Error(evidenceKind === "unbound"
+          ? "BROWSER_TURN_UNCERTAIN: a stable new answer is visible but it is not bound to the dispatched probe prompt (no prompt-echo or user-turn proof), so it may belong to a foreign thread and is not served; the dispatched probe will not be replayed"
+          : evidenceKind === "surplus"
+            ? "BROWSER_TURN_UNCERTAIN: the tab shows more answers than the one dispatched probe can explain, so the visible answer may belong to a foreign thread and is not served; the dispatched probe will not be replayed"
+            : evidenceKind === "unbound-refused"
+              ? "BROWSER_TURN_UNCERTAIN: an error banner is visible but it is not bound to the dispatched probe prompt, so it may belong to a foreign thread and does not clear the uncertain guard; the dispatched probe will not be replayed"
+              : evidenceKind === "conflict-draft"
+                ? "BROWSER_TURN_UNCERTAIN: the exact draft is visible in the composer but the tab binding conflicts with the dispatched probe thread, so the draft may belong to a foreign thread and does not clear the uncertain guard; the dispatched probe will not be replayed"
+                : evidenceKind === "unbound-draft"
+                  ? "BROWSER_TURN_UNCERTAIN: the exact draft is visible in the composer but it is not bound to the dispatched probe thread (no thread-history, prompt-echo or user-turn proof), so it may belong to a foreign thread and does not clear the uncertain guard; the dispatched probe will not be replayed"
+                  : "BROWSER_TURN_UNCERTAIN")
+      // Exact why/where/next step, dispatch truth honest: unknown
+      // is "uncertain", never a notDispatched/dispatchAttempted
+      // boolean this evidence cannot prove.
+      if (error instanceof Error && Object.isExtensible(error)) {
+        const stamps = {
+          dispatchState: "uncertain", automaticRetry: false,
+          resumable: true,
+          innerStage: evidenceKind === "unbound"
+            ? "reconcile-unbound-answer"
+            : evidenceKind === "surplus"
+              ? "reconcile-surplus-answer"
+              : evidenceKind === "unbound-refused"
+                ? "reconcile-unbound-refusal"
+                : evidenceKind === "conflict-draft"
+                  ? "reconcile-conflict-draft"
+                  : evidenceKind === "unbound-draft"
+                    ? "reconcile-unbound-draft" : "reconcile-uncertain",
+          nextStep: "do-not-resend: return the tab to the dispatched thread, then reconcile this probe from tab evidence before any new dispatch"
+        }
+        for (const [name, value] of Object.entries(stamps))
+          if (error[name] === undefined)
+            Object.defineProperty(error, name,
+              { value, configurable: true })
+      }
       if (entry && !entry.page.isClosed())
         await attachSnifferDiagnostics(error, entry.page, this.selectors,
           { stage: "reconcile-uncertain" }).catch(() => {})
@@ -3988,36 +5326,112 @@ export class BrowserRuntime {
         && Date.now() - evidenceCandidate.since
           >= reconcileStableMs({ explicitDone: state.done === true })
     }
+    // H62-2 binding proof, mirroring the durable stall reconcile
+    // (H56-4): the dispatched prompt's user bubble still visible
+    // (prompt-echo counts), the penultimate user turn hashing to
+    // the dispatched prompt (user-turn), or an explicit bound
+    // binding from the inspector. A conflict is positive foreign
+    // evidence and is never outvoted. The prompt must reach the
+    // inspector or no echo evidence exists at all.
+    const normalizePrompt = (text) => String(text ?? "")
+      .replace(/\r\n?/g, "\n").replace(/\s+$/, "")
+    const promptHash = typeof prompt === "string" && prompt
+      ? digest(normalizePrompt(prompt)) : null
+    const bindingOf = (state) => {
+      if (state?.binding?.kind === "conflict") return "conflict"
+      if (state?.binding?.bound === true
+        && ["thread-history", "prompt-echo", "user-turn"]
+          .includes(state.binding.kind)) return state.binding.kind
+      const echo = state?.promptEcho
+      if (Number.isInteger(echo?.exact) && Number.isInteger(echo?.body)
+        && (echo.exact >= 1 || echo.body >= 1)) return "prompt-echo"
+      if (promptHash && typeof state?.lastUserHash === "string"
+        && state.lastUserHash === promptHash) return "user-turn"
+      if (typeof state?.composerValue === "string" && prompt
+        && normalizePrompt(state.composerValue) === normalizePrompt(prompt))
+        return "exact-draft"
+      return null
+    }
     for (;;) {
-      const state = await this.inspectOnPage(entry.page)
+      const state = await this.inspectOnPage(entry.page, prompt)
       if (!state) throw await uncertainError()
       if (state.busy || state.challenge) evidenceCandidate = null
-      const landed = state.answers >= entry.answers + 1 && state.lastAnswer && !state.challenge
+      let binding = bindingOf(state)
+      // H78-1: an exact draft (or an error banner) binds the
+      // composer/banner text only; a foreign thread can hold an
+      // identical draft, so clearing the uncertain guard on it
+      // alone enabled a duplicate dispatch of a turn that may
+      // already have landed in the real thread — even under an
+      // explicit binding conflict, which the draft branch used to
+      // ignore entirely. Mirror the durable stall reconcile
+      // (H75-1/H62-3): draft/refused evidence clears only with a
+      // positive binding (thread-history, prompt-echo or
+      // user-turn). Prior answer hashes verify the thread exactly
+      // like reconcileCheckpoint; drift is conflict, never
+      // outvoted by the draft. Arena candidate history is asserted
+      // through its driver on the landed shape only, so it is not
+      // guessed here.
+      const exactDraft = state.answers === entry.answers
+        && typeof state.composerValue === "string" && prompt
+        && normalizePrompt(state.composerValue) === normalizePrompt(prompt)
+      if (state.answers === entry.answers && !state.busy
+        && !state.challenge && (exactDraft || state.errors > 0)
+        && binding !== "conflict"
+        && !["thread-history", "prompt-echo", "user-turn"].includes(binding)
+        && entry.answerHashes?.length && !this.arenaCandidate) {
+        try {
+          await this.historyOnPage(entry.page, entry.answerHashes,
+            { answerCount: entry.answers, additional: 0 })
+          binding = "thread-history"
+        } catch { binding = "conflict" }
+      }
+      const positiveBinding = ["thread-history", "prompt-echo",
+        "user-turn"].includes(binding)
+      // Unbound/conflicting draft evidence never matures a proof
+      // started under a bound read on another thread shape.
+      if (exactDraft && !positiveBinding) evidenceCandidate = null
+      // H62-2: exactly one new answer, bound to this dispatch. A
+      // surplus count is foreign/ambiguous evidence, never the
+      // landed probe (the old >= served a foreign thread's last
+      // answer and recorded its count over this entry).
+      const landed = state.answers === entry.answers + 1
+        && state.lastAnswer && !state.challenge
+        && binding && binding !== "conflict" && binding !== "exact-draft"
+      const surplus = state.answers > entry.answers + 1
+        && state.lastAnswer && !state.challenge
+      const unboundLanded = state.answers === entry.answers + 1
+        && state.lastAnswer && !state.challenge
+        && (!binding || binding === "conflict" || binding === "exact-draft")
       if (landed && !state.busy && !state.errors && state.done !== false) {
         // Landed proof is strict (lane D): >=3 reads spanning the
-        // reconcile silence window, all agreeing. A partial holding
-        // for 2 reads / 400ms inside a burst pause is never landed.
-        // Count may exceed entry.answers + 1 when a thinking panel
-        // also matches the assistant selector; the last answer is
-        // still the landed turn's text.
-        if (proveEvidence("landed", state)) {
+        // reconcile silence window, all agreeing, binding included
+        // in the evidence key so a binding flip resets the proof.
+        // A partial holding for 2 reads / 400ms inside a burst
+        // pause is never landed.
+        if (proveEvidence(`landed:${binding}`, state)) {
           entry.lastPreciseRefusal = null
-          return this.landedParallel(pool, entry, record, identity, state.lastAnswer, state.answers)
+          return this.landedParallel(pool, entry, record, identity, state.lastAnswer,
+          state.answers, toolPolicy)
         }
-      } else if (state.answers === entry.answers && !state.busy && !state.challenge
+      } else if (exactDraft && !state.busy && !state.challenge
         && !state.errors
-        && state.composerValue !== null
-        && state.composerValue.replace(/\r\n?/g, "\n").replace(/\s+$/, "")
-          === prompt.replace(/\r\n?/g, "\n").replace(/\s+$/, "")
+        // H78-1: positive binding only; exact-draft/conflict/no
+        // binding keeps the guard (see above).
+        && positiveBinding
         // Draft duplicate guard: the exact draft must hold idle
         // across the same silence window; a delayed submit landing
-        // meanwhile resets the proof instead of duplicating.
-        && proveEvidence("draft", state)) {
+        // meanwhile resets the proof instead of duplicating. The
+        // binding rides the evidence key, so a binding flip resets
+        // the proof instead of maturing across threads.
+        && proveEvidence(`draft:${binding}`, state)) {
         // Restored refused draft after a proven 418/quota refusal:
         // never fresh-dispatch it in this retry.
         if (stashedPreciseRefusal(entry, identity.keys))
           throw await uncertainError()
-        pool.clearUncertain(identity.keys, identity.agent, identity.model)
+        // H78-2: clear only this entry's own guard; a scope-only
+        // clear resolved the earliest same-scope guard, which can
+        // belong to another entry whose turn is still unresolved.
+        pool.clearUncertain(identity.keys, identity.agent, identity.model, entry)
         // The entry never became a website conversation; drop it and
         // keep its tab warm for the fresh dispatch. The exact draft
         // is still in that tab's composer: mark the page so the
@@ -4029,7 +5443,15 @@ export class BrowserRuntime {
         return null
       } else if (!state.busy && !state.challenge && state.errors > 0
         && state.answers === entry.answers
-        && proveEvidence("refused", state)) {
+        // H62-3 (parallel side): a foreign error banner must not
+        // clear this probe's uncertain guard and enable a resend.
+        // Only banner evidence positively bound to the dispatched
+        // thread/prompt (H78-1: an exact draft beside the banner
+        // is not binding) or a proven precise refusal for this
+        // exact probe clears it.
+        && (positiveBinding
+          || stashedPreciseRefusal(entry, identity.keys))
+        && proveEvidence(`refused:${positiveBinding ? binding : "precise"}`, state)) {
         // Site refused the submitted turn (rate-limit/error alert, no
         // answer): terminal evidence, not an uncertain success. Clear
         // the mark so an explicit retest can dispatch fresh instead
@@ -4038,13 +5460,24 @@ export class BrowserRuntime {
         // fresh-dispatching the refused probe in this retry.
         if (stashedPreciseRefusal(entry, identity.keys))
           throw await uncertainError()
-        pool.clearUncertain(identity.keys, identity.agent, identity.model)
+        pool.clearUncertain(identity.keys, identity.agent, identity.model, entry)
         pool.entries.delete(entry.id)
         pool.releaseWarm(entry.page)
         return null
       }
-      if (Date.now() >= deadline || signal?.aborted) throw await uncertainError()
-      const key = `${state.answers}|${state.busy}|${state.challenge}|${state.errors}|${state.lastAnswer}|${state.composerValue === null ? "null" : state.composerValue ? "filled" : "empty"}`
+      const evidenceKind = surplus && !state.busy && !state.errors
+        ? "surplus"
+        : unboundLanded && !state.busy && !state.errors ? "unbound"
+        : exactDraft && !state.busy && !state.challenge
+          && !state.errors && !positiveBinding
+          ? (binding === "conflict" ? "conflict-draft" : "unbound-draft")
+          : state.answers === entry.answers && state.errors > 0
+            && !state.busy && !positiveBinding
+            && !stashedPreciseRefusal(entry, identity.keys)
+            ? "unbound-refused" : null
+      if (Date.now() >= deadline || signal?.aborted)
+        throw await uncertainError(evidenceKind)
+      const key = `${state.answers}|${state.busy}|${state.challenge}|${state.errors}|${state.lastAnswer}|${binding}|${state.composerValue === null ? "null" : state.composerValue ? "filled" : "empty"}`
       if (key !== stableKey) { stableKey = key; stableSince = Date.now() }
       // Busy-stuck landed answer: text stable across reads spanning
       // 12 s with the composer cleared is completion evidence even if
@@ -4058,7 +5491,8 @@ export class BrowserRuntime {
         && Date.now() - stableSince >= busyStuckStableMs({ textChanged: true })
         && state.composerValue === "" && state.errors === 0
         && state.done !== false) {
-        return this.landedParallel(pool, entry, record, identity, state.lastAnswer, state.answers)
+        return this.landedParallel(pool, entry, record, identity, state.lastAnswer,
+          state.answers, toolPolicy)
       }
       // Fail fast only when no evidence candidate is maturing: a
       // landed/draft/refused shape inside its silence window must
@@ -4070,7 +5504,7 @@ export class BrowserRuntime {
           || (state.answers === entry.answers && !state.busy))
       if (!maturing && !state.busy && !state.challenge
         && Date.now() - stableSince >= 2000)
-        throw await uncertainError()
+        throw await uncertainError(evidenceKind)
       await new Promise((resolve) => setTimeout(resolve, 250))
     }
   }
@@ -4127,9 +5561,20 @@ export class BrowserRuntime {
       // signing in cannot repair a missing map or scope. Candidate
       // Arena has no selector map to require; its structural
       // validation runs inside discovery and fails closed there.
-      if (this.mappingRequired()) throw new Error("BROWSER_MAPPING_REQUIRED")
+      if (this.mappingRequired()) throw this.mappingError("discovery")
       if (!this.arenaCandidate) requireSiteChatMapping(this.site, this.selectors)
       signal?.throwIfAborted()
+      // Z6: concurrent explicit refreshes coalesce onto the
+      // in-flight refresh instead of queueing serial discoveries
+      // that starve chat; a non-refresh discovery still gets a
+      // fresh owner run after it (below).
+      if (options?.forceRefresh === true) {
+        const inFlightRefresh = this.shared.discoveryInFlight.get(profile)
+        if (inFlightRefresh?.forceRefresh) {
+          discoveryShared = true
+          return await this.raceAbort(inFlightRefresh.promise, signal)
+        }
+      }
       if (options?.forceRefresh !== true) {
         // Enumeration cache: a single fresh scope only (ambiguous
         // Arena Text+Code serves nothing and rediscovers live).
@@ -4229,7 +5674,13 @@ export class BrowserRuntime {
     // failure surfaces here instead of an automatic re-discovery.
     const inFlight = this.shared.discoveryInFlight.get(profile)
     if (inFlight) {
-      await this.raceAbort(inFlight.promise, signal)
+      // Z7: waiting on in-flight discovery is deadline-bound.
+      if (deadline) {
+        const expiry = deadline.expiryPromise("queued", { dispatched: false })
+        try {
+          await Promise.race([this.raceAbort(inFlight.promise, signal), expiry])
+        } finally { expiry.cancel?.() }
+      } else await this.raceAbort(inFlight.promise, signal)
       deadline?.assert("queued", { dispatched: false })
       const waited = this.catalogueContaining(profile, modelId)
       if (waited) return waited
@@ -4245,15 +5696,90 @@ export class BrowserRuntime {
       throw error
     }
   }
-  async connectedPage(profile, signal) {
-    let page = this.connectedPages.get(profile) || this.cataloguePages.get(profile)
+  // Conversation evidence on a tab: visible assistant answers
+  // (Arena: driver snapshot answers). Read-only. K28-5: an
+  // unreadable page fails CLOSED (reads as holding a
+  // conversation): the old fail-open false let picker discovery
+  // run on, navigate, or adopt a live thread whose answer locator
+  // merely errored. Only a proven-empty read returns false; a
+  // closed/absent tab holds nothing readable.
+  async pageHoldsConversation(candidate) {
+    if (!candidate || candidate.isClosed()) return false
+    if (this.arenaCandidate) {
+      const snap = await this.arenaCandidateDriver.snapshot(candidate)
+        .catch(() => null)
+      if (!snap || !Array.isArray(snap.answers)) return true
+      return snap.answers.length > 0
+    }
+    if (!this.selectors.assistant) return false
+    try {
+      return await candidate.locator(this.selectors.assistant)
+        .filter({ visible: true }).count() > 0
+    } catch { return true }
+  }
+  async connectedPage(profile, signal, { evidence = false } = {}) {
+    // Managed tabs only (H44-3): the recorded connected/catalogue
+    // anchor, pool conversation tabs and warm probe tabs are tabs
+    // MaxRouter opened and owns. An unmanaged tab the user opened
+    // or reopened in the same window is never adopted, read as the
+    // anchor/catalogue, or navigated — adopting one let discovery
+    // navigate an open thread view home and destroy it.
+    const recorded = [this.connectedPages.get(profile),
+      this.cataloguePages.get(profile)]
+    // K28-6: a recorded anchor the user navigated off-site is not
+    // returned unchecked as the connected/evidence tab. Prefer an
+    // on-site (or blank launch) recorded tab; an off-site recorded
+    // tab falls through to the reopen scan, which never adopts or
+    // navigates it. Evidence callers additionally require the
+    // recorded on-site tab itself, not busy with another turn:
+    // reading a busy/off-site tab as reconciliation evidence can
+    // serve a foreign answer.
+    const siteOrigin = new URL(this.site.url).origin
+    const anchorUsable = (candidate) => {
+      if (!candidate || candidate.isClosed()) return false
+      if (candidate.url() === "about:blank") return !evidence
+      try { return new URL(candidate.url()).origin === siteOrigin }
+      catch { return false }
+    }
+    let page = recorded.find(anchorUsable)
+      ?? recorded.find((candidate) => candidate && !candidate.isClosed()
+        && !evidence && candidate.url() === "about:blank")
+      ?? (evidence ? null
+        : recorded.find((candidate) => candidate && candidate.isClosed())
+          ?? null)
+    if (evidence) {
+      if (!page) {
+        const error = new Error("BROWSER_TURN_UNCERTAIN: the recorded evidence tab is closed, off-site, or unavailable and the turn will not be resent")
+        Object.defineProperties(error, {
+          innerStage: { value: "reconcile-uncertain", configurable: true },
+          nextStep: { value: "do-not-resend: check the site tab for the landed answer and reconcile from tab evidence before any new dispatch", configurable: true },
+          automaticRetry: { value: false, configurable: true }
+        })
+        throw error
+      }
+      if (this.pool(profile).pageHasBusyEntry(page)) {
+        const error = new Error("BROWSER_CONVERSATION_BUSY: the evidence tab is busy with another turn; it was not read as reconciliation evidence and nothing was dispatched")
+        Object.defineProperties(error, {
+          innerStage: { value: "conversation-busy", configurable: true },
+          notDispatched: { value: true, configurable: true },
+          dispatchAttempted: { value: false, configurable: true },
+          automaticRetry: { value: false, configurable: true },
+          nextStep: { value: "wait for the in-flight turn on that tab to finish, then reconcile the uncertain turn from its evidence; do not resend", configurable: true }
+        })
+        throw error
+      }
+      this.connectedPages.set(profile, page)
+      return page
+    }
     if (page?.isClosed()) {
-      // Prefer a safe same-origin tab the user reopened. Otherwise promote
-      // a completed/provably-undispatched warm probe from this same isolated
-      // profile. A warm page can remain marked busy for the short interval
-      // in which its operation finishes cleanup; wait boundedly for that
-      // state to clear rather than failing a concurrent independent probe.
-      // Busy, uncertain and navigation-failed pages are never promoted.
+      // Promote only a completed/provably-undispatched warm probe
+      // from this same isolated profile (a managed tab). A warm
+      // page can remain marked busy for the short interval in
+      // which its operation finishes cleanup; wait boundedly for
+      // that state to clear rather than failing a concurrent
+      // independent probe. Busy, uncertain and navigation-failed
+      // pages are never promoted, and no unmanaged tab is adopted
+      // in their place.
       const closedPage = page
       const context = this.contexts.get(profile) ?? page.context?.() ?? null
       const pool = this.pool(profile)
@@ -4270,23 +5796,17 @@ export class BrowserRuntime {
         signal?.throwIfAborted()
         // Another request may already have promoted the warm page while we
         // were waiting. Reuse that established anchor, not a second tab.
-        const established = this.connectedPages.get(profile) || this.cataloguePages.get(profile)
-        if (established && established !== closedPage && safeCandidate(established)) {
+        const established = [this.connectedPages.get(profile),
+          this.cataloguePages.get(profile)]
+          .find((candidate) => candidate && candidate !== closedPage
+            && !candidate.isClosed())
+        if (established && safeCandidate(established)) {
           if (!pool.warmPages.has(established) || pool.promoteWarm(established)) {
             page = established
             break
           }
         }
         const pages = context?.pages() || []
-        const managed = new Set([...pool.entries.values()].map((entry) => entry.page))
-        for (const warm of pool.warmPages.keys()) managed.add(warm)
-        const adopted = pages.find((candidate) => !managed.has(candidate) && safeCandidate(candidate))
-        if (adopted) {
-          this.cataloguePages.set(profile, adopted)
-          this.invalidateCatalogues(profile)
-          page = adopted
-          break
-        }
         const warm = pages.find((candidate) => pool.warmPages.has(candidate) && safeCandidate(candidate))
         if (warm && pool.promoteWarm(warm)) {
           page = warm
@@ -4296,21 +5816,70 @@ export class BrowserRuntime {
         const busyWarmExists = pages.some((candidate) => pool.warmPages.has(candidate)
           && sameOrigin(candidate) && !pool.pageHasUncertain(candidate)
           && !recordedNavigationFailure(candidate) && pool.pageHasBusyEntry(candidate))
-        if (!busyWarmExists || Date.now() >= deadline)
-          throw new Error("BROWSER_SESSION_TAB_CLOSED: the connected website tab was closed; no safe existing tab was available; no new tab was opened")
+        if (!busyWarmExists || Date.now() >= deadline) {
+          const error = new Error("BROWSER_SESSION_TAB_CLOSED: the connected website tab was closed and no managed warm/catalogue tab remains; unmanaged tabs in the window are never adopted or navigated, and no new tab was opened. Next step: run Connect again, or refresh models so discovery opens its own managed catalogue tab; your other tabs were left untouched")
+          Object.defineProperties(error, {
+            innerStage: { value: "connected-tab-closed", configurable: true },
+            nextStep: { value: "run Connect again, or refresh models so discovery opens its own managed catalogue tab; unmanaged tabs are never adopted",
+              configurable: true },
+            notDispatched: { value: true, configurable: true },
+            dispatchAttempted: { value: false, configurable: true },
+            automaticRetry: { value: false, configurable: true }
+          })
+          throw error
+        }
         await delay(CONNECTED_PAGE_RECOVERY_POLL_MS, undefined, { signal })
       }
     }
     if (!page) {
       const context = await this.context(profile)
       const pages = context.pages().filter((candidate) => !candidate.isClosed())
-      // Never navigate away a tab the user is using (e.g. a manual Google
-      // sign-in): only reuse a tab already on the site origin or blank.
-      page = pages.find((candidate) => new URL(candidate.url()).origin === new URL(this.site.url).origin)
-        || pages.find((candidate) => candidate.url() === "about:blank")
-      if (!page) throw new Error(pages.length
-        ? "BROWSER_NOT_READY: finish signing in on the website tab, then retry; no tab was navigated away"
-        : "BROWSER_SESSION_TAB_CLOSED: no existing website tab; no new tab was opened")
+      // Initial profile reopening only: never navigate away a tab
+      // the user is using (e.g. a manual Google sign-in), and never
+      // adopt a same-origin tab holding a conversation — that is
+      // an unmanaged thread view, and recording it as the anchor
+      // let discovery navigate it home (H44-3). A same-origin tab
+      // with no conversation evidence may serve as the reopened
+      // anchor without navigation; a blank launch tab may be
+      // navigated to the fixed site root. Anything else refuses
+      // precise and discovery opens its own managed tab instead.
+      const origin = new URL(this.site.url).origin
+      const onSite = pages.filter((candidate) => {
+        try { return new URL(candidate.url()).origin === origin }
+        catch { return false }
+      })
+      for (const candidate of onSite) {
+        // H78-6: a tab carrying uncertain dispatch evidence is
+        // never adopted as the anchor/catalogue, even with no
+        // visible answer yet; discovery must leave it untouched.
+        if (this.pool(profile).pageHasUncertain(candidate)) continue
+        if (!await this.pageHoldsConversation(candidate)) {
+          page = candidate
+          break
+        }
+      }
+      page ??= pages.find((candidate) => candidate.url() === "about:blank")
+      if (!page) {
+        const threadTab = onSite.length > 0
+        const error = new Error(threadTab
+          ? "BROWSER_DISCOVERY_WOULD_DISTURB: the only site tab in this window holds a conversation MaxRouter does not manage; it was not adopted, read as the catalogue, or navigated. Next step: refresh models so discovery opens its own managed catalogue tab, or run Connect again; your thread tab was left untouched"
+          : pages.length
+            ? "BROWSER_NOT_READY: finish signing in on the website tab, then retry; no tab was navigated away"
+            : "BROWSER_SESSION_TAB_CLOSED: no existing website tab; no new tab was opened")
+        Object.defineProperties(error, {
+          innerStage: { value: threadTab
+            ? "unmanaged-thread-tab" : "connected-tab-missing",
+            configurable: true },
+          nextStep: { value: threadTab
+            ? "refresh models so discovery opens its own managed catalogue tab, or run Connect again; the unmanaged thread tab is never adopted or navigated"
+            : "finish signing in on the website tab, then retry",
+            configurable: true },
+          notDispatched: { value: true, configurable: true },
+          dispatchAttempted: { value: false, configurable: true },
+          automaticRetry: { value: false, configurable: true }
+        })
+        throw error
+      }
       // A denied document can leave the tab on about:blank; its
       // recorded 403/429 is a retained stop, never a blank tab to
       // navigate again as a fresh probe.
@@ -4370,24 +5939,42 @@ export class BrowserRuntime {
     }
     const retainedStop = hardStop(anchor) ?? hardStop(page)
     if (retainedStop) throw new Error(retainedStop)
+    // C36-9: awaitingToolCallName and a live tool-turn state are
+    // conversation evidence exactly like awaitingToolCallId: a
+    // tab mid tool-turn (name-only pending call, repair/chunk
+    // state machine) must never read as a free catalogue tab.
     const entryOn = (candidate) => [...pool.entries.values()].some((entry) =>
       entry.page === candidate
-      && (entry.answers > 0 || entry.busy || entry.awaitingToolCallId || entry.reservation))
-    const hasAnswers = async (candidate) => {
-      if (!candidate || candidate.isClosed()) return false
-      if (this.arenaCandidate) {
-        const snap = await this.arenaCandidateDriver.snapshot(candidate)
-          .catch(() => null)
-        return (snap?.answers.length ?? 0) > 0
-      }
-      if (!this.selectors.assistant) return false
-      return await candidate.locator(this.selectors.assistant)
-        .filter({ visible: true }).count().catch(() => 0) > 0
-    }
+      && (entry.answers > 0 || entry.busy || entry.awaitingToolCallId
+        || entry.awaitingToolCallName || entry.toolTurnState
+        || entry.reservation))
+    // H78-6: uncertain dispatch evidence on a tab makes it
+    // reconciliation evidence, exactly like a held conversation:
+    // catalogue discovery must never run on, navigate, click
+    // through or otherwise mutate that tab (picker discovery
+    // would destroy the landed/uncertain state). Such a tab is
+    // skipped for a dedicated catalogue tab, or discovery
+    // refuses precise when none can be opened.
+    const uncertainOn = (candidate) => !!candidate
+      && pool.pageHasUncertain(candidate)
+    const anchorUncertain = uncertainOn(anchor)
+    const hasAnswers = (candidate) => this.pageHoldsConversation(candidate)
     const anchorHoldsConversation = anchor
-      ? entryOn(anchor) || await hasAnswers(anchor) : false
-    if (page && (entryOn(page) || (page === anchor && anchorHoldsConversation)))
+      ? anchorUncertain || entryOn(anchor) || await hasAnswers(anchor) : false
+    // H44-3: a recorded catalogue page that now holds a
+    // conversation, or that the user navigated off-site, is never
+    // read as the catalogue or navigated home — discovery opens
+    // its own dedicated managed tab and leaves that tab untouched.
+    // (Previously only an entry/anchor conversation was excluded,
+    // so an adopted unmanaged thread tab reached the navigate-home
+    // recovery below and its thread view was destroyed.)
+    const pageOffSite = page && (() => {
+      try { return new URL(page.url()).origin !== new URL(this.site.url).origin }
+      catch { return true }
+    })()
+    if (page && (uncertainOn(page) || entryOn(page) || pageOffSite || await hasAnswers(page)))
       page = null // dedicated catalogue tab required; never disturb this tab
+    let openedDedicated = false
     if (!page && !anchorHoldsConversation) {
       // Tab architecture: the connected anchor doubles as the
       // catalogue tab (authorize() records it as such) and each
@@ -4416,7 +6003,8 @@ export class BrowserRuntime {
       // discovery here; opening a dedicated catalogue tab would be
       // exactly the re-probe the stop forbids.
       if (candidate && onSite && hardStop(candidate)) throw new Error(hardStop(candidate))
-      if (candidate && onSite && !entryOn(candidate)
+      if (candidate && onSite && !uncertainOn(candidate)
+        && !entryOn(candidate)
         && !recordedNavigationFailure(candidate)
         && !await hasAnswers(candidate)) {
         page = candidate
@@ -4424,30 +6012,80 @@ export class BrowserRuntime {
       }
     }
     if (!page) {
-      const context = this.contexts.get(profile)
-        ?? (this.reuseConnectedTab ? null : await this.context(profile))
+      // Open MaxRouter's own managed catalogue tab in the profile
+      // context. context() itself refuses precise when the window
+      // was closed by the user (retained stop), so this never
+      // silently relaunches a closed window or adopts a user tab.
       const openTab = async () => {
-        if (context) return openManagedTab(context)
-        const anchorPage = await this.connectedPage(profile, signal)
-        return openManagedTab(anchorPage.context())
+        const known = this.contexts.get(profile)
+        // Retained stop: the recorded anchor closed and no open
+        // context is known — discovery must not silently relaunch
+        // a replacement window/tab. Only a still-open window
+        // (known context, e.g. holding the user's own tab) may
+        // gain MaxRouter's own managed catalogue tab.
+        if (!known && anchor?.isClosed())
+          throw new Error("BROWSER_SESSION_TAB_CLOSED: the connected website tab was closed; no replacement tab or window was opened. Next step: run Connect again")
+        const context = known ?? await this.context(profile)
+        return openManagedTab(context)
       }
       try {
         page = await openTab()
       } catch (error) {
         if (String(error?.message || "").startsWith("ONE_BROWSER_TAB_BUDGET"))
           throw error
-        if (anchorHoldsConversation)
-          throw new Error("BROWSER_DISCOVERY_WOULD_DISTURB: the connected tab holds a conversation and no separate catalogue tab could be opened; nothing was sent, cleared or detached")
+        if (anchorHoldsConversation) {
+          const disturb = new Error(anchorUncertain
+            ? "BROWSER_DISCOVERY_WOULD_DISTURB: the connected tab carries uncertain dispatch evidence and no separate catalogue tab could be opened; discovery did not run on, navigate or mutate that tab. Next step: reconcile the uncertain turn from that tab first, then refresh models; do not resend"
+            : "BROWSER_DISCOVERY_WOULD_DISTURB: the connected tab holds a conversation and no separate catalogue tab could be opened; nothing was sent, cleared or detached")
+          Object.defineProperties(disturb, {
+            innerStage: { value: anchorUncertain
+              ? "reconcile-uncertain" : "conflict-tab-live",
+              configurable: true },
+            nextStep: { value: anchorUncertain
+              ? "do-not-resend: reconcile the uncertain turn from the connected tab's evidence, then refresh models so discovery opens its own managed catalogue tab"
+              : "finish or close the conversation tab manually, then refresh models; discovery never disturbs a held conversation",
+              configurable: true },
+            notDispatched: { value: true, configurable: true },
+            dispatchAttempted: { value: false, configurable: true },
+            automaticRetry: { value: false, configurable: true }
+          })
+          throw disturb
+        }
         throw error
       }
-      if (!page || page.isClosed() || entryOn(page)) {
-        if (anchorHoldsConversation)
-          throw new Error("BROWSER_DISCOVERY_WOULD_DISTURB: the connected tab holds a conversation and no separate catalogue tab could be opened; nothing was sent, cleared or detached")
+      if (!page || page.isClosed() || entryOn(page) || uncertainOn(page)) {
+        if (anchorHoldsConversation || uncertainOn(page)) {
+          const disturb = new Error("BROWSER_DISCOVERY_WOULD_DISTURB: the only available tab carries a conversation or uncertain dispatch evidence and no separate catalogue tab could be opened; discovery did not run on, navigate or mutate that tab. Next step: reconcile the uncertain turn from that tab first, then refresh models; do not resend")
+          Object.defineProperties(disturb, {
+            innerStage: { value: "reconcile-uncertain", configurable: true },
+            nextStep: { value: "do-not-resend: reconcile the uncertain turn from that tab's evidence, then refresh models so discovery opens its own managed catalogue tab",
+              configurable: true },
+            notDispatched: { value: true, configurable: true },
+            dispatchAttempted: { value: false, configurable: true },
+            automaticRetry: { value: false, configurable: true }
+          })
+          throw disturb
+        }
         throw new Error("BROWSER_SESSION_TAB_CLOSED: no catalogue tab could be opened")
       }
+      openedDedicated = true
       this.cataloguePages.set(profile, page)
     }
     signal?.throwIfAborted()
+    // H78-6 final guard: whatever path selected this page, an
+    // uncertain-evidence tab is never navigated or discovered on.
+    if (uncertainOn(page)) {
+      const disturb = new Error("BROWSER_DISCOVERY_WOULD_DISTURB: the selected catalogue tab carries uncertain dispatch evidence; discovery did not run on, navigate or mutate that tab. Next step: reconcile the uncertain turn from that tab first, then refresh models; do not resend")
+      Object.defineProperties(disturb, {
+        innerStage: { value: "reconcile-uncertain", configurable: true },
+        nextStep: { value: "do-not-resend: reconcile the uncertain turn from that tab's evidence, then refresh models so discovery opens its own managed catalogue tab",
+          configurable: true },
+        notDispatched: { value: true, configurable: true },
+        dispatchAttempted: { value: false, configurable: true },
+        automaticRetry: { value: false, configurable: true }
+      })
+      throw disturb
+    }
     const onSite = () => {
       try { return new URL(page.url()).origin === new URL(this.site.url).origin }
       catch { return false }
@@ -4459,6 +6097,20 @@ export class BrowserRuntime {
     // recorded 401/5xx/timeout, or home when it holds a conversation
     // with no picker; never the anchor, never New Chat.
     if (hardStop(page)) throw new Error(hardStop(page))
+    if (!onSite() && !openedDedicated) {
+      // Defensive: a pre-existing tab that is off-site here is one
+      // the user navigated; never navigate it back (H44-3).
+      const error = new Error("BROWSER_DISCOVERY_WOULD_DISTURB: the recorded catalogue tab is no longer on the site and may hold your own view; it was not navigated. Next step: refresh models again so discovery opens its own managed catalogue tab")
+      Object.defineProperties(error, {
+        innerStage: { value: "catalogue-tab-off-site", configurable: true },
+        nextStep: { value: "refresh models again so discovery opens its own managed catalogue tab; the off-site tab is never navigated",
+          configurable: true },
+        notDispatched: { value: true, configurable: true },
+        dispatchAttempted: { value: false, configurable: true },
+        automaticRetry: { value: false, configurable: true }
+      })
+      throw error
+    }
     if (!onSite() || recordedNavigationFailure(page))
       await navigateSite(page, this.site)
     signal?.throwIfAborted()
@@ -4468,12 +6120,28 @@ export class BrowserRuntime {
       return await this.discoverOnPage(page, signal)
     } catch (error) {
       if (!String(error?.message || "").startsWith("BROWSER_LAYOUT_CHANGED")) throw error
-      if (page === anchor || entryOn(page))
-        throw new Error("BROWSER_DISCOVERY_WOULD_DISTURB: discovery would disturb the conversation tab; nothing was sent, cleared or detached")
       if (!await hasAnswers(page)) throw error
-      // Conversation page without a picker (Duck.ai Reply shape):
-      // navigate the dedicated catalogue tab home and discover
-      // there. No New Chat click, no detach, serial thread intact.
+      if (!openedDedicated || page === anchor || entryOn(page)) {
+        // H44-3: navigate-home recovery is only for a tab this
+        // discovery opened itself. A pre-existing tab showing a
+        // conversation without a picker may be the user's thread
+        // view; navigating it home would destroy that view.
+        const disturb = new Error("BROWSER_DISCOVERY_WOULD_DISTURB: the catalogue tab shows a conversation without a model picker and was not opened by this discovery; it was not navigated home, sent to, cleared or detached. Next step: refresh models again so discovery opens its own managed catalogue tab")
+        Object.defineProperties(disturb, {
+          innerStage: { value: "catalogue-conversation-no-picker",
+            configurable: true },
+          nextStep: { value: "refresh models again so discovery opens its own managed catalogue tab; the conversation tab is never navigated home",
+            configurable: true },
+          notDispatched: { value: true, configurable: true },
+          dispatchAttempted: { value: false, configurable: true },
+          automaticRetry: { value: false, configurable: true }
+        })
+        throw disturb
+      }
+      // Conversation page without a picker (Duck.ai Reply shape)
+      // on the tab this discovery opened: navigate that managed
+      // catalogue tab home and discover there. No New Chat click,
+      // no detach, serial thread intact.
       signal?.throwIfAborted()
       await waitForIdle(page, this.selectors.busy, { signal }).catch(() => {})
       signal?.throwIfAborted()
@@ -4613,7 +6281,10 @@ export class BrowserRuntime {
     return error
   }
   async recordDiagnostics(error, profile) {
-    if (!(error instanceof Error) || error.diagnosticsRecorded) return
+    // C24: diagnostics must never mask the turn error, including
+    // on a frozen error object.
+    if (!(error instanceof Error) || error.diagnosticsRecorded
+      || diagnosticsRecordedErrors.has(error)) return
     if (profile) this.attachStateDiagnostics(error, profile)
     const snapshot = error.snifferSnapshot
       ? { ...error.snifferSnapshot, state: error.snifferState }
@@ -4634,7 +6305,9 @@ export class BrowserRuntime {
       ...error.bugContext,
       fingerprint: error.bugContext.fingerprint ?? snapshot.fingerprint ?? null
     }
-    Object.defineProperties(error, { diagnosticsRecorded: { value: true, configurable: true } })
+    diagnosticsRecordedErrors.add(error)
+    if (Object.isExtensible(error))
+      Object.defineProperties(error, { diagnosticsRecorded: { value: true, configurable: true } })
     await appendDiagnosticsLog(this.site.id, snapshot).catch(() => {})
     // One failure, one bug-monitor terminal: if an inner wrapper
     // (discovery catalogue, Arena routing, ...) already recorded
@@ -4739,8 +6412,67 @@ export class BrowserRuntime {
     let waiter = null
     try {
       for (;;) {
-        if (entry.busy || entry.reservation)
-          throw new Error("BROWSER_CONVERSATION_BUSY")
+        // H71-8: never claim an entry whose tab is closed. The
+        // thread/evidence lived in that tab; claiming it dispatched
+        // into a dead page or a fresh tab without the thread. A
+        // submitted/uncertain entry keeps its guard and refuses
+        // uncertain (never resent); an unsubmitted entry refuses
+        // tab-closed precise. Nothing is claimed either way.
+        if (entry.page?.isClosed?.()) {
+          const uncertain = entry.submitted
+            || pool.isUncertainEntry(entry)
+          const error = new Error(uncertain
+            ? "BROWSER_TURN_UNCERTAIN: the conversation tab was closed while its turn outcome is unrecorded; the turn will not be resent"
+            : "BROWSER_SESSION_TAB_CLOSED: the conversation tab was closed; this conversation cannot continue in a fresh tab without its thread and nothing was dispatched")
+          Object.defineProperties(error, {
+            innerStage: { value: uncertain
+              ? "reconcile-uncertain" : "conversation-tab-closed",
+              configurable: true },
+            ...(uncertain ? {} : {
+              notDispatched: { value: true, configurable: true },
+              dispatchAttempted: { value: false, configurable: true } }),
+            automaticRetry: { value: false, configurable: true },
+            nextStep: { value: uncertain
+              ? "do-not-resend: check the site thread for the landed answer before any new dispatch"
+              : "start a new conversation or reconnect; do not resend this turn into a fresh tab",
+              configurable: true }
+          })
+          throw error
+        }
+        if (entry.busy || entry.reservation) {
+          // A waiter that already queued and then lost the claim
+          // race (another claim took the entry between its wake and
+          // this retry) re-waits within its original queue bound
+          // instead of failing BUSY at once: the waiter's timer
+          // covers the whole queue stay, re-waits included, and the
+          // holder's release wakes the FIFO head again. Only a
+          // claim that never queued refuses busy immediately, as
+          // before. The busy check and the promise reset below are
+          // one synchronous section, so no release wake is missed.
+          if (!waiter) {
+            const error = new Error("BROWSER_CONVERSATION_BUSY: the "
+              + "conversation entry is busy or reserved by another "
+              + "turn; nothing was dispatched")
+            Object.defineProperties(error, {
+              innerStage: { value: "conversation-busy", configurable: true },
+              notDispatched: { value: true, configurable: true },
+              dispatchAttempted: { value: false, configurable: true },
+              automaticRetry: { value: false, configurable: true },
+              nextStep: { value: "wait for the in-flight turn on this "
+                + "conversation to finish, then send a new deliberate "
+                + "request; do not dispatch a parallel turn into the "
+                + "same tab", configurable: true }
+            })
+            throw error
+          }
+          waiter.ready = false
+          waiter.promise = new Promise((resolve, reject) => {
+            waiter.resolve = resolve; waiter.reject = reject
+          })
+          await waiter.promise
+          signal?.throwIfAborted()
+          continue
+        }
         entry.claimWaiters ??= []
         const head = entry.claimWaiters.find((candidate) => !candidate.settled)
         if (!head || head === waiter) {
@@ -4770,6 +6502,20 @@ export class BrowserRuntime {
         pool._removeWaiter(entry.claimWaiters, waiter)
         pool._wakeEntryWaiter(entry)
       }
+      // A queued manual claim that finally gives up (queue bound
+      // exhausted while re-waiting) names the exact stage and next
+      // step; nothing was dispatched by this claim.
+      if (error?.queueTimeout === true && error instanceof Error
+        && Object.isExtensible(error))
+        Object.defineProperties(error, {
+          ...(error.innerStage === undefined
+            ? { innerStage: { value: "queue-deadline", configurable: true } }
+            : {}),
+          nextStep: { value: "the conversation stayed busy past the "
+            + "claim queue bound and this claim was removed; wait for "
+            + "the in-flight turn to finish, then send a new "
+            + "deliberate request", configurable: true }
+        })
       throw error
     }
   }
@@ -4819,12 +6565,19 @@ export class BrowserRuntime {
   // pending item, remaining queue/counters preserved).
   prepareLandedResume(pool, entry, keys, text) {
     const state = entry.toolTurnState
+    // H78-7: recording the same landed answer twice double-counts
+    // it (count + hash) and breaks history proof offsets.
+    if (state.landedRecorded && state.landedText === text) {
+      entry.submitted = false
+      pool.clearUncertain(keys, entry.agent, entry.model, entry)
+      return
+    }
     appendAnswerHash(entry, digest(text))
     entry.answers++
     entry.submitted = false
     state.landedText = text
     state.landedRecorded = true
-    pool.clearUncertain(keys, entry.agent, entry.model)
+    pool.clearUncertain(keys, entry.agent, entry.model, entry)
   }
   // One landed-answer handling for every reconcile site: resume
   // the internal state machine, or complete the host turn with
@@ -4846,22 +6599,247 @@ export class BrowserRuntime {
     return { resume: false, result: { ...result, dispatchCount: sends },
       checkpoint: reconciled.checkpoint }
   }
+  // One classification + guard assessment for every landed answer
+  // (H59-5/H59-6): a repair-classified envelope, a guard repair/
+  // stop, schema escalations and any unexpected decision are a
+  // refusal here exactly as on the primary send path, never a
+  // final text answer. A landed answer cannot be repair-turned,
+  // so the caller records it terminally and refuses precise
+  // before any pool completion or durable final-answer persist.
+  assessLandedAnswer(entry, text, toolPolicy) {
+    const classified = classifySiteToolResponse(text, toolPolicy)
+    if (classified.kind === "repair")
+      return { classified, toolCall: null, guardDecision: null,
+        guardEscalations: [],
+        refusal: { code: classified.code, reason: classified.reason,
+          decision: null } }
+    const toolCall = classified.kind === "tool-call"
+      ? classified.toolCall : null
+    const guardDecision = this.observeGuardAnswer(
+      entry, text, toolPolicy, classified)
+    const guardEscalations = Array.isArray(guardDecision?.escalations)
+      ? guardDecision.escalations : []
+    const guardRefused = guardEscalations.length > 0
+      || (toolCall
+        ? guardDecision?.action !== "allow"
+        : !!toolPolicy?.enabled && guardDecision?.action !== "accept")
+    if (!guardRefused)
+      return { classified, toolCall, guardDecision, guardEscalations,
+        refusal: null }
+    const code = guardEscalations.length
+        && ["allow", "accept"].includes(guardDecision?.action)
+      ? "BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED"
+      : guardDecision?.code || "BROWSER_AGENT_GUARD_INVALID_INPUT"
+    return { classified, toolCall, guardDecision, guardEscalations,
+      refusal: { code, reason: guardDecision?.reason ?? "guard-refused",
+        decision: guardDecision } }
+  }
+  // Precise landed/cached refusal: exact code as the message (the
+  // established contract), innerStage naming where it refused and
+  // nextStep naming the only safe continuation; nothing was
+  // dispatched or resent by the refusal itself.
+  landedRefusalError(refusal, innerStage, nextStep = null) {
+    const error = refusal.decision
+      ? this.guardRefusalError({ ...refusal.decision, code: refusal.code })
+      : new Error(refusal.code)
+    Object.defineProperties(error, {
+      innerStage: { value: innerStage, configurable: true },
+      refusalReason: { value: refusal.reason ?? null, configurable: true },
+      nextStep: { value: nextStep
+        ?? "the landed answer was recorded but not returned as the "
+          + "final answer and the turn will not be resent; send a new "
+          + "deliberate message to continue", configurable: true },
+      repairExhausted: { value: true, configurable: true },
+      resumable: { value: true, configurable: true }
+    })
+    return error
+  }
+  // Cached/replayed answers re-check the CURRENT tool policy
+  // before serving (H59-4): the recorded answer is re-classified
+  // under this request's tools/tool_choice, so a call that is now
+  // disabled, unlisted, forced-mismatched or schema-invalid (or
+  // prose where a call is now required, or an envelope recorded
+  // as text) is refused precise instead of executing under the
+  // stale policy that produced it. The cached entry is left
+  // untouched: a retry under a policy that still allows it
+  // serves exactly as before, with the original call id.
+  assertCachedToolPolicy(entry, toolPolicy, innerStage = "cached-retry") {
+    const text = typeof entry?.answer === "string" ? entry.answer : ""
+    const cachedToolCall = entry?.assistantMessage?.tool_calls?.[0] ?? null
+    const classified = classifySiteToolResponse(text, toolPolicy)
+    const refuse = (code, reason) => {
+      throw this.landedRefusalError({ code, reason, decision: null },
+        innerStage,
+        "the cached answer does not satisfy this request's current "
+          + "tool policy and was not served or executed; nothing was "
+          + "dispatched; retry with the tool policy that produced it "
+          + "or send a new deliberate message")
+    }
+    if (classified.kind === "repair")
+      refuse(classified.code, classified.reason)
+    if (!cachedToolCall) {
+      if (classified.kind === "tool-call")
+        refuse("BROWSER_TOOL_CALL_NOT_ALLOWED",
+          "cached-text-now-tool-call")
+      return
+    }
+    const canonical = (value) => {
+      try {
+        const parsed = JSON.parse(value)
+        const sort = (item) => Array.isArray(item) ? item.map(sort)
+          : item && typeof item === "object"
+            ? Object.fromEntries(Object.keys(item).sort()
+              .map((key) => [key, sort(item[key])]))
+            : item
+        return JSON.stringify(sort(parsed))
+      } catch { return null }
+    }
+    if (classified.kind !== "tool-call"
+      || classified.toolCall.function.name
+        !== cachedToolCall.function?.name
+      || canonical(classified.toolCall.function.arguments) === null
+      || canonical(classified.toolCall.function.arguments)
+        !== canonical(cachedToolCall.function?.arguments))
+      refuse("BROWSER_TOOL_CALL_NOT_ALLOWED",
+        "cached-tool-policy-mismatch")
+  }
   // Parallel-probe landed answer: internal turns resume their
-  // state machine instead of completing as the probe final (R3).
-  landedParallel(pool, entry, record, identity, text, tabAnswers) {
+  // state machine instead of completing as the probe final (R3);
+  // every other landed answer runs the same classification and
+  // guards as the primary path before completion (H59-5).
+  landedParallel(pool, entry, record, identity, text, tabAnswers,
+    toolPolicy = null) {
     if (this.landedDisposition(entry, identity.keys, text) === "resume") {
       this.prepareLandedResume(pool, entry, identity.keys, text)
-      entry.answers = Math.max(entry.answers, tabAnswers)
+      // C36-8: exactly the one landed answer counts (recorded by
+      // prepareLandedResume). The raw tab answer count can include
+      // foreign/prior rows and inflated entry.answers past the
+      // recorded history.
+      void tabAnswers
       return { internalResume: true, entry, text, conversationId: entry.id }
     }
     if (internalProtocolText(text))
       throw new Error("BROWSER_TURN_UNCERTAIN")
-    pool.complete(entry, record.keys, text)
-    entry.answers = tabAnswers
+    const assessed = this.assessLandedAnswer(entry, text, toolPolicy)
+    if (assessed.refusal) {
+      // Record the landed answer exactly once (count + hash) and
+      // clear the uncertain mark so it is never resent, but never
+      // pool-complete it as a final answer a cached retry could
+      // resurrect. A different-model probe is not failed by this
+      // model's refused answer; it proceeds with its own dispatch.
+      // C36-8: count the one landed answer, never the raw tab
+      // row count (foreign/prior rows are not this history).
+      appendAnswerHash(entry, digest(text))
+      entry.answers++
+      entry.submitted = false
+      entry.resumeDraft = false
+      entry.awaitingToolCallId = null
+      entry.awaitingToolCallName = null
+      entry.repairExhaustedKeys = [...record.keys]
+      entry.repairExhaustedCode = assessed.refusal.code
+      pool.clearUncertain(record.keys, entry.agent, entry.model, entry)
+      pool.releaseWarm(entry.page)
+      if (record.model === identity.model)
+        throw this.landedRefusalError(assessed.refusal, "landed-parallel")
+      return null
+    }
+    const assistantMessage = assessed.toolCall
+      ? hostAssistantMessage(assessed.toolCall)
+      : { role: "assistant", content: text }
+    // C36-8: pool.complete counts the one landed answer; never
+    // overwrite the logical count with the raw tab row count.
+    pool.complete(entry, record.keys, text, assistantMessage)
+    entry.awaitingToolCallName = assessed.toolCall
+      ? assessed.toolCall.function.name : null
+    entry.repairExhaustedKeys = null
+    entry.repairExhaustedCode = null
     pool.releaseWarm(entry.page)
     if (record.model === identity.model)
-      return { text, conversationId: entry.id, cached: true }
+      return { text, toolCall: assessed.toolCall, assistantMessage,
+        guardDecision: codedGuardDecision(assessed.guardDecision),
+        guardEscalations: codedGuardEscalations(
+          assessed.guardDecision, assessed.guardEscalations),
+        conversationId: entry.id, cached: true }
     return null
+  }
+  // C36-1: Arena section state and the candidate driver's bound
+  // context are profile-global, but the switch/bind ran before any
+  // claim or lane: two concurrent turns could bind/switch over
+  // each other and the first then dispatched under the second's
+  // section/model. One Arena turn per profile holds this lock
+  // from the routing boundary until the turn settles; queued
+  // turns wait FIFO with pacing credit, a queue cap, and abort
+  // removal (nothing dispatched while queued).
+  async acquireArenaTurnLock(profile, signal, deadline = null) {
+    this.shared.arenaTurnLocks ??= new Map()
+    const locks = this.shared.arenaTurnLocks
+    let lock = locks.get(profile)
+    if (!lock) { lock = { held: false, waiters: [] }; locks.set(profile, lock) }
+    const makeRelease = () => {
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        const next = lock.waiters.find((waiter) => !waiter.settled)
+        if (next) {
+          lock.waiters.splice(lock.waiters.indexOf(next), 1)
+          next.grant(makeRelease())
+        } else {
+          lock.held = false
+          if (locks.get(profile) === lock) locks.delete(profile)
+        }
+      }
+    }
+    if (!lock.held && !lock.waiters.length) {
+      signal?.throwIfAborted()
+      deadline?.assert("arena-section-wait", { dispatched: false })
+      lock.held = true
+      return makeRelease()
+    }
+    const capMs = resolveQueueWaitMs({ deadline })
+    const endPacing = deadline?.beginPacing?.()
+    try {
+      return await new Promise((resolve, reject) => {
+        const waiter = { settled: false, timer: null, onAbort: null,
+          grant: (release) => {
+            if (waiter.settled) { release(); return }
+            waiter.settled = true
+            clearTimeout(waiter.timer)
+            if (waiter.onAbort)
+              signal?.removeEventListener("abort", waiter.onAbort)
+            resolve(release)
+          } }
+        const failWaiter = (error) => {
+          if (waiter.settled) return
+          waiter.settled = true
+          const index = lock.waiters.indexOf(waiter)
+          if (index >= 0) lock.waiters.splice(index, 1)
+          clearTimeout(waiter.timer)
+          if (waiter.onAbort)
+            signal?.removeEventListener("abort", waiter.onAbort)
+          if (error instanceof Error && Object.isExtensible(error))
+            Object.defineProperties(error, {
+              innerStage: { value: "arena-section-wait",
+                configurable: true },
+              notDispatched: { value: true, configurable: true },
+              dispatchAttempted: { value: false, configurable: true },
+              automaticRetry: { value: false, configurable: true },
+              nextStep: { value: "wait for the running Arena turn on this account to finish, then retry deliberately; nothing was dispatched", configurable: true }
+            })
+          reject(error)
+        }
+        waiter.timer = setTimeout(() => failWaiter(
+          queueTimeoutError("arena-section-wait", capMs)), capMs)
+        if (signal) {
+          waiter.onAbort = () => failWaiter(signal.reason
+            ?? new DOMException("Aborted", "AbortError"))
+          signal.addEventListener("abort", waiter.onAbort,
+            { once: true })
+          if (signal.aborted) { waiter.onAbort(); return }
+        }
+        lock.waiters.push(waiter)
+      })
+    } finally { endPacing?.() }
   }
   async chatTurn(profile, request, signal, scope = {}) {
     // The work lease is taken synchronously, before any await, so
@@ -4883,18 +6861,20 @@ export class BrowserRuntime {
       turnTimeoutMs: this.options.turnTimeoutMs ?? null,
       captchaWaitMs: this.options.captchaWaitMs || CAPTCHA_WAIT_MS
     })
+    const turnHolder = {}
     const inner = this.bugOperation({ operation: "chat", stage: "chat-turn",
         model: this.bugModel(request?.model, profile),
         page: this.bugPage(profile),
         counts: { tools: Array.isArray(request?.tools) ? request.tools.length : 0,
           messageCount: Array.isArray(request?.messages) ? request.messages.length : 0 },
         retry: { dispatched: null } },
-      () => this.#chatTurnInner(profile, request, signal, scope, deadline),
+      () => this.#chatTurnInner(profile, request, signal, scope, deadline, turnHolder),
       { resultStage: (result) => result?.cached ? "chat-cached" : "chat-complete",
         resultCounts: (result) => ({
           dispatchCount: result?.dispatchCount ?? (result?.cached ? 0 : 1),
           answerCount: result?.answerCountAfter ?? 0 }) })
-    inner.then(() => lease?.release(), () => lease?.release())
+    inner.then(() => { lease?.release(); turnHolder.arenaRelease?.() },
+      () => { lease?.release(); turnHolder.arenaRelease?.() })
     // Deadline hierarchy: expiry starts a short grace window in
     // which the inner turn's precise verdict (response timeout,
     // uncertain, captcha, cancel) wins over the generic host-turn
@@ -4921,7 +6901,13 @@ export class BrowserRuntime {
     return Promise.race([inner, expiry])
       .finally(() => expiryTimer.cancel())
   }
-  async #chatTurnInner(profile, request, signal, scope = {}, deadline = null) {
+  async #chatTurnInner(profile, request, signal, scope = {}, deadline = null, turnHolder = {}) {
+    // Unsupported-by-design precedes request-shape validation: a
+    // malformed turn on G4F/AskAI/T3/Infinall must still name the
+    // predetermined stop, never a generic invalid-request mask.
+    if (this.mappingRequired()
+      && failClosedSiteDetail(this.site.id, "chat", "isolated"))
+      throw this.mappingError("chat")
     // The website remains a text UI. Host tool schemas are translated into
     // a strict one-call text envelope; OpenCode/DSH still execute the real
     // tool locally and enforce their own permissions. No tool runs in this
@@ -4995,6 +6981,8 @@ export class BrowserRuntime {
         toSection: arenaRouting.targetSection ?? null,
         modelLabel: arenaRouting.modelLabel ?? null,
         outcome: "fail-closed", code: arenaRouting.code,
+        ...(arenaRouting.innerStage
+          ? { innerStage: arenaRouting.innerStage } : {}),
         challenge: arenaRouting.code === "BROWSER_CAPTCHA_REQUIRED",
         challengeKind: arenaRouting.code === "BROWSER_CAPTCHA_REQUIRED"
           ? "visible-interactive" : null,
@@ -5007,12 +6995,22 @@ export class BrowserRuntime {
       this.markBugRecorded(error)
       Object.defineProperties(error, {
         arenaRouting: { value: arenaRouting, configurable: true },
+        ...(arenaRouting.innerStage ? { innerStage: {
+          value: arenaRouting.innerStage, configurable: true } } : {}),
+        ...(arenaRouting.nextStep ? { nextStep: {
+          value: arenaRouting.nextStep, configurable: true } } : {}),
+        dispatchAttempted: { value: false, configurable: true },
         ...(arenaRouting.code === "BROWSER_CAPTCHA_REQUIRED"
           ? { challengeWaiting: { value: true, configurable: true } } : {})
       })
       throw error
     }
     if (arenaRouting) {
+      // C36-1: serialize the profile-global section switch/bind
+      // and the whole turn it governs (released by chatTurn when
+      // the inner turn settles).
+      turnHolder.arenaRelease = await this.acquireArenaTurnLock(
+        profile, signal, deadline)
       // Section switcher wiring: a routed switch, an explicit
       // section choice, or an explicit router label must be
       // verified/landed in the visible UI between turns and
@@ -5026,6 +7024,7 @@ export class BrowserRuntime {
           section: arenaRouting.targetSection,
           modelLabel: arenaRouting.modelLabel ?? null,
           freshStart: identity.freshStart })
+        this.arenaBoundProfile = profile
       try {
         applied = await applyArenaSectionSwitch({
           decision: arenaRouting,
@@ -5240,13 +7239,18 @@ export class BrowserRuntime {
       && sameKeys(candidate.repairExhaustedKeys, keys))
     if (!repairExact && compactionExplicit && !aliasApplied) {
       if (!seedShape)
-        throw new Error("BROWSER_CONVERSATION_CONFLICT: explicit compaction rollover was not applied: it seeds a new conversation and cannot replace the live, cached or exact-continuation conversation for this identity in place; nothing was dispatched and the existing conversation is unchanged; continue without compaction_summary/compaction_explicit, or start a new conversation key with the host summary")
+        throw conversationConflict("conflict-compaction-rollover", "explicit compaction rollover was not applied: it seeds a new conversation and cannot replace the live, cached or exact-continuation conversation for this identity in place; nothing was dispatched and the existing conversation is unchanged; continue without compaction_summary/compaction_explicit, or start a new conversation key with the host summary")
       // Force: within bounds is not a reason to drop an explicit
       // summary on the floor. planCompaction still refuses precise
       // when there is nothing to summarize or the compacted history
       // cannot fit; both happen here, before any retire/evict.
+      // C12: never pass null when the presented history ends in
+      // an unanswered tool call; compaction must preserve it.
+      const lastPresented = presentedMessages.at(-1)
+      const pendingToolCallId = lastPresented?.role === "assistant"
+        ? lastPresented.tool_calls?.at(-1)?.id ?? null : null
       compactionPlan = planCompaction(presentedMessages, {
-        summary: compactionSummary, force: true, pendingToolCallId: null
+        summary: compactionSummary, force: true, pendingToolCallId
       })
     } else if (!repairExact && !compactionExplicit && seedShape) {
       const accounting = accountBudget(presentedMessages)
@@ -5297,8 +7301,17 @@ export class BrowserRuntime {
     // landed host answer, or throws precise.
     for (let claimAttempt = 0; !handle; claimAttempt++) {
       if (claimAttempt > 8) throw new Error("BROWSER_TURN_UNCERTAIN")
+      // H62-4: the managed conversationId returned to the host is
+      // the entry id, not its host scope (an entry created under a
+      // host key has scope agent+hostKey). Matching scope only let
+      // a managed-id retry bypass the repair-exhaustion / resume /
+      // internal-resume guards below and redispatch the exact
+      // exhausted request. Match the managed id under the same
+      // agent as the same entry.
       const scopeEntry = identity.key
-        ? [...pool.entries.values()].find((item) => item.scope === `${identity.agent}\0${identity.key}`)
+        ? [...pool.entries.values()].find((item) =>
+          item.scope === `${identity.agent}\0${identity.key}`
+          || (item.id === identity.key && item.agent === identity.agent))
         : null
       // F4: repair exhaustion is terminal for that exact request. An
       // identical host retry refuses without dispatch; a new
@@ -5317,7 +7330,7 @@ export class BrowserRuntime {
           // Same validation pool.find would apply: model identity
           // and no outstanding tool call may be bypassed (R5).
           if (scopeEntry.model !== identity.model)
-            throw new Error("BROWSER_CONVERSATION_CONFLICT")
+            throw conversationConflict("conflict-model-mismatch")
           if (scopeEntry.awaitingToolCallId)
             throw new Error("BROWSER_TOOL_RESULT_INVALID")
           handle = await this.claimManualEntry(pool, scopeEntry, keys, opSignal, deadline)
@@ -5342,7 +7355,7 @@ export class BrowserRuntime {
         && (scopeEntry.toolTurnState.pending || scopeEntry.toolTurnState.landedText)
         && !scopeEntry.submitted) {
         if (scopeEntry.model !== identity.model)
-          throw new Error("BROWSER_CONVERSATION_CONFLICT")
+          throw conversationConflict("conflict-model-mismatch")
         const tail = request.messages.at(-1)
         if (scopeEntry.awaitingToolCallId
           && !(tail?.role === "tool" && tail.tool_call_id === scopeEntry.awaitingToolCallId))
@@ -5378,7 +7391,8 @@ export class BrowserRuntime {
             && typeof presentedMessages[0].content === "string"
             ? presentedMessages[0].content : transcriptOf(presentedMessages)
           const reconciled = await this.reconcileUncertain(
-            profile, identity, seedPrompt + this.toolInstructionsFor(null, toolPolicy), opSignal, deadline)
+            profile, identity, seedPrompt + this.toolInstructionsFor(null, toolPolicy), opSignal, deadline,
+            toolPolicy)
             .catch((reconcileError) => {
               if (reconcileError instanceof Error && Object.isExtensible(reconcileError))
                 Object.defineProperties(reconcileError, { browserStage: { value: "reconcile-uncertain", configurable: true } })
@@ -5509,18 +7523,18 @@ export class BrowserRuntime {
                 }).catch(() => reconciled.checkpoint)
               entry.submitted = false
               entry.resumeDraft = false
-              pool.clearUncertain(keys, identity.agent, identity.model)
+              pool.clearUncertain(keys, identity.agent, identity.model, entry)
               throw this.tagStall(precise, failed)
             }
             this.assertInternalResumable(entry, keys, reconciled.checkpoint)
             entry.submitted = false
             entry.resumeDraft = true
-            pool.clearUncertain(keys, identity.agent, identity.model)
+            pool.clearUncertain(keys, identity.agent, identity.model, entry)
             continue
           }
           if (reconciled.outcome === "site-refused") {
             entry.submitted = false
-            pool.clearUncertain(keys, identity.agent, identity.model)
+            pool.clearUncertain(keys, identity.agent, identity.model, entry)
             throw this.siteRefusedError(entry, keys, reconciled.checkpoint)
           }
           throw this.tagStall(error, checkpoint)
@@ -5539,19 +7553,31 @@ export class BrowserRuntime {
       // Cached handles settle exactly once too (release is a pool
       // no-op for cached, but the exit matrix stays uniform).
       handle.release()
+      // H59-4: a cached retry is served only if the recorded
+      // answer still satisfies THIS request's tool policy.
+      this.assertCachedToolPolicy(entry, toolPolicy, "cached-retry")
       if (cachedToolCall && cachedDecision
         && (["stop", "repair"].includes(cachedDecision.action)
           || (Array.isArray(cachedDecision.escalations)
-            && cachedDecision.escalations.length)))
-        throw this.guardRefusalError(cachedDecision)
+            && cachedDecision.escalations.length))) {
+        const error = this.guardRefusalError(cachedDecision)
+        Object.defineProperties(error, {
+          innerStage: { value: "cached-retry", configurable: true },
+          nextStep: { value: "the cached tool call was refused by "
+            + "the agent guard and was not served or executed; "
+            + "nothing was dispatched; send a new deliberate message",
+            configurable: true }
+        })
+        throw error
+      }
       return { text: entry.answer,
         toolCall: entry.assistantMessage?.tool_calls?.[0] ?? null,
         conversationId: entry.id, cached: true, dispatchCount: 0,
         completionStable: true, onlyNewTurnSent: false,
         answerCountBefore: entry.answers, answerCountAfter: entry.answers,
-        guardDecision: cachedDecision,
-        guardEscalations: Array.isArray(cachedDecision?.escalations)
-          ? cachedDecision.escalations : [],
+        guardDecision: codedGuardDecision(cachedDecision),
+        guardEscalations: codedGuardEscalations(cachedDecision,
+          cachedDecision?.escalations),
         ...(arenaRouting ? { arenaRouting } : {}) }
     }
     if (!found && handle.kind === "entry")
@@ -5563,6 +7589,12 @@ export class BrowserRuntime {
       let effectiveKeys = keys
       let compactionResult = null
       let entry = handle.entry
+      // H71-1: each host-turn operation is a new stall-persist
+      // generation on the reused entry, so a challenge-stall
+      // persist queued by an earlier turn can prove it is stale
+      // instead of landing on this turn's checkpoint.
+      entry.stallPersistTurnGeneration =
+        (entry.stallPersistTurnGeneration ?? 0) + 1
       if (arenaRouting?.targetSection)
         entry.arenaSection = arenaRouting.targetSection
       const answersBefore = entry.answers
@@ -5582,7 +7614,7 @@ export class BrowserRuntime {
           // Refuse precise; the claimed entry is released by the
           // settle path and its tab is never retired here.
           if (found?.entry)
-            throw new Error("BROWSER_CONVERSATION_CONFLICT: explicit compaction rollover was not applied: the conversation for this identity became live before the rollover could seed; nothing was dispatched; continue without compaction_summary/compaction_explicit, or start a new conversation key with the host summary")
+            throw conversationConflict("conflict-compaction-rollover", "explicit compaction rollover was not applied: the conversation for this identity became live before the rollover could seed; nothing was dispatched; continue without compaction_summary/compaction_explicit, or start a new conversation key with the host summary")
           const plan = compactionPlan
           compactionResult = plan
           effectiveMessages = plan.compactedMessages
@@ -5605,6 +7637,12 @@ export class BrowserRuntime {
           entry.inFlightKeys = [...effectiveKeys]
           identity.keys = effectiveKeys
           identity.messages = effectiveMessages
+          identity.compactionRollover = true
+          // H71-4: the pre-compaction keys are the lineage proof
+          // that binds a durable checkpoint to THIS conversation;
+          // without them a rollover must not adopt any same-agent
+          // checkpoint (see checkpointBelongsTo).
+          identity.compactionOriginalKeys = [...keys]
           accounting = plan.accountingAfter
           this.emitCheckpoint("compaction-rollover", entry, {
             compaction: { summarizedCount: plan.record.summarized.count,
@@ -5635,7 +7673,7 @@ export class BrowserRuntime {
             // was not applied and must not read as a bounds remedy
             // the host already followed.
             if (compactionExplicit && !aliasApplied)
-              throw new Error("BROWSER_CONVERSATION_CONFLICT: explicit compaction rollover was not applied: it seeds a new conversation and cannot replace the live conversation for this identity in place; nothing was dispatched and the existing conversation is unchanged; continue without compaction_summary/compaction_explicit, or start a new conversation key with the host summary")
+              throw conversationConflict("conflict-compaction-rollover", "explicit compaction rollover was not applied: it seeds a new conversation and cannot replace the live conversation for this identity in place; nothing was dispatched and the existing conversation is unchanged; continue without compaction_summary/compaction_explicit, or start a new conversation key with the host summary")
             const first = accounting.violations[0]
             const error = new Error(
               `BROWSER_BOUNDS_EXCEEDED: bound=${first.bound} limit=${first.limit} actual=${first.actual} overBy=${first.overBy}; remedy: ${first.remedy}`)
@@ -5711,7 +7749,7 @@ export class BrowserRuntime {
         // never fresh-chatted away or resent.
         const restartEvidence = reconcileFirst
         if (restartEvidence) {
-          page = await this.connectedPage(profile, signal).catch(() => null)
+          page = await this.connectedPage(profile, signal, { evidence: true }).catch(() => null)
           if (!page)
             throw this.tagStall(new Error(
               "BROWSER_TURN_UNCERTAIN: the evidence tab is unavailable and the turn will not be resent"),
@@ -5883,7 +7921,8 @@ export class BrowserRuntime {
           try {
             if (this.arenaCandidate)
               await this.arenaCandidateDriver.selectExact(page,
-                model.name, (String(model.scope?.modality ?? model.identity?.modality ?? "").toLowerCase() === "code" ? "code" : "text"))
+                model.name, arenaRouting?.targetSection
+                  ?? this.arenaSectionForModel(model) ?? "text")
             else if ((this.isDeepSeek || this.selectors.modelSelect || this.selectors.modelTrigger)
               && model.value !== null)
               await this.selectOnPage(page, model, { signal })
@@ -5895,6 +7934,7 @@ export class BrowserRuntime {
               ? await this.arenaCandidateDiscover(page, profile, signal)
               : this.cacheCatalogue(profile,
                 await this.discoverOnPage(page, signal))
+            available = models
             model = this.resolveCatalogueModel(models, identity.model)
             if (!model) throw new Error("BROWSER_MODEL_UNAVAILABLE: refresh the model list")
             model = { ...model, labelUnique: [...models.values()].filter((m) => m.name === model.name).length === 1 }
@@ -5902,7 +7942,8 @@ export class BrowserRuntime {
             signal?.throwIfAborted()
             if (this.arenaCandidate)
               await this.arenaCandidateDriver.selectExact(page,
-                model.name, (String(model.scope?.modality ?? model.identity?.modality ?? "").toLowerCase() === "code" ? "code" : "text"))
+                model.name, arenaRouting?.targetSection
+                  ?? this.arenaSectionForModel(model) ?? "text")
             else await this.selectOnPage(page, model, { signal })
           }
           if (durable) checkpoint = await this.ensureCheckpoint(
@@ -5925,6 +7966,7 @@ export class BrowserRuntime {
                 await this.historyOnPage(page, entry.answerHashes, { answerCount: entry.answers })
               }
               const models = await this.catalogueFor(profile, entry.model, signal, { serialDiscovery: true, deadline })
+              available = models
               model = this.resolveCatalogueModel(models, entry.model)
               if (!model) throw new Error("BROWSER_MODEL_UNAVAILABLE")
               model = { ...model, labelUnique: [...models.values()].filter((m) => m.name === model.name).length === 1 }
@@ -5936,7 +7978,8 @@ export class BrowserRuntime {
                 if (routed && model.name
                   && !routed.endsWith(model.name)
                   && !model.name.endsWith(routed))
-                  throw new Error("BROWSER_ARENA_IDENTITY_DRIFT: routed model attribution does not match the catalogue model; nothing was substituted")
+                  throw Object.assign(new Error("BROWSER_ARENA_IDENTITY_DRIFT: routed model attribution does not match the catalogue model; nothing was substituted"),
+                    { innerStage: "arena-identity-attribution" })
               } else {
                 if (this.selectors.modelSelect && model.value !== null) await selectModel(page, this.selectors, model, { preserveCurrent: true, signal })
                 if ((this.isDeepSeek || this.selectors.modelTrigger) && model.value !== null) {
@@ -6058,7 +8101,8 @@ export class BrowserRuntime {
         deadline?.assert("preflight", { dispatched: false })
         browserStage = holder.stage = "preflight"
         let verdict = await this.turnPreflight(page, profile, identity, signal,
-          { expectedDrafts })
+          { expectedDrafts, section: arenaRouting?.targetSection ?? null,
+            catalogue: available ?? null })
         if (!verdict.ok && verdict.code === "BROWSER_CAPTCHA_REQUIRED" && parallel) {
           this.notifyPause(true, entry, "preflight")
           const cleared = await waitChallengeClear(page, {
@@ -6069,7 +8113,8 @@ export class BrowserRuntime {
           this.notifyPause(false, entry, "preflight")
           if (!cleared) throw captchaError("preflight")
           verdict = await this.turnPreflight(page, profile, identity, signal,
-            { expectedDrafts })
+            { expectedDrafts, section: arenaRouting?.targetSection ?? null,
+              catalogue: available ?? null })
         } else if (!verdict.ok && verdict.code === "BROWSER_CAPTCHA_REQUIRED" && durable) {
           const paused = await this.pauseChallenge({
             profile, identity, entry, page, checkpoint,
@@ -6077,7 +8122,8 @@ export class BrowserRuntime {
           })
           checkpoint = paused.checkpoint
           verdict = await this.turnPreflight(page, profile, identity, signal,
-            { expectedDrafts })
+            { expectedDrafts, section: arenaRouting?.targetSection ?? null,
+              catalogue: available ?? null })
           if (!verdict.ok && verdict.code === "BROWSER_CAPTCHA_REQUIRED")
             throw this.tagStall(captchaError("preflight"), checkpoint)
         } else if (!verdict.ok && durable
@@ -6152,6 +8198,11 @@ export class BrowserRuntime {
                 // time, closing the preflight-to-fill race where
                 // the user types into the shared tab.
                 expectedDrafts,
+                // H56-1: dispatch in the routed targetSection
+                // (announced fallback included), never silently in
+                // the selected row's scoped section.
+                ...(arenaRouting?.targetSection
+                  ? { section: arenaRouting.targetSection } : {}),
                 signal, timeoutMs: this.options.timeoutMs || 120_000,
                 deadline,
                 dispatchAfterTimeoutAbort: identity.freshStart && !identity.key,
@@ -6166,25 +8217,13 @@ export class BrowserRuntime {
                   this.notifyPause(active, entry, "send-and-wait")
                   if (durable && active) {
                     // Persist the paused state as soon as the
-                    // challenge is seen during generation, so a host
-                    // timeout/restart mid-pause still resumes exactly.
-                    entry.stallPersistPromise = (async () => {
-                      const current = await this.lookupCheckpoint(profile, identity)
-                      if (current?.phase === "dispatch-pending")
-                        await this.checkpointTransition(profile, identity, current,
-                          "paused-challenge", {
-                            stall: {
-                              kind: "challenge",
-                              atPhase: entry.submitted ? "during-generation" : "before-send",
-                              dispatchState: entry.submitted ? "dispatched" : "not-dispatched",
-                              since: this.stallNow(),
-                              deadline: this.stallNow() + (deadline ? deadline.challengeRemainingMs() : captchaWaitMs)
-                            },
-                            lastErrorCode: "BROWSER_CAPTCHA_REQUIRED"
-                          })
-                    })().catch((error) => {
-                      this.lastCheckpointError = String(error?.message || error).slice(0, 200)
-                    })
+                    // challenge is seen, including a flap back
+                    // after submit upgrading a pre-send
+                    // not-dispatched record to dispatched (C32-1),
+                    // so a host timeout/restart mid-pause resumes
+                    // exactly and never resends a submitted turn.
+                    this.queueChallengeStallPersist(profile, identity, entry,
+                      { captchaWaitMs, deadline })
                   }
                 },
                 beforeSubmit: parallel
@@ -6203,9 +8242,23 @@ export class BrowserRuntime {
                           // must fail closed here, never dispatch
                           // uncheckpointed or over uncertainty.
                           const refuseSubmit = (detail) => {
-                            const error = new Error(`BROWSER_TURN_UNCERTAIN: ${detail}; nothing was dispatched`)
+                            // Z1: an earlier internal send in this
+                            // host turn already landed (answers grew
+                            // past the turn baseline), so this
+                            // refusal must not stamp the whole turn
+                            // notDispatched: a host would resend it.
+                            const priorLanded = entry.answers > answersBefore
+                            const error = new Error(`BROWSER_TURN_UNCERTAIN: ${detail}; `
+                              + (priorLanded
+                                ? "this send was not dispatched, but an earlier send in this turn already reached the website; do not resend this turn"
+                                : "nothing was dispatched"))
                             Object.defineProperties(error, {
-                              notDispatched: { value: true, configurable: true },
+                              ...(priorLanded
+                                ? { notDispatched: { value: false, configurable: true },
+                                    dispatchAttempted: { value: true, configurable: true },
+                                    automaticRetry: { value: false, configurable: true },
+                                    nextStep: { value: PRIOR_DISPATCH_NEXT_STEP, configurable: true } }
+                                : { notDispatched: { value: true, configurable: true } }),
                               resumable: { value: true, configurable: true },
                               ...(current?.checkpointId
                                 ? { checkpointId: { value: current.checkpointId, configurable: true } } : {})
@@ -6265,6 +8318,15 @@ export class BrowserRuntime {
                   entry.submitted = true
                   entry.dispatches = (entry.dispatches ?? 0) + 1
                   this.consumePendingToolSchema(entry)
+                  // A pre-send challenge may have persisted paused
+                  // not-dispatched; submission now proves that
+                  // record stale, so upgrade it before any crash
+                  // can resurrect a resendable duplicate (C32-1).
+                  // Upgrade-only: a normal dispatch-pending submit
+                  // invents no challenge pause.
+                  if (durable)
+                    this.queueChallengeStallPersist(profile, identity, entry,
+                      { captchaWaitMs, deadline, upgradeOnly: true })
                 }
               }
             })
@@ -6274,11 +8336,34 @@ export class BrowserRuntime {
             const code = String(error?.message || "").split(":", 1)[0]
             if (error?.repairExhausted) {
               if (durable) {
+                // Repair exhaustion is reached only after landed
+                // answers observed in this process; a boundary
+                // refusal (e.g. a concurrent dispatched-uncertain
+                // record) is recorded exactly on the thrown error
+                // instead of swallowed, and the uncertain record
+                // itself is never overwritten.
+                let boundaryError = null
                 const recorded = await this.recordCheckpointBoundary(
                   profile, identity, entry, effectiveKeys, {
                     phase: "failed-resumable", lastErrorCode: code,
-                    event: "tool-call-repair-exhausted"
-                  }).catch(() => null)
+                    event: "tool-call-repair-exhausted",
+                    outcomeObserved: true
+                  }).catch((caught) => { boundaryError = caught; return null })
+                if (boundaryError) {
+                  this.lastCheckpointError =
+                    String(boundaryError?.message || boundaryError).slice(0, 200)
+                  throw this.tagStall(error, recorded || checkpoint, {
+                    checkpointBoundaryCode:
+                      boundaryError.checkpointCode
+                      ?? String(boundaryError?.message || "").split(":", 1)[0],
+                    ...(boundaryError.innerStage
+                      ? { checkpointBoundaryInnerStage: boundaryError.innerStage }
+                      : {}),
+                    ...(boundaryError.nextStep
+                      ? { checkpointBoundaryNextStep: boundaryError.nextStep }
+                      : {})
+                  })
+                }
                 throw this.tagStall(error, recorded || checkpoint)
               }
               throw error
@@ -6298,6 +8383,22 @@ export class BrowserRuntime {
               if (entry.submitted && current.phase === "dispatch-pending")
                 current = await this.checkpointTransition(
                   profile, identity, current, "dispatched-uncertain")
+              // In-process proof this item never submitted (onSubmit
+              // fires immediately before the single Send click and
+              // sets entry.submitted): the dispatch-pending stamp
+              // beforeSubmit wrote is provably stale, so normalize
+              // it to ready before the challenge pause. Without
+              // this, pauseForChallenge rightly distrusts a caller
+              // not-dispatched claim against a dispatch-pending
+              // checkpoint, merges it to uncertain, and a repair
+              // prompt blocked pre-submit by a challenge could
+              // never resume exactly after clearance. A submitted
+              // item keeps dispatched-uncertain above, untouched.
+              if (challenge && !entry.submitted
+                && current.phase === "dispatch-pending")
+                current = await this.checkpointTransition(
+                  profile, identity, current, "ready",
+                  { stall: null, lastErrorCode: null })
               if (challenge) {
                 const remaining = deadline
                   ? deadline.challengeRemainingMs() : captchaWaitMs
@@ -6382,7 +8483,7 @@ export class BrowserRuntime {
                       }).catch(() => reconciled.checkpoint)
                     entry.submitted = false
                     entry.resumeDraft = false
-                    pool.clearUncertain(effectiveKeys, identity.agent, identity.model)
+                    pool.clearUncertain(effectiveKeys, identity.agent, identity.model, entry)
                     throw this.tagStall(stampPreciseRefusal(error), failed)
                   }
                   this.assertInternalResumable(entry, effectiveKeys, reconciled.checkpoint)
@@ -6391,7 +8492,7 @@ export class BrowserRuntime {
                   // item — never the original host prompt.
                   entry.submitted = false
                   entry.resumeDraft = true
-                  pool.clearUncertain(effectiveKeys, identity.agent, identity.model)
+                  pool.clearUncertain(effectiveKeys, identity.agent, identity.model, entry)
                   checkpoint = reconciled.checkpoint
                   if (dispatchAttempt >= 1)
                     throw this.tagStall(new Error("BROWSER_TURN_UNCERTAIN"), checkpoint)
@@ -6400,7 +8501,7 @@ export class BrowserRuntime {
                 }
                 if (reconciled.outcome === "site-refused") {
                   entry.submitted = false
-                  pool.clearUncertain(effectiveKeys, identity.agent, identity.model)
+                  pool.clearUncertain(effectiveKeys, identity.agent, identity.model, entry)
                   // The precise refusal (418/quota metadata) is the
                   // error; a generic replacement would lose it. The
                   // submitted dispatch stays truthful on the error
@@ -6413,7 +8514,15 @@ export class BrowserRuntime {
                 }
               }
             }
-            if (durable && error?.notDispatched) {
+            if (durable && (error?.notDispatched
+              || (error?.itemNotDispatched && !entry.submitted))) {
+              // Whole-turn notDispatched, or this internal item
+              // proven never dispatched after a prior landed send
+              // (itemNotDispatched, stamped by
+              // stampPriorDispatchTruth): the dispatch-pending
+              // stamp is provably stale, normalize to ready. The
+              // thrown error keeps prior-dispatch truth for the
+              // host turn as a whole.
               let current = await this.lookupCheckpoint(profile, identity)
               if (current?.phase === "dispatch-pending")
                 current = await this.checkpointTransition(
@@ -6440,16 +8549,25 @@ export class BrowserRuntime {
         // Timeline order: every turn event lands before the outer
         // chat operation's terminal event.
         await turnRecorder?.flush()
-        if (durable) this.tracker(profile, identity).consecutiveStalls = 0
+        if (durable) {
+          this.tracker(profile, identity).consecutiveStalls = 0
+          // A landed turn proves the site accepts this profile
+          // again; the shared hard-stop streak resets with it.
+          const profilePacing = this.shared.profilePacing?.get(profile)
+          if (profilePacing) profilePacing.consecutiveStalls = 0
+        }
         if (parallel) pool.releaseWarm(page)
         signal?.throwIfAborted()
         return { text, toolCall, conversationId: entry.id, cached: false,
           dispatchCount: result.dispatchCount ?? 1, completionStable: true,
           onlyNewTurnSent: !!found, answerCountBefore: answersBefore,
           answerCountAfter: entry.answers,
-          guardDecision: result.guardDecision ?? entry.guardDecision ?? null,
-          guardEscalations: result.guardEscalations
-            ?? result.guardDecision?.escalations ?? [],
+          guardDecision: codedGuardDecision(
+            result.guardDecision ?? entry.guardDecision),
+          guardEscalations: codedGuardEscalations(
+            result.guardDecision ?? entry.guardDecision,
+            result.guardEscalations
+              ?? result.guardDecision?.escalations),
           ...(compactionResult ? { compaction: { record: compactionResult.record } } : {}),
           ...(arenaRouting ? { arenaRouting } : {}) }
       } catch (error) {
@@ -6464,6 +8582,17 @@ export class BrowserRuntime {
           (entry?.dispatches ?? 0) - dispatchBaseline)
         const dispatchCount = Number.isInteger(error?.dispatchCount)
           ? error.dispatchCount : dispatchAttempts
+        // Z1: notDispatched on a later internal send must not
+        // launder a prior landed send in this host turn. Prior
+        // proof: answers grew past the turn baseline, or the tool
+        // loop attempted more than one send (a second send exists
+        // only after a landed answer). A single send proven not
+        // delivered keeps notDispatched exactly.
+        const priorLanded = !!entry && (entry.answers > answersBefore
+          || (entry.toolTurnState?.sends ?? 0) > 1
+          || (entry.lastToolLoop?.sends ?? 0) > 1)
+        if (error?.notDispatched === true && priorLanded)
+          stampPriorDispatchTruth(error, Math.max(dispatchCount, 1))
         const dispatched = error?.notDispatched !== true
           && (error?.dispatchAttempted === true
             || entry?.submitted === true || dispatchAttempts > 0)
@@ -6591,16 +8720,16 @@ export class BrowserRuntime {
       if (!operationStarted) await settleHandle(error)
       if (error instanceof Error && Object.isExtensible(error)) {
         const tracker = durable ? this.tracker(profile, identity) : null
+        // H24-6: ambient challenge state of OTHER conversations
+        // must not overstate this turn; only its own tracker.
         const serialChallengeWaiting = tracker?.paused === "challenge"
-          || [...this.stallTrackers.values()].some((item) =>
-            item.profile === profile && item.paused === "challenge")
         const checkpointId = error.checkpointId || holder.checkpointId || tracker?.checkpointId || null
         Object.defineProperties(error, {
           ...(signal?.aborted && !(error.checkpointId && error.resumable)
             ? { hostAborted: { value: true, configurable: true } } : {}),
           ...(!error.browserStage && holder.stage
             ? { browserStage: { value: holder.stage, configurable: true } } : {}),
-          ...((this.challengeGates.get(profile)?.pages.size || serialChallengeWaiting)
+          ...((challengeGateLive(this.challengeGates.get(profile)) || serialChallengeWaiting)
               && !error.challengeWaiting
             ? { challengeWaiting: { value: true, configurable: true } } : {}),
           ...(checkpointId && !error.checkpointId
@@ -6649,7 +8778,7 @@ export class BrowserRuntime {
       entry.resumeDraft = false
       entry.repairExhaustedKeys = [...keys]
       entry.repairExhaustedCode = "BROWSER_TURN_UNCERTAIN"
-      pool.clearUncertain(keys, entry.agent, entry.model)
+      pool.clearUncertain(keys, entry.agent, entry.model, entry)
       const error = new Error(internalRestart
         ? `BROWSER_TURN_UNCERTAIN: an internal ${internalPhase.kind} answer landed but its state machine cannot be resumed after restart; it was not returned as the final answer and the turn will not be resent; send a new deliberate message to continue`
         : "BROWSER_TURN_UNCERTAIN: an internal tool-result delivery answer landed but its delivery state cannot be resumed; it was not returned as the final answer and the turn will not be resent; send a new deliberate message to continue")
@@ -6664,45 +8793,39 @@ export class BrowserRuntime {
       })
       throw error
     }
-    const classified = classifySiteToolResponse(text, toolPolicy)
-    const toolCall = classified.kind === "tool-call" ? classified.toolCall : null
-    const assistantMessage = toolCall ? hostAssistantMessage(toolCall) : { role: "assistant", content: text }
-    entry.answers = Math.max(0, reconciled.checkpoint.history.answerCount - 1)
-    const guardDecision = this.observeGuardAnswer(entry, text, toolPolicy, classified)
-    // A landed answer cannot be repair-turned, so repair, stop,
-    // escalations and any unexpected decision all refuse precise
-    // BEFORE pool completion: a cached exact retry must never
-    // resurrect a refused tool call.
-    const guardEscalations = Array.isArray(guardDecision?.escalations)
-      ? guardDecision.escalations : []
-    const guardRefused = guardEscalations.length > 0
-      || (toolCall
-        ? guardDecision?.action !== "allow"
-        : !!toolPolicy?.enabled && guardDecision?.action !== "accept")
-    if (guardRefused) {
-      const code = guardEscalations.length
-          && ["allow", "accept"].includes(guardDecision?.action)
-        ? "BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED"
-        : guardDecision?.code || "BROWSER_AGENT_GUARD_INVALID_INPUT"
-      const alreadyRecorded = entry.answers
-          >= reconciled.checkpoint.history.answerCount
-        && entry.answerHashes.at(-1) === digest(text)
-        && entry.answersAtDispatch
-          !== reconciled.checkpoint.history.answerCount - 1
-      entry.answers = Math.max(entry.answers, reconciled.checkpoint.history.answerCount)
+    // H59-6: repair-classified envelopes refuse here exactly
+    // like guard refusals; they never complete as final text and
+    // never reach the durable turn-complete persist below.
+    const alreadyRecorded = entry.answers
+        >= reconciled.checkpoint.history.answerCount
+      && entry.answerHashes.at(-1) === digest(text)
+      && entry.answersAtDispatch
+        !== reconciled.checkpoint.history.answerCount - 1
+    // H78-7: an already-recorded landing keeps its exact count
+    // and hash; complete() must not count/hash it again.
+    entry.answers = alreadyRecorded
+      ? reconciled.checkpoint.history.answerCount
+      : Math.max(0, reconciled.checkpoint.history.answerCount - 1)
+    const assessed = this.assessLandedAnswer(entry, text, toolPolicy)
+    const { toolCall, guardDecision, guardEscalations } = assessed
+    const assistantMessage = toolCall ? hostAssistantMessage(toolCall)
+      : { role: "assistant", content: text }
+    if (assessed.refusal) {
+      const code = assessed.refusal.code
+      entry.answers = Math.max(entry.answers,
+        reconciled.checkpoint.history.answerCount)
       if (!alreadyRecorded) appendAnswerHash(entry, digest(text))
       entry.submitted = false
       entry.resumeDraft = false
+      entry.awaitingToolCallId = null
+      entry.awaitingToolCallName = null
       entry.repairExhaustedKeys = [...keys]
       entry.repairExhaustedCode = code
-      const error = this.guardRefusalError({ ...guardDecision, code })
-      Object.defineProperties(error, {
-        repairExhausted: { value: true, configurable: true },
-        resumable: { value: true, configurable: true }
-      })
-      throw error
+      pool.clearUncertain(keys, entry.agent, entry.model, entry)
+      throw this.landedRefusalError(assessed.refusal, "landed-turn")
     }
-    pool.complete(entry, keys, text, assistantMessage)
+    pool.complete(entry, keys, text, assistantMessage,
+      { alreadyRecorded })
     entry.awaitingToolCallName = toolCall ? toolCall.function.name : null
     entry.submitted = false
     entry.resumeDraft = false
@@ -6713,8 +8836,10 @@ export class BrowserRuntime {
       awaitingToolCallId: toolCall?.id ?? null,
       awaitingToolCallName: toolCall?.function.name ?? null
     })
-    return { text, toolCall, assistantMessage, guardDecision,
-      guardEscalations }
+    return { text, toolCall, assistantMessage,
+      guardDecision: codedGuardDecision(guardDecision),
+      guardEscalations: codedGuardEscalations(
+        guardDecision, guardEscalations) }
   }
   // Checkpoint observer snapshot at boundaries and pause/resume
   // points. Persistence happens in the flow before this is emitted
@@ -6833,9 +8958,10 @@ export class BrowserRuntime {
       ? decision.code : "BROWSER_AGENT_GUARD_INVALID_INPUT"
     const error = new Error(code)
     Object.defineProperties(error, {
-      guardDecision: { value: decision ?? null, configurable: true },
+      guardDecision: { value: codedGuardDecision(decision),
+        configurable: true },
       guardEscalations: {
-        value: Array.isArray(decision?.escalations) ? decision.escalations : [],
+        value: codedGuardEscalations(decision, decision?.escalations),
         configurable: true
       }
     })
@@ -7095,13 +9221,17 @@ export class BrowserRuntime {
     }
     const queue = state.queue
     chunk = state.chunk
+    // H78-7: capture the landed-recorded proof at loop top. The
+    // old recordAnswer compared against state.landedText after
+    // the loop had already cleared it, so a resumed landed answer
+    // was counted and hashed a second time on every path.
+    let landedAlreadyRecorded = false
     const recordAnswer = (text) => {
-      // A landed internal answer was already recorded exactly once
-      // by prepareLandedResume before the resume claim.
-      if (!(state.landedRecorded && text === state.landedText)) {
+      if (!landedAlreadyRecorded) {
         appendAnswerHash(entry, digest(text))
         entry.answers++
       }
+      landedAlreadyRecorded = false
       state.landedRecorded = false
       entry.submitted = false
       entry.resumeDraft = false
@@ -7113,13 +9243,60 @@ export class BrowserRuntime {
       state, nextItem, prompt, state.sends + 1)
     const recordRepairBoundary = async (event, internalPhase = undefined) => {
       if (checkpointContext) {
-        await this.recordCheckpointBoundary(
-          checkpointContext.profile, checkpointContext.identity, entry, keys,
-          { phase: "ready", event, preservePendingToolCall: true, internalPhase }
-        ).catch((error) => {
-          this.lastCheckpointError = String(error?.message || error).slice(0, 200)
-        })
+        // The landed answer that queued this repair was observed
+        // in this process, which is what may clear reconciliation
+        // proof — never a dispatched-uncertain record. A boundary
+        // failure is surfaced exactly (code/innerStage/nextStep
+        // preserved) and fails closed before the repair dispatch:
+        // dispatching the repair without its durable stamp would
+        // let a restart launder it into a host turn or a resend.
+        try {
+          await this.recordCheckpointBoundary(
+            checkpointContext.profile, checkpointContext.identity, entry, keys,
+            { phase: "ready", event, preservePendingToolCall: true,
+              internalPhase, outcomeObserved: true })
+        } catch (error) {
+          this.lastCheckpointError =
+            String(error?.message || error).slice(0, 200)
+          if (error instanceof Error && Object.isExtensible(error))
+            Object.defineProperties(error, {
+              ...(error.resumable === undefined
+                ? { resumable: { value: true, configurable: true } } : {}),
+              automaticRetry: { value: false, configurable: true },
+              // Prior sends in this turn already reached the
+              // website; never stamp this failure not-dispatched.
+              ...(state.sends > 0 ? {
+                notDispatched: { value: false, configurable: true },
+                dispatchAttempted: { value: true, configurable: true },
+                dispatchCount: { value: state.sends, configurable: true }
+              } : {}),
+              ...(error.nextStep || state.sends === 0 ? {}
+                : { nextStep: { value: PRIOR_DISPATCH_NEXT_STEP,
+                    configurable: true } })
+            })
+          throw error
+        }
       } else this.emitCheckpoint(event, entry, { phase: "repair" })
+    }
+    // K28-1: retain the queued repair/resend item as the pending
+    // item BEFORE its durable repair-boundary write. The old order
+    // (boundary first, queue.unshift after) dropped the item when
+    // the write failed: pending was already cleared and the repair
+    // was in no queue, so a resume dispatched the NEXT queued item
+    // (chunk part 2 with part 1 never acked) or terminally failed.
+    // As pending with entry.submitted false, every resume path
+    // (claim, checkpoint guard, loop re-entry) already recognizes
+    // it and re-queues it at the head; the pre-dispatch internal
+    // boundary re-stamps it durably and still fails closed before
+    // dispatch if the write keeps failing. On boundary success
+    // the loop top re-queues pending exactly as a resume would.
+    const queueRepairBoundary = async (event, item, stampPrompt) => {
+      if (queue[0] === item) queue.shift()
+      state.pending = item
+      state.pendingPrompt = item.prompt
+        + (item.final && !item.instructionsIncluded
+          ? state.instructions : "")
+      await recordRepairBoundary(event, stampFor(item, stampPrompt))
     }
     // Durable internal-turn boundary before each internal dispatch
     // (R3): checkpoint history (answer count/hashes, host keys)
@@ -7164,9 +9341,34 @@ export class BrowserRuntime {
           checkpointContext.profile, checkpointContext.identity, entry, keys,
           { phase: boundaryPhase,
             event: "internal-turn-dispatch", preservePendingToolCall: true,
-            internalPhase: stampFor(item, prompt) })
+            internalPhase: stampFor(item, prompt),
+            // The pre-guard above proved the landed outcome (or a
+            // provably undispatched pause); CAS on that exact
+            // version so a concurrent uncertain record between the
+            // guard and this write conflicts instead of clearing.
+            outcomeObserved: true, expectedSequence: checkpoint.sequence })
       } catch (error) {
-        if (error instanceof Error && Object.isExtensible(error)
+        // Z1: this boundary runs before an internal send; when a
+        // prior send already landed (state.sends > 0 here, since a
+        // repair/chunk item exists only after a landed answer),
+        // stamping notDispatched would launder the whole turn to
+        // "never sent" and invite a duplicate resend. Stamp the
+        // prior-dispatch truth instead, preserving innerStage.
+        if (state.sends > 0) {
+          // Preserve an exact checkpoint nextStep (CAS/boundary
+          // refusal) over the generic prior-dispatch guidance.
+          const exactNextStep = error?.nextStep
+          stampPriorDispatchTruth(error, state.sends)
+          if (exactNextStep && error instanceof Error
+            && Object.isExtensible(error))
+            Object.defineProperty(error, "nextStep",
+              { value: exactNextStep, configurable: true })
+          if (error instanceof Error && Object.isExtensible(error)
+            && error.resumable === undefined)
+            Object.defineProperties(error, {
+              resumable: { value: true, configurable: true }
+            })
+        } else if (error instanceof Error && Object.isExtensible(error)
           && error.notDispatched === undefined)
           Object.defineProperties(error, {
             notDispatched: { value: true, configurable: true },
@@ -7217,9 +9419,11 @@ export class BrowserRuntime {
       state.markerRepairs + state.guardRepairs + state.ackRepairs
     for (;;) {
       let item, text
+      landedAlreadyRecorded = false
       if (state.landedText !== null && state.pending) {
         item = state.pending
         text = state.landedText
+        landedAlreadyRecorded = state.landedRecorded === true
         state.landedText = null
         entry.currentPrompt = state.pendingPrompt
       } else {
@@ -7254,7 +9458,15 @@ export class BrowserRuntime {
         // gets only the remaining active time, never a fresh
         // timeoutMs. Expiry before this item dispatches is precise
         // and the pending item stays resumable, never resent.
-        turnDeadline.assert(item.kind || "host", { dispatched: false })
+        // Z1: sends was just incremented for this item, so
+        // sends > 1 proves an earlier send in this turn landed;
+        // deadline expiry / a pre-dispatch failure of THIS item
+        // must then read dispatched-uncertain, never notDispatched
+        // for the whole turn (duplicate-resend risk).
+        const priorSendLanded = state.sends > 1
+        try {
+        turnDeadline.assert(item.kind || "host",
+          { dispatched: priorSendLanded })
         text = await this.sendTurn(page, {
           ...sendOptions, prompt: nextPrompt,
           deadline: turnDeadline,
@@ -7267,6 +9479,12 @@ export class BrowserRuntime {
           expectedAnswers: entry.answers,
           expectedAnswerHashes: [...entry.answerHashes]
         })
+        } catch (error) {
+          if (priorSendLanded && (error?.notDispatched === true
+            || error?.hostTurnTimeout === true))
+            stampPriorDispatchTruth(error, state.sends)
+          throw error
+        }
       }
       state.pending = null
       state.pendingPrompt = null
@@ -7295,8 +9513,8 @@ export class BrowserRuntime {
           const remaining = queue.filter((queued) => !named.includes(queued.part))
           queue.length = 0
           queue.push(...resent, ...remaining)
-          await recordRepairBoundary("tool-result-chunk-resend",
-            stampFor(resent[0], resent[0].prompt))
+          await queueRepairBoundary("tool-result-chunk-resend",
+            resent[0], resent[0].prompt)
           continue
         }
         if (++state.ackRepairs > MAX_TOOL_CALL_REPAIRS || repairsUsed() > MAX_TOOL_CALL_REPAIRS)
@@ -7307,9 +9525,8 @@ export class BrowserRuntime {
             "The tool result delivery is not complete yet. Reply with exactly this one line and nothing else:\n" +
             toolResultChunkAckLine(chunk.manifest, item.part)
         }
-        await recordRepairBoundary("tool-result-chunk-ack-repair",
-          stampFor(ackRepairItem, ackRepairItem.prompt))
-        queue.unshift(ackRepairItem)
+        await queueRepairBoundary("tool-result-chunk-ack-repair",
+          ackRepairItem, ackRepairItem.prompt)
         continue
       }
       if (chunk && !chunk.completed) {
@@ -7328,9 +9545,9 @@ export class BrowserRuntime {
           queue.push(...resent)
           if (!parsed.parts.includes(partCount))
             queue.push({ part: null, prompt: completionPrompt(), final: true, kind: "chunk-completion" })
-          await recordRepairBoundary("tool-result-chunk-resend",
-            stampFor(resent[0],
-              resent[0].prompt + (resent[0].final ? state.instructions : "")))
+          await queueRepairBoundary("tool-result-chunk-resend",
+            resent[0],
+            resent[0].prompt + (resent[0].final ? state.instructions : ""))
           continue
         }
         if (parsed?.kind === "ack") {
@@ -7342,9 +9559,8 @@ export class BrowserRuntime {
           if (++state.ackRepairs > MAX_TOOL_CALL_REPAIRS || repairsUsed() > MAX_TOOL_CALL_REPAIRS)
             throw terminal("BROWSER_TOOL_RESULT_ACK_INVALID")
           const completionItem = { part: null, prompt: completionPrompt(), final: true, kind: "chunk-completion" }
-          await recordRepairBoundary("tool-result-chunk-ack-repair",
-            stampFor(completionItem, completionItem.prompt + state.instructions))
-          queue.unshift(completionItem)
+          await queueRepairBoundary("tool-result-chunk-ack-repair",
+            completionItem, completionItem.prompt + state.instructions)
           continue
         }
         chunk.completed = true
@@ -7363,9 +9579,8 @@ export class BrowserRuntime {
               { omitFormatBlock: true })
             + "\n" + this.toolInstructionsFor(entry, toolPolicy, { repair: classified })
         }
-        await recordRepairBoundary("tool-call-repair",
-          stampFor(markerItem, markerItem.prompt))
-        queue.unshift(markerItem)
+        await queueRepairBoundary("tool-call-repair",
+          markerItem, markerItem.prompt)
         continue
       }
       if (classified.kind === "repair") {
@@ -7391,9 +9606,8 @@ export class BrowserRuntime {
             + "\n" + this.toolInstructionsFor(entry, toolPolicy,
               { repair: guardDecision })
         }
-        await recordRepairBoundary("agent-guard-repair",
-          stampFor(guardItem, guardItem.prompt))
-        queue.unshift(guardItem)
+        await queueRepairBoundary("agent-guard-repair",
+          guardItem, guardItem.prompt)
         continue
       }
       // Stop, a repair with no prompt, escalations on an allow, or
@@ -7410,6 +9624,19 @@ export class BrowserRuntime {
           : !!toolPolicy?.enabled && guardDecision?.action !== "accept")
       if (guardRefused) {
         recordAnswer(text)
+        // C32-10: the landed answer is observed, so the uncertain
+        // guard clears and the boundary records; otherwise a
+        // keyless retry loops on TURN_UNCERTAIN forever. Terminal
+        // repairExhaustedKeys still refuse the exact retry.
+        pool.clearUncertain(keys, entry.agent, entry.model, entry)
+        if (checkpointContext)
+          await this.recordCheckpointBoundary(
+            checkpointContext.profile, checkpointContext.identity,
+            entry, keys, { phase: "ready", event: "agent-guard-refused",
+              outcomeObserved: true }).catch((error) => {
+              this.lastCheckpointError =
+                String(error?.message || error).slice(0, 200)
+            })
         const code = guardEscalations.length
             && ["allow", "accept"].includes(guardDecision?.action)
           ? "BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED"
@@ -7425,7 +9652,11 @@ export class BrowserRuntime {
         markerRepairs: state.markerRepairs, guardRepairs: state.guardRepairs,
         ackRepairs: state.ackRepairs, stage: state.lastKind ?? "host" }
       entry.toolTurnState = null
-      pool.complete(entry, keys, text, assistantMessage, { internalToolTurn: true })
+      pool.complete(entry, keys, text, assistantMessage,
+        { internalToolTurn: true,
+          alreadyRecorded: landedAlreadyRecorded })
+      landedAlreadyRecorded = false
+      state.landedRecorded = false
       entry.awaitingToolCallName = toolCall ? toolCall.function.name : null
       entry.submitted = false
       entry.resumeDraft = false
@@ -7445,6 +9676,25 @@ export class BrowserRuntime {
               awaitingToolCallId: toolCall?.id ?? null,
               awaitingToolCallName: toolCall?.function.name ?? null
             })
+            // C32-3: returning success with the old checkpoint
+            // durable lets the next turn re-serve/replay from
+            // stale history. Fail precise instead: the answer
+            // landed (dispatch truth), the exact retry is
+            // terminal, a new deliberate message continues.
+            entry.repairExhaustedKeys = [...keys]
+            entry.repairExhaustedCode = "BROWSER_CHECKPOINT_BOUNDARY_FAILED"
+            const failure = new Error(
+              "BROWSER_CHECKPOINT_BOUNDARY_FAILED: the website answer landed but its completion boundary could not be persisted, so success is not claimed and the exact turn will not be resent; send a new deliberate message to continue")
+            Object.defineProperties(failure, {
+              innerStage: { value: "boundary-persist-failed", configurable: true },
+              repairExhausted: { value: true, configurable: true },
+              resumable: { value: true, configurable: true },
+              dispatchAttempted: { value: true, configurable: true },
+              dispatchCount: { value: sends, configurable: true },
+              automaticRetry: { value: false, configurable: true },
+              nextStep: { value: "do-not-resend: check the site tab for the landed answer, then send a new deliberate message", configurable: true }
+            })
+            throw failure
           })
       } else {
         this.emitCheckpoint(toolCall ? "tool-call-boundary" : "turn-complete", entry, {
@@ -7452,17 +9702,23 @@ export class BrowserRuntime {
           awaitingToolCallName: toolCall?.function.name ?? null
         })
       }
-      return { text, toolCall, assistantMessage, dispatchCount: sends, guardDecision,
-        guardEscalations: Array.isArray(guardDecision?.escalations)
-          ? guardDecision.escalations : [] }
+      return { text, toolCall, assistantMessage, dispatchCount: sends,
+        guardDecision: codedGuardDecision(guardDecision),
+        guardEscalations: codedGuardEscalations(
+          guardDecision, guardDecision?.escalations) }
     }
   }
   async sendTurn(page, options) {
     if (this.arenaCandidate) {
+      // C36-4: the expected model's own identity decides its
+      // section before any catalogue-scope default: bugModel with
+      // no profile can only report the configured catalogueScope
+      // modality, so consulting it first (and scope.modality only
+      // after) dispatched Code-identity models as Text.
       const section = options?.section
+        ?? this.arenaSectionForModel(options?.expectedModel)
         ?? this.bugModel(options?.expectedModel?.id, null).section
-        ?? (String(options?.expectedModel?.scope?.modality ?? "")
-          .toLowerCase() === "code" ? "code" : "text")
+        ?? "text"
       return this.arenaCandidateDriver.sendTurn(page,
         { ...options, section })
     }
@@ -7472,6 +9728,99 @@ export class BrowserRuntime {
     return this.isDeepSeek ? sendDeepSeekChat(page, this.site, options)
       : sendChat(page, this.site, this.selectors, options)
   }
+  // Live auth verification for model-test claims (H44-2): a claim
+  // identity carries guest/signed-in, so the probe must prove the
+  // live session actually is that state before any tier evidence
+  // is minted. Previously key.auth was never read, so one session
+  // could mint both a guest and a signed-in claim (and proof in
+  // both states unlocks the auth-blind host faces). Only reviewed
+  // readers count as proof:
+  // - Arena candidate: driver snapshot signed-in shape (unique
+  //   New Chat/composer/model trigger, zero login controls) or a
+  //   visible login control for guest; anything else unknown.
+  // - DeepSeek (login-gated, no guest chat): pageObservation
+  //   "authenticated" only; a guest claim can never verify.
+  // - Guest-mapped sites (Duck.ai/Gemma): pageObservation "guest"
+  //   functional proof (on-site, uniquely editable composer, no
+  //   login/quota gate) verifies guest only, never signed-in —
+  //   no reviewed signed-in reader exists for these maps, so a
+  //   signed-in claim fails closed unverified instead of minting.
+  // - Every other state (unknown, login-required, no managed live
+  //   tab, unreadable page) fails closed before any dispatch.
+  // Returns the verified state ("guest" | "signed-in"); throws a
+  // precise blocked code otherwise and records it in the monitor.
+  async verifyModelTestAuth(profile, key, signal) {
+    signal?.throwIfAborted()
+    const wanted = key?.auth
+    const refuse = async (code, verified, why, nextStep) => {
+      const error = new Error(`${code}: ${why}. Next step: ${nextStep}; nothing was dispatched and no claim was minted`)
+      Object.defineProperties(error, {
+        innerStage: { value: "model-test-auth-verify", configurable: true },
+        nextStep: { value: nextStep, configurable: true },
+        authState: { value: verified ?? "unknown", configurable: true },
+        notDispatched: { value: true, configurable: true },
+        dispatchAttempted: { value: false, configurable: true },
+        automaticRetry: { value: false, configurable: true }
+      })
+      await this.recordBug({ step: "model-test-auth-verify",
+        outcome: "blocked", code, innerStage: "model-test-auth-verify",
+        // Monitor closed enum: login-required records as signed-out.
+        authState: verified === "login-required" ? "signed-out"
+          : verified ?? "unknown", dispatchCount: 0 })
+        .catch(() => {})
+      throw error
+    }
+    if (!["guest", "signed-in"].includes(wanted))
+      return refuse("MODEL_TEST_AUTH_UNVERIFIED", "unknown",
+        "the model-test identity carries no explicit guest/signed-in state to verify against the live session",
+        "run the model test with an explicit auth state (guest or signed-in) matching the live session")
+    const page = [this.cataloguePages.get(profile),
+      this.connectedPages.get(profile)]
+      .find((candidate) => candidate && !candidate.isClosed()) ?? null
+    if (!page)
+      return refuse("MODEL_TEST_AUTH_UNVERIFIED", "unknown",
+        `no live managed ${this.site.label} tab is open, so the ${wanted} state cannot be verified`,
+        "connect the site or refresh models first so a managed tab is open, then run the model test again")
+    let verified = "unknown"
+    try {
+      if (this.arenaCandidate) {
+        const snap = await this.arenaCandidateDriver.snapshot(page)
+        verified = snap?.newChat?.count === 1
+          && snap?.composer?.count === 1
+          && snap?.modelTrigger?.count === 1
+          && snap?.loginCount === 0
+          ? "signed-in"
+          : snap?.loginCount > 0 ? "guest" : "unknown"
+      } else {
+        const observed = await pageObservation(page, this.site,
+          this.selectors, {})
+        const guestChat = SITE_SURFACES[this.site.id]?.auth?.guestChat
+        verified = observed.loginState === "authenticated"
+          ? "signed-in"
+          : observed.loginState === "guest" && guestChat === "mapped"
+            ? "guest"
+            : observed.loginState === "login-required"
+              ? "login-required" : "unknown"
+      }
+    } catch {
+      if (signal?.aborted) throw signal.reason
+      verified = "unknown"
+    }
+    signal?.throwIfAborted()
+    if (verified === wanted) return verified
+    if (verified === "guest" || verified === "signed-in"
+      || verified === "login-required")
+      return refuse("MODEL_TEST_AUTH_MISMATCH", verified,
+        `the live ${this.site.label} session is verified ${verified}, not ${wanted}; a ${wanted} claim cannot be minted from this session`,
+        wanted === "signed-in"
+          ? "sign in manually in the site tab, then run the signed-in model test again (or run it as guest)"
+          : "sign out or use a guest session, then run the guest model test again (or run it as signed-in)")
+    return refuse("MODEL_TEST_AUTH_UNVERIFIED", verified,
+      `the live ${this.site.label} session auth state could not be verified as ${wanted} by a reviewed reader`,
+      wanted === "signed-in"
+        ? "sign in manually in the site tab and refresh models, then run the signed-in model test again; signed-in is never claimed from an unverified session"
+        : "open the site tab as guest with a usable composer and refresh models, then run the guest model test again")
+  }
   // ---- Model-test probe adapter (model-tests.mjs probe shape) ----
   // Honest fields only: dispatch counts, cached and answer counts
   // come from the actual chatTurn result/entry; completionStable
@@ -7480,11 +9829,121 @@ export class BrowserRuntime {
   // probe.unsupported): the runtime has no disposable host
   // workspace, so L5 cannot be proven here and is never faked.
   async modelTestProbe(profile, signal) {
-    const sessions = new Map() // modelId -> {key, messages, conversationId, toolCall}
+    // modelId -> {key, messages, conversationId, toolCall, tools,
+    // identity, auth} (identity binds the session, H56-2)
+    const sessions = new Map()
+    // C36-2: the probe contract passes tools only on sendTurn;
+    // sendToolResult carries none. The session therefore retains
+    // the exact definitions (cloned, so caller mutation cannot
+    // rewrite the pending turn's schemas) and re-presents them on
+    // the tool-result turn — dropping them left chatTurn with a
+    // tool message but no tool policy: no instructions, no guard
+    // observation, and a follow-up marker read as plain text.
+    const retainedTools = (tools) => {
+      if (!Array.isArray(tools) || !tools.length) return null
+      try { return structuredClone(tools) } catch { return tools }
+    }
     const validateKey = (key) => {
-      if (!key || key.site !== this.site.id || typeof key.model !== "string")
-        throw new Error("MODEL_TEST_KEY_INVALID")
+      // H44-2: auth is part of the claim identity and must be
+      // explicit; a key without it can never be verified against
+      // the live session, so it mints nothing.
+      if (!key || key.site !== this.site.id || typeof key.model !== "string"
+        || !["guest", "signed-in"].includes(key.auth))
+        throw new Error("MODEL_TEST_KEY_INVALID: model-test key needs site, model and explicit auth (guest or signed-in) verified against the live session; nothing was dispatched")
       return key
+    }
+    // Every probe method re-verifies live auth before returning
+    // claimable evidence or dispatching: the session may have
+    // signed in/out between tiers, and one session must never
+    // mint both guest and signed-in claims.
+    const verifyAuth = (key) => this.verifyModelTestAuth(profile, key, signal)
+    // H56-2: a probe session is bound to the exact identity it
+    // was created under, including the verified auth state. The
+    // sessions map is keyed by model row only, so without this
+    // binding a conversation started as guest could be continued
+    // as signed-in (or the reverse, or under another mode/
+    // modality/provider) after the live session changed, minting
+    // a claim for an identity whose history was never proven.
+    // Reuse under a different identity refuses precise, before
+    // any dispatch, and leaves the bound session untouched; a
+    // fresh conversation for the new identity is the next step.
+    const normalizeScope = (value) => value === null || value === undefined
+      ? null
+      : String(value).trim().replace(/[-_]+/g, " ")
+        .replace(/\s+/g, " ").toLowerCase()
+    const sessionIdentity = (key, row, verifiedAuth) => JSON.stringify([
+      key.site, key.model, row.id, normalizeScope(key.mode),
+      normalizeScope(key.modality), key.provider ?? null, verifiedAuth])
+    const verifiedAuthFor = async (key) => {
+      const verified = await verifyAuth(key)
+      if (verified !== key.auth) {
+        const nextStep = "sign in or out manually in the site tab so the live session matches the model-test auth state, then run the model test again"
+        const error = new Error(
+          `MODEL_TEST_AUTH_UNVERIFIED: the live ${this.site.label} session was not verified as ${key.auth}. Next step: ${nextStep}; nothing was dispatched and no claim was minted`)
+        Object.defineProperties(error, {
+          innerStage: { value: "model-test-auth-verify", configurable: true },
+          nextStep: { value: nextStep, configurable: true },
+          authState: { value: "unknown", configurable: true },
+          notDispatched: { value: true, configurable: true },
+          dispatchAttempted: { value: false, configurable: true },
+          automaticRetry: { value: false, configurable: true }
+        })
+        throw error
+      }
+      return verified
+    }
+    // H84-10: auth verified BEFORE dispatch can change during it
+    // (sign-out/in, session expiry). Re-verify after the turn,
+    // before the answer/session state can mint a claim: a changed
+    // session invalidates the probe session identity and the
+    // answer is not returned as claimable evidence. Dispatch
+    // truth stays exact (the turn may have been sent; never
+    // resent), unlike the pre-dispatch refusal stamps.
+    const reverifyAuthAfterDispatch = async (key, session,
+      dispatchCount) => {
+      try { await verifiedAuthFor(key) } catch (error) {
+        if (session) {
+          session.identity = null
+          session.toolCall = null
+        }
+        const code = String(error?.message || "")
+          .split(":", 1)[0] || "MODEL_TEST_AUTH_UNVERIFIED"
+        const failure = new Error(
+          `${code}: the live session auth state changed or became unverifiable during the model-test turn, so its answer cannot mint a claim for ${key.auth}. Next step: start a fresh model-test conversation under the verified auth state and re-prove its tiers; do not resend this turn`)
+        Object.defineProperties(failure, {
+          innerStage: { value: "model-test-auth-reverify",
+            configurable: true },
+          nextStep: { value: "start a fresh model-test conversation under the verified auth state and re-prove its tiers; do not resend this turn", configurable: true },
+          authState: { value: error?.authState ?? "unknown",
+            configurable: true },
+          notDispatched: { value: false, configurable: true },
+          dispatchAttempted: { value: dispatchCount > 0,
+            configurable: true },
+          dispatchCount: { value: dispatchCount,
+            configurable: true },
+          automaticRetry: { value: false, configurable: true }
+        })
+        throw failure
+      }
+    }
+    const refuseSessionIdentity = async (session, verifiedAuth) => {
+      const nextStep = "start a fresh model-test conversation for this exact identity (conversation \"fresh\") and re-prove its tiers in order; the existing probe session belongs to a different verified identity and was left untouched"
+      const error = new Error(
+        `MODEL_TEST_SESSION_IDENTITY_MISMATCH: this probe session was created under a different verified identity (auth ${session.auth ?? "unknown"}) than the current ${verifiedAuth} identity, so its history cannot mint a claim for this identity. Next step: ${nextStep}; nothing was dispatched`)
+      Object.defineProperties(error, {
+        innerStage: { value: "model-test-probe-session", configurable: true },
+        nextStep: { value: nextStep, configurable: true },
+        authState: { value: verifiedAuth, configurable: true },
+        sessionAuthState: { value: session.auth ?? "unknown", configurable: true },
+        notDispatched: { value: true, configurable: true },
+        dispatchAttempted: { value: false, configurable: true },
+        automaticRetry: { value: false, configurable: true }
+      })
+      await this.recordBug({ step: "model-test-auth-verify",
+        outcome: "blocked", code: "MODEL_TEST_SESSION_IDENTITY_MISMATCH",
+        innerStage: "model-test-probe-session",
+        authState: verifiedAuth, dispatchCount: 0 }).catch(() => {})
+      throw error
     }
     const resolveKeyModel = async (key) => {
       const catalogue = await this.catalogueFor(profile, key.model, signal,
@@ -7526,7 +9985,11 @@ export class BrowserRuntime {
         answerText: "",
         conversationId: session?.conversationId ?? null,
         cached: false,
-        dispatchCount: entry?.dispatches ? 1 : 0,
+        // H24-11: exact count, never binary.
+        dispatchCount: Number.isInteger(error?.dispatchCount)
+          ? error.dispatchCount
+          : Math.max(0, (entry?.dispatches ?? 0)
+            - (session?.dispatchBaseline ?? 0)),
         answerCountBefore: session?.answerCount ?? 0,
         answerCountAfter: session?.answerCount ?? 0,
         completionStable: false,
@@ -7541,10 +10004,30 @@ export class BrowserRuntime {
       listModels: async (key) => {
         validateKey(key)
         const models = await this.models(profile, signal, { forceRefresh: true })
+        // Discovery established the managed catalogue tab; bind
+        // the listing to the verified live auth state before any
+        // L0 claim can mint from it (H44-2).
+        await verifyAuth(key)
         const meta = models.catalogue ?? null
+        // H53-3: selectable/locked are evidence, not defaults.
+        // Discovery stamps them only where classification proved
+        // them (ui catalogue rows classified selectable, DeepSeek
+        // toggle rows, enabled Arena picker rows with locked
+        // unread); a row without that evidence reports null
+        // (unknown/unproven) so L0 fails closed instead of minting
+        // a Listed claim from fabricated true/false. A locked or
+        // disabled row is proven not selectable even if a stale
+        // selectable flag rides along (strongest exclusion wins,
+        // as in classifyCatalogueRow).
+        const boolOrNull = (value) =>
+          typeof value === "boolean" ? value : null
+        await verifyAuth(key)
         return {
           models: [...models.values()].map((row) => ({
-            model: row.id, selectable: true, locked: false
+            model: row?.id,
+            selectable: row?.locked === true || row?.disabled === true
+              ? false : boolOrNull(row?.selectable),
+            locked: boolOrNull(row?.locked)
           })),
           // Completeness (incl. second-read stability and the
           // checked-identity guard in ui discovery) is proven by
@@ -7557,18 +10040,20 @@ export class BrowserRuntime {
       selectModel: async (key) => {
         validateKey(key)
         const { row } = await resolveKeyModel(key)
+        await verifyAuth(key)
         if (this.arenaCandidate || (this.isDeepSeek && row.value !== null)) {
           const pool = this.pool(profile)
           const page = await this.openConversationPage(profile, pool, signal)
           try {
             await navigateSite(page, this.site)
             if (this.arenaCandidate) {
-              const sectionId = String(row.scope?.modality ?? "")
-                .toLowerCase() === "code" ? "code" : "text"
+              // C36-4: identity-first, like every other section
+              // derivation; scope alone missed Code identities.
+              const sectionId = this.arenaSectionForModel(row) ?? "text"
               await this.arenaCandidateDriver.freshChat(page, sectionId)
               await this.arenaCandidateDriver.selectExact(page,
                 row.name, sectionId)
-              return { selectedModel: row.id,
+              await verifyAuth(key); return { selectedModel: row.id,
                 identityProof: "checked-state",
                 reverifiedAfterFill: false, dispatchCount: 0,
                 interstitial: null }
@@ -7584,7 +10069,7 @@ export class BrowserRuntime {
               .fill("model-test selection probe")
             await this.selectOnPage(page, model,
               { preserveCurrent: true, signal })
-            return { selectedModel: row.id, identityProof: "toggle-state",
+            await verifyAuth(key); return { selectedModel: row.id, identityProof: "toggle-state",
               reverifiedAfterFill: true, dispatchCount: 0, interstitial: null }
           } finally { await page.close().catch(() => {}) }
         }
@@ -7608,7 +10093,7 @@ export class BrowserRuntime {
             })
             await selectModel(page, this.selectors, model,
               { preserveCurrent: true, signal })
-            return { selectedModel: row.id, identityProof: "selected-option",
+            await verifyAuth(key); return { selectedModel: row.id, identityProof: "selected-option",
               reverifiedAfterFill: true, dispatchCount: 0, interstitial: null }
           } finally { await page.close().catch(() => {}) }
         }
@@ -7637,7 +10122,7 @@ export class BrowserRuntime {
             })
             await selectModel(page, this.selectors, model,
               { preserveCurrent: true, allowAbsentTrigger: false, signal })
-            return { selectedModel: row.id,
+            await verifyAuth(key); return { selectedModel: row.id,
               identityProof: labelUnique ? "trigger-label" : "checked-state",
               reverifiedAfterFill: true, dispatchCount: 0, interstitial: null }
           } finally { await page.close().catch(() => {}) }
@@ -7647,21 +10132,38 @@ export class BrowserRuntime {
       sendTurn: async ({ key, prompt, conversation, tools } = {}) => {
         validateKey(key)
         const { row } = await resolveKeyModel(key)
+        const verifiedAuth = await verifiedAuthFor(key)
+        const identity = sessionIdentity(key, row, verifiedAuth)
         let session = sessions.get(row.id)
+        // H56-2: continuation reuses history, so it is only the
+        // same conversation under the exact bound identity.
+        if (conversation === "same" && session
+          && session.identity !== identity)
+          await refuseSessionIdentity(session, verifiedAuth)
         if (conversation !== "same" || !session) {
           if (session?.key)
             await this.closeConversation(profile, session.key, "").catch(() => {})
           session = { key: `model-test-${randomUUID()}`, messages: [],
-            conversationId: null, toolCall: null, answerCount: 0 }
+            conversationId: null, toolCall: null, answerCount: 0,
+            tools: null, identity, auth: verifiedAuth, dispatchBaseline: 0 }
           sessions.set(row.id, session)
         }
+        // The latest sendTurn defines the session tool set: a
+        // tool-less turn clears it so schemas never leak into a
+        // plain continuation, a tool turn retains them for the
+        // sendToolResult that follows (C36-2).
+        session.dispatchBaseline = this.pool(profile).entries.get(session.conversationId)?.dispatches ?? 0
+        session.tools = retainedTools(tools)
         const messages = [...session.messages, { role: "user", content: prompt }]
         try {
           const result = await this.chatTurn(profile, {
             model: row.id, messages,
-            ...(tools ? { tools, tool_choice: { type: "function",
-              function: { name: tools[0].function.name } } } : {})
+            ...(session.tools ? { tools: session.tools,
+              tool_choice: { type: "function",
+                function: { name: session.tools[0].function.name } } } : {})
           }, signal, { key: session.key, agent: "" })
+          await reverifyAuthAfterDispatch(key, session,
+            result.dispatchCount ?? (result.cached ? 0 : 1))
           session.messages = [...messages, result.toolCall
             ? { role: "assistant", content: null, tool_calls: [result.toolCall] }
             : { role: "assistant", content: result.text }]
@@ -7674,24 +10176,50 @@ export class BrowserRuntime {
           return errorResult(error, session)
         }
       },
-      sendToolResult: async ({ key, toolCall, result, instruction } = {}) => {
+      sendToolResult: async ({ key, toolCall, result, instruction, tools } = {}) => {
         validateKey(key)
         const { row } = await resolveKeyModel(key)
+        const verifiedAuth = await verifiedAuthFor(key)
         const session = sessions.get(row.id)
+        // H56-2: the pending tool call belongs to the bound
+        // identity; its result turn cannot mint under another.
+        if (session
+          && session.identity !== sessionIdentity(key, row, verifiedAuth))
+          await refuseSessionIdentity(session, verifiedAuth)
         if (!session?.toolCall)
-          throw new Error("MODEL_TEST_PROBE_INVALID: no pending tool call in this probe session")
+          throw new Error("MODEL_TEST_PROBE_INVALID: no pending tool call in this probe session; nothing was dispatched — run the tool-marker sendTurn first, then send its result")
+        const pendingName = session.toolCall.function.name
+        if (toolCall?.name !== undefined && toolCall.name !== pendingName)
+          throw new Error(`MODEL_TEST_PROBE_INVALID: tool result names ${toolCall.name} but the pending probe call is ${pendingName}; nothing was dispatched — send the result for the pending call only`)
+        // C36-2: explicit tools on this call win; otherwise the
+        // definitions retained from sendTurn ride the result turn.
+        // Neither present means the pending call cannot be
+        // continued under a tool policy — refuse precise here
+        // instead of dispatching a tool message with tools dropped.
+        const turnTools = retainedTools(tools) ?? session.tools
+        if (!turnTools)
+          throw new Error("MODEL_TEST_PROBE_INVALID: no tool definitions retained for the pending probe call; nothing was dispatched — restart the probe turn with sendTurn tools so the result turn keeps its tool policy")
+        session.tools = turnTools
         const messages = [...session.messages, {
           role: "tool", tool_call_id: session.toolCall.id,
-          name: toolCall?.name ?? session.toolCall.function.name,
+          name: pendingName,
           content: typeof result === "string" ? result : JSON.stringify(result)
         }]
         try {
           const turn = await this.chatTurn(profile, {
             model: row.id, messages,
+            // Auto, never the sendTurn forced choice: the model
+            // must be free to answer from the result (L4 expects
+            // exactly that), while a chained marker still parses
+            // under the retained schemas.
+            tools: turnTools, tool_choice: "auto",
             ...(instruction ? { tool_result_instruction: instruction } : {})
           }, signal, { key: session.key, agent: "" })
-          session.messages = [...messages,
-            { role: "assistant", content: turn.text }]
+          await reverifyAuthAfterDispatch(key, session,
+            turn.dispatchCount ?? (turn.cached ? 0 : 1))
+          session.messages = [...messages, turn.toolCall
+            ? { role: "assistant", content: null, tool_calls: [turn.toolCall] }
+            : { role: "assistant", content: turn.text }]
           session.conversationId = turn.conversationId
           session.toolCall = turn.toolCall ?? null
           session.answerCount = turn.answerCountAfter ?? session.answerCount + 1
@@ -7784,6 +10312,22 @@ export class BrowserRuntime {
       await Promise.race([teardown,
         new Promise((resolve) => { teardownTimer = setTimeout(resolve, 15_000) })])
     } finally { clearTimeout(teardownTimer) } // awaited bound: ref'd, never outlives the race
+    // G10/Z2: queued serial waiters never dispatch after dispose;
+    // shared queues/discovery/starting do not leak to a successor
+    // instance of this site.
+    for (const state of [...(this.shared.serialQueues?.values() ?? [])])
+      for (const waiter of [...state.waiters])
+        removeSerialWaiter(waiter, new Error("BROWSER_RUNTIME_CLOSED"))
+    this.shared.serialQueues?.clear()
+    this.shared.queues.clear()
+    this.shared.queueDepths.clear()
+    this.shared.discoveryInFlight.clear()
+    this.shared.starting.clear()
+    this.shared.startingIntents?.clear()
+    this.shared.durableRefresh = null
+    this.shared.durableRefreshStore = null
+    this.shared.reconcileChainDepths?.clear()
+    this.shared.pendingOperations = 0
     this.contexts.clear()
     this.catalogues.clear()
     this.cataloguePages.clear()
@@ -7794,6 +10338,7 @@ export class BrowserRuntime {
     this.probeLanes.clear()
     this.reconcileChains.clear()
     this.stallTrackers.clear()
+    this.shared.profilePacing?.clear()
     this.shared.pendingSignInProfiles.clear()
     this.shared.gateClosing.clear()
     for (const closing of this.shared.closingPromises.values())

@@ -212,10 +212,14 @@ describe("adv host conversation identity", () => {
       { conversationId: "conv-adv-b" })
     expect(next.text).toBe("OK")
     expect(chats()).toBe(2)
-    // But a dispatched turn does lock it: another scope conflicts.
-    await expect(runtime.chatTurn(runtime.profileId, body, undefined,
-      { conversationId: "conv-adv-c" }))
-      .rejects.toThrow("BROWSER_CONVERSATION_CONFLICT")
+    // A dispatched turn establishes the thread, but a fresh scope
+    // no longer conflicts with it (lane 3): it rolls the tab onto
+    // a fresh thread and dispatches live.
+    const rolled = await runtime.chatTurn(runtime.profileId, body,
+      undefined, { conversationId: "conv-adv-c" })
+    expect(rolled.text).toBe("OK")
+    expect(rolled.cached).toBe(false)
+    expect(chats()).toBe(3)
     await runtime.dispose()
   })
 })

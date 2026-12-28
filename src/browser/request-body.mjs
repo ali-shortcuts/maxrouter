@@ -5,7 +5,13 @@
 export const MAX_BRIDGE_BODY_BYTES = 2_097_152
 export async function readBridgeBody(request, body, signal) {
   signal?.throwIfAborted()
-  if (body !== undefined && body !== null) {
+  // K28-3: an explicit init.body:null clears the original
+  // Request body (fetch init semantics) instead of resurrecting
+  // and dispatching it. Only an absent body (undefined) inherits
+  // the Request stream; explicit null is an empty body, which
+  // the caller refuses as INVALID_MESSAGES before any dispatch.
+  if (body === null) return ""
+  if (body !== undefined) {
     if (body instanceof Uint8Array) {
       if (body.byteLength > MAX_BRIDGE_BODY_BYTES) throw new Error("INVALID_MESSAGES")
       // Fatal decoding: invalid UTF-8 must refuse, never become
@@ -25,7 +31,10 @@ export async function readBridgeBody(request, body, signal) {
   const reader = request.body.getReader()
   const cancel = () => { void reader.cancel().catch(() => {}) }
   const decoder = new TextDecoder("utf-8", { fatal: true })
-  let bytes = 0, text = "", complete = false
+  // B31: collect decoded chunks and join once; repeated string
+  // concatenation over many small chunks is quadratic copying.
+  let bytes = 0, complete = false
+  const parts = []
   signal?.addEventListener("abort", cancel, { once: true })
   try {
     signal?.throwIfAborted()
@@ -34,13 +43,13 @@ export async function readBridgeBody(request, body, signal) {
       signal?.throwIfAborted()
       if (done) {
         complete = true
-        try { return text + decoder.decode() }
+        try { parts.push(decoder.decode()); return parts.join("") }
         catch { throw new Error("INVALID_MESSAGES") }
       }
       if (!(value instanceof Uint8Array)) throw new Error("INVALID_MESSAGES")
       bytes += value.byteLength
       if (bytes > MAX_BRIDGE_BODY_BYTES) throw new Error("INVALID_MESSAGES")
-      try { text += decoder.decode(value, { stream: true }) }
+      try { parts.push(decoder.decode(value, { stream: true })) }
       catch { throw new Error("INVALID_MESSAGES") }
     }
   } finally {

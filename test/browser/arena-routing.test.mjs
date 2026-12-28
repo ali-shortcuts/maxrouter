@@ -178,7 +178,8 @@ test("conversation/checkpoint identity is scoped per section", () => {
   expect(switched.identity.checkpointReusable).toBe(false)
   const stayed = routeArenaRequest({ intent: "coding", availability: MAPPED,
     current: { section: "code", turnState: "idle", conversationId: "conv-1",
-      checkpointSection: "code", accountFingerprint: FP,
+      checkpointSection: "code", checkpointConversationId: "conv-1",
+      checkpointTurnState: "completed", accountFingerprint: FP,
       checkpointAccountFingerprint: FP } })
   expect(stayed.identity.newScopeRequired).toBe(false)
   expect(stayed.identity.checkpointReusable).toBe(true)

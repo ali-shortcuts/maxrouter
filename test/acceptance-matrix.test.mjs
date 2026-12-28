@@ -126,4 +126,6 @@ test("report CLI rejects out-of-bound iterations cleanly, no stack trace", () =>
     expect(run.stderr).not.toContain("MATRIX_ITERATIONS_BOUND")
     expect(run.stderr).not.toMatch(/\n\s+at\s/)
   }
-})
+  // Three real CLI processes: measured 3586ms at load ~5,
+  // 72% of the 5s default; lane load ~20-27 exceeds it.
+}, 30000)

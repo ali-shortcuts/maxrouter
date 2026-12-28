@@ -41,9 +41,13 @@ test("arena lifecycle summary keeps dispatch truth; particle records it", async 
     expect(events[0].model.label).toBe("Some Model")
   } finally { await runtime.dispose().catch(() => {}) }
 
+  // b9fef186 (sprint86 R10/H22-5): a null nested stop shape is a
+  // malformed flag (ambiguous/uncertain), so the generating-
+  // unproven shape names the absent Stop explicitly.
   const unproven = evaluateArenaTurnLifecycle({ observation: {
     assistantBefore: 0, assistantCount: 0, dispatchState: "dispatched",
-    generatingText: true, stopControl: null } })
+    generatingText: true,
+    stopControl: { visible: false, enabled: false } } })
   const runtime2 = new BrowserRuntime("arena", {})
   const events2 = []
   runtime2.bugMonitor = async (event) => { events2.push(sanitizeBugEvent(event)) }
@@ -90,7 +94,14 @@ test("conversation/tab state stops name the tab check, not send-the-file", () =>
       BROWSER_CONVERSATION_CLOSED: ["conversation-closed", "start-new-conversation"],
       BROWSER_CHAT_NOT_EMPTY: ["composer-draft-present", "clear-composer-draft-manually"],
       BROWSER_COMPOSER_NOT_EMPTY: ["composer-draft-present", "clear-composer-draft-manually"],
-      BROWSER_DISCOVERY_WOULD_DISTURB: ["state-unproven", "finish-or-close-tab-manually"]
+      BROWSER_DISCOVERY_WOULD_DISTURB: ["state-unproven", "finish-or-close-tab-manually"],
+      BROWSER_CONVERSATION_CONFLICT: ["conversation-conflict", "start-new-conversation"],
+      BROWSER_COMPOSER_MISMATCH: ["composer-draft-present", "clear-composer-draft-manually"],
+      BROWSER_SEND_DISABLED: ["send-disabled", "check-site-tab-manually"],
+      BROWSER_CONTROL_OBSTRUCTED: ["control-obstructed", "resolve-overlay-in-site-tab"],
+      BROWSER_PREFLIGHT_TAB_CLOSED: ["not-connected", "reopen-site-tab"],
+      BROWSER_PREFLIGHT_OFF_SITE: ["not-connected", "reopen-site-tab"],
+      BROWSER_SWITCH_TARGET_NOT_READY: ["owner-choice-required", "choose-section-or-model-manually"]
     }[code] || ["state-unproven", "check-site-tab-manually"]
     expect([code, event.detail.cause, event.detail.nextAction])
       .toEqual([code, ...precise])
