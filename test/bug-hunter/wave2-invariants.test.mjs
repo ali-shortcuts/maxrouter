@@ -77,6 +77,14 @@ function rng(seed) {
   }
 }
 const MARKER = "SECRET-MARKER-9f3c"
+// Checkpoint-store tests do real fsync IO (atomic write + directory
+// sync per create/transition). Under parallel lane/CI load one write
+// measured 100-200ms in this VM, so the 60-121 cycle batteries below
+// legitimately run tens of seconds; the former 25-30s explicit bounds
+// (and bun's 5s default on the smaller store tests) reported slow-but-
+// progressing IO as failures while every assertion held. This bound is
+// IO patience only: no assertion is weakened or dropped.
+const STORE_IO_TIMEOUT_MS = 120_000
 const pick = (rand, list) => list[Math.floor(rand() * list.length)]
 const int = (rand, max) => Math.floor(rand() * max)
 const hashOf = (text) => digest(String(text))
@@ -153,7 +161,7 @@ test("wave2 checkpoint: marker in every sensitive input never persists (fuzz)", 
     await store.remove(created.siteId, created.checkpointId)
   }
   expect(cases).toBe(60)
-}, 25_000)
+}, STORE_IO_TIMEOUT_MS)
 
 test("wave2 checkpoint: mutated checkpoints validate fully or fail coded, never echo", () => {
   const rand = rng(0xc4ed)
@@ -239,7 +247,7 @@ test("wave2 checkpoint: full phase-transition matrix; uncertain never returns to
   // 100 create/transition/remove cycles, each an atomic private-file
   // write: ~3 s unloaded, past Bun's 5 s default on a loaded CI box.
   // The bound is IO patience, not a weaker assertion.
-}, 30_000)
+}, STORE_IO_TIMEOUT_MS)
 
 test("wave2 checkpoint: verifyResume accepts only exact identity+history (fuzz)", () => {
   const rand = rng(0xc4ee)
@@ -293,9 +301,11 @@ test("checkpoint update mutator cannot rewrite agentHash/modelId/expiresAt ident
     siteId: "duckai", profileId: "profile-1", agent: "agent-a",
     modelId: "model-a", phase: "ready", messageKeys: [hashOf("a")]
   })
-  await rejectsCoded(store.update("duckai", created.checkpointId, (next) => {
+  const identityError = await rejectsCoded(store.update("duckai", created.checkpointId, (next) => {
     next.agentHash = hashOf("agent-b")
   }), /^BROWSER_CHECKPOINT_CONFLICT/)
+  expect(identityError.innerStage).toBe("checkpoint-cas")
+  expect(identityError.nextStep).toContain("never rewrite identity in place")
   await rejectsCoded(store.update("duckai", created.checkpointId, (next) => {
     next.modelId = "model-b"
   }), /^BROWSER_CHECKPOINT_CONFLICT/)
@@ -306,7 +316,7 @@ test("checkpoint update mutator cannot rewrite agentHash/modelId/expiresAt ident
   expect(after.agentHash).toBe(created.agentHash)
   expect(after.modelId).toBe("model-a")
   expect(after.expiresAt).toBe(created.expiresAt)
-})
+}, STORE_IO_TIMEOUT_MS)
 
 // ---------------------------------------------------------------------
 // preflight: closed code set, fail-closed unknowns, bounded pacing
@@ -562,7 +572,7 @@ test("wave2 stall: reconcileAfterStall never resends; outcomes need evidence (fu
     await store.remove("duckai", checkpoint.checkpointId)
   }
   expect(cases).toBe(60)
-}, 30000) // 60 checkpoint fsync cycles; slow disks exceed the 5s default
+}, STORE_IO_TIMEOUT_MS) // 60 checkpoint fsync cycles
 
 test("wave2 stall: pauseForChallenge persists first, notifies once sanitized, needs 2 clear reads", async () => {
   const rand = rng(0x57a3)
@@ -616,7 +626,7 @@ test("wave2 stall: pauseForChallenge persists first, notifies once sanitized, ne
     await store.remove("duckai", created.checkpointId)
   }
   expect(cases).toBe(30)
-}, 25000) // 30 checkpoint fsync cycles; slow Windows disks exceed the 5s default
+}, STORE_IO_TIMEOUT_MS) // 30 checkpoint fsync cycles
 
 test("wave2 stall: owner choice without explicit decision never switches (fuzz)", async () => {
   const rand = rng(0x57a4)
@@ -641,7 +651,7 @@ test("wave2 stall: owner choice without explicit decision never switches (fuzz)"
   expect(await store.list("gemma")).toEqual([]) // no child was created
   const after = await store.load("duckai", checkpoint.checkpointId)
   expect(after.phase).toBe("dispatched-uncertain")
-})
+}, STORE_IO_TIMEOUT_MS)
 
 test("uncertain turn survives pauseForRelogin and blocks resumeAfterRelogin", async () => {
   // pauseForRelogin overwrites stall.dispatchState with
@@ -672,7 +682,7 @@ test("uncertain turn survives pauseForRelogin and blocks resumeAfterRelogin", as
   }))
   expect((await store.load("duckai", second.checkpointId)).phase)
     .toBe("dispatched-uncertain")
-})
+}, STORE_IO_TIMEOUT_MS)
 
 test("failed owner switch from a terminal checkpoint leaves no orphan child", async () => {
   // applyOwnerChoice creates+carries the child checkpoint before
@@ -710,7 +720,7 @@ test("failed owner switch from a terminal checkpoint leaves no orphan child", as
     handoffSummary: "handoff summary"
   }))
   expect(await store.list("gemma")).toEqual([])
-})
+}, STORE_IO_TIMEOUT_MS)
 
 test("checkpoint validation error details never echo untrusted field values", () => {
   // checkpoint.mjs interpolated value.version/value.phase. A
@@ -739,39 +749,54 @@ test("wave2 model-tests: claim-key validation never echoes unknown field names",
 
 test("wave2 identity: every scope dimension separates ids; labels normalize (fuzz)", () => {
   const rand = rng(0x1de7)
-  const modes = ["Chat", "Code", "Side-by-Side", "side by side", "SIDE_BY_SIDE", null]
-  const providers = ["Provider A", "provider a", "Provider  A", null]
+  // Closed taxonomy (S18): the six non-Arena/non-DeepSeek sites have
+  // one reviewed chat surface -- mode chat-or-null, modality
+  // text-or-null, and a provider dimension only for G4F. Invented
+  // dimensions must fail coded, never mint a second identity for the
+  // same catalogue row; the dimensions that exist still separate ids.
+  const modes = ["Chat", "CHAT", " chat ", null]
+  const providers = ["Provider A", "provider a", "Provider  A"]
   const values = ["model-x", "Model-X", "model-x ", " model-x", "model-y"]
   let cases = 0
   for (let i = 0; i < 500; i++) {
+    const site = pick(rand, KNOWN_SITE_IDS.filter((s) => s !== "arena" && s !== "deepseek")) // deepseek identity is toggle-only, fuzzed separately
     const scope = {
-      site: pick(rand, KNOWN_SITE_IDS.filter((s) => s !== "arena" && s !== "deepseek")), // deepseek identity is toggle-only, fuzzed separately
-      mode: pick(rand, modes), modality: pick(rand, ["Text", "text", "Image", null]),
-      provider: pick(rand, providers), value: pick(rand, values),
+      site,
+      mode: pick(rand, modes), modality: pick(rand, ["Text", "text", " TEXT ", null]),
+      provider: site === "g4f" ? pick(rand, providers) : null,
+      value: pick(rand, values),
       name: pick(rand, ["Model X", "Other Name", null])
     }
-    if (scope.site === "g4f" && !scope.provider) scope.provider = "Provider A"
     cases++
     const identity = createModelIdentity(scope)
     expect(identity.id).toMatch(/^ui2-[0-9a-f]{32}$/)
     expect(validateModelIdentity(identity)).toBe(true)
     // Deterministic and name-independent (name is display metadata).
     expect(modelIdFor({ ...scope, name: "Renamed" })).toBe(identity.id)
-    // Changing any hashed dimension changes the id.
+    // Changing any hashed dimension that exists changes the id.
     for (const change of [
-      { site: scope.site === "duckai" ? "gemma" : "duckai" },
-      { mode: scope.mode === "Code" ? "Chat" : "Code" },
-      { modality: scope.modality === "Image" ? "Text" : "Image" },
-      { provider: scope.provider === "Provider B" ? "Provider A" : "Provider B" },
+      { site: scope.site === "duckai" ? "gemma" : "duckai", provider: null },
+      { mode: identity.mode === "chat" ? null : "Chat" },
+      { modality: identity.modality === "text" ? null : "Text" },
       { value: `${scope.value}-2` }
     ]) expect(modelIdFor({ ...scope, ...change })).not.toBe(identity.id)
+    if (scope.site === "g4f")
+      expect(modelIdFor({ ...scope, provider: "Provider B" })).not.toBe(identity.id)
+    else
+      throwsCoded(() => createModelIdentity({ ...scope, provider: "Provider B" }),
+        /^INVALID_MODEL_IDENTITY/)
+    // Invented mode/modality dimensions fail coded on these sites.
+    throwsCoded(() => createModelIdentity({ ...scope, mode: "Code" }),
+      /^INVALID_MODEL_IDENTITY/)
+    throwsCoded(() => createModelIdentity({ ...scope, modality: "Image" }),
+      /^INVALID_MODEL_IDENTITY/)
     // Mode/modality spelling variants are the same scope.
     if (scope.mode) expect(modelIdFor({
-      ...scope, mode: scope.mode.replace(/[-_ ]+/g, "-").toUpperCase()
+      ...scope, mode: scope.mode.trim().replace(/[-_ ]+/g, "-").toUpperCase()
     })).toBe(identity.id)
     // Scope key (catalogue cache) separates mode/provider, ignores value.
     expect(modelScopeKey(scope)).toBe(modelScopeKey({ ...scope, value: "anything" }))
-    expect(modelScopeKey({ ...scope, mode: "Code" }))
+    expect(modelScopeKey({ ...scope, mode: null }))
       .not.toBe(modelScopeKey({ ...scope, mode: "Chat" }))
     // Mutated identity objects do not validate.
     expect(validateModelIdentity({ ...identity, value: "forged" })).toBe(false)
@@ -1677,7 +1702,13 @@ test("wave2 guards: cycles, error streaks and step budget bound the loop", () =>
     state = recorded.state
     if (step === 2) expect(recorded.decision.action).toBe("warn")
   }
-  const guided = observeToolCall(state, { name: "tool_next", arguments: {} })
+  // H82-3: a corrected (different) call after the repeated error is
+  // the heeded guidance itself and is allowed through; repeating a
+  // call that already produced the repeated error is guided.
+  const corrected = observeToolCall(state, { name: "tool_next", arguments: {} })
+  expect(corrected.decision.action).toBe("allow")
+  const guided = observeToolCall(state,
+    { name: "tool_2", arguments: { attempt: 2 } })
   expect(guided.decision.action).toBe("repair")
   expect(guided.decision.reason).toBe("repeated-identical-error")
   // Step budget is a hard stop, and history stays bounded.

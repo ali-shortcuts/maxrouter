@@ -11,11 +11,14 @@ test("repository is English-only: no Arabic-script text in any project file (own
   // as escaped Unicode literals, which this scan does not flag.
   const failed = []
   for (const file of files(process.cwd())) {
-    if (![".md", ".mjs", ".js", ".ts", ".json", ".yml", ".yaml", ".ps1", ".html", ".css", ".txt"].includes(extname(file))) continue
+    if (![".md", ".mjs", ".js", ".ts", ".mts", ".json", ".jsonc", ".yml", ".yaml", ".ps1", ".html", ".css", ".txt"].includes(extname(file))) continue
     if (/[\u0600-\u06ff]/u.test(readFileSync(file, "utf8"))) failed.push(file)
   }
   expect(failed).toEqual([])
-})
+  // Whole-tree scan: measured 5.0s at load average ~20, over the 5s
+  // default; assertions and scan scope unchanged, budget is honest
+  // (same class as the legacy-purge scan).
+}, 120000)
 test("English documentation links resolve and no old language-suffixed report names remain", () => {
   const missing = []
   for (const file of files(process.cwd()).filter((file) => file.endsWith(".md"))) {

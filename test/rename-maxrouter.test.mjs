@@ -86,7 +86,7 @@ test("config dir: new default, legacy dual-read merge, env aliases pinned", asyn
     await writeFile(join(previous, "browser.json"),
       JSON.stringify({ sites: { gemma: { channel: "chromium" } } }))
     expect(readBrowserConfig().sites.gemma.channel).toBe("chromium")
-    // New wins per site; legacy-only sites survive the merge.
+    // New wins per option; legacy-only sites survive the merge.
     await mkdir(current, { recursive: true })
     await writeFile(join(current, "browser.json"),
       JSON.stringify({ sites: { gemma: { channel: "chromium" } } }))

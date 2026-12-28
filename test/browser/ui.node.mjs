@@ -1,13 +1,11 @@
 // Real Chromium tests against a LOCAL fixture, not a live-provider claim.
 // Set MAXROUTER_TEST_CHROMIUM to a browser executable or install with
 // npx playwright-core install chromium. No Google account is used here.
+import { uiShard } from "./ui-shard.mjs"
 import { before, after, test as nodeTest } from "node:test"
 // CI shards this long file by registration order across runners
-// (MAXROUTER_UI_SHARD=i/N); unset runs every test locally.
-const uiShardMatch = /^(\d+)\/(\d+)$/.exec(process.env.MAXROUTER_UI_SHARD || "")
-const uiShard = uiShardMatch && Number(uiShardMatch[1]) >= 1
-  && Number(uiShardMatch[1]) <= Number(uiShardMatch[2])
-  ? uiShardMatch : null
+// (MAXROUTER_UI_SHARD=i/N, validated in ui-shard.mjs); unset runs
+// every test locally.
 let uiTestIndex = 0
 const test = (name, ...args) => {
   const index = uiTestIndex++
@@ -2664,7 +2662,7 @@ test("MCP agent tools use actual browser runtime, isolate agent conversations an
   }
 })
 
-test("MCP agent recovers a new Duck.ai session only on a safe same-origin reopened tab", async () => {
+test("MCP agent never adopts a reopened user tab; explicit refresh opens a managed tab", async () => {
   const { BrowserHarness } = await import("../../src/browser/harness.mjs")
   const { createMcpServer } = await import("../../src/browser/mcp.mjs")
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js")
@@ -2716,6 +2714,20 @@ test("MCP agent recovers a new Duck.ai session only on a safe same-origin reopen
     assert.equal(submissions.length, 1, "the previous turn is never replayed on a different page")
     const reopened = await context.newPage()
     await reopened.goto(site.url)
+    // H44-3: the reopened tab is unmanaged — never adopted for
+    // chat/catalogue and never navigated. Chat refuses precise
+    // until an explicit model refresh opens MaxRouter's own
+    // managed catalogue tab in the still-open window.
+    const refused = await client.callTool({ name: "maxrouter_chat", arguments: {
+      ...firstInput, conversationId: "mcp-session-two",
+      messages: [{ role: "user", content: "independent local MCP fixture turn" }]
+    } })
+    assert.equal(refused.isError, true)
+    assert.match(JSON.parse(refused.content[0].text).error, /^BROWSER_SESSION_TAB_CLOSED/)
+    assert.equal(submissions.length, 1)
+    runtime.contexts.set(profile, context)
+    await runtime.models(profile, undefined, { forceRefresh: true })
+    assert.notEqual(runtime.cataloguePages.get(profile), reopened)
     const second = await call("maxrouter_chat", {
       ...firstInput, conversationId: "mcp-session-two",
       messages: [{ role: "user", content: "independent local MCP fixture turn" }]
@@ -4073,8 +4085,10 @@ test("fresh runtime per model test serializes on the shared tab", async () => {
 })
 
 // With no completed warm probe to reuse, a closed connected tab remains
-// a retained stop. A same-origin tab the user explicitly reopens is adopted.
-test("user-reopened same-origin tab is adopted after the connected tab closes", async () => {
+// a retained stop. A same-origin tab the user explicitly reopens is
+// unmanaged: never adopted or navigated (H44-3); an explicit model
+// refresh opens MaxRouter's own managed catalogue tab instead.
+test("user-reopened same-origin tab is never adopted after the connected tab closes", async () => {
   const { context, page, submissions } = await fixture({ customPicker: true, generationMs: 800 })
   const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 60_000 })
   runtime.context = async () => context
@@ -4087,6 +4101,11 @@ test("user-reopened same-origin tab is adopted after the connected tab closes", 
     await assert.rejects(runtime.chatTurn(profile, probe("Model A")), /BROWSER_SESSION_TAB_CLOSED/)
     const reopened = await context.newPage()
     await reopened.goto(site.url)
+    await assert.rejects(runtime.chatTurn(profile, probe("Model B")), /BROWSER_SESSION_TAB_CLOSED/)
+    assert.deepEqual(submissions, [])
+    runtime.contexts.set(profile, context)
+    await runtime.models(profile, undefined, { forceRefresh: true })
+    assert.notEqual(runtime.cataloguePages.get(profile), reopened)
     assert.equal((await runtime.chatTurn(profile, probe("Model B"))).text, "OK")
     assert.deepEqual(submissions.map((entry) => entry.model), [1])
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
@@ -4539,7 +4558,9 @@ test("duck production pushback: rate-limit after round 2 names SITE_ERROR, round
 // Sniffer proof (owner request 2026-12-16): when send resolution
 // fails, the structural snapshot names the buttons actually present
 // near the composer, carries no prompt text, and compacts into the
-// banner form. Broken label "Launch" models the next stale map.
+// banner form. Broken label "Launch" models the next stale map;
+// H61-9: unknown labels are private page text and read null, only
+// the closed UI-control vocabulary ("Tools") is named.
 test("sniffer snapshot names found buttons, sanitized, banner-compact", async () => {
   const { context, page, submissions } = await fixture({ customPicker: true, conversationLayout: true, duckSendLabel: true, generationMs: 300 })
   try {
@@ -4550,12 +4571,14 @@ test("sniffer snapshot names found buttons, sanitized, banner-compact", async ()
     assert.match(String(error?.message), /^BROWSER_LAYOUT_CHANGED: send/)
     await attachLayoutDiagnostics(error, page, { ...customSelectors, send: siteById("duckai").selectors.send })
     const labels = error.snifferSnapshot.buttons.map((button) => button.label)
-    assert.ok(labels.includes("Launch"), `snapshot labels: ${labels}`)
+    assert.ok(!labels.includes("Launch"), `snapshot labels: ${labels}`)
+    assert.ok(labels.includes(null), `snapshot labels: ${labels}`)
     assert.ok(labels.includes("Tools"), `snapshot labels: ${labels}`)
     assert.equal(error.snifferSnapshot.counts.send, 0)
     assert.equal(error.snifferSnapshot.composer.tag, "textarea")
     assert.ok(!JSON.stringify(error.snifferSnapshot).includes("SECRET-PROMPT-TEXT"))
-    assert.match(compactSnifferDetail(error.snifferSnapshot), /^ans=\d+ busy=\d+ err=\d+ btns=[A-Za-z0-9_.\-|]*Launch/)
+    assert.match(compactSnifferDetail(error.snifferSnapshot), /^ans=\d+ busy=\d+ err=\d+ btns=[A-Za-z0-9_.\-|]*Tools/)
+    assert.ok(!compactSnifferDetail(error.snifferSnapshot).includes("Launch"))
     assert.equal(error.snifferDetail, compactSnifferDetail(error.snifferSnapshot))
     assert.equal(submissions.length, 0)
   } finally { await context.close() }

@@ -773,6 +773,7 @@ test("GAP fixed G12: checkpointReusable requires current section and conversatio
   expect(routeArenaRequest({ intent: "general",
     current: { section: "text", turnState: "idle",
       conversationId: "conv-1", checkpointSection: "text",
+      checkpointConversationId: "conv-1", checkpointTurnState: "idle",
       accountFingerprint: FP, checkpointAccountFingerprint: FP },
     availability: { mappedSections: ["text"] } })
     .identity.checkpointReusable).toBe(true)

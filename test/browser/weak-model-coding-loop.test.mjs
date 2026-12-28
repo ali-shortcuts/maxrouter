@@ -389,4 +389,7 @@ test("weak model: prose claim repaired, then read -> edit -> shell/test -> final
       [join(f.workspace, "check.mjs")], { cwd: f.workspace, timeout: 10_000 })
     expect(verify.stdout).toContain("PASS greet returns hello")
   } finally { await f.dispose() }
-})
+  // Multi-turn loop plus two real node processes, each with a
+  // 10s spawn timeout already past the 5s test default; node
+  // startup measured 0.9-2.4s per spawn at load ~5.
+}, 30000)

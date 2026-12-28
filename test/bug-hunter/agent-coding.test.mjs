@@ -51,12 +51,23 @@ test("agent-coding: many parameters/constraints preserved exactly host -> plugin
 const SELECTORS = { composer: "#c", send: "#s", newChat: "#n", assistant: ".a", busy: "#busy", done: ".done", error: ".err" }
 function mockPage({ answer = "OK", truncateAt = Infinity } = {}) {
   const state = { composerValue: "", answers: [], sent: 0, submitted: 0, sentPrompt: "" }
+  // One persistent composer element: sendChat stamps its identity
+  // (__maxrouterComposerKey, H61-6 fail-closed) and re-proves the same
+  // element at dispatch, so evaluate must receive (node, arg) on the
+  // same node every call, with value/innerText tracking the draft.
+  const composerNode = {
+    isContentEditable: false,
+    get value() { return state.composerValue },
+    set value(next) { state.composerValue = next },
+    get innerText() { return state.composerValue },
+    set innerText(next) { state.composerValue = next }
+  }
   const control = (extra = {}) => {
     const locator = {
       filter: () => locator, count: async () => 1,
       isEditable: async () => true, isEnabled: async () => true,
       click: async () => {}, getAttribute: async () => null, innerText: async () => "",
-      evaluate: async (fn) => fn({ isContentEditable: false, value: state.composerValue, innerText: state.composerValue }),
+      evaluate: async (fn, arg) => fn(composerNode, arg),
       evaluateAll: async (fn) => fn([]), ...extra
     }
     return locator
@@ -88,7 +99,14 @@ function mockPage({ answer = "OK", truncateAt = Infinity } = {}) {
         fill: async (text) => { state.composerValue = text.slice(0, truncateAt) }
       })
       if (selector === SELECTORS.send || selector.startsWith("[data-maxrouter-send=")) return control({
-        click: async () => { state.sent++; state.sentPrompt = state.composerValue; state.answers.push(answer) }
+        click: async (options) => {
+          if (options?.trial) return // actionability probe, not a dispatch
+          // A real site clears the composer on dispatch; that clear
+          // beside the stamped element is the dispatch-bound evidence
+          // sendChat requires before serving the landed answer.
+          state.sent++; state.sentPrompt = state.composerValue
+          state.composerValue = ""; state.answers.push(answer)
+        }
       })
       return control()
     }

@@ -79,7 +79,8 @@ class FakeNode {
 function pickerFixture({
   rows, attribute = "data-testid", windowSize = null, scrollable = false,
   filter = null, composerInsideMenu = false, composerValue = "",
-  triggerLabel = "", onScroll = null, growOnScroll = false, unstable = false
+  triggerLabel = "", onScroll = null, growOnScroll = false, unstable = false,
+  url = "https://gemmaai.online/chat"
 } = {}) {
   const state = {
     open: true, checked: new Set(rows.filter((row) => row.checked).map((row) => row.value)),
@@ -188,7 +189,7 @@ function pickerFixture({
   }
   if (attribute === "text") SELECTORS.modelOptions = '[role="menuitem"]'
   const page = {
-    url: () => "https://gemmaai.online/chat",
+    url: () => url,
     isClosed: () => false,
     keyboard: { press: async (key) => { state.keys.push(key); if (key === "Escape") { state.open = false; trigger.attrs["aria-expanded"] = "false" } } },
     evaluate: async (fn, arg) => {
@@ -354,21 +355,26 @@ test("unstable lazy menu is incomplete instead of advertising the last partial r
 })
 
 test("scoped ui2 identity separates provider/mode, is stable, and survives rename", async () => {
+  // S18: Gemma has no provider dimension, so provider-scoped
+  // identity is proven on Arena (per-slot provider), whose
+  // taxonomy scope is Chat+Text with a provider.
+  const arena = siteById("arena")
   const rows = [row("shared", "Shared Model")]
-  const first = pickerFixture({ rows })
-  const a = await discoverUIModels(first.page, gemma, first.selectors,
+  const first = pickerFixture({ rows, url: "https://arena.ai/" })
+  const a = await discoverUIModels(first.page, arena, first.selectors,
     { ...FAST, scope: { mode: "Chat", modality: "Text", provider: "Provider A" } })
-  const second = pickerFixture({ rows })
-  const b = await discoverUIModels(second.page, gemma, second.selectors,
+  const second = pickerFixture({ rows, url: "https://arena.ai/" })
+  const b = await discoverUIModels(second.page, arena, second.selectors,
     { ...FAST, scope: { mode: "Chat", modality: "Text", provider: "Provider B" } })
-  const third = pickerFixture({ rows: [row("shared", "Renamed Model")] })
-  const c = await discoverUIModels(third.page, gemma, third.selectors,
+  const third = pickerFixture({ rows: [row("shared", "Renamed Model")],
+    url: "https://arena.ai/" })
+  const c = await discoverUIModels(third.page, arena, third.selectors,
     { ...FAST, scope: { mode: "chat", modality: "text", provider: "Provider A" } })
   expect([...a.keys()][0]).toMatch(/^ui2-[0-9a-f]{32}$/)
   expect([...a.keys()][0]).not.toBe([...b.keys()][0])
   expect([...a.keys()][0]).toBe([...c.keys()][0])
   expect([...a.values()][0].scope).toEqual(
-    { site: "gemma", mode: "chat", modality: "text", provider: "Provider A" })
+    { site: "arena", mode: "chat", modality: "text", provider: "Provider A" })
 })
 
 test("160-char truncation keeps fullName and disambiguates attribute rows", async () => {
@@ -441,14 +447,17 @@ test("selection checked proof covers the union: second checked row off-window re
   expect(state.clicks).toEqual([])
 })
 
-test("checked identity flipping during discovery is ambiguous, no list", async () => {
+test("checked identity flipping during discovery is incomplete, no list", async () => {
+  // H49-8: a checked flip mid-collection means the windows are
+  // not one snapshot, named precisely as INCOMPLETE (not the
+  // older generic AMBIGUOUS); still no list is advertised.
   const rows = [row("a", "Model A", { checked: true }), row("b", "Model B"), row("c", "Model C"), row("d", "Model D")]
   const { page, selectors } = pickerFixture({
     rows, windowSize: 2, scrollable: true,
     onScroll: (state) => { state.checked = new Set(["b"]) }
   })
   await expect(discoverUIModels(page, gemma, selectors, FAST))
-    .rejects.toThrow("BROWSER_CATALOGUE_AMBIGUOUS")
+    .rejects.toThrow("BROWSER_CATALOGUE_INCOMPLETE")
 })
 
 test("composer mutation during read-only discovery fails precise and is not cleared", async () => {
@@ -465,12 +474,15 @@ test("composer mutation during read-only discovery fails precise and is not clea
 // --- Native select ----------------------------------------------------------
 function nativeFixture(options, { busy = false, enabled = true } = {}) {
   const queried = []
+  // One persistent composer element (cycle 59 H58-3 identity stamp):
+  // a fresh object per evaluate models a remount, not a stable tab.
+  const composerNode = { isContentEditable: false, value: "", innerText: "" }
   const control = (extra = {}) => {
     const locator = {
       filter: () => locator, count: async () => 1,
       isEditable: async () => true, isEnabled: async () => true,
       getAttribute: async () => null,
-      evaluate: async (fn, arg) => fn({ isContentEditable: false, value: "", innerText: "" }, arg),
+      evaluate: async (fn, arg) => fn(composerNode, arg),
       locator: (selector) => { queried.push(selector); return control({ evaluateAll: async (fn, arg) => fn(options, arg) }) },
       ...extra
     }
@@ -537,12 +549,18 @@ test("native exact duplicates dedupe, conflicting labels ambiguous, raw disabled
 // --- Assistant surplus ------------------------------------------------------
 function surplusPage(texts) {
   const state = { composerValue: "", answers: [], sent: 0 }
+  // One persistent composer element (H58-3 identity stamp).
+  const composerNode = { isContentEditable: false,
+    get value() { return state.composerValue },
+    set value(v) { state.composerValue = v },
+    get innerText() { return state.composerValue },
+    set innerText(v) { state.composerValue = v } }
   const control = (extra = {}) => {
     const locator = {
       filter: () => locator, count: async () => 1,
       isEditable: async () => true, isEnabled: async () => true,
       click: async () => {}, getAttribute: async () => null, innerText: async () => "",
-      evaluate: async (fn) => fn({ isContentEditable: false, value: state.composerValue, innerText: state.composerValue }),
+      evaluate: async (fn, arg) => fn(composerNode, arg),
       evaluateAll: async (fn, arg) => fn([], arg),
       ...extra
     }

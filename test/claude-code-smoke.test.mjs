@@ -16,7 +16,10 @@ test("installed-client smoke requires explicit paths and redacts failures", () =
     expect(result.stderr).not.toContain("private-consumer-fixture")
     expect(result.stderr).not.toContain("ENOENT")
   }
-})
+  // Two real node processes, each with a 10s spawn timeout
+  // already past the 5s test default; measured 205ms at load
+  // ~11, lane load ~20-27 exceeds it. Assertions unchanged.
+}, 30000)
 
 test("installed-client smoke refuses a non-Claude executable and cleans its temporary project", async () => {
   const root = await mkdtemp(join(tmpdir(), "multiverse-client-smoke-guard-"))
@@ -37,4 +40,6 @@ test("installed-client smoke refuses a non-Claude executable and cleans its temp
     expect(result.stderr).not.toContain(root)
     expect(await readdir(root)).toEqual(["consumer"])
   } finally { await rm(root, { recursive: true, force: true }) }
-})
+  // One real node process with a 10s spawn timeout already
+  // past the 5s test default; measured 707ms at load ~11.
+}, 30000)

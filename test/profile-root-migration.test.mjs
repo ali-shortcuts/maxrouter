@@ -177,6 +177,36 @@ test("doctor: profile-root check names active root, migration and bundle path", 
   })
 })
 
+test("doctor: a root migration throw is a failed profile-root check, never ok:true", async () => {
+  await withHome(async (home) => {
+    const legacy = await seedLegacy(home)
+    // Pin config away from the blocked root so the config read is
+    // clean and only the migration itself fails: a regular file
+    // where ~/.local/share/maxrouter must become a directory makes
+    // ensureProfileRootMigrated throw instead of returning a state.
+    process.env.MAXROUTER_CONFIG_DIR = join(home, "cfg")
+    await mkdir(join(home, "cfg"), { recursive: true })
+    await writeFile(join(home, ".local", "share", "maxrouter"), "blocker")
+    const report = await runDoctor({
+      existingBrowserProbe: async () => ({ ok: true }),
+      browserProbe: async () => ({ chrome: true, msedge: true }) })
+    expect(report.ok).toBe(false)
+    const check = report.checks.find((entry) => entry.id === "profile-root")
+    expect(check).toBeTruthy()
+    expect(check.ok).toBe(false)
+    expect(check.warning).toBeUndefined()
+    expect(check.detail).toContain("BROWSER_PROFILE_MIGRATION_FAILED")
+    expect(check.detail).toContain("inner stage profile-root-migration")
+    expect(check.detail).toContain("run doctor again")
+    expect(check.detail).not.toContain(home)
+    expect(report.profileRoot).toEqual({ state: "migration-failed",
+      rootKind: null, legacyExists: null, migratedNow: false,
+      code: "BROWSER_PROFILE_MIGRATION_FAILED" })
+    // Nothing was moved or deleted by the failed migration.
+    expect(existsSync(legacy)).toBe(true)
+  })
+})
+
 test("MCP maxrouter_bug_bundle: no-Node route writes bundle under the new root and returns its path", async () => {
   await withHome(async (home) => {
     await seedLegacy(home)

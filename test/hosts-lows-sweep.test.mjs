@@ -79,7 +79,10 @@ test("opencode acceptance timeout is bounded against setTimeout overflow", () =>
   expect(run.stderr.toString()).toContain("between 5000 and 3600000")
   const fractional = runNode(["scripts/opencode-acceptance.mjs", "--timeout-ms", "5000.5"])
   expect(fractional.exitCode).toBe(1)
-})
+  // Two real node processes: measured 1284ms at load ~13;
+  // lane load ~20-27 exceeds the 5s default (validate-sbom
+  // single-spawn precedent). Assertions unchanged.
+}, 30000)
 
 test("build-version argv: only no-args or exactly --clean", () => {
   // Isolated copy so the test never touches the checkout's generated file.
@@ -98,7 +101,9 @@ test("build-version argv: only no-args or exactly --clean", () => {
   expect(existsSync(generated)).toBe(true)
   expect(runNode([script, "--clean"]).exitCode).toBe(0)
   expect(existsSync(generated)).toBe(false)
-})
+  // Four real node processes: measured 2640ms at load ~13,
+  // over half the 5s default before lane load ~20-27.
+}, 30000)
 
 test("examples smoke ignores the real registry (poisoned config dir)", () => {
   const poison = mkdtempSync(join(tmpdir(), "maxrouter-poison-config-"))
@@ -112,7 +117,10 @@ test("examples smoke ignores the real registry (poisoned config dir)", () => {
   // No stale seven-routes comment in the shipped DSH example.
   expect(read("examples/deepseek-harness-coding.cordis.yml"))
     .not.toContain("seven MaxRouter routes")
-})
+  // One real node process running the examples smoke, same
+  // shape as the budgeted examples.test smoke (30000); node
+  // startup measured 0.9-2.4s per spawn at load ~5.
+}, 30000)
 
 test("package-smoke isolates user state and never clobbers consumer files", () => {
   const source = read("scripts/package-smoke.mjs")
@@ -127,7 +135,9 @@ test("package-smoke isolates user state and never clobbers consumer files", () =
   // Argument discipline.
   expect(runNode(["scripts/package-smoke.mjs", "--bogus"]).exitCode).toBe(2)
   expect(runNode(["scripts/package-smoke.mjs", "a", "b"]).exitCode).toBe(2)
-})
+  // Two real node processes: measured 1374ms at load ~13;
+  // lane load ~20-27 exceeds the 5s default.
+}, 30000)
 
 test("dependabot covers npm as well as github-actions", () => {
   const dependabot = read(".github/dependabot.yml")
@@ -146,8 +156,9 @@ test("MCP bin registers signal handlers before harness creation, cap is 8 MiB pr
 })
 
 test("MCP server closes precisely on an over-cap message, exits clean on EOF", async () => {
-  const configDir = mkdtempSync(join(tmpdir(), "maxrouter-mcp-cap-"))
-  const env = { ...process.env, MAXROUTER_CONFIG_DIR: configDir }
+  const home = mkdtempSync(join(tmpdir(), "maxrouter-mcp-cap-"))
+  const env = { ...process.env, HOME: home,
+    MAXROUTER_CONFIG_DIR: join(home, "config") }
   const eof = runNode(["bin/maxrouter-mcp.mjs"], { env, stdin: new Uint8Array() })
   expect(eof.exitCode).toBe(0)
   const big = runNode(["bin/maxrouter-mcp.mjs"], {
@@ -156,7 +167,10 @@ test("MCP server closes precisely on an over-cap message, exits clean on EOF", a
   expect(big.exitCode).toBe(1)
   expect(big.stderr.toString()).toContain("MCP_MESSAGE_TOO_LARGE")
   expect(big.stdout.toString()).toBe("")
-}, 30000)
+  // Two sequential Node spawns importing the full MCP module
+  // graph; ~18s wall for one under parallel-lane load with the
+  // exit code correct. Assertions unchanged; budget is honest.
+}, 120000)
 
 test("bugs args: unknown first argument and ignored-flag combinations refused", () => {
   const home = mkdtempSync(join(tmpdir(), "maxrouter-bugs-args-"))
@@ -171,4 +185,5 @@ test("bugs args: unknown first argument and ignored-flag combinations refused", 
   }
   const valid = runNode(["bin/maxrouter.mjs", "bugs", "--json"], { env })
   expect(valid.exitCode).toBe(0)
-}, 30000)
+  // Seven sequential Node CLI spawns; see the MCP budget note.
+}, 120000)

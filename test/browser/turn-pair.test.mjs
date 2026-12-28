@@ -51,12 +51,19 @@ const assistantTurn = (answer, meta = "provider/model ") =>
 
 function mockPage({ onSend, busyMs = 300, challenge = false } = {}) {
   const state = { composerValue: "", turns: [], sent: 0, submitted: 0, sentAt: 0, prompts: [] }
+  // One persistent composer element (H58-3 identity stamp): a
+  // fresh object per evaluate models a remount, not a stable tab.
+  const composerNode = { isContentEditable: false,
+    get value() { return state.composerValue },
+    set value(v) { state.composerValue = v },
+    get innerText() { return state.composerValue },
+    set innerText(v) { state.composerValue = v } }
   const control = (extra = {}) => {
     const locator = {
       filter: () => locator, first: () => locator, waitFor: async () => {}, count: async () => 1,
       isEditable: async () => true, isEnabled: async () => true,
       click: async () => {}, getAttribute: async () => null, innerText: async () => "",
-      evaluate: async (fn) => fn({ isContentEditable: false, value: state.composerValue, innerText: state.composerValue }),
+      evaluate: async (fn, arg) => fn(composerNode, arg),
       evaluateAll: async (fn, arg) => fn([], arg),
       ...extra
     }
