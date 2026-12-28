@@ -26,6 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
       - id: classify
         env:
@@ -39,13 +40,18 @@ jobs:
           if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "docs_only=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          files=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+          files=$(git diff --no-renames --name-only "$BASE_SHA" "$HEAD_SHA")
           echo "$files"
           docs_only=true
           while IFS= read -r f; do
             [ -z "$f" ] && continue
+            # Only reviewed documentation paths are docs-only (T4):
+            # a blanket *.md match let AGENTS.md (agent policy, pinned
+            # by test/invariants.test.mjs), test fixtures and shipped
+            # integration docs skip the full suite. Anything not
+            # listed here forces the full gate.
             case "$f" in
-              docs/*|*.md) ;;
+              docs/*.md|README.md|CHANGELOG.md|CONTRIBUTING.md|SECURITY.md|.github/ISSUE_TEMPLATE/*|.github/pull_request_template.md) ;;
               *) docs_only=false ;;
             esac
           done <<< "$files"
@@ -59,15 +65,39 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
       - run: npm ci --ignore-scripts --no-audit --no-fund
-# Docs-truth tests run here too: a docs-only PR must not skip
+      # --ignore-scripts also skips bun's postinstall, leaving
+      # node_modules/.bin/bun a stub that errors instead of running
+      # the gate (always-red docs gate). Run only bun's own
+      # postinstall: it links the exact-pinned, lockfile-integrity-
+      # checked @oven platform binary already installed above. No
+      # other dependency script executes in this job; the audit
+      # jobs keep plain --ignore-scripts because they never run bun.
+      - name: link the pinned bun binary (its postinstall only)
+        run: cd node_modules/bun && node install.js
+      # --ignore-scripts also skips this package's own prepare script
+      # (npm run build), so dist/ would not exist when
+      # test/package.test.mjs asserts every `files` entry is on disk
+      # ("dist" included) and the gate would be red for every
+      # docs-only PR regardless of its content. Build explicitly:
+      # this runs only the pinned typescript compiler over this
+      # repo's sources, no dependency script executes.
+      - run: npm run build
+      # Docs-truth tests run here too: a docs-only PR must not skip
       # the examples/language/rename/version-consistency checks that
-      # exist precisely to catch documentation drift.
-      - run: ./node_modules/.bin/bun test test/version.test.mjs test/ci-security.test.mjs test/package.test.mjs test/release-ci-gate.test.mjs test/examples.test.mjs test/project-language.test.mjs test/legacy-purge.test.mjs test/rename-maxrouter.test.mjs test/version-consistency.test.mjs test/skip-budget.test.mjs
+      # exist precisely to catch documentation drift. The last three
+      # additions pin committed documentation itself: the acceptance
+      # matrix report must match docs/ACCEPTANCE-MATRIX.md exactly,
+      # no private conversation IDs may appear in docs, and the
+      # README/CHANGELOG/INSTALL-MAGPIE tool_call limitation wording
+      # must stay truthful (bug hunt cycle 22, H21-2).
+      - run: ./node_modules/.bin/bun test test/version.test.mjs test/ci-security.test.mjs test/package.test.mjs test/release-ci-gate.test.mjs test/examples.test.mjs test/project-language.test.mjs test/legacy-purge.test.mjs test/rename-maxrouter.test.mjs test/version-consistency.test.mjs test/skip-budget.test.mjs test/browser/bug-hunt-cycle13a.test.mjs test/acceptance-matrix.test.mjs test/private-ids-policy.test.mjs test/magpie-gateway-toolcall.test.mjs test/invariants.test.mjs
 
   test:
     needs: changes
@@ -92,6 +122,8 @@ jobs:
             node: 22
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
@@ -122,6 +154,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -143,6 +177,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -168,6 +204,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.22.3
@@ -226,6 +264,8 @@ jobs:
           - { label: files-3/3, file_shard: "3/3" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -239,6 +279,15 @@ jobs:
             [ "$attempt" = 3 ] && exit 1
             sleep $((attempt * 15))
           done
+      # Chromium is installed on purpose in this job, so a missing
+      # or unlaunchable browser must fail here with the exact
+      # why/where/next step instead of letting the Chromium-fixture
+      # tests skip silently and the job go green (H21-3). Local
+      # runs without the env flag are unaffected.
+      - name: Chromium fixture preflight (browser required)
+        env:
+          MAXROUTER_REQUIRE_CHROMIUM: '1'
+        run: node scripts/require-chromium.mjs
       # 12 browser runners + 11 unit/audit/types/package/windows
       # jobs = 23. One file at
       # a time per runner. ui.node.mjs is the long pole, so it is
@@ -278,6 +327,7 @@ jobs:
             test/browser/deepseek-driver.node.mjs \
             test/browser/deepseek-extension-audit.node.mjs \
             test/browser/deepseek-login-wall.node.mjs \
+            test/browser/deepseek-live-lane.node.mjs \
             test/browser/duck-busy-monitor.node.mjs \
             test/browser/duck-dispatch-ui.node.mjs \
             test/browser/duck-gemma-reverify.node.mjs \
@@ -291,10 +341,21 @@ jobs:
             test/browser/scan-arena-deepseek-ext.node.mjs \
             test/browser/simulator.node.mjs
       # Bun Chromium-fixture tests that skip in the unit matrix.
+      # Here Chromium is required (preflight above), so any skipped
+      # fixture test is a failure, never a silent green (H21-3).
       - if: matrix.label == 'files-1/3'
-        name: bun Chromium-fixture tests (files-1/3)
+        name: bun Chromium-fixture tests (files-1/3, no skips allowed)
         timeout-minutes: 10
-        run: ./node_modules/.bin/bun test test/browser/accounts-activation.test.mjs
+        env:
+          MAXROUTER_REQUIRE_CHROMIUM: '1'
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/accounts-activation.log"
+          ./node_modules/.bin/bun test test/browser/accounts-activation.test.mjs 2>&1 | tee "$log"
+          if grep -Eq '^[[:space:]]*[1-9][0-9]* skip([[:space:]]|$)' "$log"; then
+            echo "::error title=Chromium fixture tests skipped::why=fixture tests skipped in the browser job where Chromium is installed; where=bun Chromium-fixture step (files-1/3); next=check the playwright install step and the MAXROUTER_REQUIRE_CHROMIUM preflight output, then rerun"
+            exit 1
+          fi
 
   package:
     needs: changes
@@ -308,6 +369,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -341,6 +404,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -356,8 +421,9 @@ jobs:
   # setup in -NonInteractive mode (manual Load unpacked / registry
   # Yes / restart / ping printed as still-owed, never faked), then
   # uninstall dry-run and -Confirm against planted folders. This
-  # job is not in the release gate's required set yet; see the
-  # release-gate decision in README Testing.
+  # job is in the release gate's required set
+  # (scripts/release-ci-gate.mjs), so a red setup/uninstall on the
+  # exact commit blocks release.
   windows-scripts:
     needs: changes
     if: needs.changes.outputs.docs_only != 'true' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
@@ -366,6 +432,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -418,6 +486,8 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -444,6 +514,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -470,6 +542,8 @@ jobs:
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -495,6 +569,8 @@ jobs:
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -520,6 +596,8 @@ jobs:
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -545,6 +623,8 @@ jobs:
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -570,6 +650,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -595,6 +677,8 @@ jobs:
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -620,6 +704,8 @@ jobs:
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
