@@ -394,7 +394,9 @@ test("extension fixtures: visibility probe + no-pin poll wired", async () => {
   const background = await readFile(
     new URL("../../extension/background.js", import.meta.url), "utf8")
   expect(content).toContain(".find((el) => visible(el))")
-  expect(content).toContain('all("input[type=\'password\']").some(visible)')
+  // Password probe now reads the visibility-filtered control
+  // snapshot (controls(document, snapshot)), not a raw all().
+  expect(content).toContain("controls(document, snapshot).some((el) =>")
   expect(background).toContain("observedTab(message.siteId)")
   expect(background).toContain("authState")
   expect(content).toContain("guest-quota")

@@ -197,8 +197,14 @@ test("a starting context counts as live: concurrent switch to another profile is
   })
   const first = profile()
   const opening = runtime.context(first, { create: true })
-  // Let acquisition reach the launcher.
-  await new Promise((resolve) => setTimeout(resolve, 20))
+  // Let acquisition reach the launcher. A fixed sleep is racy under
+  // load: if it expires before the launcher runs, the second call
+  // registers first and the opening call is the one refused with
+  // ONE_BROWSER_SWITCH_BLOCKED. Wait for the launcher itself.
+  const deadline = Date.now() + 10_000
+  while (!releaseLaunch && Date.now() < deadline)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  expect(typeof releaseLaunch).toBe("function")
   const error = await runtime.context(profile(), { create: true })
     .catch((caught) => caught)
   expect(error.message).toContain("ONE_BROWSER_SWITCH_BLOCKED")

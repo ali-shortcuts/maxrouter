@@ -8,7 +8,8 @@ import {
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
-  EXISTING_BROWSER_EXTENSION_ID, ExistingBrowserRuntime,
+  EXISTING_BROWSER_EXTENSION_ID, EXISTING_BROWSER_EXTENSION_KEY,
+  ExistingBrowserRuntime,
   NativeMessageDecoder, existingBrowserPaths,
   sendExistingBrowserCommand, validateExistingBrowserCommand,
   validateExistingBrowserResponse
@@ -126,6 +127,24 @@ describe("existing-browser token trust", () => {
       await mkdir(join(packageRoot, "bin"), { recursive: true })
       await writeFile(join(packageRoot, "bin", "maxrouter-native-host.mjs"),
         "// fixture native host\n")
+      // Cycle 50 H49-3: setup also validates the extension half,
+      // so the crafted install path holds a complete package.
+      await mkdir(join(packageRoot, "extension"), { recursive: true })
+      await writeFile(join(packageRoot, "extension", "manifest.json"),
+        JSON.stringify({ manifest_version: 3, key: EXISTING_BROWSER_EXTENSION_KEY,
+          name: "MaxRouter Existing Browser", version: "0.8",
+          background: { service_worker: "background.js" },
+          action: { default_popup: "popup.html" },
+          permissions: ["nativeMessaging", "tabs"],
+          host_permissions: ["https://duck.ai/*", "https://g4f.dev/*", "https://askai.free/*", "https://t3.chat/*", "https://gemmaai.online/*", "https://app.infinall.ai/*", "https://arena.ai/*", "https://chat.deepseek.com/*"],
+          content_scripts: [{ js: ["content.js"],
+            matches: ["https://duck.ai/*", "https://g4f.dev/*", "https://askai.free/*", "https://t3.chat/*", "https://gemmaai.online/*", "https://app.infinall.ai/*", "https://arena.ai/*", "https://chat.deepseek.com/*"] }] }))
+      await writeFile(join(packageRoot, "extension", "background.js"),
+        "// fixture background\n")
+      await writeFile(join(packageRoot, "extension", "content.js"),
+        "// fixture content\n")
+      await writeFile(join(packageRoot, "extension", "popup.html"),
+        "<html></html>\n")
       await setupExistingBrowser(setupArgs(dir, { packageRoot }))
       const wrapper = await readFile(
         join(dir, "config", "maxrouter-native-host.sh"), "utf8")

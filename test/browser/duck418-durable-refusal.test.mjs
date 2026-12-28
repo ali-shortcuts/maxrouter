@@ -35,32 +35,66 @@ function refusal418() {
 }
 
 function fakePage(state) {
-  const node = () => ({
+  // One persistent composer element (identity stamp, H61-6) and one
+  // checked picker row in its menu container (ownership, H79-7):
+  // model selection proves Model X is already selected, then the
+  // stubbed sendTurn refusal is the only failure under test.
+  const composerNode = {
     isContentEditable: false,
     get value() { return state.composerValue }, set value(v) { state.composerValue = v },
     get innerText() { return state.composerValue }, set innerText(v) { state.composerValue = v },
     matches: () => false, getAttribute: () => null, closest: () => null,
     dispatchEvent: () => true,
     getBoundingClientRect: () => ({ width: 400, height: 40, left: 0, top: 0, right: 400, bottom: 40 })
-  })
+  }
+  const menuContainer = {
+    getAttribute: () => null, hasAttribute: () => false,
+    matches: () => false, querySelectorAll: () => [], children: [],
+    parentElement: null, getRootNode: () => ({}), contains: () => true
+  }
+  const optionNode = () => {
+    const attrs = { "data-value": "model-x", "data-testid": "model-x",
+      "aria-checked": "true", "aria-setsize": "1", "aria-posinset": "1" }
+    return {
+      innerText: "Model X", textContent: "Model X",
+      getAttribute: (name) => attrs[name] ?? null,
+      setAttribute: (name, value) => { attrs[name] = value },
+      hasAttribute: (name) => name in attrs,
+      matches: () => false,
+      closest: (selector) => /menu|listbox|dialog/.test(selector)
+        ? menuContainer : null,
+      querySelectorAll: () => [],
+      parentElement: menuContainer,
+      getRootNode: () => ({}),
+      dispatchEvent: () => true,
+      getBoundingClientRect: () => ({ width: 200, height: 32, left: 0, top: 0, right: 200, bottom: 32 })
+    }
+  }
   const locator = (selector) => {
     const self = {
       filter: () => self, first: () => self,
-      nth: (i) => ({ ...locator(selector), innerText: async () => state.answers[i] ?? "" }),
+      nth: (i) => ({ ...locator(selector),
+        innerText: async () => selector.includes("menuitem")
+          ? "Model X" : state.answers[i] ?? "" }),
       count: async () => selector.includes("chat-markdown") ? state.answers.length
-        : selector.includes("site-error") ? state.errors
-        : selector.includes("menuitem") ? 0 : 1,
+        : selector.includes("site-error") ? state.errors : 1,
       isEditable: async () => true, isEnabled: async () => true,
       click: async () => {
         if (selector.includes("Start a new chat")) { state.answers = []; state.composerValue = "" }
       },
       waitFor: async () => {}, focus: async () => {},
       fill: async (text) => { state.composerValue = text },
-      getAttribute: async () => null,
-      innerText: async () => selector.includes("aria-haspopup") ? "Model X" : "",
-      evaluate: async (fn, arg) => fn(node(), arg),
+      getAttribute: async (name) => selector.includes("aria-haspopup")
+        && name === "aria-expanded" ? "true"
+        : selector.includes("menuitem")
+          ? optionNode().getAttribute(name) : null,
+      innerText: async () => selector.includes("aria-haspopup")
+        || selector.includes("menuitem") ? "Model X" : "",
+      evaluate: async (fn, arg) => fn(
+        selector.includes("menuitem") ? optionNode() : composerNode, arg),
       evaluateAll: async (fn, arg) => selector.includes("chat-markdown")
         ? fn(state.answers.map((text) => ({ innerText: text })), arg)
+        : selector.includes("menuitem") ? fn([optionNode()], arg)
         : fn([], arg),
       locator: () => locator("nested")
     }
@@ -77,6 +111,11 @@ function fakePage(state) {
     evaluate: async (_fn, arg) => {
       if (arg && typeof arg === "object" && arg.gemmaGuestQuotaGate === true)
         return state.quota ? "guest" : false
+      // The dispatched user bubble stays visible in this thread:
+      // prompt-echo binding (H62-3) ties a refusal banner/quota
+      // gate to this turn instead of a foreign thread.
+      if (arg && typeof arg === "object" && arg.maxrouterPromptEcho === true)
+        return { exact: 1, body: 1 }
       if (typeof arg === "string" && arg.includes("recaptcha")) return false
       return null
     },
@@ -94,11 +133,17 @@ async function fixture(site) {
   const profile = randomUUID()
   const root = await mkdtemp(join(tmpdir(), "maxrouter-duck418-"))
   const runtime = new BrowserRuntime(site, { captchaWaitMs: 5_000, timeoutMs: 10_000 })
+  // Complete chat map including the reviewed picker triple: a
+  // picker-less map is never chat-ready (cycle 28, 7a28241c), so
+  // the durable-refusal path is only reachable with it present.
   runtime.selectors = {
     composer: "textarea", send: "button[aria-label=\"Send\"]",
     newChat: "button[aria-label=\"Start a new chat\"]",
     assistant: ".chat-markdown.bg-transparent.text-foreground",
-    busy: "button[aria-label^=\"Stop\"]", error: ".site-error"
+    busy: "button[aria-label^=\"Stop\"]", error: ".site-error",
+    modelTrigger: "button[aria-haspopup=\"menu\"]",
+    modelOptions: "[role=\"menuitemradio\"]",
+    modelIdAttribute: "data-value"
   }
   runtime.checkpointStore = new CheckpointStore({ root })
   runtime.stallSleep = async () => {}

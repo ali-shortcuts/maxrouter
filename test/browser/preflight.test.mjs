@@ -92,7 +92,8 @@ test("exact expected draft passes; foreign or edited draft fails closed", () => 
 })
 
 test("pageObservation matches expected drafts exactly and never leaks draft text", async () => {
-  const selectors = { composer: "#c", send: "#s", newChat: "#n", assistant: ".a", busy: "#busy" }
+  // Picker present: a picker-less map is not chat-ready (cycle 28).
+  const selectors = { composer: "#c", send: "#s", newChat: "#n", assistant: ".a", busy: "#busy", modelSelect: "#m" }
   const makePage = (composerValue) => ({
     isClosed: () => false,
     url: () => "https://duck.ai/",
@@ -153,7 +154,8 @@ test("unreadable health fails closed as unknown, never as healthy", async () => 
 })
 
 test("pageObservation reads a fixture page read-only, including challenge state", async () => {
-  const selectors = { composer: "#c", send: "#s", newChat: "#n", assistant: ".a", busy: "#busy" }
+  // Picker present: a picker-less map is not chat-ready (cycle 28).
+  const selectors = { composer: "#c", send: "#s", newChat: "#n", assistant: ".a", busy: "#busy", modelSelect: "#m" }
   const makePage = ({ challenge = false, composerValue = "" } = {}) => ({
     isClosed: () => false,
     url: () => "https://duck.ai/",
@@ -234,9 +236,14 @@ test("required auth with unknown login fails closed without requireKnownLogin", 
   expect(verdict.ok).toBe(false)
   expect(verdict.code).toBe("BROWSER_PREFLIGHT_UNKNOWN")
   expect(verdict.checks.find((check) => check.name === "login").status).toBe("fail")
-  // Guest-ok sites keep the unknown-login tolerance unless the caller
-  // explicitly requires known login.
-  expect(assessPreflight(healthy({ loginState: "unknown" }), expectation()).ok).toBe(true)
+  // Unknown login never passes, guest-ok included (cycle 16 U2):
+  // ok:true requires a proven guest/authenticated state, and the
+  // verdict names the exact unknown field plus the next step.
+  const unknown = assessPreflight(
+    healthy({ loginState: "unknown" }), expectation())
+  expect(unknown.ok).toBe(false)
+  expect(unknown.unknownFields).toEqual(["login"])
+  expect(unknown.guidance).toContain("Unknown fields: login")
   expect(assessPreflight(
     healthy({ loginState: "unknown" }), expectation({ requireKnownLogin: true })).ok).toBe(false)
 })

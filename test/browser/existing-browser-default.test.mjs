@@ -132,7 +132,8 @@ describe("existing-browser is the default path", () => {
           polls++
           return { requestId: command.requestId, ok: true, siteId: "g4f",
             state: polls < 2 ? "login-required" : "ready",
-            session: "browser-managed", guidance: "none" }
+            session: "browser-managed",
+            guidance: polls < 2 ? "manual-sign-in" : "none" }
         }
         throw new Error(`unexpected command ${command.type}`)
       }
@@ -169,7 +170,12 @@ describe("existing-browser is the default path", () => {
       expect(down.sites.every((site) => site.existingBrowser)).toBe(true)
 
       const up = await runDoctor({
-        existingBrowserProbe: async () => ({ ok: true })
+        // Pairing is proven only by equal reported versions with
+        // versionSkew false (M30-7, 02e79499); a bare ok:true is
+        // reachable-but-unproven and warns instead.
+        existingBrowserProbe: async () => ({ ok: true,
+          extensionVersion: "0.8", hostVersion: "0.8",
+          versionSkew: false })
       })
       expect(up.existingBrowserBridge.reachable).toBe(true)
       const upCheck = up.checks

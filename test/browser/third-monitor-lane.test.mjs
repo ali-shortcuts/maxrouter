@@ -24,7 +24,11 @@ const line = (seq, attempts, repeatCount) => JSON.stringify(sanitizeBugEvent({
   outcome: "failed", error: new Error("BROWSER_SITE_ERROR"),
   counts: { attempts },
   detail: { globalSeq: seq, flowKey: "0123456789abcdef",
-    ...(repeatCount ? { repeatCount, dedupe: true } : {}) } }))
+    // 3164cce2 (sprint86 H23-10): only a genuine writer-merged
+    // particle (dedupe flag + valid fingerprint) explains seq
+    // holes; a bare forged repeatCount explains nothing.
+    ...(repeatCount ? { repeatCount, dedupe: true,
+      fingerprint: "a".repeat(64) } : {}) } }))
 async function plant(root, lines) {
   const paths = bugMonitorPaths({ root })
   await mkdir(dirname(paths.events), { recursive: true, mode: 0o700 })

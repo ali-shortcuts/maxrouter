@@ -135,22 +135,34 @@ function deepSeekFakePage(brokenFinal) {
 }
 
 describe("DeepSeek post-submit asserts never claim notDispatched", () => {
-  for (const [name, broken] of [
+  // Login wall stops precisely at once. Layout drift is a
+  // transient final-scan drift (D35-9/H22-12): the candidate
+  // resets and observation continues, so a persistent drift
+  // ends only at the observe bound as dispatched/uncertain,
+  // never served and never resent. The fixture bound is
+  // therefore short (3.5s, inside an explicit 15s test budget)
+  // instead of the former 15s bound that outlived the default
+  // 5s test timeout without ever reaching its verdict.
+  for (const [name, broken, code, innerStage] of [
     ["login wall at completion", { loginWall: true, composerCount: 0,
-      composerValue: null, answers: ["OK"] }],
+      composerValue: null, answers: ["OK"] },
+      "BROWSER_LOGIN_REQUIRED", "deepseek-composer"],
     ["layout drift at completion", { composerCount: 0,
-      composerValue: null, answers: ["OK"] }]
+      composerValue: null, answers: ["OK"] },
+      "BROWSER_RESPONSE_TIMEOUT", "deepseek-answer-wait"]
   ]) {
     test(name, async () => {
       const { page, clicks } = deepSeekFakePage(broken)
       const error = await sendDeepSeekChat(page, siteById("deepseek"), {
-        prompt: "hello", expectedAnswers: 0, timeoutMs: 15_000
+        prompt: "hello", expectedAnswers: 0, timeoutMs: 3_500
       }).then(() => null, (e) => e)
       expect(clicks()).toBe(1)
       expect(error).toBeTruthy()
+      expect(error.code).toBe(code)
+      expect(error.innerStage).toBe(innerStage)
       expect(error.notDispatched).toBe(false)
       expect(error.dispatched).toBe(true)
       expect(error.message).not.toContain("nothing was dispatched")
-    })
+    }, 15_000)
   }
 })

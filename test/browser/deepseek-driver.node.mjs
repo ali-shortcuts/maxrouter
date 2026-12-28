@@ -84,7 +84,7 @@ test("chat + follow-up dispatch once each and dedupe duplicated answer text", as
   } finally { await page.close() }
 })
 
-test("ambiguous toggle styling and extra unnamed button fail closed, zero dispatch", async () => {
+test("ambiguous toggle styling fails closed; third row icon tolerated, unknown rightmost icon fails closed, zero dispatch", async () => {
   const page = await fixturePage()
   try {
     await page.evaluate(() => {
@@ -102,6 +102,18 @@ test("ambiguous toggle styling and extra unnamed button fail closed, zero dispat
       extra.className = "icon"
       document.querySelector("#send").before(extra)
     })
+    // A third unnamed row icon left of attachment+send is the
+    // tolerated live shape (2026-12-25 unnamed-buttons streak);
+    // send stays the unique rightmost row icon.
+    assert.equal((await discoverDeepSeekModels(page)).size, 4)
+    await page.evaluate(() => {
+      const voice = document.createElement("button")
+      voice.className = "icon"
+      voice.setAttribute("aria-label", "Voice input")
+      document.querySelector("#send").after(voice)
+    })
+    // An unknown-named icon right of send makes send unproven:
+    // fail closed, never click by position alone.
     await assert.rejects(discoverDeepSeekModels(page), /BROWSER_LAYOUT_CHANGED/)
     assert.equal(await page.evaluate(() => window.__dispatches), 0)
   } finally { await page.close() }

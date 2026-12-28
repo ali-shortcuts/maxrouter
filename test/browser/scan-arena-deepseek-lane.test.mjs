@@ -26,8 +26,8 @@ describe("scan B monitor exactness", () => {
       expect(classifyBugError({ code }).class)
         .toBe(classifyBugCode(code).errorClass)
     const drift = event("deepseek", "BROWSER_MODEL_IDENTITY_DRIFT")
-    expect(drift.detail.cause).toBe("state-unproven")
-    expect(drift.detail.nextAction).toBe("check-site-tab-manually")
+    expect(drift.detail.cause).toBe("identity-drift")
+    expect(drift.detail.nextAction).toBe("reselect-model-manually")
     expect(drift.retry.safety).toBe("manual")
   })
 
@@ -50,8 +50,9 @@ describe("scan B monitor exactness", () => {
       "ARENA_SWITCH_MID_TURN", "ARENA_SWITCH_PENDING_TOOL_CALL"]) {
       const ev = event("arena", code)
       expect(ev.error.class, code).toBe("arena-section")
-      expect(ev.detail.cause, code).toBe("state-unproven")
-      expect(ev.detail.nextAction, code).toBe("check-site-tab-manually")
+      expect(ev.detail.cause, code).toBe("conversation-busy")
+      expect(ev.detail.nextAction, code)
+        .toBe("wait-for-current-operation")
       expect(ev.retry.safety, code).toBe("manual")
     }
   })

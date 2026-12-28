@@ -204,9 +204,11 @@ describe("hunter update/liveness background", () => {
       siteId: "arena" })
     await flush()
     expect(bg.replies().at(-1).tabId).toBe(1)
-    // Watched tab navigates off-origin for good; tab 2 is healthy.
-    bg.tabs[0].url = "https://example.com/"
-    bg.tabs[0].title = "Example"
+    // Watched tab redirects to sign-in; tab 2 is healthy. (A
+    // readable foreign page drops the watch at once, H63-2; the
+    // grace below is the auth-shaped redirect case.)
+    bg.tabs[0].url = "https://accounts.google.com/signin"
+    bg.tabs[0].title = "Sign in"
     bg.hostSend({ type: "site-state", requestId: "req-pin-2",
       siteId: "arena" })
     await flush()

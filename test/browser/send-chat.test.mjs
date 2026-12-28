@@ -16,6 +16,21 @@ const SELECTORS = { composer: "#c", send: "#s", newChat: "#n", assistant: ".a", 
 function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill = false, clearOnSend = false, errorUntilMs = 0, busyUntilMs = 0, duplicateUntilMs = 0, sendEnableDelayMs = 0, challengeBeforeSend = false, challengeUntilMs = 0, challengeClearAfterMs = 0, initialComposer = "", sendClickError = null, enterSubmits = false, focusFails = false } = {}) {
   const startedAt = Date.now()
   const state = { composerValue: initialComposer, answers: [], sent: 0, submitted: 0, filledAt: 0, sentAt: 0, enterPresses: 0 }
+  // Persistent composer element (cycle 53 H52-2): dispatch-bound
+  // evidence is stamped on this exact element, so the mock must
+  // model one element identity across evaluate calls (with the
+  // evaluate argument forwarded), not a fresh object per read.
+  const composerNode = {
+    isContentEditable: false, readOnly: false, parentElement: null,
+    get innerText() { return state.composerValue },
+    getBoundingClientRect: () => ({ left: 0, right: 400, top: 0,
+      bottom: 50, width: 400, height: 50 }),
+    getAttribute: () => null,
+    matches: () => false
+  }
+  Object.defineProperty(composerNode, "value", {
+    get: () => state.composerValue,
+    set: (value) => { state.composerValue = value } })
   const control = (extra = {}) => {
     const locator = {
       filter: () => locator,
@@ -26,9 +41,9 @@ function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill
       focus: async () => { if (focusFails) throw new Error("focus refused") },
       getAttribute: async () => null,
       innerText: async () => "",
-      evaluate: async (fn) => fn.toString().includes("activeElement")
+      evaluate: async (fn, arg) => fn.toString().includes("activeElement")
         ? !focusFails
-        : fn({ isContentEditable: false, value: state.composerValue, innerText: state.composerValue }),
+        : fn(composerNode, arg),
       evaluateAll: async (fn) => fn([]),
       ...extra
     }
@@ -63,6 +78,14 @@ function mockPage({ fillTransform = (text) => text, answer = "OK", busyAfterFill
         // Send-candidate scan (ui.mjs resolveSendControl): the mock's
         // one send control is the map-tier candidate.
         : arg && typeof arg === "object" && arg.gemmaQuotaGate ? null
+        // Prompt echo (H46-2/H49-6): the dispatched prompt becomes
+        // visible as the user message after Send, beside the
+        // stamped composer element, which is the identity-bound
+        // evidence serving a vacuous-history answer with a
+        // retained composer draft (H52-2: static echo alone, or
+        // beside a replaced composer, no longer serves).
+        : arg && typeof arg === "object" && arg.maxrouterPromptEcho
+          ? { exact: state.sent ? 1 : 0, body: state.sent ? 1 : 0 }
         : arg && typeof arg === "object" && arg.token
           ? [{ index: 0, tier: 0, disabled: false, area: 1000 }]
           : { width: 1280, height: 800 },
@@ -286,7 +309,8 @@ test("explicit model discovery retains a catalogue page 403 stop, but re-navigat
   const runtime = new BrowserRuntime("g4f", { selectors: { assistant: ".a" } })
   const profile = "11111111-1111-4111-8111-111111111111"
   let status = 403, navigations = 0
-  const generic = { filter: () => generic, count: async () => 1, isEditable: async () => true, isEnabled: async () => true, getAttribute: async () => null, evaluate: async (fn, arg) => fn({ isContentEditable: false, value: "", innerText: "" }, arg) }
+  const genericNode = { isContentEditable: false, value: "", innerText: "" }
+  const generic = { filter: () => generic, count: async () => 1, isEditable: async () => true, isEnabled: async () => true, getAttribute: async () => null, evaluate: async (fn, arg) => fn(genericNode, arg) }
   const select = {
     ...generic,
     locator: () => ({ evaluateAll: async (fn) => fn([{ disabled: false, hidden: false, value: "auto", label: "Auto", closest: () => null }]) })

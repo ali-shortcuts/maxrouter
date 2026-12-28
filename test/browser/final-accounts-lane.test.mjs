@@ -23,6 +23,8 @@ import {
 import { GemmaPlugin, DuckAIPlugin } from "../../index.mjs"
 import { setup } from "../../opencode2.mjs"
 import { buildInfo } from "../../src/core/version.mjs"
+import { existingBrowserSocketPath }
+  from "../../src/browser/existing-browser.mjs"
 
 const NOW = 1_700_000_000_000
 const root = new URL("../../", import.meta.url)
@@ -149,13 +151,19 @@ unixOnly("second native host cannot steal the live IPC socket; stale socket is r
   const env = {
     ...process.env,
     MAXROUTER_CONFIG_DIR: configDir,
-    MAXROUTER_BROWSER_DIR: dataDir
+    MAXROUTER_BROWSER_DIR: dataDir,
+    // Pin TMPDIR explicitly: the shortened socket path derives
+    // from it, and the child must compute the identical path
+    // even if the test runner strips it from process.env.
+    TMPDIR: tmpdir()
   }
   // The native host is a Node program (the setup wrapper invokes
   // node); under bun test process.execPath is bun, not node.
   const start = () => spawn("node", [hostScript],
     { env, stdio: ["pipe", "pipe", "pipe"] })
-  const socketPath = join(dataDir, "existing-browser.sock")
+  // The host shortens over-long socket paths (sun_path cap) to a
+  // hashed temp path; derive it exactly as the host does.
+  const socketPath = existingBrowserSocketPath(dataDir, env)
   const proof = () => new Promise((resolve, reject) => {
     const socket = createConnection(socketPath)
     const timer = setTimeout(() => {
@@ -255,7 +263,7 @@ test("READINESS is current eight-site status, not a stale seven-site snapshot", 
   expect(text).not.toContain("seven-site readiness report")
   expect(text).not.toContain("Latest release is 0.2")
   expect(text).toContain("eight")
-  expect(text).toMatch(/Current status \(2026-12-22/)
+  expect(text).toMatch(/Current status \(2026-12-27/)
   // Historical sections are labelled as such, not presented current.
   expect(text).not.toContain("## Current website evidence")
 })

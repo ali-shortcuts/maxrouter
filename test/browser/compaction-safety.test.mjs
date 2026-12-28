@@ -83,14 +83,24 @@ function fakePage(state) {
     goto: async (url) => { state.navigations.push(url); state.url = url; return { status: () => 200 } },
     keyboard: { press: async () => {} },
     context: () => state.context,
-    evaluate: async (_fn, arg) => typeof arg === "string" && arg.includes("recaptcha") ? false : null,
+    // Model the dispatched user bubble: prompt-echo counts are
+    // the binding proof reconciliation requires (H56-4) when no
+    // prior answer history exists on the rollover tab.
+    evaluate: async (_fn, arg) => typeof arg === "string" && arg.includes("recaptcha") ? false
+      : arg && typeof arg === "object" && arg.maxrouterPromptEcho
+        ? { exact: state.userTurns.filter((text) =>
+            text.replace(/\s+/g, " ").trim()
+              === String(arg.prompt).replace(/\s+/g, " ").trim()).length,
+            body: 0 }
+        : null,
     locator
   }
   state.page = page
   return page
 }
 const pageState = (context) => ({
-  url: "https://gemmaai.online/chat", answers: [], composerValue: "",
+  url: "https://gemmaai.online/chat", answers: [], userTurns: [],
+  composerValue: "",
   closed: false, clicks: [], navigations: [], context
 })
 
@@ -115,6 +125,7 @@ async function fixture(options = {}) {
   runtime.sendTurn = async (page, sendOptions) => {
     await sendOptions.beforeSubmit?.()
     sends.push({ page, prompt: sendOptions.prompt })
+    page.state.userTurns.push(sendOptions.prompt)
     sendOptions.onSubmit?.()
     page.state.composerValue = ""
     const text = await script(sends.length, sendOptions, page)

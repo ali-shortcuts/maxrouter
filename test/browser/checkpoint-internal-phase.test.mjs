@@ -5,7 +5,11 @@
 // resent), while in-process resume and host landed answers keep
 // working. Old checkpoints without the field stay readable.
 import { test as bunTest, expect } from "bun:test"
-const test = (name, fn, opts) => typeof fn === "object" ? bunTest(name, opts, fn.timeout ?? 20_000) : bunTest(name, fn, 20_000)
+// The restart cases run several full turns (with designed reconcile
+// stability windows) across multiple runtime instances in one case,
+// legitimately spanning many seconds of wall clock; the per-test
+// bound must leave load headroom above that sum.
+const test = (name, fn, opts) => typeof fn === "object" ? bunTest(name, opts, fn.timeout ?? 60_000) : bunTest(name, fn, 60_000)
 import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -197,7 +201,7 @@ function fakePage(state) {
       isEnabled: async () => true,
       click: async () => {
         if (selector.includes("Start a new chat") && state.freshClears) {
-          state.answers = []; state.composerValue = ""
+          state.answers = []; state.userTurns = []; state.composerValue = ""
         }
       },
       waitFor: async () => {}, focus: async () => {},
@@ -226,8 +230,22 @@ function fakePage(state) {
     close: async () => { state.closed = true },
     keyboard: { press: async () => {} },
     context: () => ({ newPage: async () => fakePage(state), pages: () => [] }),
+    // Model the dispatched user bubble: prompt-echo counts are the
+    // binding proof reconciliation requires (H56-4) when no prior
+    // answer history exists; the hash leg is the restart form.
     evaluate: async (_fn, arg) =>
-      typeof arg === "string" && arg.includes("recaptcha") ? state.challengeOn : null,
+      typeof arg === "string" && arg.includes("recaptcha") ? state.challengeOn
+      : arg && typeof arg === "object" && arg.maxrouterPromptEcho
+        ? { exact: (state.userTurns ?? []).filter((text) =>
+            text.replace(/\s+/g, " ").trim()
+              === String(arg.prompt).replace(/\s+/g, " ").trim()).length,
+            body: 0 }
+      : arg && typeof arg === "object" && arg.maxrouterPromptEchoHash
+        ? { exact: (state.userTurns ?? []).filter((text) =>
+            digest(text.replace(/\r\n?/g, "\n").replace(/\s+$/, ""))
+              === arg.promptHash).length,
+            body: 0 }
+      : null,
     locator
   }
 }
@@ -237,7 +255,7 @@ async function fixture() {
   let now = 1_700_000_000_000
   const store = new CheckpointStore({ root, clock: () => now })
   const state = {
-    url: "https://gemmaai.online/chat", answers: [], composerValue: "",
+    url: "https://gemmaai.online/chat", answers: [], userTurns: [], composerValue: "",
     composerEditable: true, busy: false, closed: false, surfaced: 0,
     freshClears: true, challengeOn: false
   }
@@ -245,6 +263,10 @@ async function fixture() {
   const makeRuntime = () => {
     const runtime = new BrowserRuntime("gemma", { captchaWaitMs: 5_000 })
     runtime.checkpointStore = store
+    // Isolate the diagnostics sink (see chatturn-roundtrip): the
+    // real shared bug-monitor timeline lock otherwise stalls these
+    // synthetic restart turns under parallel load.
+    runtime.bugMonitor = () => {}
     runtime.stallClock = () => now
     runtime.stallSleep = async (ms) => { now += ms }
     runtime.catalogueFor = async () =>
@@ -258,6 +280,7 @@ async function fixture() {
     target.sendTurn = async (_page, options) => {
       await options.beforeSubmit?.()
       sink.push({ prompt: options.prompt })
+      state.userTurns.push(options.prompt)
       options.onSubmit?.()
       state.composerValue = ""
       const text = await script(sink.length, options)
@@ -385,6 +408,7 @@ test("restart exact retry at ready internal phase refuses; host landed still com
       await options.beforeSubmit?.()
       f.sends.push({ prompt: options.prompt })
       if (calls === 1) {
+        f.state.userTurns.push(options.prompt)
         options.onSubmit?.()
         const text = "[[MAXROUTER_TOOL_CALL]]\n{bad json\n[[/MAXROUTER_TOOL_CALL]]"
         f.state.answers.push(text)

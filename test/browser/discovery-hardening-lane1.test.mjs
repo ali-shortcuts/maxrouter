@@ -149,12 +149,16 @@ function pickerFixture(rows, { containerError = false } = {}) {
 // --- Native select fake -----------------------------------------------------
 function nativeFixture(options, { busy = false, enabled = true, selectAttrs = {} } = {}) {
   const queried = []
+  // One persistent composer element (H58-3 identity stamp): a
+  // fresh object per evaluate models a remount and the catalogue
+  // boundary rightly refuses BROWSER_CONVERSATION_CONFLICT.
+  const composerNode = { isContentEditable: false, value: "", innerText: "" }
   const control = (extra = {}) => {
     const locator = {
       filter: () => locator, count: async () => 1,
       isEditable: async () => true, isEnabled: async () => true,
       getAttribute: async () => null,
-      evaluate: async (fn, arg) => fn({ isContentEditable: false, value: "", innerText: "" }, arg),
+      evaluate: async (fn, arg) => fn(composerNode, arg),
       locator: (selector) => {
         queried.push(selector)
         return control({ evaluateAll: async (fn, arg) => fn(options, arg) })

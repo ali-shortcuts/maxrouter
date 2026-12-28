@@ -15,12 +15,22 @@ const SELECTORS = selectorMap(siteById("duckai"))
 
 function mockDuck({ headingMoves }) {
   const state = { composerValue: "", answers: [], sent: 0, sentAt: 0 }
+  // One persistent composer element, exactly as Playwright's
+  // evaluate(fn, arg) sees it: the identity stamp (H61-6, 7117517f)
+  // is written to and read back from the same node.
+  const composerNode = {
+    isContentEditable: false,
+    get value() { return state.composerValue },
+    set value(next) { state.composerValue = next },
+    get innerText() { return state.composerValue },
+    set innerText(next) { state.composerValue = next }
+  }
   const control = (extra = {}) => {
     const locator = {
       filter: () => locator, count: async () => 1,
       isEditable: async () => true, isEnabled: async () => true,
       click: async () => {}, getAttribute: async () => null, innerText: async () => "",
-      evaluate: async (fn) => fn({ isContentEditable: false, value: state.composerValue, innerText: state.composerValue }),
+      evaluate: async (fn, arg) => fn(composerNode, arg),
       evaluateAll: async (fn, arg) => fn([], arg),
       ...extra
     }

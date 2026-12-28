@@ -87,21 +87,32 @@ test("virtualized picker (aria-setsize beyond rendered) scrolls the visible menu
 
 function pickerPage(rowsOrFn, { setSize = null, onScroll = null } = {}) {
   const rows = () => typeof rowsOrFn === "function" ? rowsOrFn() : rowsOrFn
-  const optionNodes = () => rows().map((row) => ({
-    innerText: row.name,
-    getAttribute: (name) => name === "aria-setsize" && setSize ? String(setSize) : null,
-    hasAttribute: () => false,
-    matches: () => false,
-    querySelectorAll: () => [],
-    parentElement: null,
-    getRootNode: () => ({})
-  }))
+  // Every row sits in the one picker menu container: aria-expanded
+  // alone no longer proves ownership (H79-7).
+  const menuContainer = { getAttribute: () => null }
+  const optionNodes = () => rows().map((row) => {
+    const attrs = {}
+    return {
+      innerText: row.name,
+      getAttribute: (name) => name === "aria-setsize" && setSize
+        ? String(setSize) : attrs[name] ?? null,
+      setAttribute: (name, value) => { attrs[name] = value },
+      hasAttribute: (name) => name in attrs,
+      matches: () => false,
+      closest: () => menuContainer,
+      querySelectorAll: () => [],
+      parentElement: menuContainer,
+      getRootNode: () => ({})
+    }
+  })
+  // Persistent composer element + evaluate argument (H61-6 stamp).
+  const composerNode = { isContentEditable: false, value: "", innerText: "" }
   const control = (extra = {}) => {
     const locator = {
       filter: () => locator, count: async () => 1,
       isEditable: async () => true, isEnabled: async () => true,
       click: async () => {}, getAttribute: async () => null, innerText: async () => "",
-      evaluate: async (fn) => fn({ isContentEditable: false, value: "", innerText: "" }),
+      evaluate: async (fn, arg) => fn(composerNode, arg),
       evaluateAll: async (fn, arg) => fn([], arg),
       first: () => ({ waitFor: async () => {} }),
       ...extra

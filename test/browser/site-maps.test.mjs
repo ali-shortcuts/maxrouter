@@ -182,12 +182,16 @@ const g4fAssistantTurn = (text, provider = "fixture-provider") => g4fEl("div", "
 
 function g4fMockPage({ onSend = () => {}, busyMs = 300 } = {}) {
   const state = { composerValue: "", turns: [], sent: 0, sentAt: 0 }
+  // Persistent composer element for the H61-6 identity stamp.
+  const composerNode = { isContentEditable: false,
+    get value() { return state.composerValue },
+    get innerText() { return state.composerValue } }
   const control = (extra = {}) => {
     const locator = {
       filter: () => locator, first: () => locator, waitFor: async () => {},
       count: async () => 1, isEditable: async () => true, isEnabled: async () => true,
       click: async () => {}, getAttribute: async () => null, innerText: async () => "",
-      evaluate: async (fn) => fn({ isContentEditable: false, value: state.composerValue, innerText: state.composerValue }),
+      evaluate: async (fn, arg) => fn(composerNode, arg),
       evaluateAll: async (fn, arg) => fn([], arg),
       ...extra
     }
@@ -322,12 +326,13 @@ test("g4f zero-enabled-model catalogue fails closed; provider choices are never 
     { disabled: true, hidden: false, value: "locked-fixture", label: "Locked", textContent: "Locked", closest: () => null },
     { disabled: false, hidden: true, value: "hidden-fixture", label: "Hidden", textContent: "Hidden", closest: () => null }
   ]
+  const composerNode = { isContentEditable: false, value: "", innerText: "" }
   const control = (extra = {}) => {
     const locator = {
       filter: () => locator, count: async () => 1,
       isEditable: async () => true, isEnabled: async () => true,
       getAttribute: async () => null,
-      evaluate: async (fn, arg) => fn({ isContentEditable: false, value: "", innerText: "" }, arg),
+      evaluate: async (fn, arg) => fn(composerNode, arg),
       locator: (selector) => {
         queried.push(selector)
         return control({ evaluateAll: async (fn) => fn(options) })

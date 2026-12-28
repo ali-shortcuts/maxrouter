@@ -38,7 +38,7 @@ function duckHtml(mode) {
   return `<!doctype html><meta charset="utf-8"><title>Duck.ai</title>
   <button type="button">New Chat</button>
   <section id="answers"></section>
-  <form data-chat-footer="true">
+  <form method="post" data-chat-footer="true">
     <textarea name="user-prompt" placeholder="Ask anything privately"></textarea>
     <button type="button" aria-label="Add files or website content">+</button>
     <button type="button">Tools</button>

@@ -6,6 +6,7 @@ import { BrowserHarness } from "../../src/browser/harness.mjs"
 import { modelRecords, testedFlagsOf, UNTESTED_FLAGS } from "../../src/browser/provider.mjs"
 import { newProfileId } from "../../src/browser/profiles.mjs"
 import { digest } from "../../src/browser/conversations.mjs"
+import { modelIdFor } from "../../src/browser/model-identity.mjs"
 
 // WAVE5-12 (H4/M1): tested/tool capability honesty must not be
 // forgeable at the harness or provider seam, and unattributed status
@@ -115,23 +116,33 @@ test("harness models(): runtime-row flags are fully validated, forged reads unte
 })
 
 test("provider modelRecords: tool_call follows the validated tested state, never hardcoded", () => {
-  const records = modelRecords(new Map([
-    ["untested", { id: "untested", name: "Untested" }],
-    ["l3", { id: "l3", name: "Continues", modelTestFlags: flagsAt(3) }],
-    ["l4", { id: "l4", name: "Tool Proven", modelTestFlags: flagsAt(4) }],
-    ["l5", { id: "l5", name: "Coding Proven", modelTestFlags: flagsAt(5) }],
-    ["forged-l5", { id: "forged-l5", name: "Forged", modelTestFlags: flagsAt(5, { expiresAt: NOW - 1 }) }],
-    ["inflated-l1", { id: "inflated-l1", name: "Inflated", modelTestFlags: flagsAt(1, { toolCallClaim: true, toolMarker: true }) }]
-  ]), null, NOW)
-  expect(records.untested.tool_call).toBe(false)
-  expect(records.untested.tested).toEqual(UNTESTED)
-  expect(records.l3.tool_call).toBe(false)
-  expect(records.l4.tool_call).toBe(true)
-  expect(records.l5.tool_call).toBe(true)
-  expect(records["forged-l5"].tool_call).toBe(false)
-  expect(records["forged-l5"].tested).toEqual(UNTESTED)
-  expect(records["inflated-l1"].tool_call).toBe(false)
-  expect(records["inflated-l1"].tested).toEqual(UNTESTED)
+  // Scoped identities only: a scopeless row has no exact identity,
+  // so its flags can never tool-claim it (C17 in provider.mjs).
+  const row = (value, name, extra = {}) => {
+    const identity = { site: "gemma", value }
+    const id = modelIdFor(identity)
+    return [id, { id, name, identity, ...extra }]
+  }
+  const rows = [
+    row("plain", "Plain Model"),
+    row("l3", "Continues", { modelTestFlags: flagsAt(3) }),
+    row("l4", "Tool Proven", { modelTestFlags: flagsAt(4) }),
+    row("l5", "Coding Proven", { modelTestFlags: flagsAt(5) }),
+    row("forged-l5", "Forged", { modelTestFlags: flagsAt(5, { expiresAt: NOW - 1 }) }),
+    row("inflated-l1", "Inflated", { modelTestFlags: flagsAt(1, { toolCallClaim: true, toolMarker: true }) })
+  ]
+  const records = modelRecords(new Map(rows), "gemma", NOW)
+  const byValue = Object.fromEntries(rows.map(([id, entry]) =>
+    [entry.identity.value, records[id]]))
+  expect(byValue.plain.tool_call).toBe(false)
+  expect(byValue.plain.tested).toEqual(UNTESTED)
+  expect(byValue.l3.tool_call).toBe(false)
+  expect(byValue.l4.tool_call).toBe(true)
+  expect(byValue.l5.tool_call).toBe(true)
+  expect(byValue["forged-l5"].tool_call).toBe(false)
+  expect(byValue["forged-l5"].tested).toEqual(UNTESTED)
+  expect(byValue["inflated-l1"].tool_call).toBe(false)
+  expect(byValue["inflated-l1"].tested).toEqual(UNTESTED)
 })
 
 test("status unattributed: aggregates only, no other namespace checkpoint detail", async () => {

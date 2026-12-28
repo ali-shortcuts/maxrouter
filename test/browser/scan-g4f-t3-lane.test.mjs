@@ -211,13 +211,15 @@ const nativeOption = (value, label, extra = {}) => ({
   selected: false, getAttribute: () => null, closest: () => null, ...extra
 })
 function nativeFixture({ modelOptions, providerOptions }) {
+  // Persistent composer element: the identity stamp (H61-6) is
+  // re-proved at the catalogue boundary on the same node.
+  const composerNode = { isContentEditable: false, value: "", innerText: "" }
   const control = (extra = {}) => {
     const locator = {
       filter: () => locator, count: async () => 1,
       isEditable: async () => true, isEnabled: async () => true,
       getAttribute: async () => null,
-      evaluate: async (fn, arg) =>
-        fn({ isContentEditable: false, value: "", innerText: "" }, arg),
+      evaluate: async (fn, arg) => fn(composerNode, arg),
       locator: () => control({
         evaluateAll: async (fn, arg) => fn(modelOptions(), arg) }),
       ...extra
@@ -287,7 +289,7 @@ describe("monitor ground truth for g4f/t3 stops", () => {
       error: new Error("EXISTING_BROWSER_SITE_UNSUPPORTED"),
       counts: { dispatchCount: 0 }, retry: { dispatched: false } })
     expect(event.detail).toMatchObject({ cause: "mapping-missing",
-      nextAction: "use-isolated-browser-mode-or-wait-for-map" })
+      nextAction: "update-site-mapping" })
     expect(event.retry).toMatchObject({ dispatched: false,
       automaticRetry: false })
   })
@@ -315,9 +317,11 @@ describe("monitor ground truth for g4f/t3 stops", () => {
       error: Object.assign(new Error("BROWSER_CAPTCHA_REQUIRED"),
         { challengeKind: "invisible-token" }),
       counts: { dispatchCount: 1 }, retry: { dispatched: true } })
+    // Proven dispatched (cycle 51 H50-1): do-not-resend outranks
+    // the invisible-check guidance; cause/kind still name the gate.
     expect(challenge.detail).toMatchObject({
       cause: "human-verification",
-      nextAction: "let-invisible-check-run-or-stop",
+      nextAction: "do-not-resend-check-site-tab",
       challengeKind: "invisible-token" })
     expect(challenge.retry).toMatchObject({ safety: "unsafe",
       dispatched: true, automaticRetry: false })
@@ -386,7 +390,11 @@ describe("cycle 2: gate coherence, locator identity, readiness honesty", () => {
       expect(readiness.toolCall.advertised, site).toBe(false)
       expect(readiness.toolCall.reason, site).toBe("map-missing")
       expect(readiness.nextAction.summary, site)
-        .toContain("existingBrowser")
+        .toContain(`${site}-unsupported-discovery`)
+      expect(readiness.nextAction.summary, site)
+        .toContain("switching browser mode alone will not enable")
+      expect(readiness.nextAction.summary, site)
+        .not.toContain("existingBrowser to false")
       expect(readiness.nextAction.summary, site)
         .not.toContain("Fix the invalid")
     }
@@ -412,7 +420,11 @@ describe("cycle 2: gate coherence, locator identity, readiness honesty", () => {
         expect(check.warning, site).toBe(true)
         expect(check.detail, site)
           .toContain("EXISTING_BROWSER_SITE_UNSUPPORTED")
-        expect(check.detail, site).toContain("existingBrowser")
+        expect(check.detail, site).toContain("unsupported by design")
+        expect(check.detail, site)
+          .toContain(`${site}-unsupported-discovery`)
+        expect(check.detail, site)
+          .not.toContain("existingBrowser to false")
         expect(check.detail, site)
           .not.toContain("custom selectors are invalid")
         const row = report.sites.find((entry) => entry.id === site)

@@ -357,7 +357,10 @@ test("modelTest validates the exact identity key and tier options before touchin
     runtimeFactory: () => { created++; throw new Error("must-not-create") } })
   try {
     await expect(harness.modelTest({ site: "arena", model: "m", auth: "guest" })).rejects.toThrow("MODEL_TEST_KEY_INVALID")
-    await expect(harness.modelTest({ site: "g4f", model: "m", auth: "guest" })).rejects.toThrow("MODEL_TEST_KEY_INVALID")
+    // Fail-closed sites headline unsupported-by-design even when the
+    // claim identity is malformed; it never masks as a key error.
+    await expect(harness.modelTest({ site: "g4f", model: "m", auth: "guest" })).rejects.toThrow("BROWSER_MAPPING_REQUIRED")
+    await expect(harness.modelTest({ site: "g4f", model: "m", auth: "guest" })).rejects.toThrow("g4f-unsupported-discovery")
     await expect(harness.modelTest({ site: "gemma", model: "m" })).rejects.toThrow("MODEL_TEST_KEY_INVALID")
     await expect(harness.modelTest({ site: "gemma", model: "m", auth: "guest", upTo: 6 })).rejects.toThrow("MODEL_TEST_OPTION_INVALID")
     await expect(harness.modelTest({ site: "gemma", model: "m", auth: "guest", upTo: 1, level: 1 })).rejects.toThrow("MODEL_TEST_OPTION_INVALID")
@@ -610,4 +613,49 @@ test("harness models forwards only the live exact-identity owner opt-in from con
     if (previous[1] === undefined) delete process.env.MAXROUTER_CONFIG_DIR
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test("H75-7 harness face strips guard repair prompt, hash and free text", async () => {
+  const rawDecision = { action: "allow", kind: "tool-call",
+    reason: null, code: null, toolName: "read_file",
+    repairPrompt: "secret repair prompt", callHash: "deadbeef",
+    notes: ["free text"],
+    escalations: [{ code: "BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED",
+      keyword: "$ref", path: "$.mode", message: "free text" }] }
+  let mode = "result"
+  const harness = new BrowserHarness({
+    connections: { gemma: newProfileId() },
+    runtimeFactory: () => ({
+      chatTurn: async () => {
+        if (mode === "result") return { text: "ok",
+          guardDecision: rawDecision,
+          guardEscalations: rawDecision.escalations }
+        const error = new Error("BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED")
+        error.guardDecision = { ...rawDecision, action: "stop",
+          code: "BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED" }
+        error.guardEscalations = rawDecision.escalations
+        throw error
+      },
+      dispose: async () => {}
+    })
+  })
+  const input = { site: "gemma", model: "ui-real", messages: message,
+    conversationId: "guard-session", agent: "planner" }
+  try {
+    const result = await harness.chat(input)
+    expect(result.guardDecision.action).toBe("allow")
+    expect(result.guardDecision.repairPrompt).toBeUndefined()
+    expect(result.guardDecision.callHash).toBeUndefined()
+    expect(result.guardDecision.notes).toBeUndefined()
+    expect(result.guardEscalations).toEqual([
+      { code: "BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED",
+        keyword: "$ref", path: "$.mode" }])
+    expect(JSON.stringify(result)).not.toContain("secret repair prompt")
+    mode = "error"
+    const error = await harness.chat(input).catch((caught) => caught)
+    expect(error.guardDecision.action).toBe("stop")
+    expect(error.guardDecision.repairPrompt).toBeUndefined()
+    expect(error.guardDecision.callHash).toBeUndefined()
+    expect(error.guardEscalations[0].message).toBeUndefined()
+  } finally { await harness.dispose() }
 })

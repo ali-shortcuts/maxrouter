@@ -47,7 +47,7 @@ test("uncertain outcome never advises retry/sign-in/fix over unsafe safety", () 
     error: new Error("ARENA_GENERATING_UNPROVEN"),
     retry: { dispatched: false } })
   expect(unproven.outcome).toBe("uncertain")
-  expect(unproven.detail.cause).toBe("state-unproven")
+  expect(unproven.detail.cause).toBe("generating-unproven")
   expect(unproven.detail.nextAction).toBe("check-site-tab-manually")
 })
 

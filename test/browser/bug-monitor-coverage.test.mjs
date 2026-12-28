@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
-import { readdirSync, readFileSync } from "node:fs"
-import { join } from "node:path"
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
+import { join, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 import {
   BUG_NEXT_ACTIONS, classifyBugCode, recordBugOperation,
@@ -34,7 +34,11 @@ const CODE_PREFIX = /^(BROWSER|EXISTING|ARENA|INVALID|MODEL|COOKIE|ONE)_/
 // Literals that are not failure codes: success markers and the
 // monitor's own success codes ride succeeded particles.
 const NOT_FAILURES = new Set([
-  "COOKIE_IMPORT_OK", "COOKIE_VALIDATE_OK", "MODEL_CAPABILITIES_OK"
+  "COOKIE_IMPORT_OK", "COOKIE_VALIDATE_OK", "MODEL_CAPABILITIES_OK",
+  // startsWith prefix in the shipped setup script, never raised as
+  // a code itself; the real EXISTING_BROWSER_EXTENSION_ID_INVALID /
+  // _MISMATCH codes are scanned from src and asserted present below.
+  "EXISTING_BROWSER_EXTENSION_ID"
 ])
 
 function sourceFiles(dir) {
@@ -44,11 +48,45 @@ function sourceFiles(dir) {
       : /\.(mjs|js)$/.test(entry.name) ? [join(dir, entry.name)] : [])
 }
 
+// Shipped module paths derived from the package.json "files"
+// allowlist, not hardcoded: the previous src/bin/extension list
+// silently missed codes raised only in shipped scripts, examples
+// and integrations. Directory entries expand recursively;
+// individual entries are taken as-is, so a missing one fails loudly
+// on read. dist/ is build output generated from the scanned
+// src/*.ts sources and stays out, as before.
+const MODULE_FILE = /\.(mjs|js|ts|mts)$/
+function shippedModulePaths(files) {
+  const paths = []
+  const expand = (dir) => {
+    for (const entry of readdirSync(join(ROOT, dir), { withFileTypes: true })) {
+      const rel = `${dir}/${entry.name}`
+      if (entry.isDirectory()) expand(rel)
+      else if (MODULE_FILE.test(entry.name)) paths.push(rel)
+    }
+  }
+  for (const entry of files) {
+    if (entry.startsWith("!") || entry === "dist") continue
+    if (MODULE_FILE.test(entry)) { paths.push(entry); continue }
+    const path = join(ROOT, entry)
+    if (existsSync(path)) { if (!statSync(path).isDirectory()) continue }
+    else if (/\.[^/]+$/.test(entry)) continue // non-module file entry
+    expand(entry)
+  }
+  return [...new Set(paths)].sort()
+}
+const pkgFiles = JSON.parse(
+  readFileSync(join(ROOT, "package.json"), "utf8")).files
+
 function knownCodes() {
   const codes = new Set()
-  const files = [...sourceFiles("src"), ...sourceFiles("bin"),
+  // Union, never a replacement: the previous walks stay, and every
+  // shipped module from the allowlist joins them.
+  const files = [...new Set([...sourceFiles("src"), ...sourceFiles("bin"),
     ...sourceFiles("extension"),
-    "index.mjs", "opencode.mjs", "opencode2.mjs"]
+    "index.mjs", "opencode.mjs", "opencode2.mjs",
+    ...shippedModulePaths(pkgFiles)]
+    .map((file) => file.split(sep).join("/")))]
   for (const file of files) {
     const text = readFileSync(join(ROOT, file), "utf8")
     for (const match of text.matchAll(/"([A-Z][A-Z0-9_]{2,63})"/g)) {
@@ -82,7 +120,38 @@ describe("bug monitor coverage audit", () => {
           + ` next=${event.detail.nextAction}`)
     }
     expect(unnamed).toEqual([])
-  })
+    // Source-tree scan (src/bin/extension plus every shipped
+    // module, same walk as monitor-precision-guard): measured
+    // 2391ms at load ~6 and
+    // 37932ms at load ~21-29, past even a 30s budget; same
+    // 120s class as legacy-purge/skip-budget whole-tree scans.
+  }, 120000)
+
+  test("known-code scan set is derived from the package.json files allowlist", () => {
+    // Regression: a newly shipped scripts/*.mjs entry, or a new
+    // examples/*.mjs under the shipped examples directory, must
+    // contribute its codes without a hardcoded list extension.
+    expect(shippedModulePaths(["scripts/example-shipped.mjs"]))
+      .toEqual(["scripts/example-shipped.mjs"])
+    expect(shippedModulePaths(["examples"])).toContain("examples/smoke.mjs")
+    const shipped = shippedModulePaths(pkgFiles)
+    for (const path of ["scripts/setup-existing-browser.mjs",
+      "examples/harness.mjs", "integrations/deepseek-harness/bridge.ts",
+      "index.d.mts"])
+      expect(shipped).toContain(path)
+    expect(shipped).not.toContain("scripts/build-version.mjs")
+    // Codes raised only outside the old src/bin/extension list are
+    // known now, and the setup-script prefix exclusion above does
+    // not hide the real extension-id codes.
+    const codes = knownCodes()
+    for (const code of ["BROWSER_PROVIDER_UNSUPPORTED",
+      "BROWSER_PROVIDER_CONFIG_INVALID", "BROWSER_SESSION_ID_REQUIRED",
+      "INVALID_MODEL_IDENTITY", "EXISTING_BROWSER_EXTENSION_ID_INVALID",
+      "EXISTING_BROWSER_EXTENSION_ID_MISMATCH"])
+      expect(codes).toContain(code)
+    expect(codes).not.toContain("EXISTING_BROWSER_EXTENSION_ID")
+    // Second known-code scan: same budget class as the audit above.
+  }, 120000)
 
   test("response-invalid names the exact validation field", () => {
     const error = new Error("EXISTING_BROWSER_RESPONSE_INVALID")

@@ -71,8 +71,10 @@ describe("deepseek cookie parent-domain scope", () => {
     const bare = parseSiteCookies(JSON.stringify([
       { name: "sess", value: "abc", domain: "deepseek.com", path: "/" }]), site)
     expect(bare[0].domain).toBe(".deepseek.com")
+    // Explicit hostOnly beside a bare domain stays exact; beside a
+    // leading-dot domain it is a scope contradiction (H20-12).
     const explicit = parseSiteCookies(JSON.stringify([
-      { name: "sess", value: "abc", domain: ".deepseek.com", path: "/",
+      { name: "sess", value: "abc", domain: "deepseek.com", path: "/",
         hostOnly: true }]), site)
     expect(explicit[0].url).toBe("https://deepseek.com/")
   })
@@ -104,8 +106,10 @@ describe("deepseek monitor ground truth", () => {
 describe("deepseek mapping report honesty", () => {
   test("complete custom CSS map never claims chat/picker ready", () => {
     const site = siteById("deepseek")
-    const custom = { composer: "textarea", send: "button",
-      newChat: "button", assistant: ".a", busy: ".b", modelSelect: "select" }
+    // Distinct reviewed elements per control: one selector for two
+    // controls is rejected (cycle 53 duplicate gate, 18257027).
+    const custom = { composer: "textarea", send: "button.send",
+      newChat: "button.new-chat", assistant: ".a", busy: ".b", modelSelect: "select" }
     const report = mappingReport(site, selectorMap(site, custom))
     expect(report.chatReady).toBe(false)
     expect(report.pickerReady).toBe(false)

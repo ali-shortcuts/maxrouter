@@ -98,8 +98,29 @@ test("diagnostics entries deep-sanitize nested fields and drop planted log lines
 test("diagnostics rotation is bounded even for a huge planted log and huge maxEntries", async () => {
   await withTemp(async (root) => {
     await mkdir(join(root, "diagnostics"), { recursive: true })
+    // H39-11 (02e79499): an oversized log is evidence, never
+    // silently purged by rotation -- append refuses precisely
+    // and leaves the file byte-for-byte as found.
+    const planted = JSON.stringify(
+      { stage: "x".repeat(2_000_000), prompt: SECRET }) + "\n"
+    await writeFile(join(root, "diagnostics", "duckai.jsonl"), planted)
+    await expect(appendDiagnosticsLog("duckai",
+      { stage: "probe", code: "BROWSER_LAYOUT_CHANGED" },
+      { root, maxEntries: 1_000_000 }))
+      .rejects.toThrow("BROWSER_DIAGNOSTICS_OVERSIZED")
+    expect(await readFile(
+      join(root, "diagnostics", "duckai.jsonl"), "utf8")).toBe(planted)
+  })
+  await withTemp(async (root) => {
+    // Under the byte cap, rotation stays bounded however huge
+    // maxEntries is, and planted non-sanitized lines (the secret)
+    // are dropped, never carried into the rotated log.
+    await mkdir(join(root, "diagnostics"), { recursive: true })
+    const lines = Array.from({ length: 200 }, (_, i) =>
+      JSON.stringify({ stage: "probe", code: "BROWSER_LAYOUT_CHANGED",
+        prompt: SECRET, n: i }))
     await writeFile(join(root, "diagnostics", "duckai.jsonl"),
-      JSON.stringify({ stage: "x".repeat(2_000_000), prompt: SECRET }) + "\n")
+      lines.join("\n") + "\n")
     const path = await appendDiagnosticsLog("duckai",
       { stage: "probe", code: "BROWSER_LAYOUT_CHANGED" },
       { root, maxEntries: 1_000_000 })

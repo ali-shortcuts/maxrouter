@@ -12,6 +12,7 @@ import { BrowserRuntime } from "../../src/browser/runtime.mjs"
 import { CheckpointStore } from "../../src/browser/checkpoint.mjs"
 import { digest } from "../../src/browser/conversations.mjs"
 import { normalizeToolRequest, TOOL_CALL_OPEN, TOOL_CALL_CLOSE } from "../../src/browser/tool-calls.mjs"
+import { createModelIdentity } from "../../src/browser/model-identity.mjs"
 
 const READ = { type: "function", function: { name: "read_file", parameters: {
   type: "object", properties: { path: { type: "string" } }, required: ["path"] } } }
@@ -203,7 +204,8 @@ test("valid call and schema-invalid repair still work; guard decision surfaced",
 
 // --- chatTurn end-to-end (synthetic page, durable checkpoint store) ---
 
-const MODEL = "ui-model-x"
+const identity = createModelIdentity({ site: "gemma", value: "model-x", name: "Model X" })
+const MODEL = identity.id
 const AGENT = digest("guard-agent")
 function fakePage(state) {
   const node = () => ({
@@ -267,8 +269,26 @@ async function chatFixture(script) {
   const runtime = new BrowserRuntime("gemma", { captchaWaitMs: 5_000 })
   runtime.checkpointStore = new CheckpointStore({ root })
   runtime.stallSleep = async () => {}
-  runtime.catalogueFor = async () =>
-    new Map([[MODEL, { id: MODEL, name: "Model X", value: null }]])
+  // Preflight proves catalogue membership from the cached
+  // catalogue (catalogueContaining), so the fixture caches the
+  // row exactly as real discovery does; a catalogueFor stub
+  // alone left membership unknown and preflight failed closed
+  // BROWSER_PREFLIGHT_UNKNOWN before the guard was reached.
+  // value stays null as in the original stub: selection is not
+  // this fixture's subject, and a non-null value would drive
+  // selectModel against the synthetic page.
+  const row = { id: MODEL, name: "Model X", fullName: "Model X",
+    value: null, kind: "named", orchestratorChosen: false,
+    selected: true,
+    scope: { site: "gemma", mode: null, modality: null, provider: null } }
+  const models = new Map([[MODEL, row]])
+  Object.defineProperty(models, "catalogue", { value: Object.freeze({
+    complete: true, status: "complete", counts: {}, filterPresent: false,
+    checkedValue: null,
+    scope: { site: "gemma", mode: null, modality: null, provider: null }
+  }) })
+  runtime.cacheCatalogue(profile, models)
+  runtime.catalogueFor = async () => models
   runtime.connectedPage = async () => page
   const sends = []
   runtime.sendTurn = async (_page, options) => {

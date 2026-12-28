@@ -156,13 +156,17 @@ test("explicit msedge/chrome channel checks name presence and the exact fix", ()
     chrome: false, msedge: false,
     chromeSiteIds: ["duckai"], msedgeSiteIds: ["gemma"] })
   const edge = missing.find((check) => check.id === "browser-msedge")
-  expect(edge.warning).toBe(true)
+  // An explicit channel that is missing fails doctor (never
+  // substituted); it is not a warning beside a green report.
+  expect(edge.ok).toBe(false)
+  expect(edge.warning).toBeFalsy()
   expect(edge.detail).toContain("gemma")
   expect(edge.detail).toContain('"channel": "msedge"')
   expect(edge.detail).toMatch(/Microsoft Edge was not found/)
   expect(edge.detail).toContain("executablePath")
   const chrome = missing.find((check) => check.id === "browser-chrome")
-  expect(chrome.warning).toBe(true)
+  expect(chrome.ok).toBe(false)
+  expect(chrome.warning).toBeFalsy()
   expect(chrome.detail).toContain('"channel": "msedge"')
   const found = browserChannelChecks({
     chrome: true, msedge: true, msedgeSiteIds: ["gemma"] })
@@ -194,21 +198,22 @@ test("doctor probes an explicit msedge channel and warns when Edge is missing", 
   let probes = 0
   const sites = Object.fromEntries(
     ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
-      .map((id) => [id, { channel: "msedge" }]))
+      .map((id) => [id, { existingBrowser: false, channel: "msedge" }]))
   const report = await doctorWithSites(sites, {
     browserProbe: async () => { probes++; return { chrome: true, msedge: false } }
   })
   expect(probes).toBe(1)
   const edge = report.checks.find((check) => check.id === "browser-msedge")
   expect(edge).toBeDefined()
-  expect(edge.warning).toBe(true)
+  expect(edge.ok).toBe(false)
+  expect(edge.warning).toBeFalsy()
   expect(edge.detail).toContain('"channel": "msedge"')
   expect(report.checks.find((check) => check.id === "browser")).toBeUndefined()
 })
 
 test("doctor executable-not-found detail gives the channel alternative", async () => {
   const report = await doctorWithSites(
-    { gemma: { executablePath: "/nonexistent-fixture/msedge" } },
+    { gemma: { existingBrowser: false, executablePath: "/nonexistent-fixture/msedge" } },
     { browserProbe: async () => ({ chrome: true, msedge: true }) })
   const gemma = report.checks.find((check) => check.id === "gemma")
   expect(gemma.ok).toBe(false)

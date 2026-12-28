@@ -47,7 +47,7 @@ function duckPage({ menuRows = "", onRowClick = "", baseline = "OLD ANSWER",
     <div id="answers">${baseline
       ? `<div><h3 data-response-heading="active">Duck.ai said</h3><div><div class="space-y-4 whitespace-normal"><p>${baseline}</p></div></div></div>`
       : ""}</div>
-    <form><textarea name="user-prompt"></textarea><span id="sendSlot"></span></form>
+    <form method="post"><textarea name="user-prompt"></textarea><span id="sendSlot"></span></form>
     <script>
       window.__sends = 0; window.__rowClicks = 0;
       const menu = document.getElementById('menu');
@@ -84,7 +84,7 @@ const duckChat = (page, model = { label: "M", value: "m" }, timeoutMs = 4000) =>
 function gemmaPage({ onSend = "" } = {}) {
   return `<body>
     <div id="answers"><div class="chat-markdown bg-transparent text-foreground">OLD GEMMA</div></div>
-    <form>
+    <form method="post">
       <button type="button" aria-haspopup="menu" aria-expanded="false">Gemma 4 26B</button>
       <div id="menu" style="display:none"><div role="menuitem">Gemma 4 26B</div></div>
       <textarea placeholder="Ask Gemma AI"></textarea>
