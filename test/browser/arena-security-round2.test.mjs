@@ -277,7 +277,8 @@ test("routing conversation/checkpoint scope binds the account fingerprint", () =
   const route = (current) => routeArenaRequest({ intent: "coding",
     availability: { mappedSections: ["text", "code"] }, current })
   const base = { section: "code", turnState: "idle",
-    conversationId: "conv-1", checkpointSection: "code" }
+    conversationId: "conv-1", checkpointSection: "code",
+    checkpointConversationId: "conv-1", checkpointTurnState: "idle" }
   expect(route({ ...base, accountFingerprint: FP_A,
     checkpointAccountFingerprint: FP_A })
     .identity.checkpointReusable).toBe(true)
