@@ -76,8 +76,14 @@ export const ARENA_SWITCH_WIRING_CODES = freeze([
 // precedence: dual namespaces (maxrouter/arena), dual spellings
 // (camelCase/snake_case) and owner-choice-vs-section-hint must all
 // agree exactly, and an unknown or empty section is malformed, not
-// "no choice". The runtime refuses malformed owner choices earlier;
-// this is the same check at the wiring boundary for direct callers.
+// "no choice". Provenance is never upgraded (H68-8): only a section
+// named inside arenaOwnerChoice itself is owner-chosen; a section
+// hint (arenaSection/arena_section, or a namespaced bare "section")
+// beside a label-only owner choice stays a hint and never fills the
+// owner's missing section, and a bare top-level "section" is generic
+// host metadata that is not read here at all. The runtime refuses
+// malformed owner choices earlier; this is the same check at the
+// wiring boundary for direct callers.
 const isPlainObject = (value) => !!value && typeof value === "object"
   && !Array.isArray(value)
 const invalidChoice = (source) => freeze({ invalid: true, source })
@@ -105,7 +111,7 @@ function parseOwnerChoice(raw) {
   return freeze({ source: "owner-choice", ownerExplicit: true,
     section, sectionRaw: raw.section ?? null, modelLabel })
 }
-function parseNamespaceChoice(raw) {
+function parseNamespaceChoice(raw, { topLevel = false } = {}) {
   if (!isPlainObject(raw)) return invalidChoice("metadata")
   const owners = ["arenaOwnerChoice", "arena_owner_choice"]
     .filter((key) => raw[key] !== undefined)
@@ -115,7 +121,12 @@ function parseNamespaceChoice(raw) {
       && (owners[0].section !== owners[1].section
         || owners[0].modelLabel !== owners[1].modelLabel))
     return invalidChoice("owner-choice")
-  const hints = ["arenaSection", "arena_section", "section"]
+  // A bare "section" is a hint only inside a maxrouter/arena
+  // namespace; at the top level it is generic host metadata and is
+  // never read as an Arena choice (H68-8).
+  const hints = (topLevel
+    ? ["arenaSection", "arena_section"]
+    : ["arenaSection", "arena_section", "section"])
     .filter((key) => raw[key] !== undefined)
     .map((key) => raw[key])
   let hintSection = null
@@ -130,8 +141,12 @@ function parseNamespaceChoice(raw) {
   if (owner && hintSection !== null && owner.section !== null
       && owner.section !== hintSection)
     return invalidChoice("owner-choice")
-  if (owner)
-    return freeze({ ...owner, section: owner.section ?? hintSection })
+  // The owner choice crosses exactly as named: a hint section never
+  // fills a section the owner omitted (that would launder a hint
+  // into an explicit owner section choice, e.g. Auto). Routing
+  // still reads the hint as a hint; Auto/router gates below then
+  // refuse unless the owner named that section/label themselves.
+  if (owner) return owner
   if (hintSection !== null)
     return freeze({ source: "section-hint", ownerExplicit: false,
       section: hintSection, sectionRaw: hints[0], modelLabel: null })
@@ -147,7 +162,7 @@ export function arenaExplicitSectionChoice(metadata) {
   const topLevel = ["arenaOwnerChoice", "arena_owner_choice",
     "arenaSection", "arena_section"]
     .some((key) => metadata[key] !== undefined)
-    ? [parseNamespaceChoice(metadata)] : []
+    ? [parseNamespaceChoice(metadata, { topLevel: true })] : []
   const choices = [...topLevel, ...["maxrouter", "arena"]
     .filter((key) => metadata[key] !== undefined)
     .map((key) => parseNamespaceChoice(metadata[key]))]
@@ -193,7 +208,8 @@ export function planArenaSectionSwitch({
   turnState = "between-turns"
 } = {}) {
   const base = { required: false, from: normalizeSection(currentSection),
-    to: null, explicit: false, code: null, reason: null }
+    to: null, explicit: false, sectionHint: false, code: null,
+    reason: null }
   if (!decision || typeof decision !== "object" || Array.isArray(decision)
     || decision.dispatchAllowed !== true)
     return freeze({ ...base, reason: "routing did not allow dispatch; switcher not invoked" })
@@ -202,8 +218,12 @@ export function planArenaSectionSwitch({
     ? normalizeSection(explicitChoice.section) : null
   const explicitLabel = typeof explicitChoice?.modelLabel === "string"
     ? explicitChoice.modelLabel.trim() : null
-  const plan = { ...base, to, explicit: !!explicitSection
-    || explicitChoice?.ownerExplicit === true }
+  // "explicit" names owner provenance only (H68-8): a section hint
+  // is recorded as a hint, never labelled an explicit owner choice.
+  const plan = { ...base, to,
+    explicit: explicitChoice?.ownerExplicit === true,
+    sectionHint: !!explicitSection
+      && explicitChoice?.ownerExplicit !== true }
   const fail = (code, reason) => freeze({ ...plan, required: true, code, reason })
   if (explicitChoice !== null && explicitChoice !== undefined
       && (!isPlainObject(explicitChoice) || explicitChoice.invalid
@@ -306,9 +326,11 @@ export function planArenaSectionSwitch({
   return freeze({ ...plan, required: true,
     reason: decision.action === "switch"
       ? "routed section switch must land and be announced before dispatch"
-      : explicitSection || routerLabel
-        ? "explicit section choice must be verified in the visible UI before dispatch"
-        : "current section must be verified in the visible UI before dispatch" })
+      : explicitChoice?.ownerExplicit === true
+        ? "explicit owner choice must be verified in the visible UI before dispatch"
+        : explicitSection || routerLabel
+          ? "section hint must be verified in the visible UI before dispatch"
+          : "current section must be verified in the visible UI before dispatch" })
 }
 
 function wiringError(code, reason, decision, sectionSwitch, extra = {}) {
@@ -326,7 +348,10 @@ function wiringError(code, reason, decision, sectionSwitch, extra = {}) {
     ...(extra.stopKind
       ? { stopKind: { value: extra.stopKind, configurable: true } } : {}),
     ...(extra.nextStep
-      ? { nextStep: { value: extra.nextStep, configurable: true } } : {})
+      ? { nextStep: { value: extra.nextStep, configurable: true } } : {}),
+    ...(typeof extra.innerStage === "string"
+      ? { innerStage: { value: extra.innerStage, configurable: true } }
+      : {})
   })
   return error
 }
@@ -482,7 +507,7 @@ export async function applyArenaSectionSwitch({
   if (!identity || identity.section !== plan.to)
     throw wiringError("BROWSER_ARENA_IDENTITY_DRIFT",
       "verified identity section does not match the routed target",
-      decision, landed)
+      decision, landed, { innerStage: "arena-identity-section" })
   // A router identity landing without an explicit exact-label owner
   // choice refuses even if the routed decision omitted the label.
   if (isRouterLabel(identity.label)
@@ -496,7 +521,7 @@ export async function applyArenaSectionSwitch({
       && identity.label !== decision.modelLabel.trim())
     throw wiringError("BROWSER_ARENA_IDENTITY_DRIFT",
       "verified picker label does not match the routed label; nothing was substituted",
-      decision, landed)
+      decision, landed, { innerStage: "arena-identity-label" })
   const announcement = result.switched
     ? decision.substitution === "announced-fallback"
       ? `Arena section switch: ${landed.from ?? "code"} -> ${plan.to} between turns (announced fallback, no silent substitution).`

@@ -37,10 +37,9 @@ const BRIDGE_FIELDS = new Set(BUG_BRIDGE_FIELDS)
 // as detail.innerStage / detail.authState / detail.quotaGate;
 // projecting them here (instead of dropping them) is what lets
 // the popup name why, not just which code.
-const ERROR_STAGES = new Set(["click-target", "click-forbidden", "composer-fill", "picker-already-open", "picker-trigger", "picker-open", "picker-discover", "picker-select", "picker-select-settle", "arena-mode-trigger", "arena-mode-value", "arena-mode-option", "arena-mode-settle", "arena-modality-trigger", "arena-modality-option", "arena-modality-settle", "arena-picker-dialog", "arena-picker-trigger", "arena-picker-open", "arena-picker-search", "arena-discover", "arena-select", "arena-picker-close", "arena-prepare", "deepseek-composer", "deepseek-toggles", "deepseek-unnamed-buttons", "deepseek-verify-selection", "deepseek-toggle-settle", "deepseek-toggle-state", "deepseek-select-state", "composer", "catalogue-validate", "send"])
-const AUTH_STATES = new Set(["guest-quota", "quota-limit",
-  "login-wall", "password-form", "sign-in-control", "sign-in-page",
-  "session-expired", "off-origin-redirect"])
+const ERROR_STAGES = new Set(["click-target", "click-forbidden", "composer-fill", "picker-already-open", "picker-trigger", "picker-open", "picker-open-unexpanded", "picker-open-expanded", "picker-trigger-ambiguous", "picker-discover", "picker-select", "picker-select-settle", "arena-mode-trigger", "arena-mode-value", "arena-mode-option", "arena-mode-settle", "arena-modality-trigger", "arena-modality-option", "arena-modality-settle", "arena-picker-dialog", "arena-picker-trigger", "arena-picker-open", "arena-picker-search", "arena-discover", "arena-select", "arena-picker-close", "arena-identity-stale", "arena-identity-none", "arena-identity-multiple", "arena-identity-missing", "arena-identity-incomplete", "arena-identity-attribution", "arena-identity-account", "arena-identity-section", "arena-identity-label", "arena-identity-mentions", "arena-identity-picker-scope", "arena-identity-trigger", "arena-prepare", "deepseek-composer", "deepseek-toggles", "deepseek-unnamed-buttons", "deepseek-verify-selection", "deepseek-toggle-settle", "deepseek-toggle-state", "deepseek-select-state", "deepseek-deepthink-toggle", "deepseek-search-toggle", "deepseek-deepthink-state", "deepseek-search-state", "deepseek-deepthink-settle", "deepseek-search-settle", "deepseek-answers", "deepseek-model", "deepseek-busy", "deepseek-composer-draft", "deepseek-send", "deepseek-send-click", "deepseek-dispatch-evidence", "deepseek-answer-wait", "deepseek-answer-count", "deepseek-answer-too-large", "deepseek-quota-banner", "deepseek-capacity-banner", "deepseek-verification-banner", "deepseek-login-banner", "deepseek-site-error-banner", "deepseek-send-none", "deepseek-send-single", "deepseek-send-tie", "deepseek-send-row", "deepseek-send-named-unknown", "composer", "catalogue-validate", "send", "model-picker", "new-chat", "g4f-unsupported-connect", "g4f-unsupported-discovery", "g4f-unsupported-chat", "askai-unsupported-connect", "askai-unsupported-discovery", "askai-unsupported-chat", "t3-chat-unsupported-connect", "t3-chat-unsupported-discovery", "t3-chat-unsupported-chat", "infinall-unsupported-connect", "infinall-unsupported-discovery", "infinall-unsupported-chat", "gate-challenge", "gate-terms", "gate-quota", "gate-login", "composer-draft", "composer-attachment", "conversation-busy", "op-in-flight", "model-not-in-picker", "arena-model-not-in-picker", "arena-model-locked", "arena-mention-chip", "deepseek-mode-unknown", "deepseek-answer-shape", "answer-shape", "answer-size", "answer-empty", "turn-deadline", "send-click", "mapping-missing", "request-shape", "origin-mismatch", "queue-deadline", "queue-capacity", "tab-open", "tab-message", "op-deadline", "reply-shape", "content-script-orphaned", "unexpected-error", "conflict-active-conversation", "conflict-model-changed", "new-chat-settle", "conflict-agent-mismatch", "conflict-identity-live", "conflict-model-mismatch", "conflict-history-mismatch", "catalogue-lookup", "catalogue-identity", "conversation-closed", "profile-mismatch", "runtime-disposed", "request-messages", "request-model", "request-parameter", "request-user-turn", "request-transcript", "request-text-only", "request-options", "account-mode", "auth-mode", "quarantine-retry", "closed-saturated", "quarantine-saturated", "guest-quota-gate", "turn-pair", "generation-stall", "answer-count", "control", "model-trigger", "model-picker-open", "model-option-click", "new-chat-click", "composer-trial-click", "send-recovery-trial", "control-click", "turn-snapshot", "composer-visible", "model-trigger-state", "model-options-visible", "model-options-hidden", "model-option-read", "model-select-option", "model-trigger-label", "busy-state", "answer-history-text", "composer-readback", "deepseek-surface-read", "deepseek-control-click", "deepseek-toggle-empty-composer", "conflict-tab-live", "conflict-reservation-state", "conflict-retire-live", "conflict-entry-submitted", "conflict-completion-state", "conflict-compaction-rollover", "conflict-provider-mismatch", "conflict-model-unproven", "conflict-answer-count", "conflict-answer-history", "conflict-answer-shape", "conflict-surface-drift", "conflict-thread-unproven", "conflict-unspecified", "checkpoint-cas", "arena-section-unknown", "arena-snapshot-restore", "update-reload", "setup-lock", "setup-validate", "package-validate", "session-mode-pin", "composer-editable", "composer-identity", "fresh-chat-draft", "model-options-read", "model-picker-read", "model-select-read", "model-trigger-read", "new-chat-label", "provider-read", "send-enabled", "site-error-read", "deepseek-send-named-foreign", "arena-uncertain-turn", "reconcile-uncertain", "pinned-thread-drift", "pinned-tab-off-origin", "pinned-tab-navigating", "click-obstructed", "composer-obstructed", "click-native-action", "gate-dialog", "update-apply", "arena-mention-chip-precheck", "registry-lock-held", "registry-lock-corrupt", "registry-lock-untrusted", "registry-lock-create", "tab-incognito-window", "account-default-selection", "account-removed", "acl-probe-resolve-system-binary", "archive-validate", "arena-picker-row-state", "arena-picker-setsize", "arena-preflight-section", "arena-profile-binding", "bound-revalidate", "bridge-auth", "bundle-out-existing-file-check", "bundle-out-target-check", "bundle-parent-recheck", "bundle-snapshot-verify", "cached-retry", "checkpoint-capacity-prune", "checkpoint-completed-exact-retry", "checkpoint-selection", "checkpoint-validate-answer-tail", "compaction-plan-recent-tail", "compaction-record-validate", "config-migration", "config-migration-accounts-conflict", "config-migration-parse", "config-migration-shape", "diagnostics-site-check", "lifecycle-observation", "marker-read", "marker-unlink", "model-identity-evidence", "model-test-auth-verify", "model-test-claim-persist", "model-test-claim-store", "model-test-claim-validate", "model-test-probe-session", "ownership-proof-contents", "pattern-budget", "pattern-safety", "profile-root-migration", "route-parse", "tool-gate-existing-browser", "uninstall-home-unfoldable", "uninstall-pin-shallow", "uninstall-pin-unfoldable", "uninstall-preflight-alias", "uninstall-preflight-shallow-alias", "deepseek-send-stop", "deepseek-send-voice", "guest-quota", "quota-limit", "login-wall", "password-form", "sign-in-control", "sign-in-page", "tool-choice-validation", "result-validation-tool-choice-invalid", "result-validation-tool-choice-none", "result-validation-tool-choice-forced-name", "result-validation-tool-choice-required"]);
+const AUTH_STATES = new Set(["guest-quota", "quota-limit",  "login-wall", "password-form", "sign-in-control", "sign-in-page",
+  "session-expired", "verification-required", "off-origin-redirect"])
 const QUOTA_GATES = new Set(["guest", "limit"])
 const plain = (value) => value !== null && typeof value === "object"
   && !Array.isArray(value)
@@ -134,6 +133,36 @@ function eventOf(event) {
       ? detail.cause : null,
     nextAction: typeof detail.nextAction === "string"
       && TOKEN.test(detail.nextAction) ? detail.nextAction : null,
+    rootCause: typeof detail.rootCause === "string"
+      && TOKEN.test(detail.rootCause) ? detail.rootCause : null,
+    gate: typeof detail.gate === "string" && TOKEN.test(detail.gate)
+      ? detail.gate : null,
+    gateSignal: typeof detail.gateSignal === "string"
+      && TOKEN.test(detail.gateSignal) ? detail.gateSignal : null,
+    challengeKind: typeof detail.challengeKind === "string"
+      && TOKEN.test(detail.challengeKind) ? detail.challengeKind : null,
+    httpStatus: Number.isInteger(detail.httpStatus)
+      && detail.httpStatus >= 100 && detail.httpStatus <= 599
+      ? detail.httpStatus : null,
+    missingControls: (Array.isArray(detail.missingControls)
+      ? detail.missingControls : [])
+      .filter((entry) => typeof entry === "string"
+        && /^[A-Za-z][A-Za-z0-9 ]{0,31}$/.test(entry)).slice(0, 14),
+    evidence: plain(detail.evidence) ? {
+      present: (Array.isArray(detail.evidence.present)
+        ? detail.evidence.present : [])
+        .filter((f) => typeof f === "string" && TOKEN.test(f)).slice(0, 16),
+      missing: (Array.isArray(detail.evidence.missing)
+        ? detail.evidence.missing : [])
+        .filter((f) => typeof f === "string" && TOKEN.test(f)).slice(0, 16),
+      complete: detail.evidence.complete === true,
+      completeWith: typeof detail.evidence.completeWith === "string"
+        && TOKEN.test(detail.evidence.completeWith)
+        ? detail.evidence.completeWith : null
+    } : null,
+    repeatCount: Number.isInteger(detail.repeatCount)
+      && detail.repeatCount >= 1 && detail.repeatCount <= 100_000
+      ? detail.repeatCount : null,
     dispatched: typeof event.retry?.dispatched === "boolean"
       ? event.retry.dispatched : null,
     globalSeq: Number.isInteger(detail.globalSeq)
@@ -260,7 +289,9 @@ const REPLY_FIELDS = new Set([
   "requestId", "ok", "siteId", "tabId", "windowId", "origin", "state",
   "created", "error", "session", "guidance", "models", "text",
   "dispatched", "extensionId", "extensionVersion", "hostVersion",
-  "contentExtensionVersion"])
+  "contentExtensionVersion", "errorStage", "authState", "quotaGate",
+  "field", "queueDepth", "queueCap", "retainedDepth",
+  "retainedCap", "retainedChars", "retainedCharsCap"])
 
 /**
  * Exact rejected field of a bridge reply, or null when no single
@@ -282,10 +313,38 @@ export function bridgeResponseField(message, commandType) {
   if (message.error !== undefined
     && (typeof message.error !== "string" || !CODE.test(message.error)))
     return "error"
-  if (commandType === "discover-models" && message.ok
-    && !Array.isArray(message.models)) return "models"
-  if (commandType === "chat-turn" && message.ok
-    && typeof message.text !== "string") return "text"
+  // Coherence failures name their exact field too (cycle 30):
+  // empty catalogue, stateless tab success, non-ready ping,
+  // chat/discovery failure with no dispatch stamp, and success
+  // payload riding on a failure.
+  if (!message.ok) {
+    for (const key of ["models", "text", "tabId", "windowId",
+      "origin", "state", "created", "session", "guidance"])
+      if (message[key] !== undefined) return key
+  }
+  if (commandType === "discover-models") {
+    if (message.ok && (!Array.isArray(message.models)
+      || message.models.length === 0)) return "models"
+    if (!message.ok && message.dispatched !== false)
+      return "dispatched"
+    if (message.dispatched === true || message.dispatched === null)
+      return "dispatched"
+  }
+  if (commandType === "chat-turn") {
+    if (message.ok && (typeof message.text !== "string"
+      || !message.text.trim())) return "text"
+    if (message.ok && message.dispatched !== true)
+      return "dispatched"
+    if (!message.ok && message.dispatched === undefined)
+      return "dispatched"
+  }
+  if ((commandType === "open-site" || commandType === "site-state")
+    && message.ok) {
+    if (message.siteId === undefined) return "siteId"
+    if (message.state === undefined) return "state"
+  }
+  if (commandType === "ping" && message.ok
+    && message.state !== "ready") return "state"
   return null
 }
 
@@ -305,7 +364,8 @@ const OPERATION_OF_COMMAND = {
  */
 export function bridgeBugParticle({
   commandType, siteId, code, field, durationMs, dispatched,
-  extensionVersion, hostVersion, clientVersion
+  extensionVersion, hostVersion, clientVersion, innerStage,
+  authState, quotaGate
 } = {}) {
   const command = BRIDGE_COMMANDS.has(commandType)
     ? commandType : "ping"
@@ -324,6 +384,9 @@ export function bridgeBugParticle({
       gate: "existing-browser",
       bridgeCommand: command,
       ...(BRIDGE_FIELDS.has(field) ? { bridgeField: field } : {}),
+      ...(ERROR_STAGES.has(innerStage) ? { innerStage } : {}),
+      ...(AUTH_STATES.has(authState) ? { authState } : {}),
+      ...(QUOTA_GATES.has(quotaGate) ? { quotaGate } : {}),
       extensionVersion: versionOf(extensionVersion),
       hostVersion: versionOf(hostVersion),
       clientVersion: versionOf(clientVersion)

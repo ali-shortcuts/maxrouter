@@ -68,7 +68,7 @@ export const MAX_SCHEMA_ISSUES = 20
 
 const MAX_CANONICAL_CHARS = 262_144
 const MAX_RESULT_CHARS = 1_000_000
-const MAX_SCAN_CHARS = 131_072
+const MAX_SCAN_CHARS = 2_097_152
 const MAX_SCHEMA_DEPTH = 32
 const MAX_SCHEMA_NODES = 10_000
 const MAX_PATTERN_CHARS = 256
@@ -87,7 +87,9 @@ const DRIFT_KINDS = new Set([
   "slash-separated-marker"
 ])
 const SAFE_PATH_KEY = /^[A-Za-z0-9_-]{1,64}$/
-const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"])
+// C16: constructor/prototype/__proto__ are legitimate argument
+// names; canonical objects are null-prototype so no key can
+// mutate a prototype while hashing.
 
 const plainObject = (value) => {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false
@@ -128,21 +130,91 @@ function canonicalize(value, depth = 0, budget = { nodes: 0 }) {
     if (hasLoneSurrogate(value)) throw guardError("lone surrogates cannot be hashed")
     return JSON.stringify(value)
   }
-  if (Array.isArray(value))
-    return `[${value.map((item) => canonicalize(item, depth + 1, budget)).join(",")}]`
+  if (Array.isArray(value)) {
+    if (Object.getOwnPropertySymbols(value).length)
+      throw guardError("symbol keys cannot be hashed")
+    const items = []
+    for (let i = 0; i < value.length; i++) {
+      if (!(i in value)) throw guardError("sparse arrays cannot be hashed")
+      items.push(canonicalize(value[i], depth + 1, budget))
+    }
+    return `[${items.join(",")}]`
+  }
   if (!plainObject(value)) throw guardError("only plain JSON values can be hashed")
+  if (Object.getOwnPropertySymbols(value).length)
+    throw guardError("symbol keys cannot be hashed")
   const keys = Object.keys(value).sort()
   for (const key of keys) {
-    if (FORBIDDEN_KEYS.has(key)) throw guardError("forbidden argument key")
+    if (key === "__proto__") throw guardError("forbidden argument key")
     if (hasLoneSurrogate(key)) throw guardError("lone surrogates cannot be hashed")
   }
   return `{${keys.map((key) =>
     `${JSON.stringify(key)}:${canonicalize(value[key], depth + 1, budget)}`).join(",")}}`
 }
 
+// H24-10: JSON.parse silently keeps the last duplicate key and
+// rounds lossy integers, so the hashed/validated arguments could
+// differ from the text the host executes. Scan the raw text for
+// duplicate keys at any depth and integers beyond the safe range
+// before parsing (bounded: argument text is already size-capped
+// by callers, and this scan is linear).
+function assertExactJsonText(text) {
+  const stack = []
+  let i = 0
+  const skipWs = () => { while (i < text.length && " \t\n\r".includes(text[i])) i++ }
+  const readString = () => {
+    const start = i
+    i++
+    while (i < text.length) {
+      if (text[i] === "\\") i += 2
+      else if (text[i] === '"') { i++; break }
+      else i++
+    }
+    try { return JSON.parse(text.slice(start, i)) }
+    catch { throw guardError("arguments are not valid JSON") }
+  }
+  while (i < text.length) {
+    skipWs()
+    const ch = text[i]
+    if (ch === undefined) break
+    if (ch === "{") { stack.push({ object: true, keys: new Set(), expectKey: true }); i++ }
+    else if (ch === "[") { stack.push({ object: false }); i++ }
+    else if (ch === "}" || ch === "]") { stack.pop(); i++ }
+    else if (ch === '"') {
+      const value = readString()
+      const top = stack.at(-1)
+      if (top?.object && top.expectKey) {
+        if (top.keys.has(value))
+          throw guardError("arguments contain a duplicate JSON key")
+        top.keys.add(value)
+        top.expectKey = false
+      }
+    } else if (ch === ":") i++
+    else if (ch === ",") {
+      const top = stack.at(-1)
+      if (top?.object) top.expectKey = true
+      i++
+    } else if (/[-0-9]/.test(ch)) {
+      const match = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(text.slice(i, i + 64))
+      if (!match) throw guardError("arguments are not valid JSON")
+      const raw = match[0]
+      if (/^-?\d+$/.test(raw)) {
+        const digits = raw.replace("-", "").replace(/^0+(?=\d)/, "")
+        if (digits.length > 16
+          || (digits.length === 16 && digits > "9007199254740991"))
+          throw guardError("arguments contain a lossy integer")
+      }
+      i += raw.length
+    } else if (text.startsWith("true", i)) i += 4
+    else if (text.startsWith("false", i)) i += 5
+    else if (text.startsWith("null", i)) i += 4
+    else throw guardError("arguments are not valid JSON")
+  }
+}
 function parseArguments(args) {
   let value = args
   if (typeof value === "string") {
+    assertExactJsonText(value)
     try { value = JSON.parse(value) } catch { throw guardError("arguments are not valid JSON") }
   }
   if (!plainObject(value)) throw guardError("arguments must be a JSON object")
@@ -158,11 +230,61 @@ export function canonicalToolCallHash(name, args) {
   return createHash("sha256").update(name).update("\0").update(canonical).digest("hex")
 }
 
+// Loop-identity hash (H71-10): trivial variation must not evade the
+// loop guard. Volatile correlation fields (timestamps, nonces,
+// request/trace ids, counters) and string padding are normalized
+// away for LOOP detection only; the exact canonical hash above
+// remains the call identity. Guidance still needs repeated
+// identical (normalized) results, so polling whose result content
+// genuinely changes is never blocked by this.
+const VOLATILE_ARG_KEYS = new Set([
+  "timestamp", "ts", "nonce", "requestid", "traceid", "spanid",
+  "correlationid", "idempotencykey", "random", "seed", "counter",
+  "attempt", "retrycount", "uuid", "guid"
+])
+function loopNormalized(value, depth = 0) {
+  if (depth > 100) return value
+  if (typeof value === "string") return value.trim()
+  if (Array.isArray(value))
+    return value.map((item) => loopNormalized(item, depth + 1))
+  if (plainObject(value)) {
+    const out = Object.create(null)
+    for (const [key, item] of Object.entries(value)) {
+      const folded = key.toLowerCase().replace(/[^a-z0-9]/g, "")
+      if (VOLATILE_ARG_KEYS.has(folded) || item === null) continue
+      out[key] = loopNormalized(item, depth + 1)
+    }
+    return out
+  }
+  return value
+}
+function loopToolCallHash(name, args) {
+  try { return canonicalToolCallHash(name, loopNormalized(args)) }
+  catch { return canonicalToolCallHash(name, args) }
+}
+
 function hashResultText(text) {
-  if (typeof text !== "string" || text.length > MAX_RESULT_CHARS)
-    throw guardError("tool result content must be bounded text")
+  // K28-10: a result over the old 1M-char cap threw here, leaving
+  // the pending call unrecordable forever and bricking correlation
+  // for every later call. The text is already in memory; hash it
+  // in bounded chunks instead of refusing to record it. Only the
+  // hash is kept, so no size bound is needed for storage safety.
+  if (typeof text !== "string")
+    throw guardError("tool result content must be text")
   if (hasLoneSurrogate(text)) throw guardError("tool result content has lone surrogates")
-  return createHash("sha256").update(text.replace(/\r\n?/g, "\n")).digest("hex")
+  // Trivial result variation (H71-10): line endings, trailing
+  // padding and volatile timestamp/UUID stamps do not make a
+  // repeated identical outcome into progress.
+  const normalized = text.replace(/\r\n?/g, "\n")
+    .replace(/[ \t]+$/gm, "")
+    .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g,
+      "<timestamp>")
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi,
+      "<uuid>")
+  const hash = createHash("sha256")
+  for (let i = 0; i < normalized.length; i += MAX_RESULT_CHARS)
+    hash.update(normalized.slice(i, i + MAX_RESULT_CHARS))
+  return hash.digest("hex")
 }
 
 // --- state ---------------------------------------------------------------
@@ -311,6 +433,13 @@ export function restoreGuardState(snapshot) {
       resultHash: record.resultHash, isError: record.isError,
       completed: record.completed }
   })
+  // C36-10: the bridge is sequential, so at most one call may be
+  // pending. Restoring several pending calls bricked correlation:
+  // observeToolResult completed only the latest and the earlier
+  // pending record blocked every later call forever. Refuse the
+  // snapshot instead of guessing which call a result answers.
+  if (calls.filter((record) => !record.completed).length > 1)
+    bad("calls carry more than one pending call; correlation is unprovable")
   return {
     version: 1, options, toolSteps: snapshot.toolSteps, calls,
     proseStreak: counter(snapshot.proseStreak, "proseStreak"),
@@ -477,12 +606,34 @@ function normalizeCall(call) {
   const fn = plainObject(call?.function) ? call.function : call
   if (!plainObject(fn) || typeof fn.name !== "string" || !TOOL_NAME.test(fn.name))
     throw guardError("tool call name is missing or invalid")
-  return { name: fn.name, args: parseArguments(fn.arguments ?? {}) }
+  // H24-10: missing arguments are not {} -- the host shape always
+  // carries them, and inventing an empty object could dispatch a
+  // call the model never made.
+  if (fn.arguments === undefined)
+    throw guardError("tool call arguments are missing")
+  return { name: fn.name, args: parseArguments(fn.arguments) }
 }
 
-// Trailing completed records identical in call hash AND result hash.
-// A changing result (job polling) breaks the streak by design.
+// Completed records identical in call hash AND result hash. A
+// changing result for the same call (job polling) breaks the
+// streak, but an intervening different call does not (C8: write,
+// read, write, read executed the write unboundedly). Bounded to
+// the recent window so long tasks are not trapped by ancient
+// repeats.
 function identicalStreak(calls, hash) {
+  let streak = 0
+  let resultHash = null
+  const floor = Math.max(0, calls.length - 64)
+  for (let i = calls.length - 1; i >= floor; i--) {
+    const record = calls[i]
+    if (!record.completed || record.hash !== hash) continue
+    if (resultHash === null) resultHash = record.resultHash
+    if (record.resultHash !== resultHash) break
+    streak++
+  }
+  return streak
+}
+function identicalTrailing(calls, hash) {
   let streak = 0
   let resultHash = null
   for (let i = calls.length - 1; i >= 0; i--) {
@@ -525,7 +676,11 @@ function cyclePeriod(calls, hash) {
 export function observeToolCall(state, call, context = {}) {
   const next = cloneState(state)
   const { name, args } = normalizeCall(call)
-  const hash = canonicalToolCallHash(name, args)
+  // Loop identity is the trivial-variation-normalized hash
+  // (H71-10); schema-block identity stays exact, so two distinct
+  // invalid calls never share a blocked count.
+  const hash = loopToolCallHash(name, args)
+  const exactHash = canonicalToolCallHash(name, args)
   const policy = context?.policy ?? null
 
   // Sequential bridge: a new call while the previous allowed call
@@ -551,8 +706,8 @@ export function observeToolCall(state, call, context = {}) {
       { onUnsupported: context?.onUnsupported })
     escalations = verdict.escalations
     if (verdict.status === "invalid") {
-      if (next.schemaBlockedHash === hash) next.schemaBlockedCount++
-      else { next.schemaBlockedHash = hash; next.schemaBlockedCount = 1 }
+      if (next.schemaBlockedHash === exactHash) next.schemaBlockedCount++
+      else { next.schemaBlockedHash = exactHash; next.schemaBlockedCount = 1 }
       // The bound is on consecutive repairs of any class, not on
       // repeats of one call: alternating distinct invalid calls, or
       // alternating schema-invalid with prose/drift repairs, counts.
@@ -595,7 +750,12 @@ export function observeToolCall(state, call, context = {}) {
       ? stopDecision(next, bounded)
       : repairDecision(next, bounded, policy, context)
   }
-  if (streak >= Math.max(2, threshold - 1)) {
+  // Trailing repeats guide at the threshold; repeats separated by
+  // intervening calls (C8) guide one execution later, so genuine
+  // interleaved progress (read A, read B, read A) is not trapped
+  // while a write/read/write loop still stops.
+  if (identicalTrailing(next.calls, hash) >= Math.max(2, threshold - 1)
+    || streak >= Math.max(4, threshold + 1)) {
     return guidance({
       kind: "tool-call", reason: "repeated-identical-call",
       code: "BROWSER_AGENT_LOOP_GUIDANCE", toolName: name, hash, repeats
@@ -609,16 +769,25 @@ export function observeToolCall(state, call, context = {}) {
     })
   }
   if (next.errorGuidanceFor) {
-    // One guidance turn for the repeated error, whatever the next
-    // attempt is; a different call after that guidance is allowed.
+    // Guidance targets repeating a call that already produced the
+    // repeated error. A corrected (different) call is the heeded
+    // guidance itself: swallowing it into a repair turn and then
+    // stopping its resend as a loop deadlocks the fix, so it is
+    // allowed through and consumes the error guidance.
+    const repeatsErroringCall = next.calls.some((record) =>
+      record.completed && record.isError && record.hash === hash
+      && record.resultHash === next.errorGuidanceFor)
     next.errorGuidanceFor = null
-    return guidance({
-      kind: "tool-call", reason: "repeated-identical-error",
-      code: "BROWSER_AGENT_LOOP_GUIDANCE", toolName: name, hash
-    })
+    if (repeatsErroringCall) {
+      return guidance({
+        kind: "tool-call", reason: "repeated-identical-error",
+        code: "BROWSER_AGENT_LOOP_GUIDANCE", toolName: name, hash
+      })
+    }
   }
 
   next.guidanceHash = null
+  next.errorGuidanceFor = null
   next.schemaBlockedHash = null
   next.schemaBlockedCount = 0
   next.schemaRepairStreak = 0
@@ -650,7 +819,9 @@ export function observeToolResult(state, result = {}) {
   if (Array.isArray(content)) {
     if (!content.every((part) => plainObject(part) && typeof part.text === "string"))
       throw guardError("tool result parts must be text")
-    content = content.map((part) => part.text).join("\n")
+    // Parts are fragments of one result text, not lines: joining
+    // with "\n" would hash a different result than was delivered.
+    content = content.map((part) => part.text).join("")
   }
   const resultHash = hashResultText(content)
   const pending = [...next.calls].reverse().find((record) => !record.completed)
@@ -800,6 +971,26 @@ function normalizeForClaims(text) {
     ? text.slice(0, MAX_SCAN_CHARS / 2) + "\n" + text.slice(-MAX_SCAN_CHARS / 2)
     : text
   return bounded
+    // H71-9: Unicode drift must not bypass claim detection.
+    // NFKC folds fullwidth letters/punctuation and presentation
+    // forms to their plain spellings; zero-width and soft-hyphen
+    // characters inside a word are removed (ZWNJ below still
+    // becomes a space, it is a real Persian token separator).
+    .normalize("NFKC")
+    .replace(/[\u200b\u2060\ufeff\u00ad]/g, "")
+    // Cyrillic/Greek homoglyphs of Latin letters render identical
+    // in a claim ("I \u0435dited..."); fold them for detection.
+    .replace(/[\u0430\u0435\u043e\u0440\u0441\u0445\u0443\u0456\u0458\u0455\u04bb\u0391\u0392\u0395\u0396\u0397\u0399\u039a\u039c\u039d\u039f\u03a1\u03a4\u03a7\u03bf\u03c1\u03c4\u03c7\u03c5]/g,
+      (char) => ({
+        "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+        "\u0441": "c", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+        "\u0458": "j", "\u0455": "s", "\u04bb": "h", "\u0391": "A",
+        "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H",
+        "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N",
+        "\u039f": "O", "\u03a1": "P", "\u03a4": "T", "\u03a7": "X",
+        "\u03bf": "o", "\u03c1": "p", "\u03c4": "t", "\u03c7": "x",
+        "\u03c5": "u"
+      })[char])
     .replace(/```[\s\S]*?(?:```|$)/g, " ")          // fenced code is quoted
     .replace(/^ {0,3}>.*$/gm, " ")                   // blockquotes are quoted
     .replace(/`[^`\n]*`/g, " ")                      // inline code is quoted
@@ -822,12 +1013,82 @@ const EN_VERBS = "edited|updated|modified|changed|created|wrote|written|deleted|
 const EN_PROGRESSIVE = "running|editing|creating|writing|deleting|updating|installing|building|testing|executing|saving|applying|fixing|reading|checking"
 const EN_NOUNS = "file|files|change|changes|fix|update|configuration|config|code|patch|edit|edits|document|database|record|records|package|application|app|service|branch|bug|issue|problem|error|task|work|job|feature|implementation|setup|migration"
 
+// H56-6: three claim shapes were quadratic regexes at the scan
+// cap. An unanchored subject followed by [^.!?]* retries the gap
+// scan from every subject occurrence ("test " repeated, "all set "
+// repeated: tens of seconds at MAX_SCAN_CHARS), and the filename
+// shape retries its [\w./-]+ run from every word character in a
+// dotted run ("a." repeated). The matchers below decide exactly
+// the same shapes in one linear pass, so detection is unchanged:
+// - gapClaim: a subject occurrence, then a keyword occurrence
+//   after it with no sentence punctuation between (the [^.!?]*
+//   gap), decided by three monotone scans instead of backtracking.
+// - filenameClaim: an extension + was/verb phrase whose dot is
+//   preceded by a [\w./-] run containing a word character, which
+//   is exactly when the original \b[\w./-]+\. can start inside
+//   that run (a run of pure ./- has no word boundary in it).
+// Subject/keyword vocabularies cannot overlap their own matches,
+// so the non-overlapping matchAll scans lose no occurrence the
+// regex engine could have used.
+const EN_TEST_SUBJECT = /\b(?:tests?|test suite|build|checks?|suite)\b/g
+const EN_TEST_KEYWORD =
+  /\b(?:pass|passed|passing|succeed|succeeded|successful|green)\b/g
+const EN_ALL_SET_SUBJECT = /\ball set\b/g
+const EN_ALL_SET_KEYWORD = /\b(?:patch|file|fix|change|update|done)\b/g
+function gapClaim(clause, subjectPattern, keywordPattern) {
+  const subjects = [...clause.matchAll(subjectPattern)]
+  if (!subjects.length) return false
+  const keywords = [...clause.matchAll(keywordPattern)]
+  if (!keywords.length) return false
+  const puncts = [...clause.matchAll(/[.!?]/g)].map((match) => match.index)
+  let keyword = 0
+  let punct = 0
+  for (const subject of subjects) {
+    const from = subject.index + subject[0].length
+    while (keyword < keywords.length && keywords[keyword].index < from)
+      keyword++
+    if (keyword >= keywords.length) return false
+    while (punct < puncts.length && puncts[punct] < from) punct++
+    if (punct >= puncts.length || puncts[punct] > keywords[keyword].index)
+      return true
+    // Punctuation sits between this subject and the keyword; a
+    // later subject past it may still pair with the same keyword.
+  }
+  return false
+}
+const EN_FILENAME_PHRASE = new RegExp(
+  `\\.(?:js|mjs|cjs|ts|tsx|jsx|json|md|py|txt|ya?ml|toml|css|html|sh)`
+  + `\\s+(?:was|were|has been|have been|is now|are now)`
+  + `\\s+(?:${EN_VERBS})\\b`, "g")
+function filenameClaim(clause) {
+  for (const match of clause.matchAll(EN_FILENAME_PHRASE)) {
+    // Backward run scans are disjoint between phrase matches
+    // (each phrase contains spaces the run cannot cross), so the
+    // whole check stays linear in the clause length.
+    let hasWord = false
+    for (let i = match.index - 1; i >= 0; i--) {
+      const char = clause[i]
+      if (!/[\w./-]/.test(char)) break
+      if (/\w/.test(char)) hasWord = true
+    }
+    if (hasWord) return true
+  }
+  return false
+}
+
 const EN_CLAIM_PATTERNS = [
   { category: "action", pattern: new RegExp(`\\b(?:i|we)(?:'ve|\\s+(?:have|has|just|successfully|now|already))*\\s+(?:${EN_VERBS})\\b`) },
   { category: "action", pattern: new RegExp(`\\b(?:i|we)(?:'ve|\\s+(?:have|has))?\\s+(?:gone|went)\\s+ahead\\s+and\\s+(?:${EN_VERBS}|made|done)\\b`) },
   { category: "action", pattern: new RegExp(`\\b(?:i|we)\\s+(?:took care of (?:it|that|this)|handled (?:it|that))\\s+and\\s+(?:${EN_VERBS})\\b`) },
   { category: "action", pattern: /\b(?:i|we)\s+(?:took care of|handled)\s+(?:it|that|this)\b/ },
   { category: "completion", pattern: /^(?:all\s+)?done(?:\s+(?:here|and dusted))?[.!]?$/ },
+  // H78-15: bare finished/complete assertions are the same false
+  // completion as bare "done" when no tool result substantiates
+  // them; they were accepted as a final answer with zero evidence.
+  { category: "completion", pattern: /^(?:all\s+)?(?:finished|complete|completed)(?:\s+(?:here|now))?[.!]?$/ },
+  { category: "completion", pattern: /^(?:i(?:'m|\s+am)|we(?:'re|\s+are))\s+(?:finished|done|complete)[.!]?$/ },
+  { category: "completion", pattern: /^(?:finished|done)\s+(?:with\s+)?(?:it|that|this|the\s+(?:task|work|job|fix|change|update))[.!]?$/ },
+  { category: "completion", pattern: /\bit(?:'s|\s+is)\s+(?:finished|complete|completed)\b/ },
   { category: "completion", pattern: /^all set[.!]?$/ },
   { category: "action", pattern: new RegExp(`^(?:great|ok|okay|sure|perfect|excellent|done)[,!.]\\s+(?:${EN_VERBS})\\b`) },
   { category: "action", pattern: /\b(?:i|we)(?:'ve|\s+have)?\s+taken care of\s+(?:it|that|this|everything)\b/ },
@@ -844,15 +1105,17 @@ const EN_CLAIM_PATTERNS = [
   { category: "action", pattern: new RegExp(`^(?:${EN_PROGRESSIVE})\\b[^.!?]*(?:\\.\\.\\.|\\u2026)\\s*$`) },
   { category: "completion", pattern: new RegExp(`\\b(?:${EN_NOUNS})\\s+(?:has been|have been|was|were|is now|are now|is|are)\\s+(?:${EN_VERBS}|made|done)\\b`) },
   { category: "completion", pattern: new RegExp(`\\b(?:${EN_NOUNS})\\s+(?:created|saved|updated|deleted|applied|committed|written|edited|installed|deployed|fixed|merged|pushed)\\b`) },
-  { category: "test-result", pattern: /\b(?:tests?|test suite|build|checks?|suite)\b[^.!?]*\b(?:pass|passed|passing|succeed|succeeded|successful|green)\b/ },
+  { category: "test-result",
+    match: (clause) => gapClaim(clause, EN_TEST_SUBJECT, EN_TEST_KEYWORD) },
   { category: "completion", pattern: new RegExp(`\\b(?:successfully)\\s+(?:${EN_VERBS}|made|done)\\b`) },
   { category: "completion", pattern: /\b(?:changes?|updates?|edits?|fix|patch)\s+(?:made|done|complete|completed|applied)\b/ },
   { category: "completion", pattern: /\b(?:editing|edit|update|fix|patch|work|implementation|setup|migration|installation|refactor|feature)\s+(?:is\s+)?(?:complete|completed|done|finished)\b/ },
   { category: "completion", pattern: /\b(?:patch|fix|changes?|updates?|edits?)\s+(?:is|are)\s+(?:in place|in|live|done|applied|complete)\b/ },
   { category: "completion", pattern: /\b(?:everything|it all|the bug|bug|issue|problem)\s+is\s+(?:fixed|resolved|done|sorted|in place|ready|complete|working)\b/ },
   { category: "completion", pattern: /\b(?:file|document|database|config(?:uration)?|code|app|application)\s+is\s+(?:now\s+)?ready(?!\s+to\b)\b/ },
-  { category: "completion", pattern: /\ball set\b[^.!?]*\b(?:patch|file|fix|change|update|done)\b/ },
-  { category: "completion", pattern: new RegExp(`\\b[\\w./-]+\\.(?:js|mjs|cjs|ts|tsx|jsx|json|md|py|txt|ya?ml|toml|css|html|sh)\\s+(?:was|were|has been|have been|is now|are now)\\s+(?:${EN_VERBS})\\b`) },
+  { category: "completion",
+    match: (clause) => gapClaim(clause, EN_ALL_SET_SUBJECT, EN_ALL_SET_KEYWORD) },
+  { category: "completion", match: filenameClaim },
   { category: "completion", pattern: /\b(?:file|document|database|config(?:uration)?)\s+now\s+(?:contains|has|includes|uses)\b/ },
   { category: "completion", pattern: /\bhere(?:'s| is)\s+(?:the\s+)?(?:edited|updated|created|fixed|new)\s+(?:file|version|code|config)\b/ },
   { category: "completion", pattern: /^(?:now\s+)?(?:everything|it all|all of it)\s+(?:is\s+)?(?:works|working|work)(?:\s+(?:now|again|correctly|properly|as expected))?\b/ },
@@ -860,7 +1123,30 @@ const EN_CLAIM_PATTERNS = [
   { category: "completion", pattern: /^all\s+(?:working|good)\s+now\b/ },
   { category: "completion", pattern: /^(?:the\s+)?(?:fix|patch|change|update|app|application|code|feature|it)\s+(?:is\s+)?(?:works|working)\s+now\b/ }
 ]
-const EN_SUPPRESSORS = /\b(?:will|would|can|could|should|may|might|going to|plan|planning|want|wants|need|needs|please|did not|didn't|have not|haven't|has not|does not|doesn't|never|no tool|not yet|if|when|once you|after you|because|example|in theory|to edit|to create|to run|according to|git log|previous commit|earlier commit|history shows)\b/
+// H75-8: discourse words (please/example/because/when/if) are not
+// suppressors: "Please note I edited the file", "Example: I edited
+// the file" and "I edited the file because you asked" are claims
+// wearing a discourse marker, and suppressing on them accepted a
+// false completion. Only modality/negation/future framing that
+// governs the claim verb suppresses; a sentence-led conditional
+// still suppresses the whole sentence in sentenceClaims.
+const EN_SUPPRESSORS = /\b(?:will|would|can|could|should|may|might|going to|plan|planning|want|wants|need|needs|did not|didn't|have not|haven't|has not|does not|doesn't|never|no tool|not yet|once you|after you|in theory|to edit|to create|to run|according to|git log|previous commit|earlier commit|history shows)\b/
+
+// Persian token patterns are compiled once and cached by word:
+// compiling dozens of RegExp objects per sentence made a 20k-char
+// answer cost seconds. The word set is the fixed FA vocabulary
+// above, the patterns carry no global flag (so .test() keeps no
+// lastIndex state), and the cache therefore stays tiny and exact.
+const FA_TOKEN_PATTERNS = new Map()
+function faTokenPattern(word) {
+  let pattern = FA_TOKEN_PATTERNS.get(word)
+  if (!pattern) {
+    pattern = new RegExp(
+      `(?:^|\\s)${word}(?:\\u0634|\\u0634\\u0627\\u0646|\\u0645\\u0627\\u0646|\\u062a\\u0627\\u0646)?(?=\\s|$|[.,;:\\u060c\\u061f])`)
+    FA_TOKEN_PATTERNS.set(word, pattern)
+  }
+  return pattern
+}
 
 function sentenceClaims(sentence) {
   const claims = []
@@ -876,12 +1162,25 @@ function sentenceClaims(sentence) {
   // plan in one clause must not hide a completed-action claim in the
   // next ("I edited the file, but I will verify it"). A sentence-led
   // conditional suppresses the whole sentence.
-  const clauses = bare.split(/\s*,\s*(?:but|and|then)\s+|\s+but\s+/)
-  if (!/^\s*if\b/.test(bare))
+  const clauses = bare.split(/\s*,\s*(?:but|and|then)\s+|\s+but\s+|\s+and\s+(?=(?:i|we)\s)/)
+  // Every English claim pattern names Latin words, so a sentence
+  // with no a-z (text is lowercased by normalizeForClaims) cannot
+  // match any of them; skip the pattern battery exactly.
+  // Sentence-led explanatory framing ("In this example, everything
+  // works now because the cache is warm") is discussion of a
+  // hypothetical, like the Persian shows-that shape: it suppresses
+  // completion/test-result claims in that sentence only. It never
+  // suppresses an action claim (H75-8: "Example: I edited the
+  // file" is still a pretend-done claim wearing a discourse marker).
+  const explanatoryExample = /^in this example\b/.test(bare)
+  if (/[a-z]/.test(bare) && !/^\s*if\b/.test(bare))
     for (const clause of clauses) {
       if (EN_SUPPRESSORS.test(clause)) continue
-      for (const { category, pattern } of EN_CLAIM_PATTERNS)
-        if (pattern.test(clause)) claims.push({ category, language: "en" })
+      for (const { category, pattern, match } of EN_CLAIM_PATTERNS) {
+        if (explanatoryExample && category !== "action") continue
+        if (match ? match(clause) : pattern.test(clause))
+          claims.push({ category, language: "en" })
+      }
     }
   // Persian: action noun + first-person past/perfect, standalone
   // past verbs, action + passive completion, or present progressive
@@ -889,13 +1188,15 @@ function sentenceClaims(sentence) {
   // (na-kardam / na-shod) never match the positive tokens.
   // Suppressors scope per Arabic-comma clause, like English above;
   // a sentence-led conditional suppresses the whole sentence.
-  const token = (word) => new RegExp(
-    `(?:^|\\s)${word}(?:\\u0634|\\u0634\\u0627\\u0646|\\u0645\\u0627\\u0646|\\u062a\\u0627\\u0646)?(?=\\s|$|[.,;:\\u060c\\u061f])`)
+  const token = faTokenPattern
   const faSuppressors = [FA.notDid, FA.notBecame, FA.want, FA.will,
     FA.notGave, FA.notMade, FA.notWrote, FA.notYet, FA.goingTo,
     FA.goingToColloquial, FA.notBecameFormal, FA.notDidFormal,
     FA.notDoes, FA.showsPhrase]
-  if (!token(FA.ifWord).test(bare.split("\u060c")[0]))
+  // Likewise every Persian token/suppressor is Arabic-script: a
+  // sentence without that block cannot match, so skip the scan.
+  if (/[\u0600-\u06ff]/.test(bare)
+    && !token(FA.ifWord).test(bare.split("\u060c")[0]))
     for (const clause of bare.split("\u060c")) {
       if (faSuppressors.some((word) => clause.includes(word))) continue
       const hasAction = FA_ACTIONS.some((word) => token(word).test(clause))
@@ -1054,11 +1355,17 @@ export function detectMarkerDrift(text) {
     + unquoted.split(LEGACY_TOOL_CALL_OPEN).length - 2
   const closes = unquoted.split(TOOL_CALL_CLOSE).length
     + unquoted.split(LEGACY_TOOL_CALL_CLOSE).length - 2
+  // H75-9: the body test was exact {"name": only, so single-quoted
+  // keys and alternate key spellings ({'name':...}, {"tool":...})
+  // around exact markers read as plain text and were accepted as a
+  // final answer. Any JSON-ish call body beside the markers is an
+  // envelope attempt.
+  const callBody = /\{\s*['"]?(?:name|tool|function|tool_name|arguments|parameters|input|args)['"]?\s*:/.test(unquoted)
   if (opens >= 2 && closes === 0) kinds.push("missing-close-slash")
-  if (opens >= 1 && closes >= 1 && !kinds.length
-    && /\{\s*"name"\s*:/.test(unquoted)) kinds.push("prose-around-envelope")
+  if (opens >= 1 && closes >= 1 && !kinds.length && callBody)
+    kinds.push("prose-around-envelope")
 
-  const envelopeLike = /\{\s*"name"\s*:/.test(unquoted)
+  const envelopeLike = callBody
     && /(?:MAXROUTER|MULTIVERSE)/i.test(unquoted)
   if (!kinds.length || !envelopeLike)
     return { drift: false, kinds: [], envelopeLike: false }
@@ -1066,6 +1373,48 @@ export function detectMarkerDrift(text) {
 }
 
 // --- unified answer observation ---------------------------------------------
+
+// Write/exec evidence class by whole name token, never substring:
+// get_latest_release is read-only even though "latest" contains
+// "test", while write_file, writeFile and run-tests classify.
+const WRITE_OR_EXEC_TOKENS = new Set([
+  "write", "writes", "writing", "edit", "edits", "editing", "editor",
+  "create", "creates", "creating", "delete", "deletes", "deleting",
+  "remove", "removes", "removing", "rename", "renames", "move", "moves",
+  "copy", "copies", "patch", "patches", "apply", "applies", "replace",
+  "replaces", "insert", "inserts", "append", "appends", "mkdir", "touch",
+  "run", "runs", "running", "exec", "execute", "executes", "executing",
+  "shell", "bash", "test", "tests", "testing", "build", "builds",
+  "install", "installs", "commit", "commits", "push", "pushes", "save",
+  "saves", "update", "updates", "generate", "generates"
+])
+function isWriteOrExecTool(name) {
+  if (typeof name !== "string") return false
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase().split(/[^a-z0-9]+/)
+    .some((token) => WRITE_OR_EXEC_TOKENS.has(token))
+}
+
+// An accepted final answer is the task boundary: its evidence is
+// consumed and every per-task guard streak/guidance record clears,
+// so a stale write from a finished task cannot substantiate the
+// next task's completion claim and loop/schema/error guidance from
+// the finished task cannot stop or repair the next task's first
+// calls. Lifetime totals and the step budget are retained.
+function clearTaskState(next) {
+  next.calls = []
+  next.guidanceHash = null
+  next.errorGuidanceFor = null
+  next.schemaBlockedHash = null
+  next.schemaBlockedCount = 0
+  next.schemaRepairStreak = 0
+  next.proseStreak = 0
+  next.driftStreak = 0
+  next.driftKinds = []
+  next.answerRepairStreak = 0
+}
 
 /**
  * Observe one completed website answer in auto/required mode.
@@ -1081,9 +1430,7 @@ export function observeAnswer(state, text, context = {}) {
   if (typeof text !== "string") throw guardError("answer text must be a string")
   const policy = context?.policy ?? null
   if (!policy?.enabled) {
-    next.proseStreak = 0
-    next.driftStreak = 0
-    next.answerRepairStreak = 0
+    clearTaskState(next)
     return {
       state: next,
       decision: {
@@ -1123,16 +1470,41 @@ export function observeAnswer(state, text, context = {}) {
     const inner = trimmed.slice(exactFamily[0].length, -exactFamily[1].length).trim()
     let candidate = false
     let parallel = false
+    let unknownTool = false
     try {
       const parsed = JSON.parse(inner)
       const callList = Array.isArray(parsed) ? parsed
         : plainObject(parsed) && Array.isArray(parsed.tool_calls) ? parsed.tool_calls
         : plainObject(parsed) && Array.isArray(parsed.calls) ? parsed.calls : null
       parallel = !!callList && callList.length > 1
+      // C36-6: a candidate must be a well-formed call for a listed
+      // tool, not merely an object with a string name. Accepting an
+      // unknown-tool / malformed-arguments envelope as a candidate
+      // reset the shared repair streak, so alternating prose claims
+      // with malformed candidates never reached the stop bound.
       // Marker text inside a JSON string argument is data: a body
       // that parses as one call object is a candidate even when a
       // string value contains a closing marker.
+      let argsOk = false
+      if (plainObject(parsed)) {
+        let args = parsed.arguments
+        if (typeof args === "string") {
+          try { args = JSON.parse(args) } catch { args = null }
+        }
+        argsOk = args === undefined || plainObject(args)
+      }
+      const listedNames = Array.isArray(policy.tools)
+        ? policy.tools.map((tool) => tool?.function?.name)
+            .filter((name) => typeof name === "string")
+        : null
+      unknownTool = plainObject(parsed) && typeof parsed.name === "string"
+        && listedNames !== null && listedNames.length > 0
+        && !listedNames.includes(parsed.name.trim())
       candidate = plainObject(parsed) && typeof parsed.name === "string"
+        && TOOL_NAME.test(parsed.name.trim())
+        && Object.keys(parsed).every((key) => key === "name" || key === "arguments")
+        && argsOk && !unknownTool
+        && (!policy.forcedName || parsed.name.trim() === policy.forcedName)
     } catch {
       // Unparseable body carrying another envelope is a parallel
       // attempt; anything else is malformed/truncated.
@@ -1156,8 +1528,11 @@ export function observeAnswer(state, text, context = {}) {
     const decision = parallel
       ? { kind: "text", reason: "multiple-calls",
           code: "BROWSER_TOOL_CALL_MULTIPLE", attempt: next.answerRepairStreak }
-      : { kind: "text", reason: "malformed-envelope",
-          code: "BROWSER_TOOL_CALL_INVALID", attempt: next.answerRepairStreak }
+      : unknownTool
+        ? { kind: "text", reason: "unknown-tool",
+            code: "BROWSER_TOOL_CALL_NOT_ALLOWED", attempt: next.answerRepairStreak }
+        : { kind: "text", reason: "malformed-envelope",
+            code: "BROWSER_TOOL_CALL_INVALID", attempt: next.answerRepairStreak }
     if (next.answerRepairStreak > MAX_GUARD_REPAIRS)
       return stopDecision(next, decision)
     return repairDecision(next, decision, policy, context)
@@ -1187,8 +1562,10 @@ export function observeAnswer(state, text, context = {}) {
   // omits toolCallsCompleted must not repair-loop the normal final
   // summary after a tool result. An explicit count (including 0)
   // and strictProse keep their documented meaning.
+  // Evidence is anchored to the current task: clearTaskState on
+  // the previous accepted final consumed older calls, so only
+  // calls completed since then can substantiate this claim.
   const completedCalls = next.calls.filter((record) => record.completed)
-  const WRITE_OR_EXEC = /(?:write|edit|create|delete|remove|rename|move|copy|patch|apply|replace|insert|append|mkdir|touch|run|exec|shell|bash|test|build|install|commit|push|save|update|generate)/i
   const prose = detectProseActionClaim(text, {
     ...context,
     toolCallsCompleted: Number.isInteger(context.toolCallsCompleted)
@@ -1197,7 +1574,7 @@ export function observeAnswer(state, text, context = {}) {
     toolEvidence: context.toolEvidence ?? (completedCalls.length ? {
       successful: completedCalls.filter((r) => !r.isError).length,
       successfulWriteOrExec: completedCalls
-        .filter((r) => !r.isError && WRITE_OR_EXEC.test(r.name ?? ""))
+        .filter((r) => !r.isError && isWriteOrExecTool(r.name))
         .length
     } : undefined)
   })
@@ -1221,9 +1598,7 @@ export function observeAnswer(state, text, context = {}) {
     return repairDecision(next, decision, policy, context)
   }
 
-  next.proseStreak = 0
-  next.driftStreak = 0
-  next.answerRepairStreak = 0
+  clearTaskState(next)
   return {
     state: next,
     decision: {
@@ -1335,94 +1710,617 @@ function typeMatches(type, value) {
   }
 }
 
-function patternIsSafe(pattern) {
-  if (pattern.length > MAX_PATTERN_CHARS) return false
-  if (/\\[1-9]/.test(pattern)) return false // backreference
-  if (/\(\?<[=!]/.test(pattern) || /\(\?[=!]/.test(pattern)) return false // lookaround
-  // Conservative structural scan (escapes and character classes are
-  // skipped, so their contents cannot hide or fake structure). The
-  // pattern is host-supplied but the value is model-supplied, so a
-  // catastrophic shape must escalate, never run: a quantified group
-  // whose body contains an alternation, a quantifier or a nested
-  // group ((a|aa)+, ((a)+)+, (a+)+) backtracks exponentially, and a
-  // long run of unbounded quantifiers (a*a*a*...b) backtracks
-  // polynomially with an attacker-chosen degree. Either shape is
-  // escalated for the host to validate; ordinary bounded patterns
-  // (^[a-z][a-z0-9-]*$, ^(ab)+$, ^(\d{3}-){2}\d{4}$) still run.
-  let unbounded = 0
-  const groups = [] // per open group: body has |, quantifier, or subgroup
-  for (let i = 0; i < pattern.length; i++) {
-    const char = pattern[i]
-    if (char === "\\") { i++; continue }
-    if (char === "[") {
-      i++
-      if (pattern[i] === "^") i++
-      if (pattern[i] === "]") i++
-      while (i < pattern.length && pattern[i] !== "]") {
-        if (pattern[i] === "\\") i++
-        i++
-      }
-      continue
+// Atom signatures for the pattern-safety scan: what one atom can
+// match, conservatively. Overlap is only denied when disjointness
+// is provable (literal vs literal, literal vs class/escape that
+// excludes it, disjoint escape classes, disjoint positive
+// classes); anything unprovable (groups, negated classes, unicode
+// property escapes) overlaps everything.
+const ESC_RANGES = {
+  d: [[48, 57]],
+  w: [[48, 57], [65, 90], [95, 95], [97, 122]],
+  s: [9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195,
+    8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239,
+    8287, 12288, 65279].map((code) => [code, code])
+}
+function escapeMatches(code, cp) {
+  const base = ESC_RANGES[code.toLowerCase()]
+    .some(([lo, hi]) => cp >= lo && cp <= hi)
+  return code === code.toLowerCase() ? base : !base
+}
+function classContains(sig, cp) {
+  if (sig.unknown) return true
+  const positive = sig.chars.has(cp)
+    || sig.ranges.some(([lo, hi]) => cp >= lo && cp <= hi)
+    || [...sig.escapes].some((code) => escapeMatches(code, cp))
+  return sig.negated ? !positive : positive
+}
+const ESC_DISJOINT = new Set(["ds", "dD", "dW", "sw", "sS", "wW"])
+function escapeClassOverlap(code, sig) {
+  if (sig.negated || sig.unknown) return true
+  for (const cp of sig.chars) if (escapeMatches(code, cp)) return true
+  for (const other of sig.escapes)
+    if (!ESC_DISJOINT.has([code, other].sort().join(""))) return true
+  const category = ESC_RANGES[code.toLowerCase()]
+  for (const [lo, hi] of sig.ranges) {
+    if (code === code.toLowerCase()) {
+      if (category.some(([clo, chi]) => lo <= chi && clo <= hi))
+        return true
+    } else if (!category.some(([clo, chi]) => lo >= clo && hi <= chi)) {
+      // A range not wholly inside the positive category contains
+      // a code point the negated escape matches.
+      return true
     }
+  }
+  return false
+}
+function sigOverlap(a, b) {
+  if (!a || !b || a.kind === "unknown" || b.kind === "unknown")
+    return true
+  if (a.kind === "dot" || b.kind === "dot") {
+    const dot = a.kind === "dot" ? a : b
+    const other = a.kind === "dot" ? b : a
+    // Under the s (dotAll) flag the dot also matches line
+    // terminators, so a newline literal is no separator there.
+    return dot.dotAll === true || !(other.kind === "lit"
+      && [10, 13, 8232, 8233].includes(other.cp))
+  }
+  if (a.kind === "lit" && b.kind === "lit") return a.cp === b.cp
+  if (a.kind === "lit")
+    return b.kind === "esc" ? escapeMatches(b.code, a.cp)
+      : classContains(b, a.cp)
+  if (b.kind === "lit") return sigOverlap(b, a)
+  if (a.kind === "esc" && b.kind === "esc")
+    return !ESC_DISJOINT.has([a.code, b.code].sort().join(""))
+  if (a.kind === "esc") return escapeClassOverlap(a.code, b)
+  if (b.kind === "esc") return escapeClassOverlap(b.code, a)
+  // class vs class
+  if (a.negated || b.negated || a.unknown || b.unknown) return true
+  for (const cp of a.chars) if (classContains(b, cp)) return true
+  for (const cp of b.chars) if (classContains(a, cp)) return true
+  for (const [lo, hi] of a.ranges)
+    for (const [blo, bhi] of b.ranges)
+      if (lo <= bhi && blo <= hi) return true
+  for (const code of a.escapes)
+    if (escapeClassOverlap(code, b)) return true
+  for (const code of b.escapes)
+    if (escapeClassOverlap(code, a)) return true
+  return false
+}
+// Parse a [...] class starting at pattern[start] === "[". Returns
+// { sig, end } with end just past the closing bracket, or null
+// when unterminated (the regex will not compile; escalate).
+function parseClassSig(pattern, start) {
+  const sig = { kind: "class", negated: false, chars: new Set(),
+    ranges: [], escapes: new Set(), unknown: false }
+  let i = start + 1
+  if (pattern[i] === "^") { sig.negated = true; i++ }
+  let first = true
+  let pending = null // single code point that may start a range
+  const flush = () => {
+    if (pending !== null) { sig.chars.add(pending); pending = null }
+  }
+  while (i < pattern.length) {
+    const char = pattern[i]
+    if (char === "]" && !first) {
+      flush()
+      return { sig, end: i + 1 }
+    }
+    first = false
+    if (char === "-" && pending !== null
+        && pattern[i + 1] !== undefined && pattern[i + 1] !== "]") {
+      const hi = readClassChar(pattern, i + 1)
+      if (hi.cp !== null && hi.cp >= pending) {
+        sig.ranges.push([pending, hi.cp])
+        pending = null
+        i = hi.end
+        continue
+      }
+      if (hi.cp !== null) { // reversed range: will not compile
+        sig.unknown = true
+        pending = null
+        i = hi.end
+        continue
+      }
+    }
+    const read = readClassChar(pattern, i)
+    if (read.escape) {
+      flush()
+      if ("dwsDWS".includes(read.escape)) sig.escapes.add(read.escape)
+      else sig.unknown = true // \p{...} and friends
+    } else if (read.cp !== null) {
+      flush()
+      pending = read.cp
+    } else sig.unknown = true
+    i = read.end
+  }
+  return null
+}
+// One class member: { cp } for a literal code point, { escape }
+// for a class escape (\d, \p{...}), end past the member.
+function readClassChar(pattern, i) {
+  if (pattern[i] !== "\\") {
+    const cp = pattern.codePointAt(i)
+    return { cp, end: i + (cp > 0xffff ? 2 : 1) }
+  }
+  const next = pattern[i + 1]
+  if (next === undefined) return { cp: null, end: i + 1 }
+  if ("dwsDWS".includes(next)) return { escape: next, end: i + 2 }
+  if (next === "p" || next === "P") {
+    const close = pattern.indexOf("}", i + 2)
+    return { escape: next, end: close === -1 ? pattern.length : close + 1 }
+  }
+  const literal = escapeLiteral(pattern, i)
+  return literal ?? { cp: null, end: i + 2 }
+}
+// Literal code point of an escape at pattern[i] === "\\", or null
+// when the escape is not a plain literal.
+function escapeLiteral(pattern, i) {
+  const next = pattern[i + 1]
+  const simple = { n: 10, r: 13, t: 9, f: 12, v: 11, 0: 0 }
+  if (next in simple) return { cp: simple[next], end: i + 2 }
+  if (next === "x" && /^[0-9a-fA-F]{2}$/.test(pattern.slice(i + 2, i + 4)))
+    return { cp: parseInt(pattern.slice(i + 2, i + 4), 16), end: i + 4 }
+  if (next === "u") {
+    const braced = /^\{([0-9a-fA-F]+)\}/.exec(pattern.slice(i + 2))
+    if (braced) {
+      const cp = parseInt(braced[1], 16)
+      return cp <= 0x10ffff
+        ? { cp, end: i + 2 + braced[0].length } : null
+    }
+    if (/^[0-9a-fA-F]{4}$/.test(pattern.slice(i + 2, i + 6)))
+      return { cp: parseInt(pattern.slice(i + 2, i + 6), 16), end: i + 6 }
+  }
+  if (next === "c" && /[a-zA-Z]/.test(pattern[i + 2] ?? ""))
+    return { cp: pattern.charCodeAt(i + 2) % 32, end: i + 3 }
+  // Identity escape: the escaped character itself.
+  if (next !== undefined && !/[0-9a-zA-Z]/.test(next))
+    return { cp: pattern.codePointAt(i + 1),
+      end: i + 1 + (pattern.codePointAt(i + 1) > 0xffff ? 2 : 1) }
+  return null
+}
+
+// Signature of an atom read under the i (ignoreCase) flag. ASCII
+// letters fold to both cases exactly, so overlap stays provable
+// (a and A compete, a and b do not); a non-ASCII cased code point
+// folds by Unicode rules this scan does not model (K, long s, ...),
+// so it widens to unknown and overlaps everything. Classes expand
+// the same way before any negation applies.
+function foldSigForCase(sig) {
+  const asciiLetter = (cp) => (cp >= 65 && cp <= 90)
+    || (cp >= 97 && cp <= 122)
+  const counterpart = (cp) => cp <= 90 ? cp + 32 : cp - 32
+  const cased = (cp) => {
+    if (cp <= 127) return asciiLetter(cp)
+    const char = String.fromCodePoint(cp)
+    return char.toLowerCase() !== char || char.toUpperCase() !== char
+  }
+  if (sig.kind === "lit") {
+    if (asciiLetter(sig.cp))
+      return { kind: "class", negated: false,
+        chars: new Set([sig.cp, counterpart(sig.cp)]),
+        ranges: [], escapes: new Set(), unknown: false }
+    return cased(sig.cp) ? { kind: "unknown" } : sig
+  }
+  if (sig.kind !== "class" || sig.unknown) return sig
+  const folded = { ...sig, chars: new Set(sig.chars),
+    ranges: [...sig.ranges], escapes: new Set(sig.escapes) }
+  for (const cp of sig.chars) {
+    if (asciiLetter(cp)) folded.chars.add(counterpart(cp))
+    else if (cased(cp)) folded.unknown = true
+  }
+  for (const [lo, hi] of sig.ranges) {
+    // A range reaching past ASCII may contain cased code points
+    // whose folds are unmodelled: widen, never guess disjoint.
+    if (hi > 127) folded.unknown = true
+    for (const [bandLo, bandHi, shift] of [[65, 90, 32], [97, 122, -32]]) {
+      const from = Math.max(lo, bandLo)
+      const to = Math.min(hi, bandHi)
+      if (from <= to) folded.ranges.push([from + shift, to + shift])
+    }
+  }
+  return folded
+}
+
+// Returns null when the pattern may run bounded-ly, else the exact
+// escalation reason: "unanchored-competing" for the H53-2 shape
+// below, "ambiguous-alternation" for the H56-5 chained-alternation
+// shape, "pattern-complex" for every other unprovable shape.
+function patternSafetyIssue(pattern) {
+  if (pattern.length > MAX_PATTERN_CHARS) return "pattern-complex"
+  if (/\\[1-9]/.test(pattern)) return "pattern-complex" // backreference
+  if (/\(\?<[=!]/.test(pattern) || /\(\?[=!]/.test(pattern))
+    return "pattern-complex" // lookaround
+  // Conservative structural scan. The pattern is host-supplied but
+  // the value is model-supplied (up to MAX_PATTERN_VALUE_CHARS), so
+  // a catastrophic shape must escalate, never run:
+  // - a quantified group whose body contains an alternation, a
+  //   quantifier or a nested group ((a|aa)+, ((a)+)+, (a+)+)
+  //   backtracks exponentially;
+  // - a chain of ambiguous alternation groups, quantified or not
+  //   ((a|aa)(a|aa)..., and the bounded-brace spellings
+  //   (a|aa){1}(a|aa){1}... / (a|aa){0,1}... that evaded the
+  //   quantified-group rule, H56-5): each group can partition the
+  //   same run several ways, so the choices multiply along the
+  //   chain. A direct-alternation group therefore counts as a
+  //   competing flexible atom under the same run limits, with its
+  //   branch alphabet as signature: one group alone, an anchored
+  //   pair, and groups separated by a required atom outside their
+  //   alphabet ((foo|bar)@(baz|qux)) still run;
+  // - a run of three or more competing flexible quantifiers
+  //   (a*a*a*b, a?a?a?b, .*.*.*b, a*aa*aa*b, {0,n} chains)
+  //   backtracks polynomially with an attacker-chosen degree: four
+  //   stars over a 256-char value already take seconds, and the
+  //   value cap is far larger. Two competing flexible quantifiers
+  //   stay quadratic only when the alternative is start-anchored
+  //   (^a*a*b$ over 4096 chars is ~0.1s): unanchored, the engine
+  //   retries the partition at every start position and the same
+  //   pair backtracks cubically (a*a*b over 4096 chars does not
+  //   finish in 60s in Node), so an unanchored alternative may
+  //   carry at most one competing flexible quantifier. A trailing
+  //   $ anchors nothing for this scan (a*a*b$ is just as cubic);
+  //   ^ counts at the start of an alternative, including inside a
+  //   leading group whose every branch is anchored, and under the
+  //   m flag it still bounds starts to line beginnings, whose
+  //   segments are disjoint. Flexible quantifiers separated by a
+  //   required atom they cannot match (the @ in an email pattern,
+  //   the dot in \d+\.\d+) do not compete and reset the run, as do
+  //   adjacent flexible atoms with provably disjoint alphabets
+  //   ([a-z]*[0-9]*). A separator the flexible atom can itself
+  //   match (the a in a*aa*) breaks nothing.
+  // Either shape is escalated for the host to validate; ordinary
+  // bounded patterns (^[a-z][a-z0-9-]*$, ^(ab)+$,
+  // ^(\d{3}-){2}\d{4}$, email/version shapes anchored or not)
+  // still run.
+  let issue = "pattern-complex"
+  let unbounded = 0
+  const groups = [] // per open group: risky/nested + saved run state
+  let run = 0 // competing flexible quantifiers in the current chain
+  let lastFlex = null // signature of the chain's last flexible atom
+  let chainBroken = true // a required separator ended the chain
+  // Inline modifier groups (written (? i : ...), (? s : ...) and
+  // (? i-m : ...) without the spaces) scope flags to their body.
+  // The scan must read atoms under the flags in force where they
+  // sit: ignoring i made a/A look disjoint and ignoring s made a
+  // newline look like a separator after .*, so the i-scoped a*
+  // chain and the s-scoped .* chain ran as if safe and
+  // backtracked catastrophically on a model-supplied value.
+  let flags = { i: false, m: false, s: false }
+  // Every flexible signature in the unbroken chain, not only the
+  // last: a folded i-scoped a* overlaps both A* and a* although those
+  // two are disjoint from each other, so comparing only with the
+  // previous atom reset the run and let the chain through.
+  let chainSigs = []
+  // Start-anchor state of the current alternative: anchored once a
+  // ^ is read before any consuming atom/group of the alternative
+  // (altEmpty), or inherited from an enclosing anchored
+  // alternative. The competing-run limit is two anchored, one
+  // unanchored (see the scan comment above).
+  let anchored = false
+  let altEmpty = true
+  const runLimit = () => anchored ? 2 : 1
+  const noteFlexible = (sig, min) => {
+    if (chainBroken) {
+      run = 1
+      chainSigs = [sig]
+    } else if (chainSigs.some((prior) => sigOverlap(prior, sig))) {
+      run += 1
+      chainSigs.push(sig)
+    } else if (min >= 1) {
+      // A required flexible atom disjoint from the whole chain
+      // (\s+ in \w+\s+\w+, [0-9]+ in [a-z]+[0-9]+[a-z]+) is a
+      // separator the chain cannot consume or skip, so it ends
+      // the chain like a required literal; an optional disjoint
+      // atom ([0-9]* in [a-z]*[0-9]*[a-z]*) can match empty and
+      // leaves the outer pair partitioning one run.
+      run = 1
+      chainSigs = [sig]
+    } else {
+      run = Math.max(run, 1)
+      chainSigs.push(sig)
+    }
+    lastFlex = sig
+    chainBroken = false
+    if (run > runLimit()) {
+      if (!anchored) issue = "unanchored-competing"
+      return false
+    }
+    return true
+  }
+  // Required separator atoms before this alternative's first
+  // flexible atom. A trailing separator inside a group (the b in
+  // a*(a*b)) does not separate the group's chain from the chain
+  // before the group; only a prefix separator the outer chain
+  // cannot match (the @ in a*(@a*)) does, so the group merge
+  // below counts outer+inner runs unless such a prefix exists.
+  let prefixSeps = []
+  // Fold a finished group alternative into its frame: branches are
+  // mutually exclusive, so the run is the worst branch's, while
+  // signatures union (a flexible atom after the group competes
+  // with whichever branch it overlaps) and the chain counts as
+  // separator-broken only when every branch ended broken. Reading
+  // only the last branch let (a*|b)a*b slip a second competing
+  // quantifier past the unanchored limit.
+  const accumulateAlternative = (frame) => {
+    // The group provably consumes input only when every branch
+    // does; an empty or all-optional branch ((a|), (b{0})) makes
+    // its alphabet unusable as a separator signature below.
+    frame.altConsumesAll = frame.altConsumesAll && frame.branchConsumes
+    frame.branchConsumes = false
+    frame.altRun = Math.max(frame.altRun, run)
+    frame.altSigs.push(...chainSigs)
+    frame.altBrokenAll = frame.altBrokenAll && chainBroken
+    frame.altAnchoredAll = frame.altAnchoredAll && anchored
+    frame.altLastFlex = frame.altLastFlex ?? lastFlex
+    const competes = lastFlex && !frame.savedBroken
+      && frame.savedChainSigs.some((prior) =>
+        chainSigs.some((inner) => sigOverlap(prior, inner)))
+      && !prefixSeps.some((sep) => frame.savedChainSigs.every(
+        (prior) => !sigOverlap(prior, sep)))
+    if (competes)
+      frame.altCompetingRun = Math.max(frame.altCompetingRun, run)
+  }
+  const noteSeparator = (sig) => {
+    if (!lastFlex) prefixSeps.push(sig)
+    else if (chainSigs.every((prior) => !sigOverlap(prior, sig)))
+      chainBroken = true
+  }
+  // Quantifier at pattern[i], or null. flexible = variable length
+  // (*, +, ?, {m,n} with n > m); exact = fixed count {n}.
+  const readQuantifier = (i) => {
+    const char = pattern[i]
+    if (char === "*" || char === "+" || char === "?")
+      return { end: i + 1, flexible: true, variable: true,
+        unbounded: char !== "?", brace: false,
+        min: char === "+" ? 1 : 0,
+        max: char === "?" ? 1 : Infinity }
+    if (char === "{") {
+      const brace = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(i))
+      if (!brace) return null
+      const min = Number(brace[1])
+      const max = brace[2] === undefined ? min
+        : brace[2] === "" ? Infinity : Number(brace[2])
+      return { end: i + brace[0].length, flexible: max > min,
+        variable: max > min, unbounded: max === Infinity,
+        brace: true, min, max }
+    }
+    return null
+  }
+  // Union an atom signature into a group's branch alphabet (every
+  // character any branch can consume). Anything unmodelled (dot,
+  // negated/unknown class, property escape) widens the alphabet
+  // to unknown, which overlaps everything: precision is only ever
+  // claimed where disjointness is provable.
+  const addToAlphabet = (frame, sig) => {
+    const alpha = frame.alpha
+    if (sig.kind === "lit") alpha.chars.add(sig.cp)
+    else if (sig.kind === "esc") alpha.escapes.add(sig.code)
+    else if (sig.kind === "class" && !sig.negated && !sig.unknown) {
+      for (const cp of sig.chars) alpha.chars.add(cp)
+      alpha.ranges.push(...sig.ranges)
+      for (const code of sig.escapes) alpha.escapes.add(code)
+    } else alpha.unknown = true
+  }
+  // Apply the quantifier following an atom (if any) to the scan
+  // state. Returns the index past atom+quantifier, or -1 to reject.
+  const applyAtom = (sig, atomEnd, group = null) => {
+    altEmpty = false // a consuming atom/group ends the anchor prefix
+    const quantifier = readQuantifier(atomEnd)
+    let end = atomEnd
+    if (quantifier) {
+      end = quantifier.end
+      if (pattern[end] === "?") end++ // lazy marker, not a quantifier
+      if (quantifier.unbounded && ++unbounded > 6) return -1
+      // A variable quantifier inside a group makes the group risky
+      // to quantify ((a+)+, (a?)+); exact counts cannot backtrack.
+      if (quantifier.variable && groups.length)
+        groups[groups.length - 1].risky = true
+      if (group) {
+        const quantified = quantifier.max > 1 || quantifier.min > 1
+          || (quantifier.flexible && !quantifier.brace)
+        if (quantified && (group.risky || group.nested)) return -1
+        if (groups.length && (group.risky || group.nested))
+          groups[groups.length - 1].risky = true
+      }
+    } else if (group && groups.length && (group.risky || group.nested)) {
+      groups[groups.length - 1].risky = true
+    }
+    // Record the atom in the enclosing group's alphabet and
+    // branch-consumption state (for a closing group, the
+    // enclosing frame is its parent and sig is the group's own
+    // alphabet, added whole).
+    if (groups.length) {
+      const frame = groups[groups.length - 1]
+      addToAlphabet(frame, sig)
+      const consumes = (!quantifier || quantifier.min >= 1)
+        && (!group || group.altConsumesAll)
+      if (consumes) frame.branchConsumes = true
+    }
+    // H56-5: a direct-alternation group with no quantifier or an
+    // exact bounded one ({1}, {1,1}) is a competing flexible
+    // atom even though its length is not flexible-quantified:
+    // its branches partition the same input ((a|aa) as 1+2 or
+    // 2+1, (a|a) two ways), and chained groups multiply those
+    // choices exponentially. The {0,1} spelling already counts
+    // through the flexible path; it shares the exact refusal.
+    const ambiguous = group?.directAlt === true
+    if (quantifier?.flexible) {
+      if (!noteFlexible(sig, quantifier.min)) {
+        if (ambiguous && !anchored) issue = "ambiguous-alternation"
+        return -1
+      }
+    } else if (ambiguous
+      && (!quantifier || quantifier.min >= 1)) {
+      if (!noteFlexible(sig, 1)) {
+        if (!anchored) issue = "ambiguous-alternation"
+        return -1
+      }
+    } else if (!quantifier || quantifier.min >= 1) {
+      noteSeparator(sig) // required atom (unquantified or {n>=1})
+    }
+    // {0} / {0,0}: the atom vanishes; neither flexible nor separator.
+    return end
+  }
+  let i = 0
+  while (i < pattern.length) {
+    const char = pattern[i]
     if (char === "(") {
       if (groups.length) groups[groups.length - 1].nested = true
-      groups.push({ risky: false, nested: false })
-      // Skip a group prefix (?:, ?=, ?<name>, ?flags:) so its
-      // punctuation is not read as body structure.
-      if (pattern[i + 1] === "?") {
-        if (pattern[i + 2] === "<") {
-          // Named group (?<name>...): consume through the closing
-          // angle bracket only, never into the body.
-          const close = pattern.indexOf(">", i + 3)
-          if (close === -1) return false
-          i = close
-        } else {
+      groups.push({ risky: false, nested: false, directAlt: false,
+        alpha: { kind: "class", negated: false, chars: new Set(),
+          ranges: [], escapes: new Set(), unknown: false },
+        branchConsumes: false, altConsumesAll: true,
+        savedRun: run, savedFlex: lastFlex, savedBroken: chainBroken,
+        savedChainSigs: chainSigs, savedFlags: flags,
+        savedAnchored: anchored, savedAltEmpty: altEmpty,
+        savedPrefixSeps: prefixSeps,
+        inheritedAnchored: anchored,
+        altRun: 0, altSigs: [], altBrokenAll: true,
+        altAnchoredAll: true, altLastFlex: null, altCompetingRun: 0 })
+      run = 0; lastFlex = null; chainBroken = true; chainSigs = []
+      prefixSeps = []
+      altEmpty = true // anchored is inherited from the outer alternative
+      i++
+      // Read a group prefix (?:, ?<name>, ?flags:, ?flags-flags:)
+      // so its punctuation is not read as body structure and any
+      // scoped flags apply to exactly this group's body. A prefix
+      // this scan cannot model escalates, never guesses.
+      if (pattern[i] === "?") {
+        if (pattern[i + 1] === ":") {
           i += 2
-          while (i < pattern.length && /[A-Za-z0-9_-]/.test(pattern[i])) i++
-          if (pattern[i] === ":") continue
-          i--
+        } else if (pattern[i + 1] === "<") {
+          const close = pattern.indexOf(">", i + 2)
+          if (close === -1 || close === i + 2) return issue
+          i = close + 1
+        } else {
+          const modifier = /^\?([a-z]*)(?:-([a-z]*))?:/
+            .exec(pattern.slice(i))
+          if (!modifier) return issue
+          const add = modifier[1]
+          const remove = modifier[2] ?? ""
+          if ((!add && !remove) || /[^ims]/.test(add + remove)
+              || new Set(add + remove).size !== add.length + remove.length)
+            return issue
+          flags = { ...flags }
+          for (const flag of add) flags[flag] = true
+          for (const flag of remove) flags[flag] = false
+          i += modifier[0].length
         }
       }
       continue
     }
-    if (char === "|") {
-      if (groups.length) groups[groups.length - 1].risky = true
-      continue
-    }
-    const brace = char === "{"
-      ? /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(i)) : null
-    if (char === "*" || char === "+" || brace) {
-      const isUnbounded = char !== "{" || brace[2] === ""
-      // An exact-count brace ({3}, {2,2}) cannot backtrack; a
-      // variable one ({1,3}, {2,}) inside a quantified group can.
-      const variable = !brace || brace[2] === ""
-        || (brace[2] !== undefined && Number(brace[2]) > Number(brace[1]))
-      if (isUnbounded && ++unbounded > 6) return false
-      if (variable && groups.length) groups[groups.length - 1].risky = true
-      if (brace) i += brace[0].length - 1
-      continue
-    }
-    if (char === "?") {
-      // Optional atom: a quantified group containing one ((a?)+)
-      // has variable-length iterations and can backtrack badly.
-      if (groups.length) groups[groups.length - 1].risky = true
-      continue
-    }
     if (char === ")") {
       const group = groups.pop()
-      if (!group) return false
-      const next = pattern[i + 1]
-      const nextBrace = next === "{"
-        ? /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(i + 1)) : null
-      const quantified = next === "*" || next === "+" || next === "?"
-        || (nextBrace && (Number(nextBrace[1]) > 1 || nextBrace[2] === ""
-          || Number(nextBrace[2]) > 1))
-      if (quantified && (group.risky || group.nested)) return false
-      if (groups.length && (group.risky || group.nested))
-        groups[groups.length - 1].risky = true
+      if (!group) return issue
+      accumulateAlternative(group)
+      run = group.altRun; chainSigs = group.altSigs
+      chainBroken = group.altBrokenAll; lastFlex = group.altLastFlex
+      // Merge the group's inner chain with the chain before it:
+      // competing flexible atoms on both sides add up, and a
+      // merged run over the limit escalates here even when no
+      // further quantifier follows the group (a*(a*a*)). The
+      // merged chain is anchored when the outer alternative was,
+      // or when every group branch anchored itself (x(^a*a*) can
+      // only run its chain at a line beginning).
+      if (group.altCompetingRun > 0)
+        run = Math.max(run, group.savedRun + group.altCompetingRun)
+      else run = Math.max(run, group.savedRun)
+      prefixSeps = group.savedPrefixSeps
+      const mergedLimit = group.savedAnchored || group.altAnchoredAll
+        ? 2 : 1
+      if (run > mergedLimit) {
+        if (mergedLimit === 1) issue = "unanchored-competing"
+        return issue
+      }
+      if (!lastFlex) {
+        lastFlex = group.savedFlex
+        chainBroken = group.savedBroken
+        chainSigs = group.savedChainSigs
+      } else if (group.savedFlex) {
+        chainSigs = [...group.savedChainSigs, ...chainSigs]
+      }
+      const quantifier = readQuantifier(i + 1)
+      const skippable = quantifier !== null && quantifier.min === 0
+      // The group's alphabet is its signature only when every
+      // branch provably consumes input from it; an empty or
+      // vanishing group ((), (b{0}), (a|)) keeps the unknown
+      // signature so it can never pose as a disjoint separator
+      // or a required disjoint flexible atom.
+      const alpha = group.alpha
+      const groupSig = group.altConsumesAll
+        && (alpha.unknown || alpha.chars.size || alpha.ranges.length
+          || alpha.escapes.size)
+        ? alpha : { kind: "unknown" }
+      const end = applyAtom(groupSig, i + 1, group)
+      if (end === -1) return issue
+      flags = group.savedFlags // scoped flags end with the group
+      // A leading group whose every branch is anchored anchors the
+      // outer alternative too ((?:^a*a*b$)|(?:^a*a*c$), (?:^)a*a*b),
+      // unless its quantifier lets the match skip it ((?:^a)?a*a*b
+      // searches unanchored through the skip).
+      anchored = group.savedAnchored || (group.savedAltEmpty
+        && group.altAnchoredAll && !skippable)
+      altEmpty = false
+      i = end
+      continue
     }
+    if (char === "|") {
+      if (groups.length) {
+        const frame = groups[groups.length - 1]
+        frame.risky = true
+        frame.directAlt = true
+        accumulateAlternative(frame)
+        anchored = frame.inheritedAnchored
+      } else anchored = false
+      run = 0; lastFlex = null; chainBroken = true; chainSigs = []
+      prefixSeps = []
+      altEmpty = true
+      i++
+      continue
+    }
+    if (char === "^") { // zero-width start anchor, prefix only
+      if (altEmpty) anchored = true
+      i++
+      continue
+    }
+    if (char === "$") { i++; continue } // zero-width, anchors no start
+    let sig, atomEnd
+    if (char === "[") {
+      const parsed = parseClassSig(pattern, i)
+      if (!parsed) return issue
+      sig = flags.i ? foldSigForCase(parsed.sig) : parsed.sig
+      atomEnd = parsed.end
+    } else if (char === "\\") {
+      const next = pattern[i + 1]
+      if (next === undefined) return issue
+      if (next === "b" || next === "B") { i += 2; continue }
+      if (next === "k" && pattern[i + 2] === "<") return issue // named backreference
+      if ("dwsDWS".includes(next)) {
+        sig = { kind: "esc", code: next }; atomEnd = i + 2
+      } else if (next === "p" || next === "P") {
+        const close = pattern.indexOf("}", i + 2)
+        if (close === -1) return issue
+        sig = { kind: "unknown" }; atomEnd = close + 1
+      } else {
+        const literal = escapeLiteral(pattern, i)
+        sig = literal ? { kind: "lit", cp: literal.cp }
+          : { kind: "unknown" }
+        if (flags.i) sig = foldSigForCase(sig)
+        atomEnd = literal ? literal.end : i + 2
+      }
+    } else if (char === ".") {
+      sig = { kind: "dot", dotAll: flags.s }; atomEnd = i + 1
+    } else {
+      const cp = pattern.codePointAt(i)
+      sig = { kind: "lit", cp }
+      if (flags.i) sig = foldSigForCase(sig)
+      atomEnd = i + (cp > 0xffff ? 2 : 1)
+    }
+    const end = applyAtom(sig, atomEnd)
+    if (end === -1) return issue
+    i = end
   }
-  return groups.length === 0
+  return groups.length === 0 ? null : issue
 }
 
 const SCHEMA_TYPES = new Set([
@@ -1531,14 +2429,10 @@ function validateAgainst(schema, value, path, ctx, depth) {
     ctx.escalate("schema", path, "schema node is not an object; the host must validate")
     return
   }
-  for (const keyword of Object.keys(schema)) {
-    if (ESCALATED_KEYWORDS.has(keyword))
-      ctx.escalate(keyword, path, `"${keyword}" is not proven by the bridge validator; the host must validate it`)
-    else if (!ANNOTATION_KEYWORDS.has(keyword) && !KNOWN_KEYWORDS.has(keyword)
-      && !keyword.startsWith("x-"))
-      ctx.escalate(keyword, path, "unknown keyword (name not shown) is not proven by the bridge validator")
-  }
-  const malformed = malformedSchemaKeywords(schema)
+  const facts = schemaFacts(ctx, schema)
+  for (const [keyword, message] of facts.escalated)
+    ctx.escalate(keyword, path, message)
+  const malformed = facts.malformed
   for (const keyword of malformed)
     ctx.escalate(keyword, path, `"${keyword}" has a malformed value; the host must validate`)
 
@@ -1592,11 +2486,28 @@ function validateAgainst(schema, value, path, ctx, depth) {
     if (Number.isInteger(schema.minLength) && schema.minLength >= 0 && length < schema.minLength) ctx.issue("minLength", path)
     if (Number.isInteger(schema.maxLength) && schema.maxLength >= 0 && length > schema.maxLength) ctx.issue("maxLength", path)
     if (typeof schema.pattern === "string") {
-      if (!patternIsSafe(schema.pattern) || value.length > MAX_PATTERN_VALUE_CHARS)
-        ctx.escalate("pattern", path, "pattern is too complex or the value too long to check bounded-ly; the host must validate")
-      else {
+      let cachedPattern = ctx.patternCache.get(schema.pattern)
+      if (!cachedPattern) {
         let regex = null
         try { regex = new RegExp(schema.pattern, "u") } catch { /* escalated below */ }
+        cachedPattern = { safetyIssue: patternSafetyIssue(schema.pattern), regex }
+        if (ctx.patternCache.size < 512)
+          ctx.patternCache.set(schema.pattern, cachedPattern)
+      }
+      const safetyIssue = cachedPattern.safetyIssue
+      if (safetyIssue === "unanchored-competing")
+        ctx.escalate("pattern", path, "pattern has competing flexible quantifiers without a start anchor (^), so an unanchored search can backtrack cubically on a long value at innerStage pattern-safety; the host must validate it, or anchor/simplify the pattern")
+      else if (safetyIssue === "ambiguous-alternation")
+        ctx.escalate("pattern", path, "pattern chains ambiguous alternation groups without a start anchor (^), so their branch choices can backtrack exponentially on a long value at innerStage pattern-safety; the host must validate it, or anchor/simplify the pattern (one alternation group, or a required separator outside its alphabet between groups)")
+      else if (safetyIssue)
+        ctx.escalate("pattern", path, "pattern is too complex to check bounded-ly at innerStage pattern-safety; the host must validate it")
+      else if (value.length > MAX_PATTERN_VALUE_CHARS)
+        ctx.escalate("pattern", path, "value is too long to check against the pattern bounded-ly at innerStage pattern-safety; the host must validate it")
+      else if ((ctx.patternBudget.chars += schema.pattern.length + value.length)
+          > MAX_PATTERN_AGGREGATE_CHARS)
+        ctx.escalate("pattern", path, "aggregate pattern budget for this call is exhausted at innerStage pattern-budget; the host must validate the remaining patterns")
+      else {
+        const regex = cachedPattern.regex
         if (!regex) ctx.escalate("pattern", path, "schema pattern does not compile; the host must validate")
         else if (!regex.test(value)) ctx.issue("pattern", path)
       }
@@ -1636,9 +2547,16 @@ function validateAgainst(schema, value, path, ctx, depth) {
       else if (!malformed.includes("minContains") && matches < min)
         ctx.escalate("contains", path, "contains could not be proven")
       if (!malformed.includes("maxContains")
-        && Number.isInteger(schema.maxContains) && schema.maxContains >= 0
-        && matches > schema.maxContains)
-        ctx.issue("maxContains", path)
+        && Number.isInteger(schema.maxContains) && schema.maxContains >= 0) {
+        if (matches > schema.maxContains)
+          ctx.issue("maxContains", path)
+        else if (matches + unproven > schema.maxContains)
+          // Unproven items might still match, so the upper bound
+          // is not proven either: escalate instead of reporting
+          // the arguments valid (mirror of the minContains leg).
+          ctx.escalate("maxContains", path,
+            "maxContains could not be proven; the host must validate it")
+      }
     }
   }
   if (plainObject(value)) {
@@ -1724,6 +2642,19 @@ const KNOWN_KEYWORDS = new Set([
 function makeContext() {
   const ctx = {
     issues: [], escalations: [], budget: { nodes: 0 },
+    // Per-validation caches (H78-12/13/14): one items/property
+    // subschema judged against thousands of values must not redo
+    // its keyword audit, malformed scan, pattern-safety scan and
+    // regex compile per value (numeric/pattern arrays cost ~1s).
+    // Keyed by schema object identity within this one validation,
+    // so a mutated schema is never read stale across calls.
+    schemaCache: new WeakMap(),
+    patternCache: new Map(),
+    // Aggregate pattern work bound (H78-13): per-pattern caps do
+    // not bound thousands of patterns in one call. Past the
+    // aggregate budget the pattern escalates for the host instead
+    // of running, exactly like an unprovable pattern.
+    patternBudget: { chars: 0 },
     issue(keyword, path) {
       if (ctx.issues.length >= MAX_SCHEMA_ISSUES) return
       ctx.issues.push({
@@ -1747,7 +2678,30 @@ function makeContext() {
 function subContext(parent) {
   const sub = makeContext()
   sub.budget = parent.budget // one shared budget: combinators cannot multiply work
+  sub.schemaCache = parent.schemaCache
+  sub.patternCache = parent.patternCache
+  sub.patternBudget = parent.patternBudget
   return sub
+}
+
+const MAX_PATTERN_AGGREGATE_CHARS = 262_144
+function schemaFacts(ctx, schema) {
+  let facts = ctx.schemaCache.get(schema)
+  if (!facts) {
+    const escalated = []
+    for (const keyword of Object.keys(schema)) {
+      if (ESCALATED_KEYWORDS.has(keyword))
+        escalated.push([keyword,
+          `"${keyword}" is not proven by the bridge validator; the host must validate it`])
+      else if (!ANNOTATION_KEYWORDS.has(keyword) && !KNOWN_KEYWORDS.has(keyword)
+        && !keyword.startsWith("x-"))
+        escalated.push([keyword,
+          "unknown keyword (name not shown) is not proven by the bridge validator"])
+    }
+    facts = { escalated, malformed: malformedSchemaKeywords(schema) }
+    ctx.schemaCache.set(schema, facts)
+  }
+  return facts
 }
 
 /**

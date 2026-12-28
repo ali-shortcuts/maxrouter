@@ -10,6 +10,7 @@ import {
 } from "node:crypto"
 import { createModelIdentity, legacyModelId } from "./model-identity.mjs"
 import { validateOptions } from "./options.mjs"
+import { failClosedSiteDetail, failClosedSiteError } from "./sites.mjs"
 import { messageKeys, invalidConversationError } from "./conversations.mjs"
 import { absoluteEnvPath, isHardlinked, maxrouterHome, renameAtomic } from "./local-text.mjs"
 import { buildInfo } from "../core/version.mjs"
@@ -211,14 +212,28 @@ export function validateExistingBrowserCommand(value) {
     throw new Error("EXISTING_BROWSER_SITE_INVALID")
   if (CHAT_COMMANDS.has(value.type)
     && !EXISTING_BROWSER_CHAT_SITES.includes(value.siteId))
-    throw new Error("EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser "
-      + "model discovery and chat are wired only for Duck.ai, Gemma AI, "
-      + "Arena and DeepSeek Chat; this site fails closed and nothing was dispatched")
+    throw failClosedSiteError(value.siteId,
+      value.type === "chat-turn" ? "chat" : "discovery")
   if (value.timeoutMs !== undefined && !validTimeoutMs(value.timeoutMs))
     throw invalidCommand()
   const timeout = value.timeoutMs === undefined
     ? {} : { timeoutMs: value.timeoutMs }
-  if (value.type === "open-site" || value.type === "site-state") {
+  if (value.type === "open-site") {
+    // The background worker implements a bounded queued-open
+    // deadline from timeoutMs (default 12s); the host contract
+    // accepts and forwards the same bounded value instead of
+    // rejecting a field the extension already honors. The IPC
+    // wait derives from it (existingBrowserIpcTimeoutMs), so a
+    // named deadline is honored end to end, never clamped.
+    // site-state is a read-only poll with no queue/deadline in
+    // the worker, so timeoutMs stays refused there rather than
+    // becoming a second dead contract.
+    if (!exactKeys(value, ["type", "requestId", "siteId", "timeoutMs"],
+      ["type", "requestId", "siteId"])) throw invalidCommand()
+    return Object.freeze({ type: value.type, requestId: value.requestId,
+      siteId: value.siteId, ...timeout })
+  }
+  if (value.type === "site-state") {
     if (!exactKeys(value, ["type", "requestId", "siteId"], ["type", "requestId", "siteId"]))
       throw invalidCommand()
     return Object.freeze({ type: value.type, requestId: value.requestId, siteId: value.siteId })
@@ -230,14 +245,22 @@ export function validateExistingBrowserCommand(value) {
       siteId: value.siteId, ...timeout })
   }
   // chat-turn: exactly one bounded prompt for one bounded model.
-  if (!exactKeys(value, ["type", "requestId", "siteId", "model", "prompt", "timeoutMs"],
+  // freshConversation is a closed boolean: true orders the tab onto
+  // a fresh thread (reviewed New Chat control, empty-thread proof)
+  // before dispatch, so a fresh host session / model-test probe
+  // never mixes into or conflicts with the previous thread.
+  if (!exactKeys(value, ["type", "requestId", "siteId", "model", "prompt", "timeoutMs", "freshConversation"],
     ["type", "requestId", "siteId", "model", "prompt"])) throw invalidCommand()
+  if (value.freshConversation !== undefined
+    && typeof value.freshConversation !== "boolean") throw invalidCommand()
   if (typeof value.prompt !== "string" || !value.prompt.trim()
     || value.prompt.length > EXISTING_BROWSER_LIMITS.promptChars
     || value.prompt.includes("\u0000")) throw invalidCommand()
   return Object.freeze({ type: value.type, requestId: value.requestId,
     siteId: value.siteId, model: validateExistingBrowserModel(value.model),
-    prompt: value.prompt, ...timeout })
+    prompt: value.prompt, ...timeout,
+    ...(value.freshConversation === true
+      ? { freshConversation: true } : {}) })
 }
 
 // Closed stage enum from the extension content script: which
@@ -249,10 +272,23 @@ export function validateExistingBrowserCommand(value) {
 // flattened login code. quotaGate mirrors the isolated drivers.
 export const EXISTING_BROWSER_AUTH_STATES = new Set([
   "guest-quota", "quota-limit", "login-wall", "password-form",
-  "sign-in-control", "sign-in-page", "session-expired",
+  "sign-in-control", "sign-in-page", "session-expired", "verification-required",
   "off-origin-redirect"])
 export const EXISTING_BROWSER_QUOTA_GATES = new Set(["guest", "limit"])
-export const EXISTING_BROWSER_ERROR_STAGES = new Set(["click-target", "click-forbidden", "composer-fill", "picker-already-open", "picker-trigger", "picker-open", "picker-discover", "picker-select", "picker-select-settle", "arena-mode-trigger", "arena-mode-value", "arena-mode-option", "arena-mode-settle", "arena-modality-trigger", "arena-modality-option", "arena-modality-settle", "arena-picker-dialog", "arena-picker-trigger", "arena-picker-open", "arena-picker-search", "arena-discover", "arena-select", "arena-picker-close", "arena-prepare", "deepseek-composer", "deepseek-toggles", "deepseek-unnamed-buttons", "deepseek-verify-selection", "deepseek-toggle-settle", "deepseek-toggle-state", "deepseek-select-state", "composer", "catalogue-validate", "send"])
+export const EXISTING_BROWSER_ERROR_STAGES = new Set(["click-target", "click-forbidden", "composer-fill", "picker-already-open", "picker-trigger", "picker-open", "picker-open-unexpanded", "picker-open-expanded", "picker-trigger-ambiguous", "picker-discover", "picker-select", "picker-select-settle", "arena-mode-trigger", "arena-mode-value", "arena-mode-option", "arena-mode-settle", "arena-modality-trigger", "arena-modality-option", "arena-modality-settle", "arena-picker-dialog", "arena-picker-trigger", "arena-picker-open", "arena-picker-search", "arena-discover", "arena-select", "arena-picker-close", "arena-identity-stale", "arena-identity-none", "arena-identity-multiple", "arena-identity-missing", "arena-identity-incomplete", "arena-identity-attribution", "arena-identity-account", "arena-identity-section", "arena-identity-label", "arena-identity-mentions", "arena-identity-picker-scope", "arena-identity-trigger", "arena-prepare", "deepseek-composer", "deepseek-toggles", "deepseek-unnamed-buttons", "deepseek-verify-selection", "deepseek-toggle-settle", "deepseek-toggle-state", "deepseek-select-state", "deepseek-deepthink-toggle", "deepseek-search-toggle", "deepseek-deepthink-state", "deepseek-search-state", "deepseek-deepthink-settle", "deepseek-search-settle", "deepseek-answers", "deepseek-model", "deepseek-busy", "deepseek-composer-draft", "deepseek-send", "deepseek-send-click", "deepseek-dispatch-evidence", "deepseek-answer-wait", "deepseek-answer-count", "deepseek-answer-too-large", "deepseek-quota-banner", "deepseek-capacity-banner", "deepseek-verification-banner", "deepseek-login-banner", "deepseek-site-error-banner", "deepseek-send-none", "deepseek-send-single", "deepseek-send-tie", "deepseek-send-row", "deepseek-send-named-unknown", "composer", "catalogue-validate", "send", "model-picker", "new-chat", "g4f-unsupported-connect", "g4f-unsupported-discovery", "g4f-unsupported-chat", "askai-unsupported-connect", "askai-unsupported-discovery", "askai-unsupported-chat", "t3-chat-unsupported-connect", "t3-chat-unsupported-discovery", "t3-chat-unsupported-chat", "infinall-unsupported-connect", "infinall-unsupported-discovery", "infinall-unsupported-chat", "gate-challenge", "gate-terms", "gate-quota", "gate-login", "composer-draft", "composer-attachment", "conversation-busy", "op-in-flight", "model-not-in-picker", "arena-model-not-in-picker", "arena-model-locked", "arena-mention-chip", "deepseek-mode-unknown", "deepseek-answer-shape", "answer-shape", "answer-size", "answer-empty", "turn-deadline", "send-click", "mapping-missing", "request-shape", "origin-mismatch", "queue-deadline", "queue-capacity", "tab-open", "tab-message", "op-deadline", "reply-shape", "content-script-orphaned", "unexpected-error", "conflict-active-conversation", "conflict-model-changed", "new-chat-settle", "conflict-agent-mismatch", "conflict-identity-live", "conflict-model-mismatch", "conflict-history-mismatch", "catalogue-lookup", "catalogue-identity", "conversation-closed", "profile-mismatch", "runtime-disposed", "request-messages", "request-model", "request-parameter", "request-user-turn", "request-transcript", "request-text-only", "request-options", "account-mode", "auth-mode", "quarantine-retry", "closed-saturated", "quarantine-saturated", "guest-quota-gate", "turn-pair", "generation-stall", "answer-count", "control", "model-trigger", "model-picker-open", "model-option-click", "new-chat-click", "composer-trial-click", "send-recovery-trial", "control-click", "turn-snapshot", "composer-visible", "model-trigger-state", "model-options-visible", "model-options-hidden", "model-option-read", "model-select-option", "model-trigger-label", "busy-state", "answer-history-text", "composer-readback", "deepseek-surface-read", "deepseek-control-click", "deepseek-toggle-empty-composer", "conflict-tab-live", "conflict-reservation-state", "conflict-retire-live", "conflict-entry-submitted", "conflict-completion-state", "conflict-compaction-rollover", "conflict-provider-mismatch", "conflict-model-unproven", "conflict-answer-count", "conflict-answer-history", "conflict-answer-shape", "conflict-surface-drift", "conflict-thread-unproven", "conflict-unspecified", "checkpoint-cas", "arena-section-unknown", "arena-snapshot-restore", "update-reload", "setup-lock", "setup-validate", "package-validate", "session-mode-pin", "composer-editable", "composer-identity", "fresh-chat-draft", "model-options-read", "model-picker-read", "model-select-read", "model-trigger-read", "new-chat-label", "provider-read", "send-enabled", "site-error-read", "deepseek-send-named-foreign", "arena-uncertain-turn", "reconcile-uncertain", "pinned-thread-drift", "pinned-tab-off-origin", "pinned-tab-navigating", "click-obstructed", "composer-obstructed", "click-native-action", "gate-dialog", "update-apply", "arena-mention-chip-precheck", "registry-lock-held", "registry-lock-corrupt", "registry-lock-untrusted", "registry-lock-create", "tab-incognito-window", "account-default-selection", "account-removed", "acl-probe-resolve-system-binary", "archive-validate", "arena-picker-row-state", "arena-picker-setsize", "arena-preflight-section", "arena-profile-binding", "bound-revalidate", "bridge-auth", "bundle-out-existing-file-check", "bundle-out-target-check", "bundle-parent-recheck", "bundle-snapshot-verify", "cached-retry", "checkpoint-capacity-prune", "checkpoint-completed-exact-retry", "checkpoint-selection", "checkpoint-validate-answer-tail", "compaction-plan-recent-tail", "compaction-record-validate", "config-migration", "config-migration-accounts-conflict", "config-migration-parse", "config-migration-shape", "diagnostics-site-check", "lifecycle-observation", "marker-read", "marker-unlink", "model-identity-evidence", "model-test-auth-verify", "model-test-claim-persist", "model-test-claim-store", "model-test-claim-validate", "model-test-probe-session", "ownership-proof-contents", "pattern-budget", "pattern-safety", "profile-root-migration", "route-parse", "tool-gate-existing-browser", "uninstall-home-unfoldable", "uninstall-pin-shallow", "uninstall-pin-unfoldable", "uninstall-preflight-alias", "uninstall-preflight-shallow-alias", "deepseek-send-stop", "deepseek-send-voice", "guest-quota", "quota-limit", "login-wall", "password-form", "sign-in-control", "sign-in-page", "tool-choice-validation", "result-validation-tool-choice-invalid", "result-validation-tool-choice-none", "result-validation-tool-choice-forced-name", "result-validation-tool-choice-required"])// Closed bridge-field vocabulary: the exact rejected field a// reply/refusal may name (mirrors BUG_BRIDGE_FIELDS / background
+// BRIDGE_FIELDS). Names only, never values, so precision fields
+// can cross the IPC boundary without leaking page/secret data.
+export const EXISTING_BROWSER_BRIDGE_FIELDS = new Set([
+  "type", "requestId", "ok", "siteId", "tabId", "windowId",
+  "origin", "state", "created", "error", "session", "guidance",
+  "models", "text", "dispatched", "extensionId",
+  "extensionVersion", "hostVersion", "contentExtensionVersion",
+  "clientVersion", "contentVersionSkew", "versionSkew",
+  "identityMismatch", "expectedExtensionId", "model", "label",
+  "value", "prompt", "timeoutMs", "freshConversation", "field",
+  "unknown-field", "errorStage", "authState", "quotaGate",
+  "queueDepth", "queueCap", "retainedDepth", "retainedCap",
+  "retainedChars", "retainedCharsCap"])
 export function validateExistingBrowserResponse(value, requestId, commandType = null) {
   if (!value || typeof value !== "object" || Array.isArray(value) || value.requestId !== requestId
     || typeof value.ok !== "boolean") throw invalidResponse("ok")
@@ -264,13 +300,15 @@ export function validateExistingBrowserResponse(value, requestId, commandType = 
     // reply was rejected as malformed in Magpie Connect).
     "clientVersion", "contentVersionSkew", "expectedExtensionId",
     "identityMismatch", "versionSkew", "errorStage", "authState",
-    "quotaGate"])
+    "quotaGate", "field", "queueDepth", "queueCap",
+    "retainedDepth", "retainedCap", "retainedChars",
+    "retainedCharsCap"])
   const unknownKey = Object.keys(value).find((key) => !allowed.has(key))
   if (unknownKey) throw invalidResponse(unknownKey)
   if (value.siteId !== undefined && !isExistingBrowserSiteId(value.siteId)) throw invalidResponse("siteId")
   if (value.origin !== undefined && value.origin !== EXISTING_BROWSER_SITES[value.siteId]?.origin)
     throw invalidResponse("origin")
-  if (value.state !== undefined && !["ready", "challenge", "login-required", "terms-required", "rate-limited", "loading", "unknown", "not-open", "reload-required"].includes(value.state))
+  if (value.state !== undefined && !["ready", "challenge", "login-required", "terms-required", "rate-limited", "site-error", "loading", "unknown", "not-open", "reload-required"].includes(value.state))
     throw invalidResponse("state")
   if (value.session !== undefined && value.session !== "browser-managed") throw invalidResponse("session")
   if (value.guidance !== undefined && !["none", "manual-verification", "manual-sign-in", "manual-terms", "quota-reset", "open-tab", "reload-tab"].includes(value.guidance))
@@ -282,6 +320,37 @@ export function validateExistingBrowserResponse(value, requestId, commandType = 
     throw invalidResponse("errorStage")
   if (value.ok && value.errorStage !== undefined)
     throw invalidResponse("errorStage")
+  // The named rejected field is the closed bridge vocabulary
+  // (mirrors BUG_BRIDGE_FIELDS / background BRIDGE_FIELDS, incl.
+  // freshConversation): omitting a field the extension itself
+  // names flattened its precise BROWSER_REQUEST_INVALID reply
+  // into EXISTING_BROWSER_RESPONSE_INVALID here.
+  if (value.field !== undefined
+    && !EXISTING_BROWSER_BRIDGE_FIELDS.has(value.field))
+    throw invalidResponse("field")
+  if (value.ok && value.field !== undefined)
+    throw invalidResponse("field")
+  // Queue-capacity precision (cycle 42 H41-3): the exact live
+  // depth and bound ride only on the capacity failure they
+  // describe, as bounded integers -- never decoration on a
+  // success or another failure, and never an invented count.
+  for (const key of ["queueDepth", "queueCap", "retainedDepth",
+      "retainedCap"])
+    if (value[key] !== undefined
+      && (!Number.isInteger(value[key]) || value[key] < 0
+        || value[key] > 10_000
+        || value.ok || value.error !== "BROWSER_SESSION_CAPACITY"
+        || value.errorStage !== "queue-capacity"))
+      throw invalidResponse(key)
+  // Retained prompt chars ride the same capacity failure only
+  // (cycle 52 H51-5), bounded by the worker's chars cap shape.
+  for (const key of ["retainedChars", "retainedCharsCap"])
+    if (value[key] !== undefined
+      && (!Number.isInteger(value[key]) || value[key] < 0
+        || value[key] > 10_000_000
+        || value.ok || value.error !== "BROWSER_SESSION_CAPACITY"
+        || value.errorStage !== "queue-capacity"))
+      throw invalidResponse(key)
   if (value.authState !== undefined
     && !EXISTING_BROWSER_AUTH_STATES.has(value.authState))
     throw invalidResponse("authState")
@@ -295,6 +364,11 @@ export function validateExistingBrowserResponse(value, requestId, commandType = 
   if (value.ok && value.quotaGate !== undefined
     && !["rate-limited", "login-required"].includes(value.state))
     throw invalidResponse("quotaGate")
+  // Same for the auth sub-cause: it is gate evidence observed by
+  // a state probe, never decoration on a successful turn/ping.
+  if (value.ok && value.authState !== undefined
+    && !["rate-limited", "login-required"].includes(value.state))
+    throw invalidResponse("authState")
   if (value.ok && value.error !== undefined) throw invalidResponse("error")
   if (!value.ok && value.error === undefined) throw invalidResponse("error")
   for (const key of ["tabId", "windowId"])
@@ -319,7 +393,14 @@ export function validateExistingBrowserResponse(value, requestId, commandType = 
     throw invalidResponse("expectedExtensionId")
   if (value.created !== undefined && typeof value.created !== "boolean")
     throw invalidResponse("created")
-  if (value.dispatched !== undefined && typeof value.dispatched !== "boolean")
+  // dispatched is a three-state stamp on a chat failure: true
+  // (proven sent), false (proven not sent), null (unknown: the
+  // reply was lost/invalid after forwarding, so neither claim is
+  // honest). Unknown is never laundered into false here.
+  if (value.dispatched !== undefined && value.dispatched !== null
+    && typeof value.dispatched !== "boolean")
+    throw invalidResponse("dispatched")
+  if (value.ok && value.dispatched === null)
     throw invalidResponse("dispatched")
   if (value.text !== undefined
     && (typeof value.text !== "string"
@@ -333,54 +414,196 @@ export function validateExistingBrowserResponse(value, requestId, commandType = 
     try { models = Object.freeze(value.models.map(validateExistingBrowserModel)) }
     catch { throw invalidResponse("models") }
   }
-  // Type-coherent payloads only: a discovery reply carries models and
-  // no answer text; a chat reply carries answer text plus the exact
-  // dispatch state and no model list; tab replies carry neither. A
-  // failed turn may still report dispatched:true (the prompt may
-  // already be in the tab; it is never resent automatically).
+  // Type-coherent payloads only, fail closed (cycle 30): a
+  // success must carry its own payload (non-empty where the
+  // contract requires it), a failure must carry no success
+  // payload, and no reply may borrow another command's fields.
+  // An empty catalogue, a tab reply with no state, a ping that
+  // is not ready, or a chat failure with no dispatch stamp are
+  // incoherent shapes, never trusted as partial successes.
+  const tabFields = ["tabId", "windowId", "origin", "state",
+    "created", "session", "guidance"]
+  const present = (keys) => keys.find((key) => value[key] !== undefined)
+  if (!value.ok) {
+    const payload = present(["models", "text", ...tabFields])
+    if (payload) throw invalidResponse(payload)
+  }
+  // Guidance, when present, must name the exact next step for
+  // the state it rides with (background tabState mapping).
+  if (value.state !== undefined && value.guidance !== undefined
+    && value.guidance !== {
+      ready: "none", challenge: "manual-verification",
+      "login-required": "manual-sign-in",
+      "terms-required": "manual-terms",
+      "rate-limited": "quota-reset", "site-error": "none",
+      loading: "none", unknown: "none", "not-open": "open-tab",
+      "reload-required": "reload-tab" }[value.state])
+    throw invalidResponse("guidance")
+  // Version/identity annotations ride only on ping (handshake)
+  // and tab-state (content-version skew) replies; an op reply
+  // carrying them is borrowing another command's shape.
+  if (commandType === "discover-models" || commandType === "chat-turn") {
+    const annotation = present(["extensionId", "extensionVersion",
+      "hostVersion", "contentExtensionVersion", "clientVersion",
+      "contentVersionSkew", "expectedExtensionId",
+      "identityMismatch", "versionSkew"])
+    if (annotation) throw invalidResponse(annotation)
+  }
   if (commandType === "discover-models") {
-    // dispatched:false is the extension's explicit "nothing sent"
-    // on discovery replies; dispatched:true can never be discovery.
-    if (value.text !== undefined || value.dispatched === true)
+    // Discovery dispatches no turn: dispatched:false is the
+    // explicit "nothing sent" stamp, true/null can never be
+    // discovery, and a failure without the stamp is incoherent.
+    if (value.text !== undefined) throw invalidResponse("text")
+    const tabField = present(tabFields)
+    if (tabField) throw invalidResponse(tabField)
+    if (value.dispatched === true || value.dispatched === null
+      || (!value.ok && value.dispatched !== false))
       throw invalidResponse("dispatched")
-    if (value.ok && models === undefined) throw invalidResponse("models")
+    if (value.ok && (models === undefined || models.length === 0))
+      throw invalidResponse("models")
   } else if (commandType === "chat-turn") {
     if (models !== undefined) throw invalidResponse("models")
-    if (value.ok && (typeof value.text !== "string" || !value.text.trim()
-      || value.dispatched !== true)) throw invalidResponse("dispatched")
-  } else if (commandType !== null && commandType !== undefined) {
+    const tabField = present(tabFields)
+    if (tabField) throw invalidResponse(tabField)
+    if (value.ok && (typeof value.text !== "string"
+      || !value.text.trim() || value.dispatched !== true))
+      throw invalidResponse(value.dispatched !== true
+        ? "dispatched" : "text")
+    // A failed turn must stamp its dispatch truth exactly:
+    // true/false when proven, null when unknown (reply lost or
+    // invalid after forwarding). Absent is refused, never read
+    // as not-dispatched (duplicate-resend risk).
+    if (!value.ok && value.dispatched === undefined)
+      throw invalidResponse("dispatched")
+  } else if (commandType === "ping") {
     if (models !== undefined || value.text !== undefined
-      || value.dispatched !== undefined) throw invalidResponse("dispatched")
-    // Tab-state replies may carry quota evidence only with the
-    // exact gate state that observed it; ping/other tab replies
-    // claiming a quota gate are incoherent.
-    if (value.quotaGate !== undefined
-      && !(["open-site", "site-state"].includes(commandType)
-        && ["rate-limited", "login-required"].includes(value.state)))
-      throw invalidResponse("quotaGate")
-    if (commandType !== "ping" && (value.extensionId !== undefined
-      || value.extensionVersion !== undefined
-      || value.hostVersion !== undefined)) throw invalidResponse("hostVersion")
-    // The content script's own version rides only on tab-state
-    // replies (open-site/site-state), where the background worker
-    // forwards the state probe's closed version shape; a stale
-    // content script left in an already-open tab after an extension
-    // reload is then visible instead of dead data.
-    if (commandType !== "open-site" && commandType !== "site-state"
-      && value.contentExtensionVersion !== undefined)
+      || value.dispatched !== undefined)
+      throw invalidResponse("dispatched")
+    const tabField = present(["siteId", ...tabFields.filter(
+      (key) => key !== "state")])
+    if (tabField) throw invalidResponse(tabField)
+    if (value.authState !== undefined) throw invalidResponse("authState")
+    if (value.quotaGate !== undefined) throw invalidResponse("quotaGate")
+    if (value.contentExtensionVersion !== undefined)
       throw invalidResponse("contentExtensionVersion")
-    if (commandType !== "open-site" && commandType !== "site-state"
-      && commandType !== "ping"
-      && (value.clientVersion !== undefined
-        || value.contentVersionSkew !== undefined))
-      throw invalidResponse("clientVersion")
-    if (commandType !== "ping"
-      && (value.expectedExtensionId !== undefined
-        || value.identityMismatch !== undefined
-        || value.versionSkew !== undefined))
+    if (value.ok && value.state !== "ready")
+      throw invalidResponse("state")
+    if (!value.ok && value.state !== undefined)
+      throw invalidResponse("state")
+  } else if (commandType === "open-site"
+    || commandType === "site-state") {
+    if (models !== undefined || value.text !== undefined
+      || value.dispatched !== undefined)
+      throw invalidResponse("dispatched")
+    if (value.extensionId !== undefined
+      || value.extensionVersion !== undefined
+      || value.hostVersion !== undefined)
+      throw invalidResponse("hostVersion")
+    if (value.expectedExtensionId !== undefined
+      || value.identityMismatch !== undefined
+      || value.versionSkew !== undefined)
       throw invalidResponse("versionSkew")
+    if (value.ok) {
+      // The tab payload itself: which site, in which exact
+      // state. Session/guidance/created/tab ids stay
+      // type-checked above when present (older peers and
+      // injected senders may omit them), but a stateless
+      // "success" proves nothing and is refused naming state.
+      if (value.siteId === undefined) throw invalidResponse("siteId")
+      if (value.state === undefined) throw invalidResponse("state")
+      if (commandType === "open-site" && value.state === "not-open"
+        && value.created === undefined)
+        throw invalidResponse("created")
+    }
+    // Tab-state replies may carry quota/auth evidence only with
+    // the exact gate state that observed it (checked above for
+    // successes; a failure carries no state at all).
+    if (value.quotaGate !== undefined && value.ok
+      && !["rate-limited", "login-required"].includes(value.state))
+      throw invalidResponse("quotaGate")
+  } else if (commandType !== null && commandType !== undefined) {
+    throw invalidResponse("type")
+  } else {
+    // No command type named (direct/legacy validation): still
+    // refuse shapes incoherent under every command.
+    if (value.ok && models !== undefined && models.length === 0)
+      throw invalidResponse("models")
+    if (value.ok && value.text !== undefined
+      && (!value.text.trim() || value.dispatched !== true))
+      throw invalidResponse("dispatched")
   }
   return Object.freeze({ ...value, ...(models ? { models } : {}) })
+}
+
+// Sanitized IPC error reply (native host -> client): the exact
+// precision fields computed at the failure site (code, inner
+// stage, rejected field, auth/quota sub-cause, dispatch stamp)
+// survive the boundary instead of collapsing to a bare code.
+// Closed enums only: no message text, path, prompt or secret can
+// ride along. Dispatch truth is three-state for chat (null =
+// unknown after forwarding, never invented false); discovery
+// stamps false; tab/ping replies carry no dispatched field.
+// A pre-command refusal (busy bridge, failed hello/auth envelope,
+// oversized line) happens before any command type exists, so the
+// caller that proves nothing was forwarded passes
+// provenNotDispatched and the envelope carries dispatched:false
+// explicitly (H60-1: without it the client read a proven
+// not-dispatched refusal as dispatch-unknown and quarantined the
+// identical retry). It is never inferred from the code alone.
+// A requestId is echoed only when the command was validated;
+// otherwise the refusal envelope keeps requestId "invalid" and
+// the client preserves these fields into its thrown error.
+export function existingBrowserIpcErrorReply({
+  requestId = null, commandType = null, code = null,
+  error = null, forwarded = false, provenNotDispatched = false
+} = {}) {
+  const safeCode = typeof code === "string" && ERROR_CODE.test(code)
+    ? code : "EXISTING_BROWSER_FAILED"
+  const stage = [error?.errorStage, error?.innerStage]
+    .find((value) => EXISTING_BROWSER_ERROR_STAGES.has(value))
+    ?? (safeCode === "EXISTING_BROWSER_RESPONSE_INVALID"
+      ? "reply-shape"
+      : safeCode === "EXISTING_BROWSER_TIMEOUT" ? "op-deadline"
+      : safeCode === "EXISTING_BROWSER_COMMAND_INVALID"
+        || safeCode === "EXISTING_BROWSER_SITE_INVALID"
+        || safeCode === "EXISTING_BROWSER_UNAUTHORIZED"
+        ? "request-shape"
+      : safeCode === "EXISTING_BROWSER_BUSY" ? "queue-capacity"
+      : safeCode === "EXISTING_BROWSER_MESSAGE_TOO_LARGE"
+        ? forwarded ? "answer-size" : "request-shape"
+      : safeCode === "EXISTING_BROWSER_TAB_FAILED" ? "tab-open"
+      : safeCode === "EXISTING_BROWSER_NOT_CONNECTED"
+        || safeCode === "EXISTING_BROWSER_CLIENT_GONE"
+        ? "runtime-disposed" : null)
+  const field = [error?.field, error?.validationField]
+    .find((value) => EXISTING_BROWSER_BRIDGE_FIELDS.has(value))
+  const preDispatch = [
+    "EXISTING_BROWSER_COMMAND_INVALID",
+    "EXISTING_BROWSER_SITE_INVALID",
+    "EXISTING_BROWSER_SITE_UNSUPPORTED",
+    "EXISTING_BROWSER_UNAUTHORIZED"].includes(safeCode)
+    || (safeCode === "EXISTING_BROWSER_MESSAGE_TOO_LARGE" && !forwarded)
+  const dispatched = provenNotDispatched && !forwarded ? false
+    : commandType === "discover-models" ? false
+    : commandType === "chat-turn"
+      ? typeof error?.dispatched === "boolean"
+          || error?.dispatched === null
+        ? error.dispatched
+        : forwarded && !preDispatch ? null : false
+      : undefined
+  return Object.freeze({
+    requestId: typeof requestId === "string"
+      && REQUEST_ID.test(requestId) ? requestId : "invalid",
+    ok: false, error: safeCode,
+    ...(isExistingBrowserSiteId(error?.siteId)
+      ? { siteId: error.siteId } : {}),
+    ...(stage ? { errorStage: stage } : {}),
+    ...(field ? { field } : {}),
+    ...(EXISTING_BROWSER_AUTH_STATES.has(error?.authState)
+      ? { authState: error.authState } : {}),
+    ...(EXISTING_BROWSER_QUOTA_GATES.has(error?.quotaGate)
+      ? { quotaGate: error.quotaGate } : {}),
+    ...(dispatched !== undefined ? { dispatched } : {}) })
 }
 
 export function encodeNativeMessage(value) {
@@ -395,25 +618,87 @@ export function encodeNativeMessage(value) {
 }
 
 export class NativeMessageDecoder {
-  #buffer = Buffer.alloc(0)
+  // B31: chunks are queued, never re-concatenated per push. The old
+  // Buffer.concat([buffer, chunk]) copied the whole partial frame
+  // on every push, so a frame delivered in small chunks cost
+  // quadratic time/memory traffic (200 KB in 1-byte chunks took
+  // ~15 s). Bytes are assembled exactly once, when a whole frame
+  // is present; the header is peeked across chunk boundaries.
+  #chunks = []
+  #head = 0
+  #bytes = 0
+  #frameLength = null
+  #peek(count) {
+    const parts = []
+    let remaining = count
+    for (let i = this.#head; remaining > 0; i++) {
+      const chunk = this.#chunks[i]
+      if (chunk.length <= remaining) {
+        parts.push(chunk)
+        remaining -= chunk.length
+      } else {
+        parts.push(chunk.subarray(0, remaining))
+        remaining = 0
+      }
+    }
+    return parts.length === 1 ? parts[0] : Buffer.concat(parts, count)
+  }
+  #consume(count) {
+    this.#bytes -= count
+    let remaining = count
+    while (remaining > 0) {
+      const chunk = this.#chunks[this.#head]
+      if (chunk.length <= remaining) {
+        remaining -= chunk.length
+        this.#head++
+      } else {
+        this.#chunks[this.#head] = chunk.subarray(remaining)
+        remaining = 0
+      }
+    }
+    // Compact the consumed prefix occasionally so a long-lived
+    // decoder fed many small frames does not retain chunk slots.
+    if (this.#head > 1024 && this.#head * 2 >= this.#chunks.length) {
+      this.#chunks.splice(0, this.#head)
+      this.#head = 0
+    }
+    if (this.#bytes === 0) {
+      this.#chunks = []
+      this.#head = 0
+    }
+  }
   push(chunk) {
-    this.#buffer = Buffer.concat([this.#buffer, Buffer.from(chunk)])
+    const incoming = Buffer.from(chunk)
+    if (incoming.length) {
+      this.#chunks.push(incoming)
+      this.#bytes += incoming.length
+    }
     const messages = []
-    while (this.#buffer.length >= 4) {
-      const length = this.#buffer.readUInt32LE(0)
-      if (length > EXISTING_BROWSER_LIMITS.nativeReplyBytes) throw new Error("EXISTING_BROWSER_MESSAGE_TOO_LARGE")
-      if (length === 0) throw invalidResponse()
-      if (this.#buffer.length < 4 + length) break
+    while (this.#bytes >= 4) {
+      // The header is read once per frame, not once per chunk.
+      if (this.#frameLength === null) {
+        const length = this.#peek(4).readUInt32LE(0)
+        if (length > EXISTING_BROWSER_LIMITS.nativeReplyBytes) throw new Error("EXISTING_BROWSER_MESSAGE_TOO_LARGE")
+        if (length === 0) throw invalidResponse()
+        this.#frameLength = length
+      }
+      const length = this.#frameLength
+      if (this.#bytes < 4 + length) break
       // Fatal UTF-8 + coded parse failure: a malformed frame is a
       // precise bridge refusal, never a raw SyntaxError or a
-      // replacement-character-mangled message.
+      // replacement-character-mangled message. The frame is
+      // consumed only after it parses, exactly as before: a
+      // malformed frame stays queued and re-refuses on the next
+      // push instead of silently resynchronizing.
+      const frame = this.#peek(4 + length)
       let parsed
       try {
         parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true })
-          .decode(this.#buffer.subarray(4, 4 + length)))
+          .decode(frame.subarray(4)))
       } catch { throw invalidResponse() }
+      this.#consume(4 + length)
+      this.#frameLength = null
       messages.push(parsed)
-      this.#buffer = this.#buffer.subarray(4 + length)
     }
     return messages
   }
@@ -566,10 +851,14 @@ export async function listenExistingBrowserIpc(server, ipcPath) {
   if ((dirStat.mode & 0o7777) !== 0o700) await chmod(dir, 0o700)
   const lockPath = `${ipcPath}.lock`
   let lock = null
+  let lockIdentity = null
   const deadline = Date.now() + 5_000
   while (!lock) {
     try {
       lock = await open(lockPath, "wx", 0o600)
+      const lockStat = await lock.stat().catch(() => null)
+      lockIdentity = lockStat
+        ? { dev: lockStat.dev, ino: lockStat.ino } : null
       await lock.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }))
         .catch(() => {})
     } catch (error) {
@@ -599,7 +888,8 @@ export async function listenExistingBrowserIpc(server, ipcPath) {
         // Re-stat first so a lock recreated since our read (a live
         // holder) is never the file we remove.
         const again = await lstat(lockPath).catch(() => null)
-        if (again && again.ino === stat.ino && again.mtimeMs === stat.mtimeMs)
+        if (again && again.dev === stat.dev && again.ino === stat.ino
+          && again.mtimeMs === stat.mtimeMs)
           await rm(lockPath, { force: true }).catch(() => {})
         continue
       }
@@ -625,7 +915,15 @@ export async function listenExistingBrowserIpc(server, ipcPath) {
     return true
   } finally {
     await lock.close().catch(() => {})
-    await rm(lockPath, { force: true }).catch(() => {})
+    // Q11: release only our own lock. If binding ran past the
+    // stale bound and a successor reclaimed the lock and created
+    // its own, an unconditional rm deleted the successor's lock
+    // and admitted a third host into the claim race.
+    const current = await lstat(lockPath).catch(() => null)
+    if (current && lockIdentity
+      && current.dev === lockIdentity.dev
+      && current.ino === lockIdentity.ino)
+      await rm(lockPath, { force: true }).catch(() => {})
   }
 }
 
@@ -881,6 +1179,80 @@ export function existingBrowserIpcTimeoutMs(command) {
     : 15_000
 }
 
+// Host refusal envelope (requestId "invalid"): preserve the
+// sanitized precision fields the native host computed (inner
+// stage, rejected field, auth/quota sub-cause, three-state
+// dispatch stamp) into the thrown error instead of flattening
+// to a bare code. Only closed-enum values are honored; anything
+// else in the envelope is ignored, never echoed (the exact next
+// step for the two host-only refusals is derived locally from
+// the code+stage, never taken from wire text a squatter could
+// plant). Dispatch truth (H60-1): a refusal received before this
+// client put the command on the wire (busy bridge, failed auth
+// envelope) proves nothing was dispatched, whatever stamp the
+// envelope carries or omits; after the command went on the
+// wire only an explicit dispatched:false proves that, an
+// explicit true/null stays dispatched/unknown, and a missing
+// stamp on a chat turn stays unknown -- never invented false,
+// so an uncertain turn is never re-armed for resend. A non-chat
+// command dispatches no turn, so its refusal is proven
+// not-dispatched exactly.
+function hostRefusalError(message, {
+  commandSent = false, commandType = null
+} = {}) {
+  const code = message.error
+  if (code === "EXISTING_BROWSER_MESSAGE_TOO_LARGE")
+    return codedError(code,
+      "the bridge refused the command for exceeding the "
+      + "size bound before forwarding it to the "
+      + "extension; nothing was dispatched. Shorten the "
+      + "turn and send a new deliberate message",
+      { innerStage: EXISTING_BROWSER_ERROR_STAGES
+          .has(message.errorStage) ? message.errorStage
+          : "request-shape",
+        dispatched: false, dispatchAttempted: false,
+        notDispatched: true, dispatchState: "not-dispatched",
+        automaticRetry: false })
+  const innerStage = EXISTING_BROWSER_ERROR_STAGES
+      .has(message.errorStage) ? message.errorStage
+    : code === "EXISTING_BROWSER_BUSY" ? "queue-capacity"
+    : code === "EXISTING_BROWSER_UNAUTHORIZED" ? "request-shape"
+    : null
+  const nextStep = code === "EXISTING_BROWSER_BUSY"
+      && innerStage === "queue-capacity"
+    ? "wait for a current bridge operation to finish, then try "
+      + "again; nothing was sent"
+    : code === "EXISTING_BROWSER_UNAUTHORIZED"
+      && innerStage === "request-shape"
+    ? "re-run maxrouter existing-browser setup and restart "
+      + "Chrome/Edge, then try again; nothing was sent"
+    : null
+  const dispatched = message.dispatched
+  const provenNotDispatched = !commandSent
+    || dispatched === false
+    || (dispatched === undefined && commandType !== "chat-turn")
+  const stamp = provenNotDispatched
+    ? { dispatched: false, dispatchAttempted: false,
+        notDispatched: true, dispatchState: "not-dispatched",
+        automaticRetry: false }
+    : dispatched === true
+    ? { dispatched: true, dispatchAttempted: true,
+        dispatchState: "dispatched", automaticRetry: false }
+    : { dispatched: null, dispatchAttempted: true,
+        dispatchState: "uncertain", automaticRetry: false }
+  return codedError(code, null, {
+    ...(innerStage ? { innerStage } : {}),
+    ...(nextStep && provenNotDispatched ? { nextStep } : {}),
+    ...(EXISTING_BROWSER_BRIDGE_FIELDS.has(message.field)
+      ? { field: message.field,
+          validationField: message.field } : {}),
+    ...(EXISTING_BROWSER_AUTH_STATES.has(message.authState)
+      ? { authState: message.authState } : {}),
+    ...(EXISTING_BROWSER_QUOTA_GATES.has(message.quotaGate)
+      ? { quotaGate: message.quotaGate } : {}),
+    ...stamp })
+}
+
 export async function sendExistingBrowserCommand(command, { paths = existingBrowserPaths(), timeoutMs = undefined, signal = undefined } = {}) {
   const checked = validateExistingBrowserCommand(command)
   const waitMs = timeoutMs === undefined
@@ -889,14 +1261,51 @@ export async function sendExistingBrowserCommand(command, { paths = existingBrow
       && timeoutMs <= EXISTING_BROWSER_LIMITS.timeoutMsMax + 5_000
       ? timeoutMs : null
   if (waitMs === null) throw invalidCommand()
-  if (signal?.aborted) throw signal.reason
-    ?? new Error("BROWSER_OPERATION_CANCELLED")
+  const throwIfAborted = () => {
+    if (signal?.aborted) throw signal.reason
+      ?? new Error("BROWSER_OPERATION_CANCELLED")
+  }
+  throwIfAborted()
   const token = await readExistingBrowserToken(paths.tokenFile)
+  // The abort listener below is only registered after this read, so
+  // an abort that fired while the token was being read would never
+  // be delivered and the command would still dispatch. Re-check
+  // before any socket exists.
+  throwIfAborted()
   const nonce = randomBytes(32).toString("hex")
   return await new Promise((resolve, reject) => {
     const socket = createConnection(existingBrowserIpcPath(paths, token))
     let text = ""
     let proven = false
+    let receivedAny = false
+    // True only once the command itself is on the wire. An
+    // oversized bridge line before that point proves nothing was
+    // dispatched; after it, a chat turn may already be in the
+    // website tab, so the same size code must never read as
+    // never-sent (cycle-10 B3).
+    let commandSent = false
+    // Dispatch stamp for bridge failures raised on this socket
+    // (cycle 35 M34-2): a timeout, malformed reply or lost bridge
+    // after a chat command went on the wire is dispatch-uncertain
+    // (dispatched:null, never invented false), so no guidance may
+    // claim nothing was sent or invite a blind resend. Before the
+    // wire — or for a non-chat command, which dispatches no turn —
+    // not-dispatched is proven and stamped exactly. The inner
+    // stage names where it broke (op-deadline / reply-shape).
+    const stampBridgeFailure = (error, innerStage) => {
+      const chatOnWire = commandSent && checked.type === "chat-turn"
+      const stamps = chatOnWire
+        ? { dispatched: null, dispatchAttempted: true,
+            dispatchState: "uncertain", automaticRetry: false }
+        : { dispatched: false, dispatchAttempted: false,
+            notDispatched: true, dispatchState: "not-dispatched",
+            automaticRetry: false }
+      Object.defineProperties(error, Object.fromEntries(
+        Object.entries({ innerStage: error.innerStage ?? innerStage,
+          ...stamps }).map(([key, value]) =>
+          [key, { value, configurable: true }])))
+      return error
+    }
     let settled = false
     const onAbort = () => finish(signal.reason
       ?? new Error("BROWSER_OPERATION_CANCELLED"))
@@ -910,23 +1319,54 @@ export async function sendExistingBrowserCommand(command, { paths = existingBrow
       if (error) reject(error); else resolve(value)
     }
     const timer = setTimeout(() =>
-      finish(new Error("EXISTING_BROWSER_TIMEOUT")), waitMs)
+      finish(stampBridgeFailure(
+        new Error("EXISTING_BROWSER_TIMEOUT"), "op-deadline")), waitMs)
     socket.setEncoding("utf8")
-    socket.on("connect", () => socket.write(
-      `${JSON.stringify({ hello: "maxrouter-existing-browser", nonce })}\n`))
+    socket.on("connect", () => {
+      // An abort racing the connect must not even send the hello.
+      if (signal?.aborted)
+        return finish(signal.reason
+          ?? new Error("BROWSER_OPERATION_CANCELLED"))
+      socket.write(
+        `${JSON.stringify({ hello: "maxrouter-existing-browser", nonce })}\n`)
+    })
     socket.on("data", (chunk) => {
+      receivedAny = true
       text += chunk
       if (text.length > EXISTING_BROWSER_LIMITS.ipcChars)
-        return finish(new Error("EXISTING_BROWSER_MESSAGE_TOO_LARGE: "
-          + "the bridge reply exceeded the bounded IPC line; "
-          + "nothing was trusted from it"))
+        return finish(commandSent && checked.type === "chat-turn"
+          ? codedError("EXISTING_BROWSER_MESSAGE_TOO_LARGE",
+            "the bridge reply exceeded the bounded IPC line after "
+            + "the chat command was sent, so the turn may already "
+            + "have been dispatched in the website tab and nothing "
+            + "was trusted from the reply; inspect the tab before "
+            + "sending anything else and do not resend this turn",
+            { innerStage: "answer-size", dispatchAttempted: true,
+              automaticRetry: false })
+          : codedError("EXISTING_BROWSER_MESSAGE_TOO_LARGE",
+            commandSent
+              ? "the bridge reply exceeded the bounded IPC line; "
+                + "no chat turn was dispatched and nothing was "
+                + "trusted from the reply. Reload the MaxRouter "
+                + "extension, then try again"
+              : "the bridge sent an oversized line before the "
+                + "command was sent, so nothing was dispatched and "
+                + "nothing was trusted from it. Reload the "
+                + "MaxRouter extension, then try again",
+            { innerStage: commandSent ? "answer-size" : "reply-shape",
+              dispatchAttempted: false, notDispatched: true,
+              automaticRetry: false }))
       let newline
       while ((newline = text.indexOf("\n")) !== -1) {
         const line = text.slice(0, newline)
         text = text.slice(newline + 1)
         let message
         try { message = JSON.parse(line) }
-        catch { return finish(new Error("EXISTING_BROWSER_RESPONSE_INVALID")) }
+        catch {
+          return finish(stampBridgeFailure(
+            new Error("EXISTING_BROWSER_RESPONSE_INVALID"),
+            "reply-shape"))
+        }
         if (!proven) {
           // The native host's own refusal cannot echo a request ID it
           // never validated; surface its precise code. Anything else
@@ -934,14 +1374,23 @@ export async function sendExistingBrowserCommand(command, { paths = existingBrow
           // command is never sent.
           if (message?.ok === false && message?.requestId === "invalid"
             && ERROR_CODE.test(message?.error || ""))
-            return finish(new Error(message.error))
+            return finish(hostRefusalError(message,
+              { commandSent: false, commandType: checked.type }))
           if (!existingBrowserMacMatches(message?.proof,
             existingBrowserProof(token, nonce)))
-            return finish(new Error("EXISTING_BROWSER_UNAUTHORIZED: "
-              + "the local bridge did not prove it holds the setup "
-              + "token; nothing was sent. Re-run maxrouter "
-              + "existing-browser setup and restart Chrome/Edge"))
+            return finish(stampBridgeFailure(
+              new Error("EXISTING_BROWSER_UNAUTHORIZED: "
+                + "the local bridge did not prove it holds the setup "
+                + "token; nothing was sent. Re-run maxrouter "
+                + "existing-browser setup and restart Chrome/Edge"),
+              "runtime-disposed"))
           proven = true
+          // Final gate at the dispatch boundary itself: an abort
+          // that landed while waiting for the proof (however it was
+          // delivered) never lets the command onto the wire.
+          if (signal?.aborted)
+            return finish(signal.reason
+              ?? new Error("BROWSER_OPERATION_CANCELLED"))
           // Report this client's version on the wire command so
           // the native host can show it in the popup (M2: the
           // host recorded an annotation no sender ever sent, so
@@ -951,13 +1400,15 @@ export async function sendExistingBrowserCommand(command, { paths = existingBrow
           const clientVersion = buildInfo().version
           const wire = validExistingBrowserVersion(clientVersion)
             ? { ...checked, clientVersion } : checked
+          commandSent = true
           socket.write(`${JSON.stringify({ command: wire,
             mac: existingBrowserCommandMac(token, nonce, wire) })}\n`)
           continue
         }
         if (message?.ok === false && message?.requestId === "invalid"
           && ERROR_CODE.test(message?.error || ""))
-          return finish(new Error(message.error))
+          return finish(hostRefusalError(message,
+            { commandSent, commandType: checked.type }))
         try {
           const result = validateExistingBrowserResponse(
             message, checked.requestId, checked.type)
@@ -1007,35 +1458,83 @@ export async function sendExistingBrowserCommand(command, { paths = existingBrow
                 result.contentExtensionVersion !== clientVersion }))
           }
           return finish(null, result)
-        } catch (error) { return finish(error) }
+        } catch (error) {
+          // Reply-shape validation failed after the command was
+          // sent: stamp the dispatch truth for this command type
+          // (chat on the wire = uncertain) instead of surfacing a
+          // bare RESPONSE_INVALID guidance could read as unsent.
+          return finish(error instanceof Error
+            ? stampBridgeFailure(error, "reply-shape") : error)
+        }
       }
     })
     socket.on("error", (error) => {
-      if (error?.code !== "ENOENT" && error?.code !== "ECONNREFUSED")
-        return finish(error)
+      // A socket failure is never a bare error (H60-1): before the
+      // command went on the wire it proves nothing was dispatched;
+      // after a chat command went on the wire dispatch is unknown
+      // and stays do-not-resend. stampBridgeFailure names exactly
+      // that truth plus the inner stage where it broke.
+      if (error?.code !== "ENOENT" && error?.code !== "ECONNREFUSED") {
+        // Q12: a raw socket errno (ECONNRESET/EPIPE/EACCES...)
+        // is not a named bridge failure: its message carries the
+        // socket path and no code/innerStage/nextStep guidance
+        // could classify it. Name the exact stage instead --
+        // before the wire the bridge simply was not reached
+        // (busy/destroyed/dead all read the same, retry after
+        // checking the browser); after the wire the reply was
+        // lost and dispatch truth rides the stamp.
+        const errno = typeof error?.code === "string"
+          && /^[A-Z][A-Z0-9]{2,15}$/.test(error.code)
+          ? error.code : "socket-error"
+        return finish(stampBridgeFailure(codedError(
+          commandSent
+            ? "EXISTING_BROWSER_RESPONSE_INVALID"
+            : "EXISTING_BROWSER_NOT_CONNECTED",
+          commandSent
+            ? `the local bridge connection broke (${errno}) after the command was sent; inspect the website tab before sending anything else and do not resend this turn`
+            : `the extension bridge connection broke (${errno}) before the command was sent; nothing was dispatched. Keep Chrome/Edge open with the MaxRouter extension enabled, wait a moment if the bridge was busy, then try again`,
+          { innerStage: commandSent ? "reply-shape" : "runtime-disposed",
+            automaticRetry: false }),
+          commandSent ? "reply-shape" : "runtime-disposed"))
+      }
       // Name the native host's own last recorded startup verdict
       // when a fresh one exists (token refused, listen failed,
       // serving-then-gone) instead of flattening every dead
-      // bridge into generic setup guidance.
+      // bridge into generic setup guidance. The bridge was never
+      // reached, so the command was never sent: stamp it proven
+      // not-dispatched instead of relying on the code alone.
       void readNativeHostStatus(paths.configDir).then((status) => {
         if (status?.state === "failed")
-          return finish(new Error(`${status.code}: the extension `
+          return finish(stampBridgeFailure(new Error(
+            `${status.code}: the extension `
             + `bridge is not reachable and the native host last `
             + `failed to start at stage ${status.stage} `
             + `(${status.at})`
             + `${status.errno ? ` with ${status.errno}` : ""}; `
-            + status.guidance))
-        finish(new Error(`EXISTING_BROWSER_NOT_CONNECTED: the extension bridge is not reachable; ${EXISTING_BROWSER_SETUP_GUIDANCE}. If setup is already done, keep Chrome/Edge open with the MaxRouter extension enabled and try again`
-          + (status ? `; ${status.guidance} (${status.at})` : "")))
-      }).catch(() => finish(new Error(
+            + status.guidance), "runtime-disposed"))
+        finish(stampBridgeFailure(new Error(`EXISTING_BROWSER_NOT_CONNECTED: the extension bridge is not reachable; ${EXISTING_BROWSER_SETUP_GUIDANCE}. If setup is already done, keep Chrome/Edge open with the MaxRouter extension enabled and try again`
+          + (status ? `; ${status.guidance} (${status.at})` : "")),
+          "runtime-disposed"))
+      }).catch(() => finish(stampBridgeFailure(new Error(
         "EXISTING_BROWSER_NOT_CONNECTED: the extension bridge is "
         + "not reachable; keep Chrome/Edge open with the MaxRouter "
-        + "extension enabled and try again")))
+        + "extension enabled and try again"), "runtime-disposed")))
     })
-    socket.on("end", () => finish(new Error(proven
+    socket.on("end", () => finish(stampBridgeFailure(new Error(proven
       ? "EXISTING_BROWSER_RESPONSE_INVALID"
+      // Q12: a close with zero bytes received is a busy/dead
+      // bridge (connection-cap destroy, host exit), not proof
+      // of a token failure; naming it UNAUTHORIZED sent users
+      // to re-run setup for a transient busy bridge.
+      : !receivedAny
+      ? "EXISTING_BROWSER_NOT_CONNECTED: the local bridge closed "
+        + "the connection without answering (it may be busy or "
+        + "restarting); nothing was sent. Keep Chrome/Edge open "
+        + "with the MaxRouter extension enabled, wait a moment, "
+        + "then try again"
       : "EXISTING_BROWSER_UNAUTHORIZED: the local bridge closed "
-        + "without proving it holds the setup token; nothing was sent")))
+        + "without proving it holds the setup token; nothing was sent"),
+      proven ? "reply-shape" : "runtime-disposed")))
   })
 }
 
@@ -1235,7 +1734,9 @@ export class ExistingBrowserRuntime {
     this.discoveryStartedAt = null
     this.poolEntries = new Map()
     // Uncertain dispatched turns, quarantined by hash only (site,
-    // conversation, model, exact message history): an identical
+    // conversation, exact message history; deliberately NOT the
+    // model, so switching model cannot un-quarantine a turn): an
+    // identical
     // retry must never redispatch a turn that may already be in
     // the website tab. Memory-only, bounded; no prompt text kept.
     this.uncertainTurns = new Map()
@@ -1246,6 +1747,12 @@ export class ExistingBrowserRuntime {
     // Conversation whose turn is inside the serialized section right
     // now (discovering or dispatched), and the bounded queue depth.
     this.inFlightConversationId = null
+    // Pending (queued or in-flight) chat turns by conversation,
+    // agent -> count: a first turn names its owner here before any
+    // established/pool/uncertain record exists, so a foreign close
+    // cannot tombstone it mid-flight (H60-2). Memory-only, entries
+    // removed when the turn settles.
+    this.pendingConversationAgents = new Map()
     this.queueDepth = 0
     // Conversation with at least one dispatched turn in the tab:
     // only it locks the tab thread. A proven not-dispatched first
@@ -1256,6 +1763,12 @@ export class ExistingBrowserRuntime {
     // continuations send one turn, exact retries are cached, and
     // divergent histories never mix into the tab.
     this.establishedHistory = null
+    // A fresh-thread rollover was attempted but did not complete:
+    // the tab may hold the old thread or a new empty one, and no
+    // continuation/seed may guess which. Only a fresh-start turn
+    // (which re-proves an empty thread in the tab before dispatch)
+    // clears this; see chatTurn.
+    this.tabThreadUnknown = false
     this.conversationId = `conv-${randomUUID()}`
     this.chain = Promise.resolve()
     // Bug-monitor seam, same shape as BrowserRuntime: null uses the
@@ -1287,6 +1800,8 @@ export class ExistingBrowserRuntime {
     if (this.discoveryError) return {
       state: "failed", partial: false, site: this.siteId,
       operation: "models", code: this.discoveryError.code,
+      ...(this.discoveryError.innerStage
+        ? { innerStage: this.discoveryError.innerStage } : {}),
       at: this.discoveryError.at, automaticRetry: false
     }
     return { state: "idle", partial: false, site: this.siteId,
@@ -1296,8 +1811,21 @@ export class ExistingBrowserRuntime {
     const raw = typeof error === "string" ? error.split(":", 1)[0]
       : String(error?.message || "").split(":", 1)[0]
     const code = ERROR_CODE.test(raw) ? raw : "BROWSER_OPERATION_FAILED"
+    const detail = code === "EXISTING_BROWSER_SITE_UNSUPPORTED"
+      ? failClosedSiteDetail(this.siteId, "discovery") : null
+    // Preserve the exact where/next-step the failure carried (gate
+    // unproven, catalogue empty, ...): dropping them left the
+    // monitor/discovery state with a bare code and no next step.
+    const innerStage = detail?.innerStage
+      ?? (EXISTING_BROWSER_ERROR_STAGES.has(error?.innerStage)
+        ? error.innerStage : null)
+    const nextStep = detail?.nextStep
+      ?? (typeof error?.nextStep === "string" && error.nextStep
+        && error.nextStep.length <= 200 ? error.nextStep : null)
     this.discoveryError = {
       code, site: this.siteId, operation: "models",
+      ...(innerStage ? { innerStage } : {}),
+      ...(nextStep ? { nextStep } : {}),
       at: Date.now(), automaticRetry: false
     }
     return this.lastDiscoveryError()
@@ -1320,14 +1848,76 @@ export class ExistingBrowserRuntime {
       && this.closedConversations.has(closedKey(conversationId))
   }
   pool(_profile) { return { entries: this.poolEntries } }
-  async closeConversation(profile, conversationId, _agent = "") {
+  // Agent scope that owns a conversation, from whichever local
+  // record proves it (established thread, pool entry, uncertain
+  // quarantine, or a pending queued/in-flight turn); null when no
+  // record names an owner. A foreign agent scope must never be
+  // served this conversation's cached answer, continue its
+  // thread, or clear its quarantine by closing it (H51-1), and
+  // must never tombstone the owner's first turn while it is still
+  // pending, before any established record exists (H60-2),
+  // mirroring the isolated pool's conflict-agent-mismatch /
+  // foreign-close-returns-false rules. The presented scope is
+  // part of the pending verdict: a pending owner presenting
+  // itself is the owner (its own queued sibling under another
+  // scope does not make it foreign to itself), while a presenter
+  // with no pending turn on the conversation is foreign to every
+  // pending owner.
+  #conversationOwner(conversationId, presentedAgent = null) {
+    if (this.establishedHistory?.conversationId === conversationId
+      && typeof this.establishedHistory.agent === "string")
+      return this.establishedHistory.agent
+    const entry = this.poolEntries.get(conversationId)
+    if (entry && typeof entry.agent === "string") return entry.agent
+    for (const uncertain of this.uncertainTurns.values())
+      if (uncertain.conversationId === conversationId
+        && typeof uncertain.agent === "string")
+        return uncertain.agent
+    const pending = this.pendingConversationAgents.get(conversationId)
+    if (pending?.size) {
+      if (presentedAgent !== null && pending.has(presentedAgent))
+        return presentedAgent
+      return pending.keys().next().value
+    }
+    return null
+  }
+  #notePendingTurn(conversationId, agent) {
+    let pending = this.pendingConversationAgents.get(conversationId)
+    if (!pending) {
+      pending = new Map()
+      this.pendingConversationAgents.set(conversationId, pending)
+    }
+    pending.set(agent, (pending.get(agent) ?? 0) + 1)
+  }
+  #clearPendingTurn(conversationId, agent) {
+    const pending = this.pendingConversationAgents.get(conversationId)
+    if (!pending) return
+    const count = (pending.get(agent) ?? 0) - 1
+    if (count > 0) pending.set(agent, count)
+    else pending.delete(agent)
+    if (!pending.size)
+      this.pendingConversationAgents.delete(conversationId)
+  }
+  async closeConversation(profile, conversationId, agent = "") {
     this.#assertProfile(profile)
+    const presentedAgent = typeof agent === "string" ? agent : ""
+    // Foreign close is a no-op (returns false, like the isolated
+    // pool): it must not delete the owner's pool entry, clear the
+    // uncertain-turn quarantine (that re-armed a duplicate resend
+    // of a possibly-sent turn), release the tab lock, or tombstone
+    // the owner's conversation ID -- including while the owner's
+    // first turn is still queued or in flight (H60-2).
+    const owner = this.#conversationOwner(conversationId,
+      presentedAgent)
+    if (owner !== null && owner !== presentedAgent) return false
     // Local bookkeeping only: the user's own tab is never closed.
     const existed = this.poolEntries.delete(conversationId)
     // Closing the conversation ends its quarantine: a later
     // deliberate conversation may ask the same question again.
+    // Only the owning scope's entries clear.
     for (const [key, entry] of this.uncertainTurns)
-      if (entry.conversationId === conversationId)
+      if (entry.conversationId === conversationId
+        && (entry.agent ?? presentedAgent) === presentedAgent)
         this.uncertainTurns.delete(key)
     // Closing mid-turn tombstones the conversation (closed set
     // below) but must not clear the tab lock while its turn is
@@ -1367,9 +1957,13 @@ export class ExistingBrowserRuntime {
     this.catalogue = null
     this.catalogueAt = null
     this.poolEntries.clear()
+    // Pending turns settling after dispose clear their own entry
+    // (a no-op on the cleared map); none may block a later close.
+    this.pendingConversationAgents.clear()
     this.activeConversationId = null
     this.establishedConversationId = null
     this.establishedHistory = null
+    this.tabThreadUnknown = false
     await this.flushBugRecords()
   }
   // Initiate recording synchronously (append order is call order)
@@ -1399,15 +1993,20 @@ export class ExistingBrowserRuntime {
         new Promise((resolve) => { timer = setTimeout(resolve, 1_000) })])
     } finally { clearTimeout(timer) } // awaited bound: ref'd, never outlives the race
   }
-  #assertUsable() {
-    if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
+  #assertUsable(operation = "discovery") {
+    if (this.disposed) throw codedError("BROWSER_RUNTIME_CLOSED",
+      "the existing-browser runtime was disposed",
+      { innerStage: "runtime-disposed",
+        dispatchAttempted: false, notDispatched: true })
     if (!this.supported)
-      throw new Error("EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser "
-        + "model discovery and chat are wired only for Duck.ai, Gemma AI, "
-        + "Arena and DeepSeek Chat; this site fails closed and nothing was dispatched")
+      throw failClosedSiteError(this.siteId, operation)
   }
   #assertProfile(profile) {
-    if (profile !== this.profileId) throw new Error("BROWSER_LOGIN_REQUIRED")
+    if (profile !== this.profileId)
+      throw codedError("BROWSER_LOGIN_REQUIRED",
+        "the presented profile does not match this existing-browser session; reconnect the website",
+        { innerStage: "profile-mismatch",
+          dispatchAttempted: false, notDispatched: true })
   }
   // One tab: serialize authorize/discovery/chat so a discovery can
   // never disturb a turn in flight (or the reverse). The queue is
@@ -1426,8 +2025,11 @@ export class ExistingBrowserRuntime {
     if (this.queueDepth >= 32)
       throw codedError("BROWSER_SESSION_CAPACITY",
         "too many existing-browser operations are already queued for "
-        + "this tab; finish or close one, then retry. Nothing was dispatched",
-        { dispatchAttempted: false, notDispatched: true })
+        + `this tab (live depth ${this.queueDepth}/32); wait for a `
+        + "current operation to finish or close one, then retry. "
+        + "Nothing was dispatched",
+        { innerStage: "queue-capacity",
+          dispatchAttempted: false, notDispatched: true })
     this.queueDepth++
     let started = false
     const start = () => {
@@ -1529,37 +2131,140 @@ export class ExistingBrowserRuntime {
         "guest-quota": `the guest quota on ${this.site.label} is used up; sign in manually in the tab in your already-open browser to continue, then reconnect`,
         "quota-limit": `the usage quota on ${this.site.label} is reached; wait for it to reset or sign in manually in the tab, then reconnect`,
         "session-expired": `the ${this.site.label} session in your already-open browser has expired; sign in manually in that tab, then reconnect`,
+        "verification-required": `the ${this.site.label} tab is asking for account verification; enter the code yourself in that tab, then reconnect`,
         "password-form": `a sign-in form is showing in the ${this.site.label} tab; sign in manually there, then reconnect`,
         "sign-in-page": `the ${this.site.label} tab is on its sign-in page; sign in manually there, then reconnect`,
         "off-origin-redirect": `the ${this.site.label} tab is off-origin mid-sign-in; finish signing in manually in that same tab, then reconnect`
       }[validated.authState]
-      const detail = code === "BROWSER_LOGIN_REQUIRED"
+      const detail = code === "BROWSER_UI_TIMEOUT"
+          && validated.errorStage === "tab-message"
+        // Transient load/redirect, not an orphaned script: the
+        // tab had no content script yet, nothing was dispatched,
+        // and waiting for the load is the exact next step.
+        ? `the ${this.site.label} tab was still loading or redirecting, so it had no content script yet and nothing was dispatched; wait for that tab to finish loading in your already-open browser, then try again`
+        : code === "BROWSER_TAB_RELOAD_REQUIRED"
+        ? `the ${this.site.label} tab finished loading but its content script is orphaned, most likely because the MaxRouter extension updated or reloaded while it was open; reload that one tab in your already-open browser, wait for it to finish loading, then try again. Nothing was dispatched`
+        : code === "BROWSER_CONVERSATION_CONFLICT"
+            && validated.errorStage === "pinned-thread-drift"
+            && validated.dispatched === false
+        // H63-1: MaxRouter's tab was navigated to a foreign or
+        // personal thread between turns. Nothing was dispatched
+        // into it; the exact recovery is reopening the proven
+        // thread there or starting a new conversation.
+        ? `the ${this.site.label} tab MaxRouter opened no longer shows the proven conversation (it was navigated to another thread), so nothing was dispatched into that thread; reopen the proven thread in that tab to continue it, or start a new conversation explicitly`
+        : code === "BROWSER_CONVERSATION_CONFLICT"
+            && validated.errorStage === "pinned-tab-off-origin"
+            && validated.dispatched === false
+        // H63-2: that tab left the site (readable non-auth page,
+        // or an abandoned sign-in redirect past its grace), which
+        // is not a login gate and must not be waited on as one.
+        ? `the ${this.site.label} tab MaxRouter opened has left the site, so the proven conversation is no longer in it and nothing was dispatched; reopen the proven thread in your already-open browser to continue it, or start a new conversation explicitly. This is not a sign-in wait`
+        : code === "BROWSER_TAB_UNAVAILABLE"
+            && validated.errorStage === "pinned-tab-off-origin"
+            && validated.dispatched === false
+        ? `the ${this.site.label} tab MaxRouter opened navigated off the site to a page that is not sign-in, so nothing was dispatched and the stale tab was dropped; try again and MaxRouter opens a fresh ${this.site.label} tab in your already-open browser`
+        : code === "BROWSER_TAB_UNAVAILABLE"
+            && validated.errorStage === "pinned-tab-navigating"
+            && validated.dispatched === false
+        // H72-2: the tab was still navigating to its next page
+        // when the bounded wait ran out; dispatching would have
+        // clicked in the document being replaced. Nothing was
+        // sent; waiting for that load is the exact next step.
+        ? `the ${this.site.label} tab MaxRouter opened was still navigating to another page, so nothing was dispatched into it; wait for that tab to finish loading in your already-open browser, then try again`
+        : code === "BROWSER_LOGIN_REQUIRED"
         ? (authDetail
           ?? `sign in manually in the ${this.site.label} tab in your already-open browser, then reconnect; no cookie paste is used in existing-browser mode`)
         : code === "BROWSER_CAPTCHA_REQUIRED"
           ? `complete the website check yourself in the ${this.site.label} tab in your already-open browser, then try again; it is never solved automatically`
-          : validated.dispatched
-            ? "the turn may already have been sent in the website tab; inspect it before sending anything else. It will not be replayed"
-            : null
+          : code === "EXISTING_BROWSER_MESSAGE_TOO_LARGE"
+              && validated.dispatched === false
+            ? "the message exceeded the bridge size bound before dispatch; nothing was sent. Shorten the turn and send a new deliberate message"
+            : code === "EXISTING_BROWSER_MESSAGE_TOO_LARGE"
+                && checked.type === "chat-turn"
+              ? "the bridge reply exceeded the size bound after the chat command reached the extension, so the turn may already have been sent in the website tab; inspect it before sending anything else. It will not be replayed"
+              : code === "BROWSER_SESSION_CAPACITY"
+                  && validated.errorStage === "queue-capacity"
+                // Exact bound + live depth when the worker named
+                // them (H41-3); an older worker named neither, so
+                // no count is invented for it.
+                ? `the per-site queue for the ${this.site.label} tab is full`
+                  + (Number.isInteger(validated.queueDepth)
+                      && Number.isInteger(validated.queueCap)
+                    ? ` (live depth ${validated.queueDepth}/${validated.queueCap})`
+                    : "")
+                  + (Number.isInteger(validated.retainedDepth)
+                      && Number.isInteger(validated.retainedCap)
+                      && Number.isInteger(validated.retainedChars)
+                      && Number.isInteger(validated.retainedCharsCap)
+                    ? ` (retained chain ${validated.retainedDepth}/${validated.retainedCap}, retained prompt chars ${validated.retainedChars}/${validated.retainedCharsCap})`
+                    : "")
+                  + "; wait for a current operation to finish, then retry. Nothing was dispatched"
+              : code === "BROWSER_TURN_UNCERTAIN"
+                  && validated.errorStage === "op-in-flight"
+                // Duplicate of a chat still in flight (H41-2):
+                // the original may already be in the tab.
+                ? "a chat turn with this requestId is already in flight and may already have been sent in the website tab; wait for the original to finish or inspect the tab before sending anything else. Do not resend"
+              : validated.dispatched === true
+                ? "the turn may already have been sent in the website tab; inspect it before sending anything else. It will not be replayed"
+                : validated.dispatched === null
+                  ? "the dispatch state is unknown: the bridge reply was lost or invalid after the turn was forwarded, so it may already have been sent in the website tab; inspect it before sending anything else. It will not be replayed"
+                  : null
       // Exact dispatch truth from the extension reply: an explicit
       // dispatched:false proves nothing was sent (provider surfaces
       // dispatch_attempted:false, monitor records not-dispatched);
-      // an absent flag stays unknown, never guessed either way.
+      // dispatched:null is unknown and quarantines like a possibly
+      // sent turn, never guessed as not-dispatched. The validator
+      // refuses a chat/discovery failure with no stamp at all.
+      if (code === "EXISTING_BROWSER_SITE_UNSUPPORTED" && !this.supported)
+        throw failClosedSiteError(this.siteId,
+          checked.type === "chat-turn" ? "chat" : "discovery")
       throw codedError(code,
         validated.errorStage
           ? `${validated.errorStage}${detail ? `; ${detail}` : ""}` : detail,
         { ...(validated.errorStage
-            ? { innerStage: validated.errorStage } : {}),
+            ? { innerStage: validated.errorStage }
+            : code === "EXISTING_BROWSER_MESSAGE_TOO_LARGE"
+              ? { innerStage: checked.type === "chat-turn"
+                  && validated.dispatched !== false
+                  ? "answer-size" : "request-shape" }
+              : {}),
           ...(validated.dispatched === true
+              || validated.dispatched === null
             ? { dispatchAttempted: true, automaticRetry: false }
             : validated.dispatched === false
               ? { dispatchAttempted: false, notDispatched: true,
                   automaticRetry: false }
-              : {}),
+              // A real-requestId oversize reply means the command
+              // reached the extension and only its reply broke the
+              // bound: dispatch is unknown, never never-sent. The
+              // proven pre-dispatch host refusal arrives with
+              // requestId "invalid" and is stamped in the sender.
+              : code === "EXISTING_BROWSER_MESSAGE_TOO_LARGE"
+                ? checked.type === "chat-turn"
+                  ? { dispatchAttempted: true, automaticRetry: false }
+                  : { dispatchAttempted: false, notDispatched: true,
+                      automaticRetry: false }
+                : {}),
           ...(validated.authState
             ? { authState: validated.authState } : {}),
           ...(validated.quotaGate
-            ? { quotaGate: validated.quotaGate } : {}) })
+            ? { quotaGate: validated.quotaGate } : {}),
+          ...(validated.field
+            ? { field: validated.field,
+                validationField: validated.field } : {}),
+          ...(Number.isInteger(validated.queueDepth)
+            ? { queueDepth: validated.queueDepth } : {}),
+          ...(Number.isInteger(validated.queueCap)
+            ? { queueCap: validated.queueCap } : {}),
+          ...(Number.isInteger(validated.retainedDepth)
+            ? { retainedDepth: validated.retainedDepth } : {}),
+          ...(Number.isInteger(validated.retainedCap)
+            ? { retainedCap: validated.retainedCap } : {}),
+          ...(Number.isInteger(validated.retainedChars)
+            ? { retainedChars: validated.retainedChars } : {}),
+          ...(Number.isInteger(validated.retainedCharsCap)
+            ? { retainedCharsCap: validated.retainedCharsCap }
+            : {}) })
     }
     return validated
   }
@@ -1628,19 +2333,23 @@ export class ExistingBrowserRuntime {
           + "updated or reloaded, so its content script is "
           + "orphaned; reload that one tab in your already-open "
           + "browser, then reconnect. Nothing was dispatched",
-          { dispatchAttempted: false, notDispatched: true })
+          { innerStage: "content-script-orphaned",
+            dispatchAttempted: false, notDispatched: true })
       if (state === "not-open")
         throw codedError("EXISTING_BROWSER_TAB_FAILED",
-          "the website tab was closed while waiting for the human "
-          + "check; reopen it in your already-open browser and reconnect",
-          { dispatchAttempted: false, notDispatched: true })
+          "the website tab was closed or navigated away from the "
+          + "site while waiting for the human check; reopen it in "
+          + "your already-open browser and reconnect",
+          { innerStage: "tab-open",
+            dispatchAttempted: false, notDispatched: true })
       // A quota gate is not human-clearable in the tab: stop
       // precisely with its exact sub-cause instead of waiting out
       // the grace and then dispatching discovery into the banner.
       if (state === "rate-limited")
         throw codedError("BROWSER_RATE_LIMITED",
           `the usage quota on ${this.site.label} is reached; wait for it to reset or sign in manually in the tab in your already-open browser, then reconnect. Nothing was dispatched`,
-          { dispatchAttempted: false, notDispatched: true,
+          { innerStage: "gate-quota",
+            dispatchAttempted: false, notDispatched: true,
             automaticRetry: false,
             ...(lastAuthState ? { authState: lastAuthState } : {}),
             ...(lastQuotaGate ? { quotaGate: lastQuotaGate } : {}) })
@@ -1681,7 +2390,7 @@ export class ExistingBrowserRuntime {
       const limit = seenGate ? budgetMs : graceMs
       if (elapsed >= limit) {
         if (!seenGate) return { cleared: false, gate: null,
-          waitedMs: elapsed }
+          state: state ?? "unknown", waitedMs: elapsed }
         throw codedError(seenGate === "challenge"
           ? "BROWSER_CAPTCHA_REQUIRED"
           : seenGate === "terms" ? "BROWSER_TERMS_REQUIRED"
@@ -1691,7 +2400,9 @@ export class ExistingBrowserRuntime {
             : seenGate === "terms"
             ? `review and accept the website Terms yourself in the ${this.site.label} tab in your already-open browser; MaxRouter waited in that same tab, never clicked them, and dispatched nothing. Reconnect after accepting and it resumes discovery automatically`
             : `sign in manually in the ${this.site.label} tab in your already-open browser; MaxRouter waited in that same tab and dispatched nothing. Reconnect after signing in and it resumes discovery automatically`,
-          { dispatchAttempted: false, notDispatched: true,
+          { innerStage: seenGate === "challenge" ? "gate-challenge"
+              : seenGate === "terms" ? "gate-terms" : "gate-login",
+            dispatchAttempted: false, notDispatched: true,
             challengeWaiting: seenGate === "challenge",
             resumable: true, automaticRetry: false,
             ...(seenGate === "login" && lastAuthState
@@ -1709,6 +2420,31 @@ export class ExistingBrowserRuntime {
       })
       state = null
     }
+  }
+  // A bounded wait that never saw the tab report ready (state
+  // stayed unknown/loading/site-error, no human gate to clear)
+  // proves nothing about the tab: resume paths must fail closed
+  // here instead of dispatching discovery/chat into an unproven
+  // tab (H51-3). Dispatch truth is exact: the wait only polled
+  // read-only site-state and the gate stop that preceded it was
+  // proven not-dispatched, so nothing was sent.
+  #assertHumanGateCleared(watch, operation) {
+    if (watch?.cleared) return
+    const state = typeof watch?.state === "string"
+      ? watch.state : "unknown"
+    throw codedError(state === "site-error"
+        ? "BROWSER_SITE_ERROR" : "BROWSER_UI_TIMEOUT",
+      `the ${this.site.label} tab never reported ready during the `
+      + `bounded human-check wait (last state ${state}), so `
+      + `${operation} was not dispatched into an unproven tab; `
+      + `check that tab in your already-open browser, let it finish `
+      + `loading and sign in manually if it asks, then retry. `
+      + `Nothing was dispatched`,
+      { innerStage: state === "site-error"
+          ? "unexpected-error" : "tab-message",
+        dispatchAttempted: false, notDispatched: true,
+        automaticRetry: false, resumable: true, tabState: state,
+        nextStep: "check-site-tab-manually" })
   }
   #isHumanGateError(error) {
     const code = String(error?.message || "").split(":", 1)[0]
@@ -1736,8 +2472,13 @@ export class ExistingBrowserRuntime {
           // Discovery dispatches nothing, so this is never a
           // message resend.
           if (!this.#isHumanGateError(error)) throw error
-          await this.#waitForHumanGate({ signal, operation: "discovery",
+          const watch = await this.#waitForHumanGate({ signal,
+            operation: "discovery",
             initialAuthState: error?.authState ?? null })
+          try { this.#assertHumanGateCleared(watch, "discovery") }
+          catch (unproven) {
+            this.noteDiscoveryError(unproven); throw unproven
+          }
           return this.#discoverInner(signal)
         }
       },
@@ -1772,24 +2513,37 @@ export class ExistingBrowserRuntime {
           kind: identity.kind
         })
         const existing = rows.get(row.id)
-        if (existing && (existing.name !== row.name || existing.value !== row.value))
+        // Any duplicate identity fails closed (H85-5), exact
+        // duplicates included: two picker rows claiming one
+        // identity cannot prove which row a later selection
+        // would land on, and silently collapsing them advertised
+        // a clean catalogue over an ambiguous picker. Current
+        // content dedupes exact rows itself, so a duplicate
+        // reaching here is stale/foreign evidence, not a list.
+        if (existing)
           throw codedError("BROWSER_CATALOGUE_AMBIGUOUS",
-            "the website picker showed duplicate model identities; check the tab, then refresh models")
+            "the website picker showed duplicate model identities; check the tab, then refresh models",
+            { innerStage: "catalogue-identity",
+              dispatchAttempted: false, notDispatched: true })
         rows.set(row.id, row)
       }
       if (!response.models.length)
         throw codedError("BROWSER_CATALOGUE_EMPTY",
-          `no selectable models were readable in the ${this.site.label} tab; check it is signed in on the chat page, then refresh models`)
+          `no selectable models were readable in the ${this.site.label} tab; check it is signed in on the chat page, then refresh models`,
+          { innerStage: "catalogue-validate",
+            dispatchAttempted: false, notDispatched: true })
       if (!rows.size)
         throw codedError("BROWSER_CATALOGUE_UNAVAILABLE",
-          `no readable model identity in the ${this.site.label} tab; check it is signed in on the chat page, then refresh models`)
+          `no readable model identity in the ${this.site.label} tab; check it is signed in on the chat page, then refresh models`,
+          { innerStage: "catalogue-identity",
+            dispatchAttempted: false, notDispatched: true })
     } catch (error) {
       this.noteDiscoveryError(error)
       throw error
     }
     // Disposed while discovery was in flight: do not resurrect a
     // catalogue (or let a chat proceed to dispatch) afterwards.
-    this.#assertUsable()
+    this.#assertUsable("discovery")
     this.catalogue = rows
     this.catalogueAt = Date.now()
     this.discoveryError = null
@@ -1806,7 +2560,10 @@ export class ExistingBrowserRuntime {
     // unwired site must still open its tab and allow manual
     // sign-in before failing closed below; #assertUsable would
     // refuse it before the tab ever opens.
-    if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
+    if (this.disposed) throw codedError("BROWSER_RUNTIME_CLOSED",
+      "the existing-browser runtime was disposed",
+      { innerStage: "runtime-disposed",
+        dispatchAttempted: false, notDispatched: true })
     if (bound)
       throw new Error("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: existing-browser "
         + "mode uses your already-open browser tab and its own session; "
@@ -1820,40 +2577,71 @@ export class ExistingBrowserRuntime {
         + "manually (including Continue with Google where the site "
         + "offers it) in the website tab in your already-open browser; "
         + "no isolated Google flow is started")
-    if (mode !== "browser") throw new Error("INVALID_BROWSER_AUTH_MODE")
+    if (mode !== "browser") throw codedError("INVALID_BROWSER_AUTH_MODE",
+      "existing-browser mode accepts only the browser sign-in method",
+      { innerStage: "auth-mode",
+        dispatchAttempted: false, notDispatched: true })
     return this.#enqueue(async () => {
-      if (this.disposed) throw new Error("BROWSER_RUNTIME_CLOSED")
+      if (this.disposed) throw codedError("BROWSER_RUNTIME_CLOSED",
+        "the existing-browser runtime was disposed",
+        { innerStage: "runtime-disposed",
+          dispatchAttempted: false, notDispatched: true })
       const opened = await this.#send({
         type: "open-site", requestId: randomUUID(), siteId: this.siteId
       })
       if (opened.state === "not-open")
-        throw new Error("EXISTING_BROWSER_TAB_FAILED: the website tab could "
-          + "not be opened in your already-open browser")
+        throw codedError("EXISTING_BROWSER_TAB_FAILED",
+          "the website tab could not be opened in your already-open browser",
+          { innerStage: "tab-open",
+            dispatchAttempted: false, notDispatched: true })
       // Signed-in tab primary: if it is behind a human check or
       // sign-in, wait in that same tab for the owner once, then
       // resume discovery automatically — no second browser, no
-      // new profile, session preserved in place.
-      if (opened.state !== "ready")
-        await this.#waitForHumanGate({ operation: "connect",
-          initialState: opened.state ?? "unknown",
-          initialAuthState: opened.authState ?? null,
-          initialQuotaGate: opened.quotaGate ?? null })
-      // All eight sites open as a tab in the same browser and allow
-      // manual sign-in there. The four without a reviewed
-      // discover/chat driver then fail closed precisely, with zero
-      // invented models and zero dispatch; nothing is confirmed
-      // through a Confirm tab in this mode.
+      // new profile, session preserved in place. For the four
+      // fail-closed sites the same tab opens and the same bounded
+      // login watch runs (manual sign-in there is the owner's, for
+      // mapping), but the predetermined unsupported verdict is the
+      // terminal error either way: a gate that never clears must
+      // not mask it as login/captcha/terms/quota, and no wait may
+      // promise that discovery resumes afterwards.
+      let watchNote = opened.state === "ready"
+        ? "The tab is open in your already-open browser and reported ready."
+        : null
+      let gateWatch = null
+      if (opened.state !== "ready") {
+        try {
+          const watch = gateWatch
+            = await this.#waitForHumanGate({ operation: "connect",
+            initialState: opened.state ?? "unknown",
+            initialAuthState: opened.authState ?? null,
+            initialQuotaGate: opened.quotaGate ?? null })
+          watchNote = watch.cleared
+            ? "The tab is open in your already-open browser and the manual sign-in/check watch cleared."
+            : `The tab is open in your already-open browser; its state stayed ${opened.state ?? "unknown"} through the bounded watch.`
+        } catch (error) {
+          const gateCode = String(error?.message || "").split(":", 1)[0]
+          if (this.supported || !["BROWSER_LOGIN_REQUIRED",
+            "BROWSER_CAPTCHA_REQUIRED", "BROWSER_TERMS_REQUIRED",
+            "BROWSER_RATE_LIMITED"].includes(gateCode)) throw error
+          throw failClosedSiteError(this.siteId, "connect", "existing-browser", {
+            messageSuffix: `The tab is open in your already-open browser and the bounded manual sign-in/check watch ended at ${gateCode}; that gate is not the blocker and clearing it would not enable discovery or chat.`,
+            observedGateCode: gateCode,
+            ...(error?.authState ? { authState: error.authState } : {}),
+            ...(error?.quotaGate ? { quotaGate: error.quotaGate } : {})
+          })
+        }
+      }
       if (!this.supported)
-        throw codedError("EXISTING_BROWSER_SITE_UNSUPPORTED",
-          `${this.site.label} is open as a tab in your already-open `
-          + "browser and manual sign-in there is yours to complete, "
-          + "but existing-browser model discovery and chat are wired "
-          + "only for Duck.ai, Gemma AI, Arena and DeepSeek Chat; "
-          + "this site fails closed with zero models listed and "
-          + "nothing dispatched. Set existingBrowser to false for "
-          + "this site only if you explicitly want the isolated "
-          + "browser profile instead",
-          { dispatchAttempted: false, notDispatched: true })
+        throw failClosedSiteError(this.siteId, "connect", "existing-browser", {
+          messageSuffix: watchNote
+        })
+      // Supported site whose tab never reported ready through the
+      // bounded watch: discovery must not dispatch into the
+      // unproven tab (H51-3). The unsupported verdict above stays
+      // terminal for unwired sites, where nothing dispatches anyway.
+      if (opened.state !== "ready" && gateWatch
+        && !gateWatch.cleared)
+        this.#assertHumanGateCleared(gateWatch, "discovery")
       const models = await this.#discover()
       discovered = models.size
       const credential = {
@@ -1885,7 +2673,7 @@ export class ExistingBrowserRuntime {
   }
   async models(profile, signal = undefined, options = {}) {
     try {
-      this.#assertUsable()
+      this.#assertUsable("discovery")
       this.#assertProfile(profile)
       signal?.throwIfAborted()
     } catch (error) {
@@ -1898,7 +2686,7 @@ export class ExistingBrowserRuntime {
       return new Map(this.catalogue)
     try {
       return this.#enqueue(async () => {
-        this.#assertUsable()
+        this.#assertUsable("discovery")
         signal?.throwIfAborted()
         if (this.#freshCatalogue() && !options?.forceRefresh)
           return new Map(this.catalogue)
@@ -1933,6 +2721,12 @@ export class ExistingBrowserRuntime {
     let phase = "validate"
     let resolvedModel = null
     let cachedTurn = false
+    // Set inside the serialized section when this turn rolls the
+    // tab onto a fresh thread; the outer catch uses it to mark the
+    // tab thread unproven after a proven not-dispatched failure
+    // (the New Chat click may already have emptied the thread).
+    let rolloverAttempted = false
+    let presentedHistoryHash = null
     const presentedModel = {
       id: typeof body?.model === "string" ? body.model : null }
     return recordBugOperation(async (event) => {
@@ -1945,7 +2739,7 @@ export class ExistingBrowserRuntime {
       // their exact outcome.
       const uncertainSend = terminalError && phase === "chat-send"
         && event.retry?.dispatched == null
-        && /^EXISTING_BROWSER_(?:FAILED|RESPONSE_INVALID|STATE_UNKNOWN|IPC_)/.test(code)
+        && /^EXISTING_BROWSER_(?:FAILED|RESPONSE_INVALID|STATE_UNKNOWN|MESSAGE_TOO_LARGE|IPC_)/.test(code)
       // A quarantined identical retry dispatched nothing itself,
       // but the original turn may already be in the tab: the
       // particle is uncertain/unsafe with dispatchCount 0, never
@@ -1971,13 +2765,19 @@ export class ExistingBrowserRuntime {
         ? body.messages.length : 0 },
       retry: { dispatched: null } },
     async () => {
-    this.#assertUsable()
+    this.#assertUsable("chat")
     this.#assertProfile(profile)
     if (!body || typeof body !== "object" || Array.isArray(body)
       || !Array.isArray(body.messages) || !body.messages.length)
-      throw new Error("INVALID_MESSAGES")
+      throw codedError("INVALID_MESSAGES",
+        "the request carries no messages array",
+        { innerStage: "request-messages", field: "prompt",
+          dispatchAttempted: false, notDispatched: true })
     if (typeof body.model !== "string" || !body.model)
-      throw new Error("BROWSER_MODEL_REQUIRED")
+      throw codedError("BROWSER_MODEL_REQUIRED",
+        "the request names no model",
+        { innerStage: "request-model", field: "model",
+          dispatchAttempted: false, notDispatched: true })
     // This runtime returns answer text only: host tools, a required
     // tool choice and routing metadata have no in-tab implementation
     // and must fail closed, never be silently dropped while the
@@ -1987,9 +2787,15 @@ export class ExistingBrowserRuntime {
       || body.functions !== undefined || body.function_call !== undefined
       || (body.tool_choice !== undefined && body.tool_choice !== "auto"
         && body.tool_choice !== "none"))
-      throw new Error("BROWSER_TOOL_CALL_NOT_ALLOWED: existing-browser mode returns answer text only and cannot run the tool-marker bridge; remove tools or use the isolated browser mode. Nothing was dispatched")
+      throw codedError("BROWSER_TOOL_CALL_NOT_ALLOWED",
+        "existing-browser mode returns answer text only and cannot run the tool-marker bridge; remove tools or use the isolated browser mode. Nothing was dispatched",
+        { innerStage: "request-parameter",
+          dispatchAttempted: false, notDispatched: true })
     if (body.metadata !== undefined)
-      throw new Error("BROWSER_UNSUPPORTED_PARAMETER: routing metadata is not supported in existing-browser mode; nothing was dispatched")
+      throw codedError("BROWSER_UNSUPPORTED_PARAMETER",
+        "routing metadata is not supported in existing-browser mode; nothing was dispatched",
+        { innerStage: "request-parameter",
+          dispatchAttempted: false, notDispatched: true })
     // Every presented message is validated and accounted for:
     // system/developer/prior turns seed or must match the tab
     // thread (decided inside the serialized section); none is
@@ -1997,17 +2803,41 @@ export class ExistingBrowserRuntime {
     const normalized = normalizeExistingMessages(body.messages)
     const last = normalized.at(-1)
     if (last.role !== "user")
-      throw new Error("BROWSER_USER_TURN_REQUIRED: the final message must be a user turn")
+      throw codedError("BROWSER_USER_TURN_REQUIRED",
+        "the final message must be a user turn",
+        { innerStage: "request-user-turn",
+          dispatchAttempted: false, notDispatched: true })
     let prompt = last.content
     if (!prompt.trim())
-      throw new Error("BROWSER_USER_TURN_REQUIRED: the final user turn is empty")
-    const conversationId = scope?.conversationId ?? scope?.key
-      ?? body.conversation_id ?? this.conversationId
+      throw codedError("BROWSER_USER_TURN_REQUIRED",
+        "the final user turn is empty",
+        { innerStage: "request-user-turn",
+          dispatchAttempted: false, notDispatched: true })
+    // Scoped identity is a host-supplied session/conversation key.
+    // Magpie's no-session shape (sessionID "") arrives unscoped:
+    // model-test probes and gateway checks carry no identity that
+    // could prove a turn is a retry of an earlier one, so unscoped
+    // fresh starts always dispatch live (below) instead of serving
+    // a cached reply or conflicting with a stale thread.
+    const scopedId = scope?.conversationId ?? scope?.key
+      ?? body.conversation_id ?? null
+    const presentedAgent = typeof scope?.agent === "string"
+      ? scope.agent : ""
+    const conversationId = scopedId ?? this.conversationId
+    // No assistant history = fresh start (host model-test probes,
+    // a new Magpie session's first turn), mirroring the isolated
+    // runtime's freshStart: it rolls the one tab onto a fresh
+    // thread instead of conflicting with the previous conversation.
+    const freshStart = !normalized
+      .some((message) => message.role === "assistant")
     if (typeof conversationId !== "string" || !CONVERSATION_KEY.test(conversationId))
       throw invalidConversationError("conversation_id")
     if (this.#isClosedConversation(conversationId)
       && conversationId !== this.conversationId)
-      throw new Error("BROWSER_CONVERSATION_CLOSED")
+      throw codedError("BROWSER_CONVERSATION_CLOSED",
+        "this conversation was closed; start a new conversation. Nothing was dispatched",
+        { innerStage: "conversation-closed",
+          dispatchAttempted: false, notDispatched: true })
     // Saturated tombstone/quarantine stores fail closed for any ID
     // they cannot prove is live: an evicted entry must never let a
     // closed conversation reopen or an uncertain turn redispatch.
@@ -2019,51 +2849,80 @@ export class ExistingBrowserRuntime {
         "the closed-conversation record is saturated; start a new "
         + "runtime session instead of reusing an unverifiable "
         + "conversation ID. Nothing was dispatched",
-        { dispatchAttempted: false, notDispatched: true })
+        { innerStage: "closed-saturated",
+            dispatchAttempted: false, notDispatched: true })
     if (this.quarantineSaturated)
       throw codedError("BROWSER_TURN_UNCERTAIN",
         "the uncertain-turn quarantine is saturated; inspect the "
         + "website tab and start a new runtime session before "
         + "sending again. Nothing was dispatched",
-        { dispatchAttempted: false, notDispatched: true,
-          automaticRetry: false })
-    // One tab holds one conversation: a different conversation/agent
-    // scope must not silently continue (and mix into) the tab thread
-    // another scope started. Close the active conversation first.
-    if (this.activeConversationId !== null
-      && conversationId !== this.activeConversationId)
-      throw new Error("BROWSER_CONVERSATION_CONFLICT: the existing-browser tab already holds a different conversation; close it before starting another. Nothing was dispatched")
+        { innerStage: "quarantine-saturated",
+            dispatchAttempted: false, notDispatched: true,
+            automaticRetry: false })
+    // One tab holds one conversation, but a different conversation
+    // is not refused here: same-site turns serialize on the bounded
+    // queue below, and inside that serialized section a fresh
+    // session rolls the tab onto a fresh thread (proven empty in
+    // the tab before dispatch) instead of conflicting with the
+    // stale lock or mixing into the previous thread. Refusing
+    // pre-queue made every concurrent Test-models probe and every
+    // new Magpie session fail BROWSER_CONVERSATION_CONFLICT while
+    // the previous thread merely existed (owner export 2026-12-25).
     // Identical-turn identity for the uncertain quarantine: exact
-    // site/conversation/model/history, hash only. A retry that
-    // extends the history is a new deliberate turn, not a replay.
-    // The presented model string is only the pre-resolution key:
-    // name, value, legacy id and scoped id all resolve to one row,
-    // so once the row is known the key is rebound to its canonical
-    // scoped id (below) — otherwise the same uncertain turn could
-    // be redispatched merely by naming the model differently.
-    const turnKeyFor = (model) => createHash("sha256")
+    // site/conversation/history, hash only, deliberately WITHOUT
+    // the model. A possibly-dispatched turn stays quarantined
+    // under every model name/alias and after an explicit model
+    // switch inside the same conversation (cycle-10 B2); only a
+    // retry that extends the history is a new deliberate turn,
+    // not a replay. A successful turn stores no quarantine entry,
+    // so legitimate model switches are unaffected.
+    const turnKey = createHash("sha256")
       .update(JSON.stringify({ site: this.siteId, conversationId,
-        model, messages: normalized })).digest("hex")
-    let turnKey = turnKeyFor(body.model)
+        messages: normalized })).digest("hex")
     const assertNotClosed = () => {
       if (this.#isClosedConversation(conversationId)
         && conversationId !== this.conversationId)
         throw codedError("BROWSER_CONVERSATION_CLOSED",
           "this conversation was closed before the turn dispatched; "
           + "nothing was sent",
-          { dispatchAttempted: false, notDispatched: true })
+          { innerStage: "conversation-closed",
+            dispatchAttempted: false, notDispatched: true })
     }
+    // Name this turn's owner from acceptance (queued) until it
+    // settles, so a foreign close cannot tombstone a first turn
+    // that has no established record yet (H60-2). Registration is
+    // synchronous with the closed/saturated checks above: no
+    // close can interleave between them and this record.
+    this.#notePendingTurn(conversationId, presentedAgent)
     try {
     return await this.#enqueue(async () => {
      this.inFlightConversationId = conversationId
      try {
-      this.#assertUsable()
+      this.#assertUsable("chat")
       signal?.throwIfAborted()
       // Closed while queued behind another turn: never dispatch.
       assertNotClosed()
-      if (this.activeConversationId !== null
-        && conversationId !== this.activeConversationId)
-        throw new Error("BROWSER_CONVERSATION_CONFLICT: the existing-browser tab already holds a different conversation; close it before starting another. Nothing was dispatched")
+      // A claimed conversation identity owned by a different agent
+      // scope is never served its cached answer, never continued,
+      // and never rolled over from under its owner (H51-1).
+      // Unscoped turns claim no identity: they never serve the
+      // cache (below) and a foreign established thread is rolled
+      // over fresh instead of continued.
+      if (scopedId !== null) {
+        const owner = this.#conversationOwner(conversationId,
+          presentedAgent)
+        if (owner !== null && owner !== presentedAgent) {
+          phase = "validate"
+          throw codedError("BROWSER_CONVERSATION_CONFLICT",
+            "this conversation belongs to a different agent scope; "
+            + "its cached answer and tab thread are never served to "
+            + "another scope. Start a new conversation under your "
+            + "own session identity. Nothing was dispatched",
+            { innerStage: "conflict-agent-mismatch",
+              dispatchAttempted: false, notDispatched: true,
+              nextStep: "start-new-conversation" })
+        }
+      }
       // Checked inside the serialized section: a concurrent
       // identical retry queued behind the uncertain turn is
       // quarantined too, never redispatched.
@@ -2072,26 +2931,27 @@ export class ExistingBrowserRuntime {
         phase = "quarantine"
         throw codedError(quarantined.code,
           "an identical retry of a turn that may already have been sent in the website tab is quarantined and will not be redispatched; inspect the tab, then send a new deliberate message",
-          { dispatchAttempted: true, automaticRetry: false })
+          { innerStage: "quarantine-retry",
+            dispatchAttempted: true, automaticRetry: false })
       }
       phase = "discover"
       // A stale catalogue never proves the model still exists:
       // past the TTL, rediscover before resolving the row.
       let row = this.#findModel(this.#freshCatalogue(), body.model)
       if (!row) row = this.#findModel(await this.#discover(signal), body.model)
-      if (!row) throw new Error("BROWSER_MODEL_UNAVAILABLE")
-      // Rebind to the canonical scoped identity and re-check the
-      // quarantine under it before anything is sent: an uncertain
-      // turn first presented by label/value/legacy id stays
-      // quarantined when retried under any other alias of the
-      // same row, and the stored key is always the canonical one.
-      turnKey = turnKeyFor(row.id)
+      if (!row) throw codedError("BROWSER_MODEL_UNAVAILABLE",
+        "the presented model is not in the discovered catalogue; refresh models and choose a listed model. Nothing was dispatched",
+        { innerStage: "catalogue-lookup", field: "model",
+          dispatchAttempted: false, notDispatched: true })
+      // Re-check the (model-independent) quarantine after
+      // discovery, before anything is sent.
       const canonicalQuarantine = this.uncertainTurns.get(turnKey)
       if (canonicalQuarantine) {
         phase = "quarantine"
         throw codedError(canonicalQuarantine.code,
           "an identical retry of a turn that may already have been sent in the website tab is quarantined and will not be redispatched; inspect the tab, then send a new deliberate message",
-          { dispatchAttempted: true, automaticRetry: false })
+          { innerStage: "quarantine-retry",
+            dispatchAttempted: true, automaticRetry: false })
       }
       const identityScope = IDENTITY_SCOPE[this.siteId]
       resolvedModel = { id: row.id, label: row.name,
@@ -2102,25 +2962,51 @@ export class ExistingBrowserRuntime {
       // Dispose/close may have landed during discovery: re-check
       // immediately before dispatch, while not-dispatched is still
       // provable, so the turn is neither sent nor quarantined.
-      this.#assertUsable()
+      this.#assertUsable("chat")
       assertNotClosed()
       // History accounting against the established tab thread.
+      // Exactly one of: exact scoped retry (cached, labelled, no
+      // dispatch), exact continuation (only the new turn sent into
+      // the same thread), fresh-thread rollover (fresh session,
+      // model-test probe, or re-asked initial turn: the extension
+      // proves a fresh empty thread in the tab before dispatch),
+      // or a precise conflict for a divergent history presented
+      // under the same session identity. Nothing mixes threads.
       phase = "validate"
       const presentedKeys = messageKeys(normalized)
       let historyKeys = presentedKeys
-      const established = this.establishedHistory?.conversationId
+      let freshConversation = false
+      const establishedRaw = this.establishedHistory?.conversationId
         === conversationId ? this.establishedHistory : null
-      if (established) {
-        if (sameMessageKeys(presentedKeys, established.keys)) {
-          if (row.id !== established.modelId)
-            throw codedError("BROWSER_CONVERSATION_CONFLICT",
-              "the identical turn was already answered by a different model in this tab; close the conversation before asking it again. Nothing was dispatched",
-              { dispatchAttempted: false, notDispatched: true })
+      const established = establishedRaw
+        && typeof establishedRaw.agent === "string"
+        && establishedRaw.agent !== presentedAgent
+        ? null : establishedRaw
+      const rollover = () => {
+        freshConversation = true
+        prompt = normalized.length > 1
+          ? seedTranscript(normalized) : last.content
+        historyKeys = presentedKeys
+      }
+      if (established
+        && sameMessageKeys(presentedKeys, established.keys)) {
+        if (scopedId !== null && row.id === established.modelId) {
+          // Exact retry under the same session identity and model:
+          // the proven answer is served from cache, labelled as
+          // cached with dispatchCount 0, never resent.
           cachedTurn = true
           phase = "cache"
           return { text: established.answerText, conversationId,
-            toolCall: null, cached: true }
+            toolCall: null, cached: true, dispatchCount: 0 }
         }
+        // Identical initial turn under a different model (the
+        // Test-models batch) or with no session identity to prove
+        // it is a retry: a fresh start, dispatched live in a fresh
+        // thread. Serving the cache here masqueraded as a live
+        // model-test pass, and conflicting bricked every other
+        // model (owner export 2026-12-25: 14 conflicts, 2 cached).
+        rollover()
+      } else if (established) {
         const expectedPrefix = [...established.keys, established.answerKey]
         if (presentedKeys.length === expectedPrefix.length + 1
           && sameMessageKeys(presentedKeys.slice(0, -1), expectedPrefix)) {
@@ -2136,30 +3022,88 @@ export class ExistingBrowserRuntime {
           && established.systemKey === presentedKeys[0]) {
           prompt = last.content
           historyKeys = [...expectedPrefix, presentedKeys[1]]
+        } else if (freshStart) {
+          // Same session identity, restarted initial history (no
+          // assistant turn presented): a fresh start under a
+          // reused key, rolled over like the isolated runtime.
+          rollover()
         } else {
           throw codedError("BROWSER_CONVERSATION_CONFLICT",
-            "the presented history does not match the conversation already in this tab; close it before starting a different history. Nothing was dispatched",
-            { dispatchAttempted: false, notDispatched: true })
+            "the presented history does not match the conversation already in this tab; start a new session for a different history. Nothing was dispatched",
+            { innerStage: "conflict-history-mismatch",
+              dispatchAttempted: false, notDispatched: true })
         }
+      } else if (this.tabThreadUnknown && !freshStart) {
+        // A previous rollover did not complete, so the tab thread
+        // is unproven: seeding/continuing would guess. A fresh
+        // start re-proves the empty thread; anything else refuses
+        // precisely instead of mixing histories.
+        throw codedError("BROWSER_CONVERSATION_CONFLICT",
+          "the tab thread could not be proven after a fresh-thread rollover; start a new session so a fresh thread can be proven before dispatch. Nothing was dispatched",
+          { dispatchAttempted: false, notDispatched: true,
+            innerStage: "conflict-thread-unproven" })
       } else if ([...this.uncertainTurns.values()]
-        .some((entry) => entry.conversationId === conversationId)) {
+        .some((entry) => entry.conversationId === conversationId)
+        && !freshStart) {
         // The tab already holds the uncertain turn; a new
         // deliberate message continues that thread with only its
         // own text, never a reseeded transcript.
         prompt = last.content
-      } else if (normalized.length > 1) {
-        prompt = seedTranscript(normalized)
+      } else {
+        // Fresh session, first turn, or fresh start after an
+        // uncertain/unknown thread: prove a fresh thread in the
+        // tab, then dispatch (seeding presented history as a
+        // transcript when there is more than the final turn).
+        rollover()
+      }
+      {
+        // Neither a fresh-thread rollover nor a same-conversation
+        // continuation (including after switching model) is a
+        // resend path: an identical history that may already have
+        // been dispatched stays quarantined across model and
+        // session changes, exactly like the isolated runtime's
+        // model-independent uncertain guard. A history-extending
+        // deliberate message hashes differently and still sends.
+        const historyHash = createHash("sha256")
+          .update(JSON.stringify(presentedKeys)).digest("hex")
+        const uncertainSameHistory = [...this.uncertainTurns.values()]
+          .find((entry) => entry.historyHash === historyHash
+            && (freshConversation
+              || entry.conversationId === conversationId))
+        if (uncertainSameHistory) {
+          phase = "quarantine"
+          throw codedError(uncertainSameHistory.code,
+            "an identical turn may already have been sent in the website tab and is quarantined across model/session changes; it will not be redispatched. Inspect the tab, then send a new deliberate message",
+            { innerStage: "quarantine-retry",
+              dispatchAttempted: true, automaticRetry: false })
+        }
       }
       if (prompt.length > EXISTING_BROWSER_LIMITS.promptChars)
         throw codedError("BROWSER_TRANSCRIPT_TOO_LARGE",
           `the turn (with its system/history seed) exceeds ${EXISTING_BROWSER_LIMITS.promptChars} characters; shorten it or start a new conversation. Nothing was dispatched`,
-          { dispatchAttempted: false, notDispatched: true })
+          { innerStage: "request-transcript",
+            dispatchAttempted: false, notDispatched: true })
       phase = "chat-send"
       this.activeConversationId = conversationId
+      presentedHistoryHash = createHash("sha256")
+        .update(JSON.stringify(presentedKeys)).digest("hex")
+      if (freshConversation) {
+        // Retire the previous thread's proof before the rollover
+        // attempt: once the tab may have been emptied, no later
+        // continuation may claim the old thread is still there.
+        rolloverAttempted = true
+        if (this.establishedHistory
+          && this.establishedHistory.conversationId !== conversationId)
+          this.poolEntries
+            .delete(this.establishedHistory.conversationId)
+        this.establishedConversationId = null
+        this.establishedHistory = null
+      }
       const sendTurn = () => this.#send({
         type: "chat-turn", requestId: randomUUID(), siteId: this.siteId,
         model: { label: row.name, value: row.value },
-        prompt, timeoutMs: this.#chatTimeoutMs()
+        prompt, timeoutMs: this.#chatTimeoutMs(),
+        ...(freshConversation ? { freshConversation: true } : {})
       }, signal)
       let response
       try { response = await sendTurn() }
@@ -2170,25 +3114,32 @@ export class ExistingBrowserRuntime {
         // once. Uncertain/dispatched turns are never resent.
         if (!this.#isHumanGateError(error)
           || error?.notDispatched !== true) throw error
-        await this.#waitForHumanGate({ signal, operation: "chat" })
+        const watch = await this.#waitForHumanGate(
+          { signal, operation: "chat" })
+        // Never redispatch into a tab that never reported ready:
+        // the original gate stop was proven not-dispatched, so
+        // failing here keeps dispatch truth exact (H51-3).
+        this.#assertHumanGateCleared(watch, "the chat turn")
         signal?.throwIfAborted()
-        this.#assertUsable()
+        this.#assertUsable("chat")
         assertNotClosed()
         response = await sendTurn()
       }
       const text = response.text.trim()
       if (!text) throw codedError("BROWSER_SITE_ERROR",
         "the website tab returned an empty answer; inspect it before sending again",
-        { dispatchAttempted: true, automaticRetry: false })
+        { innerStage: "answer-empty",
+          dispatchAttempted: true, automaticRetry: false })
       // Closed while the dispatched turn was in flight: the answer
       // is still returned, but the closed conversation is not
       // resurrected as the tab's established thread.
       if (!this.disposed && !this.#isClosedConversation(conversationId)) {
+        this.tabThreadUnknown = false
         this.establishedConversationId = conversationId
         this.establishedHistory = {
           conversationId, keys: historyKeys,
           answerKey: messageKeys([{ role: "assistant", content: text }])[0],
-          answerText: text, modelId: row.id,
+          answerText: text, modelId: row.id, agent: presentedAgent,
           systemKey: ["system", "developer"].includes(normalized[0].role)
             ? presentedKeys[0]
             : (established?.systemKey ?? null)
@@ -2196,10 +3147,11 @@ export class ExistingBrowserRuntime {
         this.poolEntries.set(conversationId, {
           id: conversationId, model: body.model,
           lastUsed: Date.now(),
-          agent: typeof scope?.agent === "string" ? scope.agent : ""
+          agent: presentedAgent
         })
       }
-      return { text, conversationId, toolCall: null }
+      return { text, conversationId, toolCall: null,
+        cached: false, dispatchCount: 1 }
      } finally {
        if (this.inFlightConversationId === conversationId)
          this.inFlightConversationId = null
@@ -2223,7 +3175,12 @@ export class ExistingBrowserRuntime {
       // (explicit dispatched:false, validation, bridge-not-connected
       // and other never-sent codes) stay retryable.
       const code = String(error?.message || "").split(":", 1)[0]
-      const neverSent = /^(EXISTING_BROWSER_(NOT_CONNECTED|NOT_SET_UP|UNAUTHORIZED|COMMAND_INVALID|SITE_INVALID|SITE_UNSUPPORTED|MESSAGE_TOO_LARGE|ACCOUNT_UNSUPPORTED|COOKIE_PASTE_NOT_USED)|INVALID_MESSAGES|INVALID_BROWSER_AUTH_MODE|BROWSER_RUNTIME_CLOSED|BROWSER_CONVERSATION_CLOSED|BROWSER_SESSION_CAPACITY|BROWSER_OPERATION_CANCELLED)$/
+      // MESSAGE_TOO_LARGE is deliberately absent: proven
+      // pre-dispatch oversize carries notDispatched/dispatchAttempted
+      // false (stamped at the raise site), while an unstamped or
+      // post-dispatch oversize in chat-send is uncertain and must
+      // quarantine instead of inviting a duplicate resend.
+      const neverSent = /^(EXISTING_BROWSER_(NOT_CONNECTED|NOT_SET_UP|UNAUTHORIZED|COMMAND_INVALID|SITE_INVALID|SITE_UNSUPPORTED|ACCOUNT_UNSUPPORTED|COOKIE_PASTE_NOT_USED)|INVALID_MESSAGES|INVALID_BROWSER_AUTH_MODE|BROWSER_RUNTIME_CLOSED|BROWSER_CONVERSATION_CLOSED|BROWSER_SESSION_CAPACITY|BROWSER_OPERATION_CANCELLED)$/
         .test(code) || error?.name === "AbortError"
       const uncertain = error?.dispatchAttempted === true
         || (phase === "chat-send" && error?.dispatchAttempted !== false
@@ -2236,6 +3193,15 @@ export class ExistingBrowserRuntime {
         && this.activeConversationId === conversationId
         && this.establishedConversationId !== conversationId)
         this.activeConversationId = null
+      // Proven not-dispatched rollover failure: the fresh-thread
+      // click may already have emptied the tab, so the thread is
+      // unproven until a fresh start re-proves it (chatTurn). An
+      // uncertain rollover instead quarantines below and a new
+      // deliberate message may still continue that thread.
+      if (rolloverAttempted && !uncertain
+        && (error?.notDispatched === true
+          || error?.dispatchAttempted === false))
+        this.tabThreadUnknown = true
       // A deliberate close ends the quarantine (see
       // closeConversation), including one that landed mid-flight.
       if (uncertain && !this.#isClosedConversation(conversationId)
@@ -2244,11 +3210,17 @@ export class ExistingBrowserRuntime {
           // Never evict an older quarantine to store this one:
           // saturation fails every later turn closed instead.
           this.quarantineSaturated = true
-        else this.uncertainTurns.set(turnKey, { conversationId,
+        else this.uncertainTurns.set(turnKey,
+          { conversationId, agent: presentedAgent,
+          // History hash only: the identical presented history
+          // stays quarantined across model/session rollover.
+          historyHash: presentedHistoryHash,
           code: /^BROWSER_[A-Z][A-Z0-9_]{2,63}$/.test(code)
             ? code : "BROWSER_TURN_UNCERTAIN" })
       }
       throw error
+    } finally {
+      this.#clearPendingTurn(conversationId, presentedAgent)
     }
     }, { resultStage: () => cachedTurn ? "chat-cached" : "chat-complete",
       resultCounts: () => ({ dispatchCount: cachedTurn ? 0 : 1 }),

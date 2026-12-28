@@ -18,14 +18,15 @@
 // are per account because the profile is. Without a registry the
 // legacy single-connection behaviour is unchanged, and an `account`
 // selector is refused precisely instead of being ignored.
-import { existsSync } from "node:fs"
+import { existsSync, lstatSync, readdirSync } from "node:fs"
 import { join } from "node:path"
 import { configDir, legacyConfigDir, previousConfigDir, optionsForSite } from "./config.mjs"
 import { existingBrowserEnabled } from "./options.mjs"
 import { persistConnections } from "./connection-store.mjs"
 import { validProfileId, profileRoot } from "./profiles.mjs"
 import {
-  parseAccountRegistry, profileIdForAccount, AccountLeases
+  parseAccountRegistry, profileIdForAccount, AccountLeases,
+  throwIfAccountOperationAborted, accountRemovedError
 } from "./accounts.mjs"
 import {
   resolveHostAccount, accountsProjection, accountModelIdentity,
@@ -38,11 +39,11 @@ import {
   EXISTING_BROWSER_CHAT_SITES, EXISTING_BROWSER_PROFILE_ID,
   ExistingBrowserRuntime
 } from "./existing-browser.mjs"
-import { SITES, siteById, selectorMap, mappingReport } from "./sites.mjs"
+import { SITES, siteById, selectorMap, mappingReport, failClosedSiteDetail, failClosedSiteError } from "./sites.mjs"
 import { modelReadiness, accountReadiness } from "../doctor.mjs"
 import { digest, validConversationKey } from "./conversations.mjs"
 import { CheckpointStore, CHECKPOINT_PHASES } from "./checkpoint.mjs"
-import { testedFlagsOf, sanitizedArenaRouting, capToolClaimFlags } from "./provider.mjs"
+import { testedFlagsOf, sanitizedArenaRouting, sanitizedGuardState, capToolClaimFlags, isAllowlistedFailureCode } from "./provider.mjs"
 import { createModelIdentity, arenaToolClaimEligible, classifyModelId, stripCapabilitySuffix, boundedDisplayText } from "./model-identity.mjs"
 import {
   MODEL_TEST_TIERS, normalizeClaimKey, createClaim, createClaimStore,
@@ -93,11 +94,24 @@ const TIER_PROBE_METHODS = [
 
 /** Sanitized machine code for an error; raw text never surfaces. */
 function errorCode(error) {
+  const candidates = [error?.checkpointCode, error?.code,
+    String(error?.message || "").split(":", 1)[0].trim()]
+  // Same ranking as provider safeFailure: a precise allowlisted
+  // code wins over the ambient challengeWaiting/hostAborted flags
+  // riding the same error (they describe the surroundings, not
+  // necessarily this failure). The one exception is a timing-only
+  // code, which names no cause: then the flags name it, so a host
+  // timeout during a human challenge still reads as the challenge.
+  const timingOnly = new Set(["BROWSER_UI_TIMEOUT",
+    "BROWSER_HOST_TURN_TIMEOUT", "BROWSER_QUEUE_TIMEOUT",
+    "BROWSER_CANCELLED"])
+  for (const candidate of candidates)
+    if (isAllowlistedFailureCode(candidate)
+      && !timingOnly.has(candidate)) return candidate
   if (error?.challengeWaiting) return "BROWSER_CAPTCHA_REQUIRED"
   if (error?.hostAborted || error?.name === "AbortError") return "BROWSER_CANCELLED"
   if (error?.name === "TimeoutError") return "BROWSER_UI_TIMEOUT"
-  for (const candidate of [error?.checkpointCode, error?.code,
-    String(error?.message || "").split(":", 1)[0].trim()])
+  for (const candidate of candidates)
     if (typeof candidate === "string" && CODE_RE.test(candidate)) return candidate
   return "BROWSER_OPERATION_FAILED"
 }
@@ -111,8 +125,23 @@ function discoveryErrorShape(raw, site, now) {
   const code = typeof raw.code === "string" && CODE_RE.test(raw.code)
     ? raw.code : null
   if (!code) return null
+  const detail = code === "EXISTING_BROWSER_SITE_UNSUPPORTED"
+    ? failClosedSiteDetail(site, "discovery")
+    : code === "BROWSER_MAPPING_REQUIRED"
+      ? failClosedSiteDetail(site, "discovery", "isolated")
+      // H57-1: a mode-pin refusal is a discovery stop too; name
+      // its stage and exact step, never a bare code.
+      : code === "BROWSER_SESSION_MODE_CHANGED"
+        ? { innerStage: "session-mode-pin",
+            nextStep: "restart or re-register the MaxRouter host "
+              + "to pin the new existingBrowser mode, or set "
+              + "existingBrowser back to the pinned value, then "
+              + "refresh models; nothing was dispatched" }
+        : null
   return {
     code, site, operation: "models",
+    ...(detail ? { innerStage: detail.innerStage,
+      nextStep: detail.nextStep } : {}),
     at: Number.isFinite(raw.at) && raw.at >= 0 ? raw.at : now,
     automaticRetry: false
   }
@@ -253,6 +282,11 @@ export function readHarnessConnections(file) {
  * is rewritten without that site, but only when it still points at
  * exactly this profile — another account's pointer is never
  * cleared. The profile directory itself is untouched here.
+ * With no explicit file every layer of the merged read is cleared,
+ * lowest precedence first: rewriting only the current file left a
+ * migrated account's legacy/previous pointer in place, and the
+ * next merged read resurrected the removed account. A lower layer
+ * that does not exist is never created just to forget from it.
  */
 export async function forgetConnection(site, profile, file) {
   checkedConnections({ [site]: profile })
@@ -264,6 +298,18 @@ export async function forgetConnection(site, profile, file) {
   }
   if (file !== undefined)
     return persistConnections(file, () => write(readHarnessConnections(file)))
+  const legacy = legacyConnectionsFile()
+  const previous = previousConfigDir()
+  const lowerFiles = [
+    ...(legacy ? [legacy] : []),
+    ...(previous ? [join(previous, "connections.json")] : [])
+  ]
+  for (const lower of lowerFiles) {
+    if (!existsSync(lower)) continue
+    if (readConnectionsFile(lower)[site] !== profile) continue
+    await persistConnections(lower,
+      () => write(readConnectionsFile(lower)))
+  }
   return persistConnections(connectionsFile(), () => write(readHarnessConnections()))
 }
 /** Writes always land in the new directory, carrying legacy entries over. */
@@ -296,14 +342,60 @@ function identityKeyFactory(input) {
   normalizeClaimKey(template) // fails closed before any runtime is touched
   return (model) => normalizeClaimKey({ ...template, model })
 }
+const sessionModeName = (existingBrowser) =>
+  existingBrowser ? "existing-browser" : "isolated-profile"
+/**
+ * H57-1: the per-site runtime is created once and cached, so its
+ * session mode (already-open tab session vs isolated profile) is
+ * pinned at creation. existingBrowser is live config: flipping it
+ * mid-session must never pair the cached runtime with the other
+ * mode's profile/account and dispatch through the wrong browser
+ * session. The flip refuses precisely, before any dispatch, until
+ * the host restarts (new pin) or the config flips back.
+ */
+function sessionModeChangedError(site, operation, pinned, current) {
+  const pinnedMode = sessionModeName(pinned)
+  const currentMode = sessionModeName(current)
+  const nextStep = "restart or re-register the MaxRouter host so "
+    + `${site} is pinned to the ${currentMode} session, or set `
+    + `existingBrowser back to ${pinned ? "true" : "false"} for `
+    + `${site} to keep the pinned ${pinnedMode} session, then send `
+    + "a new deliberate request; nothing was dispatched and no "
+    + "automatic retry was sent"
+  const error = new Error("BROWSER_SESSION_MODE_CHANGED: "
+    + `existingBrowser for ${site} changed after this host pinned `
+    + `its ${pinnedMode} session; the live config now selects the `
+    + `${currentMode} session, so this ${operation} was refused `
+    + "instead of dispatching through the wrong browser "
+    + `session/account. Inner stage: session-mode-pin. `
+    + `Next step: ${nextStep}.`)
+  error.code = "BROWSER_SESSION_MODE_CHANGED"
+  error.innerStage = "session-mode-pin"
+  error.nextStep = nextStep
+  error.site = site
+  error.operation = operation
+  error.pinnedMode = pinnedMode
+  error.currentMode = currentMode
+  error.dispatchAttempted = false
+  error.dispatched = false
+  error.notDispatched = true
+  error.automaticRetry = false
+  return error
+}
 export class BrowserHarness {
   constructor({
     connections = readHarnessConnections(),
-    runtimeFactory = (site) => {
+    // The pinned mode rides into the factory: re-reading live
+    // config here could build the other runtime class than the
+    // mode connection() resolved and pinned for this site.
+    runtimeFactory = (site, existingBrowser) => {
       const options = optionsForSite(site)
-      return existingBrowserEnabled(options)
-        ? new ExistingBrowserRuntime(site, options)
-        : new BrowserRuntime(site, options)
+      const mode = typeof existingBrowser === "boolean"
+        ? existingBrowser : existingBrowserEnabled(options)
+      const pinned = { ...options, existingBrowser: mode }
+      return mode
+        ? new ExistingBrowserRuntime(site, pinned)
+        : new BrowserRuntime(site, pinned)
     },
     modelTestClaims = [], modelTestClaimsFile = null,
     modelTestProbeFactory = null,
@@ -347,6 +439,18 @@ export class BrowserHarness {
         await forgetConnection(siteId, profileId)
       }
     }) : null
+    // Account-management operations serialize on this tail and each
+    // executed operation takes the next snapshot generation (cycle
+    // 21 H20-1): run() only bounds pending calls, it does not queue
+    // them, so a slow list used to finish after a concurrent
+    // remove/disable and assign its older registry snapshot over
+    // the newer one, resurrecting the removed/disabled account in
+    // this host. Serial execution makes every operation read the
+    // durable registry after the previous one committed, and the
+    // generation guard refuses any snapshot that is not the newest
+    // executed operation's, so removals/disables always win.
+    this.accountsTail = Promise.resolve()
+    this.accountRegistryGeneration = 0
     // Per-account catalogue identity cache: site\0accountId ->
     // Map(ui3 -> baseModelId), from this account's own discovery.
     this.accountCatalogues = new Map()
@@ -377,6 +481,11 @@ export class BrowserHarness {
     this.discoveryErrors = new Map()
     this.modelTestsInFlight = new Set()
     this.runtimes = new Map()
+    // H57-1 session-mode pin per site: the existingBrowser value
+    // the cached runtime was created under (see
+    // sessionModeChangedError). Set only after the factory
+    // succeeds, so a failed creation pins nothing.
+    this.runtimeModes = new Map()
     this.closed = false
     this.pending = 0
   }
@@ -448,8 +557,20 @@ export class BrowserHarness {
       return this.accountConnected(siteId, account) ? "connected" : "not-connected"
     const profile = profileIdForAccount(this.accountRegistry, siteId, account.id)
     if (this.connections[siteId] === profile) return "connected"
+    // P11: mere existence of the profile path is not a
+    // connection. An empty directory (a connect that created
+    // the folder and died before the browser ever ran), a
+    // regular file, or a symlink planted at the profile path
+    // all read "connected" and routed turns at a session that
+    // does not exist. Connected requires a real, non-symlink
+    // directory holding browser profile content; sign-in state
+    // itself still surfaces precisely at discovery/dispatch.
     try {
-      return existsSync(join(profileRoot(), siteId, profile))
+      const dir = join(profileRoot(), siteId, profile)
+      const stat = lstatSync(dir)
+      if (!stat.isDirectory() || stat.isSymbolicLink())
+        return "not-connected"
+      return readdirSync(dir).length > 0
         ? "connected" : "not-connected"
     } catch { return "not-connected" }
   }
@@ -469,6 +590,11 @@ export class BrowserHarness {
     }
     const account = resolveHostAccount(
       this.accountRegistry, siteId, selector, { requireEnabled })
+    // H47-2: a snapshot taken before a concurrent removal must not
+    // route work onto the removing/removed account.
+    if (typeof this.accountLeases?.isRemoved === "function"
+      && this.accountLeases.isRemoved(siteId, account.id))
+      throw accountRemovedError()
     const state = this.accountState(siteId, account)
     if (requireConnected && state !== "connected")
       throw new Error(`BROWSER_ACCOUNT_NOT_CONNECTED: account ${account.label} is not connected on ${siteId}; connect this account first, then retry`)
@@ -541,11 +667,15 @@ export class BrowserHarness {
       const options = optionsForSite(site.id)
       if (existingBrowserEnabled(options)) {
         const mapping = mappingReport(site, selectorMap(site, options.selectors))
-        if (!EXISTING_BROWSER_CHAT_SITES.includes(site.id))
+        if (!EXISTING_BROWSER_CHAT_SITES.includes(site.id)) {
+          const detail = failClosedSiteDetail(site.id, "discovery")
           return { mappingReady: false, existingBrowser: true,
-            mapping: { ...mapping, chatReady: false,
+            mapping: { ...mapping, chatReady: false, pickerReady: false,
               missing: ["EXISTING_BROWSER_SITE_UNSUPPORTED"],
-              error: "EXISTING_BROWSER_SITE_UNSUPPORTED" } }
+              error: "EXISTING_BROWSER_SITE_UNSUPPORTED",
+              unsupportedByDesign: true, innerStage: detail.innerStage,
+              why: detail.why, nextStep: detail.nextStep } }
+        }
         return { mappingReady: true, existingBrowser: true,
           mapping: { ...mapping, chatReady: true, missing: [],
             error: null, existingBrowser: true } }
@@ -572,7 +702,13 @@ export class BrowserHarness {
       const error = mapping.chatReady ? null
         : mapping.missing.length === 1 && /^[A-Z][A-Z0-9_]+$/.test(mapping.missing[0])
           ? mapping.missing[0] : "BROWSER_MAPPING_REQUIRED"
-      return { mappingReady: mapping.chatReady, mapping: { ...mapping, error } }
+      const detail = error === "BROWSER_MAPPING_REQUIRED"
+        ? failClosedSiteDetail(site.id, "discovery", "isolated") : null
+      return { mappingReady: mapping.chatReady,
+        mapping: { ...mapping, error,
+          ...(detail ? { unsupportedByDesign: true,
+            innerStage: detail.innerStage, why: detail.why,
+            nextStep: detail.nextStep } : {}) } }
     } catch (error) {
       const code = String(error?.message || "").split(":", 1)[0]
       const named = /^[A-Z][A-Z0-9_]+$/.test(code) ? code : "BROWSER_CONFIG_UNREADABLE"
@@ -583,12 +719,16 @@ export class BrowserHarness {
   }
   // Configured owner tool opt-ins for readiness; a broken config
   // reads as none here (siteMapping already names the config error).
-  toolOptInsFor(siteId) {
+  toolOptInsFor(siteId, pinnedExistingBrowser = null) {
     try {
       const options = optionsForSite(siteId)
-      // Existing-browser returns answer text only; never advertise tools.
-      return existingBrowserEnabled(options)
-        ? [] : options.toolOptIns ?? []
+      // Existing-browser returns answer text only; never advertise
+      // tools. A dispatching call passes its pinned mode (H57-1):
+      // a config flip during discovery must not reshape the rows
+      // of the session that actually ran.
+      const existingBrowser = typeof pinnedExistingBrowser === "boolean"
+        ? pinnedExistingBrowser : existingBrowserEnabled(options)
+      return existingBrowser ? [] : options.toolOptIns ?? []
     } catch { return [] }
   }
   listSites() {
@@ -660,33 +800,60 @@ export class BrowserHarness {
       }
     })
   }
+  // The cached runtime for one site under its pinned session
+  // mode, creating (and pinning) it on first use. A live-config
+  // flip against the pin refuses here, before any profile/account
+  // resolution or dispatch (H57-1).
+  runtimeFor(site, existingBrowser, operation) {
+    if (this.runtimes.has(site)) {
+      const pinned = this.runtimeModes.get(site)
+      if (pinned !== existingBrowser)
+        throw sessionModeChangedError(site, operation, pinned, existingBrowser)
+      return this.runtimes.get(site)
+    }
+    const runtime = this.runtimeFactory(site, existingBrowser)
+    this.runtimes.set(site, runtime)
+    this.runtimeModes.set(site, existingBrowser)
+    return runtime
+  }
   // Resolve the account (registry mode) or legacy connection for one
   // call. Account mode holds a lease for the whole operation; the
   // caller releases it. Resolution happens before any runtime is
   // created, so a refused selector touches no browser.
-  connection(site, selector) {
+  connection(site, selector, operation = "discovery") {
     if (this.closed) throw new Error("BROWSER_RUNTIME_CLOSED")
     siteById(site)
-    if (this.existingBrowserFor(site)) {
+    // One live read per call, pinned against the cached runtime
+    // before selector/site/account checks: a flip is the root
+    // cause and must not be masked as an account, mapping or
+    // login refusal under the wrong session.
+    const existingBrowser = this.existingBrowserFor(site)
+    if (this.runtimes.has(site)
+      && this.runtimeModes.get(site) !== existingBrowser)
+      throw sessionModeChangedError(site, operation,
+        this.runtimeModes.get(site), existingBrowser)
+    if (existingBrowser) {
       // Only an explicit account selector is unsupported. The
       // production MCP/DSH harness always carries a registry, so
       // refusing on registry presence alone broke every
       // existing-browser discovery/chat call there.
-      if (selector !== undefined && selector !== null)
-        throw new Error("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: existing-browser mode uses your already-open browser tab and its own session; per-account entries belong to the isolated-profile mode. Set existingBrowser to false for this site to use account profiles")
+      if (selector !== undefined && selector !== null) {
+        const detail = failClosedSiteDetail(site, operation)
+        throw new Error("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: existing-browser mode uses your already-open browser tab and its own session; per-account entries belong to the isolated-profile mode. Set existingBrowser to false for this site to use account profiles"
+          + (detail ? `. Note: ${detail.message} Inner stage: ${detail.innerStage}.` : ""))
+      }
       if (!EXISTING_BROWSER_CHAT_SITES.includes(site))
-        throw new Error("EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser model discovery and chat are wired only for Duck.ai, Gemma AI, Arena and DeepSeek Chat; this site fails closed and nothing was dispatched")
-      if (!this.runtimes.has(site)) this.runtimes.set(site, this.runtimeFactory(site))
-      return { runtime: this.runtimes.get(site),
-        profile: EXISTING_BROWSER_PROFILE_ID, account: null, lease: null }
+        throw failClosedSiteError(site, operation)
+      return { runtime: this.runtimeFor(site, existingBrowser, operation),
+        profile: EXISTING_BROWSER_PROFILE_ID, account: null, lease: null,
+        existingBrowser }
     }
     const account = this.resolveAccount(site, selector)
     const profile = account
       ? profileIdForAccount(this.accountRegistry, site, account.id)
       : this.connections[site]
     if (!profile) throw new Error("BROWSER_LOGIN_REQUIRED")
-    if (!this.runtimes.has(site)) this.runtimes.set(site, this.runtimeFactory(site))
-    const runtime = this.runtimes.get(site)
+    const runtime = this.runtimeFor(site, existingBrowser, operation)
     // The runtime work lease makes this call live work for the
     // one-browser gate from resolution until release — including
     // pre-queue account/catalogue resolution — so an account
@@ -705,13 +872,19 @@ export class BrowserHarness {
     const lease = (workLease || accountLease) ? Object.freeze({
       release: () => { workLease?.release(); accountLease?.release() }
     }) : null
-    return { runtime, profile, account, lease }
+    return { runtime, profile, account, lease, existingBrowser }
   }
   async run(operation) {
     if (this.closed) throw new Error("BROWSER_RUNTIME_CLOSED")
     if (this.pending >= MAX_HARNESS_CALLS) throw new Error("BROWSER_SESSION_CAPACITY")
     this.pending++
     try { return await operation() } finally { this.pending-- }
+  }
+  gateError(siteId, gate, operation) {
+    const code = gate.mapping.error || "BROWSER_MAPPING_REQUIRED"
+    const surface = gate.existingBrowser ? "existing-browser" : "isolated"
+    return failClosedSiteError(siteId, operation, surface)
+      ?? new Error(code)
   }
   async models(input, signal) {
     fields(input, ["site", "account", ...IDENTITY_FIELDS])
@@ -722,13 +895,21 @@ export class BrowserHarness {
     // whatever a catalogue-only picker (G4F modelSelect) could read.
     const gate = this.siteMapping(siteById(input.site))
     if (!gate.mappingReady && !gate.candidateDriver) {
-      const code = gate.mapping.error || "BROWSER_MAPPING_REQUIRED"
-      this.recordDiscovery(input.site, new Error(code))
-      throw new Error(code)
+      const error = this.gateError(input.site, gate, "discovery")
+      this.recordDiscovery(input.site, error)
+      throw error
     }
     return this.run(async () => {
-      const { runtime, profile, account, lease } =
-        this.connection(input.site, input.account)
+      let connection
+      try {
+        connection = this.connection(input.site, input.account, "discovery")
+      } catch (error) {
+        // A pre-runtime refusal (mode pin H57-1, account, login)
+        // is the last discovery outcome too, like the gate above.
+        this.recordDiscovery(input.site, error)
+        throw error
+      }
+      const { runtime, profile, account, lease, existingBrowser } = connection
       try {
       let models
       try {
@@ -740,7 +921,9 @@ export class BrowserHarness {
       signal?.throwIfAborted()
       this.recordDiscovery(input.site, null, account?.id ?? null)
       if (account) this.rememberAccountCatalogue(input.site, account.id, models)
-      const toolOptIns = this.toolOptInsFor(input.site)
+      // Pinned session mode (H57-1), never a live re-read after
+      // the discovery await: rows describe the session that ran.
+      const toolOptIns = this.toolOptInsFor(input.site, existingBrowser)
       return {
         site: input.site,
         ...(account ? { account: this.accountView(account) } : {}),
@@ -832,7 +1015,7 @@ export class BrowserHarness {
             keyFor ? this.testedFor(keyFor(id))
               : combined && (combined.level >= 0 || combined.failed)
                 ? combined : flags,
-            toolEligible && !this.existingBrowserFor(input.site))
+            toolEligible && !existingBrowser)
           // Owner tool opt-in (model-tests.mjs): forwarded only from
           // this site's validated config for this exact scoped
           // identity, never from the catalogue row, and never over
@@ -879,16 +1062,17 @@ export class BrowserHarness {
       && (!plainObject(input.metadata)
         || JSON.stringify(input.metadata).length > 4096))
       throw new Error("INVALID_MESSAGES")
+    // Unsupported-by-design precedes login and request-shape checks:
+    // a malformed turn on a fail-closed site still names that stop.
+    const gate = this.siteMapping(siteById(input.site))
+    if (!gate.mappingReady && !gate.candidateDriver)
+      throw this.gateError(input.site, gate, "chat")
     if (!validConversationKey(input.conversationId)) throw new Error("BROWSER_INVALID_CONVERSATION")
     const agent = agentScope(input.agent)
     signal?.throwIfAborted()
-    // Mapping-required precedes login-required on chat too.
-    const gate = this.siteMapping(siteById(input.site))
-    if (!gate.mappingReady && !gate.candidateDriver)
-      throw new Error(gate.mapping.error || "BROWSER_MAPPING_REQUIRED")
     return this.run(async () => {
       const { runtime, profile, account, lease } =
-        this.connection(input.site, input.account)
+        this.connection(input.site, input.account, "chat")
       try {
       // Account mode: the presented ui3 selection is verified
       // against this account's catalogue and translated to the
@@ -902,19 +1086,46 @@ export class BrowserHarness {
       // runtime (normalizeToolRequest); the harness only forwards them under
       // the host contract names. Calls stay sequential regardless of
       // parallelToolCalls: one marker envelope per turn, host executes.
-      const result = await runtime.chatTurn(profile, {
-        model, messages: input.messages,
-        ...(input.tools === undefined ? {} : { tools: input.tools }),
-        ...(input.toolChoice === undefined ? {} : { tool_choice: input.toolChoice }),
-        ...(input.parallelToolCalls === undefined ? {} : { parallel_tool_calls: input.parallelToolCalls }),
-        ...(input.metadata === undefined ? {} : { metadata: input.metadata })
-      }, signal, { key: input.conversationId, agent })
+      let result
+      try {
+        result = await runtime.chatTurn(profile, {
+          model, messages: input.messages,
+          ...(input.tools === undefined ? {} : { tools: input.tools }),
+          ...(input.toolChoice === undefined ? {} : { tool_choice: input.toolChoice }),
+          ...(input.parallelToolCalls === undefined ? {} : { parallel_tool_calls: input.parallelToolCalls }),
+          ...(input.metadata === undefined ? {} : { metadata: input.metadata })
+        }, signal, { key: input.conversationId, agent })
+      } catch (error) {
+        // H75-7 harness face: a refusal error crosses to the host
+        // with only the coded guard allowlist, exactly like the
+        // provider/MCP faces. The raw decision carries a repair
+        // prompt, call hash and free-text notes; strip them even
+        // if a runtime face emitted them unsanitized.
+        if (error && typeof error === "object") {
+          const guard = sanitizedGuardState(error)
+          try {
+            if (guard) {
+              error.guardDecision = guard.guardDecision
+              error.guardEscalations = guard.guardEscalations
+            } else {
+              delete error.guardDecision
+              delete error.guardEscalations
+            }
+          } catch { /* frozen error: coded fields already absent or runtime-sanitized */ }
+        }
+        throw error
+      }
       if (!plainObject(result)) return result
       // Honesty fields are harness-owned: a runtime result cannot
       // upgrade the bridge to native or claim a tested tier (chat
       // carries no auth identity, so tested stays at baseline).
-      // Arena routing crosses only in its sanitized coded shape.
-      const { arenaRouting: _rawRouting, ...rest } = result
+      // Arena routing and guard state cross only in their
+      // sanitized coded shapes (H75-7): never the raw repair
+      // prompt, call hash or free-text notes.
+      const { arenaRouting: _rawRouting,
+        guardDecision: _rawGuard, guardEscalations: _rawEscalations,
+        ...rest } = result
+      const guard = sanitizedGuardState(result)
       const arena = sanitizedArenaRouting(result)
       // A tool call whose own routing record says dispatch was not
       // allowed (or only a fixture switch landed) is a forged live
@@ -929,6 +1140,8 @@ export class BrowserHarness {
         throw error
       }
       return { ...rest, ...(arena ?? {}),
+        ...(guard ? { guardDecision: guard.guardDecision,
+          guardEscalations: guard.guardEscalations } : {}),
         ...(account ? { account: this.accountView(account) } : {}),
         toolBridge: { ...TOOL_BRIDGE }, capabilities: capabilities() }
       } finally { lease?.release() }
@@ -1014,21 +1227,39 @@ export class BrowserHarness {
     const upTo = level === undefined ? (input.upTo ?? 1) : level
     if (!Number.isInteger(upTo) || upTo < 0 || upTo > 5)
       throw new Error("MODEL_TEST_OPTION_INVALID: tier out of bounds")
-    const key = normalizeClaimKey({
-      site: input.site, model: input.model, auth: input.auth,
-      mode: input.mode, modality: input.modality, provider: input.provider
-    })
-    signal?.throwIfAborted()
-    const claim = this.claimStore.get(key)
-      ?? createClaim(key, { now: this.now() })
     // L0/L1 must never claim listed/selectable while the chat map is
-    // missing, even if a picker could be read catalogue-only.
+    // missing, even if a picker could be read catalogue-only. The
+    // fail-closed gate is computed before claim-key validation so a
+    // malformed identity (e.g. G4F without its provider dimension)
+    // cannot mask unsupported-by-design as MODEL_TEST_KEY_INVALID.
     const gate = this.siteMapping(siteById(input.site))
-    if (!gate.mappingReady && !gate.candidateDriver) {
-      const code = gate.mapping.error || "BROWSER_MAPPING_REQUIRED"
-      this.recordDiscovery(input.site, new Error(code))
+    const gateBlocked = !gate.mappingReady && !gate.candidateDriver
+    let key, claim
+    try {
+      key = normalizeClaimKey({
+        site: input.site, model: input.model, auth: input.auth,
+        mode: input.mode, modality: input.modality, provider: input.provider
+      })
+      claim = this.claimStore.get(key)
+        ?? createClaim(key, { now: this.now() })
+    } catch (error) {
+      if (gateBlocked) {
+        const gateError = this.gateError(input.site, gate, "discovery")
+        this.recordDiscovery(input.site, gateError)
+        throw gateError
+      }
+      throw error
+    }
+    signal?.throwIfAborted()
+    if (gateBlocked) {
+      const error = this.gateError(input.site, gate, "discovery")
+      const code = error.code
+        ?? String(error.message).split(":", 1)[0]
+      this.recordDiscovery(input.site, error)
       return this.modelTestResult({
         key, claim, status: "blocked", code, dispatched: false,
+        extra: error.innerStage ? { innerStage: error.innerStage,
+          nextStep: error.nextStep, detail: error.message } : {},
         results: [{ level: 0, tierId: MODEL_TEST_TIERS[0].id,
           status: "blocked", code, dispatched: false, evidence: null }]
       })
@@ -1160,7 +1391,7 @@ export class BrowserHarness {
       throw new Error("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: existing-browser mode uses your already-open browser tab and its own session; per-account entries belong to the isolated-profile mode")
     if (existingBrowser
       && !EXISTING_BROWSER_CHAT_SITES.includes(input.site))
-      throw new Error("EXISTING_BROWSER_SITE_UNSUPPORTED: existing-browser model discovery and chat are wired only for Duck.ai, Gemma AI, Arena and DeepSeek Chat; this site fails closed")
+      throw failClosedSiteError(input.site, "discovery")
     // Status is a read view: a disabled/not-connected account still
     // reports its readiness and exact next step instead of throwing.
     const account = existingBrowser ? null
@@ -1321,7 +1552,7 @@ export class BrowserHarness {
   async accounts(input, signal) {
     fields(input, ["action", "site", "account", "label", "enabled",
       "confirm", "profileDisposition", "method"])
-    signal?.throwIfAborted()
+    throwIfAccountOperationAborted(signal, "accounts-entry")
     if (!this.accountManagement)
       throw new Error("ACCOUNT_REGISTRY_UNAVAILABLE: account management needs the durable registry store; use the maxrouter accounts CLI or restart through the MCP entry")
     const action = input.action
@@ -1355,27 +1586,65 @@ export class BrowserHarness {
     if (action === "connect" && input.method !== undefined
       && !ACCOUNT_CONNECT_METHODS.includes(input.method))
       throw new Error("INVALID_MESSAGES")
-    return this.run(async () => {
+    return this.run(() => {
+      // Serialize on accountsTail (see constructor): a list/connect
+      // snapshot read before a concurrent mutation must never be
+      // assigned after that mutation's newer snapshot.
+      const operation = this.accountsTail.catch(() => {}).then(async () => {
+      // H48-1/H51-6: liveness guard threaded through every account
+      // action (not only remove). Cancelled or disposed while
+      // queued here, while the legacy merge/durable-work scan
+      // waits, or while the registry lock is held must refuse
+      // before the mutation commits and report exactly that, never
+      // execute and report success. run() only checked `closed`
+      // before queueing, so a dispose during the queue wait used
+      // to let every mutation except remove run to success.
+      const assertLive = (stage) => {
+        if (this.closed) {
+          const error = new Error("BROWSER_RUNTIME_CLOSED: this "
+            + "MaxRouter harness was disposed before the account "
+            + "change committed; that change was not applied")
+          error.code = "BROWSER_RUNTIME_CLOSED"
+          error.innerStage = `${stage}-disposed`
+          error.nextStep = "restart or re-register the MaxRouter "
+            + "host, list the accounts to see the current state, "
+            + "then send a new deliberate request if you still "
+            + "want this change; the disposed change was not "
+            + "applied and a disposed harness never resurrects"
+          throw error
+        }
+        throwIfAccountOperationAborted(signal, stage)
+      }
+      assertLive("accounts-queue")
+      const generation = ++this.accountRegistryGeneration
       const management = this.accountManagement
+      const live = { signal, guard: assertLive }
       let result
       switch (action) {
-        case "list": result = await management.list(input.site ?? null); break
+        case "list":
+          result = await management.list(input.site ?? null, live); break
         case "add": result = await management.add(input.site, {
           ...(input.label === undefined ? {} : { label: input.label }),
-          ...(input.enabled === undefined ? {} : { enabled: input.enabled })
+          ...(input.enabled === undefined ? {} : { enabled: input.enabled }),
+          ...live
         }); break
         case "rename":
-          result = await management.rename(input.site, input.account, input.label); break
+          result = await management.rename(
+            input.site, input.account, input.label, live); break
         case "enable":
-          result = await management.setEnabled(input.site, input.account, true); break
+          result = await management.setEnabled(
+            input.site, input.account, true, live); break
         case "disable":
-          result = await management.setEnabled(input.site, input.account, false); break
+          result = await management.setEnabled(
+            input.site, input.account, false, live); break
         case "set-active":
-          result = await management.setActive(input.site, input.account); break
+          result = await management.setActive(
+            input.site, input.account, live); break
         case "remove": {
           result = await management.remove(input.site, input.account, {
             confirm: input.confirm,
-            profileDisposition: input.profileDisposition
+            profileDisposition: input.profileDisposition,
+            ...live
           })
           this.accountCatalogues.delete(`${input.site}\0${input.account}`)
           this.discoveryErrors.delete(this.discoveryKey(input.site, input.account))
@@ -1383,11 +1652,21 @@ export class BrowserHarness {
         }
         case "connect":
           result = await management.connectNextStep(
-            input.site, input.account, input.method ?? "browser"); break
+            input.site, input.account, input.method ?? "browser",
+            live); break
       }
-      if (result?.registry) this.accountRegistry = result.registry
+      // Generation guard: only the newest executed operation may
+      // replace the host snapshot. A stale snapshot (older
+      // generation) is reported to its caller but never assigned,
+      // so it cannot resurrect a removed/disabled account.
+      if (result?.registry
+        && generation === this.accountRegistryGeneration)
+        this.accountRegistry = result.registry
       const { registry: _registry, ...publicResult } = result
       return { action, ...publicResult }
+      })
+      this.accountsTail = operation
+      return operation
     })
   }
   dispose() {
@@ -1396,6 +1675,7 @@ export class BrowserHarness {
     this.disposing = (async () => {
       await Promise.allSettled([...this.runtimes.values()].map((runtime) => runtime.dispose()))
       this.runtimes.clear()
+      this.runtimeModes.clear()
     })()
     return this.disposing
   }

@@ -78,6 +78,57 @@ export function existingBrowserEnabled(options) {
   return !options || typeof options !== "object"
     || options.existingBrowser !== false
 }
+/**
+ * True when JSON text repeats a key inside any one object
+ * (H20-11). JSON.parse silently keeps the last value, so a
+ * duplicated "sites"/"executablePath"/cookie "value" key would
+ * smuggle the second value past a reader that inspected the
+ * first. Callers refuse such text fail-closed instead of
+ * honouring either value. String contents (including escaped
+ * quotes and key-shaped text inside values) are never mistaken
+ * for keys; malformed JSON returns false here and the caller's
+ * JSON.parse reports it precisely.
+ */
+export function hasDuplicateJsonKeys(text) {
+  if (typeof text !== "string") return false
+  const stack = []
+  let i = 0
+  const skipWs = () => { while (i < text.length && /\s/.test(text[i])) i++ }
+  const readString = () => {
+    // text[i] is the opening quote; returns the decoded string.
+    let out = ""
+    i++
+    while (i < text.length) {
+      const ch = text[i++]
+      if (ch === '"') return out
+      if (ch === "\\") {
+        const esc = text[i++]
+        if (esc === "u") {
+          out += String.fromCharCode(
+            parseInt(text.slice(i, i + 4), 16) || 0)
+          i += 4
+        } else out += esc ?? ""
+      } else out += ch
+    }
+    return out
+  }
+  while (i < text.length) {
+    const ch = text[i]
+    if (ch === '"') {
+      const value = readString()
+      skipWs()
+      const top = stack.at(-1)
+      if (text[i] === ":" && top?.kind === "object") {
+        if (top.keys.has(value)) return true
+        top.keys.add(value)
+      }
+    } else if (ch === "{") { stack.push({ kind: "object", keys: new Set() }); i++ }
+    else if (ch === "[") { stack.push({ kind: "array" }); i++ }
+    else if (ch === "}" || ch === "]") { stack.pop(); i++ }
+    else i++
+  }
+  return false
+}
 export function validateOptions(options) {
   if (!options || typeof options !== "object" || Array.isArray(options)) throw new Error("INVALID_BROWSER_OPTIONS")
   if (options.selectors !== undefined && (!options.selectors || typeof options.selectors !== "object" || Array.isArray(options.selectors))) throw new Error("INVALID_SELECTORS")

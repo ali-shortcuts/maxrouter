@@ -28,8 +28,12 @@
 // - conversation/checkpoint identity is scoped per section and
 //   bound account (hash-only; the opaque hashed account/profile
 //   fingerprint, never a raw ID) and a checkpoint is reusable
-//   only under the same current section, conversation and account
-//   identity it was taken in; unknown/changed account fails closed;
+//   only under the exact section, conversation, model label,
+//   settled turn state and account identity it was taken in; an
+//   unbound or mismatched leg fails closed with a named refusal;
+// - a turn already generating/composing (or in an unknown state)
+//   is never dispatch-allowed, stay or switch: only idle,
+//   between-turns and awaiting-tool-result may dispatch;
 // - unmapped, locked, 403, 429 and challenge states fail closed with
 //   no silent model/section substitution and no evasion reroute.
 import { createHash } from "node:crypto"
@@ -272,7 +276,20 @@ export function routeArenaRequest(input = {}) {
           || (input.current.conversationId !== undefined
             && input.current.conversationId !== null
             && (typeof input.current.conversationId !== "string"
-              || input.current.conversationId.length > 512))))
+              || input.current.conversationId.length > 512))
+          || (input.current.checkpointConversationId !== undefined
+            && input.current.checkpointConversationId !== null
+            && (typeof input.current.checkpointConversationId !== "string"
+              || input.current.checkpointConversationId.length > 512))
+          || (input.current.checkpointModelLabel !== undefined
+            && input.current.checkpointModelLabel !== null
+            && !validLabel(input.current.checkpointModelLabel,
+              MAX_ROUTED_LABEL_LENGTH))
+          || ["turnState", "checkpointTurnState"].some((key) =>
+            input.current[key] !== undefined
+            && input.current[key] !== null
+            && (typeof input.current[key] !== "string"
+              || input.current[key].length > 64))))
       || (input.hints !== undefined && !isPlainObject(input.hints))
       || (input.ownerChoice !== undefined && input.ownerChoice !== null
         && !isPlainObject(input.ownerChoice))
@@ -428,8 +445,8 @@ export function routeArenaRequest(input = {}) {
   } else { target = currentSection ?? "text"; reason = "general request" }
 
   const entry = BY_ID.get(target)
-  const fail = (code, why) => decision({ action: "fail-closed", code,
-    targetSection: target, modelLabel, routerLabel, substitution, input, currentSection, reason: why })
+  const fail = (code, why, extra = {}) => decision({ action: "fail-closed", code,
+    targetSection: target, modelLabel, routerLabel, substitution, input, currentSection, reason: why, ...extra })
 
   if (target === "image" || target === "video")
     return fail("ARENA_SECTION_OUT_OF_SCOPE", `${entry.label} generation is outside this text bridge`)
@@ -482,9 +499,25 @@ export function routeArenaRequest(input = {}) {
     return fail("ARENA_LABEL_SECTION_AMBIGUOUS",
       `label ${modelLabel} exists in both Text and Code catalogues and names two scoped identities; an explicit section scope is required`)
 
+  // H79-13: a generating/composing/unknown turn state is never
+  // dispatch-allowed, including a stay in the same section (the
+  // switch-only guard let a second dispatch ride a live turn).
+  // Awaiting a host tool result is the one non-idle dispatchable
+  // state, and only as a stay (switches refuse below). A switch
+  // mid-turn keeps its established ARENA_SWITCH_MID_TURN verdict.
+  const currentTurnState = input.current?.turnState ?? "idle"
+  const dispatchableTurnState = ["idle", "between-turns",
+    "awaiting-tool-result"].includes(currentTurnState)
+  if (!dispatchableTurnState
+      && !(currentSection !== null && currentSection !== target))
+    return fail("ARENA_TURN_IN_PROGRESS",
+      `Arena turn state ${["generating", "composing"].includes(currentTurnState) ? currentTurnState : "unproven"}: a turn is already in progress in ${target}, so nothing new was dispatched; wait for it to finish or reconcile it from the tab before sending again`,
+      { innerStage: "conversation-busy",
+        nextStep: "wait-for-current-operation: let the in-progress Arena turn finish (or reconcile it from the site tab if its outcome is uncertain), then send again; do not resend while it is generating" })
+
   // Availability gates: hard stops, no evasion reroute.
   if (availability.challenge === true)
-    return fail("BROWSER_CAPTCHA_REQUIRED", "challenge present; nothing dispatched, never bypassed")
+    return fail("BROWSER_CAPTCHA_REQUIRED", "a live challenge page is open; solve it yourself in the browser window, then send again; nothing was dispatched and it is never bypassed")
   if (availability.termsGate === true)
     return fail("ARENA_TERMS_GATE", "first-send Terms dialog is the owner's visible choice; never auto-accepted, clicked through or resent around")
   if (availability.httpStatus === 401 || availability.loginRequired === true)
@@ -546,9 +579,61 @@ export function routeArenaRequest(input = {}) {
       : null })
 }
 
+// Closed checkpoint-refusal vocabulary: the first unproven leg,
+// in binding order, plus the exact next step. Never echoes IDs.
+function checkpointBinding({ dispatchAllowed, switching, targetSection,
+    currentSection, modelLabel, input, accountHash,
+    checkpointAccountHash }) {
+  const current = input?.current ?? {}
+  const turnState = current.turnState ?? "idle"
+  const checkpointLabel = typeof current.checkpointModelLabel === "string"
+    ? current.checkpointModelLabel.trim() : null
+  const legs = [
+    ["dispatch-not-allowed", dispatchAllowed],
+    ["section-switch", !switching && targetSection !== null
+      && currentSection === targetSection],
+    ["checkpoint-section-unbound",
+      normalizeSectionId(current.checkpointSection) !== null
+      && normalizeSectionId(current.checkpointSection) === targetSection],
+    ["checkpoint-conversation-unbound",
+      typeof current.conversationId === "string"
+      && current.conversationId.length > 0
+      && current.checkpointConversationId === current.conversationId],
+    ["checkpoint-model-unbound", modelLabel
+      ? checkpointLabel !== null
+        && canonicalModelLabelKey(checkpointLabel)
+          === canonicalModelLabelKey(modelLabel)
+      : checkpointLabel === null],
+    ["checkpoint-state-unbound",
+      ["idle", "between-turns", "completed"]
+        .includes(current.checkpointTurnState)
+      && ["idle", "between-turns", "awaiting-tool-result"]
+        .includes(turnState)],
+    ["checkpoint-account-unbound", accountHash !== null
+      && accountHash === checkpointAccountHash]
+  ]
+  const refused = legs.find(([, proven]) => !proven)
+  return Object.freeze({
+    checkpointReusable: !refused,
+    checkpointRefusal: refused ? refused[0] : null,
+    checkpointInnerStage: refused ? {
+      "dispatch-not-allowed": "conversation-busy",
+      "section-switch": "arena-identity-section",
+      "checkpoint-section-unbound": "arena-identity-section",
+      "checkpoint-conversation-unbound": "conflict-history-mismatch",
+      "checkpoint-model-unbound": "arena-identity-label",
+      "checkpoint-state-unbound": "conversation-busy",
+      "checkpoint-account-unbound": "arena-identity-account"
+    }[refused[0]] : null,
+    checkpointNextStep: refused
+      ? "do-not-reuse-checkpoint: the checkpoint is not bound to this exact section/conversation/model/state/account; reconcile from the site tab or start a new conversation, never resend under an unbound checkpoint"
+      : null
+  })
+}
+
 function decision({ action, code, targetSection, modelLabel = null, routerLabel = false,
     substitution = "none", input, currentSection, dispatchAllowed = false,
-    announcement = null, reason }) {
+    announcement = null, reason, innerStage = null, nextStep = null }) {
   const switching = currentSection !== null && targetSection !== null
     && currentSection !== targetSection
   const scope = targetSection
@@ -563,23 +648,23 @@ function decision({ action, code, targetSection, modelLabel = null, routerLabel 
     section: targetSection ? BY_ID.get(targetSection) : null,
     modelLabel, modelKind: modelLabel ? (routerLabel ? "router" : "named-label") : null,
     backendModelClaim: false, substitution, dispatchAllowed,
-    announcement, reason,
+    announcement, reason, innerStage, nextStep,
     identity: Object.freeze({
       section: targetSection, scopeKey: scope?.scopeKey ?? null,
       newScopeRequired: switching,
-      // Reusable only under the exact identity it was taken in:
-      // same current section, same conversation, same bound
-      // account (unknown/changed account fails closed), dispatch
-      // actually allowed. A checkpointSection claim alone, or a
-      // raw account identifier, proves nothing.
-      checkpointReusable: dispatchAllowed && !switching
-        && targetSection !== null
-        && currentSection === targetSection
-        && normalizeSectionId(input?.current?.checkpointSection) === targetSection
-        && typeof input?.current?.conversationId === "string"
-        && input.current.conversationId.length > 0
-        && accountHash !== null
-        && accountHash === checkpointAccountHash
+      // Reusable only under the exact identity it was taken in
+      // (H79-13): same section, same conversation, same model
+      // label, a settled checkpoint turn state under a
+      // dispatchable current turn state, and the same bound
+      // account (unknown/changed account fails closed), with
+      // dispatch actually allowed. Every leg must be proven by
+      // its own checkpoint field: a checkpointSection claim
+      // alone, a missing conversation/model/state binding, or a
+      // raw account identifier proves nothing and refuses with
+      // the named leg below.
+      ...checkpointBinding({ dispatchAllowed, switching, targetSection,
+        currentSection, modelLabel, input, accountHash,
+        checkpointAccountHash })
     })
   })
 }

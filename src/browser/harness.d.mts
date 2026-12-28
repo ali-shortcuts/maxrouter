@@ -277,7 +277,9 @@ export interface HarnessAccountsResult {
 export class BrowserHarness {
   constructor(options?: {
     connections?: HarnessConnections;
-    runtimeFactory?: (site: SiteId) => unknown;
+    runtimeFactory?: (
+      site: SiteId, existingBrowser: boolean
+    ) => unknown;
     /** Persisted model-test claims to re-seed (exportModelTestClaims). */
     modelTestClaims?: unknown[];
     /** Durable claim file to reseed from and persist to; null/absent
@@ -357,7 +359,9 @@ export class BrowserHarness {
  */
 export function createAccountBrowserHarness(options?: {
   connections?: HarnessConnections;
-  runtimeFactory?: (site: SiteId) => unknown;
+  runtimeFactory?: (
+      site: SiteId, existingBrowser: boolean
+    ) => unknown;
   modelTestClaims?: unknown[];
   /** Defaults to the shared config-dir claim file; null disables. */
   modelTestClaimsFile?: string | null;

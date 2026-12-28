@@ -3,7 +3,9 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js"
 import { BrowserHarness } from "./harness.mjs"
 import { SITES } from "./sites.mjs"
-import { safeFailure, sanitizedGuardState, sanitizedArenaRouting, sanitizedRefusalState } from "./provider.mjs"
+import { safeFailure, sanitizedDispatchState, sanitizedGuardState, sanitizedArenaRouting, sanitizedRefusalState } from "./provider.mjs"
+import { nextStepForCode } from "./cli-errors.mjs"
+import { validateCompactionRecord } from "./compaction.mjs"
 import { buildInfo } from "../core/version.mjs"
 
 const site = { type: "string", enum: SITES.map(({ id }) => id) }
@@ -54,6 +56,7 @@ const PRECISE_CODES = new Set([
   "MODEL_TEST_IN_PROGRESS", "MODEL_TEST_KEY_INVALID",
   "MODEL_TEST_LISTED_AMBIGUOUS", "MODEL_TEST_LISTED_LOCKED",
   "MODEL_TEST_LISTED_MISSING", "MODEL_TEST_LISTED_NOT_SELECTABLE",
+  "MODEL_TEST_LISTED_SELECTABILITY_UNPROVEN",
   "MODEL_TEST_NONCE_INVALID", "MODEL_TEST_OPTION_INVALID",
   "MODEL_TEST_PROBE_FAILED", "MODEL_TEST_PROBE_INVALID",
   "MODEL_TEST_PROBE_UNAVAILABLE", "MODEL_TEST_REUSABLE_ANSWER_REJECTED",
@@ -71,7 +74,8 @@ const PRECISE_CODES = new Set([
   "ACCOUNT_LIMIT_REACHED", "ACCOUNT_MODEL_MISMATCH", "ACCOUNT_NOT_FOUND",
   "ACCOUNT_PACING_UNRESOLVED", "ACCOUNT_PROFILE_DISPOSITION_REQUIRED",
   "ACCOUNT_PROFILE_IN_USE", "ACCOUNT_QUEUE_FULL", "ACCOUNT_REGISTRY_BUSY",
-  "ACCOUNT_CONFIRM_REQUIRED",
+  "ACCOUNT_CONFIRM_REQUIRED", "ACCOUNT_REMOVED",
+  "ACCOUNT_OPERATION_ABORTED",
   "ACCOUNT_REGISTRY_UNAVAILABLE", "ACCOUNT_REGISTRY_UNREADABLE",
   "ACCOUNT_REGISTRY_UNTRUSTED", "ACCOUNT_SELECTION_REQUIRED",
   "BROWSER_ACCOUNT_INVALID", "BROWSER_ACCOUNT_NOT_FOUND",
@@ -193,13 +197,153 @@ export function mcpStartupFailureCode(error) {
 // state) never reach the MCP client. Guard state is sanitized to
 // coded fields; arena routing/compaction/account/toolBridge/
 // capabilities are the harness's own sanitized projections.
-const CHAT_RESULT_FIELDS = ["text", "toolCall", "conversationId", "cached",
-  "dispatchCount", "completionStable", "onlyNewTurnSent",
-  "answerCountBefore", "answerCountAfter", "compaction",
-  "account", "toolBridge", "capabilities"]
+// Nested projections are allowlists too (H26-12): copying
+// compaction/account/toolBridge/capabilities/toolCall whole let
+// nested fields (profile references, raw honesty/secret-shaped
+// values) ride across a boundary whose top level was allowlisted,
+// and a malformed result (string/array/null, wrong-typed scalars)
+// crossed as a false-green success. Malformed now fails
+// BROWSER_RESPONSE_INVALID with dispatch unknown (the turn may
+// have landed; errorEnvelope never stamps it false), and every
+// nested object is rebuilt from typed allowlisted fields only.
+const plainResultObject = (value) =>
+  value !== null && typeof value === "object" && !Array.isArray(value)
+function invalidChatResult() {
+  const error = new Error("BROWSER_RESPONSE_INVALID")
+  error.innerStage = "reply-shape"
+  throw error
+}
+function typedFields(source, spec) {
+  if (!plainResultObject(source)) invalidChatResult()
+  const out = {}
+  for (const [field, kind] of Object.entries(spec)) {
+    const value = source[field]
+    if (value === undefined) continue
+    const ok = kind === "boolean" ? typeof value === "boolean"
+      : kind === "count" ? Number.isInteger(value) && value >= 0
+        && value <= 1_000_000
+      : kind === "level" ? Number.isInteger(value)
+        && value >= -1 && value <= 5
+      : typeof value === "string" && value.length <= 256
+    if (!ok) invalidChatResult()
+    out[field] = value
+  }
+  return out
+}
+const TOOL_BRIDGE_SPEC = { type: "string", kind: "string",
+  mode: "string", native: "boolean", parallel: "boolean",
+  maxCallsPerTurn: "count", hostExecutes: "boolean" }
+const TESTED_SPEC = { level: "level", listed: "boolean",
+  selectable: "boolean", answers: "boolean", continues: "boolean",
+  toolMarker: "boolean", codingLoop: "boolean",
+  toolCallClaim: "boolean", codingAgentClaim: "boolean",
+  repairAssisted: "boolean", failed: "boolean" }
+function sanitizedToolBridge(value) {
+  if (value === undefined) return undefined
+  const out = typedFields(value, TOOL_BRIDGE_SPEC)
+  // Honesty coherence (H77-11): this bridge is never native and
+  // never parallel; a forged native/parallel claim, or a bridge
+  // type other than the one sequential text-marker bridge, is a
+  // malformed result, not a capability upgrade to forward.
+  if (out.native === true || out.parallel === true
+      || (out.type !== undefined
+        && out.type !== "text-marker-sequential"))
+    invalidChatResult()
+  return out
+}
+function sanitizedCapabilities(value) {
+  if (value === undefined) return undefined
+  const out = typedFields(value, { textOnly: "boolean",
+    nativeTools: "boolean", nativeStreaming: "boolean",
+    tool_call: "boolean" })
+  const toolBridge = sanitizedToolBridge(value.toolBridge)
+  if (toolBridge !== undefined) out.toolBridge = toolBridge
+  if (value.tested !== undefined) {
+    const tested = typedFields(value.tested, TESTED_SPEC)
+    // expiresAt is the one non-boolean tested field: a bounded
+    // epoch number or null, never a free-form string.
+    if (value.tested.expiresAt !== undefined) {
+      if (value.tested.expiresAt !== null
+          && !(Number.isFinite(value.tested.expiresAt)
+            && value.tested.expiresAt >= 0))
+        invalidChatResult()
+      tested.expiresAt = value.tested.expiresAt
+    }
+    // Honesty coherence (H77-11): tested flags are exact functions
+    // of the proven level; a flag claiming a tier the level does
+    // not prove (or tool_call without an L4 claim) is forged
+    // honesty and fails instead of crossing to the host.
+    if (tested.level !== undefined) {
+      const byLevel = { listed: 0, selectable: 1, answers: 2,
+        continues: 3, toolMarker: 4, codingLoop: 5,
+        toolCallClaim: 4, codingAgentClaim: 5 }
+      for (const [flag, tier] of Object.entries(byLevel))
+        if (tested[flag] !== undefined
+            && tested[flag] !== (tested.level >= tier))
+          invalidChatResult()
+    }
+    if (out.tool_call === true && tested.toolCallClaim !== true)
+      invalidChatResult()
+    out.tested = tested
+  } else if (out.tool_call === true) {
+    invalidChatResult()
+  }
+  return out
+}
+
+// B4 (cycle 86 beyond-cap): a host toolChoice is a dispatch
+// instruction, never silently ignored on this face. The harness/
+// provider enforce it on the real path, but the MCP boundary
+// handed a returned call to the host even under toolChoice
+// "none" or a forced different function, so a lower-layer result
+// that ignored the choice became a host-executed call the host
+// explicitly forbade. Validate the choice before dispatch
+// (malformed, forced-but-unoffered, required-without-tools
+// refuse proven not-dispatched) and re-check the landed result
+// against it before anything crosses to the host (a mismatch is
+// post-dispatch: do not resend).
+function toolChoiceOf(args) {
+  const raw = args?.toolChoice
+  if (raw === undefined || raw === null) return null
+  if (raw === "auto" || raw === "none" || raw === "required")
+    return { kind: raw, name: null }
+  if (plainResultObject(raw) && raw.type === "function") {
+    const name = plainResultObject(raw.function)
+      ? raw.function.name : raw.name
+    if (typeof name === "string" && name.trim() && name.length <= 256)
+      return { kind: "named", name }
+  }
+  return { kind: "invalid", name: null }
+}
+function toolChoiceError(code, innerStage, dispatchAttempted) {
+  const error = new Error(code)
+  error.innerStage = innerStage
+  error.dispatchAttempted = dispatchAttempted
+  error.nextStep = dispatchAttempted === false
+    ? "fix toolChoice to auto, none, required, or a forced offered function, then call again; nothing was dispatched"
+    : "inspect the website tab to see whether the turn landed; do not resend this turn"
+  return error
+}
+function checkedToolChoice(args) {
+  const choice = toolChoiceOf(args)
+  if (!choice) return null
+  const offered = new Set((Array.isArray(args.tools) ? args.tools : [])
+    .map((tool) => tool?.function?.name)
+    .filter((name) => typeof name === "string"))
+  if (choice.kind === "invalid"
+      || (choice.kind === "required" && offered.size === 0)
+      || (choice.kind === "named" && !offered.has(choice.name)))
+    throw toolChoiceError("BROWSER_TOOL_SCHEMA_INVALID",
+      "tool-choice-validation", false)
+  return choice
+}
+
 function sanitizedChatResult(result, args = {}) {
-  if (!result || typeof result !== "object" || Array.isArray(result))
-    return result
+  if (!plainResultObject(result)) invalidChatResult()
+  if (result.text !== undefined && typeof result.text !== "string")
+    invalidChatResult()
+  if (result.text === undefined && !result.toolCall)
+    invalidChatResult()
   // A returned tool call is a proposal for the HOST to execute under
   // its own permissions, never an instruction from the website: it
   // must name one of the exact tools this call offered, carry a
@@ -226,9 +370,62 @@ function sanitizedChatResult(result, args = {}) {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
       throw new Error("BROWSER_TOOL_CALL_INVALID")
   }
+  // B4: the landed result must satisfy the host toolChoice
+  // exactly; a call under "none", a different call than forced,
+  // or no call under required/forced refuses here instead of
+  // crossing to a host that might execute it on trust.
+  const choice = toolChoiceOf(args)
+  if (choice) {
+    const attempted = Number.isInteger(result.dispatchCount)
+      && result.dispatchCount > 0 ? true : null
+    if (choice.kind === "invalid")
+      throw toolChoiceError("BROWSER_TOOL_SCHEMA_INVALID",
+        "result-validation-tool-choice-invalid", attempted)
+    if (choice.kind === "none" && result.toolCall)
+      throw toolChoiceError("BROWSER_TOOL_CALL_NOT_ALLOWED",
+        "result-validation-tool-choice-none", attempted)
+    if ((choice.kind === "required" || choice.kind === "named")
+        && !result.toolCall)
+      throw toolChoiceError("BROWSER_TOOL_CALL_REQUIRED",
+        choice.kind === "named"
+          ? "result-validation-tool-choice-forced-name"
+          : "result-validation-tool-choice-required", attempted)
+    if (choice.kind === "named" && result.toolCall
+        && result.toolCall.function.name !== choice.name)
+      throw toolChoiceError("BROWSER_TOOL_CALL_NOT_ALLOWED",
+        "result-validation-tool-choice-forced-name", attempted)
+  }
   const out = {}
-  for (const field of CHAT_RESULT_FIELDS)
-    if (result[field] !== undefined) out[field] = result[field]
+  if (result.text !== undefined) out.text = result.text
+  if (result.toolCall !== undefined && result.toolCall !== null)
+    out.toolCall = { id: result.toolCall.id, type: "function",
+      function: { name: result.toolCall.function.name,
+        arguments: result.toolCall.function.arguments } }
+  else if (result.toolCall === null) out.toolCall = null
+  Object.assign(out, typedFields(result, {
+    conversationId: "string", cached: "boolean",
+    dispatchCount: "count", completionStable: "boolean",
+    onlyNewTurnSent: "boolean", answerCountBefore: "count",
+    answerCountAfter: "count" }))
+  if (result.compaction !== undefined) {
+    if (!plainResultObject(result.compaction)
+        || !plainResultObject(result.compaction.record))
+      invalidChatResult()
+    // Same strict record validator the provider face uses: hashes,
+    // counts and bounded indices only, exact keys at every level.
+    try {
+      out.compaction = {
+        record: validateCompactionRecord(result.compaction.record) }
+    } catch { invalidChatResult() }
+  }
+  if (result.account !== undefined)
+    out.account = typedFields(result.account, {
+      accountId: "string", label: "string", slot: "count",
+      active: "boolean" })
+  const toolBridge = sanitizedToolBridge(result.toolBridge)
+  if (toolBridge !== undefined) out.toolBridge = toolBridge
+  const capabilities = sanitizedCapabilities(result.capabilities)
+  if (capabilities !== undefined) out.capabilities = capabilities
   // Arena routing crosses only in the provider's sanitized coded
   // shape (never a model label, free-text reason or scope hash),
   // re-sanitized here so a host double cannot forge it.
@@ -264,19 +461,79 @@ function sanitizedDiscoveryError(harness, siteId, accountId = null) {
     automaticRetry: false
   }
 }
+// Tools that can dispatch a website turn. Every other tool sends no
+// chat, so its failures are proven not-dispatched; a chat/model-test
+// failure without a dispatch stamp is unknown (null), never false —
+// a host reading false as "never sent" would resend a landed turn.
+const DISPATCH_TOOLS = new Set(["maxrouter_chat", "maxrouter_model_test"])
+function sanitizedNextStep(error) {
+  const step = typeof error?.nextStep === "string"
+    ? error.nextStep.replace(/\s+/g, " ").trim() : ""
+  if (!step || step.length > 512) return null
+  if (/https?:\/\/|www\./i.test(step)) return null
+  if (/[^\s@]+@[^\s@]+\.[^\s@]+/.test(step)) return null
+  if (/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(step)) return null
+  if (/(^|\s)(\/home\/|\/Users\/|\/tmp\/|\/var\/|[A-Za-z]:\\)/.test(step)) return null
+  if (/[A-Za-z0-9+/=_-]{40,}/.test(step)) return null
+  if (/[\u0000-\u001f\u007f]/.test(step)) return null
+  return step
+}
+// The exact why/where/next-step envelope every MCP failure carries:
+// coded error, truthful dispatchAttempted (true/false/null-unknown),
+// closed-shape innerStage, and one human next step. Raw messages,
+// URLs, prompts and detail never leave.
+function errorEnvelope(error, toolName, args, validated) {
+  const code = failureCode(error)
+  const stamped = sanitizedDispatchState(error)
+  const dispatchFreeTest = toolName === "maxrouter_model_test"
+    && (args?.level !== undefined ? args.level <= 1
+      : (args?.upTo ?? 1) <= 1)
+  const dispatchAttempted = stamped ? stamped.dispatchAttempted
+    : !validated || !DISPATCH_TOOLS.has(toolName) || dispatchFreeTest
+      ? false : null
+  const innerStage = /^[a-z][a-z0-9-]{0,63}$/.test(error?.innerStage || "")
+    ? error.innerStage
+    : /^[a-z][a-z0-9-]{0,63}$/.test(error?.errorStage || "")
+      ? error.errorStage
+      : !TOOL_BY_NAME.has(toolName) ? "tool-selection"
+      : !validated ? "argument-validation"
+      : `mcp-${toolName.replace("maxrouter_", "").replaceAll("_", "-")}`
+  // A proven not-dispatched call (non-chat tool, argument
+  // validation, stamped false) must not carry do-not-resend /
+  // dispatch-unknown wording: pass the proven stamp so the
+  // code-specific fix step (sign in, fix arguments) stands
+  // without check-for-landed-turn language.
+  const mapped = sanitizedNextStep(error) ?? nextStepForCode(code,
+    dispatchAttempted === false
+      ? { dispatchAttempted: false, notDispatched: true } : error)
+  const nextStep = dispatchAttempted === true
+    ? "inspect the website tab to see whether the turn landed; do not resend this turn"
+    : dispatchAttempted === null
+      ? "dispatch state is unknown: inspect the website tab to see whether the turn landed; do not resend this turn automatically"
+      : mapped ?? (code === "MCP_UNKNOWN_TOOL"
+        ? "use one of the eight advertised maxrouter_* tool names; nothing was dispatched"
+        : code === "INVALID_MESSAGES"
+          ? "fix the arguments to match the advertised tool schema, then call again; nothing was dispatched"
+          : "fix the cause named by the error code (check the site tab and maxrouter_status), then send a new deliberate request; no chat turn was dispatched by this call")
+  return { error: code, automaticRetry: false, dispatchAttempted,
+    innerStage, nextStep }
+}
 export function createMcpServer(harness = new BrowserHarness()) {
   const server = new Server({ name: "maxrouter", version: buildInfo().version }, { capabilities: { tools: {} } })
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: MCP_TOOLS }))
   server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
     let args = {}
+    let validated = false
     try {
       args = checkedArgs(request.params.name, request.params.arguments)
+      validated = true
       let result
       switch (String(request.params.name)) {
         case "maxrouter_sites":
           result = { sites: harness.listSites() }; break
         case "maxrouter_models": result = await harness.models(args, signal); break
         case "maxrouter_chat":
+          checkedToolChoice(args)
           result = sanitizedChatResult(await harness.chat(args, signal), args)
           break
         case "maxrouter_close_conversation": result = await harness.closeConversation(args, signal); break
@@ -305,6 +562,11 @@ export function createMcpServer(harness = new BrowserHarness()) {
         case "maxrouter_accounts": result = await harness.accounts(args, signal); break
         default: throw new Error("MCP_UNKNOWN_TOOL")
       }
+      // No false-green malformed success from any tool (H26-12):
+      // every tool result is a plain object by contract; a string/
+      // array/null from a lower layer is a reply-shape failure,
+      // never a success payload.
+      if (!plainResultObject(result)) invalidChatResult()
       return { content: [{ type: "text", text: JSON.stringify(result) }] }
     } catch (error) {
       // Sanitized stall/discovery surfacing: a generated checkpoint ID,
@@ -317,7 +579,7 @@ export function createMcpServer(harness = new BrowserHarness()) {
       const arena = sanitizedArenaRouting(error)
       const refusal = sanitizedRefusalState(error)
       return { isError: true, content: [{ type: "text", text: JSON.stringify({
-        error: failureCode(error), automaticRetry: false,
+        ...errorEnvelope(error, String(request.params.name), args, validated),
         ...(refusal ? { refusal } : {}),
         ...(arena ? { arenaRouting: arena.arenaRouting } : {}),
         ...(lastDiscoveryError ? { lastDiscoveryError } : {}),

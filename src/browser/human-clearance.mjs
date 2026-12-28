@@ -58,8 +58,19 @@ export async function probeClearanceState(page, site,
     : CLEARANCE_PROBE_TIMEOUT_MS
   const deadline = Date.now() + budget
   const remaining = () => Math.max(0, deadline - Date.now())
-  let onSite = false
-  try { onSite = isSitePage(site, page.url()) } catch { onSite = false }
+  const readOnSite = () => {
+    try { return isSitePage(site, page.url()) } catch { return false }
+  }
+  let onSite = readOnSite()
+  // H79-11: a foreign page is never evaluated and never clears.
+  // Clearance is bound to the expected site origin for the whole
+  // probe, not only at its first read: the page can navigate away
+  // mid-probe (redirect/login lookalike) and foreign login/chat
+  // controls must not be read as this site's cleared UI.
+  if (!onSite)
+    return { state: "unknown-drift", challenge: null, observed: null,
+      loginControls: 0, onSite: false, innerStage: "origin-mismatch",
+      nextStep: "the tab left the website origin during the human check, so clearance cannot be proven; return to the real site tab and finish the check there" }
   // Interstitial title first: while the site's own check page is
   // up, polling must not evaluate script inside it at all — the
   // human is interacting there and observation stays title-only
@@ -104,6 +115,14 @@ export async function probeClearanceState(page, site,
     : 0
   let loginControls = loginRead
   if (!Number.isInteger(loginControls) || loginControls < 0) loginControls = 0
+  // Re-prove origin after every structural read: evidence gathered
+  // while the page was leaving the site origin proves nothing
+  // about this site, however login/chat-like the foreign page is.
+  onSite = readOnSite()
+  if (!onSite)
+    return { state: "unknown-drift", challenge, observed: null,
+      loginControls: 0, onSite: false, innerStage: "origin-mismatch",
+      nextStep: "the tab left the website origin during the human check, so clearance cannot be proven; return to the real site tab and finish the check there" }
   return {
     state: classifyClearanceState({ challenge, observed, loginControls, onSite }),
     challenge, observed, loginControls, onSite
@@ -205,6 +224,11 @@ export async function waitForHumanClearance(page, site, {
       : { state: "challenge" }
     lastState = CLEARANCE_STATES.includes(result?.state)
       ? result.state : "unknown-drift"
+    // Defense in depth (H79-11): a cleared verdict carrying an
+    // explicit off-origin proof is drift, never clearance.
+    if (result?.onSite === false
+      && (lastState === "cleared-chat" || lastState === "cleared-login"))
+      lastState = "unknown-drift"
     try { onState?.(lastState, polls) } catch { /* observation only */ }
     if (lastState === "cleared-chat" || lastState === "cleared-login")
       return { cleared: true, state: lastState, polls,

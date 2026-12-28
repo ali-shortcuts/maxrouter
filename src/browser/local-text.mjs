@@ -181,10 +181,17 @@ const WINDOWS_TRUSTED_SIDS = new Set([
   "S-1-5-32-544", // BUILTIN\Administrators
   "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" // TrustedInstaller
 ])
+// GenericAll/GenericWrite are write grants in generic form (the
+// ACE mask bits GENERIC_ALL/GENERIC_WRITE, icacls (GA)/(GW)): an
+// object-specific mapping still lets the holder write the binary,
+// so they must never classify clean. CreateFiles/CreateDirectories
+// are the WriteData/AppendData aliases some producers emit.
 const WINDOWS_WRITE_RIGHTS = new Set([
   "FullControl", "Modify", "Write", "WriteData", "AppendData",
+  "CreateFiles", "CreateDirectories",
   "WriteExtendedAttributes", "WriteAttributes", "Delete",
-  "DeleteSubdirectoriesAndFiles", "ChangePermissions", "TakeOwnership"
+  "DeleteSubdirectoriesAndFiles", "ChangePermissions", "TakeOwnership",
+  "GenericAll", "GenericWrite"
 ])
 const SID_SHAPE = /^S-\d+(-\d+)+$/
 // Node's realpathSync on Windows returns extended-length paths
@@ -229,13 +236,23 @@ export function normalizeWindowsAclRule(rule) {
     type, rights: String(rawRights ?? ""), propagation
   }
 }
+const WINDOWS_KNOWN_RIGHTS = new Set([
+  ...WINDOWS_WRITE_RIGHTS,
+  "None", "Read", "ReadAndExecute", "ExecuteFile", "Traverse",
+  "ListDirectory", "ReadData", "ReadExtendedAttributes",
+  "ReadAttributes", "ReadPermissions", "Synchronize",
+  "GenericRead", "GenericExecute"
+])
 export function classifyWindowsAcl({ ownerSid = null, currentUserSid = null,
-  rules = [] } = {}) {
+  rules } = {}) {
   // ConvertTo-Json can serialize an empty rules array as null
   // (PowerShell version/shape dependent); with a valid owner and
-  // current-user SID that is an ACL granting nobody write access,
-  // i.e. clean, not unverified. A scalar rule object is the
-  // one-rule shape. Any other non-array shape stays unverified.
+  // current-user SID that explicit null is an ACL granting nobody
+  // write access, i.e. clean, not unverified. A scalar rule object
+  // is the one-rule shape. A MISSING rules field (undefined) is
+  // different evidence entirely (cycle 60 H59-10): the probe never
+  // reported the rules, so trust is unverified, never clean. Any
+  // other non-array shape stays unverified.
   const ruleList = Array.isArray(rules) ? rules
     : rules === null ? []
     : rules && typeof rules === "object" ? [rules] : null
@@ -251,16 +268,39 @@ export function classifyWindowsAcl({ ownerSid = null, currentUserSid = null,
   else if (!trusted(ownerSid)) issues.add("acl-owner")
   for (const rawRule of ruleList) {
     const rule = normalizeWindowsAclRule(rawRule)
-    if (!rule || rule.type !== "Allow") continue
-    if (rule.propagation.includes("InheritOnly")) continue
+    // A rule that cannot be read as an exact Allow/Deny with known
+    // rights/propagation tokens is unverified evidence, never a
+    // silently skipped (possibly write-granting) ACE.
+    if (!rule || (rule.type !== "Allow" && rule.type !== "Deny")) {
+      issues.add("acl-unverified"); continue
+    }
+    const propagationTokens = rule.propagation.split(",")
+      .map((token) => token.trim()).filter(Boolean)
+    if (propagationTokens.some((token) =>
+      !["None", "InheritOnly", "NoPropagateInherit"].includes(token))) {
+      issues.add("acl-unverified"); continue
+    }
     const rights = rule.rights.split(",")
-      .map((right) => right.trim())
+      .map((right) => right.trim()).filter(Boolean)
+    if (!rights.length || rights.some((right) =>
+      !/^\d+$/.test(right) && !WINDOWS_KNOWN_RIGHTS.has(right))) {
+      issues.add("acl-unverified"); continue
+    }
+    if (rule.type !== "Allow") continue
+    if (rule.propagation.includes("InheritOnly")) continue
     // FileSystemRights.ToString() yields a bare number when the ACE
     // mask is not an exact named combination; decode the write bits
     // instead of treating a numeric mask as read-only.
     const numeric = /^\d+$/.test(rights[0] || "")
       ? Number(rights[0]) : null
+    // Specific write bits plus GENERIC_ALL (0x10000000) and
+    // GENERIC_WRITE (0x40000000): a mask carrying only generic
+    // bits is still a write grant. MAXIMUM_ALLOWED (0x02000000)
+    // can expand to any right, so it is write-class too (H78-9).
+    // GENERIC_READ/GENERIC_EXECUTE (0x80000000/0x20000000) grant
+    // no write and stay clean.
     const writeMask = 2 | 4 | 16 | 64 | 256 | 65536 | 262144 | 524288
+      | 0x10000000 | 0x40000000 | 0x02000000
     if (numeric === null
       ? !rights.some((right) => WINDOWS_WRITE_RIGHTS.has(right))
       : (numeric & writeMask) === 0) continue
@@ -352,21 +392,38 @@ export const WINDOWS_ACL_SCRIPT = [
 export function windowsAclEncodedCommand(script = WINDOWS_ACL_SCRIPT) {
   return Buffer.from(script, "utf16le").toString("base64")
 }
-// Absolute SystemRoot paths first: a bare "powershell.exe" depends
-// on PATH/PATHEXT resolution in the host runtime's spawn, which is
-// exactly what differs between Node, Bun and a stripped CI env.
-// The PATH name stays as a fallback for nonstandard installs.
+// Absolute SystemRoot paths ONLY, never a bare "powershell.exe"/
+// "icacls.exe" name: bare-name spawn resolution searches PATH and
+// (on Windows) the current directory, so a planted binary in a
+// project checkout the host was launched in, or in a writable PATH
+// entry, would be executed as the user by a security probe. The
+// root itself must be a fully qualified LOCAL drive path: relative
+// and drive-relative values resolve against the cwd, a UNC root is
+// a network share that can serve a planted binary, and traversal
+// segments can walk out of the Windows directory. Anything else
+// yields no candidates and the probe fails closed (acl-unverified,
+// failure kind no-trusted-system-binary) instead of spawning a
+// hijackable name. windir is the fallback only when SystemRoot is
+// absent or unusable.
+function trustedWindowsSystemRoot(value) {
+  if (typeof value !== "string") return null
+  const root = value.replace(/[\\/]+$/, "")
+  if (!/^[A-Za-z]:[\\/]/.test(root)
+    || /[\u0000-\u001f\u007f"<>|?*]/.test(root)
+    || root.slice(2).includes(":")) return null
+  const segments = root.slice(3).split(/[\\/]+/)
+  if (!segments.some((segment) => segment)
+    || segments.some((segment) => segment === "." || segment === ".."))
+    return null
+  return root
+}
 export function windowsAclProbeCandidates(env = process.env) {
-  const root = env.SystemRoot || env.windir || null
-  const candidates = []
-  if (root && /^[A-Za-z]:[\\/]/.test(root)) {
-    const base = root.replace(/[\\/]+$/, "")
-    candidates.push(
-      `${base}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`,
-      `${base}\\System32\\icacls.exe`)
-  }
-  candidates.push("powershell.exe", "icacls.exe")
-  return [...new Set(candidates)]
+  const root = trustedWindowsSystemRoot(env?.SystemRoot)
+    ?? trustedWindowsSystemRoot(env?.windir)
+  if (!root) return []
+  return [
+    `${root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`,
+    `${root}\\System32\\icacls.exe`]
 }
 // PowerShell may precede the JSON with a BOM or host noise on some
 // runners; the payload is the first JSON value in stdout. Anything
@@ -394,10 +451,26 @@ export function parseWindowsAclProbeOutput(stdout) {
 // rights OUTSIDE the parentheses (Everyone:(OI)(CI)W,
 // BUILTIN\Users:(OI)(CI)RX) and special rights inside
 // ((OI)(CI)(W,DC)); both shapes parse. Rights letters: F full,
-// M modify, W write, D delete; (IO) inherit-only, (DENY) is a
-// deny ACE. Read/execute letters (R, X, RX, RD...) grant no write
-// and are dropped here so they cannot mask anything.
-const ICACLS_WRITE = /^(F|M|W|D|WD|AD|WEA|WA|DC|DE)$/
+// M modify, W write, D delete, GA generic-all, GW generic-write
+// (generic grants are write grants, never clean); (IO)
+// inherit-only, (DENY) is a deny ACE. Read/execute letters
+// (R, X, RX, RD, GR, GE...) grant no write and are dropped here
+// so they cannot mask anything. WDAC (write DAC / change
+// permissions) and WO (write owner / take ownership) grant no
+// write-data right, but either one lets the holder rewrite the
+// ACL or take the object over and then grant themselves full
+// control, so a broad WDAC/WO grant is takeover-able and must
+// classify writable-by-others exactly like the PowerShell path
+// (ChangePermissions/TakeOwnership in WINDOWS_WRITE_RIGHTS);
+// dropping them here let the icacls fallback prove a clean ACL
+// over a takeover grant (H78-9). MA (maximum allowed) can expand
+// to any right at access-check time, so it is write-class too.
+// Any rights token outside the closed icacls vocabulary below is
+// unproven evidence, never a silently dropped (possibly
+// takeover-granting) ACE: it fails closed as a write rule, the
+// same stance classifyWindowsAcl takes for unknown rights names.
+const ICACLS_WRITE = /^(F|M|W|D|WD|AD|WEA|WA|DC|DE|GA|GW|WDAC|WO|MA)$/
+const ICACLS_KNOWN_NON_WRITE = /^(N|R|RX|RD|RA|REA|RC|X|S|GR|GE|AS)$/
 const ICACLS_WELL_KNOWN = new Map([
   ["everyone", "S-1-1-0"],
   ["nt authority\\authenticated users", "S-1-5-11"],
@@ -428,8 +501,10 @@ export function parseIcaclsAcl(stdout, path) {
     const rights = groups.filter((group) =>
       !/^(OI|CI|IO|NP|I|DENY)$/i.test(group))
     if (match[3]) rights.push(match[3])
-    const write = rights.some((right) =>
-      right.split(",").some((letter) => ICACLS_WRITE.test(letter.trim())))
+    const tokens = rights.flatMap((right) =>
+      right.split(",").map((letter) => letter.trim()).filter(Boolean))
+    const write = tokens.some((token) => ICACLS_WRITE.test(token)
+      || !ICACLS_KNOWN_NON_WRITE.test(token))
     if (!write) continue
     rules.push({
       sid: ICACLS_WELL_KNOWN.get(identity.toLowerCase()) || identity,
@@ -443,7 +518,9 @@ export function parseIcaclsAcl(stdout, path) {
   return { path, me: null, owner: null, rules, partial: true }
 }
 // Failure kinds are classified for doctor/tests without ever
-// echoing a path, stderr text or the script: spawn-enoent,
+// echoing a path, stderr text or the script:
+// no-trusted-system-binary (no fully qualified local
+// SystemRoot/windir, so nothing was spawned), spawn-enoent,
 // spawn-error, timeout, exit-nonzero, empty-stdout, parse-error,
 // no-matched-entries, icacls-failed. The last kind is retained
 // in-process only.
@@ -511,6 +588,24 @@ export function runWindowsAclProbe(paths, {
   // kind, never surfaced.
   lastPowerShellProbeSummary = null
   const candidates = windowsAclProbeCandidates(env)
+  if (!candidates.length) {
+    // Fail closed WITHOUT spawning: the only alternatives are
+    // bare names resolved via PATH/current directory, which a
+    // planted binary can hijack. Exact why/where/next step, no
+    // env value echoed; callers report acl-unverified.
+    lastWindowsAclProbeFailure = "no-trusted-system-binary"
+    const error = new Error("windows acl probe failed"
+      + " (innerStage acl-probe-resolve-system-binary): no fully"
+      + " qualified local SystemRoot/windir is set, so no trusted"
+      + " absolute powershell.exe/icacls.exe path can be formed and"
+      + " bare PATH/current-directory names are refused because a"
+      + " planted binary could be spawned instead; next step: set"
+      + " SystemRoot to the local Windows directory and rerun"
+      + " doctor; until then ACLs stay acl-unverified")
+    error.innerStage = "acl-probe-resolve-system-binary"
+    error.failureKind = "no-trusted-system-binary"
+    throw error
+  }
   const powershell = candidates.filter((candidate) =>
     /powershell\.exe$/i.test(candidate))
   let failure = "spawn-enoent"
@@ -519,6 +614,10 @@ export function runWindowsAclProbe(paths, {
       ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
         "-EncodedCommand", windowsAclEncodedCommand()], {
         env: { ...env, MAXROUTER_ACL_PATHS: JSON.stringify(paths) },
+        // cwd pinned to the binary's own system directory so the
+        // host's working directory is never consulted for the
+        // executable or its DLLs.
+        cwd: win32.dirname(exe),
         encoding: "utf8", timeout: 30_000, windowsHide: true,
         input: "", maxBuffer: 1024 * 1024
       })
@@ -558,7 +657,7 @@ export function runWindowsAclProbe(paths, {
     let ok = true
     for (const path of paths) {
       const result = spawnImpl(exe, [path], {
-        env, encoding: "utf8", timeout: 10_000,
+        env, cwd: win32.dirname(exe), encoding: "utf8", timeout: 10_000,
         windowsHide: true, input: "", maxBuffer: 256 * 1024
       })
       if (result.error || result.status !== 0
@@ -641,11 +740,31 @@ export function windowsAclIssues(paths, {
     lastWindowsAclProbeFailure = "no-matched-entries"
   else if (lastWindowsAclProbeSummary.partial === 0)
     lastWindowsAclProbeFailure = null
+  // Duplicate entries for one path (cycle 60 H59-10) never let a
+  // later clean entry overwrite an earlier proven grant (or an
+  // error entry): issues union across every entry for the path and
+  // the duplication itself is acl-unverified, named in the summary.
+  // A missing rules field stays missing (undefined -> unverified);
+  // only an explicit null is the PowerShell empty-rules shape.
+  const seenPaths = new Set()
+  let duplicateEntries = 0, missingRulesEntries = 0
   for (const entry of entries) {
-    if (!entry || entry.error || !issues.has(entry.path)) continue
+    if (!entry || !issues.has(entry.path)) continue
+    const duplicate = seenPaths.has(entry.path)
+    if (duplicate) duplicateEntries++
+    seenPaths.add(entry.path)
+    if (entry.error) {
+      if (duplicate) {
+        const prior = issues.get(entry.path)
+        if (!prior.includes("acl-unverified"))
+          issues.set(entry.path, [...prior, "acl-unverified"])
+      }
+      continue
+    }
+    if (!("rules" in entry)) missingRulesEntries++
     const classified = classifyWindowsAcl({
       ownerSid: entry.owner, currentUserSid: entry.me,
-      rules: entry.rules ?? null
+      rules: entry.rules
     })
     if (entry.partial) {
       // icacls fallback: no owner/current-user SID, so trust can
@@ -663,8 +782,18 @@ export function windowsAclIssues(paths, {
       if (!classified.includes("acl-unverified"))
         classified.push("acl-unverified")
     }
-    issues.set(entry.path, classified)
+    if (duplicate) {
+      const merged = [...new Set([...issues.get(entry.path), ...classified])]
+      if (!merged.includes("acl-unverified")) merged.push("acl-unverified")
+      issues.set(entry.path, merged)
+    } else {
+      issues.set(entry.path, classified)
+    }
   }
+  if (duplicateEntries)
+    lastWindowsAclProbeSummary.duplicateEntries = duplicateEntries
+  if (missingRulesEntries)
+    lastWindowsAclProbeSummary.missingRulesEntries = missingRulesEntries
   if (!runImpl) windowsAclCache.set(cacheKey,
     { at: now, issues: new Map(issues) })
   return issues

@@ -213,6 +213,38 @@ export function classifyFailure(errorOrCode, { dispatchState = "uncertain" } = {
 
 export { DETERMINISTIC as DETERMINISTIC_FAILURE_CODES }
 
+// Every BROWSER_CONVERSATION_CONFLICT names the exact element that
+// conflicted as a closed-enum innerStage, threaded through the bug
+// monitor and popup export (owner report 2026-12-25: repeat 39 with
+// innerStage=- and rootCause state-unproven named nothing). The
+// stage is a bounded token only: never a conversation/session ID,
+// model label, history text, or page content.
+export const CONFLICT_INNER_STAGES = Object.freeze([
+  "conflict-agent-mismatch", "conflict-identity-live",
+  "conflict-model-mismatch", "conflict-history-mismatch",
+  "conflict-tab-live", "conflict-reservation-state",
+  "conflict-retire-live", "conflict-entry-submitted",
+  "conflict-completion-state", "conflict-compaction-rollover",
+  "conflict-provider-mismatch", "conflict-model-unproven",
+  "conflict-answer-count", "conflict-answer-history",
+  "conflict-answer-shape", "conflict-surface-drift",
+  "conflict-thread-unproven", "conflict-unspecified"
+])
+const CONFLICT_STAGE_SET = new Set(CONFLICT_INNER_STAGES)
+export function conversationConflict(innerStage, detail = null,
+  extra = {}) {
+  const error = new Error(detail
+    ? `BROWSER_CONVERSATION_CONFLICT: ${detail}`
+    : "BROWSER_CONVERSATION_CONFLICT")
+  Object.defineProperties(error, Object.fromEntries([
+    ["innerStage", { value: CONFLICT_STAGE_SET.has(innerStage)
+      ? innerStage : "conflict-unspecified", configurable: true }],
+    ...Object.entries(extra).map(([key, value]) =>
+      [key, { value, configurable: true }])
+  ]))
+  return error
+}
+
 // --- Locator-proposal quality gate (Arena mapping) --------------------
 // Playwright codegen prioritizes role/text/test-id locators and
 // Stagehand observe() returns a selector for review; MaxRouter adopts

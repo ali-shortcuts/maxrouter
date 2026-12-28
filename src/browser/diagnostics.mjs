@@ -1,4 +1,5 @@
-import { chmod, link, lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises"
+import { link, lstat, mkdir, open, readFile, rename, unlink, utimes } from "node:fs/promises"
+import { constants as fsConstants } from "node:fs"
 import { randomUUID } from "node:crypto"
 import { basename, dirname, join } from "node:path"
 import { ensureProfileRootMigrated, bugDirectoryForRoot, activeBugDirectory } from "./profiles.mjs"
@@ -73,13 +74,46 @@ const SECRETISH_LABEL = { test: (value) => SECRETISH_LABEL_WORDS.test(value) || 
 const labelToken = (value) => {
   const trimmed = token(value)
   if (!trimmed || SECRETISH_LABEL.test(trimmed)) return null
-  if (/(?<![\p{L}\p{N}_-])\+?\d(?:[ ().-]*\d){6,}(?![\p{L}\p{N}_-])/u.test(trimmed)) return null
+  // H70-6/H74-9: phone/card/one-time-code digit runs in every
+  // separator and digit script the token shape admits (underscore
+  // and non-ASCII decimal digits bypassed the old ASCII \d rule,
+  // and a 6-digit code passed under the old 7-digit floor). Any
+  // separator-joined sequence totalling 6+ decimal digits is never
+  // a control label.
+  for (const run of trimmed.matchAll(/[\p{Nd}][\p{Nd} ()._-]*/gu))
+    if ((run[0].match(/\p{Nd}/gu) ?? []).length >= 6) return null
   for (const part of trimmed.split(/\s+/)) {
-    const core = part.replace(/^[^A-Za-z0-9]+/, "").replace(/[^A-Za-z0-9._-]+$/, "")
-    if (core.length >= 20 && /^[A-Za-z0-9_]+$/.test(core)
-      && /[A-Za-z]/.test(core) && /[0-9]/.test(core)) return null
-    const hex = core.replaceAll("-", "")
-    if (hex.length >= 24 && /^[0-9a-fA-F]+$/.test(hex)) return null
+    // H70-8/H74-9: hyphen/dot/underscore-segmented and non-ASCII
+    // opaque ids: judge the separator-stripped core, not the raw
+    // part, so "abcd-efgh-..." segments cannot launder one id.
+    const core = part.replace(/^[^\p{L}\p{N}]+/u, "")
+      .replace(/[^\p{L}\p{N}._-]+$/u, "").replace(/[._-]/g, "")
+    if (core.length >= 16 && /^[\p{L}\p{N}]+$/u.test(core)
+      && /\p{L}/u.test(core) && /\p{Nd}/u.test(core)) return null
+    if (core.length >= 24 && /^[\p{L}\p{N}]+$/u.test(core)) return null
+    const segments = part.split(/[._-]+/).filter(Boolean)
+    if (segments.length >= 3 && core.length >= 16
+      && segments.every((segment) => segment.length <= 8)) return null
+    if (core.length >= 20 && /^[0-9a-fA-F]+$/.test(core)) return null
+  }
+  // M30-10/H77-12: a secret chunked across spaces/hyphens/dots/
+  // underscores is judged whole, not per chunk: three or more
+  // short chunks whose joined core is long and digit-bearing in
+  // at least two chunks (or mixed alphanumeric in at least two)
+  // is an opaque credential shape, never a control label, in
+  // every token() field (role/label/type/testid/pos/name/model).
+  const chunks = trimmed.split(/[\s._-]+/).filter(Boolean)
+  if (chunks.length >= 3) {
+    const joined = chunks.join("")
+    const digitChunks = chunks.filter((chunk) => /\p{Nd}/u.test(chunk)).length
+    const mixedChunks = chunks.filter((chunk) =>
+      /\p{L}/u.test(chunk) && /\p{Nd}/u.test(chunk)).length
+    if (joined.length >= 12 && chunks.every((chunk) => chunk.length <= 8)
+      && (mixedChunks >= 2 || digitChunks >= 1)) return null
+    if (joined.length >= 16 && /\p{L}/u.test(joined)
+      && /\p{Nd}/u.test(joined)
+      && chunks.every((chunk) => /^[\p{L}\p{N}]+$/u.test(chunk)
+        && chunk.length <= 8)) return null
   }
   return trimmed
 }
@@ -204,7 +238,7 @@ function sanitizedEntry(siteId, snapshot, at) {
     if (count !== null) counts[key] = count
   }
   const composer = plain(source.composer) ? {
-    tag: token(source.composer.tag),
+    tag: labelToken(source.composer.tag),
     name: labelToken(source.composer.name),
     placeholderPresent: source.composer.placeholderPresent === true,
     editable: source.composer.editable === true
@@ -213,10 +247,11 @@ function sanitizedEntry(siteId, snapshot, at) {
     ? source.buttons.slice(0, 16).map((button) => {
       const row = plain(button) ? button : {}
       return {
-        role: token(row.role), label: labelToken(row.label), type: token(row.type),
+        role: labelToken(row.role), label: labelToken(row.label),
+        type: labelToken(row.type),
         testid: labelToken(row.testid), disabled: row.disabled === true,
         w: boundedInt(row.w, 100_000), h: boundedInt(row.h, 100_000),
-        pos: token(row.pos)
+        pos: labelToken(row.pos)
       }
     }) : []
   return {
@@ -237,8 +272,26 @@ function sanitizedEntry(siteId, snapshot, at) {
     ...(plain(source.bug) ? { bug: sanitizedBugRecord(siteId, source.bug) } : {})
   }
 }
+// H70-3: the per-site logs share the one bug-monitor folder with
+// the canonical monitor files, so a siteId naming one of those
+// stems would aim the diagnostics rotation at the monitor itself:
+// "maxrouter-bugs" resolves to maxrouter-bugs.jsonl, the bug-monitor
+// timeline, and appendDiagnosticsLog would rewrite it keeping only
+// diagnostics-shaped lines -- destroying the timeline evidence.
+// The summary/bundle stems are reserved with it so no diagnostics
+// log can masquerade as a canonical monitor file. No registered
+// site id is in this set.
+const RESERVED_DIAGNOSTICS_SITE_IDS = new Set([
+  "maxrouter-bugs", "maxrouter-bugs-summary", "maxrouter-bug-bundle"
+])
 export function diagnosticsLogPath(siteId, { root } = {}) {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(String(siteId || ""))) throw new Error("INVALID_DIAGNOSTICS_SITE")
+  if (RESERVED_DIAGNOSTICS_SITE_IDS.has(siteId)) throw new Error(
+    `INVALID_DIAGNOSTICS_SITE: siteId "${siteId}" is reserved for `
+    + "MaxRouter's canonical bug-monitor files in the same folder "
+    + "(innerStage=diagnostics-site-check); no diagnostics log was "
+    + "read or written and the bug-monitor timeline was not touched. "
+    + "Next step: use a real registered site id for the diagnostics log")
   const dir = root ? bugDirectoryForRoot(root) : activeBugDirectory()
   return join(dir, `${siteId}.jsonl`)
 }
@@ -260,10 +313,25 @@ async function privateDir(path, { parent = false } = {}) {
   const mayTighten = !parent || !existedBefore
     || OWNED_ROOT_DIR_NAMES.has(basename(path))
   if (mayTighten && process.platform !== "win32" && (stat.mode & 0o7777) !== 0o700) {
-    try { await chmod(path, 0o700) } catch { throw unsafe() }
-    const tightened = await lstat(path)
-    if (!tightened.isDirectory() || tightened.isSymbolicLink()
-      || (tightened.mode & 0o7777) !== 0o700) throw unsafe()
+    // M34-10: chmod through a no-follow directory handle whose
+    // identity matches the lstat above, never by path: a symlink
+    // swapped in between must not redirect the chmod onto a
+    // foreign directory.
+    let handle = null
+    try {
+      handle = await open(path, fsConstants.O_RDONLY
+        | (fsConstants.O_DIRECTORY || 0)
+        | (fsConstants.O_NOFOLLOW || 0))
+      const opened = await handle.stat()
+      if (!opened.isDirectory() || opened.dev !== stat.dev
+        || opened.ino !== stat.ino) throw unsafe()
+      await handle.chmod(0o700)
+      const tightened = await handle.stat()
+      if ((tightened.mode & 0o7777) !== 0o700) throw unsafe()
+    } catch (error) {
+      throw error?.message?.startsWith("BROWSER_DIAGNOSTICS_UNSAFE")
+        ? error : unsafe()
+    } finally { await handle?.close().catch(() => {}) }
   }
 }
 export async function appendDiagnosticsLog(siteId, snapshot, { root, maxEntries = DIAGNOSTICS_MAX_ENTRIES } = {}) {
@@ -286,10 +354,13 @@ export async function appendDiagnosticsLog(siteId, snapshot, { root, maxEntries 
 // two processes (host + native host + CLI) append at once. The
 // in-process chain alone could not stop that; a bounded file lock
 // in the same private directory now wraps the whole rotation,
-// with the bug monitor's stale-lock discipline (heartbeat-free:
-// the critical section is one bounded file rewrite, and a lock
-// older than the stale window is reclaimed only after inode
-// re-verification via rename-to-quarantine).
+// with the bug monitor's stale-lock discipline: the holder
+// heartbeats the lock mtime while it works (M34-10/H43-11: a
+// slow/paused holder must never look stale and be reclaimed
+// into two concurrent appenders), a lock older than the stale
+// window is reclaimed only after inode re-verification via
+// rename-to-quarantine, and ownership is re-verified by token
+// immediately before the rotation rename.
 const appendChains = new Map()
 function appendJsonlLog(path, siteId, entry, limit, retainLine) {
   const prior = appendChains.get(path) || Promise.resolve()
@@ -297,8 +368,8 @@ function appendJsonlLog(path, siteId, entry, limit, retainLine) {
     const dir = dirname(path)
     await privateDir(dirname(dir), { parent: true })
     await privateDir(dir)
-    return withDiagnosticsLock(dir, () =>
-      appendJsonlLogNow(path, siteId, entry, limit, retainLine))
+    return withDiagnosticsLock(dir, (verifyLock) =>
+      appendJsonlLogNow(path, siteId, entry, limit, retainLine, verifyLock))
   })
   appendChains.set(path, next.catch(() => {}))
   return next
@@ -369,8 +440,22 @@ async function withDiagnosticsLock(dir, operation) {
         setTimeout(resolve, Math.min(10, deadline - Date.now())))
     }
   }
-  try { return await operation() }
+  const ownsLock = async () => {
+    try {
+      return (await readFile(lockPath, "utf8")).startsWith(`${token}\n`)
+    } catch { return false }
+  }
+  const heartbeat = setInterval(() => {
+    // Touch only our own lock: if it was reclaimed, the successor
+    // lock at this path must not be kept alive by us.
+    ownsLock().then((owns) => {
+      if (owns) return utimes(lockPath, new Date(), new Date())
+    }).catch(() => {})
+  }, 5_000)
+  heartbeat.unref?.()
+  try { return await operation(ownsLock) }
   finally {
+    clearInterval(heartbeat)
     await handle?.close().catch(() => {})
     await removeDiagnosticsLockIf(dir, lockPath, async (path) => {
       try {
@@ -379,7 +464,15 @@ async function withDiagnosticsLock(dir, operation) {
     }).catch(() => {})
   }
 }
-async function appendJsonlLogNow(path, siteId, entry, limit, retainLine) {
+const oversizedLog = () => new Error(
+  "BROWSER_DIAGNOSTICS_OVERSIZED: the existing diagnostics log is "
+  + "larger than MaxRouter reads back (inner stage diagnostics-rotate), "
+  + "so it was left exactly as found instead of being silently purged "
+  + "and this entry was not written. Next step: move that log file "
+  + "aside yourself (it is evidence; send it with a bug bundle if "
+  + "support asks), then reproduce once so a fresh bounded log starts")
+async function appendJsonlLogNow(path, siteId, entry, limit, retainLine,
+  verifyLock = null) {
   const dir = dirname(path)
   await privateDir(dirname(dir), { parent: true })
   await privateDir(dir)
@@ -391,20 +484,46 @@ async function appendJsonlLogNow(path, siteId, entry, limit, retainLine) {
     if (!existing.isFile() || existing.isSymbolicLink()
       || isHardlinked(existing)
       || localFileTrustIssues({ file: existing }).some(trustIssueRefuses)) throw unsafe()
-    // An oversized log is not read into memory and none of it is
-    // retained; rotation restarts from this entry.
-    if (existing.size <= MAX_LOG_BYTES) {
-      const text = await readFile(path, "utf8").catch(() => { throw unsafe() })
-      if (Buffer.byteLength(text) <= MAX_LOG_BYTES)
-        lines = text.split("\n").filter(Boolean).filter((line) => {
-          let parsed
-          try { parsed = JSON.parse(line) } catch { return false }
-          // Retain only lines already in exact sanitized form for
-          // this site: anything planted, legacy or hand-edited is
-          // dropped instead of being carried into a support file.
-          return retainLine(parsed, line)
-        })
-    }
+    // H39-11: an oversized log is evidence, never silently purged
+    // by rotation: refuse precisely and leave it untouched.
+    if (existing.size > MAX_LOG_BYTES) throw oversizedLog()
+    // M34-10: bounded read on a no-follow handle whose identity
+    // matches the lstat, reading at most MAX_LOG_BYTES+1: a file
+    // grown or swapped after the size check cannot make this an
+    // unbounded read or smuggle a different file's lines in.
+    let handle = null
+    try {
+      handle = await open(path, fsConstants.O_RDONLY
+        | (fsConstants.O_NOFOLLOW || 0))
+      const opened = await handle.stat()
+      if (!opened.isFile() || opened.dev !== existing.dev
+        || opened.ino !== existing.ino || isHardlinked(opened)
+        || localFileTrustIssues({ file: opened })
+          .some(trustIssueRefuses)) throw unsafe()
+      const chunks = []
+      let total = 0
+      for (;;) {
+        const buffer = Buffer.alloc(
+          Math.min(65_536, MAX_LOG_BYTES + 1 - total))
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, null)
+        if (!bytesRead) break
+        chunks.push(buffer.subarray(0, bytesRead))
+        total += bytesRead
+        if (total > MAX_LOG_BYTES) throw oversizedLog()
+      }
+      const text = Buffer.concat(chunks).toString("utf8")
+      lines = text.split("\n").filter(Boolean).filter((line) => {
+        let parsed
+        try { parsed = JSON.parse(line) } catch { return false }
+        // Retain only lines already in exact sanitized form for
+        // this site: anything planted, legacy or hand-edited is
+        // dropped instead of being carried into a support file.
+        return retainLine(parsed, line)
+      })
+    } catch (error) {
+      throw error?.message?.startsWith("BROWSER_DIAGNOSTICS_")
+        ? error : unsafe()
+    } finally { await handle?.close().catch(() => {}) }
   }
   lines = [...(limit > 1 ? lines.slice(-(limit - 1)) : []), entry]
   const temporary = join(dir, `.${siteId}.${randomUUID()}.tmp`)
@@ -413,12 +532,20 @@ async function appendJsonlLogNow(path, siteId, entry, limit, retainLine) {
     try { await handle.writeFile(`${lines.join("\n")}\n`)
       await handle.sync().catch(() => {}) }
     finally { await handle.close() }
+    // H43-11: re-verify lock ownership by token immediately
+    // before the rename; a reclaimed lock means another appender
+    // owns rotation now and this write must not overwrite it.
+    if (verifyLock && !await verifyLock())
+      throw new Error("BROWSER_DIAGNOSTICS_LOCK_LOST: diagnostics "
+        + "lock ownership was lost before rotation (inner stage "
+        + "diagnostics-lock), so this entry was not written and the "
+        + "current log was left to its owner")
     // Rename replaces the directory entry itself, so a log swapped
     // for a symlink after the check above is replaced, not followed.
     await renameAtomic(temporary, path, { renameImpl: rename })
   } catch (error) {
     try { await unlink(temporary) } catch { /* already gone */ }
-    throw error?.message?.startsWith("BROWSER_DIAGNOSTICS_UNSAFE") ? error : unsafe()
+    throw error?.message?.startsWith("BROWSER_DIAGNOSTICS_") ? error : unsafe()
   }
   return path
 }

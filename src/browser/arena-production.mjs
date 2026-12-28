@@ -200,6 +200,9 @@ export function arenaDispatchRefusal(error, decision, lifecycle = null) {
     arenaRouting: { value: arenaRouting, configurable: true },
     ...(sectionSwitch
       ? { sectionSwitch: { value: sectionSwitch, configurable: true } }
+      : {}),
+    ...(typeof error.innerStage === "string"
+      ? { innerStage: { value: error.innerStage, configurable: true } }
       : {})
   })
   return error
@@ -255,9 +258,12 @@ export async function guardArenaDispatch({ decision, switcher = null,
       || (decision.modelLabel
         && identity.label !== decision.modelLabel.trim())
       || guard.dispatchEligible !== true)
-    throw arenaDispatchRefusal(new Error(
+    throw arenaDispatchRefusal(Object.assign(new Error(
       "BROWSER_ARENA_IDENTITY_DRIFT: guarded Arena identity does not "
       + "match the routed section/label; nothing was substituted"),
+      { innerStage: !identity ? "arena-identity-none"
+          : identity.section !== decision.targetSection
+            ? "arena-identity-section" : "arena-identity-label" }),
       decision)
   return freeze({ section: guard.section, guardVerified: true,
     identityScopeKey: identity.scopeKey ?? null })

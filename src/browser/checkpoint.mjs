@@ -116,11 +116,32 @@ const CHECKPOINT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[
 const TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:\/-]{0,127}$/
 const CODE = /^[A-Z][A-Z0-9_]{2,63}$/
 
-export function checkpointError(code, detail) {
+export function checkpointError(code, detail,
+  { innerStage = null, nextStep = null, dispatchState = null } = {}) {
   const error = new Error(detail ? `${code}: ${detail}` : code)
   Object.defineProperties(error, {
     checkpointCode: { value: code, configurable: true },
-    resumable: { value: code !== "BROWSER_CHECKPOINT_CORRUPT", configurable: true }
+    resumable: { value: code !== "BROWSER_CHECKPOINT_CORRUPT", configurable: true },
+    // Exact where/next-step for the bug monitor: which checkpoint
+    // operation refused, and what the caller must do instead of
+    // retrying blindly (re-read, reconcile, never resend).
+    ...(innerStage ? { innerStage: { value: innerStage, configurable: true } } : {}),
+    ...(nextStep ? { nextStep: { value: nextStep, configurable: true } } : {}),
+    // Cycle 40 H39-1: exact dispatch proof rides the error, as on
+    // stall errors. An uncertain checkpoint turn stamps
+    // dispatchState "uncertain" (and no dispatchAttempted boolean:
+    // unknown stays unknown, never false) so the monitor/host
+    // faces preserve do-not-resend instead of guessing from the
+    // message text. Only the closed stamp values survive.
+    ...(["not-dispatched", "dispatched", "uncertain"]
+        .includes(dispatchState)
+      ? { dispatchState: { value: dispatchState, configurable: true },
+          ...(dispatchState === "uncertain"
+            ? { dispatched: { value: null, configurable: true } }
+            : { dispatchAttempted: {
+                value: dispatchState === "dispatched",
+                configurable: true } }) }
+      : {})
   })
   return error
 }
@@ -281,8 +302,17 @@ export function validateCheckpoint(value) {
   hashField(history.expectedHash, "history.expectedHash", { nullable: true })
   intField(history.answerCount, "history.answerCount", 0, 100_000)
   hashList(history.answerHashes, "history.answerHashes", MAX_ANSWER_HASHES)
-  if (history.answerHashes.length > history.answerCount)
-    throw invalid("history.answerHashes exceeds history.answerCount")
+  // Same exact-tail rule as messageHashes (cycle 60 H59-11): the
+  // stored tail is exactly min(answerCount, MAX_ANSWER_HASHES).
+  // A truncated or absent tail (answerCount 200, no hashes) was
+  // accepted, so resume/reconcile offset proofs ran against a
+  // tail that never proved the answers it claimed to cover.
+  if (history.answerHashes.length
+      !== Math.min(history.answerCount, MAX_ANSWER_HASHES))
+    throw checkpointError("BROWSER_CHECKPOINT_INVALID",
+      `history.answerHashes is not the bounded tail of history.answerCount (answerCount=${history.answerCount}, stored=${history.answerHashes.length}, expected=${Math.min(history.answerCount, MAX_ANSWER_HASHES)}); the truncated answer tail is refused, never trusted as a partial proof`,
+      { innerStage: "checkpoint-validate-answer-tail",
+        nextStep: "do not resume or dispatch from this checkpoint; rebuild it from exact tab/host evidence with the full bounded answer-hash tail, or start a new conversation" })
 
   if (value.pendingToolCall !== null) {
     const pending = value.pendingToolCall
@@ -498,6 +528,20 @@ export async function privateDirectory(path, { create = true } = {}) {
   }
 }
 
+// Internal-resume evidence (H66-1): a checkpoint stamped with a
+// chunk-part/ack/marker/guard repair kind proves an internal turn
+// was queued or landed whose state machine a restart cannot resume,
+// so the exact request must never be resent as fresh. That holds in
+// every phase except "switched", whose internal phase is carried by
+// its live child checkpoint. This is distinct from
+// requiresReconciliation below: a completed internal turn's outcome
+// is recorded and a ready internal stamp may be provably
+// undispatched, yet both are evidence housekeeping must retain and
+// expiry must fail closed on, never silently skip or prune.
+export function isInternalResumeEvidence(checkpoint) {
+  return checkpoint?.phase !== "switched"
+    && INTERNAL_RESUME_KINDS.includes(checkpoint?.internalPhase?.kind)
+}
 // Capacity eviction eligibility: terminal checkpoints have no
 // resume value, and a clean ready checkpoint (turn boundary, no
 // pending tool call, no stall) is the least valuable live state.
@@ -508,8 +552,7 @@ function isEvictable(checkpoint) {
   // evidence (the repair/chunk state a restart must fail closed
   // on), never evictable like a clean ready boundary.
   return (TERMINAL.has(checkpoint.phase)
-      && !(checkpoint.phase === "completed"
-        && INTERNAL_RESUME_KINDS.includes(checkpoint.internalPhase?.kind)))
+      && !isInternalResumeEvidence(checkpoint))
     || (checkpoint.phase === "ready" && !checkpoint.pendingToolCall && !checkpoint.stall
       && (!checkpoint.internalPhase || checkpoint.internalPhase.kind === "host"))
 }
@@ -892,7 +935,9 @@ export class CheckpointStore {
       throw sequenceConflict(
         `checkpoint sequence moved from ${expected} to ${current.sequence}; re-read it before writing`)
     if (checkpoint.sequence !== current.sequence + 1)
-      throw checkpointError("BROWSER_CHECKPOINT_CONFLICT", "checkpoint sequence must advance by exactly one")
+      throw checkpointError("BROWSER_CHECKPOINT_CONFLICT", "checkpoint sequence must advance by exactly one",
+        { innerStage: "checkpoint-cas",
+          nextStep: "re-read the checkpoint and re-decide from the stored sequence; never force a stale write over newer resume state" })
     // Identity is immutable in place: re-binding to another agent,
     // model, profile, conversation or lifetime requires a new linked
     // checkpoint (explicit switch / rebind), never a mutator rewrite.
@@ -906,11 +951,15 @@ export class CheckpointStore {
       || checkpoint.agentHash !== current.agentHash
       || checkpoint.modelId !== current.modelId
       || checkpoint.parentCheckpointId !== current.parentCheckpointId)
-      throw checkpointError("BROWSER_CHECKPOINT_CONFLICT", "checkpoint identity fields are immutable")
+      throw checkpointError("BROWSER_CHECKPOINT_CONFLICT", "checkpoint identity fields are immutable",
+        { innerStage: "checkpoint-cas",
+          nextStep: "create a new linked checkpoint for the new agent/model/lifetime; never rewrite identity in place" })
     if (checkpoint.phase !== current.phase
       && !CHECKPOINT_TRANSITIONS[current.phase].includes(checkpoint.phase))
       throw checkpointError("BROWSER_CHECKPOINT_CONFLICT",
-        `phase transition ${current.phase} -> ${checkpoint.phase} is not allowed; an uncertain turn is reconciled, never resent`)
+        `phase transition ${current.phase} -> ${checkpoint.phase} is not allowed; an uncertain turn is reconciled, never resent`,
+        { innerStage: "checkpoint-cas",
+          nextStep: "reconcile the stored phase from tab evidence before any new dispatch; never move an uncertain turn back to a dispatchable phase" })
     return this.#writeAtomic(checkpoint)
   }
   // Read-modify-write one checkpoint. The mutator receives a deep
@@ -922,19 +971,45 @@ export class CheckpointStore {
   // mutators are field assignments) and must not itself update the
   // same checkpoint. Non-sequence conflicts (terminal, illegal
   // transition, identity rewrite) are never retried.
-  async update(siteId, checkpointId, mutator) {
+  //
+  // Compare-and-swap form: with { expectedSequence }, the write
+  // lands only on exactly the checkpoint version the caller based
+  // its decision on. The retry-merge above is unsafe for stall
+  // transitions: re-applying a stale patch (phase + stall record
+  // decided before a concurrent writer recorded an uncertain
+  // dispatch) over the fresh checkpoint erases that uncertainty
+  // through a legal transition edge (dispatched-uncertain -> ready
+  // / paused-challenge), and the turn can then be resent. A CAS
+  // mismatch fails closed instead, on the first read and on every
+  // retry draft, so the caller re-reads and re-decides from the
+  // stored state (uncertainty intact) rather than overwriting it.
+  async update(siteId, checkpointId, mutator, { expectedSequence = null } = {}) {
+    if (expectedSequence !== null
+      && (!Number.isInteger(expectedSequence) || expectedSequence < 0))
+      throw invalid("expectedSequence must be a non-negative integer or null")
     const key = `${this.root}\0${siteId}\0${checkpointId}`
     if (updateContext.getStore()?.has(key))
       throw checkpointError("BROWSER_CHECKPOINT_CONFLICT",
         "checkpoint update mutator re-entered update for the same checkpoint")
     return updateContext.run(new Set([...(updateContext.getStore() ?? []), key]),
-      () => this.#scoped(() => this.#updateWithRetry(siteId, checkpointId, mutator)))
+      () => this.#scoped(() =>
+        this.#updateWithRetry(siteId, checkpointId, mutator, expectedSequence)))
   }
-  async #updateWithRetry(siteId, checkpointId, mutator) {
+  async #updateWithRetry(siteId, checkpointId, mutator, expectedSequence = null) {
     for (let attempt = 0; ; attempt++) {
       const current = await this.load(siteId, checkpointId, { allowExpired: true })
+      if (expectedSequence !== null && current.sequence !== expectedSequence) {
+        const error = checkpointError("BROWSER_CHECKPOINT_CONFLICT",
+          `checkpoint changed since it was read (sequence ${expectedSequence} -> ${current.sequence}, now ${current.phase}); the stale write was not applied and nothing was resent`,
+          { innerStage: "checkpoint-cas",
+            nextStep: "re-read the checkpoint and re-decide from the stored state; reconcile an uncertain turn from tab evidence, never resend it" })
+        Object.defineProperty(error, "casConflict", { value: true, configurable: true })
+        throw error
+      }
       if (TERMINAL.has(current.phase))
-        throw checkpointError("BROWSER_CHECKPOINT_CONFLICT", `checkpoint is ${current.phase} and terminal; it cannot be mutated`)
+        throw checkpointError("BROWSER_CHECKPOINT_CONFLICT", `checkpoint is ${current.phase} and terminal; it cannot be mutated`,
+          { innerStage: "checkpoint-cas",
+            nextStep: "start a new checkpoint for new work; a terminal checkpoint is evidence, never a reusable dispatch slot" })
       const next = JSON.parse(JSON.stringify(current))
       const patch = await mutator(next)
       if (isPlainObject(patch)) Object.assign(next, patch)
@@ -955,8 +1030,9 @@ export class CheckpointStore {
       }
     }
   }
-  async transition(siteId, checkpointId, phase, patch = {}) {
-    return this.update(siteId, checkpointId, (next) => { next.phase = phase; Object.assign(next, patch) })
+  async transition(siteId, checkpointId, phase, patch = {}, options = {}) {
+    return this.update(siteId, checkpointId,
+      (next) => { next.phase = phase; Object.assign(next, patch) }, options)
   }
   // Record a tool-call boundary: the host presents the exact history
   // (message hashes), the pending tool call awaiting its result, the
@@ -1048,6 +1124,7 @@ export class CheckpointStore {
           profileHash: checkpoint.profileHash,
           hasPendingToolCall: !!checkpoint.pendingToolCall,
           internalKind: checkpoint.internalPhase?.kind ?? null,
+          internalResumeEvidence: isInternalResumeEvidence(checkpoint),
           requiresReconciliation: requiresReconciliation(checkpoint),
           evictable: isEvictable(checkpoint)
         })
@@ -1064,19 +1141,22 @@ export class CheckpointStore {
     }
     return entries
   }
-  // Prune only expired checkpoints. Corrupt files and checkpoints
-  // whose turn still requires reconciliation are evidence and are
-  // never deleted by housekeeping, even after expiry (expiry
-  // refuses resume; it does not erase the proof a turn may have
-  // landed — explicit deletion only). Terminal/clean-ready
-  // eviction happens only under capacity pressure in create.
+  // Prune only expired checkpoints. Corrupt files, checkpoints
+  // whose turn still requires reconciliation, and internal-resume
+  // evidence (H66-1: a completed chunk-part or ready repair stamp)
+  // are evidence and are never deleted by housekeeping, even after
+  // expiry (expiry refuses resume; it does not erase the proof a
+  // turn may have landed — explicit deletion only). Terminal/
+  // clean-ready eviction happens only under capacity pressure in
+  // create.
   async prune(siteId) {
     return this.#scoped(() => this.#prune(siteId))
   }
   async #prune(siteId) {
     let removed = 0
     for (const entry of await this.list(siteId)) {
-      if (entry.corrupt || !entry.expired || entry.requiresReconciliation) continue
+      if (entry.corrupt || !entry.expired || entry.requiresReconciliation
+        || entry.internalResumeEvidence) continue
       // Re-prove under the per-checkpoint lock, like eviction: a
       // checkpoint that moved since listing (e.g. an expired ready
       // checkpoint a writer just took to dispatched-uncertain) is
@@ -1094,7 +1174,8 @@ export class CheckpointStore {
           }
           if (current.sequence !== entry.sequence
             || this.clock() < current.expiresAt
-            || requiresReconciliation(current)) return false
+            || requiresReconciliation(current)
+            || isInternalResumeEvidence(current)) return false
           await rm(this.pathFor(siteId, entry.checkpointId), { force: true })
           return true
         })
@@ -1173,6 +1254,10 @@ export function verifyResume(checkpoint, {
     // Exact history alone never proves a resend safe while the
     // previous dispatch outcome is unrecorded (see
     // requiresReconciliation above).
-    requiresReconciliation: requiresReconciliation(checkpoint)
+    requiresReconciliation: requiresReconciliation(checkpoint),
+    // Internal-resume evidence (H66-1) blocks an exact resend even
+    // when the outcome is recorded (completed) or the stamp is
+    // ready: the internal state machine cannot resume after restart.
+    internalResumeEvidence: isInternalResumeEvidence(checkpoint)
   }
 }

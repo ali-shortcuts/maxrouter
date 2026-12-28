@@ -14,9 +14,16 @@ export const CONFIRMATION_MAX_CONNECTIONS = 16
 
 // Browser sign-in receives an empty confirmation only. The explicitly chosen
 // cookie-import flows accept bounded own-site text or a legacy file on loopback.
-export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeoutMs = CONFIRMATION_BODY_TIMEOUT_MS, validate, importCookies, mappingRequired = false, guestOnly = false, manualGoogle = false, pasteCookies = false, cookieFirst = false, mappingObservation = null, accessNotice = null, candidateNotice = false }) {
+export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeoutMs = CONFIRMATION_BODY_TIMEOUT_MS, validate, importCookies, mappingRequired = false, guestOnly = false, manualGoogle = false, pasteCookies = false, cookieFirst = false, mappingObservation = null, accessNotice = null, candidateNotice = false, mappingDetail = null }) {
   const bodyDeadlineMs = Number.isFinite(bodyTimeoutMs) && bodyTimeoutMs > 0
-    ? bodyTimeoutMs : CONFIRMATION_BODY_TIMEOUT_MS
+    ? Math.min(bodyTimeoutMs, 2_147_483_647) : CONFIRMATION_BODY_TIMEOUT_MS
+  // Same bound for the page expiry (beyond-cap H77 lower): an
+  // invalid or overflowing timeoutMs (0, negative, NaN, Infinity,
+  // >2^31-1) made setTimeout fire after ~1 ms, expiring the helper
+  // before the user could sign in. Invalid values fall back to the
+  // 30-minute default; huge finite values are capped, never wrapped.
+  const expiryMs = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? Math.min(timeoutMs, 2_147_483_647) : 1_800_000
   if (manualGoogle && importCookies || pasteCookies && typeof importCookies !== "function") throw new Error("INVALID_BROWSER_AUTH_MODE")
   // Deferred helper callbacks fire from the HTTP handler, outside
   // the connect action's async context: re-enter its flowKey so
@@ -36,6 +43,39 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
   // caller supplies a label derived from site/host data.
   const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char])
   const safeLabel = escapeHtml(label)
+  // Fail-closed descriptor (G4F/AskAI/T3/Infinall): fixed local text
+  // from sites.mjs naming site/why/next step/innerStage. When present
+  // it is the terminal connect verdict; an access/challenge/login
+  // observation rides as observedGateCode, never as the headline code.
+  const detail = mappingDetail && typeof mappingDetail.message === "string"
+    && typeof mappingDetail.innerStage === "string" ? mappingDetail : null
+  const mappingError = (suffix = "", observedGateCode = null) => {
+    if (!detail) return new Error("BROWSER_MAPPING_REQUIRED")
+    return Object.assign(new Error(detail.message
+      + (suffix ? ` ${suffix}` : "")), {
+      code: "BROWSER_MAPPING_REQUIRED", innerStage: detail.innerStage,
+      nextStep: detail.nextStep ?? null, unsupportedByDesign: true,
+      dispatchAttempted: false, notDispatched: true,
+      automaticRetry: false,
+      ...(observedGateCode ? { observedGateCode } : {})
+    })
+  }
+  const detailText = detail
+    ? ` ${detail.message} Inner stage: ${detail.innerStage}.` : ""
+  // H73-7: a success/cancel response whose client disconnected
+  // (tab closed, socket reset) may never invoke the res.end
+  // callback, which hung completion until the 30-minute helper
+  // expiry even though validation had already succeeded. Settle
+  // on whichever comes first: flush, socket close, or an
+  // already-destroyed response. The page is best-effort; the
+  // settlement is the outcome.
+  const endThen = (res, body, done) => {
+    let called = false
+    const once = () => { if (!called) { called = true; done() } }
+    if (res.destroyed || res.writableEnded) { once(); return }
+    res.once?.("close", once)
+    try { res.end(body, once) } catch { once() }
+  }
   const recovery = (res, status, message, settleError = null, finished = false) => {
     // A late result after cancel/timeout settles nothing and writes
     // nothing: the setup is already finished and its connections
@@ -58,10 +98,8 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
     // reused by the next Connect; nothing is connected or sent.
     const body = `<!doctype html><meta charset="utf-8"><title>Connection not ready</title><h1>Connection not ready</h1><p role="status">${text}</p><p>No chat message was sent by this confirmation check.${settleError || finished ? " This attempt has finished; return to your host. The isolated profile is preserved and reused by the next Connect for this site." : " Returning to the connection page does not retry validation or start a new browser."}</p>${finished ? "" : `<a href="${route}">Back to connection</a>${settleError ? "" : `<form method="post" action="${route}/cancel"><button type="submit">Cancel connection</button></form>`}`}`
     try {
-      if (res.writableEnded || res.destroyed) {
-        if (settleError) finish(settleError)
-      } else if (settleError) res.end(body, () => finish(settleError))
-      else res.end(body)
+      if (settleError) endThen(res, body, () => finish(settleError))
+      else if (!res.writableEnded && !res.destroyed) res.end(body)
     } catch {
       // Write failed (client gone): a terminal report still settles
       // the host flow instead of hanging until helper expiry.
@@ -107,7 +145,7 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
     }
     if (req.method === "GET" && !isImport && !isCancel) {
       res.setHeader("Content-Type", "text/html; charset=utf-8")
-      const mappingNotice = mappingRequired ? `<h2>Chat integration not configured</h2><p>BROWSER_MAPPING_REQUIRED: This is not a Google sign-in error. ${pasteCookies && cookieFirst ? "Cookie entry is step 1: a valid own-site paste starts the isolated browser so the page can be observed for mapping (sign-in state is not proven by observation)." : pasteCookies ? "No website browser has been started by this cookie-entry method." : mappingObservation === "browser" ? "The website browser is open for manual sign-in and inspection only: sign in yourself there, including Continue with Google only if the website offers it. The Observe button below only reports which generic controls are visible; it does not connect chat and sends nothing." : "The website browser is open for sign-in and inspection only."} This is not a successful plugin connection. A reviewed selector map is still required (docs/BROWSER-MAPPING.md). Repeated sign-in or cookie import will not fix the missing map.</p>` : ""
+      const mappingNotice = mappingRequired ? `<h2>Chat integration not configured</h2><p>BROWSER_MAPPING_REQUIRED: This is not a Google sign-in error. ${pasteCookies && cookieFirst ? "Cookie entry is step 1: a valid own-site paste starts the isolated browser so the page can be observed for mapping (sign-in state is not proven by observation)." : pasteCookies ? "No website browser has been started by this cookie-entry method." : mappingObservation === "browser" ? "The website browser is open for manual sign-in and inspection only: sign in yourself there, including Continue with Google only if the website offers it. The Observe button below only reports which generic controls are visible; it does not connect chat and sends nothing." : "The website browser is open for sign-in and inspection only."} This is not a successful plugin connection. A reviewed selector map is still required (docs/BROWSER-MAPPING.md). Repeated sign-in or cookie import will not fix the missing map.${escapeHtml(detailText)}</p>` : ""
       const candidateNoticeHtml = candidateNotice ? `<h2>Candidate driver — live proof pending</h2><p>This site uses a candidate structural driver: connection confirms only when every locator validates uniquely on the current signed-in page, and chat stays fail-closed with zero dispatch on any ambiguity, drift, Terms or challenge. liveChatVerified is false; live plugin proof is pending owner sign-in. No model is claimed before that validation.</p>` : ""
       const accessNoticeHtml = accessNotice ? `<h2>Website access stop</h2><p role="alert">${escapeHtml(accessNotice)}</p>` : ""
       const cookieForm = pasteCookies
@@ -116,7 +154,7 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
         ? `<h2>Cookie import unavailable</h2><p>Cookie import is unavailable until the chat map is configured. No cookie file is needed or accepted in this setup-only state. Do not extract cookies or repeat Google sign-in to fix BROWSER_MAPPING_REQUIRED. Cancel this setup; a reviewed chat map must be implemented before either connection method can succeed.</p>`
         : `<h2>Import your own site-session cookies</h2><p>Choose a JSON cookie export for this site only. Never upload Google cookies or another person's session. The file is imported only into the local isolated browser, not saved in host credentials or sent to a remote API. Prefer browser sign-in if unsure.</p><form method="post" action="${route}/cookies" enctype="multipart/form-data"><input type="file" name="cookies" accept=".json,application/json" required><button>Import into local browser</button></form>` : ""
       if (pasteCookies) {
-        res.end(`<!doctype html><meta charset="utf-8"><title>Site cookie entry</title><h1>${safeLabel}: site cookie entry</h1>${candidateNoticeHtml}${mappingRequired ? cookieFirst ? '<p role="status">BROWSER_MAPPING_REQUIRED: Chat integration is incomplete. Cookie entry is accepted as step 1: it applies the paste in an isolated profile so the page can be observed (sign-in state is not proven by observation). Confirming reports what the live page shows; it does not connect chat.</p>' : '<p role="status">BROWSER_MAPPING_REQUIRED: Chat integration is incomplete. Cookie entry and confirmation are disabled; cookies cannot repair a missing map. No website browser was opened.</p>' : ""}${cookieForm}<form method="post" action="${route}"><button type="submit"${mappingRequired && !cookieFirst ? " disabled" : ""}>Confirm session and discover models</button></form><form method="post" action="${route}/cancel"><button type="submit">Cancel connection</button></form><p>${mappingRequired && cookieFirst ? "Confirmation observes the page (sign-in state not proven) without sending a chat and reports what is visible. Import alone does not prove a valid session." : "Confirmation reads usable chat/models without sending a chat. Import alone does not prove a valid session."} This local page expires after ${Math.max(1, Math.round(timeoutMs / 60000))} minutes; no cookie value is echoed or saved in host credentials.</p>`)
+        res.end(`<!doctype html><meta charset="utf-8"><title>Site cookie entry</title><h1>${safeLabel}: site cookie entry</h1>${candidateNoticeHtml}${mappingRequired ? cookieFirst ? '<p role="status">BROWSER_MAPPING_REQUIRED: Chat integration is incomplete. Cookie entry is accepted as step 1: it applies the paste in an isolated profile so the page can be observed (sign-in state is not proven by observation). Confirming reports what the live page shows; it does not connect chat.</p>' : '<p role="status">BROWSER_MAPPING_REQUIRED: Chat integration is incomplete. Cookie entry and confirmation are disabled; cookies cannot repair a missing map. No website browser was opened.</p>' : ""}${cookieForm}<form method="post" action="${route}"><button type="submit"${mappingRequired && !cookieFirst ? " disabled" : ""}>Confirm session and discover models</button></form><form method="post" action="${route}/cancel"><button type="submit">Cancel connection</button></form><p>${mappingRequired && cookieFirst ? "Confirmation observes the page (sign-in state not proven) without sending a chat and reports what is visible. Import alone does not prove a valid session.${escapeHtml(detailText)}" : "Confirmation reads usable chat/models without sending a chat. Import alone does not prove a valid session."} This local page expires after ${Math.max(1, Math.round(expiryMs / 60000))} minutes; no cookie value is echoed or saved in host credentials.</p>`)
         return
       }
       const googleNotice = manualGoogle ? `<h2>Manual Google sign-in</h2><p>Click the website's Google option yourself, only if the website offers it. Complete sign-in manually in the isolated website browser, not on this helper page. The plugin does not click Google, collect Google passwords, intercept tokens or import cookies for this method. If Google is not offered, cancel; no guest or cookie fallback is started. Confirmation checks usable chat and models, not Google identity. ${mappingRequired ? "The chat map is still missing; Google sign-in cannot repair it or enable confirmation." : "After manual sign-in, open the site's text chat and return here to confirm."}</p>` : ""
@@ -129,7 +167,7 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
           ? "Import your own site file below first. The separate fresh browser can remain blank until import; then check the website and complete any required consent manually. Import may still reach a website login gate; it does not guarantee a valid session."
           : manualGoogle ? "Complete Google sign-in manually inside the website only if offered. If unavailable, cancel this setup. Do not enter a password or cookie into this helper."
           : guestOnly ? "Guest access: no Google sign-in is required for this connection. Complete the website's language, welcome and consent screens yourself, then open its text chat." : "Sign in on the website if required. Use its Google option only if offered, or guest access where allowed. Complete the website's language, welcome and consent screens yourself, then open its text chat."
-      res.end(`<!doctype html><meta charset="utf-8"><title>MaxRouter Confirm — ${safeLabel}</title><h1>MaxRouter Confirm — ${safeLabel}: ${mappingRequired ? "browser setup only" : candidateNotice ? "connect browser (candidate, live proof pending)" : "connect browser"}</h1>${mappingNotice}${candidateNoticeHtml}${accessNoticeHtml}${googleNotice}${pasteCookies ? "" : sessionNotice}<h2>${pasteCookies ? "Local cookie entry" : "One window, two tabs"}</h2><ol><li>This is the MaxRouter Confirm tab. It is not Google sign-in, does not accept passwords, and is not where security verification happens.</li><li>${pasteCookies ? "After a valid cookie import, switch to the website tab in this same window." : "Switch to the website tab in this same MaxRouter window for any security verification and sign-in — only there."} It uses an isolated profile, not your personal Chrome profile; an empty browser profile is expected. Your personal Chrome is not used.</li><li>Do not sign in to Chrome or enable Chrome sync. ${access}</li><li>${mappingRequired && mappingObservation === "browser" ? "Return to this Confirm tab and choose Observe page: it reports generic visible controls only and returns BROWSER_MAPPING_REQUIRED; it does not connect chat." : `Return to this Confirm tab to confirm the session and discover models${mappingRequired ? " after a verified chat map is available; confirmation is currently disabled" : ""}.`}</li></ol>${cookieForm}<form method="post" action="${route}"><button type="submit"${mappingRequired && mappingObservation !== "browser" ? ' disabled aria-disabled="true"' : ""}>${mappingRequired && mappingObservation === "browser" ? "Observe page and report (chat map missing)" : "Confirm session and discover models"}</button></form><form method="post" action="${route}/cancel"><button type="submit">Cancel connection</button></form><p>Repeated Connect clicks reuse the same pending setup for this site. Cancel closes this setup's browser window; a preserved signed-in profile is kept for the next Connect, and your personal Chrome profile is unchanged. Confirmation reads the model picker but sends no chat message. A verified selector map is required. This page expires after ${Math.max(1, Math.round(timeoutMs / 60000))} minutes.</p>`)
+      res.end(`<!doctype html><meta charset="utf-8"><title>MaxRouter Confirm — ${safeLabel}</title><h1>MaxRouter Confirm — ${safeLabel}: ${mappingRequired ? "browser setup only" : candidateNotice ? "connect browser (candidate, live proof pending)" : "connect browser"}</h1>${mappingNotice}${candidateNoticeHtml}${accessNoticeHtml}${googleNotice}${pasteCookies ? "" : sessionNotice}<h2>${pasteCookies ? "Local cookie entry" : "One window, two tabs"}</h2><ol><li>This is the MaxRouter Confirm tab. It is not Google sign-in, does not accept passwords, and is not where security verification happens.</li><li>${pasteCookies ? "After a valid cookie import, switch to the website tab in this same window." : "Switch to the website tab in this same MaxRouter window for any security verification and sign-in — only there."} It uses an isolated profile, not your personal Chrome profile; an empty browser profile is expected. Your personal Chrome is not used.</li><li>Do not sign in to Chrome or enable Chrome sync. ${access}</li><li>${mappingRequired && mappingObservation === "browser" ? "Return to this Confirm tab and choose Observe page: it reports generic visible controls only and returns BROWSER_MAPPING_REQUIRED; it does not connect chat." : `Return to this Confirm tab to confirm the session and discover models${mappingRequired ? " after a verified chat map is available; confirmation is currently disabled" : ""}.`}</li></ol>${cookieForm}<form method="post" action="${route}"><button type="submit"${mappingRequired && mappingObservation !== "browser" ? ' disabled aria-disabled="true"' : ""}>${mappingRequired && mappingObservation === "browser" ? "Observe page and report (chat map missing)" : "Confirm session and discover models"}</button></form><form method="post" action="${route}/cancel"><button type="submit">Cancel connection</button></form><p>Repeated Connect clicks reuse the same pending setup for this site. Cancel closes this setup's browser window; a preserved signed-in profile is kept for the next Connect, and your personal Chrome profile is unchanged. Confirmation reads the model picker but sends no chat message. A verified selector map is required. This page expires after ${Math.max(1, Math.round(expiryMs / 60000))} minutes.</p>`)
       return
     }
     if (req.method !== "POST" || req.headers.origin !== origin || !isImport && (Number(req.headers["content-length"] || 0) > 0 || req.headers["transfer-encoding"])) {
@@ -141,7 +179,7 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
       // and the settled flag blocks any second settlement.
       if (settled) { recovery(res, 409, "This connection setup has already finished. Return to your host and start a new Connect if you still want to connect; cancelling, confirming or importing again cannot reopen this setup.", null, true); return }
       res.setHeader("Content-Type", "text/plain; charset=utf-8")
-      res.end("Connection cancelled. Return to your host. Only this pending setup is being closed; your personal Chrome profile is unchanged.",
+      endThen(res, "Connection cancelled. Return to your host. Only this pending setup is being closed; your personal Chrome profile is unchanged.",
         () => finish(new Error("BROWSER_SIGN_IN_CANCELLED")))
       return
     }
@@ -188,26 +226,33 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
           if (accessCode === "BROWSER_ACCESS_DENIED" || accessCode === "BROWSER_RATE_LIMITED") {
             const status = accessCode === "BROWSER_ACCESS_DENIED" ? "HTTP 403" : "HTTP 429"
             recovery(res, 409, accessCode === "BROWSER_RATE_LIMITED"
-              ? `${accessCode}: ${label} returned ${status} before sign-in, so Continue with Google was not reached. Wait until normal access is restored, then explicitly reconnect; do not rotate session, profile or account, do not re-paste cookies, and do not resend. The isolated profile is preserved and reused by the next Connect. MaxRouter will not bypass, solve, reload or retry the access stop, and no cookie or guest fallback was started. BROWSER_MAPPING_REQUIRED also applies: chat is unavailable until a reviewed chat map is configured. No chat was sent. This stage was recorded in the local bug monitor (maxrouter-bugs.jsonl for ${label}) with no credentials, cookies or page content.`
-              : `${accessCode}: ${label} returned ${status} before sign-in, so Continue with Google was not reached. The isolated profile is preserved and reused by the next Connect; complete any ordinary website check yourself in the browser window before choosing Observe, or stop. MaxRouter will not bypass, solve, reload or retry the access stop, and no cookie or guest fallback was started. BROWSER_MAPPING_REQUIRED also applies: chat is unavailable until a reviewed chat map is configured. No chat was sent. This stage was recorded in the local bug monitor (maxrouter-bugs.jsonl for ${label}) with no credentials, cookies or page content.`, new Error(accessCode))
+              ? `${accessCode}: ${label} returned ${status} before sign-in, so Continue with Google was not reached. Wait until normal access is restored, then explicitly reconnect; do not rotate session, profile or account, do not re-paste cookies, and do not resend. The isolated profile is preserved and reused by the next Connect. MaxRouter will not bypass, solve, reload or retry the access stop, and no cookie or guest fallback was started. BROWSER_MAPPING_REQUIRED also applies: chat is unavailable until a reviewed chat map is configured. No chat was sent. This stage was recorded in the local bug monitor (maxrouter-bugs.jsonl for ${label}) with no credentials, cookies or page content.${detailText}`
+              : `${accessCode}: ${label} returned ${status} before sign-in, so Continue with Google was not reached. The isolated profile is preserved and reused by the next Connect; complete any ordinary website check yourself in the browser window before choosing Observe, or stop. MaxRouter will not bypass, solve, reload or retry the access stop, and no cookie or guest fallback was started. BROWSER_MAPPING_REQUIRED also applies: chat is unavailable until a reviewed chat map is configured. No chat was sent. This stage was recorded in the local bug monitor (maxrouter-bugs.jsonl for ${label}) with no credentials, cookies or page content.${detailText}`,
+              detail ? mappingError(`Observed access stop: ${accessCode} (HTTP ${status}); clearing it would not enable discovery or chat.`, accessCode)
+                : new Error(accessCode))
             return
           }
           if (accessCode === "BROWSER_CAPTCHA_REQUIRED" || (result?.challenge === true && !result?.observed)) {
-            recovery(res, 409, "BROWSER_CAPTCHA_REQUIRED: A CAPTCHA/bot check is showing in the isolated browser window. Complete it yourself there if you choose, then reconnect (the preserved profile is reused) and Observe again; it is never solved or bypassed automatically, and nothing was dispatched. BROWSER_MAPPING_REQUIRED also applies: chat is unavailable until a reviewed chat map is configured. No chat was sent.", new Error("BROWSER_CAPTCHA_REQUIRED"))
+            recovery(res, 409, `BROWSER_CAPTCHA_REQUIRED: A CAPTCHA/bot check is showing in the isolated browser window. Complete it yourself there if you choose, then reconnect (the preserved profile is reused) and Observe again; it is never solved or bypassed automatically, and nothing was dispatched. BROWSER_MAPPING_REQUIRED also applies: chat is unavailable until a reviewed chat map is configured. No chat was sent.${detailText}`,
+              detail ? mappingError("Observed gate: BROWSER_CAPTCHA_REQUIRED; clearing it would not enable discovery or chat.", "BROWSER_CAPTCHA_REQUIRED")
+                : new Error("BROWSER_CAPTCHA_REQUIRED"))
             return
           }
           if (result && typeof result === "object" && result.observed) {
-            recovery(res, 409, `BROWSER_MAPPING_REQUIRED: ${sessionKind}, but chat is unavailable until a reviewed chat map is configured. ${describeSessionObservation(result.observed)} No chat was sent. Restart only after the map is implemented.`, new Error("BROWSER_MAPPING_REQUIRED"))
+            recovery(res, 409, `BROWSER_MAPPING_REQUIRED: ${sessionKind}, but chat is unavailable until a reviewed chat map is configured. ${describeSessionObservation(result.observed)} No chat was sent. Restart only after the map is implemented.${detailText}`,
+              mappingError(`${sessionKind}. ${describeSessionObservation(result.observed)}`))
             return
           }
           if (result && typeof result === "object") {
             // No on-site page could be observed (off-site redirect or
             // failed read): report that plainly instead of inventing
             // absent controls or a generic not-ready.
-            recovery(res, 409, `BROWSER_MAPPING_REQUIRED: ${sessionKind}, but chat is unavailable until a reviewed chat map is configured. The page could not be observed on the site (it may have redirected to a login page), so no controls are reported. No chat was sent. Restart only after the map is implemented.`, new Error("BROWSER_MAPPING_REQUIRED"))
+            recovery(res, 409, `BROWSER_MAPPING_REQUIRED: ${sessionKind}, but chat is unavailable until a reviewed chat map is configured. The page could not be observed on the site (it may have redirected to a login page), so no controls are reported. No chat was sent. Restart only after the map is implemented.${detailText}`,
+              mappingError(`${sessionKind}. The page could not be observed on the site (it may have redirected to a login page), so no controls are reported.`))
             return
           }
-          recovery(res, 409, `BROWSER_MAPPING_REQUIRED: ${sessionKind}, but chat is unavailable until a reviewed chat map is configured. No chat was sent.`, new Error("BROWSER_MAPPING_REQUIRED"))
+          recovery(res, 409, `BROWSER_MAPPING_REQUIRED: ${sessionKind}, but chat is unavailable until a reviewed chat map is configured. No chat was sent.${detailText}`,
+            mappingError(`${sessionKind}.`))
           return
         }
         // validate() returns the discovered model count (Gap G8).
@@ -225,7 +270,7 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
         const modelCount = result
         // Finish only after the response flushes: finish() destroys
         // connections, which must not reset this success page.
-        res.end(`Browser connected. Discovered ${modelCount} enabled model${modelCount === 1 ? "" : "s"}. Return to Magpie / OpenCode.`, () => finish())
+        endThen(res, `Browser connected. Discovered ${modelCount} enabled model${modelCount === 1 ? "" : "s"}. Return to Magpie / OpenCode.`, () => finish())
     }
     checking = isImport ? "import" : "confirm"
     try {
@@ -234,7 +279,7 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
       // except the cookie-first paste flow, where a validated paste is
       // step 1 toward observing the map from the authenticated page.
       if (mappingRequired && !(pasteCookies && cookieFirst) && mappingObservation !== "browser") {
-        recovery(res, 409, "BROWSER_MAPPING_REQUIRED: No cookie input can repair a missing chat map. Cookie import and confirmation are unavailable until the site's reviewed chat map is configured. No cookie import or session validation was performed. Restart only after the map is implemented.", isImport ? null : new Error("BROWSER_MAPPING_REQUIRED"))
+        recovery(res, 409, `BROWSER_MAPPING_REQUIRED: No cookie input can repair a missing chat map. Cookie import and confirmation are unavailable until the site's reviewed chat map is configured. No cookie import or session validation was performed. Restart only after the map is implemented.${detailText}`, isImport ? null : mappingError("No cookie import or session validation was performed."))
         return
       }
       if (isImport) {
@@ -334,7 +379,17 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
         "malformed-row", "malformed-segment", "missing-domain",
         "missing-name", "not-text", "partitioned-cookie",
         "paste-too-large", "prefix-rule", "too-many-cookies",
-        "unknown-attribute", "unmatched-quote", "wrong-site"])
+        "unknown-attribute", "unmatched-quote", "wrong-site",
+        // Bulk paste whose known session row dropped: the rule
+        // names the stage plus the inner reason (cookies.mjs).
+        "session-row-ambiguous-expiry", "session-row-ambiguous-path",
+        "session-row-bad-domain", "session-row-bad-expiry-type",
+        "session-row-bad-flag-type", "session-row-bad-name",
+        "session-row-bad-path", "session-row-bad-samesite",
+        "session-row-bad-value", "session-row-cookie-too-large",
+        "session-row-expired", "session-row-expiry-too-far",
+        "session-row-malformed-row", "session-row-missing-domain",
+        "session-row-partitioned-cookie", "session-row-prefix-rule"])
       const rowDetail = Number.isInteger(error?.rowIndex)
         && error.rowIndex >= 0 && error.rowIndex < 100
         && COOKIE_RULES.has(error?.rule)
@@ -360,6 +415,21 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
                 : importCookies
                   ? `Not ready${code ? ` (${code})` : ""}. Check the website tab: finish any consent, language or sign-in screen there and open a usable text chat with models visible, then confirm again. A second import cannot be applied to this setup. No raw error or credential is shown.`
                   : `Not ready${code ? ` (${code})` : ""}. Finish sign-in, consent and language screens in the website tab, open a usable text chat with models visible, then confirm again. No cookie extraction or re-import is needed for this browser sign-in. No raw error or credential is shown.`
+      // Same predetermined-verdict rule as the inline path: with a
+      // missing chat map, an unobservable landing (off-site
+      // redirect / no usable document) reports the missing map
+      // with the navigation code named, never a generic navigation
+      // failure inviting a fresh-profile re-paste that cannot
+      // repair the map. Proven access stops keep their headline.
+      if (mappingRequired
+        && error?.message === "COOKIE_IMPORT_RESTART_REQUIRED"
+        && error.browserAccessCode === "BROWSER_NAVIGATION_FAILED") {
+        recovery(res, 409,
+          `BROWSER_MAPPING_REQUIRED: Cookie entry cannot repair the missing chat map, and chat is unavailable until a reviewed chat map is configured. The page could not be observed on the site (it may have redirected to a login page; BROWSER_NAVIGATION_FAILED), so no controls are reported. No chat was sent.${detailText}`,
+          mappingError("Cookie entry cannot repair the missing chat map. The page could not be observed on the site (it may have redirected to a login page; BROWSER_NAVIGATION_FAILED), so no controls are reported.",
+            "BROWSER_NAVIGATION_FAILED"))
+        return
+      }
       const message = error?.message === "COOKIE_IMPORT_RESTART_REQUIRED"
         ? error.browserAccessCode === "BROWSER_RATE_LIMITED"
           ? `${access ? access + " " : ""}Cookie import stopped at the rate limit for ${label}. Wait until normal access is restored, then explicitly reconnect; do not rotate session, profile or account, do not re-paste cookies, and do not resend to evade the limit. No second file can be applied to this setup. No raw error or credential is shown.`
@@ -399,7 +469,7 @@ export async function confirmationPage({ label, timeoutMs = 1_800_000, bodyTimeo
   // leave the host waiting for helper expiry: settle precisely.
   server.on("error", () => finish(new Error("BROWSER_SIGN_IN_FAILED")))
   origin = `http://127.0.0.1:${server.address().port}`
-  timer = setTimeout(() => finish(new Error("BROWSER_SIGN_IN_TIMEOUT")), timeoutMs)
+  timer = setTimeout(() => finish(new Error("BROWSER_SIGN_IN_TIMEOUT")), expiryMs)
   // Awaited bound: keep the timer ref'd. An unref'd bound lets the
   // event loop drain while this promise is still unsettled.
   return { url: `${origin}${route}`, completion, cancel: () => finish(new Error("BROWSER_SIGN_IN_CANCELLED")) }
