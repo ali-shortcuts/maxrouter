@@ -852,7 +852,16 @@ function validatedCatalogueScope(record) {
   const siteField = scopeField(record, "site", "siteId")
   const providerField = scopeField(record, "provider", "providerValue")
   if (siteField.conflict || providerField.conflict) return null
-  const site = scopeLabelValue(siteField.value, 64)
+  // Site IDs are exact reviewed identifiers, not labels: the
+  // label folding above would turn "t3-chat" into "t3 chat" and
+  // refuse every T3 catalogue as forged scope. Mirror
+  // normalizeScope: trim/lowercase only, hyphen preserved.
+  const site = siteField.value === null ? null
+    : typeof siteField.value === "string"
+      && !CONTROL.test(siteField.value)
+      && siteField.value.trim().length <= 64
+      ? siteField.value.trim().toLowerCase() || undefined
+      : undefined
   const mode = scopeLabelValue(record.mode ?? null, 64)
   const modality = scopeLabelValue(record.modality ?? null, 64)
   let provider = null

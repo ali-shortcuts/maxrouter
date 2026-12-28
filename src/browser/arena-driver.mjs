@@ -1497,13 +1497,16 @@ function arenaDom({ action, arg = {} } = {}) {
     if (matches.length !== 1)
       return { ok: false, what, count: matches.length }
     const el = matches[0]
-    if (disabledOf(el))
-      return { ok: false, what, count: 1, disabled: true }
     // Fail closed like generic clickUIControl: a programmatic
     // click must never fire through an overlay, an aria-hidden /
     // inert subtree, pointer-events:none, or a clipped /
     // off-viewport box a human could not click. Scroll into view
     // first (Playwright click semantics), then prove hit-testing.
+    // The aria-hidden/inert obstruction walk runs before the
+    // disabled check: disabledOf (H85-4) also reads those
+    // subtrees as disabled for snapshot purposes, but at click
+    // time they are obstructions with their own exact verdict
+    // (BROWSER_CONTROL_OBSTRUCTED), not a locked section.
     const obstructed = (reason) =>
       ({ ok: false, what, count: 1, obstructed: true, reason })
     for (let node = el; node; node = node.parentElement) {
@@ -1514,6 +1517,8 @@ function arenaDom({ action, arg = {} } = {}) {
       if (getComputedStyle(node).pointerEvents === "none")
         return obstructed("pointer-events-none")
     }
+    if (disabledOf(el))
+      return { ok: false, what, count: 1, disabled: true }
     try { el.scrollIntoView({ block: "nearest", inline: "nearest" }) }
     catch { /* geometry checks below decide */ }
     const rect = el.getBoundingClientRect()
@@ -2544,6 +2549,23 @@ export class ArenaCandidateDriver {
     // are unioned or any further scroll is clicked.
     const provenPressed = (snap.picker.filters ?? [])
       .filter((f) => f.pressed).map((f) => f.name).sort()
+    // Collection walks downward only, so it must start at the
+    // top: a picker reopened after a previous collection keeps
+    // its bottom scroll position, and collecting from there
+    // unioned only the bottom window yet proved "complete" at
+    // the bottom, hiding every early row from selection.
+    if (snap.picker.scroll?.scrollable
+        && snap.picker.scroll.scrollTop > 4) {
+      const scrolled = await this.#dom(page, "scrollPicker",
+        { toTop: true })
+      if (scrolled?.busy) throw arenaBusyError("picker catalogue collection")
+      if (scrolled?.stale) throw staleMutationError("scrollPicker")
+      if (!scrolled?.ok)
+        throw arenaCandidateError("BROWSER_CATALOGUE_INCOMPLETE",
+          "Arena picker could not be scrolled back to the top before catalogue collection; completeness is unproven, no partial catalogue is advertised and nothing was dispatched",
+          { notDispatched: true })
+      await this.#delayBounded(150, "scrollPicker")
+    }
     const byLabel = new Map()
     let stableWindows = 0, complete = false, provenSetSize = 0
     let droppedRows = 0, scrollerDetected = false

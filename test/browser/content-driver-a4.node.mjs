@@ -75,11 +75,21 @@ try {
 {
   const page = await pageFor("https://duck.ai", `
   <body>
-    <button data-testid="model-picker-button">M</button>
+    <button data-testid="model-picker-button" aria-expanded="false">M</button>
+    <div id="menu" style="display:none">
+      <button role="menuitemradio" data-testid="m" aria-checked="true">M</button>
+    </div>
     <form method="post"><textarea name="user-prompt"></textarea>
       <button type="button" aria-label="Send">Send</button></form>
     <script>
       window.__clicks = 0;
+      const menu = document.getElementById('menu');
+      const trigger = document.querySelector('[data-testid=model-picker-button]');
+      trigger.onclick = () => { menu.style.display = 'block';
+        trigger.setAttribute('aria-expanded', 'true'); };
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { menu.style.display = 'none';
+          trigger.setAttribute('aria-expanded', 'false'); } });
       const ta = document.querySelector('textarea');
       ta.addEventListener('input', () => {
         const flat = ta.value.replace(/\\n/g, ' ');
@@ -106,11 +116,21 @@ try {
 {
   const page = await pageFor("https://duck.ai", `
   <body>
-    <button data-testid="model-picker-button">M</button>
+    <button data-testid="model-picker-button" aria-expanded="false">M</button>
+    <div id="menu" style="display:none">
+      <button role="menuitemradio" data-testid="m" aria-checked="true">M</button>
+    </div>
     <form method="post"><textarea name="user-prompt"></textarea>
       <button type="button" aria-label="Send">Send</button></form>
     <script>
       window.__clicks = 0; window.__wiped = false;
+      const menu = document.getElementById('menu');
+      const trigger = document.querySelector('[data-testid=model-picker-button]');
+      trigger.onclick = () => { menu.style.display = 'block';
+        trigger.setAttribute('aria-expanded', 'true'); };
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { menu.style.display = 'none';
+          trigger.setAttribute('aria-expanded', 'false'); } });
       const ta = document.querySelector('textarea');
       ta.addEventListener('input', () => {
         if (!window.__wiped && ta.value === 'secret prompt') {

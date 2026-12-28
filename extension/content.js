@@ -4239,7 +4239,14 @@
     // once, and the last exact sub-stage is the timeout verdict.
     async function waitSurface(deadline, guardFn, capMs = 5000) {
       const end = Math.min(deadline, Date.now() + capMs);
+      let lastError = null;
       for (;;) {
+        // The surface wait is exhausted: the last exact sub-stage
+        // is the verdict, even when the cap and the op deadline
+        // coincide (a 5 s op against the 5 s cap must report the
+        // ambiguous/layout shape it observed, not a bare
+        // BROWSER_UI_TIMEOUT from the deadline check below).
+        if (lastError && Date.now() >= end) throw lastError;
         // Expiry of the real op deadline (not the surface cap)
         // is op-deadline before the sample, never a layout
         // verdict read past the caller's budget.
@@ -4251,6 +4258,7 @@
             || !["BROWSER_LAYOUT_CHANGED",
               "BROWSER_AMBIGUOUS_RESPONSE"].includes(error.code)
             || Date.now() >= end) throw error;
+          lastError = error;
           await sleep(Math.min(POLL_MS,
             Math.max(1, end - Date.now())));
         }

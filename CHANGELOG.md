@@ -28,6 +28,61 @@ fixes from the bug hunt (all 14 High findings); isolated test files
 (`bun test --isolate`). Full record:
 docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md.
 
+- UI gate-read bounds (CI round 3, shards 3/4/6/7): control settle
+  and gate reads use the normal 5 s class instead of 2 s, the
+  Send-enable window outlasts one slow read and retries it, picker
+  trigger re-proof settles 5 s, and the diagnostic sniffer snapshot
+  capture bound is 5 s (inside the post-expiry grace). A loaded host
+  no longer turns a slow-but-present composer/Send into
+  `BROWSER_LAYOUT_CHANGED`/`BROWSER_UI_TIMEOUT: send-enabled`, and
+  the snapshot is no longer lost to a 1 s capture bound; a control
+  that never resolves still fails closed with the same precise
+  code. Catalogue scope validation keeps hyphenated site IDs
+  exact (`t3-chat` was label-folded to unknown `t3 chat`, refusing
+  every T3 catalogue as forged scope). The loader
+  unstaged-timeout fixture now pins the current bug-monitor
+  guidance wording exactly, the already-open picker fixture
+  models a reviewed menu container, and the never-done fixture
+  keeps streaming instead of presenting a busy-stuck final answer
+  reconciliation legitimately serves.
+- Duck.ai picker cycles and rate-limit rounds (CI round 3): a fresh
+  selection that proves the exact checked row records the trigger
+  label shown beside that proof, so the dispatch-gate preserve check
+  consumes that single-use abbreviated-label proof ("6 Luna") instead
+  of paying a picker open/dismiss cycle on every gate; a changed or
+  ambiguous label still pays the full checked-state proof, and picker
+  cycles stay at two per probe. A persistent idle rate-limit alert
+  that appears after the single submit beside the stamped, cleared
+  composer with no answer growth is captured as a dispatch-bound
+  refusal: reconciliation resolves that turn site-refused and clears
+  the uncertain guard, so later deliberate rounds keep dispatching
+  and fail named `BROWSER_SITE_ERROR` instead of degrading to silent
+  zero dispatch; a banner merely found later in a possibly foreign
+  thread stays unbound and keeps the guard. Trigger re-proof reads
+  get the normal control settle bound so host load alone no longer
+  turns a slow-but-present trigger into a layout failure, and the
+  abort-aware click trial slices widen from 250 ms to 2 s: a trial
+  click's actionability proof routinely takes 400-800 ms in a
+  loaded headless browser, so the old slice could never succeed and
+  picker clicks burned their whole bound into `BROWSER_UI_TIMEOUT`
+  even though the control was usable. Exact picker-row identity
+  for attribute-identified models is now read in one in-page
+  batch instead of one locator round-trip per row (paid twice
+  per selection: open plus verify reopen), under the same
+  overall deadline, abort race and exactly-one-match rule, so
+  host load alone no longer burns a per-probe timeout in model
+  selection before dispatch; a malformed batch falls back to
+  the sequential reads and text identity is unchanged.
+- UI fixture dispatch evidence: the basic/Gemma/live-flow fixture
+  pages now render the submitted user bubble and clear the composer
+  like a real chat site, so a loaded CI runner missing the 350 ms
+  busy window no longer fails the dispatch-bound serving gate with
+  `BROWSER_CONVERSATION_CONFLICT` (final-done render variant) or
+  loses the terminal leg entirely. Diagnostic structural snapshots
+  on the error path are bounded to 1 s total, and the post-expiry
+  grace for the inner turn's precise verdict is 10 s, so a generic
+  `BROWSER_HOST_TURN_TIMEOUT` no longer masks a precise
+  `BROWSER_RESPONSE_TIMEOUT` stall verdict on a loaded host.
 - Extension content driver: the Turnstile challenge guard again
   recognises a visible `.cf-turnstile` element beside the iframe
   form; picker dispatch proof accepts a trigger unchanged since
@@ -35,12 +90,17 @@ docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md.
   element traversal preserves document order, so Arena follow-up
   history proof sees answers in the order the page renders them.
 - Unit suite runs in parallel: `test:unit` now runs
-  `bun test --isolate --parallel=4` (`--parallel` implies
-  `--isolate`; the explicit flag keeps the isolation requirement
-  visible). The suite grew from 191 to 449 files and serial runs
-  no longer fit the 20-minute CI unit-job timeout (jobs were
+  `bun test --isolate` through `scripts/test-unit.mjs`
+  (`--parallel` implies `--isolate`; the explicit flag keeps the
+  isolation requirement visible), with 4 workers off Windows and
+  2 on Windows. The suite grew from 191 to 450 files and serial
+  runs no longer fit the 20-minute CI unit-job timeout (jobs were
   cancelled at the limit); a parallel shard measured 3.16x faster
-  than serial with the same pass count. No test semantics change.
+  than serial with the same pass count. Four workers oversubscribed
+  the windows-latest runner (70 failures, many bun's default
+  5-second per-test timeout, Ubuntu legs green), so Windows gets
+  half the workers instead of a raised per-test timeout. No test
+  semantics change.
 - Final verification fixes: the CLI loads command modules lazily per
   branch, so `setup` no longer pays the full codebase parse before
   running (pinned-identity setup spawn back inside its budget, with a

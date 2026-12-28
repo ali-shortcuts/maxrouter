@@ -48,11 +48,16 @@ export async function withBoundedRead(operation, timeoutMs, fallback) {
 // reads). Unknown is never proof: expiry is the exact
 // BROWSER_UI_TIMEOUT innerStage, abort is the exact not-dispatched
 // abort, both before any dispatch this gate protects.
+// The default bound is the normal 5 s control-settle class: a 2 s
+// bound turned slow-but-present gate reads on a loaded host into
+// BROWSER_UI_TIMEOUT for controls that were in fact usable. A read
+// that never returns still fails closed with the same precise
+// stage; callers with a tighter budget pass timeoutMs explicitly.
 export async function boundedGateRead(stage, operation,
-  { timeoutMs = 2000, signal = null, stampNotDispatched = true } = {}) {
+  { timeoutMs = 5000, signal = null, stampNotDispatched = true } = {}) {
   if (signal?.aborted) throw abortedBeforeClickError(signal, stage)
   const bound = Number.isFinite(timeoutMs)
-    ? Math.min(60_000, Math.max(1, timeoutMs)) : 2000
+    ? Math.min(60_000, Math.max(1, timeoutMs)) : 5000
   let timer = null, listener = null
   try {
     return await Promise.race([
@@ -184,7 +189,7 @@ async function stampComposerElement(input, { signal = null } = {}) {
           return typeof node.__maxrouterComposerKey === "string"
             ? node.__maxrouterComposerKey : null
         } catch { return null }
-      }, key), { timeoutMs: 2000, signal })
+      }, key), { timeoutMs: 5000, signal })
   } catch (error) {
     // Abort/timeout already carry the exact stage and dispatch
     // truth; any other evaluate failure (detached element,
@@ -208,7 +213,7 @@ async function assertComposerElementStamp(input, stamp,
     () => input.evaluate((node) =>
       typeof node.__maxrouterComposerKey === "string"
         ? node.__maxrouterComposerKey : null),
-    { timeoutMs: 2000, signal })
+    { timeoutMs: 5000, signal })
   if (read === stamp) return
   throw conversationConflict("conflict-surface-drift",
     "the composer element changed during this operation (the tab may have switched account, thread or surface on the same origin); nothing was dispatched on the unproven surface",
@@ -313,6 +318,12 @@ const SNIFFER_LABELS = new Map([
   "confirm", "delete", "remove", "clear", "history", "chats"
 ].map((label) => [label,
   label.replace(/\b\w/g, (ch) => ch.toUpperCase())]))
+// Canonical busy-control names (the Duck stall diagnosis): without
+// these the snapshot dropped the one label that proves generation
+// was still running, leaving btns with no Stop among them.
+SNIFFER_LABELS.set("stop generating", "Stop generating")
+SNIFFER_LABELS.set("stop response", "Stop response")
+SNIFFER_LABELS.set("stop generation", "Stop generation")
 function snifferLabel(value) {
   if (typeof value !== "string") return null
   const trimmed = value.trim().replace(/\s+/g, " ").toLowerCase()
@@ -596,34 +607,39 @@ export async function captureStructuralSnapshot(page, selectors, { stage = null,
   const count = async (selector) => {
     if (!selector) return null
     return withBoundedRead(
-      () => page.locator(selector).filter({ visible: true }).count(), 1000, null)
+      () => page.locator(selector).filter({ visible: true }).count(), 2500, null)
   }
   const counts = {}
-  for (const [label, selector] of [["composer", selectors?.composer], ["send", selectors?.send],
+  // Counts are independent page reads: run them concurrently.
+  // Sequentially, a dozen reads each bounded at 1 s lost every
+  // count on a loaded host (each round trip alone exceeded the
+  // bound), so the banner carried no ans/busy/btns evidence at
+  // all. The caller's total capture bound still caps the whole
+  // snapshot; a read that never returns still reads unknown.
+  await Promise.all([["composer", selectors?.composer], ["send", selectors?.send],
     ["newChat", selectors?.newChat], ["modelTrigger", selectors?.modelTrigger],
     ["assistant", selectors?.assistant], ["turn", selectors?.turn],
-    ["busy", selectors?.busy], ["done", selectors?.done], ["error", selectors?.error]]) {
-    // Busy counts ACTIVE generation only (enabled, not inert/
-    // aria-hidden/opacity-parked), exactly hasActiveGeneration's
-    // semantics: a Playwright-visible opacity-0 Stop previously read
-    // busy=1 while the opacity-aware button list below showed no
-    // Stop at all, making the live stall evidence self-contradictory.
-    const value = label === "busy" && selector
-      ? await countActiveGeneration(page, selector).catch(() => null)
-      : await count(selector)
-    if (value !== null) counts[label] = value
-  }
+    ["busy", selectors?.busy], ["done", selectors?.done], ["error", selectors?.error],
+    ["responseHeading", 'h3[data-response-heading="active"]'],
+    ["messageActions", 'div[data-message-actions="true"]']]
+    .map(async ([label, selector]) => {
+      // Busy counts ACTIVE generation only (enabled, not inert/
+      // aria-hidden/opacity-parked), exactly hasActiveGeneration's
+      // semantics: a Playwright-visible opacity-0 Stop previously read
+      // busy=1 while the opacity-aware button list below showed no
+      // Stop at all, making the live stall evidence self-contradictory.
+      const value = label === "busy" && selector
+        ? await countActiveGeneration(page, selector,
+            { timeoutMs: 2500 }).catch(() => null)
+        : await count(selector)
+      if (value !== null) counts[label] = value
+    }))
   // Reviewed Duck.ai structural markers (sites.mjs), diagnostic
   // counts only — never completion evidence: heading + message
   // actions present with ans=0 separates an extraction miss (answer
   // rendered in a changed container) from a site refusal/stall
   // (nothing rendered), the two shapes behind the 2026-12-19/20
   // Duck busy/uncertain turns.
-  for (const [label, selector] of [["responseHeading", 'h3[data-response-heading="active"]'],
-    ["messageActions", 'div[data-message-actions="true"]']]) {
-    const value = await count(selector)
-    if (value !== null) counts[label] = value
-  }
   let viewport = null
   try { viewport = page.viewportSize?.() } catch { viewport = null }
   if (!viewport) {
@@ -726,14 +742,14 @@ export async function captureStructuralSnapshot(page, selectors, { stage = null,
         } : null,
         buttons
       }
-    }, selectors?.composer || null), 1500, null)
+    }, selectors?.composer || null), 3000, null)
   } catch { structure = null }
   const snapshot = {
     stage, code,
     viewport: viewport && Number.isFinite(viewport.width)
       ? { width: Math.round(viewport.width), height: Math.round(viewport.height) } : null,
     counts,
-    challenge: await hasVisibleChallengeState(page, { timeoutMs: 1000 }),
+    challenge: await hasVisibleChallengeState(page, { timeoutMs: 2500 }),
     mode: normalizeTurnModeLabel(structure?.modeLabel),
     composer: structure?.composer ? {
       tag: snifferToken(structure.composer.tag),
@@ -796,7 +812,17 @@ export async function attachSnifferDiagnostics(error, page, selectors, { stage =
   const code = forceCode || String(error.message || "").split(":", 1)[0]
   if (!forceCode && !SNIFFER_CODES.test(code)) return error
   try {
-    const snapshot = await captureStructuralSnapshot(page, selectors, { stage: stage || error.innerStage || null, code })
+    // Bounded total capture: this runs on the error path, often
+    // after the host-turn deadline, and an unbounded dozen-read
+    // snapshot delayed the precise error past the runtime's
+    // post-expiry grace so a generic host timeout masked it. The
+    // bound is 5 s, inside that grace: 1 s lost the snapshot
+    // entirely on a loaded host, where a dozen page reads
+    // routinely take longer.
+    const snapshot = await withBoundedRead(
+      () => captureStructuralSnapshot(page, selectors,
+        { stage: stage || error.innerStage || null, code }), 5000, null)
+    if (!snapshot) return error
     const detail = compactSnifferDetail(snapshot)
     Object.defineProperties(error, {
       snifferSnapshot: { value: snapshot, configurable: true },
@@ -805,11 +831,14 @@ export async function attachSnifferDiagnostics(error, page, selectors, { stage =
   } catch { /* diagnostics are best-effort */ }
   return error
 }
-export async function uniqueVisible(page, selector, { settleMs = 2000, stage = "control", signal } = {}) {
+export async function uniqueVisible(page, selector, { settleMs = 5000, stage = "control", signal } = {}) {
   // A SPA remount can briefly duplicate or detach a control (New Chat click,
   // picker open, hydration) so a single instantaneous count() is not proof
   // the layout changed. Re-read the same selector for a bounded window; a
   // control that stays missing or duplicated still fails closed afterwards.
+  // The default settle is the normal 5 s control class (as in
+  // resolveSendControl/selectModel): at 2 s a loaded host turned a
+  // slow-but-present composer into BROWSER_LAYOUT_CHANGED.
   const deadline = Date.now() + settleMs
   for (;;) {
     signal?.throwIfAborted()
@@ -835,7 +864,7 @@ export async function uniqueVisible(page, selector, { settleMs = 2000, stage = "
 // area (>=2x the runner-up) wins; equally usable duplicates stay
 // ambiguous and fail closed after the settle window (a transient
 // remount duplicate still settles, as with uniqueVisible).
-export async function usableVisible(page, selector, { settleMs = 2000, stage = "control", signal, editable = false, nearSelector = null, requireNear = false, exactTextLabel = null } = {}) {
+export async function usableVisible(page, selector, { settleMs = 5000, stage = "control", signal, editable = false, nearSelector = null, requireNear = false, exactTextLabel = null } = {}) {
   const deadline = Date.now() + settleMs
   for (;;) {
     signal?.throwIfAborted()
@@ -1198,7 +1227,15 @@ export async function clickUIControl(control, { timeoutMs = 10000, trial = false
       throw expired
     }
     try {
-      await control.click({ timeout: Math.min(250, remaining), trial: true })
+      // Slice bound: a trial click's actionability proof (stable
+      // box across frames, receives-events) routinely takes
+      // 400-800 ms in a loaded headless browser, so a 250 ms slice
+      // could never succeed and the loop burned the whole click
+      // bound into BROWSER_UI_TIMEOUT at picker-open/option-click
+      // even though the control was usable. A 2 s slice still
+      // re-checks the abort between slices and immediately before
+      // the one real click; only cancel latency coarsens.
+      await control.click({ timeout: Math.min(2000, remaining), trial: true })
       break
     } catch (error) {
       if (signal.aborted) throw abortedBeforeClickError(signal, stage)
@@ -2243,7 +2280,7 @@ export async function freshChat(page, site, selectors, { settleTimeoutMs = 10_00
     }
     let input = null
     try {
-      // Full 2s composer settle, matching assertReady/waitEmptyChat:
+      // Full 5s composer settle, matching assertReady/waitEmptyChat:
       // unlike the New Chat button below (600ms, with a navigation
       // fallback), expiry here is a terminal PREFLIGHT_UNKNOWN
       // refusal, so a healthy composer whose read merely crosses
@@ -2251,7 +2288,7 @@ export async function freshChat(page, site, selectors, { settleTimeoutMs = 10_00
       // unresolvable composer still fails closed, just at the same
       // bound as every other composer resolution.
       input = await usableVisible(page, selectors.composer,
-        { stage: "composer", settleMs: 2_000, signal, editable: true,
+        { stage: "composer", settleMs: 5_000, signal, editable: true,
           nearSelector: selectors.send, requireNear: true })
     } catch (error) {
       if (signal?.aborted || error?.name === "AbortError") throw error
@@ -2263,7 +2300,7 @@ export async function freshChat(page, site, selectors, { settleTimeoutMs = 10_00
     const held = await boundedGateRead("fresh-chat-draft",
       () => input.evaluate((node) =>
         node.isContentEditable ? node.innerText : node.value),
-      { timeoutMs: 2000, signal }).catch((error) => {
+      { timeoutMs: 5000, signal }).catch((error) => {
         if (signal?.aborted || error?.name === "AbortError"
           || error?.innerStage === "fresh-chat-draft") throw error
         throw unproven("the composer contents could not be read")
@@ -3688,6 +3725,69 @@ export async function collectPickerRows(page, selectors, {
 // (mixed foreign+picker options) also blocks cleanup Escape.
 const pickerOwnership = new WeakMap()
 const pickerKey = (selectors) => `${selectors.modelTrigger}\n${selectors.modelOptions}`
+// Abbreviated trigger-label proof (Duck.ai "6 Luna" for catalogue
+// "GPT-6 Luna"): the trigger label never equals the catalogue name,
+// so a preserve check that only compares full names pays a full
+// picker open/dismiss cycle on every gate. When a non-preserve
+// selectModel proves the exact checked row, it records the trigger
+// label displayed at that proof, bound to that page, picker, model
+// value and page path. The next preserve check on the same page may
+// consume that single-use proof when the label is unchanged: the
+// label was observed beside a checked-row proof for this exact
+// value, never guessed from the catalogue name. A label ever
+// observed for a different value on the page is ambiguous forever
+// and never fast-paths; a changed label (fill reset, manual switch)
+// misses and pays the full checked-state proof. The proof expires
+// so a stale selection cannot bless a much later turn.
+const PICKER_LABEL_PROOF_TTL_MS = 300_000
+const pickerLabelProofs = new WeakMap()
+const pickerPagePath = (page) => {
+  try {
+    const url = new URL(String(page.url() ?? ""))
+    return `${url.origin}${url.pathname}`
+  } catch { return null }
+}
+function recordPickerLabelProof(page, selectors, model, label) {
+  if (!label || model?.value === null || model?.value === undefined) return
+  try {
+    let entries = pickerLabelProofs.get(page)
+    if (!entries) { entries = new Map(); pickerLabelProofs.set(page, entries) }
+    const key = pickerKey(selectors)
+    let entry = entries.get(key)
+    if (!entry) {
+      entry = { seen: new Map(), ambiguous: new Set(), proof: null }
+      entries.set(key, entry)
+    }
+    const seenValue = entry.seen.get(label)
+    if (seenValue !== undefined && seenValue !== model.value) {
+      entry.ambiguous.add(label)
+      entry.proof = null
+      return
+    }
+    entry.seen.set(label, model.value)
+    if (entry.ambiguous.has(label)) { entry.proof = null; return }
+    entry.proof = { value: model.value, label,
+      path: pickerPagePath(page), at: Date.now() }
+  } catch { /* non-object page doubles: no label proof is recorded */ }
+}
+function consumePickerLabelProof(page, selectors, model, label) {
+  if (!label || model?.value === null || model?.value === undefined)
+    return false
+  try {
+    const entry = pickerLabelProofs.get(page)?.get(pickerKey(selectors))
+    const proof = entry?.proof
+    if (!proof || entry.ambiguous.has(label)) return false
+    if (proof.value !== model.value || proof.label !== label) return false
+    if (Date.now() - proof.at > PICKER_LABEL_PROOF_TTL_MS) {
+      entry.proof = null
+      return false
+    }
+    const path = pickerPagePath(page)
+    if (proof.path && path && proof.path !== path) return false
+    entry.proof = null
+    return true
+  } catch { return false }
+}
 // Trigger identity proof. A selector carrying an identity-bearing
 // component (id, test id, aria-label/title/name, visible text)
 // names the picker trigger wherever it sits, header included. A
@@ -3796,8 +3896,13 @@ function pickerOwnershipUnproven(page, selectors, detail) {
     { nextStep: "close other open menus (chat/profile actions) in the site tab, then refresh models; foreign menu rows are never read or clicked" })
 }
 async function assertPickerLinkIntact(page, selectors, options, signal) {
+  // The re-proof gets the normal control settle bound: under host
+  // load a 250 ms window turned a slow-but-present trigger read
+  // into a hard ownership failure after a successful collection.
+  // Waiting longer proves the same thing; a trigger that never
+  // resolves still fails closed below.
   const trigger = await resolveModelTrigger(page, selectors,
-    { signal, settleMs: 250 }).catch(() => null)
+    { signal, settleMs: 5000 }).catch(() => null)
   // D31-11 residual: a trigger that no longer resolves after
   // collection is drift, not a skipped proof — the rows can no
   // longer be tied to the picker that was opened.
@@ -3973,7 +4078,7 @@ const composerSnapshot = async (input, signal = null) => {
     const value = await boundedGateRead("composer-readback",
       () => input.evaluate((node) =>
         node.isContentEditable ? node.innerText : node.value),
-      { timeoutMs: 2000, signal })
+      { timeoutMs: 5000, signal })
     return typeof value === "string" ? value : null
   } catch (error) {
     if (signal?.aborted) throw error
@@ -4159,7 +4264,7 @@ export async function discoverUIModels(page, site, selectors, {
   // never appears still fails closed with the same layout error.
   const input = await usableVisible(page, selectors.composer, { stage: "composer", settleMs: 15_000, signal, editable: true, nearSelector: selectors.send, requireNear: true })
   if (!await boundedGateRead("composer-editable",
-      () => input.isEditable(), { timeoutMs: 2000, signal }))
+      () => input.isEditable(), { timeoutMs: 5000, signal }))
     throw loginRequiredError("preflight", "composer is not editable (login wall or consent gate)")
   const composerBefore = await composerSnapshot(input, signal)
   // H58-3: origin/composer identity are re-proved at the
@@ -4184,13 +4289,13 @@ export async function discoverUIModels(page, site, selectors, {
   if (selectors.modelSelect) {
     const select = page.locator(selectors.modelSelect)
     if (await boundedGateRead("model-select-read",
-        () => select.count(), { timeoutMs: 2000, signal }) !== 1)
+        () => select.count(), { timeoutMs: 5000, signal }) !== 1)
       throw new Error("BROWSER_LAYOUT_CHANGED: model select is missing or ambiguous")
     // A multiple-select is not a single-model picker: there is no one
     // checked identity to prove, so it can never mint a catalogue.
     if (await boundedGateRead("model-select-read",
         () => select.getAttribute("multiple"),
-        { timeoutMs: 2000, signal }) !== null)
+        { timeoutMs: 5000, signal }) !== null)
       throw catalogueError("BROWSER_CATALOGUE_UNAVAILABLE",
         "model select allows multiple selections; no single model identity can be proven")
     // Catalogue population can finish after DOMContentLoaded. Observe the same
@@ -4241,7 +4346,7 @@ export async function discoverUIModels(page, site, selectors, {
           }
         }
         return true
-      }), 2000, null)
+      }), 5000, null)
       return visible !== false
     }
     const readProvider = async () => {
@@ -4474,7 +4579,7 @@ async function pickerMenuOwned(page, selectors, options) {
   // menu, never the model picker, so scanning every element that
   // matches the generic trigger selector proved nothing.
   const resolved = await resolveModelTrigger(page, selectors,
-    { settleMs: 250 }).catch(() => null)
+    { settleMs: 5000 }).catch(() => null)
   if (!resolved) return false
   const link = await pickerLinkProof(resolved, options)
   if (link !== null) return link
@@ -4538,6 +4643,36 @@ export async function exactModelOption(options, selectors, model,
   requireTime()
   if (!Number.isInteger(count)) throw uiTimeoutError("model-option-read")
   if (count > 2000) throw new Error("BROWSER_MODEL_UNAVAILABLE")
+  // Attribute identity: read every row's identity attribute in ONE
+  // in-page pass instead of one locator round-trip per row. Under
+  // host load each sequential getAttribute costs as much as the
+  // whole batch, and selection pays this read twice (open + verify
+  // reopen) per probe, so the sequential form alone could burn a
+  // host per-probe timeout before dispatch. The batch proves the
+  // same thing: the same attribute on the same visible rows, under
+  // the same overall deadline and abort race, with the same
+  // exactly-one-match rule below. A malformed or failed batch
+  // falls back to the sequential per-row reads (test doubles
+  // without evaluateAll keep that path); text identity keeps the
+  // sequential innerText reads its badge stripping requires.
+  let batchedValues = null
+  if (selectors.modelIdAttribute !== "text"
+    && typeof options.evaluateAll === "function") {
+    const batch = await bounded(() => options.evaluateAll(
+      (nodes, attribute) => nodes.map((node) => {
+        const value = node.getAttribute?.(attribute)
+        // An oversized identity attribute is not truncated into a
+        // possible false match: the non-string marker voids the
+        // batch and the sequential reads decide instead.
+        return typeof value === "string"
+          ? (value.length > 4096 ? 0 : value) : null
+      }), selectors.modelIdAttribute), null)
+    if (Array.isArray(batch) && batch.length === count
+      && batch.every((value) => value === null
+        || typeof value === "string"))
+      batchedValues = batch
+    requireTime()
+  }
   const matches = []
   for (let i = 0; i < count; i++) {
     requireTime()
@@ -4545,6 +4680,10 @@ export async function exactModelOption(options, selectors, model,
     // A remount can detach an option mid-read; skip that row instead of
     // surfacing a raw locator error. A detached target then fails the
     // exact-match count below, still fail-closed.
+    if (batchedValues) {
+      if (batchedValues[i] === model.value) matches.push(option)
+      continue
+    }
     let value
     // The row read itself is raced against the remaining
     // overall bound (H52-14): a locator read that ignores its
@@ -4813,7 +4952,13 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
       () => page.locator(selectors.modelTrigger)
         .filter({ visible: true }).count(),
       { timeoutMs: 2000, signal })) return
-  const trigger = await resolveModelTrigger(page, selectors, { signal })
+  // Same settle class as openModelPicker: under host load the
+  // default 2 s window turned a slow-but-present trigger read into
+  // BROWSER_LAYOUT_CHANGED at select-model. Waiting longer proves
+  // the same thing; a trigger that never resolves still fails
+  // closed with the same layout error.
+  const trigger = await resolveModelTrigger(page, selectors,
+    { signal, settleMs: 5000 })
   const displayedName = async () => (await boundedGateRead(
     "model-trigger-label",
     () => trigger.innerText({ timeout: 2000 }),
@@ -4832,8 +4977,22 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
   // must refuse instead of being accepted as the current model. With
   // the menu closed the catalogue that minted the model already
   // excluded locked rows, so the label proof stands.
-  const textSelected = selectors.modelIdAttribute === "text" && await labelMatches()
-  if (textSelected || (preserveCurrent && model.labelUnique && await labelMatches())) {
+  const needsLabel = selectors.modelIdAttribute === "text"
+    || (preserveCurrent && model.labelUnique)
+  const displayed = needsLabel ? await displayedName() : null
+  const fullLabelMatches = displayed !== null
+    && (displayed === (model.fullName || model.name)
+      || displayed === model.name)
+  // Abbreviated-label proof: a label recorded beside a checked-row
+  // proof for this exact value on this page (see
+  // recordPickerLabelProof), consumed once. It never substitutes
+  // for the first checked proof and never survives a label change.
+  const labelSelected = (selectors.modelIdAttribute === "text"
+      && fullLabelMatches)
+    || (preserveCurrent && model.labelUnique
+      && (fullLabelMatches
+        || consumePickerLabelProof(page, selectors, model, displayed)))
+  if (labelSelected) {
     if (model.locked === true || model.disabled === true || model.upgrade === true)
       throw new Error("BROWSER_MODEL_UNAVAILABLE")
     const visibleOptions = page.locator(selectors.modelOptions).filter({ visible: true })
@@ -4917,6 +5076,14 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
           () => options.and(page.locator('[aria-checked="true"]')).count(),
           { timeoutMs: 2000, signal })
       if (checkedCount !== 1) throw new Error("BROWSER_MODEL_UNAVAILABLE")
+      // Checked-row proof for this exact value: record the trigger
+      // label shown beside it (abbreviated labels included) so the
+      // dispatch-gate preserve check can consume it instead of
+      // paying another picker cycle. Preserve checks themselves do
+      // not record: only a fresh selection mints the proof.
+      if (!preserveCurrent)
+        recordPickerLabelProof(page, selectors, model,
+          await displayedName().catch(() => null))
       return // finally dismisses without resetting a live thread
     }
     if (preserveCurrent) throw conversationConflict("conflict-model-unproven")
@@ -4964,6 +5131,11 @@ export async function selectModel(page, selectors, model, { preserveCurrent = fa
       if (await boundedGateRead("model-option-read",
           () => match.getAttribute("aria-checked"),
           { timeoutMs: 2000, signal }) !== "true" || checkedCount !== 1 || !checkedValuesOk) throw new Error("BROWSER_MODEL_UNAVAILABLE: website selection was not confirmed")
+      // Selection re-proved by the checked row after the click:
+      // record the trigger label beside that proof for the
+      // dispatch-gate preserve check (see above).
+      recordPickerLabelProof(page, selectors, model,
+        await displayedName().catch(() => null))
     } catch (error) { verifyFailed = true; throw error }
     finally { await dismissModelPickerAfter(page, selectors, verifyFailed) }
   }
@@ -5613,8 +5785,12 @@ export async function sendChat(page, site, selectors, options) {
     }
     if (onEvent && !terminalRecorded) {
       const code = String(error?.message || "").split(":", 1)[0]
-      const snapshot = await captureStructuralSnapshot(page, selectors,
-        { stage: "send-and-wait", code }).catch(() => null)
+      // Bounded for the same reason as the stall snapshot: a slow
+      // diagnostic capture must never delay the precise error past
+      // the runtime's post-expiry grace into a generic host timeout.
+      const snapshot = await withBoundedRead(
+        () => captureStructuralSnapshot(page, selectors,
+          { stage: "send-and-wait", code }), 5000, null)
       emit("turn-error", {
         outcome: /UNCERTAIN|RESPONSE_TIMEOUT/.test(code) ? "uncertain" : "error",
         errorClass: /^[A-Z][A-Z0-9_]{2,63}$/.test(code) ? code : null,
@@ -5755,7 +5931,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
       throw captchaError("pre-submit")
     prepSignal?.throwIfAborted()
   }
-  // Deadline-aware prep bounds: the composer settle window (2s by
+  // Deadline-aware prep bounds: the composer settle window (5s by
   // default) plus challenge/quota/busy reads and the fill hold must
   // land INSIDE the host budget, or a gate page on a slower host
   // (Windows CI simulator smoke, 3s budget) expired as a generic
@@ -5763,7 +5939,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
   // gate code. Cap the settle so the layout/login decision is made
   // with reserve left for the fill and the gate recheck below; the
   // normal 120s budget keeps the full 2s settle unchanged.
-  const prepSettleMs = () => Math.min(2000,
+  const prepSettleMs = () => Math.min(5000,
     Math.max(250, turnDeadline.remainingMs() - 750))
   await assertReady(page, site, selectors,
     { signal: prepSignal, settleMs: prepSettleMs() })
@@ -5778,7 +5954,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
   if (selectors.error && await boundedGateRead("site-error-read",
       () => page.locator(selectors.error)
         .filter({ visible: true }).count(),
-      { timeoutMs: 2000, signal: prepSignal }))
+      { timeoutMs: 5000, signal: prepSignal }))
     throw new Error("BROWSER_SITE_ERROR")
   if (await elementCount(page, selectors, { signal: prepSignal }) !== expectedElements(selectors, expectedAnswers)) throw new Error("BROWSER_CHAT_NOT_EMPTY")
   // Prior-answer fingerprint for drift detection: if the answer count
@@ -5828,7 +6004,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     // foreign menu trigger, and its unchanged label must never
     // skip the model re-proof below.
     const resolved = await resolveModelTrigger(page, selectors,
-      { settleMs: 250 }).catch(() => null)
+      { settleMs: 5000 }).catch(() => null)
     if (!resolved) return null
     return (await resolved.innerText({ timeout: 2_000 }).catch(() => "")).replace(/\s+/g, " ").trim() || null
   }
@@ -5866,7 +6042,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     const held = await boundedGateRead("composer-draft",
       () => input.evaluate((node) =>
         node.isContentEditable ? node.innerText : node.value),
-      { timeoutMs: 2000, signal: prepSignal }).catch((error) => {
+      { timeoutMs: 5000, signal: prepSignal }).catch((error) => {
         if (prepSignal?.aborted
           || error?.innerStage === "composer-draft") throw error
         return null
@@ -5937,7 +6113,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
             return true
           }
           return node.__maxrouterUserEdited === true
-        }, action), { timeoutMs: 2000, signal: prepSignal })
+        }, action), { timeoutMs: 5000, signal: prepSignal })
     } catch (error) {
       if (prepSignal?.aborted) throw error
       return null
@@ -6002,7 +6178,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
         nearSelector: selectors.send, requireNear: true, settleMs: 250 })
     if (!await boundedGateRead("composer-editable",
         () => rechecked.isEditable(),
-        { timeoutMs: 2000, signal: prepSignal }))
+        { timeoutMs: 5000, signal: prepSignal }))
       throw loginRequiredError("pre-submit", "composer is not editable")
     turnDeadline.assert("composer-fill", { dispatched: false })
   }
@@ -6010,7 +6186,14 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
   emit("send-resolved", { counts: { expected: expectedAnswers } })
   // React/debounced composers can enable Send after the input event returns.
   // Only observe that same control; never click a disabled button or retry Send.
-  const enabledDeadline = Date.now() + 5000
+  // The enable window must outlast one slow gate read: under host
+  // load a single isEnabled/evaluate round trip can exceed the old
+  // 2 s read bound, and the loop below threw BROWSER_UI_TIMEOUT
+  // send-enabled for a Send that was in fact enabled. A slow read
+  // is retried inside this window; a Send that never enables still
+  // fails BROWSER_SEND_DISABLED, and a wedged read still fails
+  // precise BROWSER_UI_TIMEOUT on the final proof.
+  const enabledDeadline = Date.now() + 10000
   // isEnabled alone reads only the control itself (H85-4): an
   // ancestor aria-disabled/inert/aria-hidden state landing after
   // resolution (or present at it) must still read disabled at
@@ -6041,13 +6224,21 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
         return true
       })
       return usable !== false
-    }, { timeoutMs: 2000, signal: prepSignal })
+    }, { timeoutMs: 5000, signal: prepSignal })
   const siteErrorCount = () => selectors.error
     ? boundedGateRead("site-error-read",
       () => page.locator(selectors.error)
         .filter({ visible: true }).count(),
-      { timeoutMs: 2000, signal: prepSignal }) : Promise.resolve(0)
-  while (!await sendEnabled() && Date.now() < enabledDeadline) {
+      { timeoutMs: 5000, signal: prepSignal }) : Promise.resolve(0)
+  const sendEnabledOrSlow = async () => {
+    try { return await sendEnabled() }
+    catch (error) {
+      if (error?.innerStage === "send-enabled"
+        && Date.now() < enabledDeadline) return false
+      throw error
+    }
+  }
+  while (!await sendEnabledOrSlow() && Date.now() < enabledDeadline) {
     prepSignal?.throwIfAborted()
     if (await siteErrorCount()) throw new Error("BROWSER_SITE_ERROR")
     await delay(50, undefined, { signal: prepSignal })
@@ -6063,11 +6254,25 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
   // same-origin account/model switch before this call left the
   // wrong label unchanged across the fill), so the label shortcut
   // is gone: preserve-only selectModel proof runs every turn.
+  // Within this one turn, a preserve proof already earned (checked
+  // row, full label, or the single-use abbreviated-label proof) is
+  // not re-earned on the second final gate after the caller
+  // dispatch-gate wait when the trigger label is unchanged since
+  // that proof: the unchanged label is continuity evidence beside
+  // a proof this turn already holds, never proof by itself (a
+  // first gate with no proof always runs the full preserve check,
+  // and any label change re-runs it). This keeps picker cycles at
+  // the selection proof plus at most one preserve cycle per turn
+  // instead of one cycle per gate.
+  let provenModelLabel = null
   const proveExpectedModel = async () => {
     if (!expectedModel) return
+    if (provenModelLabel && await triggerLabel() === provenModelLabel)
+      return
     await selectModel(page, selectors, expectedModel,
       { preserveCurrent: true, allowAbsentTrigger: expectedAnswers > 0,
         signal: prepSignal, site })
+    provenModelLabel = await triggerLabel()
   }
   // Filling a reactive composer may synchronously reveal a gate or restore an
   // old thread, even when Send was already enabled. Recheck before marking the
@@ -6081,7 +6286,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
   // artifacts) are tolerated; any other mismatch fails closed pre-submit.
   const filled = await boundedGateRead("composer-readback",
     () => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value),
-    { timeoutMs: 2000, signal: prepSignal })
+    { timeoutMs: 5000, signal: prepSignal })
   const normalize = (text) => String(text ?? "").replace(/\r\n?/g, "\n").replace(/\s+$/, "")
   if (normalize(filled) !== normalize(prompt)) throw new Error("BROWSER_COMPOSER_MISMATCH: the website composer altered the prompt; nothing was sent")
   // Final gate bundle, immediately before the single submit: the model
@@ -6118,7 +6323,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     if (!await sendEnabled()) throw new Error("BROWSER_SEND_DISABLED: finish site consent or sign-in manually")
     const refilled = await boundedGateRead("composer-readback",
       () => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value),
-      { timeoutMs: 2000, signal: prepSignal })
+      { timeoutMs: 5000, signal: prepSignal })
     if (normalize(refilled) !== normalize(prompt)) throw new Error("BROWSER_COMPOSER_MISMATCH: the website composer altered the prompt; nothing was sent")
     await assertComposerElementStamp(input, composerStamp,
       { signal: prepSignal })
@@ -6224,7 +6429,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
   // element, which carries no stamp): urlPin is corroboration
   // for the serving gate, never an earning leg. Returns the
   // identity legs for the serving gate.
-  const sampleBoundEvidence = async ({ busy, count, timeoutMs = 500 }) => {
+  const sampleBoundEvidence = async ({ busy, count, timeoutMs = 2000 }) => {
     const identity = { sameComposer: false, urlPin: false,
       composerEmpty: false }
     if (!vacuousHistory) return identity
@@ -6237,7 +6442,11 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
         value: node.isContentEditable ? node.innerText : node.value,
         stamp: typeof node.__maxrouterComposerKey === "string"
           ? node.__maxrouterComposerKey : null
-      })), Math.min(500, Math.max(1, timeoutMs)), null)
+      // 2 s cap, not 500 ms: under host load the stamp read itself
+      // routinely exceeds 500 ms, the sample read as no evidence,
+      // and a genuinely landed answer then failed
+      // conflict-thread-unproven at the serving gate.
+      })), Math.min(2000, Math.max(1, timeoutMs)), null)
     if (read && typeof read === "object"
       && typeof read.value === "string") {
       identity.composerEmpty = !read.value.trim()
@@ -6881,11 +7090,41 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
       else {
         alertSince ??= Date.now()
         if (Date.now() - alertSince >= 1000) {
+          // Dispatch-bound refusal proof, captured while the causal
+          // chain is still observable: the final gate proved no
+          // error banner before the single submit, the alert then
+          // appeared and persisted idle, the answer count never
+          // grew, and the exact stamped composer that held the
+          // proven draft is still in place and cleared. That binds
+          // this banner to this dispatch; a banner merely found
+          // later in a possibly foreign thread carries no such
+          // proof and keeps the uncertain guard (H62-3). The tag
+          // lets reconciliation resolve this turn site-refused and
+          // a later deliberate round dispatch fresh, instead of an
+          // unbound banner poisoning every later identical probe.
+          const countNow = await withBoundedRead(
+            () => elementCount(page, selectors), readCapMs, null)
+          let refusalBound = false
+          if (countNow === expectedElements(selectors, expectedAnswers)
+            && dispatchComposerStamp) {
+            const read = await withBoundedRead(() => input.evaluate(
+              (node) => ({
+                value: node.isContentEditable ? node.innerText : node.value,
+                stamp: typeof node.__maxrouterComposerKey === "string"
+                  ? node.__maxrouterComposerKey : null
+              })), 1000, null)
+            refusalBound = Boolean(read && typeof read === "object"
+              && read.stamp === dispatchComposerStamp
+              && typeof read.value === "string" && !read.value.trim())
+          }
           const siteError = new Error("BROWSER_SITE_ERROR: inspect the website; no retry was sent")
           Object.defineProperties(siteError, {
             innerStage: { value: "generation-stall", configurable: true },
             dispatched: { value: true, configurable: true },
             dispatchAttempted: { value: true, configurable: true },
+            ...(refusalBound
+              ? { siteRefusalBound: { value: true, configurable: true } }
+              : {}),
             nextStep: { value: "inspect the website tab and check the conversation; do not resend this turn", configurable: true } })
           throw siteError
         }
@@ -7305,8 +7544,14 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
       : sawBusy
         ? "generation ended (Stop detached) with no new answer element"
         : "no generation or new answer element was observed"
-  const stallSnapshot = await captureStructuralSnapshot(page, selectors,
-    { stage: "send-and-wait", code: "BROWSER_RESPONSE_TIMEOUT" }).catch(() => null)
+  // Diagnostic capture is bounded well inside the runtime's
+  // post-expiry grace: the snapshot is ~a dozen sequential reads
+  // and on a loaded host it outlived that grace, so the generic
+  // BROWSER_HOST_TURN_TIMEOUT masked this precise stall verdict.
+  const stallSnapshot = await withBoundedRead(
+    () => captureStructuralSnapshot(page, selectors,
+      { stage: "send-and-wait", code: "BROWSER_RESPONSE_TIMEOUT" }),
+    1000, null)
   if (stallSnapshot) {
     lastHeading = stallSnapshot.counts.responseHeading ?? lastHeading
     lastActions = stallSnapshot.counts.messageActions ?? lastActions

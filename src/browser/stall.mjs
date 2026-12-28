@@ -645,6 +645,15 @@ export async function reconcileAfterStall({
       && ["thread-history", "prompt-echo", "user-turn"]
         .includes(read.binding.kind))
       return read.binding.kind
+    // Dispatch-bound alert refusal: the caller captured the banner
+    // appearing after the single submit beside the stamped, cleared
+    // composer. It binds only the refused shape (banner up, answers
+    // unchanged, idle), never a landed answer or an exact draft.
+    if (read?.binding?.bound === true
+      && read.binding.kind === "dispatch-alert"
+      && read.answers === expectedAnswers && read.errors > 0
+      && !read.busy && !read.challenge)
+      return "dispatch-alert"
     const echo = read?.promptEcho
     if (Number.isInteger(echo?.exact) && Number.isInteger(echo?.body)
       && (echo.exact >= 1 || echo.body >= 1))

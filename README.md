@@ -552,9 +552,11 @@ native-host reconnect); fail-closed correctness (Arena challenge probe
 unknown means stop, cookie import checks access stops before mutating
 the session, Arena Terms/continuation identity, expired checkpoints
 refused, confirmation cancel stops in-flight import); test files run
-isolated in parallel (`bun test --isolate --parallel=4`) so
-full-suite results are deterministic and finish inside the CI
-unit-job timeout; secret-prefix label matching uses split
+isolated in parallel (`bun test --isolate` via
+`scripts/test-unit.mjs`: 4 workers, 2 on Windows, where 4 workers
+starved tests into bun's 5-second per-test timeout) so full-suite
+results are deterministic and finish inside the CI unit-job
+timeout; secret-prefix label matching uses split
 case-sensitive/case-insensitive regexes instead of ES2025 inline
 flag groups, so every module loads on Node 20/22 as well as Node 24
 (a guard test keeps inline flag groups out of shipped source);
@@ -798,10 +800,29 @@ cannot open fails `BROWSER_LAYOUT_CHANGED` with the exact stage
 row missing from an opened picker is staged `picker-select`;
 dispatch re-proof accepts a picker trigger unchanged since the
 checked row was verified for the exact label/value (a stale
-checked row elsewhere still refuses), the challenge guard
+checked row elsewhere still refuses); the main browser driver
+likewise records the abbreviated trigger label shown beside a
+fresh checked-row proof and consumes that single-use proof at the
+dispatch gate, so Duck.ai probes stay at two picker cycles instead
+of one cycle per gate, and a rate-limit alert proven to appear
+after the single submit beside the stamped, cleared composer
+resolves that turn site-refused so later deliberate rounds keep
+dispatching named instead of silent zero, while an unbound banner
+found later keeps the uncertain guard; exact picker-row identity
+for attribute-identified models is read in one in-page batch
+instead of one locator round-trip per row (paid twice per
+selection), under the same deadline, abort and exactly-one-match
+rules, so host load alone no longer burns a per-probe timeout in
+model selection before dispatch; the challenge guard
 recognises a visible Turnstile element beside its iframe form,
 and deep element traversal preserves document order so follow-up
-history proof reads answers as rendered; a
+history proof reads answers as rendered; control settle and gate
+reads use the normal 5-second class (the Send-enable window
+outlasts and retries one slow read, and the diagnostic sniffer
+snapshot capture is bounded at 5 seconds inside the post-expiry
+grace), so host load alone does not turn a slow-but-present
+composer or Send into a layout/UI timeout, while a control that
+never resolves still fails closed with the same precise code; a
 user draft typed while a turn is being
 prepared is never overwritten, and the prompt is removed from the
 composer on any pre-dispatch failure; picker cleanup never presses
@@ -1454,7 +1475,11 @@ composer fails with its precise gate code and zero dispatch, never
 masked as a generic host timeout on a slow machine; expiry during
 generation observation is the precise `BROWSER_RESPONSE_TIMEOUT`
 stall diagnostic (shape, diagnosis, counts), with the expired shared
-budget noted on the same error. Either way a dispatched turn is
+budget noted on the same error; the inner turn gets a 10 s
+post-expiry grace to land that precise verdict (diagnostic snapshots
+on the error path are bounded to 1 s total) before the generic
+host-turn code can surface, so a loaded host does not mask the stall
+diagnosis. Either way a dispatched turn is
 uncertain, is never resent, and is reconciled from tab evidence.
 There is no token streaming: the host sees silence until the proven
 final answer arrives as one buffered

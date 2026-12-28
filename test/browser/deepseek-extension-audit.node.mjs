@@ -50,6 +50,9 @@ function fixture({ unnamed = 2, extra = "", answerBody = "'Ans'" } = {}) {
     const ta = document.querySelector('textarea');
     const answer = () => {
       const prompt = ta.value; if (!prompt) return; ta.value = '';
+      const bubble = document.createElement('div');
+      bubble.textContent = prompt;
+      document.getElementById('answers').appendChild(bubble);
       setTimeout(() => {
         const wrap = document.createElement('div');
         wrap.innerHTML = '<div>' + (${answerBody}) + '</div>'

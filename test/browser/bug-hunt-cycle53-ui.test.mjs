@@ -800,4 +800,42 @@ describe("H52-13/H52-14 picker reads are bounded and abort-aware", () => {
     expect(error?.notDispatched).toBe(true)
     expect(reads).toBeLessThan(50)
   }, 30000)
+  test("exactModelOption batches attribute identity reads in one evaluateAll", async () => {
+    // CI round 3: sequential per-row getAttribute round-trips,
+    // paid twice per selection (open + verify reopen), burned
+    // host per-probe timeouts before dispatch under load. The
+    // batch reads the same attribute on the same rows in one
+    // in-page pass; per-row locator reads must not happen.
+    let rowReads = 0, batches = 0
+    const values = ["a", "wanted", "b"]
+    const rows = values.map((value) => ({
+      getAttribute: async () => { rowReads++; return value },
+      evaluate: async () => true,
+      isEnabled: async () => true
+    }))
+    const options = {
+      count: async () => rows.length,
+      nth: (i) => rows[i],
+      evaluateAll: async (fn, attribute) => {
+        batches++
+        return fn(values.map((value) => ({
+          getAttribute: (name) =>
+            name === attribute ? value : null
+        })), attribute)
+      }
+    }
+    const match = await exactModelOption(options,
+      { modelIdAttribute: "data-model" }, { value: "wanted" },
+      null, { timeoutMs: 10_000 })
+    expect(match).toBe(rows[1])
+    expect(batches).toBe(1)
+    expect(rowReads).toBe(0)
+    // A duplicate identity in the batch still fails closed.
+    values[2] = "wanted"
+    const error = await exactModelOption(options,
+      { modelIdAttribute: "data-model" }, { value: "wanted" },
+      null, { timeoutMs: 10_000 })
+      .then(() => null, (caught) => caught)
+    expect(error?.message).toContain("BROWSER_MODEL_UNAVAILABLE")
+  }, 30000)
 })

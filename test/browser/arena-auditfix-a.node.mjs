@@ -211,7 +211,7 @@ test("virtualized picker: unmounted proven row is scrolled back to and clicked",
       assert.ok(catalogue.size >= 60)
       // Collection ended at the bottom; this early row is unmounted.
       const picked = await driver.selectExact(
-        page, "model-fixture-2", "text")
+        page, "vendor model-fixture-2", "text")
       assert.equal(picked.selected, true)
       assert.equal(await page.evaluate(
         () => window.__arena.selected.Text), "vendor model-fixture-2")

@@ -68,6 +68,17 @@ function html({ neverDone = false, siteError = false, ambiguous = false, resetMo
     const prompt=document.getElementById('prompt').value;
     window.recordSubmit?.({prompt,model:document.getElementById('models').value});
     document.getElementById('busy').hidden=false;
+    // Real chat sites render the submitted user bubble beside the
+    // answer. Without it (and with the composer never cleared) the
+    // only dispatch-bound evidence was sampling the 350 ms busy
+    // window, which a loaded CI runner can miss entirely, failing
+    // the serving gate with BROWSER_CONVERSATION_CONFLICT (or, with
+    // no done marker, losing the terminal leg entirely). The echo
+    // plus the cleared composer are persistent evidence, exactly as
+    // on a real chat site; tests that specifically prove the
+    // retained-composer path restore the draft after dispatch.
+    const echo=document.createElement('div'); echo.className='user-echo'; echo.textContent=prompt; document.getElementById('answers').append(echo);
+    document.getElementById('prompt').value='';
     const answer=document.createElement('div'); answer.className='answer'; answer.textContent='par'; document.getElementById('answers').append(answer);
     setTimeout(()=>{
       answer.textContent='Fixture answer';
@@ -75,6 +86,11 @@ function html({ neverDone = false, siteError = false, ambiguous = false, resetMo
       if (${siteError}) document.getElementById('error').hidden=false;
       if (!${neverDone}) document.getElementById('busy').hidden=true;
     },${generationMs});
+    // neverDone means generation never completes: the answer keeps
+    // streaming. A final-looking stable answer beside a stuck busy
+    // marker is the busy-stuck shape reconciliation legitimately
+    // serves after its silence proof, which is not this fixture.
+    if (${neverDone}) setInterval(()=>{ answer.textContent += '.'; }, 1000);
   };
   </script>`
 }
@@ -459,6 +475,10 @@ async function gemmaFixture({ noNewAnswer = false, preExisting = 0, picker = fal
     window.recordSubmit?.({prompt:document.querySelector('textarea').value});
     const stop=document.querySelector('[aria-label^="Stop"]');
     stop.hidden=false;
+    // Submitted user bubble: persistent dispatch-bound evidence, as
+    // in the basic fixture (busy alone is a 350 ms sampling race).
+    const echo=document.createElement('div'); echo.className='user-echo'; echo.textContent=document.querySelector('textarea').value; document.getElementById('answers').append(echo);
+    document.querySelector('textarea').value='';
     if (!${noNewAnswer}) {
       const answer=document.createElement('div'); answer.className='chat-markdown bg-transparent text-foreground'; answer.textContent='par'; document.getElementById('answers').append(answer);
       setTimeout(()=>{ answer.textContent='OK'; stop.hidden=true; },350);
@@ -1314,7 +1334,7 @@ test("loader surfaces the staged UI wait and runtime stage, and never leaks raw 
     assert.equal(unstaged.status, 502)
     const unstagedBody = await unstaged.json()
     assert.equal(unstagedBody.error.code, "BROWSER_UI_TIMEOUT")
-    assert.match(unstagedBody.error.message, /^BROWSER_UI_TIMEOUT: stage send-and-wait state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,guardSaturated[01],pages\d+\. Check the browser window and selector mapping; no automatic retry was sent\.$/)
+    assert.match(unstagedBody.error.message, /^BROWSER_UI_TIMEOUT: stage send-and-wait state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,guardSaturated[01],pages\d+\. No automatic retry was sent\. Check the bug monitor record for this exact code and stage before sending a new deliberate request\.$/)
     assert.ok(!JSON.stringify(unstagedBody).includes("secret-selector"))
     assert.ok(!JSON.stringify(unstagedBody).includes("private.example"))
   } finally {
@@ -1426,6 +1446,15 @@ test("an always-disabled Stop never supplies false completion evidence", async (
   const { context, page, submissions } = await fixture()
   try {
     await page.locator("#busy").evaluate((node) => { node.outerHTML = '<button id="busy" disabled>Stop</button>' })
+    // This test proves the no-terminal-evidence path: keep the
+    // dispatched draft in the composer (the basic fixture now
+    // clears it like a real site, which would legitimately serve
+    // via the fast-completion leg instead).
+    await page.evaluate(() => document.addEventListener("click", (event) => {
+      if (event.target.id !== "send") return
+      const draft = document.getElementById("prompt").value
+      setTimeout(() => { document.getElementById("prompt").value = draft }, 0)
+    }, true))
     await assert.rejects(sendChat(page, site, selectors, { prompt: "fixture only", timeoutMs: 12000 }), /BROWSER_RESPONSE_TIMEOUT/)
     assert.equal(submissions.length, 1)
   } finally { await context.close() }
@@ -1964,6 +1993,7 @@ test("new live-flow runner proves runtime same-tab continuation and cached retry
       document.querySelector('[aria-label="Send message"]').onclick=()=>{
         window.recordTest(document.querySelector('textarea').value);
         document.querySelector('[aria-label="Stop"]').hidden=false;
+        const echo=document.createElement('div');echo.className='user-echo';echo.textContent=document.querySelector('textarea').value;document.querySelector('main').append(echo);document.querySelector('textarea').value='';
         setTimeout(()=>{
           const reasoning=document.createElement('div');reasoning.className='chat-markdown border-l text-muted-foreground';reasoning.textContent='Fixture reasoning, not the answer';document.querySelector('main').append(reasoning);
           const a=document.createElement('div');a.className='chat-markdown bg-transparent text-foreground';a.textContent='DONE';document.querySelector('main').append(a);document.querySelector('[aria-label="Stop"]').hidden=true},300)
@@ -2027,6 +2057,7 @@ test("terminal state must persist with stable text; a brief Stop gap cannot retu
         window.recordSubmit({ prompt: document.getElementById("prompt").value })
         const busy = document.getElementById("busy")
         busy.hidden = false
+        const echo = document.createElement("div"); echo.className = "user-echo"; echo.textContent = document.getElementById("prompt").value; document.getElementById("answers").append(echo); document.getElementById("prompt").value = ""
         const answer = document.createElement("div"); answer.className = "answer"; answer.textContent = "Partial"; document.getElementById("answers").append(answer)
         setTimeout(() => { busy.hidden = true }, 200)
         setTimeout(() => { busy.hidden = false }, 350)
@@ -2100,7 +2131,7 @@ test("an already-open reviewed model picker is read, not toggled closed", async 
   const custom = { ...selectors, modelSelect: undefined, modelTrigger: "#open-picker", modelOptions: '[role="menuitemradio"]', modelIdAttribute: "data-testid" }
   try {
     await page.locator("body").evaluate((body) => {
-      body.insertAdjacentHTML("beforeend", '<button id="open-picker" aria-expanded="true">Models</button><section id="open-options"><button role="menuitemradio" data-testid="a" aria-checked="true">A</button></section>')
+      body.insertAdjacentHTML("beforeend", '<button id="open-picker" aria-expanded="true" aria-controls="open-options">Models</button><section id="open-options" role="menu"><button role="menuitemradio" data-testid="a" aria-checked="true">A</button></section>')
       window.triggerClicks = 0
       const trigger = document.getElementById("open-picker"), menu = document.getElementById("open-options")
       trigger.onclick = () => { window.triggerClicks++; menu.hidden = !menu.hidden; trigger.setAttribute("aria-expanded", String(!menu.hidden)) }
@@ -2255,6 +2286,11 @@ test("disappearing explicit Done resets completion settling even without a busy 
     await page.locator("#send").evaluate((send) => {
       send.onclick = () => {
         window.recordSubmit({ prompt: document.getElementById("prompt").value })
+        // User bubble: with busy unmapped and the composer retained,
+        // the echo is the dispatch-bound evidence for serving.
+        const echo = document.createElement("div"); echo.className = "user-echo"
+        echo.textContent = document.getElementById("prompt").value
+        document.getElementById("answers").append(echo)
         const answer = document.createElement("div")
         answer.className = "answer"
         answer.innerHTML = '<span class="text">Partial answer</span><span class="done" aria-label="Done"></span>'
@@ -3041,6 +3077,7 @@ async function gemmaProductionFixture({ markerReplies = false } = {}) {
         const finals=document.querySelectorAll('.chat-markdown.bg-transparent.text-foreground');
         const answer=${markerReplies}?'ORCHID':finals.length===0?'Fixture answer 1':finals.length===1&&finals[0].textContent==='Fixture answer 1'?'Fixture answer 2':'Invalid fixture history';
         window.recordGemmaTurn({prompt:input.value,model:trigger.textContent});stop.hidden=false;
+        const echo=document.createElement('div');echo.className='user-echo';echo.textContent=input.value;document.querySelector('main').append(echo);input.value='';
         const reasoning=document.createElement('div');reasoning.className='chat-markdown reasoning';reasoning.textContent='Reasoning must not be returned';document.querySelector('main').append(reasoning);
         const final=document.createElement('div');final.className='chat-markdown bg-transparent text-foreground';final.textContent='Partial';document.querySelector('main').append(final);
         setTimeout(()=>{final.textContent=answer;stop.hidden=true},350);
@@ -3289,15 +3326,32 @@ for (const id of ["t3-chat"]) {
 for (const lateRender of ["text", "duplicate", "busy", "error", "done"]) {
   test(`final ${lateRender} render during history validation is not returned or cached as a stale success`, async () => {
     const { context, submissions } = await fixture()
+    // The done variant proves the retained-composer path: with the
+    // done marker removed during validation and no busy mapped, a
+    // retained draft must time out, never serve. The basic fixture
+    // clears the composer like a real site, so restore the draft
+    // after each dispatch in this variant only.
     if (lateRender === "done") await context.addInitScript(() => {
-      window.addEventListener("DOMContentLoaded", () => document.getElementById('send').addEventListener('click', () => {
-        const answer = document.querySelector('.answer:last-child')
-        setTimeout(() => answer.insertAdjacentHTML('beforeend', '<span class="fixture-done" style="display:inline-block;width:10px;height:10px"></span>'), 450)
-      }))
+      window.addEventListener("DOMContentLoaded", () => {
+        document.addEventListener('click', (event) => {
+          if (event.target.id !== 'send') return
+          const draft = document.getElementById('prompt').value
+          setTimeout(() => { document.getElementById('prompt').value = draft }, 0)
+        }, true)
+        document.getElementById('send').addEventListener('click', () => {
+          const answer = document.querySelector('.answer:last-child')
+          setTimeout(() => answer.insertAdjacentHTML('beforeend', '<span class="fixture-done" style="display:inline-block;width:10px;height:10px"></span>'), 450)
+        })
+      })
     })
     // The connected tab was already loaded: initialization scripts no
     // longer rely on the runtime creating another document for every chat.
     if (lateRender === "done") await context.pages()[0].evaluate(() => {
+      document.addEventListener('click', (event) => {
+        if (event.target.id !== 'send') return
+        const draft = document.getElementById('prompt').value
+        setTimeout(() => { document.getElementById('prompt').value = draft }, 0)
+      }, true)
       document.getElementById('send').addEventListener('click', () => {
         const answer = document.querySelector('.answer:last-child')
         setTimeout(() => answer.insertAdjacentHTML('beforeend', '<span class="fixture-done" style="display:inline-block;width:10px;height:10px"></span>'), 450)
@@ -3968,6 +4022,7 @@ test("Duck production checked custom picker selects each requested UI identity o
     send.onclick = () => {
       window.recordDuckFixture(document.querySelector('[aria-checked="true"]').getAttribute('data-testid'))
       busy.hidden = false
+      const echo = document.createElement('div'); echo.className = 'user-echo'; echo.textContent = input.value; document.querySelector('main').append(echo); input.value = ''
       document.querySelector('main').insertAdjacentHTML('beforeend', '<article><h3 data-response-heading="active">Duck.ai said</h3><div><div class="space-y-4 whitespace-normal">Partial</div></div></article>')
       setTimeout(() => { document.querySelector('main article:last-child .space-y-4').textContent = 'Synthetic duck answer'; busy.hidden = true }, 350)
     }

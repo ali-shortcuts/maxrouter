@@ -543,15 +543,29 @@ Latest local validation (6.1 deficiency pass, 2026-12-13): `npm test` passed **3
 
 ## Test-file isolation (2026-12-23)
 
-`npm run test:unit` runs `bun test --isolate --parallel=4`: every
-test file gets a fresh global object, so module-level shared state
-(per-site runtime coordination, the global window snapshot/budget)
-and `process.env` mutations in one file cannot leak into another.
-On main without isolation the full suite flaked (4 failures that
-each passed alone); tests must still not assume global emptiness
-inside a file. `--parallel` implies `--isolate` in bun (the explicit
-flag is kept so the isolation requirement stays visible) and runs
-files across 4 worker processes: the suite grew from 191 to 449
-files, serial runs no longer fit the 20-minute CI unit-job timeout
-(jobs were cancelled at the limit), and a parallel shard measured
-3.16x faster than serial with the same pass count.
+`npm run test:unit` runs `bun test --isolate` through
+`scripts/test-unit.mjs`: every test file gets a fresh global object,
+so module-level shared state (per-site runtime coordination, the
+global window snapshot/budget) and `process.env` mutations in one
+file cannot leak into another. On main without isolation the full
+suite flaked (4 failures that each passed alone); tests must still
+not assume global emptiness inside a file. `--parallel` implies
+`--isolate` in bun (the explicit flag is kept so the isolation
+requirement stays visible) and runs files across worker processes:
+the suite grew from 191 to 450 files, serial runs no longer fit the
+20-minute CI unit-job timeout (jobs were cancelled at the limit),
+and a parallel shard measured 3.16x faster than serial with the same
+pass count. The worker count is platform-aware: 4 off Windows, 2 on
+Windows (never more than the machine's available parallelism). Four
+workers fit the Ubuntu CI runners, but on windows-latest they
+oversubscribed the runner — process creation and filesystem work are
+slower there and many tests spawn Node subprocesses — and the
+Windows leg reported 70 failures, many of them bun's default
+5-second per-test timeout, while the Ubuntu legs stayed green. Two
+Windows workers halve that contention while keeping most of the
+parallel speedup; serial would not fit the job timeout, and
+per-test timeouts are not raised for what is a contention symptom.
+Extra arguments forward to `bun test` (`npm run test:unit --
+test/package.test.mjs`, or `--parallel=N` to override the worker
+count); `node scripts/test-unit.mjs --dry-run` prints the resolved
+command without running it.

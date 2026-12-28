@@ -224,7 +224,17 @@ describe("package: default test gate includes browser fixtures", () => {
   test("npm test / check run unit plus .node.mjs Chromium fixtures", () => {
     // bun test naming never picks up *.node.mjs, so a bun-only default
     // silently hid the Duck 418 fixture failure behind a green suite.
-    expect(pkg.scripts["test:unit"]).toContain("bun test")
+    // test:unit builds first, then goes through the platform-aware
+    // wrapper, which is what actually runs bun test (isolated,
+    // parallel workers: 4 off Windows, 2 on Windows). Pin the exact
+    // script so neither the build step nor the wrapper can silently
+    // drop, and pin the wrapper's isolation/parallel flags below.
+    expect(pkg.scripts["test:unit"])
+      .toBe("npm run build && node scripts/test-unit.mjs")
+    const wrapper = readFileSync(
+      new URL("scripts/test-unit.mjs", root), "utf8")
+    expect(wrapper).toContain('"test", "--isolate"')
+    expect(wrapper).toContain("--parallel=")
     expect(pkg.scripts["test:browser"])
       .toBe("node --test test/browser/*.node.mjs")
     expect(pkg.scripts.test).toContain("test:unit")

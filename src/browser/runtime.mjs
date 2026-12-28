@@ -377,6 +377,26 @@ function stashedPreciseRefusal(entry, keys) {
   })
   return stampPreciseRefusal(error)
 }
+// Dispatch-bound site refusal (rate-limit alert shape): sendChat
+// proved the banner appeared after the single submit beside the
+// stamped, cleared composer with no answer growth, so the refusal
+// is bound to this exact turn even when the page carries no prompt
+// echo, user bubble or prior history to bind it later. Unlike a
+// precise HTTP/quota refusal, this is not a do-not-redispatch
+// verdict for a later deliberate round: reconciliation resolves
+// the turn site-refused (clearing the uncertain guard) and the
+// next explicit round dispatches fresh. Memory-only, exact
+// transcript only, cleared by the next submit on the entry.
+function stashBoundSiteRefusal(entry, keys, error) {
+  if (!entry || error?.siteRefusalBound !== true) return
+  if (String(error.message || "").split(":", 1)[0] !== "BROWSER_SITE_ERROR")
+    return
+  entry.boundSiteRefusal = Object.freeze({ keys: [...keys] })
+}
+function boundSiteRefusal(entry, keys) {
+  const stash = entry?.boundSiteRefusal
+  return Boolean(stash && sameKeys(stash.keys, keys))
+}
 
 
 // Browser UI is the only upstream transport. Explicit cookie import only seeds
@@ -3333,6 +3353,17 @@ export class BrowserRuntime {
               return { ...state, binding: { kind: "conflict" } }
             }
           }
+          // Dispatch-bound alert refusal captured by sendChat for
+          // this exact transcript binds the refused shape only;
+          // history drift above already returned conflict and is
+          // never outvoted by it.
+          if (state.answers === expectedAnswers && state.errors > 0
+            && !state.busy && !state.challenge
+            && boundSiteRefusal(entry, identity.keys)) {
+            lastBinding = "dispatch-alert"
+            return { ...state,
+              binding: { kind: "dispatch-alert", bound: true } }
+          }
           lastBinding = bindingOf(state)
           return state
         },
@@ -3344,7 +3375,8 @@ export class BrowserRuntime {
       })
       if (reconciled.outcome === "site-refused") {
         const bound = ["thread-history", "prompt-echo", "user-turn",
-          "exact-draft"].includes(reconciled.binding ?? lastBinding)
+          "exact-draft", "dispatch-alert"]
+          .includes(reconciled.binding ?? lastBinding)
           || !!stashedPreciseRefusal(entry, identity.keys)
         if (!bound) {
           // Foreign/unbound banner: stall already recorded
@@ -5350,6 +5382,12 @@ export class BrowserRuntime {
       if (typeof state?.composerValue === "string" && prompt
         && normalizePrompt(state.composerValue) === normalizePrompt(prompt))
         return "exact-draft"
+      // Dispatch-bound alert refusal captured by sendChat for this
+      // exact transcript: binds only the refused shape (banner up,
+      // answers unchanged), never a landed answer or a draft.
+      if (state?.errors > 0 && state?.answers === entry.answers
+        && boundSiteRefusal(entry, identity.keys))
+        return "dispatch-alert"
       return null
     }
     for (;;) {
@@ -5386,7 +5424,7 @@ export class BrowserRuntime {
         } catch { binding = "conflict" }
       }
       const positiveBinding = ["thread-history", "prompt-echo",
-        "user-turn"].includes(binding)
+        "user-turn", "dispatch-alert"].includes(binding)
       // Unbound/conflicting draft evidence never matures a proof
       // started under a bound read on another thread shape.
       if (exactDraft && !positiveBinding) evidenceCandidate = null
@@ -6875,16 +6913,22 @@ export class BrowserRuntime {
           answerCount: result?.answerCountAfter ?? 0 }) })
     inner.then(() => { lease?.release(); turnHolder.arenaRelease?.() },
       () => { lease?.release(); turnHolder.arenaRelease?.() })
-    // Deadline hierarchy: expiry starts a short grace window in
-    // which the inner turn's precise verdict (response timeout,
+    // Deadline hierarchy: expiry starts a grace window in which
+    // the inner turn's precise verdict (response timeout,
     // uncertain, captcha, cancel) wins over the generic host-turn
     // timeout. The observation bound is the same budget, so the
-    // precise error lands within a poll+snapshot of expiry; only a
-    // genuinely hung inner operation surfaces the generic code.
+    // precise error lands within a poll+snapshot of expiry, but
+    // the post-error path (diagnostic snapshot, uncertain-turn
+    // recording, bug-monitor flush) is several sequential page
+    // reads and file appends: on a loaded host that outlived a
+    // 2.5 s grace and the generic code masked the precise stall
+    // verdict. The inner operation is bounded by this same
+    // deadline, so a longer grace only delays the generic code
+    // for a genuinely hung inner operation.
     const expiryTimer = deadline.expiryPromise("host-turn")
     const expiry = expiryTimer.catch(async (error) => {
       const grace = new Promise((resolve) => {
-        const timer = setTimeout(() => resolve(null), 2_500)
+        const timer = setTimeout(() => resolve(null), 10_000)
         // Awaited bound: keep the timer ref'd. An unref'd bound lets the
         // event loop drain while this promise is still unsettled.
       })
@@ -8316,6 +8360,10 @@ export class BrowserRuntime {
                 onDispatch: () => this.noteProbeDispatch(profile),
                 onSubmit: () => {
                   entry.submitted = true
+                  // A new submit supersedes any earlier bound-refusal
+                  // proof on this entry; it must never bind a later
+                  // turn's banner.
+                  entry.boundSiteRefusal = null
                   entry.dispatches = (entry.dispatches ?? 0) + 1
                   this.consumePendingToolSchema(entry)
                   // A pre-send challenge may have persisted paused
@@ -8378,6 +8426,11 @@ export class BrowserRuntime {
               stampPreciseRefusal(error)
               stashPreciseRefusal(entry, effectiveKeys, error)
             }
+            // Dispatch-bound alert refusal: stash before any
+            // reconciliation below so the refused shape can bind
+            // to this turn without prompt echo/history.
+            if (entry.submitted)
+              stashBoundSiteRefusal(entry, effectiveKeys, error)
             if (durable && (challenge || uncertainCode && entry.submitted)) {
               let current = await this.lookupCheckpoint(profile, identity) || checkpoint
               if (entry.submitted && current.phase === "dispatch-pending")
@@ -8628,6 +8681,8 @@ export class BrowserRuntime {
           })
           if (dispatched && preciseSiteRefusal(error) && entry)
             stashPreciseRefusal(entry, effectiveKeys, error)
+          if (dispatched && entry)
+            stashBoundSiteRefusal(entry, effectiveKeys, error)
         }
         if (page && !page.isClosed?.()) {
           await attachLayoutDiagnostics(error, page, this.selectors).catch(() => {})
