@@ -123,7 +123,7 @@
     "prepack": "npm run build && node scripts/build-version.mjs",
     "postpack": "node scripts/build-version.mjs --clean",
     "build": "tsc -p tsconfig.json",
-    "test:unit": "npm run build && bun test --isolate",
+    "test:unit": "npm run build && bun test --isolate --parallel=4",
     "test": "npm run test:unit && npm run test:browser",
     "check": "npm run typecheck && npm test",
     "test:browser": "node --test test/browser/*.node.mjs",

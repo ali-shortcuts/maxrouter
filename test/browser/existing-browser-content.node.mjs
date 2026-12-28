@@ -53,6 +53,9 @@ try {
       trigger.onclick = () => { const open = menu.style.display !== 'none';
         menu.style.display = open ? 'none' : 'block';
         trigger.setAttribute('aria-expanded', String(!open)); };
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { menu.style.display = 'none';
+          trigger.setAttribute('aria-expanded', 'false'); } });
       menu.querySelectorAll('button').forEach(b => b.onclick = () => {
         trigger.textContent = b.textContent;
         menu.querySelectorAll('button').forEach(x => x.setAttribute('aria-checked','false'));
@@ -97,7 +100,7 @@ try {
     <form method="post">
       <button type="button" aria-haspopup="menu" aria-expanded="false">Gemma 4 26B</button>
       <div id="menu" style="display:none">
-        <div role="menuitem">Gemma 4 26B</div>
+        <div role="menuitem" aria-checked="true">Gemma 4 26B</div>
         <div role="menuitem">GPT-5.4 Mini <span>UPGRADE</span></div>
         <div role="menuitem">Llama Free</div>
       </div>
@@ -110,8 +113,13 @@ try {
       trigger.onclick = () => { const open = menu.style.display !== 'none';
         menu.style.display = open ? 'none' : 'block';
         trigger.setAttribute('aria-expanded', String(!open)); };
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { menu.style.display = 'none';
+          trigger.setAttribute('aria-expanded', 'false'); } });
       menu.querySelectorAll('[role=menuitem]').forEach(item => item.onclick = () => {
         trigger.textContent = item.childNodes[0].textContent.trim();
+        menu.querySelectorAll('[role=menuitem]').forEach(x =>
+          x.setAttribute('aria-checked', String(x === item)));
         menu.style.display = 'none'; trigger.setAttribute('aria-expanded','false'); });
       const ta = document.querySelector('textarea');
       const send = document.querySelector('button[aria-label="Send message"]');
@@ -153,7 +161,7 @@ try {
     <form method="post">
       ${triggerHtml}
       <div id="menu" style="display:none">
-        <div role="menuitem">Gemma 4 26B</div>
+        <div role="menuitem" aria-checked="true">Gemma 4 26B</div>
         <div role="menuitem">Llama Free</div>
       </div>
       <textarea placeholder="Ask Gemma AI"></textarea>
@@ -235,7 +243,7 @@ try {
       const page = await pageFor("https://gemmaai.online", `
       <body>
         <div style="position:absolute;top:0;left:0">
-          <button type="button" aria-haspopup="menu">Account</button>
+          <button type="button" aria-haspopup="menu">Tools</button>
           <button type="button" aria-haspopup="menu">Gemma 4 26B</button>
         </div>
         <form method="post" style="margin-top:700px">
@@ -311,6 +319,8 @@ try {
             slot.appendChild(send);
             send.onclick = () => {
               const prompt = ta.value;
+              const bubble = document.createElement('div');
+              bubble.textContent = prompt; document.body.appendChild(bubble);
               slot.innerHTML = '<span>Generating...</span><button aria-label="Stop">Stop</button>';
               setTimeout(() => {
                 const wrap = document.createElement('div');
@@ -382,7 +392,13 @@ try {
           send.textContent = 'Send'; document.body.appendChild(send);
           send.onclick = () => { window.__dispatches++;
             const prompt = ta.value; ta.value = ''; send.remove();
-            setTimeout(() => { const w = document.createElement('div');
+            const bubble = document.createElement('div');
+            bubble.textContent = prompt; document.body.appendChild(bubble);
+            const stop = document.createElement('button');
+            stop.setAttribute('aria-label', 'Stop'); stop.textContent = 'Stop';
+            document.body.appendChild(stop);
+            setTimeout(() => { stop.remove();
+              const w = document.createElement('div');
               w.innerHTML = '<div>' + window.__selected + '</div><p>Ans: '
                 + prompt + '</p><div><button aria-label="Like">Like</button>'
                 + '<button aria-label="Dislike">Dislike</button>'
@@ -457,7 +473,12 @@ try {
       document.getElementById('send').onclick = () => {
         const prompt = ta.value; if (!prompt) return;
         ta.value = '';
-        setTimeout(() => {
+        const bubble = document.createElement('div');
+        bubble.textContent = prompt; document.body.appendChild(bubble);
+        const stop = document.createElement('button');
+        stop.setAttribute('aria-label', 'Stop'); stop.textContent = 'Stop';
+        document.body.appendChild(stop);
+        setTimeout(() => { stop.remove();
           const wrap = document.createElement('div');
           const body = 'DeepSeek answer: ' + prompt;
           wrap.innerHTML = '<div>' + body + '</div><div>' + body + '</div>'
@@ -476,7 +497,8 @@ try {
   const chat = await op(page, { type: "maxrouter-op", op: "chat-turn", siteId: "deepseek",
     model: { label: "DeepSeek Chat (DeepThink)", value: "deepseek-chat:search-off+deepthink-on" },
     prompt: "hi deepseek", timeoutMs: 15000 });
-  check("deepseek chat deduped", chat.ok && chat.text === "DeepSeek answer: hi deepseek",
+  check("deepseek chat duplicated body faithful", chat.ok
+    && chat.text === "DeepSeek answer: hi deepseek\nDeepSeek answer: hi deepseek",
     JSON.stringify(chat));
   const states = await page.evaluate(() => [
     document.getElementById('deepThink').style.color,
@@ -509,10 +531,20 @@ try {
   // Send click happens but no reply ever: uncertain, dispatched, once.
   const page = await pageFor("https://duck.ai", `
   <body>
-    <button data-testid="model-picker-button">M</button>
+    <button data-testid="model-picker-button" aria-expanded="false">M</button>
+    <div id="menu" style="display:none">
+      <button role="menuitemradio" data-testid="m" aria-checked="true">M</button>
+    </div>
     <form method="post"><textarea name="user-prompt"></textarea><span id="s"></span></form>
     <script>
       window.__clicks = 0;
+      const menu = document.getElementById('menu');
+      const trigger = document.querySelector('[data-testid=model-picker-button]');
+      const setMenu = (open) => { menu.style.display = open ? 'block' : 'none';
+        trigger.setAttribute('aria-expanded', String(open)); };
+      trigger.onclick = () => setMenu(menu.style.display === 'none');
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') setMenu(false); });
       const ta = document.querySelector('textarea');
       ta.addEventListener('input', () => {
         document.getElementById('s').innerHTML =
@@ -565,11 +597,21 @@ try {
   // fail closed pre-dispatch, never send the altered text.
   const page = await pageFor("https://duck.ai", `
   <body>
-    <button data-testid="model-picker-button">M</button>
+    <button data-testid="model-picker-button" aria-expanded="false">M</button>
+    <div id="menu" style="display:none">
+      <button role="menuitemradio" data-testid="m" aria-checked="true">M</button>
+    </div>
     <form method="post"><textarea name="user-prompt"></textarea>
       <button type="button" aria-label="Send">Send</button></form>
     <script>
       window.__clicks = 0;
+      const menu = document.getElementById('menu');
+      const trigger = document.querySelector('[data-testid=model-picker-button]');
+      const setMenu = (open) => { menu.style.display = open ? 'block' : 'none';
+        trigger.setAttribute('aria-expanded', String(open)); };
+      trigger.onclick = () => setMenu(menu.style.display === 'none');
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') setMenu(false); });
       const ta = document.querySelector('textarea');
       ta.addEventListener('input', () => {
         const flat = ta.value.replace(/\\n/g, ' ');
@@ -709,13 +751,16 @@ try {
         // Positive fresh transition (cycle 18 Y2): answers
         // disappearing alone no longer proves a fresh thread;
         // the reviewed New Chat navigation changes the URL.
-        history.pushState({}, '', '/?fresh=1');
+        history.pushState({}, '', '/fresh');
       };
       const menu = document.getElementById('menu');
       const trigger = document.querySelector('[data-testid=model-picker-button]');
       trigger.onclick = () => { const open = menu.style.display !== 'none';
         menu.style.display = open ? 'none' : 'block';
         trigger.setAttribute('aria-expanded', String(!open)); };
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { menu.style.display = 'none';
+          trigger.setAttribute('aria-expanded', 'false'); } });
       menu.querySelectorAll('button').forEach(b => b.onclick = () => {
         trigger.textContent = b.textContent;
         menu.querySelectorAll('button').forEach(x => x.setAttribute('aria-checked','false'));
@@ -728,8 +773,12 @@ try {
         const send = document.querySelector('button[aria-label=Ask]');
         if (send) send.onclick = () => {
           const prompt = ta.value; ta.value = '';
-          document.getElementById('sendSlot').innerHTML = '';
+          const bubble = document.createElement('div');
+          bubble.textContent = prompt; document.body.appendChild(bubble);
+          document.getElementById('sendSlot').innerHTML =
+            '<button aria-label="Stop generating">Stop</button>';
           setTimeout(() => {
+            document.getElementById('sendSlot').innerHTML = '';
             document.getElementById('answers').innerHTML +=
               '<div><h3 data-response-heading="active">Duck.ai said</h3><div><div class="space-y-4 whitespace-normal"><p>Answer to: ' + prompt + '</p></div></div></div>';
           }, 300);

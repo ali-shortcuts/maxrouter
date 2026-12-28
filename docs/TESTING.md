@@ -543,9 +543,15 @@ Latest local validation (6.1 deficiency pass, 2026-12-13): `npm test` passed **3
 
 ## Test-file isolation (2026-12-23)
 
-`npm run test:unit` runs `bun test --isolate`: every test file gets a
-fresh global object, so module-level shared state (per-site runtime
-coordination, the global window snapshot/budget) and `process.env`
-mutations in one file cannot leak into another. On main without
-isolation the full suite flaked (4 failures that each passed alone);
-tests must still not assume global emptiness inside a file.
+`npm run test:unit` runs `bun test --isolate --parallel=4`: every
+test file gets a fresh global object, so module-level shared state
+(per-site runtime coordination, the global window snapshot/budget)
+and `process.env` mutations in one file cannot leak into another.
+On main without isolation the full suite flaked (4 failures that
+each passed alone); tests must still not assume global emptiness
+inside a file. `--parallel` implies `--isolate` in bun (the explicit
+flag is kept so the isolation requirement stays visible) and runs
+files across 4 worker processes: the suite grew from 191 to 449
+files, serial runs no longer fit the 20-minute CI unit-job timeout
+(jobs were cancelled at the limit), and a parallel shard measured
+3.16x faster than serial with the same pass count.

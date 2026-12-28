@@ -67,7 +67,13 @@ const arenaFixture = (extra = "", pickerExtra = "") => `<body>
         send.textContent = 'Send'; document.body.appendChild(send);
         send.onclick = () => { window.__dispatches++;
           const prompt = ta.value; ta.value = ''; send.remove();
-          setTimeout(() => { const w = document.createElement('div');
+          const bubble = document.createElement('div');
+          bubble.textContent = prompt; document.body.appendChild(bubble);
+          const stop = document.createElement('button');
+          stop.setAttribute('aria-label', 'Stop'); stop.textContent = 'Stop';
+          document.body.appendChild(stop);
+          setTimeout(() => { stop.remove();
+            const w = document.createElement('div');
             w.innerHTML = '<div>' + window.__selected + '</div><p>Ans: '
               + prompt + '</p><div><button aria-label="Like">Like</button>'
               + '<button aria-label="Dislike">Dislike</button>'

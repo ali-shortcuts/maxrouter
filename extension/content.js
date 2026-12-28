@@ -241,7 +241,12 @@
   // children and open shadow children alike (iterative, cycle-
   // safe); a closed shadow root exposes no shadowRoot and stays
   // unreadable by construction. rawTextDeep is the matching
-  // text read (textContent excludes shadow text).
+  // text read (textContent excludes shadow text). Document
+  // order is preserved (children pushed reversed onto the
+  // stack): order-sensitive readers -- Arena trio likes in
+  // newest-first DOM, control lists -- assume the same order
+  // querySelectorAll returns, and reverse-sibling traversal
+  // inverted the Arena history proof.
   const deepElements = (root) => {
     const found = [];
     const seen = new Set();
@@ -254,8 +259,9 @@
       let shadow = [];
       try { shadow = [...(el.shadowRoot?.children ?? [])]; }
       catch { shadow = []; }
-      for (const child of [...shadow, ...(el.children ?? [])])
-        stack.push(child);
+      const children = [...shadow, ...(el.children ?? [])];
+      for (let i = children.length - 1; i >= 0; i--)
+        stack.push(children[i]);
     }
     return found;
   };
@@ -1334,9 +1340,15 @@
       && !isPickerDialog(el)
       && /verify (you are human|your identity)|security verification|checking your browser/i
         .test(clean(rawText(el)).slice(0, 600)))) return true;
-    if (deepAll().filter((el) => el.tagName === "IFRAME"
+    // The Turnstile widget renders as a .cf-turnstile div
+    // before (or without) its iframe; that div leg is the same
+    // structural challenge as the iframe leg (visible, and at
+    // interactive size when layout exists), never page prose.
+    if (deepAll().filter((el) => (el.tagName === "IFRAME"
       && /hcaptcha|recaptcha|challenges\.cloudflare\.com|turnstile/i
         .test(`${el.getAttribute?.("src") ?? ""} ${el.getAttribute?.("title") ?? ""} ${el.getAttribute?.("class") ?? ""}`))
+      || (el.getAttribute?.("class") ?? "").split(/\s+/)
+        .includes("cf-turnstile"))
       .some((frame) => {
         if (!visible(frame)) return false;
         // The permanent reCAPTCHA badge is not an interactive check.
@@ -2675,17 +2687,29 @@
   }
   // Synchronous last-instant picker proof, run in the no-await
   // stretch before the send click (H42-7): the trigger still
-  // shows the exact selected label, and a picker left rendered
-  // still checks exactly the target row. A value-only model
-  // exposes no label to read here; its checked-row proof is
-  // the async pickerVerify immediately before this stretch.
-  function pickerProveSync({ triggerOf, options, rows, model }) {
+  // shows the exact selected label, or -- when pickerVerify
+  // just proved the checked row for this exact label/value --
+  // the trigger text is unchanged since that proof (a site
+  // whose trigger label lags the checked row is not drift;
+  // any trigger change since the proof is). A picker left
+  // rendered still checks exactly the target row, so a stale
+  // checked row elsewhere rejects either way. A value-only
+  // model exposes no label to read here; its checked-row
+  // proof is the async pickerVerify immediately before this
+  // stretch.
+  function pickerProveSync({ triggerOf, options, rows, model,
+    verified = null }) {
     const current = triggerOf();
     if (!current)
       fail("BROWSER_LAYOUT_CHANGED", false, "picker-select");
-    if (model.label
-      && !(clean(rawText(current)) === model.label
-        || linesOf(current).some((line) => clean(line) === model.label)))
+    const triggerText = clean(rawText(current));
+    const triggerShowsLabel = triggerText === model.label
+      || linesOf(current).some((line) => clean(line) === model.label);
+    const verifiedUnchanged = verified
+      && verified.label === model.label
+      && verified.value === model.value
+      && triggerText === verified.triggerText;
+    if (model.label && !triggerShowsLabel && !verifiedUnchanged)
       fail("BROWSER_LAYOUT_CHANGED", false, "picker-select");
     if (options().length) {
       const rendered = rows();
@@ -2729,6 +2753,10 @@
     }));
     const composerCandidates = () =>
       all("textarea[name='user-prompt']").filter(visible);
+    // pickerVerify proof record for pickerProveSync: the exact
+    // label/value whose checked row was just proven, with the
+    // trigger text at that moment (see pickerProveSync).
+    let verifiedSelection = null;
     return {
       siteId: "duckai",
       // Terminal dispatch/refusal bound (D35-11): no busy,
@@ -2765,11 +2793,18 @@
       select: (model, deadline, guardFn) => pickerSelect(
         { trigger: trigger(), triggerOf: trigger,
           triggerAmbiguousOf: triggerAmbiguous, options, rows, model, deadline, guardFn }),
-      verifySelection: (model, deadline, guardFn) => pickerVerify(
-        { trigger: trigger(), triggerOf: trigger,
-          triggerAmbiguousOf: triggerAmbiguous, options, rows, model, deadline, guardFn }),
+      verifySelection: async (model, deadline, guardFn) => {
+        verifiedSelection = null;
+        await pickerVerify(
+          { trigger: trigger(), triggerOf: trigger,
+            triggerAmbiguousOf: triggerAmbiguous, options, rows, model, deadline, guardFn });
+        const current = trigger();
+        verifiedSelection = { label: model.label, value: model.value,
+          triggerText: current ? clean(rawText(current)) : "" };
+      },
       proveSelectionSync: (model) => pickerProveSync(
-        { triggerOf: trigger, options, rows, model })
+        { triggerOf: trigger, options, rows, model,
+          verified: verifiedSelection })
     };
   }
 
@@ -2893,6 +2928,10 @@
       value: optionLabel(el),
       locked: rowLocked(el)
     }));
+    // pickerVerify proof record for pickerProveSync: the exact
+    // label/value whose checked row was just proven, with the
+    // trigger text at that moment (see pickerProveSync).
+    let verifiedSelection = null;
     return {
       siteId: "gemma",
       dispatchEvidenceMs: 15000,
@@ -2928,11 +2967,18 @@
       select: (model, deadline, guardFn) => pickerSelect(
         { trigger: trigger(), triggerOf: trigger,
           triggerAmbiguousOf: triggerAmbiguous, options, rows, model, deadline, guardFn }),
-      verifySelection: (model, deadline, guardFn) => pickerVerify(
-        { trigger: trigger(), triggerOf: trigger,
-          triggerAmbiguousOf: triggerAmbiguous, options, rows, model, deadline, guardFn }),
+      verifySelection: async (model, deadline, guardFn) => {
+        verifiedSelection = null;
+        await pickerVerify(
+          { trigger: trigger(), triggerOf: trigger,
+            triggerAmbiguousOf: triggerAmbiguous, options, rows, model, deadline, guardFn });
+        const current = trigger();
+        verifiedSelection = { label: model.label, value: model.value,
+          triggerText: current ? clean(rawText(current)) : "" };
+      },
       proveSelectionSync: (model) => pickerProveSync(
-        { triggerOf: trigger, options, rows, model })
+        { triggerOf: trigger, options, rows, model,
+          verified: verifiedSelection })
     };
   }
 

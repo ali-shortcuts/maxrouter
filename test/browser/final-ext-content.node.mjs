@@ -39,8 +39,9 @@ function check(name, cond, extra = "") {
 // Duck page: trigger label M (already selected), one baseline answer.
 // `onSend` is JS run with (prompt, answersEl, slotEl) after the
 // composer clears and Stop shows for 300 ms.
-function duckPage({ menuRows = "", onRowClick = "", baseline = "OLD ANSWER",
-  onSend = "" } = {}) {
+function duckPage({
+  menuRows = `<button role="menuitemradio" data-testid="m" aria-checked="true">M</button>`,
+  onRowClick = "", baseline = "OLD ANSWER", onSend = "" } = {}) {
   return `<body>
     <button data-testid="model-picker-button" aria-expanded="false">M</button>
     <div id="menu" style="display:none">${menuRows}</div>
@@ -86,12 +87,25 @@ function gemmaPage({ onSend = "" } = {}) {
     <div id="answers"><div class="chat-markdown bg-transparent text-foreground">OLD GEMMA</div></div>
     <form method="post">
       <button type="button" aria-haspopup="menu" aria-expanded="false">Gemma 4 26B</button>
-      <div id="menu" style="display:none"><div role="menuitem">Gemma 4 26B</div></div>
+      <div id="menu" style="display:none"><div role="menuitem" aria-checked="true">Gemma 4 26B</div></div>
       <textarea placeholder="Ask Gemma AI"></textarea>
       <button type="submit" aria-label="Send message" disabled>Send</button>
     </form>
     <script>
       window.__sends = 0;
+      const menu = document.getElementById('menu');
+      const trigger = document.querySelector('button[aria-haspopup=menu]');
+      const setMenu = (open) => { menu.style.display = open ? 'block' : 'none';
+        trigger.setAttribute('aria-expanded', String(open)); };
+      trigger.onclick = () => setMenu(menu.style.display === 'none');
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') setMenu(false); });
+      menu.querySelectorAll('[role=menuitem]').forEach(item =>
+        item.onclick = () => {
+          menu.querySelectorAll('[role=menuitem]').forEach(x =>
+            x.setAttribute('aria-checked', String(x === item)));
+          trigger.textContent = item.textContent.trim();
+          setMenu(false); });
       const ta = document.querySelector('textarea');
       const send = document.querySelector('button[aria-label="Send message"]');
       ta.addEventListener('input', () => { send.disabled = !ta.value; });
@@ -198,7 +212,9 @@ try {
       <button role="menuitemradio" data-testid="claude-haiku" aria-checked="false">Claude Haiku</button>`;
     const page = await pageFor("https://duck.ai", duckPage({
       menuRows: rows,
-      onRowClick: `trigger.innerHTML = 'Claude Haiku<br>▾'; setMenu(false);`,
+      onRowClick: `menu.querySelectorAll('button').forEach(x =>
+          x.setAttribute('aria-checked', 'false'));
+        trigger.innerHTML = 'Claude Haiku<br>▾'; setMenu(false);`,
       onSend: `answers.innerHTML += '<div><h3 data-response-heading="active">x</h3><div><div class="space-y-4 whitespace-normal"><p>NEW DUCK 2</p></div></div></div>';`
     }));
     const res = await duckChat(page,

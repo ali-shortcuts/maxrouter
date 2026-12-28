@@ -81,7 +81,12 @@ function surface(icons, extra = "") {
           if (el.dataset.icon !== 'send') return;
           const prompt = ta.value; if (!prompt) return;
           ta.value = '';
-          setTimeout(() => {
+          const bubble = document.createElement('div');
+          bubble.textContent = prompt; document.body.appendChild(bubble);
+          const stop = document.createElement('button');
+          stop.setAttribute('aria-label', 'Stop'); stop.textContent = 'Stop';
+          document.body.appendChild(stop);
+          setTimeout(() => { stop.remove();
             const wrap = document.createElement('div');
             const body = 'DeepSeek answer: ' + prompt;
             wrap.innerHTML = '<div>' + body + '</div><div>' + body + '</div>'
@@ -182,15 +187,15 @@ test("deepseek unnamed-buttons root cause shapes", async () => {
       assert.equal(found.dispatched, false);
       await page.close();
     }
-    // G. Rightmost row icon carries an unknown name and no
-    // evidenced send name exists: never click a guessed control.
+    // G. Rightmost row icon is a voice control and no evidenced
+    // send name exists: precise voice sub-stage, never clicked.
     {
       const page = await pageFor(surface(
         icon("attach", "", "button", 44)
         + icon("voice", `aria-label="Voice input"`, "button", 0)));
       const reply = await chat(page);
       assert.equal(reply.ok, false, JSON.stringify(reply));
-      assert.equal(reply.errorStage, "deepseek-send-named-unknown");
+      assert.equal(reply.errorStage, "deepseek-send-voice");
       assert.equal(reply.dispatched, false);
       assert.deepEqual(await page.evaluate(() => window.__clicks), []);
       await page.close();

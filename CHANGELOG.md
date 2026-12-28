@@ -28,6 +28,19 @@ fixes from the bug hunt (all 14 High findings); isolated test files
 (`bun test --isolate`). Full record:
 docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md.
 
+- Extension content driver: the Turnstile challenge guard again
+  recognises a visible `.cf-turnstile` element beside the iframe
+  form; picker dispatch proof accepts a trigger unchanged since
+  the checked row was verified for the exact label/value; deep
+  element traversal preserves document order, so Arena follow-up
+  history proof sees answers in the order the page renders them.
+- Unit suite runs in parallel: `test:unit` now runs
+  `bun test --isolate --parallel=4` (`--parallel` implies
+  `--isolate`; the explicit flag keeps the isolation requirement
+  visible). The suite grew from 191 to 449 files and serial runs
+  no longer fit the 20-minute CI unit-job timeout (jobs were
+  cancelled at the limit); a parallel shard measured 3.16x faster
+  than serial with the same pass count. No test semantics change.
 - Final verification fixes: the CLI loads command modules lazily per
   branch, so `setup` no longer pays the full codebase parse before
   running (pinned-identity setup spawn back inside its budget, with a

@@ -3313,34 +3313,51 @@ for (const lateRender of ["text", "duplicate", "busy", "error", "done"]) {
       const page = runtime.pool(profile).entries.get(first.conversationId).page
       const locate = page.locator.bind(page)
       let injected = false
+      const injectLateRender = async (answers) => {
+        // Inject only once the second answer exists, so the late
+        // render lands during final history validation, never
+        // pre-dispatch.
+        if (injected || await answers.count() <= 1) return
+        injected = true
+        await page.evaluate((kind) => {
+          const current = document.querySelectorAll('.answer')[1]
+          if (kind === "duplicate") current.after(current.cloneNode(true))
+          else if (kind === "error") document.getElementById('error').hidden = false
+          else if (kind === "done") current.querySelector('.fixture-done').remove()
+          else if (kind === "text") current.textContent = "Late complete final answer"
+          else {
+            document.getElementById('busy').hidden = false
+            current.textContent = "Late partial render"
+            setTimeout(() => { current.textContent = "Late complete final answer"; document.getElementById('busy').hidden = true }, 250)
+          }
+        }, lateRender)
+      }
       page.locator = (selector, ...args) => {
         const raw = locate(selector, ...args)
         if (selector !== selectors.assistant) return raw
         return { filter: (options) => {
           const answers = raw.filter(options)
-          return { count: () => answers.count(), evaluateAll: (...args) => answers.evaluateAll(...args), nth: (index) => {
+          return { count: () => answers.count(), evaluateAll: async (...args) => {
+            const value = await answers.evaluateAll(...args)
+            // assertAnswerHistory hashes in-page via evaluateAll
+            // with arg {offset,count,cap}; readAnswerTextAt passes
+            // {index,cap} and the final snapshot a bare cap number,
+            // so keying on that shape lands the injection during
+            // final history validation, after the real hashes are
+            // read. A non-array result means crypto.subtle was
+            // unavailable in-page: leave injection to the innerText
+            // fallback hook below, as before.
+            const arg = args[1]
+            if (Array.isArray(value) && arg && typeof arg === "object"
+              && "offset" in arg && "count" in arg && "cap" in arg)
+              await injectLateRender(answers)
+            return value
+          }, nth: (index) => {
             const answer = answers.nth(index)
             if (index !== 0) return answer
             return { innerText: async (...args) => {
               const value = await answer.innerText(...args)
-              // Inject only once the second answer exists, so the late
-              // render lands during final history validation, never
-              // pre-dispatch.
-              if (!injected && await answers.count() > 1) {
-                injected = true
-                await page.evaluate((kind) => {
-                  const current = document.querySelectorAll('.answer')[1]
-                  if (kind === "duplicate") current.after(current.cloneNode(true))
-                  else if (kind === "error") document.getElementById('error').hidden = false
-                  else if (kind === "done") current.querySelector('.fixture-done').remove()
-                  else if (kind === "text") current.textContent = "Late complete final answer"
-                  else {
-                    document.getElementById('busy').hidden = false
-                    current.textContent = "Late partial render"
-                    setTimeout(() => { current.textContent = "Late complete final answer"; document.getElementById('busy').hidden = true }, 250)
-                  }
-                }, lateRender)
-              }
+              await injectLateRender(answers)
               return value
             } }
           } }

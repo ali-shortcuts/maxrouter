@@ -41,8 +41,9 @@ function check(name, cond, extra = "") {
 }
 
 // Duck page factory (trigger M selected, optional baseline/menu).
-function duckPage({ menuRows = "", baseline = "OLD ANSWER", extra = "",
-  onSend = "" } = {}) {
+function duckPage({
+  menuRows = `<button role="menuitemradio" data-testid="m" aria-checked="true">M</button>`,
+  baseline = "OLD ANSWER", extra = "", onSend = "" } = {}) {
   return `<body>${extra}
     <button data-testid="model-picker-button" aria-expanded="false">M</button>
     <div id="menu" style="display:none">${menuRows}</div>
@@ -124,7 +125,12 @@ function arenaPage({ extra = "", pickerLabel = "Mention a model",
           send.textContent = 'Send'; document.body.appendChild(send);
           send.onclick = () => { window.__dispatches++;
             const prompt = ta.value; ta.value = ''; send.remove();
-            setTimeout(() => { ${onSend || `
+            const bubble = document.createElement('div');
+            bubble.textContent = prompt; document.body.appendChild(bubble);
+            const stop = document.createElement('button');
+            stop.setAttribute('aria-label', 'Stop'); stop.textContent = 'Stop';
+            document.body.appendChild(stop);
+            setTimeout(() => { stop.remove(); ${onSend || `
               const w = document.createElement('div');
               w.innerHTML = '<p>Arena answer: ' + prompt + '</p><div>'
                 + '<button aria-label="Like">Like</button>'
@@ -248,17 +254,37 @@ try {
       <div id="answers"><div class="chat-markdown bg-transparent text-foreground">OLD</div></div>
       <form method="post">
         <button type="button" aria-haspopup="menu" aria-expanded="false">Gemma 4 26B</button>
-        <div id="menu" style="display:none"><div role="menuitem">Gemma 4 26B</div></div>
+        <div id="menu" style="display:none"><div role="menuitem" aria-checked="true">Gemma 4 26B</div></div>
         <textarea placeholder="Ask Gemma AI"></textarea>
         <button type="submit" aria-label="Send message" disabled>Send</button>
       </form>
       <script>
+        const menu = document.getElementById('menu');
+        const trigger = document.querySelector('button[aria-haspopup=menu]');
+        const setMenu = (open) => { menu.style.display = open ? 'block' : 'none';
+          trigger.setAttribute('aria-expanded', String(open)); };
+        trigger.onclick = () => setMenu(menu.style.display === 'none');
+        document.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') setMenu(false); });
+        menu.querySelectorAll('[role=menuitem]').forEach(item =>
+          item.onclick = () => {
+            menu.querySelectorAll('[role=menuitem]').forEach(x =>
+              x.setAttribute('aria-checked', String(x === item)));
+            trigger.textContent = item.textContent.trim();
+            setMenu(false); });
         const ta = document.querySelector('textarea');
         const send = document.querySelector('button[aria-label="Send message"]');
         ta.addEventListener('input', () => { send.disabled = !ta.value; });
-        send.onclick = (e) => { e.preventDefault(); ta.value = '';
+        send.onclick = (e) => { e.preventDefault();
+          const prompt = ta.value; ta.value = '';
           send.disabled = true;
-          setTimeout(() => { document.querySelector('.chat-markdown')
+          const bubble = document.createElement('div');
+          bubble.textContent = prompt; document.body.appendChild(bubble);
+          const stop = document.createElement('button');
+          stop.setAttribute('aria-label', 'Stop generating');
+          stop.textContent = 'Stop'; document.body.appendChild(stop);
+          setTimeout(() => { stop.remove();
+            document.querySelector('.chat-markdown')
             .textContent = 'NEW GEMMA'; }, 300); };
       </script></body>`);
     const res = await op(page, { type: "maxrouter-op", op: "chat-turn",

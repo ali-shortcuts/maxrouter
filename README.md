@@ -552,8 +552,9 @@ native-host reconnect); fail-closed correctness (Arena challenge probe
 unknown means stop, cookie import checks access stops before mutating
 the session, Arena Terms/continuation identity, expired checkpoints
 refused, confirmation cancel stops in-flight import); test files run
-isolated (`bun test --isolate`) so full-suite results are
-deterministic; secret-prefix label matching uses split
+isolated in parallel (`bun test --isolate --parallel=4`) so
+full-suite results are deterministic and finish inside the CI
+unit-job timeout; secret-prefix label matching uses split
 case-sensitive/case-insensitive regexes instead of ES2025 inline
 flag groups, so every module loads on Node 20/22 as well as Node 24
 (a guard test keeps inline flag groups out of shipped source);
@@ -794,7 +795,13 @@ cannot open fails `BROWSER_LAYOUT_CHANGED` with the exact stage
 `picker-trigger`, `picker-trigger-ambiguous`,
 `picker-open-expanded` (expanded, no menu items rendered) or
 `picker-open-unexpanded` (clicks never expanded it), and a model
-row missing from an opened picker is staged `picker-select`; a
+row missing from an opened picker is staged `picker-select`;
+dispatch re-proof accepts a picker trigger unchanged since the
+checked row was verified for the exact label/value (a stale
+checked row elsewhere still refuses), the challenge guard
+recognises a visible Turnstile element beside its iframe form,
+and deep element traversal preserves document order so follow-up
+history proof reads answers as rendered; a
 user draft typed while a turn is being
 prepared is never overwritten, and the prompt is removed from the
 composer on any pre-dispatch failure; picker cleanup never presses
