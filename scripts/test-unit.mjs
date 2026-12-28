@@ -10,13 +10,25 @@
 // 5-second per-test timeout, while the three Ubuntu legs stayed
 // green. Two workers on Windows halve that contention while keeping
 // most of the parallel speedup; serial would not fit the job timeout.
-// Per-test timeouts are deliberately not raised: the timeouts were a
-// symptom of contention, not evidence that 5 seconds is wrong for an
-// individual test on an unloaded worker.
+//
+// Round 4 (2 workers) still reported 71 Windows failures in 714 s.
+// Most were deterministic Windows-only test bugs, fixed in the tests
+// themselves (URL.pathname spawn paths, CRLF checkout shape,
+// simulated-linux setup over drive-letter temp homes). The rest are
+// the spawn/filesystem-heavy classes (doctor, config migration, MCP,
+// legacy aliases) whose individual tests legitimately take longer
+// than 5 seconds on windows-latest even at 2 workers: one Node spawn
+// there costs what a whole test costs on Ubuntu. So on Windows the
+// default per-test timeout is 30 s. Assertions are unchanged, and a
+// test's explicit timeout still wins over this default (verified
+// against bun: explicit 100 ms fails under --timeout=5000), so the
+// many tests carrying their own honest budgets keep them exactly.
+// Ubuntu keeps bun's 5-second default and 4 workers, unchanged.
 //
 // Extra arguments are forwarded to `bun test` unchanged, so a filtered
-// run is `npm run test:unit -- test/package.test.mjs` and an explicit
-// `--parallel=N` overrides the platform default. A leading `--dry-run`
+// run is `npm run test:unit -- test/package.test.mjs` and explicit
+// `--parallel=N` / `--timeout=N` override the platform defaults. A
+// leading `--dry-run`
 // prints the resolved command instead of running it. The bun exit
 // code (or 1 on a spawn failure or signal) is this script's exit code.
 
@@ -39,9 +51,18 @@ export function parallelWorkers(platform = process.platform,
 }
 
 /**
+ * Default per-test timeout: 30 s on Windows (see header), bun's own
+ * 5-second default everywhere else (null = pass no flag).
+ */
+export function testTimeoutMs(platform = process.platform) {
+  return platform === "win32" ? 30_000 : null
+}
+
+/**
  * `bun test` argv: isolation always, the platform worker count unless
- * the caller pinned `--parallel` themselves, then the caller's
- * arguments verbatim (file filters, `--timeout`, and so on).
+ * the caller pinned `--parallel` themselves, the Windows default
+ * per-test timeout unless the caller pinned `--timeout`, then the
+ * caller's arguments verbatim (file filters and so on).
  */
 export function bunTestArgs(argv, platform = process.platform,
   cpus = availableParallelism()) {
@@ -49,6 +70,11 @@ export function bunTestArgs(argv, platform = process.platform,
   const explicit = argv.some(
     (arg) => arg === "--parallel" || arg.startsWith("--parallel="))
   if (!explicit) args.push(`--parallel=${parallelWorkers(platform, cpus)}`)
+  const timeout = testTimeoutMs(platform)
+  const explicitTimeout = argv.some(
+    (arg) => arg === "--timeout" || arg.startsWith("--timeout="))
+  if (timeout !== null && !explicitTimeout)
+    args.push(`--timeout=${timeout}`)
   return [...args, ...argv]
 }
 

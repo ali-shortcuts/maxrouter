@@ -30,7 +30,7 @@ const withTemp = async (fn) => {
 }
 const setupArgs = (dir, extra = {}) => ({
   env: { MAXROUTER_CONFIG_DIR: join(dir, "config") },
-  home: join(dir, "home"), platform: "linux",
+  home: join(dir, "home"), platform: process.platform,
   execPath: process.execPath, packageRoot: process.cwd(), ...extra
 })
 // A minimal complete package: non-empty host script plus an
@@ -58,6 +58,20 @@ const fakePackage = async (dir, mutate = async () => {}) => {
   await mutate(root)
   return root
 }
+// Real temp homes run under the HOST platform: simulating
+// "linux" on a Windows host made absoluteEnvPath refuse the
+// drive-letter pin/home as a relative POSIX path before the
+// setup logic under test ever ran (CI round 4: every setup
+// test failed on windows-latest, Ubuntu green). Installed
+// names follow the host: .bat wrapper plus the registry file
+// on Windows, .sh wrapper elsewhere.
+const installedConfigFiles = process.platform === "win32"
+  ? ["com.maxrouter.browser.json", "existing-browser.token",
+      "maxrouter-existing-browser.reg", "maxrouter-native-host.bat"]
+  : ["com.maxrouter.browser.json", "existing-browser.token",
+      "maxrouter-native-host.sh"]
+const wrapperName = process.platform === "win32"
+  ? "maxrouter-native-host.bat" : "maxrouter-native-host.sh"
 const capture = async (promise) => {
   try { await promise } catch (error) { return error }
   throw new Error("expected setup to refuse")
@@ -80,14 +94,12 @@ describe("H49-1 concurrent setup cannot roll back a successful run", () => {
       // The successful run's bridge survives whole: token, wrapper
       // and manifest present, no lock or temp file left behind.
       const config = join(dir, "config")
-      expect((await readdir(config)).sort()).toEqual([
-        "com.maxrouter.browser.json", "existing-browser.token",
-        "maxrouter-native-host.sh"
-      ])
+      expect((await readdir(config)).sort())
+        .toEqual(installedConfigFiles)
       const token = await readFile(
         join(config, "existing-browser.token"), "utf8")
       expect(token.trim()).toMatch(/^[0-9a-f]{64}$/)
-      expect(await readFile(join(config, "maxrouter-native-host.sh"),
+      expect(await readFile(join(config, wrapperName),
         "utf8")).toContain("maxrouter-native-host.mjs")
       // A later sequential run still succeeds and keeps the token.
       await setupExistingBrowser(setupArgs(dir))
@@ -124,10 +136,8 @@ describe("H49-1 concurrent setup cannot roll back a successful run", () => {
       const old = new Date(Date.now() - 11 * 60_000)
       await utimes(lock, old, old)
       await setupExistingBrowser(setupArgs(dir))
-      expect((await readdir(config)).sort()).toEqual([
-        "com.maxrouter.browser.json", "existing-browser.token",
-        "maxrouter-native-host.sh"
-      ])
+      expect((await readdir(config)).sort())
+        .toEqual(installedConfigFiles)
     })
   })
 })
@@ -255,14 +265,22 @@ describe("H49-5 wrapper embeds the env pins setup installed under", () => {
       await setupExistingBrowser({
         env: { MAXROUTER_CONFIG_DIR: config,
           MAXROUTER_BROWSER_DIR: browserDir },
-        home: join(dir, "home"), platform: "linux",
+        home: join(dir, "home"), platform: process.platform,
         execPath: process.execPath, packageRoot: process.cwd()
       })
       const wrapper = await readFile(
-        join(config, "maxrouter-native-host.sh"), "utf8")
-      expect(wrapper).toContain(`export MAXROUTER_CONFIG_DIR='${config}'`)
-      expect(wrapper)
-        .toContain(`export MAXROUTER_BROWSER_DIR='${browserDir}'`)
+        join(config, wrapperName), "utf8")
+      if (process.platform === "win32") {
+        expect(wrapper)
+          .toContain(`set "MAXROUTER_CONFIG_DIR=${config}"`)
+        expect(wrapper)
+          .toContain(`set "MAXROUTER_BROWSER_DIR=${browserDir}"`)
+      } else {
+        expect(wrapper)
+          .toContain(`export MAXROUTER_CONFIG_DIR='${config}'`)
+        expect(wrapper)
+          .toContain(`export MAXROUTER_BROWSER_DIR='${browserDir}'`)
+      }
     })
     const bare = existingBrowserWrapperBody({
       platform: "linux", execPath: "/usr/bin/node",

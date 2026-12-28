@@ -81,7 +81,7 @@ const fakePackage = async (dir, manifest) => {
 }
 const setupArgs = (dir, packageRoot) => ({
   env: { MAXROUTER_CONFIG_DIR: join(dir, "config") },
-  home: join(dir, "home"), platform: "linux",
+  home: join(dir, "home"), platform: process.platform,
   execPath: process.execPath, packageRoot
 })
 
@@ -131,9 +131,19 @@ describe("setup pinned extension identity key (H69-8)", () => {
         setupArgs(dir, packageRoot))
       expect(result.extensionId)
         .toBe(EXISTING_BROWSER_EXTENSION_ID)
-      expect((await readdir(join(dir, "config"))).sort()).toEqual([
-        "com.maxrouter.browser.json", "existing-browser.token",
-        "maxrouter-native-host.sh"])
+// Real temp homes run under the HOST platform: simulating
+// "linux" on a Windows host made absoluteEnvPath refuse the
+// drive-letter pin/home as a relative POSIX path before the
+// setup logic under test ever ran (CI round 4: every setup
+// test failed on windows-latest, Ubuntu green). Installed
+// names follow the host: .bat wrapper plus the registry file
+// on Windows, .sh wrapper elsewhere.
+      expect((await readdir(join(dir, "config"))).sort())
+        .toEqual(process.platform === "win32"
+  ? ["com.maxrouter.browser.json", "existing-browser.token",
+      "maxrouter-existing-browser.reg", "maxrouter-native-host.bat"]
+  : ["com.maxrouter.browser.json", "existing-browser.token",
+      "maxrouter-native-host.sh"])
     })
   })
 })

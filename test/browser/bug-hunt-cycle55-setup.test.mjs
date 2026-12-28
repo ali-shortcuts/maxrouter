@@ -29,7 +29,7 @@ const withTemp = async (fn) => {
 }
 const setupArgs = (dir, extra = {}) => ({
   env: { MAXROUTER_CONFIG_DIR: join(dir, "config") },
-  home: join(dir, "home"), platform: "linux",
+  home: join(dir, "home"), platform: process.platform,
   execPath: process.execPath, packageRoot: process.cwd(), ...extra
 })
 const capture = async (promise) => {
@@ -48,10 +48,18 @@ const plantLock = async (dir, body, ageMs = 0) => {
   if (ageMs) await ageFile(lock, ageMs)
   return { config, lock }
 }
-const installedFiles = [
-  "com.maxrouter.browser.json", "existing-browser.token",
-  "maxrouter-native-host.sh"
-]
+// Real temp homes run under the HOST platform: simulating
+// "linux" on a Windows host made absoluteEnvPath refuse the
+// drive-letter pin/home as a relative POSIX path before the
+// setup logic under test ever ran (CI round 4: every setup
+// test failed on windows-latest, Ubuntu green). Installed
+// names follow the host: .bat wrapper plus the registry file
+// on Windows, .sh wrapper elsewhere.
+const installedFiles = process.platform === "win32"
+  ? ["com.maxrouter.browser.json", "existing-browser.token",
+      "maxrouter-existing-browser.reg", "maxrouter-native-host.bat"]
+  : ["com.maxrouter.browser.json", "existing-browser.token",
+      "maxrouter-native-host.sh"]
 
 describe("H54-4 empty/corrupt setup lock never bricks setup", () => {
   test("aged empty, corrupt and oversized locks are reclaimed", async () => {
@@ -268,9 +276,14 @@ describe("setup raw fs errors are precise", () => {
         env: { MAXROUTER_CONFIG_DIR: join(blocker, "config") }
       })))
       expect(error.code).toBe("EXISTING_BROWSER_HOST_PATH_INVALID")
-      expect(error.fsCode).toBe("ENOTDIR")
+      // mkdir under a regular file is ENOTDIR on POSIX; Windows
+      // reports the same shape as ENOENT/EEXIST through libuv.
+      // Either way the exact code is named, never swallowed.
+      if (process.platform === "win32")
+        expect(["ENOTDIR", "ENOENT", "EEXIST"]).toContain(error.fsCode)
+      else expect(error.fsCode).toBe("ENOTDIR")
       expect(error.innerStage).toBe("setup-validate")
-      expect(error.message).toContain("ENOTDIR")
+      expect(error.message).toContain(error.fsCode)
       expect(error.message).not.toContain(dir)
       expect(error.nextStep).toMatch(/run existing-browser setup again/)
     })

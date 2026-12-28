@@ -1,0 +1,10 @@
+# One checkout shape on every platform. Without this, a Windows
+# checkout with core.autocrlf=true rewrites every text file to CRLF,
+# and exact source-shape tests (multi-line string pins in the unit
+# suite) fail on windows-latest while passing on Ubuntu for reasons
+# unrelated to the code. LF is also what the shipped .mjs/.ps1
+# scripts are reviewed and tested as. Batch files are the one
+# exception: cmd.exe label/goto handling expects CRLF.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf

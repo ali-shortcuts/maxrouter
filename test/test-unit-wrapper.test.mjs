@@ -2,10 +2,16 @@
 // 4 workers fit the Ubuntu CI runners, but 4 workers on
 // windows-latest oversubscribed the runner and starved tests into
 // bun's default 5-second per-test timeout (CI round 3: Windows leg
-// 70 failures, Ubuntu legs green), so Windows gets 2. These tests
-// pin that choice, argument forwarding, and bun resolution, plus
-// the wrapper process exit codes (dry-run resolves and exits 0; a
-// bun failure propagates non-zero instead of reading green).
+// 70 failures, Ubuntu legs green), so Windows gets 2. Round 4 at
+// 2 workers still failed 71: most were deterministic Windows-only
+// test bugs (fixed in those tests), the rest spawn/filesystem
+// tests that legitimately exceed 5 seconds on windows-latest, so
+// Windows also gets a 30-second default per-test timeout (explicit
+// per-test budgets still win in bun; assertions unchanged). These
+// tests pin those choices, argument forwarding, and bun
+// resolution, plus the wrapper process exit codes (dry-run
+// resolves and exits 0; a bun failure propagates non-zero instead
+// of reading green).
 
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
@@ -16,6 +22,7 @@ import {
   bunTestArgs,
   parallelWorkers,
   resolveBun,
+  testTimeoutMs,
 } from "../scripts/test-unit.mjs"
 
 describe("test-unit wrapper: platform worker count", () => {
@@ -40,20 +47,41 @@ describe("test-unit wrapper: bun test arguments", () => {
     expect(bunTestArgs([], "linux", 4))
       .toEqual(["test", "--isolate", "--parallel=4"])
     expect(bunTestArgs([], "win32", 4))
-      .toEqual(["test", "--isolate", "--parallel=2"])
+      .toEqual(["test", "--isolate", "--parallel=2", "--timeout=30000"])
+  })
+
+  test("Windows default timeout is 30s, other platforms keep bun's", () => {
+    expect(testTimeoutMs("win32")).toBe(30_000)
+    expect(testTimeoutMs("linux")).toBeNull()
+    expect(testTimeoutMs("darwin")).toBeNull()
+    // No --timeout flag is invented off Windows.
+    expect(bunTestArgs([], "darwin", 8))
+      .toEqual(["test", "--isolate", "--parallel=4"])
   })
 
   test("caller arguments are forwarded verbatim after the defaults", () => {
     expect(bunTestArgs(["test/package.test.mjs"], "win32", 4)).toEqual([
-      "test", "--isolate", "--parallel=2", "test/package.test.mjs",
+      "test", "--isolate", "--parallel=2", "--timeout=30000",
+      "test/package.test.mjs",
+    ])
+  })
+
+  test("an explicit --timeout overrides the Windows default once", () => {
+    expect(bunTestArgs(["--timeout=5000"], "win32", 4)).toEqual([
+      "test", "--isolate", "--parallel=2", "--timeout=5000",
+    ])
+    expect(bunTestArgs(["--timeout", "5000"], "win32", 4)).toEqual([
+      "test", "--isolate", "--parallel=2", "--timeout", "5000",
     ])
   })
 
   test("an explicit --parallel overrides the platform default once", () => {
     expect(bunTestArgs(["--parallel=1"], "linux", 4))
       .toEqual(["test", "--isolate", "--parallel=1"])
+    // Explicit parallel still gets the Windows timeout default.
     expect(bunTestArgs(["--parallel", "3"], "win32", 4))
-      .toEqual(["test", "--isolate", "--parallel", "3"])
+      .toEqual(["test", "--isolate", "--timeout=30000",
+        "--parallel", "3"])
   })
 })
 

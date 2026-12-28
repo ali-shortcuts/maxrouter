@@ -58,7 +58,7 @@ const MANIFEST = "com.maxrouter.browser.json"
 
 describe("H81-2 uninstall never deletes through a symlinked "
   + "manifest ancestor", () => {
-  test.skipIf(!canCreateSymlink)(
+  test.skipIf(process.platform === "win32" || !canCreateSymlink)(
     "symlinked NativeMessagingHosts refuses, foreign file and "
     + "default root intact", async () => {
       await withTemp(async (dir) => {
@@ -92,7 +92,7 @@ describe("H81-2 uninstall never deletes through a symlinked "
       })
     })
 
-  test.skipIf(!canCreateSymlink)(
+  test.skipIf(process.platform === "win32" || !canCreateSymlink)(
     "symlinked google-chrome ancestor and darwin Library ancestor "
     + "refuse the same way", async () => {
       await withTemp(async (dir) => {
@@ -133,7 +133,10 @@ describe("H81-2 uninstall never deletes through a symlinked "
       })
     })
 
-  test("manifest at its expected location is still deleted, "
+  // Manifest copies are a Linux/macOS shape; Windows registers
+  // the manifest in the registry and has no copy to delete.
+  test.skipIf(process.platform === "win32")(
+    "manifest at its expected location is still deleted, "
     + "including through a symlinked home itself", async () => {
     await withTemp(async (dir) => {
       const home = join(dir, "home")
@@ -210,8 +213,12 @@ describe("H81-3 setup refuses parent-of-default pins", () => {
       await writeFile(join(pin, "keep.txt"), "shared\n")
       await chmod(pin, 0o755)
       const packageRoot = await fakePackage(dir)
+      // Host platform over the real temp home: simulating
+      // "linux" on Windows refused the drive-letter pin as a
+      // relative POSIX path before pin validation ran.
       const error = await capture(setupExistingBrowser({
-        env: { MAXROUTER_CONFIG_DIR: pin }, home, platform: "linux",
+        env: { MAXROUTER_CONFIG_DIR: pin }, home,
+        platform: process.platform,
         execPath: process.execPath, packageRoot
       }))
       expect(error.code).toBe("EXISTING_BROWSER_HOST_PATH_INVALID")
@@ -223,7 +230,9 @@ describe("H81-3 setup refuses parent-of-default pins", () => {
       expect(error.message).not.toContain(pin)
       expect(error.nextStep).toContain("setup again")
       // No 0700 tightening of the shared parent, no token stranded.
-      expect((await stat(pin)).mode & 0o777).toBe(0o755)
+      // (Windows synthesizes mode bits; the chmod is POSIX-only.)
+      if (process.platform !== "win32")
+        expect((await stat(pin)).mode & 0o777).toBe(0o755)
       expect(existsSync(join(pin, "existing-browser.token")))
         .toBe(false)
       expect(await readFile(join(pin, "keep.txt"), "utf8"))
@@ -231,7 +240,8 @@ describe("H81-3 setup refuses parent-of-default pins", () => {
       // Parity: uninstall refuses the same pin, which is exactly
       // why setup must never install into it.
       expect(() => uninstallPlan({
-        env: { MAXROUTER_CONFIG_DIR: pin }, home, platform: "linux"
+        env: { MAXROUTER_CONFIG_DIR: pin }, home,
+        platform: process.platform
       })).toThrow("UNINSTALL_UNSAFE_PIN")
     })
   })
@@ -241,20 +251,26 @@ describe("H81-3 setup refuses parent-of-default pins", () => {
     await withTemp(async (dir) => {
       const home = join(dir, "home")
       const packageRoot = await fakePackage(dir)
-      const linuxParents = [
+      // Parents of a default folder under the HOST platform over
+      // the real temp home (simulating linux on Windows refused
+      // the drive-letter pin before pin validation). The
+      // manifest-copy parents exist only off Windows.
+      const hostParents = [
         join(home, ".local"),
         join(home, ".local", "share"),
         join(home, ".config"),
-        join(home, ".config", "google-chrome"),
-        join(home, ".config", "microsoft-edge",
-          "NativeMessagingHosts"),
+        ...(process.platform === "win32" ? [] : [
+          join(home, ".config", "google-chrome"),
+          join(home, ".config", "microsoft-edge",
+            "NativeMessagingHosts")]),
         // Dot-segment spelling of the same parent folder.
         join(home, "elsewhere", "..", ".config")
       ]
-      for (const pin of linuxParents) {
+      for (const pin of hostParents) {
         const error = await capture(setupExistingBrowser({
           env: { MAXROUTER_CONFIG_DIR: pin }, home,
-          platform: "linux", execPath: process.execPath, packageRoot
+          platform: process.platform,
+          execPath: process.execPath, packageRoot
         }))
         expect(error.innerStage).toBe("setup-validate")
         expect(error.message)
@@ -267,18 +283,21 @@ describe("H81-3 setup refuses parent-of-default pins", () => {
       const browserError = await capture(setupExistingBrowser({
         env: { MAXROUTER_CONFIG_DIR: config,
           MAXROUTER_BROWSER_DIR: join(home, ".config") },
-        home, platform: "linux", execPath: process.execPath,
-        packageRoot
+        home, platform: process.platform,
+        execPath: process.execPath, packageRoot
       }))
       expect(browserError.message).toContain("MAXROUTER_BROWSER_DIR")
       expect(browserError.innerStage).toBe("setup-validate")
       expect(existsSync(config)).toBe(false)
       // Simulated darwin manifest parents and win32 parents
       // (case-folded) refuse before any write as well.
+      // Simulated darwin needs a POSIX-shaped home, so it runs
+      // only off Windows; simulated win32 is exact everywhere.
       for (const [platform, pinHome, pin] of [
-        ["darwin", home, join(home, "Library",
-          "Application Support", "Google", "Chrome")],
-        ["darwin", home, join(home, "Library")],
+        ...(process.platform === "win32" ? [] : [
+          ["darwin", home, join(home, "Library",
+            "Application Support", "Google", "Chrome")],
+          ["darwin", home, join(home, "Library")]]),
         ["win32", "C:\\Users\\ali", "C:\\Users\\ali\\.config"],
         ["win32", "C:\\Users\\ali", "C:\\USERS\\ALI\\.LOCAL\\SHARE"]
       ]) {
@@ -301,7 +320,8 @@ describe("H81-3 setup refuses parent-of-default pins", () => {
       const pin = join(home, ".config", "maxrouter")
       const packageRoot = await fakePackage(dir)
       const result = await setupExistingBrowser({
-        env: { MAXROUTER_CONFIG_DIR: pin }, home, platform: "linux",
+        env: { MAXROUTER_CONFIG_DIR: pin }, home,
+        platform: process.platform,
         execPath: process.execPath, packageRoot
       })
       expect(existsSync(join(pin, "existing-browser.token")))
@@ -310,7 +330,8 @@ describe("H81-3 setup refuses parent-of-default pins", () => {
       expect(result.manifestPath).toBe(join(pin, MANIFEST))
       // Uninstall accepts exactly this pin (no stranded token).
       const plan = uninstallPlan({
-        env: { MAXROUTER_CONFIG_DIR: pin }, home, platform: "linux"
+        env: { MAXROUTER_CONFIG_DIR: pin }, home,
+        platform: process.platform
       })
       expect(plan.removeDirs).toContain(pin)
     })

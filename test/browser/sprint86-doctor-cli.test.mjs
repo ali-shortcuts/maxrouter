@@ -6,6 +6,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { promisify } from "node:util"
+import { fileURLToPath } from "node:url"
 import { appendDiagnosticsLog, sanitizedBugRecord }
   from "../../src/browser/diagnostics.mjs"
 import { sanitizedMigrationDetail, accountReadiness, formatReport }
@@ -126,7 +127,9 @@ test("H74-10/H74 beyond bugs CLI refuses --site on report/self-test", async () =
     ["bugs", "self-test", "--site", "duckai"]]) {
     const result = await exec(process.execPath,
       ["bin/maxrouter.mjs", ...args],
-      { cwd: new URL("../..", import.meta.url).pathname })
+      // fileURLToPath cwd: URL.pathname is "/D:/a/..." on
+      // Windows, which spawn rejects as a working directory.
+      { cwd: fileURLToPath(new URL("../..", import.meta.url)) })
       .then(() => null, (error) => error)
     expect(result).not.toBeNull()
     expect(String(result.stderr)).toContain("USAGE_ERROR")

@@ -13,9 +13,12 @@ import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 
 const root = new URL("../", import.meta.url)
-const script = new URL("scripts/prepare.mjs", root).pathname
+// fileURLToPath, not URL.pathname: on Windows pathname is
+// "/D:/a/..." and the spawned runtime cannot find that module.
+const script = fileURLToPath(new URL("scripts/prepare.mjs", root))
 const pkg = JSON.parse(readFileSync(new URL("package.json", root), "utf8"))
 const distEntries = ["plugin.js", "plugin.d.ts", "config.js", "config.d.ts"]
 

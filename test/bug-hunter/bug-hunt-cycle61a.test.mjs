@@ -18,6 +18,13 @@ import { EXISTING_BROWSER_EXTENSION_KEY }
   from "../../src/browser/existing-browser.mjs"
 
 const exists = (path) => lstat(path).then(() => true, () => false)
+// Host platform over real temp homes: simulating "linux" on a
+// Windows host refused the drive-letter home before preflight.
+// On Windows the plan also deletes registry keys; the exec seam
+// answers reg.exe's exact absent-key verdict so the test never
+// touches the runner's real registry.
+const absentRegistry = async () => ({ code: 1, stderr:
+  "ERROR: The system was unable to find the specified registry key or value." })
 
 describe.skipIf(!canCreateSymlink)("H60-4 uninstall aliased default", () => {
   test("foreign folder behind a symlinked ancestor is refused, "
@@ -36,10 +43,10 @@ describe.skipIf(!canCreateSymlink)("H60-4 uninstall aliased default", () => {
       await writeFile(join(home, ".config", "maxrouter", "keep.txt"),
         "real default\n")
       await expect(runUninstall(
-        { confirm: true, env: {}, home, platform: "linux" }))
+        { confirm: true, env: {}, home, platform: process.platform, exec: absentRegistry }))
         .rejects.toThrow(/UNINSTALL_UNSAFE:.*no MaxRouter ownership proof/)
       await expect(runUninstall(
-        { confirm: true, env: {}, home, platform: "linux" }))
+        { confirm: true, env: {}, home, platform: process.platform, exec: absentRegistry }))
         .rejects.toThrow(/innerStage=uninstall-preflight-alias/)
       expect(await readFile(join(victim, "maxrouter", "keep.txt"),
         "utf8")).toBe("foreign\n")
@@ -63,7 +70,7 @@ describe.skipIf(!canCreateSymlink)("H60-4 uninstall aliased default", () => {
         await symlink(elsewhere, join(home, ".local", "share"),
           "junction")
         const result = await runUninstall(
-          { confirm: true, env: {}, home, platform: "linux" })
+          { confirm: true, env: {}, home, platform: process.platform, exec: absentRegistry })
         expect(result.removed).toContain(
           join(home, ".local", "share", "maxrouter"))
         expect(await exists(join(elsewhere, "maxrouter"))).toBe(false)
@@ -79,7 +86,7 @@ describe.skipIf(!canCreateSymlink)("H60-4 uninstall aliased default", () => {
         await writeFile(join(home, ".local", "share", "maxrouter",
           "anything.txt"), "namespace by path\n")
         const result = await runUninstall(
-          { confirm: true, env: {}, home, platform: "linux" })
+          { confirm: true, env: {}, home, platform: process.platform, exec: absentRegistry })
         expect(result.removed).toContain(
           join(home, ".local", "share", "maxrouter"))
       } finally { await rm(root, { recursive: true, force: true }) }

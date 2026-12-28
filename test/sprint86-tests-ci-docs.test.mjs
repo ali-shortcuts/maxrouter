@@ -3,6 +3,7 @@ import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { spawnSync } from "node:child_process"
+import { fileURLToPath } from "node:url"
 
 const root = new URL("../", import.meta.url)
 const read = (path) => readFileSync(new URL(path, root), "utf8").replace(/\r\n/g, "\n")
@@ -55,7 +56,9 @@ test("invalid MAXROUTER_UI_SHARD fails loud instead of running all (H21-8)", () 
   expect(ui).toContain("is invalid: expected i/N")
   const run = spawnSync("node", ["--input-type=module", "-e",
     "process.env.MAXROUTER_UI_SHARD='bogus'; await import('./test/browser/ui.node.mjs')"],
-    { cwd: new URL(".", root).pathname, encoding: "utf8", timeout: 30000 })
+    // fileURLToPath cwd: URL.pathname is "/D:/a/..." on Windows,
+    // which spawn rejects as a working directory.
+    { cwd: fileURLToPath(new URL(".", root)), encoding: "utf8", timeout: 30000 })
   expect(run.status).not.toBe(0)
   expect(run.stderr + run.stdout).toContain("MAXROUTER_UI_SHARD")
   // Spawns a real node process whose own timeout is 30s, already

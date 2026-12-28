@@ -563,9 +563,19 @@ slower there and many tests spawn Node subprocesses — and the
 Windows leg reported 70 failures, many of them bun's default
 5-second per-test timeout, while the Ubuntu legs stayed green. Two
 Windows workers halve that contention while keeping most of the
-parallel speedup; serial would not fit the job timeout, and
-per-test timeouts are not raised for what is a contention symptom.
-Extra arguments forward to `bun test` (`npm run test:unit --
-test/package.test.mjs`, or `--parallel=N` to override the worker
-count); `node scripts/test-unit.mjs --dry-run` prints the resolved
-command without running it.
+parallel speedup; serial would not fit the job timeout. Round 4 at
+2 workers still reported 71 Windows failures (714 s): most were
+deterministic Windows-only test bugs — `URL.pathname` spawn paths
+(`/D:/a/...`), a CRLF checkout breaking exact source-shape pins
+(now pinned LF by `.gitattributes`), and setup/uninstall tests
+simulating `linux` over real drive-letter temp homes — fixed in
+those tests. The remaining spawn/filesystem-heavy classes
+legitimately exceed 5 seconds per test on windows-latest even at
+2 workers, so the wrapper passes a 30-second default per-test
+timeout on Windows only; assertions are unchanged and explicit
+per-test budgets still win over the default in bun. Ubuntu keeps
+4 workers and bun's 5-second default. Extra arguments forward to
+`bun test` (`npm run test:unit -- test/package.test.mjs`, or
+`--parallel=N` / `--timeout=N` to override the platform defaults);
+`node scripts/test-unit.mjs --dry-run` prints the resolved command
+without running it.

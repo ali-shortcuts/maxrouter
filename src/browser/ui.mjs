@@ -5312,7 +5312,7 @@ export async function hasActiveGeneration(page, selector, options) {
 // answer served as complete.
 export const MAX_ANSWER_TEXT_CHARS = 2_000_001
 async function readAnswerTextAt(answers, index,
-  { timeoutMs = 2500, skipEvaluateAll = false } = {}) {
+  { timeoutMs = 2500, skipEvaluateAll = false, evaluateAllOnly = false } = {}) {
   if (!skipEvaluateAll && typeof answers?.evaluateAll === "function") {
     const read = await withBoundedRead(() => answers.evaluateAll(
       (nodes, arg) => {
@@ -5327,6 +5327,9 @@ async function readAnswerTextAt(answers, index,
       && typeof read.text === "string"
       && Number.isInteger(read.length) && read.length >= read.text.length)
       return read
+    // Poll-bundle reads must not fall through to the waiting
+    // innerText fallback for an answer that has not landed yet.
+    if (evaluateAllOnly) return null
   }
   const raw = await withBoundedRead(
     () => answers.nth(index).innerText({ timeout: 2_000 }),
@@ -5948,15 +5951,32 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
   // answer): refuse before fill/dispatch so an internal repair turn
   // is preserved exact for resume after manual sign-in, never sent
   // into the gate and never marked uncertain.
-  const quotaGate = await hasGemmaQuotaGate(page, site, selectors)
-  if (quotaGate) throw guestQuotaGateError("pre-submit", { kind: quotaGate.kind })
-  if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
-  if (selectors.error && await boundedGateRead("site-error-read",
-      () => page.locator(selectors.error)
-        .filter({ visible: true }).count(),
-      { timeoutMs: 5000, signal: prepSignal }))
-    throw new Error("BROWSER_SITE_ERROR")
-  if (await elementCount(page, selectors, { signal: prepSignal }) !== expectedElements(selectors, expectedAnswers)) throw new Error("BROWSER_CHAT_NOT_EMPTY")
+  // Independent read-only gate reads run concurrently (the sniffer
+  // snapshot class): sequentially, each slow-but-present read under
+  // host load stacked its full round trip into the shared host-turn
+  // budget, so a healthy turn expired in preparation before
+  // dispatch. Refusal precedence is unchanged: results are judged
+  // in the original quota, busy, error, count order.
+  const [quotaRead, busyRead, errorRead, countRead] =
+    await Promise.allSettled([
+      hasGemmaQuotaGate(page, site, selectors),
+      hasActiveGeneration(page, selectors.busy),
+      selectors.error ? boundedGateRead("site-error-read",
+        () => page.locator(selectors.error)
+          .filter({ visible: true }).count(),
+        { timeoutMs: 5000, signal: prepSignal }) : Promise.resolve(0),
+      elementCount(page, selectors, { signal: prepSignal })
+    ])
+  if (quotaRead.status === "rejected") throw quotaRead.reason
+  if (quotaRead.value)
+    throw guestQuotaGateError("pre-submit", { kind: quotaRead.value.kind })
+  if (busyRead.status === "rejected") throw busyRead.reason
+  if (busyRead.value) throw new Error("BROWSER_CONVERSATION_BUSY")
+  if (errorRead.status === "rejected") throw errorRead.reason
+  if (errorRead.value) throw new Error("BROWSER_SITE_ERROR")
+  if (countRead.status === "rejected") throw countRead.reason
+  if (countRead.value !== expectedElements(selectors, expectedAnswers))
+    throw new Error("BROWSER_CHAT_NOT_EMPTY")
   // Prior-answer fingerprint for drift detection: if the answer count
   // never grows but the last answer text changes after dispatch, the
   // per-turn marker moved to the newest turn (Duck.ai heading risk) —
@@ -6240,10 +6260,24 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
   }
   while (!await sendEnabledOrSlow() && Date.now() < enabledDeadline) {
     prepSignal?.throwIfAborted()
+    // A generation that started after the pre-fill busy check (a
+    // concurrent ask dispatched on this tab, a manual send in the
+    // shared tab) disables Send for its whole run on the usual
+    // composer shape: waiting out the enable window only delays
+    // the busy refusal past the host budget, and Send enabling at
+    // generation end must never turn this queued ask into a
+    // dispatch into the other turn's thread. Refuse busy promptly;
+    // nothing was dispatched and the in-flight turn is untouched.
+    if (await hasActiveGeneration(page, selectors.busy))
+      throw new Error("BROWSER_CONVERSATION_BUSY")
     if (await siteErrorCount()) throw new Error("BROWSER_SITE_ERROR")
     await delay(50, undefined, { signal: prepSignal })
   }
-  if (!await sendEnabled()) throw new Error("BROWSER_SEND_DISABLED: finish site consent or sign-in manually")
+  if (!await sendEnabled()) {
+    if (await hasActiveGeneration(page, selectors.busy))
+      throw new Error("BROWSER_CONVERSATION_BUSY")
+    throw new Error("BROWSER_SEND_DISABLED: finish site consent or sign-in manually")
+  }
   if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
   // A reactive input handler can change the selected model after the runtime's
   // initial validation. Observe either reviewed picker without reselecting it.
@@ -6310,21 +6344,46 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
       break
     }
     assertSite(page, site, { phase: "dispatch-gate" })
-    await assertComposerElementStamp(input, composerStamp,
-      { signal: prepSignal })
-    await assertNoComposerAttachment(page, selectors,
-      { signal: prepSignal })
-    const quotaGate = await hasGemmaQuotaGate(page, site, selectors)
-    if (quotaGate) throw guestQuotaGateError("dispatch-gate", { kind: quotaGate.kind })
-    if (await hasActiveGeneration(page, selectors.busy)) throw new Error("BROWSER_CONVERSATION_BUSY")
-    if (await siteErrorCount()) throw new Error("BROWSER_SITE_ERROR")
-    if (await elementCount(page, selectors, { signal: prepSignal }) !== expectedElements(selectors, expectedAnswers)) throw new Error("BROWSER_CHAT_NOT_EMPTY")
+    // Independent read-only bundle reads run concurrently (the
+    // sniffer snapshot class): sequentially, a dozen slow-but-
+    // present gate reads under host load stacked past the shared
+    // host-turn budget and a healthy queued ask expired in
+    // preparation. Refusal precedence is unchanged: results are
+    // judged in the original stamp, attachment, quota, busy,
+    // error, count, history, send-enabled, readback order, and the
+    // model proof still runs last below.
+    const [stampRead, attachmentRead, quotaRead, busyRead, errorRead,
+      countRead, sendRead, refilledRead] = await Promise.allSettled([
+      assertComposerElementStamp(input, composerStamp,
+        { signal: prepSignal }),
+      assertNoComposerAttachment(page, selectors,
+        { signal: prepSignal }),
+      hasGemmaQuotaGate(page, site, selectors),
+      hasActiveGeneration(page, selectors.busy),
+      siteErrorCount(),
+      elementCount(page, selectors, { signal: prepSignal }),
+      sendEnabled(),
+      boundedGateRead("composer-readback",
+        () => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value),
+        { timeoutMs: 5000, signal: prepSignal })
+    ])
+    if (stampRead.status === "rejected") throw stampRead.reason
+    if (attachmentRead.status === "rejected") throw attachmentRead.reason
+    if (quotaRead.status === "rejected") throw quotaRead.reason
+    if (quotaRead.value)
+      throw guestQuotaGateError("dispatch-gate", { kind: quotaRead.value.kind })
+    if (busyRead.status === "rejected") throw busyRead.reason
+    if (busyRead.value) throw new Error("BROWSER_CONVERSATION_BUSY")
+    if (errorRead.status === "rejected") throw errorRead.reason
+    if (errorRead.value) throw new Error("BROWSER_SITE_ERROR")
+    if (countRead.status === "rejected") throw countRead.reason
+    if (countRead.value !== expectedElements(selectors, expectedAnswers))
+      throw new Error("BROWSER_CHAT_NOT_EMPTY")
     if (expectedAnswerHashes) await assertAnswerHistory(page, selectors, expectedAnswerHashes, { answerCount: expectedAnswers, signal: prepSignal, timeoutMs: Math.max(1000, turnDeadline.remainingMs()) })
-    if (!await sendEnabled()) throw new Error("BROWSER_SEND_DISABLED: finish site consent or sign-in manually")
-    const refilled = await boundedGateRead("composer-readback",
-      () => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value),
-      { timeoutMs: 5000, signal: prepSignal })
-    if (normalize(refilled) !== normalize(prompt)) throw new Error("BROWSER_COMPOSER_MISMATCH: the website composer altered the prompt; nothing was sent")
+    if (sendRead.status === "rejected") throw sendRead.reason
+    if (!sendRead.value) throw new Error("BROWSER_SEND_DISABLED: finish site consent or sign-in manually")
+    if (refilledRead.status === "rejected") throw refilledRead.reason
+    if (normalize(refilledRead.value) !== normalize(prompt)) throw new Error("BROWSER_COMPOSER_MISMATCH: the website composer altered the prompt; nothing was sent")
     await assertComposerElementStamp(input, composerStamp,
       { signal: prepSignal })
     // H61-7: model identity is proved LAST in the gate bundle.
@@ -6920,7 +6979,35 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     // a slow/failing evaluate can neither invent a challenge window
     // (unknown is not a challenge) nor outlive the cancel bound.
     const readCapMs = Math.min(500, Math.max(50, observeDeadline() - Date.now()))
-    const challengeState = await hasVisibleChallengeState(page, { timeoutMs: readCapMs })
+    // Independent poll reads run concurrently: sequentially, each
+    // 500 ms-capped read under host load stacked into the poll
+    // period, so completion samples landed seconds apart and the
+    // stability proof outlived the host budget beside a landed
+    // answer. Judgement order below is unchanged.
+    const pollAnswers = isTurnPair(selectors) ? null
+      : page.locator(selectors.assistant).filter({ visible: true })
+    const [challengeState, busyPoll, quotaGateRaw, errorPoll,
+      answerCountPoll, answerTextPoll] = await Promise.all([
+      hasVisibleChallengeState(page, { timeoutMs: readCapMs }),
+      withBoundedRead(
+        () => hasActiveGeneration(page, selectors.busy, { timeoutMs: readCapMs }),
+        readCapMs + 50, null),
+      hasGemmaQuotaGate(page, site, selectors, { timeoutMs: readCapMs }),
+      selectors.error ? withBoundedRead(
+        () => page.locator(selectors.error)
+          .filter({ visible: true }).count(), readCapMs, null)
+        : Promise.resolve(0),
+      pollAnswers ? withBoundedRead(
+        () => pollAnswers.count(), readCapMs, null)
+        : Promise.resolve(null),
+      // The new answer, if landed, sits at index expectedAnswers;
+      // reading it in the same concurrent bundle keeps completion
+      // samples frequent under load. The count read above still
+      // gates its use below.
+      pollAnswers ? readAnswerTextAt(pollAnswers, expectedAnswers,
+        { timeoutMs: Math.max(readCapMs, 1000), evaluateAllOnly: true })
+        : Promise.resolve(null)
+    ])
     if (challengeState === true) {
       // Pause, never solve: give the human the bounded captchaWaitMs
       // window to clear it in the open browser, then resume completion
@@ -6954,16 +7041,18 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
       challengeGraceUntil = Date.now()
         + Math.max(abortObserveMs, Math.min(30_000, captchaWaitMs))
     }
-    let busy = await withBoundedRead(
-      () => hasActiveGeneration(page, selectors.busy, { timeoutMs: readCapMs }),
-      readCapMs + 50, null)
+    let busy = busyPoll
     if (busy === null) { await delay(100); continue }
     sawBusy ||= busy
-    // Bound-evidence sample (H46-2) on every poll: busy/composer-
-    // clear counts only beside the stamped composer or pinned
-    // dispatch URL, so a foreign thread's generation earns
-    // nothing toward serving its answer.
-    if (vacuousHistory) {
+    // Bound-evidence sample (H46-2) on every poll until earned:
+    // busy/composer-clear counts only beside the stamped composer
+    // or pinned dispatch URL, so a foreign thread's generation
+    // earns nothing toward serving its answer. Once earned, the
+    // sample is pure cost (an element count plus a 2 s-capped
+    // stamp evaluate per poll) stacking into the observation
+    // budget under host load; the serving gate re-samples identity
+    // itself at completion, so skipping here loses no proof.
+    if (vacuousHistory && !dispatchBoundEvidence) {
       const sampleCount = await withBoundedRead(
         () => elementCount(page, selectors), readCapMs, null)
       if (sampleCount !== null) {
@@ -6986,16 +7075,20 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     // prove a truly landed final answer on an identical retry,
     // without resending. Text still changing resets the stability
     // clock, so a live stream is not cut off mid-growth.
-    const quotaGateRaw = await hasGemmaQuotaGate(page, site, selectors,
-      { timeoutMs: readCapMs })
     // D35-6: unknown quota state is not "no quota". A wedged or
     // composer-less read previously fell through to the
     // completion branches and could serve a partial beside an
-    // unread quota banner. Unknown vetoes serving this poll
-    // (candidate reset); a persistent unknown ends at the bound
-    // as uncertain, never served and never resent.
+    // unread quota banner. Unknown vetoes serving this poll; a
+    // persistent unknown ends at the bound as uncertain, never
+    // served and never resent. It does not reset the completion
+    // candidate: under host load the 500 ms-capped quota read
+    // routinely reads unknown on a healthy page, and resetting
+    // the stability clock on every such poll made completion
+    // proof never stabilize beside a landed answer. Serving
+    // still requires a later known-clear poll and the final
+    // verification below, so no partial is served beside an
+    // unread banner.
     if (quotaGateRaw?.kind === "unknown") {
-      completionCandidate = null
       quotaSince = null
       quotaTextStable = null
       await delay(100)
@@ -7052,12 +7145,18 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
       // slow-generation chunk cadence. Without this the turn burns
       // the full observation bound, marks uncertain, and poisons
       // later rounds for that model.
-      const landedAnswers = isTurnPair(selectors) ? null
-        : page.locator(selectors.assistant).filter({ visible: true })
-      const landedCount = landedAnswers ? await landedAnswers.count().catch(() => 0) : 0
+      const landedAnswers = pollAnswers
+      const landedCount = answerCountPoll ?? 0
       if (landedCount >= expectedAnswers + 1) {
-        const landedText = ((await readAnswerTextAt(
-          landedAnswers, landedCount - 1))?.text || "").trim()
+        const landedRead = landedCount === expectedAnswers + 1
+          ? answerTextPoll
+          : await readAnswerTextAt(landedAnswers, landedCount - 1,
+            { timeoutMs: Math.max(readCapMs, 1000) })
+        // Unknown landed read preserves the stability clock; only
+        // an observed text change or disappearance resets it.
+        if (!landedRead) { /* keep busyStable */ }
+        else {
+        const landedText = (landedRead.text || "").trim()
         lastAnsTextLen = landedText.length
         if (landedSeenText === null) landedSeenText = landedText
         else if (landedText !== landedSeenText) { landedTextChanged = true; landedSeenText = landedText }
@@ -7068,15 +7167,14 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
             if (composerValue !== null && !String(composerValue).trim()) { busy = false; busyStuck = true }
           }
         } else busyStable = landedText ? { text: landedText, since: Date.now() } : null
-      } else busyStable = null
+        }
+      } else if (answerCountPoll !== null) busyStable = null
     } else busyStable = null
     lastBusy = busy
     // A transient alert during a live generation (retry notice, model
     // switch) must not kill a recoverable turn; a persistent alert with
     // no generation running is terminal. Bounded either way, no retry.
-    const errorCount = selectors.error
-      ? await withBoundedRead(() => page.locator(selectors.error)
-        .filter({ visible: true }).count(), readCapMs, null) : 0
+    const errorCount = errorPoll
     if (errorCount === null) { await delay(100); continue }
     if (errorCount) {
       lastErr = 1
@@ -7151,14 +7249,10 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     // Y9: the refusal decision reads a fresh answer count first;
     // deciding on the previous poll's stale count could terminal-
     // refuse a turn whose answer just landed.
-    if (netState.refusalsSinceOk > 0 && !isTurnPair(selectors)) {
-      const freshCount = await withBoundedRead(
-        () => elementCount(page, selectors, { timeoutMs: readCapMs }),
-        readCapMs + 50, null)
-      if (freshCount !== null) {
-        lastAnswerCount = freshCount
-        noteAnswerCount(freshCount)
-      }
+    if (netState.refusalsSinceOk > 0 && !isTurnPair(selectors)
+      && answerCountPoll !== null) {
+      lastAnswerCount = answerCountPoll
+      noteAnswerCount(answerCountPoll)
     }
     if (chatRefusalTerminal(netState, { busy,
       answerCount: lastAnswerCount, expectedAnswers })) {
@@ -7204,7 +7298,10 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
       // assistant answer echoing the prompt still completes.
       const snapshot = await withBoundedRead(
         () => readTurnPairSnapshot(page, selectors), 2000, null)
-      if (!snapshot) { completionCandidate = null; await delay(100); continue }
+      // Unknown snapshot read vetoes this poll only; it must not
+      // reset stability proof already earned (slow reads under
+      // host load otherwise restart the window every poll).
+      if (!snapshot) { await delay(100); continue }
       const want = expectedElements(selectors, expectedAnswers)
       const turns = snapshot.length
       lastAnswerCount = Math.floor(turns / 2)
@@ -7257,7 +7354,11 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
             ? expectedAnswerHashes.slice(-expectedAnswers)
             : (expectedAnswerHashes || [])
         const historyOffset = expectedAnswers - historyTail.length
-        if (!final || final.length !== turns || !turnPairAlternationOk(final)
+        // Unknown final read: retry verification next poll with
+        // the earned candidate intact, never ambiguous on a slow
+        // read alone.
+        if (!final) { await delay(100); continue }
+        if (final.length !== turns || !turnPairAlternationOk(final)
           || normalizeWhitespace(final[want].text) !== normalizeWhitespace(prompt)
           || final.at(-1).answers[0] !== answer
           || historyTail.some((hash, index) =>
@@ -7265,7 +7366,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
           throw ambiguousTurnPair("history mutated during final verification")
         assertSite(page, site, { phase: "post-submit" })
         lastAnsTextLen = answer.length
-        await readHeadingActions(); await readMode()
+        await Promise.all([readHeadingActions(), readMode()])
         const diagDone = diagFields(expectedAnswers + 1)
         emit("completion", { outcome: "complete", busy: false, sawBusy,
           diagnosis: diagDone.diagnosis, httpStatus: diagDone.httpStatus,
@@ -7294,8 +7395,8 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     // (busy seen and then detached, or an explicit done marker), and
     // the text must hold 300 ms. A stable last-answer text with a
     // stuck count is a stalled turn, not a completion.
-    const answers = page.locator(selectors.assistant).filter({ visible: true })
-    const answerCount = await withBoundedRead(() => answers.count(), readCapMs, null)
+    const answers = pollAnswers
+    const answerCount = answerCountPoll
     if (answerCount === null) { await delay(100); continue }
     lastAnswerCount = answerCount
     noteAnswerCount(answerCount)
@@ -7321,7 +7422,9 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
         ? await pageDoneVisible()
         : await answer.locator(selectors.done).filter({ visible: true }).count() > 0)
       if (!busy) {
-        const cappedRead = await readAnswerTextAt(answers, answerCount - 1)
+        const cappedRead = answerTextPoll
+          ?? await readAnswerTextAt(answers, answerCount - 1,
+            { timeoutMs: Math.max(readCapMs, 1000) })
         if (!cappedRead) { await delay(100); continue }
         const text = cappedRead.text.trim()
         if (cappedRead.length > 2_000_000
@@ -7349,7 +7452,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
           // H52-2); growth beside a replaced composer at the same
           // URL is a foreign thread streaming. A wholesale text
           // swap earns nothing.
-          if (vacuousHistory) {
+          if (vacuousHistory && !dispatchBoundEvidence) {
             const identity = await sampleBoundEvidence(
               { busy, count: answerCount })
             if (identity.sameComposer
@@ -7373,29 +7476,55 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
             const composerValue = await withBoundedRead(() => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value), 1000, null)
             if (composerValue === null || String(composerValue).trim()) { await delay(100); continue }
           }
-          if (!busyStuck && await hasActiveGeneration(page, selectors.busy)) { completionCandidate = null; continue }
+          // Final-verification reads run concurrently (judgement
+          // order unchanged below): sequentially, each slow read
+          // under host load stacked past the host budget after the
+          // stability window had already been earned.
+          const [busyFinal, errorFinal, doneFinal, final] =
+            await Promise.all([
+              busyStuck ? Promise.resolve(false)
+                : hasActiveGeneration(page, selectors.busy),
+              selectors.error ? withBoundedRead(
+                () => page.locator(selectors.error)
+                  .filter({ visible: true }).count(), 2000, null)
+                : Promise.resolve(0),
+              completionCandidate.terminal && !sawBusy && selectors.done
+                ? (selectors.doneScope === "page"
+                  ? pageDoneVisible()
+                  : answer.locator(selectors.done)
+                    .filter({ visible: true }).count()
+                    .then((count) => count > 0))
+                : Promise.resolve(null),
+              withBoundedRead(() => answers.evaluateAll((nodes, cap) => {
+                const raw = nodes.at(-1)?.innerText || ""
+                return { count: nodes.length,
+                  text: raw.slice(0, cap).trim(), length: raw.length }
+              }, MAX_ANSWER_TEXT_CHARS), 2000, null)
+            ])
+          if (busyFinal) { completionCandidate = null; continue }
           // The site may expose its error in the same render that hides Stop,
           // after the loop's initial error check. Do not return it as success.
-          if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR: inspect the website; no retry was sent")
+          // An unknown error read vetoes serving this poll only.
+          if (errorFinal === null) { await delay(100); continue }
+          if (errorFinal) throw new Error("BROWSER_SITE_ERROR: inspect the website; no retry was sent")
           if (expectedAnswerHashes) await assertAnswerHistory(page, selectors, expectedAnswerHashes, { answerCount: expectedAnswers, additional: answerCount - expectedAnswers, timeoutMs: Math.max(1000, observeDeadline() - Date.now()) })
           // Prior-history reads yield to the website. It can render new text,
           // another response column, a resumed generation or an error during
           // that validation. Never cache the earlier candidate without a fresh
           // terminal check and one atomic count/text snapshot afterwards.
-          if (selectors.error && await page.locator(selectors.error).filter({ visible: true }).count()) throw new Error("BROWSER_SITE_ERROR: inspect the website; no retry was sent")
-          if (!busyStuck && await hasActiveGeneration(page, selectors.busy)
-            || completionCandidate.terminal && !sawBusy && (!selectors.done || !(selectors.doneScope === "page"
-              ? await pageDoneVisible()
-              : await answer.locator(selectors.done).filter({ visible: true }).count()))) {
+          // The concurrent bundle above is that fresh check, taken
+          // in one window instead of stacked sequentially.
+          if (completionCandidate.terminal && !sawBusy
+            && (!selectors.done || !doneFinal)) {
             completionCandidate = null
             continue
           }
-          const final = await withBoundedRead(() => answers.evaluateAll((nodes, cap) => {
-            const raw = nodes.at(-1)?.innerText || ""
-            return { count: nodes.length,
-              text: raw.slice(0, cap).trim(), length: raw.length }
-          }, MAX_ANSWER_TEXT_CHARS), 2000, null)
-          if (!final || final.count !== answerCount) { completionCandidate = null; continue }
+          // Unknown final read vetoes serving this poll only; the
+          // earned stability candidate survives for the next poll
+          // (a slow final read under host load otherwise restarted
+          // the whole stability window beside a landed answer).
+          if (!final) { await delay(100); continue }
+          if (final.count !== answerCount) { completionCandidate = null; continue }
           if (final.length > 2_000_000)
             throw new Error("BROWSER_RESPONSE_TOO_LARGE: the completed answer exceeds the local size bound; no retry was sent")
           if (final.text !== text) { completionCandidate = null; continue }
@@ -7415,11 +7544,12 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
           // this fails dispatched conflict-thread-unproven,
           // never served, never a clean retry.
           if (vacuousHistory) {
-            const identity = await sampleBoundEvidence(
-              { busy: false, count: final.count })
-            const echo = baselineEcho
-              ? await promptEchoCounts(page, selectors, prompt)
-              : null
+            const [identity, echo] = await Promise.all([
+              sampleBoundEvidence({ busy: false, count: final.count }),
+              baselineEcho
+                ? promptEchoCounts(page, selectors, prompt)
+                : Promise.resolve(null)
+            ])
             const echoNow = Boolean(echo
               && (echo.exact > baselineEcho.exact
                 || (echoNeedleLength >= 12
@@ -7440,7 +7570,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
                   nextStep: "check the browser tab/thread first; do not resend the dispatched turn" })
           }
           lastAnsTextLen = final.text.length
-          await readHeadingActions(); await readMode()
+          await Promise.all([readHeadingActions(), readMode()])
           const diagDone = diagFields(answerCount)
           emit("completion", { outcome: "complete", busy: false, sawBusy,
             diagnosis: diagDone.diagnosis, httpStatus: diagDone.httpStatus,

@@ -3,9 +3,12 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const script = new URL("../scripts/validate-sbom.mjs", import.meta.url)
-  .pathname;
+// fileURLToPath, not URL.pathname: on Windows pathname is
+// "/D:/a/..." and Node cannot find that module path.
+const script = fileURLToPath(
+  new URL("../scripts/validate-sbom.mjs", import.meta.url));
 
 function run(sbomText, version = "0.8.0") {
   const dir = mkdtempSync(join(tmpdir(), "maxrouter-sbom-test-"));

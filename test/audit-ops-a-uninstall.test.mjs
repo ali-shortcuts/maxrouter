@@ -22,6 +22,11 @@ import { maxrouterHome as existingBrowserHome }
   from "../src/browser/existing-browser.mjs"
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..")
+// On a Windows host a confirmed uninstall deletes registry keys
+// first; answer reg.exe's exact absent-key verdict through the
+// exec seam so tests never touch the runner's real registry.
+const absentRegistry = async () => ({ code: 1, stderr:
+  "ERROR: The system was unable to find the specified registry key or value." })
 async function withTemp(fn) {
   const root = await mkdtemp(join(tmpdir(), "maxrouter-ops-a-"))
   try { return await fn(root) }
@@ -54,7 +59,8 @@ test("defect 1: env-pinned browser/config roots are planned, labelled and delete
     expect(dry.dryRun).toBe(true)
     expect(existsSync(pinnedBrowser)).toBe(true)
     const done = await runUninstall(
-      { confirm: true, env, home, platform: process.platform })
+      { confirm: true, env, home, platform: process.platform,
+        exec: absentRegistry })
     for (const dir of [pinnedBrowser, bugSibling, pinnedConfig,
       join(home, ".local", "share", "maxrouter")]) {
       expect(existsSync(dir)).toBe(false)
@@ -293,7 +299,7 @@ test("defect 5: a delete failure names what is already removed", async () => {
     let failure
     try {
       await runUninstall({ confirm: true, env: {}, home,
-        platform: process.platform,
+        platform: process.platform, exec: absentRegistry,
         remove: async (path) => {
           if (path === legacy) {
             const error = new Error("locked"); error.code = "EBUSY"

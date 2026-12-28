@@ -553,8 +553,10 @@ unknown means stop, cookie import checks access stops before mutating
 the session, Arena Terms/continuation identity, expired checkpoints
 refused, confirmation cancel stops in-flight import); test files run
 isolated in parallel (`bun test --isolate` via
-`scripts/test-unit.mjs`: 4 workers, 2 on Windows, where 4 workers
-starved tests into bun's 5-second per-test timeout) so full-suite
+`scripts/test-unit.mjs`: 4 workers, 2 on Windows with a 30-second
+default per-test timeout there, where process creation is slower;
+exact source-shape tests are checkout-stable via `.gitattributes`
+LF pinning) so full-suite
 results are deterministic and finish inside the CI unit-job
 timeout; secret-prefix label matching uses split
 case-sensitive/case-insensitive regexes instead of ES2025 inline
@@ -823,6 +825,14 @@ snapshot capture is bounded at 5 seconds inside the post-expiry
 grace), so host load alone does not turn a slow-but-present
 composer or Send into a layout/UI timeout, while a control that
 never resolves still fails closed with the same precise code; a
+generation starting during preparation (a concurrent ask on the
+tab) refuses `BROWSER_CONVERSATION_BUSY` promptly inside the
+Send-enable window instead of waiting it out, the independent
+gate-bundle and completion-poll reads run concurrently with
+refusal precedence unchanged, and unknown quota/final reads veto
+serving that poll without resetting earned completion stability,
+so slow reads under host load do not stack past the host-turn
+budget beside a landed answer; a
 user draft typed while a turn is being
 prepared is never overwritten, and the prompt is removed from the
 composer on any pre-dispatch failure; picker cleanup never presses

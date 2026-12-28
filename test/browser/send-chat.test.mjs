@@ -362,6 +362,22 @@ test("final pre-submit gate refuses dispatch when generation starts during prepa
   expect(state.sent).toBe(0)
 })
 
+test("generation starting during preparation with Send disabled refuses busy promptly, not after the enable window", async () => {
+  // Concurrent-ask shape: another turn dispatched on this tab after
+  // the pre-fill busy check, so generation is active and Send stays
+  // disabled for its whole run. The queued ask must refuse busy at
+  // once (first turn intact, zero dispatch), never wait out the
+  // 10 s send-enable window into a host-budget timeout or a
+  // dispatch into the other turn's thread at generation end.
+  const { page, state } = mockPage({ busyAfterFill: true, sendEnableDelayMs: 60_000 })
+  const started = Date.now()
+  await expect(sendChat(page, site, SELECTORS, { prompt: "hello", onSubmit: () => { state.submitted++ } }))
+    .rejects.toThrow("BROWSER_CONVERSATION_BUSY")
+  expect(Date.now() - started).toBeLessThan(5_000)
+  expect(state.submitted).toBe(0)
+  expect(state.sent).toBe(0)
+})
+
 test("fast answer with no Stop ever rendered completes via new-element corroboration", { timeout: 20_000 }, async () => {
   const { page, state } = mockPage({ clearOnSend: true })
   const noDone = { ...SELECTORS, done: undefined }

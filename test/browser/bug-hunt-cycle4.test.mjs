@@ -17,6 +17,7 @@ import { spawn } from "node:child_process"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 import { uninstallPlan } from "../../src/browser/uninstall.mjs"
 import { createArenaCandidateDriver }
   from "../../src/browser/arena-driver.mjs"
@@ -68,9 +69,11 @@ describe("H2 MCP shutdown during startup", () => {
     async () => {
       const home = await mkdtemp(join(tmpdir(), "maxrouter-mcp-h2-"))
       try {
+        // fileURLToPath, not URL.pathname ("/D:/a/..." on
+        // Windows): the spawned runtime cannot find that module.
         const child = spawn(process.execPath,
-          [new URL("../../bin/maxrouter-mcp.mjs", import.meta.url)
-            .pathname],
+          [fileURLToPath(new URL("../../bin/maxrouter-mcp.mjs",
+            import.meta.url))],
           { env: { ...process.env, HOME: home },
             stdio: ["pipe", "pipe", "pipe"] })
         let stderr = ""

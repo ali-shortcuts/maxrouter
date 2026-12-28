@@ -734,7 +734,14 @@ test("freshChat waits out an async SPA new-chat transition", async () => {
   } finally { await context.close() }
 })
 test("rapid model-test sequence completes including a retest and a concurrent burst", async () => {
-  const { context, page, submissions } = await fixture({ asyncNewChatMs: 700 })
+  // Generation lasts 2 s so the busy window is reliably sampled
+  // even when host load stretches the completion poll period past
+  // the default 350 ms fixture window: a missed busy marker drops
+  // completion into the weakest-evidence 8 s stability class,
+  // which beside slow preparation outlives the 15 s host budget
+  // although the answer landed (ui-7/9 timeout). Assertions and
+  // the host budget are unchanged.
+  const { context, page, submissions } = await fixture({ asyncNewChatMs: 700, generationMs: 2000 })
   const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 15000 })
   runtime.context = async () => context // Only the test injects a real local fixture browser.
   const profile = newProfileId()

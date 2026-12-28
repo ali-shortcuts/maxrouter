@@ -344,8 +344,21 @@ describe("gate-order wiring (D35-3/D35-6/D35-10/H61-7/D31-9/H22-8)", () => {
     expect(call).toContain("provider: scope.provider")
   })
   test("picker link proof never skips an unresolvable trigger", () => {
+    // Whole function body, not a fixed-width slice: the settle
+    // comment grew past the old 700-character window and cut the
+    // guard identifier in half. Both refusals are exact: an
+    // unresolvable trigger and a disproven container link throw
+    // pickerOwnershipUnproven, never a skipped proof.
     const at = uiSource.indexOf("async function assertPickerLinkIntact")
-    expect(uiSource.slice(at, at + 700))
-      .toContain("pickerOwnershipUnproven")
+    expect(at).toBeGreaterThan(-1)
+    const body = uiSource.slice(at,
+      uiSource.indexOf("\nasync function ", at + 1))
+    expect(body).toContain("if (!trigger)\n"
+      + "    throw pickerOwnershipUnproven(page, selectors,\n"
+      + "      \"the model picker trigger no longer resolves "
+      + "after collection\")")
+    expect(body).toContain(
+      "if (await pickerLinkProof(trigger, options, signal) === false)\n"
+      + "    throw pickerOwnershipUnproven(page, selectors,")
   })
 })

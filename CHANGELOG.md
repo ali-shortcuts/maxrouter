@@ -28,6 +28,22 @@ fixes from the bug hunt (all 14 High findings); isolated test files
 (`bun test --isolate`). Full record:
 docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md.
 
+- Concurrent-ask busy refusal and gate-read stacking (CI round 4,
+  ui-7/9): a generation that starts after the pre-fill busy check
+  (a concurrent ask dispatched on the tab) disables Send for its
+  whole run, so the queued ask now refuses
+  `BROWSER_CONVERSATION_BUSY` promptly inside the Send-enable
+  window instead of waiting it out into a host-budget timeout or
+  dispatching into the other turn's thread at generation end; the
+  in-flight turn is untouched and nothing is dispatched. The
+  independent read-only pre-fill and final-gate bundle reads and
+  the completion-poll reads (challenge, busy, quota, error, answer
+  count/text) run concurrently with refusal precedence unchanged,
+  bound-evidence sampling stops once earned, and unknown
+  quota/final-verification reads veto serving that poll without
+  resetting completion stability proof already earned, so slow
+  reads under host load no longer stack past the shared host-turn
+  budget beside a landed answer.
 - UI gate-read bounds (CI round 3, shards 3/4/6/7): control settle
   and gate reads use the normal 5 s class instead of 2 s, the
   Send-enable window outlasts one slow read and retries it, picker
@@ -99,8 +115,16 @@ docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md.
   than serial with the same pass count. Four workers oversubscribed
   the windows-latest runner (70 failures, many bun's default
   5-second per-test timeout, Ubuntu legs green), so Windows gets
-  half the workers instead of a raised per-test timeout. No test
-  semantics change.
+  half the workers. Round 4 at 2 workers still reported 71 Windows
+  failures: most were deterministic Windows-only test bugs
+  (`URL.pathname` spawn paths, CRLF checkout shape now pinned LF by
+  `.gitattributes`, simulated-linux setup/uninstall over
+  drive-letter temp homes, a fixed-width source slice in the
+  gate-order picker-proof test), fixed in those tests; the
+  remaining spawn/filesystem-heavy classes legitimately exceed
+  5 seconds per test on windows-latest, so Windows also gets a
+  30-second default per-test timeout (explicit per-test budgets
+  still win). No assertion or test semantics change.
 - Final verification fixes: the CLI loads command modules lazily per
   branch, so `setup` no longer pays the full codebase parse before
   running (pinned-identity setup spawn back inside its budget, with a
