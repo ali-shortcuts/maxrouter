@@ -302,6 +302,14 @@ describe("self-update importmap closure (H73-3)", () => {
       for (const map of maps)
         await expectRefused(both(inPopupHtml(page(map)),
           drop("extension/lib.js")), [missing])
+      // Script end tags may carry whitespace/attributes
+      // (</script\t\n bar>); the import map must still be
+      // scanned, never skipped as unparseable HTML.
+      await expectRefused(both(inPopupHtml(
+        "<!doctype html>\n<script type=\"importmap\">\n"
+        + '{"imports":{"#lib":"./lib.js"}}'
+        + "\n</script\t\n bar>\n"),
+        drop("extension/lib.js")), [missing])
       // A trailing-slash prefix mapping needs a shipped file
       // under the mapped directory.
       await expectRefused(both(

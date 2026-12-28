@@ -868,7 +868,7 @@ function validatePackageFiles(files, toVersion) {
       return failMapped(specifier)
     if (mapped.startsWith("#")) {
       const inner = capture === null ? mapped
-        : mapped.replace("*", capture)
+        : mapped.replaceAll("*", () => capture)
       const hit = lookupMapped(pkg?.imports, inner)
       return hit
         ? requireMapped(rel, inner, hit.mapped, hit.capture,
@@ -878,7 +878,7 @@ function validatePackageFiles(files, toVersion) {
     if (mapped.startsWith("./") || mapped.startsWith("../")) {
       let ref = mapped
       if (capture !== null && ref.includes("*"))
-        ref = ref.replace("*", capture)
+        ref = ref.replaceAll("*", () => capture)
       else if (capture !== null && ref.endsWith("/"))
         ref = `${ref}${capture}`
       if (ref.includes("*")) {
@@ -2226,7 +2226,7 @@ function validatePackageFiles(files, toVersion) {
   for (const [rel, data] of byRel) {
     if (!rel.endsWith(".html")) continue
     for (const match of textOf(data).matchAll(
-        /<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
+        /<script\b([^>]*)>([\s\S]*?)<\/script(?:\s[^>]*)?>/gi)) {
       const type = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'`=<>]+))/i
         .exec(match[1])
       if ((type?.[1] ?? type?.[2] ?? type?.[3] ?? "")

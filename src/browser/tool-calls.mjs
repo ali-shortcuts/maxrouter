@@ -1648,7 +1648,7 @@ function classifyNearMarkerDrift(value, policy) {
 }
 
 const repair = (reason, code, extra = {}) => ({ kind: "repair", reason, code, ...extra })
-const escapeMarker = (marker) => marker.replace(/[[\]/]/g, "\\$&")
+const escapeMarker = (marker) => marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 const parallelShape = (text) => MARKER_FAMILIES.some(({ close }) => text.includes(close))
   && new RegExp(
     `(?:${MARKER_FAMILIES.map(({ close }) => escapeMarker(close)).join("|")})\\s*(?:${MARKER_FAMILIES.map(({ open }) => escapeMarker(open)).join("|")})`).test(text)

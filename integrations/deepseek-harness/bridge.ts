@@ -1567,7 +1567,7 @@ const FAILURE_GUIDANCE: Record<string, string> = {
   BROWSER_SIGN_IN_IN_PROGRESS:
     "A website sign-in is already in progress in the browser window; finish it manually, then refresh the model list explicitly. Discovery was not retried automatically.",
   BROWSER_MAPPING_REQUIRED:
-    "This site is unsupported by design until a reviewed chat map/driver exists (for G4F Chat, AskAI.free, T3 Chat and Infinall the signed-in chat surface or reply extraction is not yet evidenced); zero models are listed, nothing was dispatched, and signing in, refreshing or switching browser mode alone will not enable it. Next step: collect the site evidence named in MaxRouter status/doctor, then add the reviewed map/driver in a reviewed change; until then choose a wired route (Duck.ai, Gemma AI, Arena or DeepSeek Chat) explicitly.",
+    "This site has no reviewed chat map and is unsupported by design until a reviewed chat map/driver exists (for G4F Chat, AskAI.free, T3 Chat and Infinall the signed-in chat surface or reply extraction is not yet evidenced); zero models are listed, nothing was dispatched, and signing in, refreshing or switching browser mode alone will not enable it. Next step: collect the site evidence named in MaxRouter status/doctor, then add the reviewed map/driver in a reviewed change; until then choose a wired route (Duck.ai, Gemma AI, Arena or DeepSeek Chat) explicitly.",
   BROWSER_SESSION_ID_REQUIRED:
     "The application that creates the Agent must supply a stable, non-blank DSH SessionId (each subagent its own); no website turn was sent.",
   BROWSER_USER_TURN_REQUIRED:
