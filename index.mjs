@@ -1,11 +1,12 @@
 import { defineBrowserProvider, testedFlagsOf, capToolClaimFlags, hostModelCapabilities } from "./src/browser/provider.mjs"
-import { SITES, siteById, selectorMap, requireSiteChatMapping } from "./src/browser/sites.mjs"
+import { SITES, siteById, selectorMap, requireSiteChatMapping, failClosedSiteDetail, failClosedSiteError } from "./src/browser/sites.mjs"
 import { optionsForSite } from "./src/browser/config.mjs"
 import { existingBrowserEnabled } from "./src/browser/options.mjs"
 import { buildInfo, banner } from "./src/core/version.mjs"
 import {
   classifyModelId, createModelIdentity, matchesLegacyModelId,
-  arenaToolClaimEligible, stripCapabilitySuffix, boundedDisplayText
+  classifyModelLabel, arenaToolClaimEligible, stripCapabilitySuffix,
+  boundedDisplayText
 } from "./src/browser/model-identity.mjs"
 import { activeToolOptIn } from "./src/browser/model-tests.mjs"
 import { hostProviderEntries, parseProviderRoute } from "./src/browser/host-accounts.mjs"
@@ -94,13 +95,43 @@ function scopeOf(entry, providerID, baseName) {
   if (raw !== undefined && (!raw || typeof raw !== "object" || Array.isArray(raw))) return null
   const scope = record(raw)
   const route = parseProviderRoute(providerID)
-  const site = scope.site ?? scope.siteId ?? entry.site ?? entry.siteId
-    ?? route?.siteId ?? providerID
+  // H77-15: scope fields are evidence from EVERY container, not
+  // first-wins. A benign identity (Arena Chat/Text) beside a
+  // contradicting scope/modelIdentity/entry (Agent/Code, another
+  // site/account/value) previously minted the benign identity
+  // and its tool claim; contradictory containers now fail
+  // closed. Identical duplicates across containers stay valid.
+  const scopeContainers = []
+  for (const container of [entry.identity, entry.scope,
+      entry.modelIdentity]) {
+    if (container === undefined || container === null) continue
+    if (typeof container !== "object" || Array.isArray(container))
+      return null
+    scopeContainers.push(container)
+  }
+  const agreed = (fields, entryFields = fields) => {
+    const values = []
+    for (const container of scopeContainers)
+      for (const field of fields)
+        if (container[field] !== undefined && container[field] !== null)
+          values.push(container[field])
+    for (const field of entryFields)
+      if (entry[field] !== undefined && entry[field] !== null)
+        values.push(entry[field])
+    if (values.some((value) => typeof value !== "string")) return null
+    const distinct = [...new Set(values.map((value) => value.trim()))]
+    return distinct.length > 1 ? null
+      : distinct.length ? values[0] : undefined
+  }
+  const siteEvidence = agreed(["site", "siteId"])
+  if (siteEvidence === null) return null
+  const site = siteEvidence ?? route?.siteId ?? providerID
   // Another site's identity under this provider is a mix-up, not a model.
   if (route && site !== route.siteId) return null
   if (SITE_IDS.includes(providerID) && site !== providerID) return null
   if (providerID === "deepseek-chat" && site !== "deepseek") return null
-  const accountId = scope.accountId ?? entry.accountId
+  const accountId = agreed(["accountId"])
+  if (accountId === null) return null
   if (accountId !== undefined
     && (typeof accountId !== "string"
       || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(accountId)))
@@ -108,19 +139,92 @@ function scopeOf(entry, providerID, baseName) {
   // A generic (non-eight) host record makes no scoped-identity claim;
   // its unrelated fields are not scope evidence to validate against.
   if (!SITE_IDS.includes(site)) return undefined
-  const value = scope.value ?? scope.uiValue ?? entry.value ?? entry.uiValue
-  const hasScopeFields = [scope.mode, scope.modality, scope.provider, scope.providerValue,
-    entry.mode, entry.modality, entry.providerValue].some((v) => v !== undefined)
+  const value = agreed(["value", "uiValue"])
+  if (value === null) return null
+  const mode = agreed(["mode"])
+  const modality = agreed(["modality"])
+  // A flat entry.provider is the host provider, not scope; the
+  // upstream label is provider/providerValue inside a container
+  // or providerValue/upstreamProvider on the entry.
+  const provider = agreed(["provider", "providerValue"],
+    ["providerValue", "upstreamProvider"])
+  if (mode === null || modality === null || provider === null)
+    return null
+  const hasScopeFields = [mode, modality, provider].some((v) => v !== undefined)
   if (value === undefined) return hasScopeFields ? null : undefined
+  // Router evidence is merged from EVERY container the row carries
+  // (identity, scope, modelIdentity and the entry itself), never
+  // first-wins (H73-2): a benign identity label/flag/kind beside
+  // router evidence in another container masked that evidence under
+  // ?? precedence and minted a fabricated named L4 model. Any
+  // router-indicating value wins; malformed evidence in any
+  // container fails closed instead of being masked by a benign one.
+  const containers = []
+  for (const container of [entry.identity, entry.scope,
+      entry.modelIdentity]) {
+    if (container === undefined || container === null) continue
+    if (typeof container !== "object" || Array.isArray(container))
+      return null
+    containers.push(container)
+  }
+  containers.push(entry)
+  const evidence = (field) => containers
+    .map((container) => container[field])
+    .filter((candidate) => candidate !== undefined && candidate !== null)
+  const labelEvidence = (field) => {
+    const candidates = evidence(field)
+    if (candidates.some((candidate) => typeof candidate !== "string"))
+      return null
+    return candidates.find((candidate) =>
+      classifyModelLabel({ site, label: candidate }).kind === "router")
+      ?? candidates[0]
+  }
+  const flagEvidence = (field) => {
+    const candidates = evidence(field)
+    if (candidates.some((candidate) => typeof candidate !== "boolean"))
+      return null
+    return candidates.length ? candidates.some(Boolean) : undefined
+  }
+  const label = labelEvidence("label")
+  const fullName = labelEvidence("fullName")
+  // A router name/value carried only in a side container is evidence
+  // too: the display name and chosen value alone never outrank it.
+  const sideName = labelEvidence("name")
+  const sideValueRouter = [...evidence("value"), ...evidence("uiValue")]
+    .some((candidate) => candidate !== value
+      && typeof candidate === "string"
+      && classifyModelLabel({ site, label: candidate }).kind === "router")
+  const routerFlag = flagEvidence("router")
+  const orchestratorFlag = flagEvidence("orchestratorChosen")
+  const kinds = evidence("kind")
+  if (label === null || fullName === null || sideName === null
+      || routerFlag === null || orchestratorFlag === null
+      || kinds.some((kind) => kind !== "router" && kind !== "named"))
+    return null
+  const router = routerFlag === true || sideValueRouter
+    || (sideName !== undefined
+      && classifyModelLabel({ site, label: sideName }).kind === "router")
+    ? true : routerFlag
   try {
     const identity = createModelIdentity({
       site,
-      mode: scope.mode ?? entry.mode,
-      modality: scope.modality ?? entry.modality,
-      provider: scope.provider ?? scope.providerValue ?? entry.providerValue ?? entry.upstreamProvider,
+      mode,
+      modality,
+      provider,
       value,
       name: baseName || undefined,
-      kind: scope.kind ?? entry.kind
+      // The merged evidence above (H60-15, H73-2): a router
+      // label/flag/kind in any container beside a named display
+      // name must not be dropped here and mint a named
+      // tool-eligible model. A named-kind claim beside router
+      // evidence still throws in createModelIdentity and the row
+      // fails closed via the catch below.
+      label,
+      fullName,
+      router,
+      orchestratorChosen: orchestratorFlag,
+      kind: kinds.includes("router") ? "router"
+        : kinds.includes("named") ? "named" : undefined
     })
     return accountId ? { ...identity, accountId } : identity
   } catch { return null }
@@ -138,18 +242,29 @@ function advertisedId(entry, key, providerID, baseName, expectedAccountId = null
   if (scope === null) return null
   const kind = classifyModelId(rawId)
   const route = parseProviderRoute(providerID)
-  const accountRoute = typeof providerID === "string"
-    && providerID.startsWith("maxrouter-") && route !== null
+  // Both slot-1 spellings (maxrouter-<site>, multiverse-<site>) are
+  // account routes naming slot 1 exactly, like per-account routes:
+  // never the active account. A slot-1 route carries no account
+  // suffix, so without the wrapper's expected slot-1 account ID the
+  // binding is unproven and every account-scoped row fails closed
+  // below instead of resolving to whichever account is active.
+  const accountRoute = route !== null
+    && (route.accountId !== null || route.slot === 1)
   const legacyIds = [rawId, key, entry.legacyId].filter(
     (v, i, all) => typeof v === "string" && classifyModelId(v) === "legacy-v1" && all.indexOf(v) === i)
   if (parseAccountModelId(rawId)) {
     // Account-scoped ui3: only on its own account route, only with a
     // scope + accountId that recompute to it exactly. The slot-1
     // route carries no account suffix, so the wrapper's expected
-    // account (when known) is checked too; a ui3 record under the
-    // legacy site provider or another account's route is dropped.
+    // slot-1 account is required and checked exactly; a ui3 record
+    // under the legacy site provider or another account's route is
+    // dropped.
     if (!accountRoute || !scope?.accountId) return null
     if (route.accountId && route.accountId !== scope.accountId) return null
+    // Slot-1 route: the expected account must be present and exact.
+    // Missing/disabled slot 1 (no expected ID supplied) is an exact
+    // failure, never an active-account fallback.
+    if (route.slot === 1 && expectedAccountId !== scope.accountId) return null
     if (expectedAccountId && expectedAccountId !== scope.accountId) return null
     if (entry.baseModelId !== undefined && entry.baseModelId !== scope.id) return null
     if (legacyIds.length && !legacyIds.every((id) => matchesLegacyModelId(id, scope.value)))
@@ -197,6 +312,14 @@ function advertisedId(entry, key, providerID, baseName, expectedAccountId = null
 // projected record is idempotent, so the Magpie records can feed the
 // OpenCode face unchanged.
 export function projectModelRecords(list, providerID, now = Date.now(), expectedAccountId = null) {
+  // A per-account route names its account in the route itself, so
+  // that account is expected even when the caller supplies no
+  // separate expectation (advertisedId already refuses a ui3 whose
+  // scope account differs from the route). Without this, Q8's
+  // foreign-account guard also stripped the route's own accountId
+  // and baseModelId from a verified ui3 record.
+  const routeAccountId = parseProviderRoute(providerID)?.accountId ?? null
+  const effectiveExpectedAccountId = expectedAccountId ?? routeAccountId
   const entries = Array.isArray(list)
     ? list.map((m) => [typeof m?.id === "string" ? m.id : "", m])
     : Object.entries(record(list))
@@ -219,15 +342,20 @@ export function projectModelRecords(list, providerID, now = Date.now(), expected
     if (!rawName || /^ui[23]?-[0-9a-f]{32}$/i.test(rawName)) continue
     const baseName = stripCapabilitySuffix(rawName)
     // Scope verification reads the name only for router-label
-    // detection; the sanitized bounded display name keeps control
-    // characters or an overlong website name from dropping an
-    // otherwise verifiable row (identity hashes never include it).
+    // detection, and it must read the FULL label (H60-15): the
+    // 200-char bounded display name truncates a trailing Router/Auto
+    // tail away, classifying an Arena router as a named model and
+    // opening the tool gate its label forbids. Classification
+    // (model-identity.mjs) sanitizes/bounds internally and the
+    // identity hash never includes the name, so an overlong or
+    // control-bearing label still cannot drop a verifiable row; only
+    // the advertised display name is bounded.
     const displayBase = sanitizeDisplayName(
       stripCapabilitySuffix(sanitizeDisplayName(baseName)))
     if (displayBase === "Unnamed model"
         || /^ui[23]?-[0-9a-f]{32}$/i.test(displayBase)) continue
     const resolved = advertisedId(entry, key, providerID,
-      displayBase, expectedAccountId)
+      baseName, expectedAccountId)
     if (!resolved) continue
     const { id, migrated, scope } = resolved
     if (ambiguous.has(id)) continue
@@ -278,7 +406,11 @@ export function projectModelRecords(list, providerID, now = Date.now(), expected
         // L4+/opt-in evidence only.
         capabilities: hostModelCapabilities(tools),
         ...(optIn ? { toolOptIn: { ...optIn } } : {}),
-        ...(scope?.accountId ? { baseModelId: scope.id } : {}),
+        // Q8: a ui2 row naming another account must not project that
+        // foreign accountId (or a ui3-style baseModelId) onto the
+        // legacy route; only the expected account's own id rides.
+        ...(scope?.accountId && scope.accountId === effectiveExpectedAccountId
+          ? { baseModelId: scope.id } : {}),
         ...(legacyId ? { legacyId } : {}),
         ...(scope ? { kind: scope.kind,
           orchestratorChosen: scope.kind === "router" } : {}),
@@ -287,7 +419,8 @@ export function projectModelRecords(list, providerID, now = Date.now(), expected
         ...(scope ? { identity: {
           site: scope.site, mode: scope.mode, modality: scope.modality,
           provider: scope.provider, value: scope.value,
-          ...(scope.accountId ? { accountId: scope.accountId } : {})
+          ...(scope.accountId && scope.accountId === effectiveExpectedAccountId
+            ? { accountId: scope.accountId } : {})
         } } : {}),
         tested, modelTestFlags: tested
       }
@@ -327,7 +460,12 @@ const sitePlugin = (siteId, binding = null) => {
     ? (binding.slot === 1 ? `maxrouter-${siteId}` : `maxrouter-${siteId}--${binding.accountId}`)
     : siteId === "deepseek" ? "deepseek-chat" : siteId
   const wrapped = async (input, options) => {
+    // V7: validate options BEFORE building hooks/runtime, so an
+    // invalid-options throw cannot leak a live runtime nobody owns.
+    const { existingBrowserSender: _senderEarly, ...earlyOptions } = options ?? {}
+    optionsForSite(siteId, earlyOptions)
     const hooks = await plugin(input, options)
+    try {
     // No selectable models on any host while the chat map is
     // missing (custom selector maps that complete it pass): the
     // Magpie/V1 face refuses precisely instead of projecting a
@@ -351,7 +489,8 @@ const sitePlugin = (siteId, binding = null) => {
     if (mappingRequired && hooks?.provider
       && typeof hooks.provider.models === "function")
       hooks.provider.models = async () => {
-        throw new Error("BROWSER_MAPPING_REQUIRED")
+        throw failClosedSiteError(siteId, "discovery", "isolated")
+          ?? new Error("BROWSER_MAPPING_REQUIRED")
       }
     if (hooks?.provider && typeof hooks.provider.models === "function") {
       const models = hooks.provider.models.bind(hooks.provider)
@@ -363,14 +502,24 @@ const sitePlugin = (siteId, binding = null) => {
       hooks.auth.action = async (...args) => {
         const result = await action(...args)
         if (mappingRequired && result && typeof result === "object"
-          && result.models && typeof result.models === "object")
-          return { ...result, ok: false, message: "BROWSER_MAPPING_REQUIRED", models: {} }
+          && result.models && typeof result.models === "object") {
+          const detail = failClosedSiteDetail(siteId, "discovery", "isolated")
+          return { ...result, ok: false, message: "BROWSER_MAPPING_REQUIRED",
+            models: {},
+            ...(detail ? { innerStage: detail.innerStage,
+              nextStep: detail.nextStep, detail: detail.message } : {}) }
+        }
         if (result?.ok && result.models && typeof result.models === "object")
           return { ...result, models: projectRecordsObject(result.models, providerID, binding?.accountId ?? null) }
         return result
       }
     }
     return hooks
+    } catch (error) {
+      // A post-build failure must not leak the runtime either.
+      try { await hooks?.dispose?.() } catch {}
+      throw error
+    }
   }
   return Object.assign(wrapped, {
     siteId,
@@ -432,7 +581,19 @@ export function accountSlotPlugin(siteId, slot) {
         accountId: account.id, label: account.label, slot: account.slot,
         active: account.isActive,
         profileId: profileIdForAccount(registry, siteId, account.id)
-      })(input, rest).catch((error) => { throw Object.assign(error, { innerPluginFailure: true }) })
+      })(input, rest).catch((error) => {
+        // V12: a primitive/frozen thrown value must not be masked by
+        // Object.assign throwing over it; wrap preserving message.
+        try { throw Object.assign(error, { innerPluginFailure: true }) }
+        catch (assignError) {
+          if (assignError?.innerPluginFailure) throw assignError
+          const wrappedError = new Error(
+            typeof error?.message === "string" ? error.message : String(error),
+            { cause: error })
+          wrappedError.innerPluginFailure = true
+          throw wrappedError
+        }
+      })
     } catch (error) {
       if (error?.innerPluginFailure) throw error
       const code = /^[A-Z][A-Z0-9_]{2,63}/.exec(String(error?.message || ""))?.[0]

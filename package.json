@@ -72,6 +72,7 @@
     "bin/maxrouter-mcp.mjs",
     "extension",
     "bin/maxrouter-native-host.mjs",
+    "scripts/prepare.mjs",
     "scripts/setup-existing-browser.mjs",
     "scripts/setup-windows.ps1",
     "scripts/uninstall-windows.ps1",
@@ -118,7 +119,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "prepare": "npm run build",
+    "prepare": "node scripts/prepare.mjs",
     "prepack": "npm run build && node scripts/build-version.mjs",
     "postpack": "node scripts/build-version.mjs --clean",
     "build": "tsc -p tsconfig.json",

@@ -36,6 +36,8 @@ Allowed selector keys:
 | `modelTrigger`, `modelOptions`, `modelIdAttribute` | Complete custom picker; identity attribute must be `text`, `data-*`, `value` or `id`. |
 | `pickerSearchFact` | Optional reviewed fact, only with the complete custom picker: the sole value `present-empty-is-complete` records that this exact picker's type-to-filter input was proven to render the complete catalogue when empty. Without it, a picker with a search input fails discovery incomplete; a prefilled search always fails incomplete and is never typed into or cleared. Changing any picker field without re-stating the fact drops it. |
 
+Selector values are documented CSS only. Playwright engine selectors (`text=`, `role=`, `xpath=`, `css=`/`id=`/`data-testid=`/`label=`/`placeholder=`/`alt=`/`title=` engines, `internal:*`, bare `//` or `..` XPath, `>>` chaining including `nth=0`, and regex text pseudos such as `:has-text(/.../)` or `:text-matches(...)`) are rejected at the `selector-map` stage in every configuration layer: the duplicate/alias gate cannot judge what an engine form matches, so an engine form could point a discovery or dispatch click at another control such as Send. The reviewed quoted `:has-text("...")` / `:text("...")` forms remain allowed because the gate judges those phrases; a quoted CSS attribute value that merely contains `text=` or `>>` is data, not an engine.
+
 A reviewed local `modelSelect` replaces inherited custom-picker fields. A complete reviewed custom picker replaces the inherited native select. Explicitly configuring both mechanisms or an incomplete picker is rejected. This is configuration merging, not automatic selector generation.
 
 Model IDs are stable hashes of current UI identities, not backend IDs or credentials. Identical native options are deduplicated only when both value and full label match. Conflicting identities, duplicate custom options or ambiguous text labels fail closed. Disabled/Upgrade/locked/invisible rows are not selectable models. Filter chips inside a picker (for example Arena's Text/Code/Image/Search) scope the visible rows like a prefilled search: discovery lists only when exactly one chip is provably active and it is All or exactly the catalogue scope modality; chips with no/multiple active chips, or a mismatched active chip, fail incomplete and no partial list is advertised. A mapping without a reviewed picker fails discovery with `BROWSER_CATALOGUE_UNAVAILABLE`; it cannot confirm a session or advertise a synthetic `current` model. A chat-shaped map alone is not model evidence.
@@ -96,7 +98,12 @@ A candidate bundle qualifies for review only with
 anonymous evidence never qualify), every site evidence key true, scoped
 unique/counted role-label-text locator specs with no duplicate identity
 in a scope, locator-quality-clean selectors, catalogue duplicate/group
-facts, human-cleared or proven-absent gates, and — for AskAI/Infinall —
+facts, human-cleared or proven-absent gates, a human-cleared or
+proven-absent challenge outcome for every candidate site (G4F
+`ai-dialog`, T3 `invisible-hcaptcha`, AskAI `signup-trial`, Infinall
+`cloudflare-verifying`) with `dispatchedTurnResent:false` — a present
+or timed-out challenge, driver solving/bypassing, or a resent
+dispatched turn never qualifies — and — for AskAI/Infinall —
 `gateDecision:"owner-approved-manual-entry"`. Fixture round-trips in
 `test/browser/candidate-drivers.test.mjs` prove extraction/counting and
 gate logic only, never live chat.

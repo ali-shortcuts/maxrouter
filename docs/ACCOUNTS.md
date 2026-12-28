@@ -198,7 +198,11 @@ stable account ID). Removal always requires explicit confirmation
 plus an explicit keep/delete profile choice; a profile is deleted
 only with `--delete-profile` / `profileDisposition: "delete"`.
 The active account and an account with live work cannot be
-removed.
+removed (`ACCOUNT_IN_USE`). Once a removal begins, no new work can
+start on that account (`ACCOUNT_REMOVED`), even from a host
+snapshot taken before the removal; a removal cancelled while
+queued or before it commits deletes nothing and reports
+`ACCOUNT_OPERATION_ABORTED`, never success.
 
 - **Rename** — changes only the label shown in your host, doctor and
   status. Nothing else moves.

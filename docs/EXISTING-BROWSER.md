@@ -1,5 +1,7 @@
 # Existing-browser mode
 
+Current version: 0.8 (latest release: 0.8).
+
 Owner requirement (2026-12-21, made the default 2026-12-22): when
 Chrome/Edge is already open, MaxRouter must open the site as a tab in
 that same browser, not start a second browser window/profile, and
@@ -53,7 +55,15 @@ and Chrome remote-debugging change
   gate. Operation timeouts share one 1000–600000 ms bound end to end
   (outside it, refused naming `timeoutMs`, never silently clamped),
   and a queued `open-site` past its deadline is dropped before it can
-  create or focus a tab late.
+  create or focus a tab late (a bounded `timeoutMs` on `open-site`
+  is honored end to end; `site-state` takes none). Replies are
+  fail-closed coherent (success payload required and non-empty
+  where the contract requires it, no success payload on failure,
+  chat failures stamp `dispatched` true/false/null with null =
+  unknown), IPC error replies preserve sanitized precision fields
+  (code, inner stage, field, sub-cause, dispatch stamp), and the
+  popup reports connected-but-timed-out/host-error distinctly from
+  not-connected with cause, stage and next step.
 - The native host (`com.maxrouter.browser`) is started by the browser for
   the one allowed extension ID. It bridges native messages to a local
   Unix socket/Windows named pipe authenticated by a random token file in
@@ -88,6 +98,19 @@ and Chrome remote-debugging change
   anyone can copy a public key — so the setup token/HMAC remains
   the command authentication boundary; rotating identity means a
   new key, a new ID, and re-running setup plus one browser restart.
+- G4F Chat, AskAI.free, T3 Chat and Infinall are tab/sign-in-watch
+  only in this mode: `open-site`/`site-state` work so manual sign-in
+  stays in your already-open browser, but `discover-models` and
+  `chat-turn` refuse before any DOM read with
+  `EXISTING_BROWSER_SITE_UNSUPPORTED` and the exact inner stage
+  (`<site>-unsupported-discovery` / `<site>-unsupported-chat`),
+  zero models and zero dispatch. The host error names the
+  site-specific reason and the evidence that would enable a
+  reviewed driver; a login/challenge/Terms/quota gate observed
+  during the Connect watch never masks that verdict, and switching
+  to the isolated browser alone does not enable these sites either
+  (no reviewed map exists there; Connect/Observe or cookie entry
+  only preserves a session for mapping work).
 - CLI: `maxrouter existing-browser setup [--extension-id <id>]
   [--browser chrome|edge]`, `ping`, `open <site-id>`, and
   `state <site-id>`.
@@ -138,13 +161,11 @@ conversation at a time (close it before starting another).
 
 Chrome/Edge cannot silently install an extension, so this one-time
 setup is manual. It works from a plain git clone — no release
-tarball is required, and the clone is the current-version (0.8) route
-today. The 0.8 release tarball (`maxrouter-0.8.tgz`) does not exist
-yet: Route B below applies **only after the v0.8 release is
-published**. Until then, use the git clone (Route A) for current 0.8,
-or the latest published release tarball (`maxrouter-0.7.tgz`, folder
-`%USERPROFILE%\maxrouter-0.7`) with the 0.7 names substituted
-throughout Route B; either way its `package\extension` folder takes
+tarball is required. Use the git clone (Route A) or the
+release tarball (download `maxrouter-0.8.tgz` from the v0.8
+GitHub release — folder
+`%USERPROFILE%\maxrouter-0.8`, Route B); either way its
+`package\extension` folder takes
 the place of the clone's `extension` folder and it carries the same
 default tab mode described here. The unpacked extension ID is
 pinned by the manifest `key` (`ibpmmkagcnggbcpcfpabebjlmcnlfebj`),
@@ -159,7 +180,7 @@ internal copy: it gives no path to `extension/`, the setup script
 or the CLI. Use one of the two routes below instead; both keep
 those files at a known path.
 
-### Windows: exact steps (git clone now; 0.8 tarball only after the v0.8 release)
+### Windows: exact steps (git clone, or 0.8 release tarball)
 
 **Route A — git clone.**
 
@@ -177,11 +198,9 @@ those files at a known path.
    `%USERPROFILE%\maxrouter\scripts\setup-existing-browser.mjs` and
    the CLI is `%USERPROFILE%\maxrouter\bin\maxrouter.mjs`.
 
-**Route B — release tarball (0.8: only after the v0.8 release is
-published; until then use Route A, or the latest published 0.7
-tarball with every `maxrouter-0.8` name below read as
-`maxrouter-0.7`).** After the v0.8 release, extract
-`maxrouter-0.8.tgz` to `%USERPROFILE%\maxrouter-0.8`, install its CLI
+**Route B — release tarball (0.8).** Download `maxrouter-0.8.tgz`
+from the v0.8 GitHub release, then extract
+it to `%USERPROFILE%\maxrouter-0.8`, install its CLI
 dependencies before verifying:
 `npm install --prefix "$env:USERPROFILE\maxrouter-0.8\package" --omit=dev --ignore-scripts --no-audit --no-fund`,
 and substitute `%USERPROFILE%\maxrouter-0.8\package\extension`,
@@ -201,8 +220,7 @@ verifies with ping:
 powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\maxrouter\scripts\setup-windows.ps1" -Browser chrome
 ```
 
-Tarball route (after the v0.8 release; before it, the 0.7 folder):
-use
+Tarball route: use
 `%USERPROFILE%\maxrouter-0.8\package\scripts\setup-windows.ps1`.
 Use `-Browser edge` for Edge. The manual steps below are the same
 sequence if you prefer doing them yourself.
@@ -258,7 +276,10 @@ sequence if you prefer doing them yourself.
    `"existingBrowser": false` for that site in
    `%USERPROFILE%\.local\share\maxrouter\config\browser.json`.
 
-On macOS/Linux, load this package's `extension/` folder the same way,
+MaxRouter is a Windows-only product (macOS and Linux are not
+supported; see README). The POSIX setup path below exists for
+source-checkout/CI use only and is not a supported macOS/Linux
+route: load this package's `extension/` folder the same way,
 then from the package root first install the CLI's dependencies:
 `npm install --omit=dev --ignore-scripts --no-audit --no-fund`, then run
 `node scripts/setup-existing-browser.mjs [--extension-id <id>]
@@ -357,8 +378,9 @@ shows, in one place:
 - **Last error**: the exact error code with its site, stage (for
   example `bridge-discover-models`), the exact rejected field
   when the bridge recorded one (for example `field: clientVersion`),
-  the exact inner error stage / auth sub-cause / quota gate when
-  recorded, plus whether a turn may already be in the tab.
+  the exact inner error stage / auth sub-cause / quota gate /
+  cause / next action when recorded, plus whether a turn may
+  already be in the tab.
 - **Bug monitor**: recording on/off, event/failure/success counts,
   last event time and latest stage.
 - **Copy bug export** / **Download bug export**: one click produces
@@ -384,8 +406,13 @@ authenticated command — are recorded in the bug monitor as
 the existing connect/discovery/chat and CLI ping/open/state
 particles. Unauthenticated handshake refusals are not recorded, so
 a local squatter cannot flood the monitor. Every known error code
-classifies to a named class, cause and next action (a coverage test
-scans the source tree and fails on any unnamed code), and failure
+classifies to a precise named class, cause and next action (the
+monitor precision guard scans the source tree and fails on any
+generic `state-unproven`/`check-site-tab-manually` classification
+or a layout/catalogue/identity/conflict verdict missing its inner
+stage), the exact rejected `field` and inner `errorStage` cross
+the bridge to the host validator instead of being stripped in the
+worker, and failure
 particles carry site, stage, code, cause, next action,
 host/runtime/version, extension/host/client versions where known,
 duration and retry safety — allowlist only.
@@ -426,9 +453,25 @@ duration and retry safety — allowlist only.
 - Host history is never silently dropped: a first turn with
   system/developer/prior messages seeds the tab with that transcript,
   an exact continuation sends only the new user turn, an exact retry
-  of a completed turn returns the cached answer without dispatching,
-  and a divergent history fails closed instead of mixing into the
-  tab thread. Tool-role/tool-call history is refused in this mode.
+  under the same session identity and model returns the cached answer
+  without dispatching (labelled `cached: true`, `dispatch_count: 0`
+  in the host response and `chat-cached` in the bug monitor, where a
+  cached success never proves the site works), and a divergent
+  history under the same session identity fails closed instead of
+  mixing into the tab thread. A fresh Magpie session, a model-test
+  probe (empty session ID, no assistant history), or a re-asked
+  initial turn under a different model instead rolls the one tab
+  onto a fresh thread: same-site turns serialize on the bounded
+  queue, the extension clicks the site's reviewed New Chat control
+  when the thread is not already empty, and dispatch happens only
+  after the thread proves empty (no answers, unique composer, no
+  carried draft); an unprovable fresh thread fails closed
+  not-dispatched (`BROWSER_LAYOUT_CHANGED`, stage `new-chat` /
+  `new-chat-settle`). An uncertain dispatched turn stays quarantined
+  across model/session rollover and is never resent. Every
+  conflict names its exact element as a closed-enum `innerStage`
+  in the bug monitor/popup export. Tool-role/
+  tool-call history is refused in this mode.
 - Existing-browser mode uses the user's signed-in browser session in place.
   Nothing is copied out of it. This is the default owner-selected mode; the isolated-profile
   mode remains the explicit opt-in for account separation.

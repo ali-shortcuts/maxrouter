@@ -4,10 +4,14 @@ All notable changes to this project are documented here, following
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.8] - unreleased
+## [0.8] - 2026-12-28
 
-Version 0.8 is integrated locally (not yet released; live
-Windows proof still owed). Beyond the migration entry
+Version 0.8 was released on 2026-12-28 (latest release: 0.8).
+Download `maxrouter-0.8.tgz` from the v0.8 GitHub release. Live
+Windows proof is still owed after updating to 0.8, and no
+flawless or zero-bug claim is made. npm publication is off
+unless explicitly enabled in the repository's release
+configuration. Beyond the migration entry
 below, 0.8 contains: empty host session ID treated as absent identity
 (guest chat dispatches; `BROWSER_INVALID_CONVERSATION` names the exact
 identity field); guest sites report not-connected instead of
@@ -24,6 +28,1416 @@ fixes from the bug hunt (all 14 High findings); isolated test files
 (`bun test --isolate`). Full record:
 docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md.
 
+- Final verification fixes: the CLI loads command modules lazily per
+  branch, so `setup` no longer pays the full codebase parse before
+  running (pinned-identity setup spawn back inside its budget, with a
+  guard test pinning the static import set); the self-update real-tree
+  closure test seeds a proven prior install, matching the downgrade
+  floor and permission-baseline checks a real update performs.
+- Final integration and release flip (2026-12-28): all integrated
+  progress was merged into one final version and published as
+  v0.8; the documentation surfaces and the version guard were
+  flipped together to latest release 0.8, and the entries
+  formerly listed ahead of the 0.8 section were merged into
+  this section.
+- Prepare-guard consumer install fix: the extracted-tarball
+  consumer install (`npm install --omit=dev`, with or without
+  `--ignore-scripts`) no longer fails with an opaque
+  `tsc: not found` (rc127); `scripts/prepare.mjs` skips the build
+  when a complete prebuilt `dist/` ships in the tarball, builds
+  when the TypeScript compiler is installed, and otherwise fails
+  with the exact why, where and next step.
+- Version guard fail-closed: every named documentation surface
+  must carry exactly one recognizable latest-release claim, and
+  secondary latest-release or not-yet-released mentions are
+  version-checked too, so a release flip that updates only the
+  primary claim fails instead of leaving stale wording behind.
+- Honest limits of this release: the external sections (the
+  self-update/popup patch and the setup/uninstall friend patches)
+  are not included in 0.8, H83-14 live Chrome proof remains
+  UNPROVEN, and live Windows proof is still owed after updating.
+  No flawless or zero-bug claim is made, and npm publication is
+  off unless explicitly enabled.
+- Prepare guard for tarball installs: `npm prepare` now runs
+  `scripts/prepare.mjs` instead of an unguarded `npm run build`.
+  It builds when the TypeScript compiler is installed (source
+  checkout, git-dependency installs), skips the build when a
+  complete prebuilt `dist/` (non-empty `dist/plugin.js`,
+  `dist/plugin.d.ts`, `dist/config.js` and `dist/config.d.ts`)
+  ships in the release tarball, and otherwise fails with the exact
+  why/where/next step, naming each missing, empty or non-regular
+  entry; a broken or failing TypeScript compiler likewise keeps its
+  nonzero exit and gains the exact command, why, where and next
+  step instead of a raw Node error alone. This fixes the
+  extracted-tarball `npm install --omit=dev` route without
+  `--ignore-scripts`, which previously failed rc127 because
+  typescript is a devDependency and `tsc` was absent. The guard
+  script ships in the tarball `files` allowlist; regression tests
+  in `test/prepare-guard.test.mjs`. Version 0.8 was released on
+  2026-12-28; no zero-bug or live Windows proof claim is made.
+- Shipped-scan guards derived from the package.json
+  `files` allowlist (test-only): the invariants
+  shipped-source policy scan (d850b051), the version,
+  monitor-code and doc-claim scans (794ec0d2), and the
+  node-compat inline-flag scan (911824f1) no longer rely
+  on hardcoded file lists that silently missed newly
+  shipped modules, docs, scripts, examples and
+  integrations. Directory allowlist entries expand
+  recursively, individual entries are taken as-is so a
+  missing one fails loudly, negations and non-module
+  files stay out, and `dist/` handling is unchanged
+  (build output from the scanned sources). Where a
+  previous walk covered more than the allowlist, the
+  scans union both sets instead of narrowing coverage,
+  and regression tests prove a newly shipped entry is
+  scanned without extending a hardcoded list while
+  unshipped scripts stay out of the shipped set. No
+  product code changed and no assertion was weakened.
+  Version 0.8 was released on 2026-12-28, H83-14 live Chrome
+  proof remains UNPROVEN, and no zero-bug or
+  live Windows proof claim is made.
+- Unref sweep extended to `bin/` and `integrations/`
+  (911824f1, test-only): allowed unref sites are now
+  audited per file and per timer, each entry must match
+  exactly one site, and the native-host exit-quiesce,
+  reply-close grace and handshake-deadline timers are
+  documented with their ref'd-socket reasoning, so a
+  second unref reusing an allowed name or a stale entry
+  fails instead of slipping through a generic pattern.
+  No product code changed and no assertion was
+  weakened. Version 0.8 was released on
+  2026-12-28; no zero-bug or live Windows proof claim is
+  made.
+- One-browser starting-context switch test wait
+  (d299fa1a, test-only): the test now waits for the
+  launcher itself (bounded poll) instead of a fixed
+  20ms sleep, which under load could expire before the
+  launcher ran and invert which call was refused with
+  `ONE_BROWSER_SWITCH_BLOCKED`. No product code changed
+  and no assertion was weakened. Version 0.8 was released on
+  2026-12-28; no zero-bug or live
+  Windows proof claim is made.
+- Exact-HEAD slice 3 coverage completed: slice3c1, bun
+  files 161-200 of 448 on 0a6fb0b7, ran 361 pass / 0 skip /
+  0 fail. Slice3c2, bun files 201-240 of 448, ran 393 pass /
+  0 skip / 0 fail after test-only fixes: the cycle86c
+  duckPage user-bubble echo fixture, an explicit 30s budget
+  for H85-7, and an explicit 30s budget for the
+  bug-monitor-hardening-lane test; no assertion or security
+  bound was weakened. Those fixes were integrated as
+  70e92b26, and the targeted rerun passed 21 pass / 0 fail.
+  The exact-HEAD slice union now covers all 448 bun files.
+  Still outstanding: the full suite on the final HEAD, the
+  external patches (Ali Dev self-update+popup, Ali Mohammad
+  setup/uninstall), H83-14 live Chrome proof and live
+  Windows proof. Version 0.8 was released on
+  2026-12-28; no
+  flawless, zero-bug or live Windows proof claim is made.
+- E2E contract loader-heavy timeouts: the two
+  loader-heavy tests in `test/bug-hunter/e2e-contract.test.mjs`
+  now carry explicit 30s timeouts instead of Bun's 5s
+  default. The every-validation-hop test drives nine
+  provider hops through the full loader path (measured
+  4.2s-5.0s+ at 751ccf3b, exceeding the default on a
+  loaded host), and the incomplete-map refusal test
+  performs nine loader constructions (4 existing-browser
+  plus 5 isolated; measured timeout at 751ccf3b).
+  Test-only; no product code changed and no assertion
+  was weakened. Exact-HEAD slice 6 evidence: bun files
+  401-448 of 448 on 751ccf3b ran 461 pass / 10 skip /
+  2 fail — one real timing red, fixed by this change,
+  and one package dist-precondition artifact, verified
+  21 / 0 after build with no weakening. Version 0.8 was released on
+  2026-12-28; no zero-bug or
+  live Windows proof claim is made.
+- Zero-byte IPC fixture binding: the sprint86-wiring-misc
+  zero-byte IPC reply test now binds its fixture server
+  through the production `listenExistingBrowserIpc` helper
+  instead of a raw `server.listen`, and unlinks the socket
+  afterwards. With a deep TMPDIR the IPC socket path is
+  shortened to a hashed temp subdir that only that helper
+  creates and verifies, so the raw listen failed with
+  ENOENT before the client leg ever ran; production
+  behaviour was correct and only the test fixture was at
+  fault. Test-only; no product code changed and no
+  assertion was weakened. Exact-HEAD slice 5 evidence:
+  bun files 321-400 of 448 on ed778219 ran 1023 pass with
+  1 fail (this fixture ENOENT under a deep TMPDIR), and
+  the targeted rerun passed 13 / 0 under both short and
+  deep TMPDIR variants after this fix. Version 0.8 was released on 2026-12-28; no zero-bug or live Windows proof
+  claim is made.
+- Browser test load-flake budgets: the host-accounts
+  `loadAccountRegistry` legacy-migration test now carries
+  an explicit 30s budget instead of Bun's 5s default,
+  which its filesystem migration exceeded once under
+  parallel suite load (about 0.3s isolated; assertions
+  unchanged). The human-clearance real-sleep rhythm test
+  window is doubled from 320ms to 640ms at the same 50ms
+  poll spacing (about 13 probes; bounds at least 3 and at
+  most 14, elapsed at least 600ms and under 4s, per-gap
+  floor unchanged), because sleep overshoot under load
+  once cut a 320ms window to 2 probes, below the rhythm
+  floor. Test-only; no product code changed and no
+  assertion was weakened. Exact-HEAD slice 4 evidence:
+  bun files 241-320 of 448 on f7771269 ran 897 pass with
+  2 load-flake failures, and 899 pass / 0 fail after this
+  fix. Version 0.8 was released on 2026-12-28; no zero-bug
+  or live Windows proof claim is made.
+- Fresh-chat draft-guard composer settle: `freshChat` now
+  resolves the composer in its draft guard with the standard
+  2s settle used by assertReady/waitEmptyChat/preflight,
+  instead of 600ms. Expiry there is a terminal
+  `BROWSER_PREFLIGHT_UNKNOWN` refusal (unlike the New Chat
+  button's 600ms, which has a navigation fallback), so a
+  healthy composer whose first read crossed 600ms under host
+  load previously bricked fresh chat with zero clicks
+  (proven: 900ms first read, refusal at 612ms). The success
+  path still resolves on the first poll, and a truly
+  unresolvable composer still fails closed not-dispatched
+  at the 2s bound. A slow-first-composer-read regression
+  test covers this, and the H59-4 chatTurn cached-retry
+  test now carries an explicit 30s budget (five chatTurns
+  through stability windows; ~4.9-6.1s measured isolated,
+  assertions unchanged) instead of Bun's 5s default.
+  Version 0.8 was released on 2026-12-28; no zero-bug
+  or live Windows proof claim is made.
+- Exact-HEAD slice 1 test reds: the audit-ops-c
+  config-types test no longer reads the gitignored
+  `dist/config.d.ts` unconditionally, so a fresh checkout
+  before build no longer fails with ENOENT;
+  `src/config.ts` stays always checked and the built
+  declaration is checked exactly when it exists, matching
+  the bug-hunt-cycle2-selfupdate dist-absent handling
+  (verified both ways: 6/6 without `dist/`, and after
+  `bun run build` the single test passes with 6 expect()
+  calls covering src + dist). The Arena identity-drift
+  settle/reseed tests and the adv-race 200-concurrent-append
+  monitor test now carry explicit 30s timeouts instead of
+  Bun's 5s default, which they legitimately exceed under
+  load (5.7-6.5s isolated, assertions green with the longer
+  budget), matching the existing 30s declarations in
+  arena-identity-drift and the K28-1 precedent. No
+  assertion was weakened and no feature was removed.
+  Exact-HEAD (03a0d2b4) slice 1, files 1-80 of 448:
+  878 pass / 8 skip / 6 fail in groups; the remaining red
+  is the known external audit-ops-a-uninstall defect 4,
+  and arena-stall passed isolated (load flake). Version 0.8 was
+  released on 2026-12-28, and H83-14 live Chrome proof
+  remains UNPROVEN; no zero-bug or live Windows
+  proof claim is made.
+- Release SBOM publish gate: `scripts/validate-sbom.mjs`
+  now also requires the SBOM root component name
+  (`metadata.component.name`) to be exactly `maxrouter`,
+  on top of the existing CycloneDX shape, purl/bom-ref
+  identity, version, non-empty components and
+  no-local-paths-or-credentials checks. npm derives that
+  name from the checkout directory name, not package.json,
+  and the release job checks out into a directory named
+  `maxrouter` with no path override, so a different or
+  missing name means the SBOM was generated outside the
+  release checkout or belongs to another product; the
+  refusal names that why, where and next step (regenerate
+  in the release job or in a `maxrouter`-named checkout),
+  and an unprintable name value is never echoed into the
+  refusal. Three regression tests cover a wrong name with
+  matching purl identity, a missing name, and an
+  unprintable name; the README release-workflow sentence
+  now names the root-component-name binding. This is
+  publish-side hygiene only — the self-updater still binds
+  identity via purl/bom-ref. Version 0.8 was
+  released on 2026-12-28; no zero-bug or live Windows
+  proof claim is made.
+- Sprint 86 suite-slice coverage completed: the K28-1
+  two-turn repair-resume fixture in bug-hunt-cycle29 now
+  carries an explicit 30s timeout instead of Bun's 5s
+  default, since its two full chatTurn passes (failed
+  boundary write, then the resumed repair dispatch)
+  legitimately exceed that default under load. The change
+  is test-only and no assertion was weakened. With it, the
+  suite slices this round have covered all 448 bun test
+  files (union across HEADs); the only remaining red is
+  the external-owned audit-ops-a-uninstall. Version 0.8 was released on
+  2026-12-28, H83-14 live Chrome proof is
+  still UNPROVEN, and the external patches are still
+  awaited; no flawless, zero-bug or live Windows proof
+  claim is made.
+- Sprint 86 wave2 residuals: checkpoint save conflicts now
+  carry exact monitor precision — a sequence that does not
+  advance by exactly one, an in-place identity rewrite, a
+  disallowed phase transition and a mutation of a terminal
+  checkpoint each refuse with inner stage `checkpoint-cas`
+  and a next step naming the safe route (re-read and
+  re-decide, create a new linked checkpoint, reconcile from
+  tab evidence, or start a new checkpoint), never forcing a
+  stale write over newer resume state. The wave2 checkpoint
+  fuzz batteries, which do real fsync store IO per cycle,
+  carry an explicit 120s store-IO patience bound instead of
+  the former 25-30s bounds or Bun's 5s default; no assertion
+  was weakened or dropped. Version 0.8 was released on 2026-12-28,
+  and H83-14 live Chrome proof remains unproven; no
+  zero-bug, flawless or live-proof claim is made.
+- Sprint 86 suiteslice11 wave2/e2e test-contract alignment:
+  the wave2 identity fuzz now follows the closed identity
+  taxonomy — the six non-Arena/non-DeepSeek sites carry
+  mode chat-or-null and modality text-or-null, with a
+  provider dimension only for G4F, and invented
+  mode/modality/provider dimensions fail coded
+  `INVALID_MODEL_IDENTITY` instead of minting a second
+  identity for the same catalogue row, while the dimensions
+  that exist still separate ids. The tool-loop guard test
+  follows H82-3: a corrected call after a repeated error is
+  allowed through as the heeded guidance, while repeating
+  the call that already produced the repeated error is
+  guided. The e2e contract asserts the precise no-retry
+  casing the producers emit ("No automatic retry was
+  sent", with per-site "Also, no ..." guidance accepted
+  where that is the exact producer wording).
+- Docs current-status dates refreshed to 2026-12-27: the
+  READINESS and COMPLETION-PLAN current framing no longer
+  carries 2026-12-22, the 2026-12-22 validation counts are
+  labelled a historical checkpoint rather than current
+  totals, and the INSTALL-MAGPIE live-status evidence is
+  labelled as dated 2026-12-21 evidence with no newer live
+  proof claimed; the READINESS date pin in the
+  final-accounts-lane tests moved with it. Version 0.8 was
+  released on 2026-12-28; no live Windows proof is claimed.
+- Test timeout budgets, final spawn/shipped-tree sweep: an audit
+  of all 448 test files (4611 test calls) found the last 13
+  real-process spawn and shipped-tree tests still on Bun's 5s
+  default across seven test files; they now carry explicit
+  budgets — 30s for the twelve single- and multi-spawn tests
+  (native-host, installed-client smoke, host/CLI spawn and DSH
+  fixture tests, several with 3s-10s inner deadlines already
+  past the 5s default, measured 205ms-2.6s at load ~11-13 while
+  lane load reached ~20-27) and 120s for the whole shipped-tree
+  self-update closure walk, matching the earlier whole-tree
+  scan budgets. A post-fix re-audit left 21 flags, all verified
+  false positives. No assertion or scan scope was changed; only
+  the honest time budget changed. Version 0.8 was released on 2026-12-28.
+- Test timeout budgets, remaining scans and spawns: the rest of
+  the proven-slow whole-tree scan and multi-spawn tests across
+  twelve test files now carry explicit budgets instead of Bun's
+  5s default — 120s for the whole test-tree and bug-monitor
+  coverage scans, 90s for the H21-3 preflight CLI test (two real
+  CLI processes, each spawn allowed 30s; measured timeout at
+  5161ms under lane load), and 30s for the remaining tree walks
+  and real-process spawn tests (node startup alone measured
+  0.9-2.4s per spawn at load ~5, and several spawn timeouts of
+  10s already exceeded the 5s test default). The H21-8
+  `MAXROUTER_UI_SHARD` and T10 build-version spawn tests, which
+  timed out at the 5s default under lane load ~12, carry an
+  explicit 60s budget, past the 30s spawn timeout H21-8 allows
+  its real node process. No assertion, scan scope or allowlist
+  was weakened; only the honest time budget changed.
+- Docs gate build step: the docs-only CI gate installs with
+  `--ignore-scripts`, which also skips this package's `prepare`
+  build, so `dist/` did not exist when `test/package.test.mjs`
+  asserted every `files` entry is on disk and the gate failed
+  for every docs-only PR regardless of content (reproduced
+  locally in a fresh worktree: 20 pass / 1 fail, the `dist`
+  entry). The gate now runs `npm run build` explicitly (pinned
+  TypeScript only, still no dependency scripts), and the
+  CI-truth test pins that step before the package test. The
+  companion fresh-worktree failure, missing `playwright-core`,
+  is environment-only: every CI job running that test installs
+  dependencies first, and the error names the missing package
+  exactly. No assertion was weakened and no skip was added.
+- Test timeout budgets: the whole-tree scan tests (legacy-purge,
+  private-ids and project-language) and the skip-budget test-tree
+  scan now carry an explicit 120s budget, and the invariants and
+  monitor-precision-guard source scans an explicit 30s budget,
+  instead of Bun's 5s default. The whole-tree scans measurably
+  exceeded that default under parallel-lane load (private-ids
+  measured 82.8s, legacy-purge over 30s, skip-budget timed out at
+  5195ms), while the two source scans measured up to 2.5s, half
+  the default. No assertion or scan scope was weakened; only the
+  honest time budget changed.
+- Follow-up mediums: `BROWSER_HOST_TURN_TIMEOUT` names a
+  sub-second or non-whole-second active budget and shared
+  human-challenge pause exactly in milliseconds instead of
+  rounding them (a 10ms budget no longer reads as `0s`);
+  whole-second budgets keep their seconds naming. The DeepSeek
+  challenge-clearance race regression passes a separate host
+  deadline while keeping the 10ms post-submit observation bound,
+  mirroring the runtime, so synthetic prep duration no longer
+  races the verdict, and proves the turn dispatched exactly once
+  before the challenge verdict.
+- Sprint 86 whole-project completion (one lane per section, hunter
+  frozen for new slices): every recorded finding series was
+  re-verified against current code and fixed in place or closed
+  already-fixed/duplicate with evidence, followed by residual
+  follow-up lanes. Live Windows proof remains owed after updating
+  from GitHub; nothing below claims it, a release, or zero bugs.
+- Sprint 86 drivers/sites: DeepSeek stop/voice send proof and
+  ancestor-disabled, inert or aria-hidden Send controls are
+  excluded rather than stamped; weak-history foreign answers and
+  substring New Chat history clicks no longer bind a turn; exact
+  duplicate picker rows refuse catalogue-ambiguous instead of
+  collapsing, popover/invoker actions use native activation, and
+  catalogue stability/scope claims, badge bounds, Duck/Gemma scope
+  and candidate picker locators are exact. Arena catalogue,
+  lifecycle, fresh-chat and shared-driver proofs hold, discovery
+  restores the Mode/Modality surface it borrowed, Arena turns
+  serialize per profile, picker scope and content stamps are
+  precise, and model-identity eligibility,
+  placeholder and decoder bounds fail closed. A mapping verdict
+  is no longer masked by a generic failure.
+- Sprint 86 extension: routine ops no longer steal tab/window
+  focus and new managed tabs open inactive (Connect and sign-in
+  still surface the tab); a stale content script after an
+  extension update refuses proven-not-dispatched at
+  `content-script-orphaned`, with tab identity re-proved after
+  the version probe; picker, gate, shadow-DOM, attachment and
+  fresh-proof checks are deadline- and size-bounded, and
+  update-apply guards refuse unsafe applies with exact verdicts.
+- Sprint 86 monitor/doctor precision: the inner-stage vocabulary
+  (278 stages, including auth and tool-choice stages) is mirrored
+  identically in all six layers; the bug monitor quarantines
+  oversized/corrupt timelines, dedupes, takes verdicts only from
+  real site-health successes, no longer counts cancelled
+  operations as failures, and only a later resolving success of
+  the same operation supersedes an open hang start.
+  `EXISTING_BROWSER_EXTENSION_ID_MISMATCH` classifies as a
+  pre-dispatch bridge failure naming the exact next step, doctor
+  and CLI guidance names exact why/where/innerStage/next step per
+  code (including `ACCOUNT_DISABLED`, which is no longer masked
+  generic), and unsupported-site doctor warnings name the inner
+  stage once, and the internal `BROWSER_NETWORK_AMBIGUOUS`
+  sentinel classifies as network if it ever rides a monitor
+  particle.
+- Sprint 86 runtime/provider dispatch truth: queue, lease,
+  dispose and checkpoint bounds hold; proven-not-dispatched
+  evidence (including a proven undelivered send click) keeps its
+  exact truth and next step instead of being upgraded or masked,
+  while dispatched/uncertain turns keep do-not-resend guidance.
+  Preflight uses the catalogue the turn resolved its model from,
+  restart reconcile binds a landed first-turn answer by prompt
+  hash, a repair item proven never dispatched no longer strands
+  or merges to uncertain, sentence-led explanatory examples no
+  longer read as fake completion, tool claims require positive
+  named evidence, forged catalogue scope fails closed, and the
+  legacy request-body chunk join, turn-deadline cap and monotonic
+  clock are bounded.
+- Sprint 86 accounts: account/profile binding, resurrection,
+  scope, lock claim protocols and precision guards are
+  identity-checked; Arena pages are profile-bound, legacy
+  reconnect reuse and bound revalidation are exact, and claims
+  are released on the paths that took them.
+- Sprint 86 hosts/MCP/DSH: native host frame, exit and busy
+  bounds and the MCP result/transport boundary are bounded and
+  honesty-coherent (including reply FIN handling, desync quiesce
+  proof and MCP `toolChoice`); the OpenCode 2.x claim race can no
+  longer dispatch one turn through sibling providers, DSH
+  dispatch truth and the ui3 route account projection are exact,
+  and claim-link lock reclaim, bounded CDP steps and the
+  foreign-origin navigation gate fail closed.
+- Sprint 86 tests/CI: test, CI and docs truth checks and release
+  token isolation were tightened, the skip budget was recounted
+  (50 to 53, with reasons), static guards keep repo text
+  English-only and the legacy root name single-defined, CLI/MCP
+  spawn tests are isolated with honest budgets, and stale lane
+  fixtures were aligned with the intentional behaviors they
+  predated, with the changing commit cited at each site.
+- Sprint 86 docs accuracy: README, QUICKSTART and the install,
+  existing-browser, readiness, testing, completion-plan and
+  seven-site docs now state the current version and
+  latest-release status consistently; at the 2026-12-28 release
+  flip they were updated to latest release 0.8, and the 0.8
+  changelog heading is dated 2026-12-28.
+- Sprint 86 tests/CI release hardening: the private-ids and
+  legacy-purge allowances are exact value/file lists instead of
+  shape-based, with wider scan coverage, so a new private
+  identifier or legacy name cannot slip through an allowance;
+  a regression test cross-checks the release workflow's
+  required checks against the job names CI actually produces;
+  and the release workflow validates the SBOM (CycloneDX shape,
+  package identity and version, components, no local paths or
+  credentials) and requires the release title to equal the tag
+  exactly before assets attach.
+- Sprint 86 follow-up dispatch precision: an Arena collect
+  verdict keeps its exact next step across the dispatch
+  boundary instead of dropping it in the wrapper; the final
+  send gate re-proves the conversation is not busy after the
+  model preserve-check, so a generation starting during that
+  check refuses instead of dispatching; and a DSH stop/repair
+  guard refusal surfaces its exact guard code before the
+  result-shape kind check, which now judges only emittable
+  actions. Stale cycle and driver fixtures were aligned with
+  the intentional behaviors they predated, with safety
+  assertions kept or strengthened.
+- Sprint 86 runtime2 follow-up test isolation and doctor
+  precision: synthetic chat-turn roundtrip and
+  checkpoint-restart fixtures now use a no-op bug-monitor sink
+  instead of appending to the real shared bug-monitor timeline
+  under its cross-process lock, so parallel lanes cannot stall
+  those synthetic turns past their budgets; monitor recording
+  itself remains covered by the bug-monitor tests. The same
+  fixtures keep the product-default total turn budget instead
+  of shrinking it to the observation bound, with per-test
+  bounds leaving load headroom for multi-send and restart
+  sequences. Doctor regression coverage now asserts that
+  unsupported-site warnings name the inner stage exactly once
+  (never a duplicated "Inner stage:" sentence), and the README
+  states the same.
+- Sprint 86 extension MV3 worker keepalive (H83-14
+  mitigation): while accepted site work or a self-update
+  request is pending, the extension worker makes one bounded
+  no-op `chrome.runtime.getPlatformInfo` call every 20 seconds
+  to reset Chrome's MV3 idle timer, because chat operations
+  may run up to 600 seconds and a self-update apply up to
+  1800 seconds while the native port, queues, dedupe/tombstone
+  records and tab pins live only in worker memory, with no
+  storage, alarms or offscreen permission added. The interval
+  clears when the last hold releases, so an idle worker still
+  terminates normally. This is mitigation, not proof: H83-14
+  remains UNPROVEN in live Chrome until survival of a full
+  long operation is measured on a real browser, and 0.8 was
+  released on 2026-12-28.
+
+- Bug hunt cycle 83 provider fixes (H82-1, H82-6): a per-account
+  host entry under `existingBrowser: true` no longer falls back to
+  the isolated runtime on authorize — both connect methods refuse
+  before any runtime authorize with
+  `EXISTING_BROWSER_ACCOUNT_UNSUPPORTED` (inner stage
+  `account-mode`, exact next step: sign in manually in the website
+  tab in your already-open browser via the main entry, or set
+  `existingBrowser: false` for account profiles), offer no cookie
+  prompt, import nothing, and record the refusal in the bug monitor
+  at the exact `connect-open`/`cookie-paste` stage. The Arena
+  routing sanitizer now forwards only the announcement shapes the
+  Arena producers actually generate (known section ids, the
+  router's closed reason set, target/action/substitution coherent);
+  arbitrary directive prose after an "Arena section switch:" prefix
+  drops the whole routing record instead of crossing to host faces
+  beside `dispatchAllowed: true`.
+- Bug hunt cycle 82 host/account fixes (H81-14, H81-15, H81-16):
+  an unnamed OpenCode 2.x `http.request` event fired through
+  every provider hook no longer dispatches the same primary
+  turn through every live provider — the first hook claims the
+  event synchronously, later hooks await that handling, a live
+  provider may take over a provably-undispatched
+  closed/auxiliary claim, and an event later naming one
+  provider after a sibling dispatched it unnamed answers the
+  coded 502 `provider-identity-conflict`
+  (`dispatch_attempted: null`, `automatic_retry: false`)
+  instead of a second dispatch or the sibling's reply. AI SDK
+  options claimed by a MaxRouter provider and then reused
+  naming a foreign provider restore their exact pre-wrap
+  fetch/API key/retry count and drop the claim (fail-closed
+  conflict refusal with no snapshot), so a foreign turn never
+  dispatches through a MaxRouter loader, while a sibling-named
+  event still re-wraps to its owner. Account removal forgets
+  the migrated account's legacy connection pointer before the
+  registry removal commits, after the active-account refusal
+  check, so a forget failure (exact code, `innerStage`
+  `account-remove-forget-connection`, next step) removes
+  nothing instead of leaving a pointer that resurrects the
+  removed account on the next legacy merge.
+- Bug hunt cycle 80 DeepSeek/selector-map fixes (H79-4, H79-6):
+  the DeepSeek composer fill re-proves the full surface
+  (origin, gate, mode, busy, answer count, thread identity,
+  held draft) immediately before filling and re-proves exact
+  origin, the pinned thread, the unique editable composer and
+  the held draft atomically in the same in-page tick as the
+  mutation, so a tab that navigated foreign or switched thread
+  after the proven scan never receives the prompt in its
+  composer; and Playwright engine selectors (`text=`, `role=`,
+  `xpath=`, `css=`/`id=`/`data-testid=` and sibling engines,
+  `internal:*`, bare `//` XPath, `>>` chaining including
+  `nth=0`, and regex text pseudos) refuse at the `selector-map`
+  stage in every configuration layer instead of bypassing the
+  duplicate/alias gate that keeps a discovery click off Send.
+  Documented CSS, including the reviewed quoted `:has-text(...)`
+  form, is unchanged.
+- Bug hunt cycle 79 runtime fixes (H78-1, H78-2, H78-3):
+  parallel-probe reconcile no longer clears the uncertain guard
+  on an exact composer draft (or an error banner beside one)
+  without a positive binding — thread-history verified from the
+  entry's prior answer hashes, prompt-echo or user-turn — and a
+  binding conflict is never outvoted by the draft; unbound and
+  conflicting drafts refuse precisely at
+  `reconcile-unbound-draft` / `reconcile-conflict-draft` with
+  do-not-resend guidance. Every runtime uncertain-guard clear
+  now passes its reconciled entry, so a same-scope guard
+  belonging to another entry is never cleared in its place, and
+  a clear that leaves same-scope guards behind records the exact
+  why/where/innerStage/nextStep diagnostic. A completed
+  checkpoint with a recorded answer refuses an exact retry at
+  `checkpoint-completed-exact-retry` (dispatched, no automatic
+  retry) instead of being superseded into a fresh dispatchable
+  checkpoint that resends the landed turn; a live internal
+  state machine, a deliberate model change, a new deliberate
+  message and a fresh transcript reusing the key still
+  supersede parent-linked.
+- Bug hunt cycle 79 provider/ACL fixes (H78-4, H78-9): provider
+  guidance beside a dispatched/uncertain stamp no longer survives
+  in its "nothing was sent ... and retry", bare "then retry",
+  "send it again", "send a new message" or "nothing was
+  clicked/edited/opened or dispatched" forms, a resend-inviting
+  producer next step is not appended beside the do-not-resend
+  replacement, and the network/invisible-captcha early returns
+  yield to dispatch truth (negated safety wording and the
+  checkpoint-resume codes keep their precise guidance, with the
+  exact inner stage and reconcile next step named); and the
+  icacls ACL fallback treats WDAC (change permissions), WO (take
+  ownership) and MA (maximum allowed) grants as write-class
+  takeover grants instead of dropping them, with any rights token
+  outside the closed icacls vocabulary failing closed instead of
+  being silently dropped.
+- Bug hunt cycle 78 CLI/monitor fixes (H77-2, H77-3, H77-4): the
+  CLI error face and the bug monitor now share one
+  dispatch-evidence reader, so structural proof (busy/answer/
+  completion stage or phase, landed step outcome, stall shape,
+  counted chat requests/answers, a completed or repairing tool
+  loop) and nested bugContext/toolLoop/repair-tally evidence
+  defeat a stale not-dispatched claim in both layers with
+  do-not-resend guidance naming why, where, the inner stage and
+  the next step; and unstamped post-dispatch-possible codes
+  (UI timeout, login required, session capacity, rate limited,
+  untrusted bridge) name the unknown dispatch state instead of
+  asserting nothing was sent, while a proven not-dispatched
+  stamp keeps the exact mapped guidance.
+
+
+- Bug hunt cycle 78 host fix (H77-1): a conflicting OpenCode 2.x
+  event naming a MaxRouter provider beside another provider no
+  longer escapes the paths beside `http.request`. The retry hook
+  now vetoes it (live or disposed) instead of treating it as purely
+  foreign and letting the host resend a turn another hook may
+  already have dispatched; the title hook answers it locally
+  instead of falling through to a network title request against
+  the `.invalid` dummy base; and the AI SDK wrap claims the options
+  (`:conflict`, placeholder key, SDK retries disabled) with a fetch
+  answering the same coded 502 `provider-identity-conflict`
+  (`dispatch_attempted: null`, `automatic_retry: false`) instead of
+  leaving the SDK network fetch enabled. No path claims the turn
+  was not dispatched, a purely foreign event stays untouched, an
+  unnamed event from a dead provider stays inert for a live
+  sibling, and a later event naming exactly one provider re-wraps
+  over a conflict claim.
+- Bug hunt cycle 78 cookies/accounts fixes (H77-5, H77-6, H77-10):
+  a malformed/truncated Netscape cookies.txt line now fails the
+  whole paste closed with the exact code, rule, row, inner stage
+  and next step before any browser mutation, instead of being
+  silently skipped while the surviving rows cleared and replaced
+  the existing session; a DevTools cookie row with a non-empty
+  Partition Key column refuses/drops exactly as a partitioned
+  cookie instead of importing unpartitioned with widened scope;
+  and an account operation's abort signal is re-checked at the
+  registry rename commit boundary and again before profile
+  deletion, so a cancelled operation mutates nothing and a
+  cancellation after the slot commit retains the profile exactly
+  instead of deleting it.
+
+- Bug hunt cycle 77 content/Arena fixes (H76-1, H76-2, H76-3, H76-4,
+  H76-5): a pre-send failure now clears the exact staged prompt from
+  the filled composer and every live remounted candidate and proves
+  it absent, or upgrades the verdict to uncertain do-not-resend, so
+  no not-sent stamp sits beside a live staged prompt; the attachment
+  guard walks open shadow roots, so a staged shadow-DOM attachment
+  refuses exactly instead of riding along unseen; an Arena answer
+  must stay silent for the full completion window, so a paused
+  stream is never delivered as a complete partial; a late-landing
+  Arena section activation blocks dispatch eligibility until it
+  settles and the live section/model is re-verified, so abandon plus
+  re-guard can no longer launder a stale activation; and stacked
+  capability-suffix labels strip in bounded linear time instead of
+  blocking the event loop.
+
+- Bug hunt cycle 76 stall/conversation fixes (H75-1, H75-2, H75-3,
+  H75-5, H75-6): exact-draft reconcile now requires positive binding
+  (thread history, prompt echo or user turn) before clearing
+  uncertainty, so a foreign thread can no longer clear it; an
+  expected-answer count below the recorded history refuses exactly
+  instead of serving an old answer as landed; a same-site switch
+  that would evict its own parent checkpoint refuses with the exact
+  capacity cause instead of losing both; a near-match completion
+  clears exactly its own uncertain guard so no continuation claims
+  under it; and every awaited tab close is bounded, so claim
+  eviction can never hang on a stuck page close.
+
+- Bug hunt cycle 75 monitor fixes (H74-1, H74-4, H74-5, H74-6):
+  structural dispatch evidence (busy/answer/completion stages,
+  counts, saw-busy, completed tool loops) now wins over a stale
+  not-dispatched stamp in the bug monitor, so guidance stays
+  do-not-resend with the exact cause, inner stage and next step;
+  an uncertain turn resolves only by a later success on the same
+  turn, never a foreign one; detail-code-only profile-delete and
+  uninstall failures file as failed/blocked with their exact code
+  instead of succeeded; and a success claim carrying contradictory
+  blocking evidence (login wall, challenge, Terms, quota, failed
+  step) is never reported working.
+
+- Bug hunt cycle 75 CLI error fixes (H74-2, H74-3): a
+  `BROWSER_RESPONSE_TOO_LARGE` failure now reads dispatched from
+  the code alone (its producers fire only over a completed answer,
+  so the turn landed) and unstamped `BROWSER_RESPONSE_INVALID`,
+  `BROWSER_SITE_ERROR` and `EXISTING_BROWSER_CLIENT_GONE` read
+  dispatch-unknown, each with its exact inner stage
+  (`answer-size`, `reply-shape`, `site-error`, `runtime-disposed`),
+  why, and a check-the-site-tab / do-not-resend next step instead
+  of the caller's generic try-again line; only a proven
+  not-dispatched stamp keeps the mapped retry guidance. The CLI
+  dispatch merge now also reads repair/chat tallies
+  (`guardRepairs`/`markerRepairs`/`ackRepairs`/`repairCount`/
+  `chatRequests`), a repair stage/kind, an uncertain outcome in
+  any bag, three-deep toolLoop bags, and a bag shared as both
+  retry and detail as send evidence, so a stale not-dispatched
+  stamp beside them can no longer print try-again guidance for a
+  turn that may already have landed.
+
+- Bug hunt cycle 74 host fixes (H73-1, H73-2): an OpenCode 2.x
+  `http.request` event naming this provider beside another provider
+  is no longer treated as purely foreign and returned with
+  `event.response` unset (which let the host dispatch a real network
+  request to the `.invalid` dummy base); it now substitutes a coded
+  502 at inner stage `provider-identity-conflict` with
+  `dispatch_attempted: null` (another hook may already have
+  dispatched it), `automatic_retry: false`, an exact next step, and
+  no echo of the conflicting provider IDs. No throw or non-Response
+  path in that hook leaves the response unset either, while a purely
+  foreign event stays untouched. Model projection now merges router
+  evidence (label, fullName, name, value, `router` /
+  `orchestratorChosen` flags, `kind`) from every container a row
+  carries — identity, scope, modelIdentity and the entry — so benign
+  identity fields can no longer mask router evidence beside them and
+  mint a fabricated named L4 tool-eligible model; malformed or
+  conflicting evidence fails closed.
+- Bug hunt cycle 74 self-update fix (H73-3): package closure
+  now also proves every worker-script helper load
+  (`importScripts`, every argument), import-map entry in a
+  shipped page (including scopes; an unparseable map or a
+  non-URL value refuses), and `Worker`/`SharedWorker`
+  constructor script reference (URL-constructor wrapper
+  included) before any install file is touched. Static
+  string forms must resolve exactly to a shipped file
+  (bare names beside the loading file, root-relative names
+  at the extension root), an interpolated template is proven
+  from its static prefix/suffix bound, and a concatenation
+  with a non-literal part refuses fail-closed naming the
+  exact bound at inner stage `package-validate`, with the
+  previous version byte-for-byte intact. Previously a
+  truncated release missing such a helper, mapped module or
+  worker script applied and the removal step deleted the old
+  copy.
+- Bug hunt cycle 74 registry-lock fix (H73-4): connection, account
+  and model-test-claim registry locks are now published atomically
+  complete (owner record written to a candidate file, then
+  hard-linked into place), so acquisition itself can no longer
+  strand an empty/corrupt lock. A stranded empty/corrupt lock from
+  an older build is reclaimed automatically past the 60-minute
+  hard-stale bound instead of bricking every later registry write;
+  younger, live, unreadable or untrusted locks stay fail-closed
+  with exact code, inner stage (`registry-lock-held` /
+  `registry-lock-corrupt` / `registry-lock-untrusted` /
+  `registry-lock-create`, in every error-stage enumeration) and
+  next step.
+- Bug hunt cycle 73 Arena fixes (H72-3, H72-4): a continuation
+  answer is no longer served on matching history/attribution and a
+  cleared composer alone — every Arena answer needs dispatch-bound
+  evidence (busy/streaming beside both identity pins, or a prompt
+  echo newly visible after dispatch; composer-clear counts on a
+  fresh turn only), and a foreign/manual answer landing in the
+  proven thread fails dispatched `conflict-thread-unproven`, never
+  served or resent. An abort during the challenge pause or the
+  post-dispatch completion wait, and origin drift in either wait,
+  now surface promptly with exact code, inner stage
+  (`gate-challenge` / `arena-uncertain-turn` / `turn-snapshot` /
+  `origin-mismatch`), dispatched truth and next step instead of
+  being swallowed by the snapshot retry until the
+  deadline/challenge pool; only transient snapshot read failures
+  retry inside the bound, and the last one's code/stage rides the
+  deadline verdict.
+- Bug hunt cycle 73 content fix (H72-1): the Arena @mention
+  (Side-by-Side) guard now runs before any mutating click —
+  discovery/chat entry, Mode/Modality switches, picker
+  filter/trigger, model-row selection and the fresh/new-chat
+  click — instead of after Mode/Modality preparation, where a
+  surface reset could destroy the chip, the user's draft and
+  their Side-by-Side state with no restore, or vanish the chip
+  and let the turn dispatch. A pre-click refusal is proven
+  not-dispatched at the new `arena-mention-chip-precheck` inner
+  stage (propagated through every error-stage enumeration and
+  the bug monitor: owner-choice-required, clear the @mention /
+  choose the section or model manually, then retry) with zero
+  clicks; a chip appearing during fill still refuses at
+  `arena-mention-chip`.
+
+- Bug hunt cycle 73 extension fix (H72-2): pinned-tab thread proof
+  now judges the effective URL (`pendingUrl` wins), so a tab still
+  navigating to a personal/foreign thread is never dispatched into;
+  fresh/discovery replaces such a tab, a continuation refuses proven
+  not-dispatched at `pinned-thread-drift`, and a tab still settling
+  refuses at the new `pinned-tab-navigating` inner stage (propagated
+  through every error-stage enumeration and the bug monitor) instead
+  of dispatching into a document being replaced.
+- Bug hunt cycle 72 core fixes (H71-1, H71-2, H71-3, H71-4,
+  H71-5, H71-11): a stale challenge-stall persist from an earlier
+  turn can no longer overwrite the next turn's dispatch-pending or
+  paused/not-dispatched record — generation, checkpoint identity,
+  lineage keys and dispatch count are captured at signal time and a
+  stale persist is an exact recorded no-op. Explicit uncertain
+  dispatch truth now propagates through the provider as structured
+  `dispatch_attempted: null`, `dispatch_state: "uncertain"`,
+  `automatic_retry: false` with exact inner stage and do-not-resend
+  next step, and guidance never invites resend beside a dispatched
+  or uncertain stamp. Tool opt-ins are re-read live, so the
+  documented delete-entry-plus-refresh revoke takes effect without
+  restart. Repair templates emit recognizable typed placeholder
+  sentinels that are refused if sent verbatim, instead of typed
+  example values indistinguishable from meant arguments, and
+  dispatched tool arguments keep the model's own serialization
+  (integer-like key order, number spellings, escapes). Keyless
+  compaction rollover only inherits a checkpoint with lineage proof
+  to the same conversation; a foreign checkpoint is ignored exactly
+  and never adopted, superseded or blocking.
+
+- Bug hunt cycle 71 bundle/guidance fixes (H70-1, H70-2, H70-3,
+  H70-4, H70-5): the default bug-bundle target now gets the same
+  genuine-bundle proof as an explicit `--out`, so an existing
+  non-bundle file there is refused untouched instead of silently
+  overwritten; the output parent directory's identity and the
+  protected-file proof are re-verified after collection and at
+  the rename boundary, so a swapped parent can never receive the
+  bundle as a live config file. Diagnostics refuses reserved
+  site stems (`maxrouter-bugs` and kin) that would overwrite the
+  bug-monitor timeline. Uncertain-family CLI/MCP error codes and
+  counted sends in `bugContext.toolLoop` now always carry exact
+  do-not-resend guidance, and a codeless chat failure/cancel with
+  unknown dispatch files retry safety `unknown` with
+  `do-not-resend-check-site-tab`, never manual retry beside a
+  possibly-sent message.
+
+- Bug hunt cycle 70 thread/draft fixes (H69-1, H69-2, H69-3,
+  H69-6): an uncertain fresh/root turn never records the thread
+  the tab happened to land on as continuable — only the exact
+  pre-dispatch proven managed identity is recorded, so a later
+  turn refuses not-dispatched at `pinned-thread-drift` instead of
+  dispatching into a personal thread. Uncertain-turn dedupe
+  tombstones are no longer evicted by unrelated op volume: they
+  expire only by time (24 hours), and past a hard cap new chat
+  work refuses not-dispatched at `queue-capacity` rather than
+  forgetting a do-not-resend record. Before a fresh/new-chat
+  click on Duck/Gemma/DeepSeek (and Arena), any rival editable
+  holding user text refuses not-dispatched at `fresh-chat-draft`
+  with zero clicks, so a draft beside the composer is never
+  destroyed. Contenteditable fill proves focus/selection inside
+  the intended composer before writing; focus proven on a rival
+  editor refuses not-dispatched at `composer-identity` with the
+  rival content untouched.
+
+- Bug hunt cycle 70 setup/self-update fixes (H69-8, H69-9):
+  existing-browser setup now requires the extension manifest key
+  to equal the pinned MaxRouter identity key exactly — a missing
+  or foreign key refuses before any write at `setup-validate`
+  instead of installing a bridge for an extension ID that could
+  never connect. Self-update writes an apply journal before the
+  first install file is replaced and clears it only after the
+  complete apply verifies (or a rollback fully restores the prior
+  install), so a crash mid-apply leaves a mixed install the check
+  reports as `SELF_UPDATE_INCOMPLETE_APPLY` at inner stage
+  `update-apply` (bug monitor: `update-failed`,
+  `repair-update-manually`), never up-to-date; Update now repairs
+  it by re-applying the complete release.
+
+- Bug hunt cycle 69 click/gate/dispatch fixes (H68-1, H68-2,
+  H68-3, H68-4, H68-6, H68-8, H68-9): content clicks respect
+  native form/link semantics — discovery can no longer
+  submit/reset a user draft or navigate via a link, a
+  fieldset-disabled Send is never a candidate, and refusals are
+  proven not-dispatched at `click-native-action` (a proven Send
+  submitting its own same-origin chat form and a validated
+  same-origin New Chat link stay allowed). Native `<dialog>`
+  surfaces join every gate scan, and an open blocking modal
+  refuses at `gate-dialog` instead of sending past Terms or a
+  challenge. DeepSeek toggle state reads explicit
+  `aria-pressed`/`aria-checked`/`checked` before styling, so a
+  user toggle is never flipped on outline evidence alone.
+  Arena mutating evaluates re-check abort/deadline immediately
+  before mutation and carry a page-side gate, so an aborted
+  click/fill cannot land late; abort after release is stamped
+  uncertain do-not-resend. Arena Send/New Chat re-proof compares
+  the exact draft value and composer identity atomically with
+  the click. A challenge/login gate beside a landed or unproven
+  answer is uncertain/reconcile-only, never not-dispatched
+  inviting a resend. A bare top-level `section` or section hint
+  never launders into an explicit owner choice.
+
+- Bug hunt cycle 68 foreign-thread/security/confinement fixes
+  (H67-1, H67-2, H67-3, H67-4, H67-7, H67-8): a managed tab
+  already showing an unproven thread refuses a non-fresh chat
+  not-dispatched at `pinned-thread-drift` (fresh/discovery
+  replaces the tab instead of clicking inside that thread), and a
+  turn landing on a different thread than it dispatched into is
+  `BROWSER_TURN_UNCERTAIN` do-not-resend — the foreign text is
+  never served and the proven record stands. Setup accepts only
+  the exact reviewed extension permission set (dangerous extras
+  such as cookies/debugger/`<all_urls>` refuse with nothing
+  written). Self-update protected-directory guards
+  (`node_modules`, `.git`) fold case on every path, and the HTML
+  closure requires unquoted `src`/`href` and `srcset` candidates
+  to ship. Windows path confinement never erases a `.. ` parent
+  segment; ambiguous all-dots/spaces segments refuse precisely
+  instead of being guessed (PowerShell twin mirrored, execution
+  NOT_RUN on Linux).
+
+- Bug hunt cycle 67 checkpoint/bundle fixes (H66-1, H66-3,
+  H66-9): expired internal-resume checkpoint evidence is never
+  pruned and its lookup refuses precisely with do-not-resend
+  guidance instead of allowing a duplicate send; the bug bundle
+  screens secret-shaped projected values while keeping exact
+  why/where/innerStage/next-step diagnosis, and ships only a
+  verified-consistent snapshot (exact unstable-snapshot failure
+  instead of torn evidence).
+
+- Bug hunt cycle 67 claim-persist fix (H66-2): the durable
+  model-test claim file now merges through the same latch-aware
+  claim-store merge as memory instead of whole-claim replace by
+  `updatedAt`, so a divergent process persisting a pre-failure
+  snapshot with a later lower-tier refresh can no longer erase a
+  recorded L4 marker failure or resurrect the superseded L4/L5
+  tiers as a live tool claim; only an L4 pass recorded strictly
+  after the failure clears the latch, on disk exactly as in memory.
+
+- Bug hunt cycle 67 model/Arena identity fixes (H65-5, H65-2):
+  the model-label fast path no longer ignores an open picker's
+  checked state — a checked row contradicting the trigger label
+  refuses a preserve check not-dispatched at
+  `conflict-model-unproven` (checked union proven over the whole
+  window space) and makes a fresh selection click the exact
+  target row and re-prove the label, instead of accepting the
+  wrong model as current. Arena fresh-turn activity evidence no
+  longer rests on a single identity pin: busy/streaming beside a
+  reused composer in a foreign thread (or the generic fresh path
+  beside a foreign composer) earns nothing, while the genuine
+  turn that remounts the composer and lands on its conversation
+  URL before the first poll serves on prompt echo sampled beside
+  busy/streaming on the exact composer+URL pair that answers.
+
+- Bug hunt cycle 66 Arena origin/composer fixes (H65-1, H65-8):
+  the Arena origin is re-proven before every page evaluate and
+  Escape press and atomically inside the page-side evaluate, so
+  a tab that navigates off arena.ai after a snapshot receives no
+  click or fill (exact origin-mismatch refusal, nothing
+  dispatched) instead of leaking the prompt to a foreign site.
+  The mutating-entry guard now refuses when the composer is
+  duplicated or missing, where draft/attachment readings are
+  unproven, instead of failing open over a possibly foreign
+  draft or attachment; Send/New Chat re-prove the unique
+  composer atomically in the click evaluate.
+
+- Bug hunt cycle 66 content fixes (H65-6, H65-7): an Arena decoy
+  textbox whose name merely starts with "Ask anything" no longer
+  wins composer choice over the real composer, and a rival textbox
+  holding a user draft or staged attachment fails closed
+  not-dispatched at the `composer` stage with every draft
+  untouched. An attachment chip rendered as a sibling of the
+  composer form is now seen by the composer guard and refused at
+  `composer-attachment`, never sent unseen with the prompt;
+  answer-history chips stay out of scope.
+
+- Bug hunt cycle 66 DeepSeek fixes (H65-3, H65-4): a
+  continuation answer now needs the same dispatch-bound
+  evidence as a fresh turn (prompt echo newly visible beyond
+  the baseline, or a busy generation observed on the exact
+  thread), so a foreign same-thread generation beside matching
+  prior history is refused dispatched/do-not-resend instead of
+  served. A fresh turn pins the opaque URL key before the
+  Send click as well as the pathname, so switching into a
+  foreign user-only thread sharing the fresh pathname fails
+  closed not-dispatched with zero clicks; a scan dropping the
+  pinned pathname/URL key is unproven identity, not a pass.
+
+- Bug hunt cycle 65 extension/self-update/uninstall fixes
+  (H63-1, H63-2, H63-3, H63-5, H63-7, H63-8, H63-9): a
+  pinned tab that no longer shows the proven thread refuses
+  continuation/discovery as pinned-thread-drift instead of
+  dispatching into a personal thread, and an off-origin pin
+  past its grace is dropped with exact pinned-tab-off-origin
+  guidance instead of bricking as a false login. Covered,
+  aria-hidden, offscreen or clipped controls are never
+  clicked or filled (click-obstructed/composer-obstructed,
+  proven not-dispatched), and an attachment chip whose
+  filename contains spaces is seen by the composer guard.
+  Self-update refuses a package whose dynamic import builds
+  its specifier by concatenating a literal with a non-literal
+  part (old install untouched), and backup pruning deletes
+  only backups MaxRouter provably created. Uninstall
+  ownership proof now covers the whole tree that would be
+  deleted, so a foreign nested file refuses with its exact
+  path instead of being removed.
+
+- Bug hunt cycle 63 runtime/stall/provider/precision fixes
+  (H62-1..H62-9, plus homoglyph router labels, latestBySite
+  ordering and bug-bundle doctor guidance): an agent-only
+  durable checkpoint is findable again after restart and
+  keyless trackers are bound to the exact transcript and
+  model, parallel-probe and site-refused reconciles only
+  clear an uncertain guard on a bound answer or refusal
+  (foreign or surplus evidence stays uncertain with exact
+  do-not-resend guidance), and a managed conversation id
+  can no longer bypass the repair-exhaustion guard.
+  Router evidence in any label field caps a row below
+  tool-eligible levels and contradictory evidence fails
+  closed, a stale claim-store write cannot resurrect a
+  level-4 claim after a marker failure, and homoglyph
+  router labels are tool-ineligible. Proven-dispatched
+  failures never advise a plain retry, a reconcile queue
+  timeout reports dispatch unknown instead of
+  not-dispatched, and a zero-send or dispatch-uncertain
+  success no longer resolves a failure to working.
+
+- Bug hunt cycle 62 driver/UI/identity fixes (H61-1..H61-6):
+  an uncertain Arena turn can no longer be laundered into a
+  resendable state by resume, switchTo or abandon (exact
+  do-not-resend refusal, dispatch stays unknown), and a
+  DeepSeek fresh-turn busy proof must be bound to the exact
+  thread so a foreign thread's answer is never served.
+  Fresh-chat now fails closed when the composer cannot be
+  resolved instead of silently destroying a hidden draft or
+  attachment, and a composer identity stamp failure fails
+  closed so a mid-turn account/thread switch cannot go
+  invisible. Selector-map duplicate/alias checks judge the
+  target compound under pattern, case and descendant
+  spelling, so a Send/composer control cannot alias as a
+  discovery control, and capability-suffix spacing or
+  punctuation variants can no longer hide an Arena router
+  identity behind a named tool-eligible claim.
+
+- Bug hunt cycle 61 bridge/host fixes (H60-1..H60-3,
+  H60-15, H60-16): a bridge refusal proven to happen before
+  the command reached the wire now carries its
+  proven-not-dispatched stamp end to end (unknown dispatch
+  still stays unknown with do-not-resend guidance), and a
+  foreign close can no longer tombstone the owner's queued
+  or in-flight first turn. Sibling OpenCode providers no
+  longer strip each other's scope identity or steal the
+  first provider's aisdk claim. Arena model labels are
+  classified for router/tool policy on the full label
+  before any display truncation, and the DSH host forwards
+  exact next-step guidance verbatim instead of replacing
+  it with generic opt-in advice.
+
+- Bug hunt cycle 61 uninstall/self-update fixes (H60-4..H60-6):
+  a default uninstall folder redirected by a symlinked/junction
+  ancestor below home now needs the same MaxRouter ownership
+  proof as a pinned folder before recursive deletion, instead
+  of being trusted by name alone. Self-update apply re-proves
+  every target immediately before writing/removing it and
+  verifies the real parent folder before each rename, so a
+  parent swapped for a symlink mid-apply cannot redirect
+  writes or deletions outside the install folder (rollback
+  attempts every step and never deletes through a swapped
+  parent). The update check cache and kept SBOM are written by
+  temp-file rename inside the verified state folder, so a
+  planted symlink wearing their name is replaced itself and
+  its target is never truncated.
+
+- Bug hunt cycle 60 monitor/conversations/misc fixes
+  (H59-1..H59-3, H59-7..H59-11): contradictory dispatch stamps
+  (notDispatched beside dispatchAttempted) merge to unknown
+  with do-not-resend guidance, never safe retry; a corrupt or
+  out-of-order monitor timeline can no longer verdict
+  "working" and carries exact timeline-integrity evidence.
+  Uncertain-turn replay guards accumulate per turn and a
+  stale/empty pool completion validates before clearing
+  anything, so one turn can never erase another turn's guard.
+  Compaction refuses instead of dropping recent unsummarized
+  messages, catalogue completeness fails closed on
+  router+named contradictions, Windows ACL trust fails closed
+  on missing/duplicate/malformed rule evidence, and checkpoint
+  answer-hash tails must be exact (truncated/absent refused).
+
+- Bug hunt cycle 60 runtime fixes (H59-4, H59-5, H59-6): a
+  cached or replayed answer re-checks the current request's
+  tool policy before serving, so a recorded tool call that is
+  now disabled, unlisted, forced-mismatched or schema-invalid
+  (or prose where a call is now required) is refused precise
+  with `cached-retry` / `reconcile-cached` inner stages instead
+  of executing under the stale policy. Every landed answer —
+  parallel/keyless reconciliation and checkpoint landed turns
+  alike — now runs the same tool classification and agent
+  guards as the primary send path; repair-classified envelopes
+  and guard refusals are recorded terminally and refused with
+  exact code, inner stage and next step, never pool-completed
+  or persisted as final answer text.
+
+- Bug hunt cycle 59 driver fixes (H58-1..H58-10): DeepSeek
+  mutating steps run in the same tick as the last abort/deadline
+  check, and bound loss after invocation is mutation-unknown
+  uncertain (do-not-resend), never not-dispatched; a named Send
+  proves only as the unique rightmost row icon, in the isolated
+  driver and the extension content script alike. The extension
+  no longer treats a sole aria-haspopup menu as the Gemma model
+  picker (account menus are refused as catalogues and account
+  actions are click-forbidden) and validates New-chat links
+  (same-origin http(s), same tab, non-download) at click time.
+  The generic UI driver re-proves origin, model and composer
+  identity at the dispatch boundary, guards fresh chat against
+  foreign drafts, and bounds every gate read by deadline/abort
+  with exact inner stages. All drivers refuse a foreign composer
+  attachment before any mutation (never sent or destroyed), and
+  answer extraction everywhere drops hidden subtrees, separates
+  table cells, preserves PRE indentation and plain Copy/Edit
+  lines, and keeps link text/targets.
+
+- Bug hunt cycle 59 Arena fixes (H58-5, H58-4/H58-9 Arena
+  parts): every Arena mutating entry (model selection,
+  catalogue discovery, section activation, picker scrolling,
+  observation dialogs, fresh chat, turn preparation) refuses a
+  live generation, a foreign composer draft or a foreign
+  composer attachment before any click, with exact
+  `conversation-busy` / `composer-draft` /
+  `composer-attachment` inner stages; fresh chat waits out a
+  generation before switching section. Attachments are
+  detected structurally (remove-attachment control, file input
+  holding files, filename chip, blob/data image preview;
+  counts/kinds only, never the filename) and re-proved
+  atomically at fill and at the Send/New Chat click, so they
+  are never sent or destroyed. Answer extraction separates
+  table cells, keeps PRE indentation/blank lines verbatim,
+  keeps http(s) link hrefs and image alt text, strips only
+  exact action-bar buttons, and preserves plain Copy/Edit
+  answer lines.
+
+- Bug hunt cycle 58 fixes (H57-1, H57-2, H57-4, H57-5): the
+  existingBrowser session mode is pinned per site at runtime
+  creation; a live config flip refuses precisely at
+  `session-mode-pin` before any dispatch instead of pairing a
+  cached runtime with the other mode's session/account. DSH
+  never emits a result the guard or Arena routing refused,
+  forced toolChoice is honoured on the landed result, and an
+  Arena label at the 200-char display bound cannot claim
+  tools (a truncated Router/Auto tail stays fail-closed).
+  OpenCode2 auxiliary or unclassified requests fail closed
+  pre-dispatch; only an exact primary request can dispatch a
+  website turn.
+- Bug hunt cycle 57 fixes (H56-1..H56-12): stall reconcile
+  serves a landed answer only with dispatch-bound evidence
+  (thread history, prompt echo, or user-turn hash), else
+  uncertain do-not-resend at `reconcile-unbound-answer`;
+  Arena announced-fallback target section is honoured in
+  preflight, selection and send, wrong sections fail closed.
+  Model-test probe sessions bind to the verified auth
+  identity, and a stale claim-store put never erases the
+  latched L4 marker failure. Pattern safety escalates
+  chained ambiguous alternation groups, and the prose-claim
+  scan is linear at its cap. CLI/monitor dispatch merges
+  read every stamp bag (counted sends/chat posts and cause
+  chains included), stage adapters preserve exact
+  auth/quota/identity/version fields, dedupe separates
+  operation/identity, doctor never projects two default
+  accounts, and existing-browser guidance reflects
+  ok/dispatch truth instead of claiming ready.
+- Bug hunt cycle 56 Arena fixes (H55-1, H55-3, H55-7, H55-9):
+  mutating Arena page evaluates now carry their bound into the
+  page, so an evaluate that only runs after the driver's
+  not-dispatched timeout verdict refuses stale before any click,
+  fill or scroll instead of mutating late (exact inner stage and
+  next step per control). Dialog cleanup never sends Escape while
+  a Terms, challenge or login gate is showing beside the picker
+  (exact `gate-terms`/`gate-challenge`/`gate-login` refusal, zero
+  Escape), and the Escape press itself is deadline/abort-bounded
+  at `arena-picker-close`. A Like control whose scope proves no
+  unique Like/Dislike/Copy answer container is no longer dropped
+  into a silent answer under-count; the snapshot fails closed at
+  `answer-count`. Picker label canonicalization bounds
+  page-controlled names and scans ID tokens linearly, so a huge
+  separator-run name fails closed fast instead of backtracking.
+- Bug hunt cycle 56 UI fixes (H55-4, H55-6, H55-8, H55-11):
+  a post-submit login/gate error (`assertSite` in the
+  observation loop) no longer advises sending the same turn
+  again -- `loginRequiredError` stamps dispatch truth exactly
+  (innerStage `gate-login`, do-not-resend/reconcile next step);
+  only proven pre-dispatch phases keep resend advice. The
+  hydration refill re-runs the draft guard immediately before
+  every refill, so a foreign draft typed during the fill hold
+  is preserved (`BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY`,
+  notDispatched, innerStage `composer-draft`) instead of being
+  refilled over; empty/exact-expected/maxlength-prefix states
+  still refill bounded. Enter recovery re-proves composer
+  focus, the exact draft and stamped composer identity
+  immediately before the press (a changed draft refuses
+  notDispatched with no press), and a failed press is
+  possibly-landed `BROWSER_TURN_UNCERTAIN` at
+  `send-recovery-trial`, never dispatch-stamped and never
+  notDispatched. Auxiliary chat-POST classification is
+  normalized-token based, so spelling/subdomain variants
+  (`title-generation`, `generateTitle`, `titles`,
+  `feedback.json`, percent-encoded, aux subdomain label,
+  action query) no longer count as the chat turn or veto a
+  landed answer, while real chat POSTs are still observed.
+
+- Bug hunt cycle 55 content fixes (H54-1, H54-5): the
+  extension content script's temporal prompt-echo latch is
+  now bound to the dispatched thread -- the URL thread
+  identity, composer element and user-bubble element(s)
+  observed when the bubble landed -- so a thread switch
+  after the latch invalidates the evidence and the foreign
+  answer fails dispatched `BROWSER_CONVERSATION_CONFLICT` /
+  `conflict-thread-unproven` (do not resend) instead of
+  being served; a same-thread echo, including a composer
+  remount that keeps the bound bubble or thread identity,
+  still serves. Draft/textbox leaves no longer count as
+  prompt echo, and a truncated baseline echo scan proves no
+  exact-leg increase. Fill/verify-window dispatch is no
+  longer laundered not-dispatched: a site auto-send on the
+  fill events or a manual send in the shared tab during
+  the send wait / selection re-proof (corroborated by busy,
+  moved answer history or a newly visible echo, or a proven
+  prompt simply gone empty) fails `BROWSER_TURN_UNCERTAIN`
+  dispatched:true at the exact stage with do-not-resend
+  guidance, a refill over corroborated evidence never
+  happens, and proven pre-dispatch (exact draft still held)
+  keeps its not-dispatched verdict.
+- Bug hunt cycle 55 DSH fixes (H54-2, H54-7): an empty/whitespace
+  final user turn in DeepSeek Harness now refuses precisely
+  (`BROWSER_USER_TURN_REQUIRED` at innerStage `request-user-turn`,
+  `dispatchAttempted: false`, nothing sent) instead of being dropped
+  so the previous user turn became final and was re-dispatched; a
+  non-empty final turn, a superseded empty history turn and a
+  tool-result final turn are unchanged. Unstamped DSH failures whose
+  code can arise at/after dispatch (site/refusal/quota, navigation/
+  layout/control, conversation-state, response/tool-result
+  validation, agent-guard and Arena section/identity families) now
+  read dispatch-unknown (`dispatchAttempted: null`) with
+  inspect-the-tab/do-not-resend guidance instead of plain
+  send-a-new-message wording; proven pre-dispatch codes and proven
+  not-dispatched stamps keep their exact guidance.
+- Bug hunt cycle 55 self-update fix (H54-3): package closure
+  validation now judges grouping parentheses around a resolve
+  base, the whole resolve member, or an aliased
+  require/import-meta/resolve function (comma-sequence last
+  operand included), and hash-prefixed package-imports
+  specifiers in static, dynamic, template and concatenated
+  forms, resolved through the package.json `imports` map
+  (exact, pattern-capture and conditional entries; the map's
+  own targets are part of the declared closure). Previously
+  both forms matched no pattern, so a truncated release
+  missing the named module applied and the removal step
+  deleted the old copy. A missing map entry/target or an
+  unprovable parenthesized form (conditional, logical,
+  assignment) now refuses the whole package at innerStage
+  `package-validate` with the exact problem named, before any
+  install file is touched; complete packages still apply.
+  Recorded root `.d.mts` type entries are removable shipped
+  paths, so a release dropping one removes the old copy
+  instead of leaving it beside the new entry points.
+- Bug hunt cycle 55 setup fixes (H54-4, H54-8): the setup lock now
+  appears atomically complete (private temp file hard-linked into
+  place) instead of being created empty and filled in place, where
+  a crash or swallowed write failure left an empty lock that
+  bricked every later setup run with generic "wait" guidance. An
+  unchanged empty/corrupt/oversized lock past the stale bound and
+  a dead-pid lock past a minute are reclaimed; a younger unproven
+  lock refuses at inner stage `setup-lock` naming its exact shape,
+  the lock file and the recovery (delete that one file if no setup
+  is running), while a live lock still blocks. Setup also
+  validates the extension manifest shape connecting actually needs
+  (`manifest_version` 3, name/version, `nativeMessaging` and
+  `tabs` permissions, host permissions and content-script matches
+  for all eight sites, background service worker, popup and the
+  popup's own referenced files) and refuses at `setup-validate`
+  naming the missing piece instead of reporting success for a
+  never-connecting extension. Raw setup fs failures now carry a
+  code, inner stage and next step instead of a bare errno.
+- Bug hunt cycle 54 monitor fix (H53-1): the bug-monitor dispatch
+  merge now reads every stamp spelling and bag (source, error,
+  retry and detail top levels, nested retry/detail bags, both
+  dispatch-state spellings, and every counts bag) most-severe-wins
+  in sanitize, the operation terminal, the turn/stage-record
+  adapters and read-back, so hard or uncertain dispatch evidence
+  can no longer be laundered by a stale `dispatched:false` into
+  not-dispatched plus wait-then-retry-manually guidance; uncertain
+  merges to unknown with do-not-resend, and only proven
+  not-dispatched keeps retry guidance.
+- Bug hunt cycle 54 guards fix (H53-2): schema pattern safety is
+  now anchor-aware. Two competing flexible quantifiers stay
+  quadratic only start-anchored; unanchored (`a*a*b`, trailing `$`
+  included) the search retries the partition at every start
+  position and backtracks cubically on a 4096-char model-supplied
+  value, hanging guard validation. Unanchored alternatives with
+  two or more competing flexible quantifiers — including through
+  group/alternation merges and skippable anchored groups — now
+  escalate `BROWSER_TOOL_SCHEMA_KEYWORD_ESCALATED` at innerStage
+  `pattern-safety` for the host to validate or anchor/simplify,
+  instead of running. Anchored pairs and branches, disjoint
+  alphabets, required separators (including required disjoint
+  flexible atoms), single quantifiers and common email/id/date
+  shapes still validate in the bridge.
+- Bug hunt cycle 53 Arena fixes (H52-1..H52-4): the composer draft
+  state is re-proved immediately before fill and atomically inside
+  the fill evaluate, so a user draft typed during selection/
+  validation refuses not-dispatched at `composer-draft` untouched
+  instead of being overwritten and sent; fresh-turn serving needs
+  dispatch-bound evidence (prompt echo newly appearing after
+  dispatch sampled beside dispatch identity against a baseline
+  refreshed at the click, sampled busy-to-clear/streaming beside
+  identity, or composer-clear with both identity pins), so echo
+  alone beside a foreign composer/path and a static empty composer
+  beside a reused element fail dispatched
+  `BROWSER_CONVERSATION_CONFLICT`/`conflict-thread-unproven`; a
+  post-click Terms dialog beside prompt-echo or latched dispatch
+  evidence is uncertain do-not-resend at `gate-terms`, never proven
+  not-dispatched; answer extraction keeps link text and excludes
+  hidden/script/style/noscript/template/aria-hidden text.
+- Bug hunt cycle 53 DeepSeek fixes (H52-5, H52-6, H52-8, H52-9):
+  a fresh-turn DeepSeek answer now needs dispatch-bound evidence
+  (the prompt echo newly visible after dispatch, or a busy
+  generation observed and cleared) before it is served, so a
+  foreign thread's answer is a dispatched do-not-resend conflict
+  instead of this turn's result; Send, toggle and New chat
+  coordinate clicks require a hit proof from the scan immediately
+  before the click (enabled, not aria-disabled/inert, topmost at
+  the click point) and refuse not-dispatched when a modal or
+  disabled state would steal the click; every non-send surface
+  read (discovery, select, ready, fresh-chat, history, inspect)
+  is bounded and abort-aware with an exact timeout stage; and
+  answer stability is measured from the post-scan sample with a
+  confirm re-sample, so a stream resuming after the final scan
+  is never served as a partial final answer.
+- Bug hunt cycle 53 ui/content/sites fixes: fresh-turn serving
+  evidence is now dispatch-bound in both the Playwright UI path
+  and the extension content script — a static prompt echo first
+  seen beside the already-landed answer (a foreign thread's own
+  bubble + answer) and a static empty foreign composer at the
+  pinned URL no longer serve; serving requires the echo observed
+  landing before the answer, static echo beside the exact
+  composer element that held the proven draft, or
+  busy/clear/streaming growth sampled beside that element,
+  otherwise dispatched `BROWSER_CONVERSATION_CONFLICT` at
+  `conflict-thread-unproven` with do-not-resend guidance. The
+  generated selector map refuses duplicate/aliased selectors
+  across distinct controls (model trigger = Send button,
+  composer = send, id/identity-attribute aliases, and any slot
+  claiming the reviewed G4F provider/model elements) at inner
+  stage `selector-map`, naming both slots. Send resolution no
+  longer treats a shared page ancestor as nearness: a foreign
+  enabled Send cannot bypass the real disabled Send beside the
+  composer without its own scope/proximity proof, while the
+  drift-labelled Ask beside the same composer still can.
+  Composer identity ranking runs even before Send renders, so a
+  larger feedback/search decoy cannot receive the prompt, and a
+  decoy-labelled editable is never the composer. Picker window
+  reads and exact model-option reads are bounded and
+  abort-aware with exact `picker-discover` /
+  `model-option-read` stages instead of unbounded sequential
+  waits.
+
+- Bug hunt cycle 52 host fixes: the DSH bridge no longer launders
+  dispatch truth — every stamp spelling (both dispatched-state
+  names, null dispatched/dispatchAttempted, notDispatched:false,
+  counted and nested stamps) resolves most-severe-first, and a
+  dispatched/uncertain failure (or an unstamped code that can arise
+  after dispatch was possible) replaces plain nothing-was-sent /
+  send-a-new-message guidance with exact inner stage and
+  do-not-resend/check-the-site-tab next step, while proven
+  not-dispatched, unstamped setup and stall-resumable guidance stay
+  exact. Cancelled or disposed account mutations (add, rename,
+  enable, disable, set-active, connect/list legacy merge, remove)
+  now refuse before commit at queue, merge, durable-work and
+  registry-lock stages with exact code/innerStage/nextStep instead
+  of executing and reporting success.
+- Bug hunt cycle 52 self-update fix (H51-7): package closure
+  validation now judges every `require.resolve` /
+  `import.meta.resolve` call in shipped code -- static string
+  targets (quoted, static template, concatenation, grouping
+  parentheses, comment trivia, bracket/optional-chain forms
+  and simple createRequire/require/import-meta aliases) must
+  resolve inside the archive, self-reference and `#imports`
+  targets resolve through `package.json`, bare specifiers stay
+  with Node/`node_modules`, and dynamic or otherwise
+  unprovable resolve forms (identifier/call/conditional
+  argument, redirecting second argument, absolute/URL target,
+  resolve function handed off unfollowably) refuse the whole
+  package before any install file is replaced or removed,
+  naming the exact form/file at inner stage `package-validate`
+  (bug monitor: `update-failed`, wait for a complete release,
+  never retry the refused release; popup shows the inner stage
+  and problem files). A truncated release can no longer apply
+  over a missing resolve target and delete the old copy.
+
+- Bug hunt cycle 51 monitor fix: bug-monitor next-action guidance
+  is dispatch-aware for every code family, not only plain retry
+  spellings — a proven-dispatched, counted, or explicitly
+  dispatch-uncertain chat failure (and unknown dispatch in a
+  post-dispatch-possible class, access-denied included) advises
+  do-not-resend/check-the-site-tab with the exact cause, gate and
+  inner stage preserved, matching unsafe/unknown retry safety;
+  proven not-dispatched and unstamped human gates keep their exact
+  step, and setup refusals keep theirs only without such a stamp.
+- Bug hunt cycle 51 driver fixes: transcript and compaction
+  tool-call arguments round-trip verbatim after validation instead
+  of being re-serialized into a different call, with exact
+  stage/next step on invalid shapes; a picker row whose checked
+  state flips between scroll windows fails catalogue collection
+  incomplete at picker-discover rather than advertising a stale
+  selected model; Arena's beforeSubmit gate races abort and the
+  host-turn deadline, stopping exact not-dispatched with zero Send
+  clicks.
+- Bug hunt cycle 51b queue fix (A17): the extension per-site
+  queue's settlement cap is bounded by the time remaining to the
+  operation deadline plus grace, never the full timeout re-armed
+  at dispatch after queueing; an operation expiring while queued
+  still fails not-dispatched at `queue-deadline` and never
+  dispatches late.
+- Bug hunt cycle 50 driver fixes: vacuous-history identity pin
+  alone (or the exact prompt retained in the composer) no longer
+  serves a static foreign answer in the isolated driver; Arena
+  and DeepSeek re-check abort/deadline after the submit stamp so
+  a cancel/expiry inside it never fires Send, exact
+  not-dispatched with stage/next step; Arena accessible names
+  take visible text before placeholder/title for
+  name-from-content roles, so a foreign control titled like Send
+  is never clicked as Send.
+- Bug hunt cycle 1 fixes: host-turn timeout no longer claims
+  not-dispatched without proof; expired checkpoints refuse resume/
+  switch; preflight and popup-busy monitor causes are exact; doctor
+  fails on proven-absent browsers, names Edge fallback, and surfaces
+  bridge ping failure/version skew; CLI errors keep inner stage and
+  next step; scope headers set correctly on `Headers` instances;
+  provider-as-model selector gate catches CSS attribute spellings;
+  acronym Router labels classify as routers; CDP version probe has
+  an overall deadline; bug bundle/report keep long next-step tokens.
+- Existing-browser Duck.ai conversation conflict (owner live export
+  2026-12-25: 14 `BROWSER_CONVERSATION_CONFLICT` + 2 `chat-cached`,
+  zero dispatched, discovery working): the existing-browser runtime
+  had not inherited the isolated runtime's fresh-start semantics, so
+  unscoped Test-models probes collapsed onto one default conversation
+  (established model cached, every other model conflicted) and a
+  fresh Magpie session conflicted with the stale tab lock. Fresh
+  sessions/probes now serialize on the bounded queue and roll the
+  one tab onto a fresh thread (reviewed New Chat control per site,
+  empty-thread proof before dispatch, fail-closed not-dispatched
+  when unprovable); exact scoped retries stay cached and are
+  labelled `cached`/`dispatch_count: 0` in the host response, and
+  the bug-monitor verdict tallies `cachedSuccesses` separately so a
+  cached reply never proves live site health. Uncertain turns stay
+  quarantined across model/session rollover, never resent. Every
+  remaining `BROWSER_CONVERSATION_CONFLICT` now names the exact
+  conflicting element as a closed-enum `innerStage`
+  (`conflict-history-mismatch`, `conflict-model-mismatch`,
+  `conflict-identity-live`, `conflict-thread-unproven`, and peers)
+  threaded through the bug monitor and popup export instead of
+  `innerStage=-`. Fixture evidence only; live Windows proof owed.
+- DeepSeek live-lane fix (owner bug report 2026-12-25,
+  `BROWSER_LAYOUT_CHANGED` innerStage `deepseek-unnamed-buttons`
+  repeat streak, no success ever): the exactly-two-unnamed-
+  `<button>` surface proof is replaced in the content script and
+  isolated driver by a proven send shape (role=button generics, a
+  named attachment, send carrying the evidenced "Message is
+  empty" tooltip, a third row icon, answer-action icons above
+  the composer excluded) with exact fail-closed sub-stages
+  (`deepseek-send-none`/`-single`/`-tie`/`-row`/
+  `-named-unknown`). DeepSeek connect/discovery/chat also gain:
+  sign-in control beside a composer is a login stop (no guest
+  surface), quota/capacity/verification/site-error banners name
+  their exact code, authState and inner stage, bounded surface/
+  toggle-settle waits, a 5-second dispatch-evidence uncertain
+  stop, and precise inner stages on every DeepSeek throw,
+  mirrored across content/background/popup/host/monitor enums.
+  Fixture evidence only; owner live retest still owed.
+
 - Extension/misc lows verification (group 3): every hunter low in
   this group re-verified against the current tree with file/test
   evidence; residual gaps fixed fail-closed — popup/update sender
@@ -37,7 +1451,6 @@ docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md.
   dependencies and degrades clipboard/Explorer/registry steps to
   manual guidance. Fixture evidence only; live Windows proof owed.
 
-- Driver-mediums A2 fixes: DeepSeek post-submit challenge time now
 - Driver fixes: DeepSeek post-submit challenge time now
   draws one shared `captchaWaitMs` credit pool past `timeoutMs`
   (flaps never mint a fresh window), `onChallenge(false)` balances
@@ -74,7 +1487,8 @@ docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md.
   chunking errors carry `.code` and delivery IDs bind tool name and
   failed state; package exports carry types for every entry; and
   the stale `integrations/browser-extension` prototype is deleted.
-- CI truth and Windows proof: opt-in review scripts exit non-zero
+- CI truth and Windows CI/unit evidence (not live Windows proof):
+  opt-in review scripts exit non-zero
   on a recorded failure instead of green-on-failed-review, docs-only
   PRs run the docs-truth tests, the installed-tarball smoke and a
   synthetic Chromium smoke run on `windows-latest` as well as

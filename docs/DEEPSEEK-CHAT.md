@@ -64,10 +64,21 @@ selectable toggle combinations, with scoped `ui2-` identity
 - `DeepSeek Chat (Search off)`
 
 Mode selection is explicit only: toggles switch between messages,
-one at a time, with styling state verified before and after. A
-silent toggle change, ambiguous styling, a duplicated toggle, or an
-unnamed-button shape that is not exactly attachment+send fails
-closed with zero dispatch. Tool calling stays untested for every
+one at a time, with styling state verified before and after
+(bounded settle/surface waits, so hydration or a slow styling
+transition is not a layout change). A silent toggle change,
+ambiguous styling, or a duplicated toggle fails closed with zero
+dispatch and its exact inner stage. The composer icon row is a
+proven send shape, not an exactly-two-unnamed-buttons count
+(owner live defect 2026-12-25: `deepseek-unnamed-buttons` repeat
+streak, no success ever): role=button generics count, a named
+attachment or send carrying the "Message is empty" tooltip does
+not break the proof, a third row icon left of the pair is
+tolerated, and answer-action icons above the composer never
+count. Send is a unique evidenced send name or the unique unnamed
+rightmost row-aligned icon; every other shape fails closed with
+its exact sub-stage (`deepseek-send-none` / `-single` / `-tie` /
+`-row` / `-named-unknown`). Tool calling stays untested for every
 mode until exact-mode owner tool opt-in or a recorded L4 proof.
 
 ## Lifecycle guarantees
@@ -77,10 +88,19 @@ mode until exact-mode owner tool opt-in or a recorded L4 proof.
 - Done requires exactly one new Read aloud + Usage cost pair, stable
   answer text across samples, idle busy state and an empty composer.
   Partial text without the action row never completes as final.
-- Login wall, challenge, quota/capacity and verification shapes are
-  precise human stops (`BROWSER_LOGIN_REQUIRED`,
-  `BROWSER_CAPTCHA_REQUIRED`, `BROWSER_RATE_LIMITED`), recorded in
-  the bug monitor with closed enums only (gate `deepseek-login`).
+- Login wall (including a sign-in control beside a composer:
+  DeepSeek has no guest surface), challenge, quota, capacity,
+  verification-code and site-error banner shapes are precise
+  human stops (`BROWSER_LOGIN_REQUIRED` with authState
+  `sign-in-control` / `sign-in-page` / `session-expired` /
+  `verification-required`, `BROWSER_CAPTCHA_REQUIRED`,
+  `BROWSER_RATE_LIMITED`, `BROWSER_SITE_ERROR`), recorded in the
+  bug monitor with closed enums only (gate `deepseek-login`),
+  each naming its exact inner stage.
+- A send click with no composer-clear, busy or answer evidence
+  inside 5 seconds is an uncertain dispatch
+  (`deepseek-dispatch-evidence`), never resent and never a
+  full-deadline wait.
 - Follow-up stays in the same conversation; prior answer hashes are
   revalidated before the next dispatch.
 

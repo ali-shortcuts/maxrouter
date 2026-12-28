@@ -29,7 +29,13 @@ counted in the bug monitor (`cookieRows` kept, `failures` dropped,
 dropped rows bucketed by rule family — `droppedExpired`,
 `droppedWrongSite`, `droppedGoogle`, `droppedPartitioned`,
 `droppedMissingDomain`, `droppedMalformed`, `droppedTooLarge` — and
-`cookieRow` names a failing row), never imported.
+`cookieRow` names a failing row), never imported. One exception: when
+the dropped row is the known session row itself (Infinall
+`refresh_token`, an Arena `arena-auth-prod*` chunk) and no valid row
+with that name survives, the whole paste refuses precisely
+(`session-row-<reason>`, e.g. `session-row-expired`) before anything
+is applied, so a dead export can never clear a live session already
+preserved in the profile.
 
 | Site | Paste cookies for | Also accepted | After a valid paste |
 |---|---|---|---|
@@ -87,6 +93,12 @@ array exports (Cookie-Editor / EditThisCookie), `{cookies:[...]}`
 wrappers, a single `{name,value}` object, a JSON name→value object map,
 Netscape cookies.txt, and DevTools tab-separated rows (name, value,
 domain, ...). Rows without a domain belong to the selected site host.
+A malformed/truncated Netscape data line fails the whole paste closed
+(`malformed-netscape`, row named) before any browser mutation — it is
+never silently skipped while the surviving rows replace the existing
+session. A DevTools row with a non-empty Partition Key column is a
+partitioned cookie and refuses/drops exactly (`partitioned-cookie`);
+it never imports as an unpartitioned cookie with widened scope.
 A bare value alone maps only where the map names an exact primary
 cookie (Infinall `refresh_token`), and only when it plausibly is a
 value — a cookie name copied alone never imports as the session.

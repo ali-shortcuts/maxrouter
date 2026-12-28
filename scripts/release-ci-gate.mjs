@@ -12,7 +12,10 @@
 // check, the latest non-skipped run on this exact commit must be
 // completed with conclusion success. A later failure, cancellation or
 // still-running rerun therefore still blocks the release, and a check
-// that only ever skipped (never actually ran) blocks it too.
+// that only ever skipped (never actually ran) blocks it too. The
+// caller must fetch check runs with filter=all (release.yml does):
+// the API default returns only the latest run per check, so a newer
+// skipped duplicate would hide the green run this gate looks for.
 
 export const REQUIRED_CHECKS = [
   "unit (ubuntu-latest, node 20)",
@@ -25,6 +28,7 @@ export const REQUIRED_CHECKS = [
   "installed tarball smoke (ubuntu-latest)",
   "installed tarball smoke (windows-latest)",
   "real Chromium windows smoke, synthetic UI only",
+  "windows PowerShell scripts (sandbox home)",
   ...Array.from({ length: 9 }, (_, i) =>
     `real Chromium ui-${i + 1}/9, synthetic UI only`),
   ...Array.from({ length: 3 }, (_, i) =>

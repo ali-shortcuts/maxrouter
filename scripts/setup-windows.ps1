@@ -87,6 +87,124 @@ if ($LASTEXITCODE -ne 0) { Write-Host "Setup did not finish. Read the message ab
 
 # 3. Registry confirmation (Windows, once).
 $ConfigDir = if ($env:MAXROUTER_CONFIG_DIR) { $env:MAXROUTER_CONFIG_DIR } else { Join-Path $env:USERPROFILE ".local\share\maxrouter\config" }
+# Ownership marker for uninstall: stamp the config folder (and the
+# one-root parent in the default layout) only while every entry is
+# MaxRouter-shaped. A foreign or mixed pinned folder is never
+# stamped, so uninstall keeps refusing to delete it recursively.
+# Full-tree shape check (H63-9), mirroring owned-root.mjs and
+# uninstall-windows.ps1: the marker is whole-tree proof at
+# uninstall, so it is stamped only when every entry at any depth
+# is MaxRouter-shaped for its place in the tree. Opaque subtrees
+# are only a site profile directory (<site>\<uuid>\, a Chromium
+# user-data-dir) and a self-update rollback backup
+# (updates\backup-<version>-...\).
+$script:StampVisited = 0
+function Test-MaxRouterShapedTree($Dir, $Context, $Depth) {
+  $knownFiles = @(".maxrouter-owned.json", ".maxrouter-migrated.json",
+    "com.maxrouter.browser.json", "existing-browser.token",
+    "maxrouter-native-host.bat", "maxrouter-native-host.sh",
+    "maxrouter-existing-browser.reg", "maxrouter-bugs.jsonl",
+    "maxrouter-bugs-summary.json", "maxrouter-bug-bundle.json",
+    "browser.json", "connections.json", "accounts.json",
+    "model-test-claims.json", "native-host-status.json",
+    "installed-files.json", "last-check.json", "last-update.json",
+    "mapping-profile.json", "update.lock")
+  $siteIds = @("duckai", "g4f", "askai", "t3-chat", "gemma",
+    "infinall", "arena", "deepseek")
+  $knownDirs = @("browser", "bug-monitor", "config", "checkpoints",
+    "diagnostics", "updates", "arena-switch") + $siteIds
+  $uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+  $entries = @(Get-ChildItem -LiteralPath $Dir -Force `
+    -ErrorAction SilentlyContinue)
+  if (-not $?) { return $false }
+  foreach ($entry in $entries) {
+    $script:StampVisited += 1
+    if ($script:StampVisited -gt 100000) { return $false }
+    if (($entry.Attributes -band
+        [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+      return $false
+    }
+    if ($entry.PSIsContainer) {
+      if ($Context -eq "site" -and $entry.Name -match $uuidPattern) {
+        continue
+      }
+      if ($Context -eq "updates" -and
+          $entry.Name -match "^backup-[0-9][0-9.]*-") { continue }
+      $known = $false
+      if ($Context -eq "checkpoints") {
+        $known = $siteIds -contains $entry.Name
+      } elseif ($Context -ne "checkpoint-site" -and
+          $Context -ne "arena-switch") {
+        $known = $knownDirs -contains $entry.Name
+      }
+      if (-not $known) { return $false }
+      if ($Depth -ge 16) { return $false }
+      $childContext = "generic"
+      if ($Context -eq "checkpoints") {
+        $childContext = "checkpoint-site"
+      } elseif ($siteIds -contains $entry.Name) {
+        $childContext = "site"
+      } elseif (@("checkpoints", "arena-switch", "updates") `
+          -contains $entry.Name) {
+        $childContext = $entry.Name
+      }
+      if (-not (Test-MaxRouterShapedTree $entry.FullName `
+          $childContext ($Depth + 1))) { return $false }
+    } else {
+      $known = $knownFiles -contains $entry.Name
+      if (-not $known -and
+          $entry.Name -match "^\.maxrouter-[a-z-]+\.lock(\..*\.stale){0,1}$") {
+        $known = $true
+      }
+      if (-not $known -and
+          $entry.Name -match "^(browser|connections|accounts)\.json\.lock$") {
+        $known = $true
+      }
+      if (-not $known -and ($entry.Name -match "^\..*\.tmp$" -or
+          $entry.Name -match "\.[0-9a-f-]{36}\.tmp$")) {
+        $known = $true
+      }
+      if (-not $known -and $entry.Name -like "*.jsonl" -and
+          $siteIds -contains
+            $entry.Name.Substring(0, $entry.Name.Length - 6)) {
+        $known = $true
+      }
+      if (-not $known -and $Context -eq "checkpoint-site" -and
+          ($entry.Name -match ($uuidPattern.TrimEnd("$") +
+            "\.json$") -or
+           $entry.Name -match "^\.[0-9a-f-]{36}\.lock$")) {
+        $known = $true
+      }
+      if (-not $known -and $Context -eq "arena-switch" -and
+          $entry.Name -match "^[0-9a-f]{64}\.json$") {
+        $known = $true
+      }
+      if (-not $known) { return $false }
+    }
+  }
+  return $true
+}
+function Add-OwnedRootMarker([string]$Dir, [string]$Kind) {
+  try {
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return }
+    # Contents, not names (H26-1), over the whole tree (H63-9):
+    # a pre-existing folder holding a foreign entry at any depth
+    # is never stamped, or the stamp would make those foreign
+    # contents a recursive-delete target at uninstall.
+    $script:StampVisited = 0
+    if (-not (Test-MaxRouterShapedTree $Dir "generic" 0)) { return }
+    $marker = Join-Path $Dir ".maxrouter-owned.json"
+    if (-not (Test-Path -LiteralPath $marker)) {
+      $body = '{"owner":"maxrouter","version":1,"kind":"' + $Kind + '"}'
+      [System.IO.File]::WriteAllText($marker, $body + "`n")
+    }
+  } catch { }
+}
+Add-OwnedRootMarker $ConfigDir "config"
+$ConfigParent = Split-Path -Parent $ConfigDir
+if ((Split-Path -Leaf $ConfigParent) -eq "maxrouter") {
+  Add-OwnedRootMarker $ConfigParent "root"
+}
 $RegFile = Join-Path $ConfigDir "maxrouter-existing-browser.reg"
 Step "STEP 3 of 4 - Confirm the registry file"
 if (Test-Path $RegFile) {

@@ -20,7 +20,6 @@ puts the folder beside it as `bug-monitor/`.)
 The JSONL keeps at most 300 events / 256 KiB, is written atomically
 under a lock with owner-only permissions, and the summary JSON is
 regenerated from the retained events. Each event has schema version,
-timestamp, MaxRouter version (`0.8`), host/runtime/platform, site,
 timestamp, MaxRouter version (for example `0.8`), host/runtime/platform, site,
 operation, exact stage, outcome, duration, canonical model identity
 (ID/label/auth/mode/modality/provider/Arena section when known),
@@ -33,7 +32,7 @@ file lock in append order across all sites), a hash-only
 `detail.flowKey` linking the particles of one user action
 (connect → browser launch → tab → verification/login → discovery →
 model select → dispatch → busy → reply → tool loop → cookie
-validation), and closed-enum `detail.cause` + `detail.nextAction`, plus `detail.innerStage` naming the exact control that broke on a layout/catalogue failure (extension `errorStage` / isolated layout stage, closed enum only)
+validation), and closed-enum `detail.cause` + `detail.nextAction`, plus `detail.innerStage` naming the exact control/phase that broke on any classified failure (extension `errorStage` / isolated layout stage; one identical closed enum in content, background, popup, host validator, monitor and popup projection, guarded by `test/browser/monitor-precision-guard.test.mjs`: a layout/catalogue/identity-drift/conversation-conflict verdict without `innerStage` is incomplete evidence, and generic `state-unproven`/`check-site-tab-manually` for a classified code is a defect)
 naming why it stopped and the one exact next step (for example
 `human-verification` → `solve-verification-in-site-tab`,
 `cookie-rejected` → `paste-own-site-cookie`,

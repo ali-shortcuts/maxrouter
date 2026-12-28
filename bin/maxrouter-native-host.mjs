@@ -39,6 +39,7 @@ import {
   existingBrowserCommandMac, existingBrowserIpcPath,
   existingBrowserIpcTimeoutMs, existingBrowserPaths,
   existingBrowserProof, existingBrowserMacMatches,
+  existingBrowserIpcErrorReply,
   listenExistingBrowserIpc, nativeHostFailure, writeNativeHostStatus,
   readExistingBrowserToken, validExistingBrowserNonce,
   validateExistingBrowserCommand, validateExistingBrowserResponse
@@ -85,8 +86,63 @@ function recordBridgeFailure(fields) {
       .catch(() => {})
   } catch {}
 }
+// A reply that cannot cross the 1 MiB native cap must never be
+// silently dropped (H73-8: an unbounded self-update package-invalid
+// detail left the popup waiter hanging to its timeout with no code
+// at all). Shrink to a bounded fallback that preserves the exact
+// requestId, the coded error (SELF_UPDATE_* stays valid for the
+// worker's update-state check) and the detail's why/where/inner
+// stage/next step/problem count, with problem paths truncated and
+// the truncation named, instead of losing the whole verdict.
+function boundedNativeFallback(value) {
+  const boundedText = (text, cap) => typeof text === "string"
+    ? text.slice(0, cap) : undefined
+  const detail = value?.detail && typeof value.detail === "object"
+    && !Array.isArray(value.detail) ? value.detail : null
+  const problems = Array.isArray(detail?.problems)
+    ? detail.problems.slice(0, 20).map((problem) => ({
+        ...(boundedText(problem?.kind, 64) !== undefined
+          ? { kind: boundedText(problem.kind, 64) } : {}),
+        ...(boundedText(problem?.path, 256) !== undefined
+          ? { path: boundedText(problem.path, 256) } : {}),
+        ...(boundedText(problem?.referencedBy, 256) !== undefined
+          ? { referencedBy: boundedText(problem.referencedBy, 256) }
+          : {})
+      }))
+    : undefined
+  return {
+    ...(boundedText(value?.type, 64) !== undefined
+      ? { type: boundedText(value.type, 64) } : {}),
+    requestId: boundedText(value?.requestId, 80) ?? "invalid",
+    ok: false,
+    error: /^[A-Z][A-Z0-9_]{2,63}$/.test(value?.error || "")
+      ? value.error : "EXISTING_BROWSER_MESSAGE_TOO_LARGE",
+    errorStage: "reply-shape",
+    ...(detail ? { detail: {
+      ...(boundedText(detail.why, 512) !== undefined
+        ? { why: boundedText(detail.why, 512) } : {}),
+      ...(boundedText(detail.where, 512) !== undefined
+        ? { where: boundedText(detail.where, 512) } : {}),
+      ...(boundedText(detail.innerStage, 64) !== undefined
+        ? { innerStage: boundedText(detail.innerStage, 64) } : {}),
+      ...(boundedText(detail.nextStep, 512) !== undefined
+        ? { nextStep: boundedText(detail.nextStep, 512) } : {}),
+      ...(Number.isInteger(detail.problemCount)
+          && detail.problemCount >= 0
+        ? { problemCount: detail.problemCount } : {}),
+      ...(problems ? { problems } : {}),
+      detailTruncated: true
+    } } : {})
+  }
+}
 function sendNative(value) {
-  try { process.stdout.write(encodeNativeMessage(value)) } catch {}
+  try { process.stdout.write(encodeNativeMessage(value)) }
+  catch {
+    try {
+      process.stdout.write(
+        encodeNativeMessage(boundedNativeFallback(value)))
+    } catch {}
+  }
 }
 // Bounded popup concurrency: each request reads the monitor
 // files, so an extension-side flood must not queue unbounded
@@ -98,7 +154,8 @@ async function handlePopupRequest(message) {
     const requestId = typeof message?.requestId === "string"
       ? message.requestId : "invalid"
     sendNative({ type: "popup-result", requestId, ok: false,
-      error: "EXISTING_BROWSER_POPUP_BUSY" })
+      error: "EXISTING_BROWSER_POPUP_BUSY",
+      errorStage: "op-in-flight" })
     return
   }
   popupInFlight++
@@ -116,7 +173,9 @@ async function handlePopupRequestBounded(message) {
       code: rejection.error, field: rejection.field,
       dispatched: false })
     sendNative({ type: "popup-result", requestId: rejection.requestId,
-      ok: false, error: rejection.error })
+      ok: false, error: rejection.error,
+      errorStage: "request-shape",
+      ...(rejection.field ? { field: rejection.field } : {}) })
     return
   }
   try {
@@ -136,7 +195,7 @@ async function handlePopupRequestBounded(message) {
     recordBridgeFailure({ commandType: request.type, code,
       dispatched: false })
     sendNative({ type: "popup-result", requestId: request.requestId,
-      ok: false, error: code })
+      ok: false, error: code, errorStage: "unexpected-error" })
   }
 }
 const decoder = new NativeMessageDecoder()
@@ -153,6 +212,14 @@ const installRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const updateStateDir = join(basePaths.configDir, "updates")
 // Set once this host owns the IPC socket; only the owner removes it.
 let ownedIpcPath = null
+// Declared before the stdin-end handler below, not beside
+// createServer further down: the token read between them is a
+// top-level await, and stdin can end during it (extension closed
+// during startup). A handler referencing a later `let server`
+// would throw a TDZ ReferenceError — optional chaining does not
+// save a temporal-dead-zone read — crashing the host with a stack
+// instead of the clean exit-0 this handler exists for.
+let server = null
 // Self-update applies in flight. Exiting mid-apply (extension
 // close, stdin end, decoder/server error) can leave half-old/
 // half-new install files and a stale update.lock with no rollback
@@ -160,21 +227,64 @@ let ownedIpcPath = null
 // to settle first. The set is bounded by the extension's own
 // one-update-at-a-time worker plus the on-disk update lock.
 const inFlightSelfUpdates = new Set()
+// Exit quiesce (H26-9): the settle window is closed, not open.
+// The first exit request stops the IPC server accepting, gates
+// commands on already-open connections (see the socket handler),
+// and keeps the owned socket file until the actual exit so no
+// second host can claim the bridge (and start work) while this
+// one is still settling an apply. A later nonzero code is never
+// masked by an earlier clean one (stdin end racing a server or
+// decoder failure): the first nonzero code wins. Pending reply
+// flushes get a bounded chance to land before exit, so a precise
+// refusal notified at shutdown is not truncated by process.exit.
 let exitRequested = false
+let pendingExitCode = 0
+const replyFlushes = new Set()
 function exitWhenUpdateSettles(code) {
+  if (code) pendingExitCode ||= code
   if (exitRequested) return
   exitRequested = true
-  if (!inFlightSelfUpdates.size) process.exit(code)
-  void Promise.allSettled([...inFlightSelfUpdates])
-    .then(() => process.exit(code))
+  try { server?.close() } catch {}
+  void (async () => {
+    await Promise.allSettled([...inFlightSelfUpdates])
+    await Promise.race([
+      Promise.allSettled([...replyFlushes]),
+      new Promise((resolve) => {
+        const timer = setTimeout(resolve, 1_000)
+        timer.unref?.()
+      })
+    ])
+    if (ownedIpcPath) {
+      try { rmSync(ownedIpcPath, { force: true }) } catch {}
+    }
+    process.exit(pendingExitCode)
+  })()
+}
+// Notify every pending IPC waiter precisely when the extension
+// side is gone (stdin end, stdout EPIPE, decoder desync): a chat
+// turn already forwarded keeps dispatch-unknown (null) at
+// runtime-disposed, never a bare closed socket or a resend hint.
+function notifyPendingWaiters(code) {
+  for (const [requestId, waiter] of pending) {
+    try {
+      const payload = `${JSON.stringify(
+        existingBrowserIpcErrorReply({ requestId,
+          commandType: waiter.type, code, forwarded: true }))}\n`
+      if (waiter.endReply) waiter.endReply(payload)
+      else waiter.socket?.end(payload)
+    } catch {}
+  }
+  pending.clear()
 }
 process.stdin.on("end", () => {
-  // Stop accepting new IPC commands while a self-update apply
-  // settles; existing connections keep their own bounds.
-  try { server?.close() } catch {}
-  if (ownedIpcPath) {
-    try { rmSync(ownedIpcPath, { force: true }) } catch {}
-  }
+  notifyPendingWaiters("EXISTING_BROWSER_NOT_CONNECTED")
+  exitWhenUpdateSettles(0)
+})
+// Extension closed its read end: stdout EPIPE is the same
+// disconnect as stdin end, not an unhandled crash that skips the
+// update settle and waiter notification above.
+process.stdout.on("error", () => {
+  notifyPendingWaiters("EXISTING_BROWSER_NOT_CONNECTED")
   exitWhenUpdateSettles(0)
 })
 
@@ -205,13 +315,100 @@ if (process.platform !== "win32") {
   // inside a verified owner-only directory (listenExistingBrowserIpc).
   process.umask(0o077)
 }
-let server = null
 const MAX_CONNECTIONS = 16
 let connections = 0
+// A reply is complete once its bytes flush; the connection slot
+// must free at that moment, not whenever the peer feels like
+// closing. Sixteen clients that read their refusal/reply and
+// then held the socket half-open previously consumed every slot
+// forever (the handshake timer is cleared once a command is
+// accepted, and a refusal never re-armed any bound), so the
+// bridge silently destroyed every later client. End, release
+// the slot on flush, then force-close; a bounded grace destroy
+// covers a peer that also stops reading, so no reply path can
+// hold a slot past the grace bound.
+const REPLY_CLOSE_GRACE_MS = 5_000
+function endReplySocket(socket, payload, releaseSlot = () => {}) {
+  let markFlushed
+  const flushed = new Promise((resolve) => { markFlushed = resolve })
+  replyFlushes.add(flushed)
+  let settled = false
+  const settle = () => {
+    if (settled) return
+    settled = true
+    replyFlushes.delete(flushed)
+    markFlushed()
+    releaseSlot()
+  }
+  // Flush releases the slot, but the socket is NOT destroyed at
+  // that moment: destroy() right after end() can RST the
+  // connection and discard the just-written envelope before the
+  // peer reads it (busy refusals under flood arrived as bare
+  // resets). FIN from end() plus the grace destroy below covers
+  // a peer that holds the socket half-open or stops reading.
+  const grace = setTimeout(() => {
+    settle()
+    try { socket.destroy() } catch {}
+  }, REPLY_CLOSE_GRACE_MS)
+  grace.unref?.()
+  socket.once("close", () => { clearTimeout(grace); settle() })
+  try {
+    socket.end(payload, settle)
+  } catch {
+    clearTimeout(grace)
+    settle()
+    try { socket.destroy() } catch {}
+  }
+}
+// Fixed next steps for the two refusals only this host can name:
+// a full bridge (wait for a slot; nothing was sent) and a failed
+// authentication envelope (re-run setup; nothing was sent). The
+// closed errorStage enum carries the exact inner stage
+// (queue-capacity / request-shape) to the client and monitor.
+const BUSY_NEXT_STEP = "wait for a current bridge operation to "
+  + "finish, then try again; nothing was sent"
+const AUTH_NEXT_STEP = "re-run maxrouter existing-browser setup "
+  + "and restart Chrome/Edge, then try again; nothing was sent"
+// Busy refusals are themselves bounded (H73-10): the refusal path
+// held no connection slot, so a local flood of connect attempts
+// each queued a reply write ignoring backpressure, buffering
+// without bound until the grace destroy. Past the cap the socket
+// is destroyed with no write at all; the first refusals still get
+// the precise busy envelope below.
+const MAX_BUSY_REFUSALS = 64
+let busyRefusals = 0
 server = createServer((socket) => {
-  if (connections >= MAX_CONNECTIONS) { socket.destroy(); return }
+  if (connections >= MAX_CONNECTIONS || exitRequested) {
+    if (busyRefusals >= MAX_BUSY_REFUSALS) {
+      socket.destroy()
+      return
+    }
+    busyRefusals++
+    socket.once("close", () => { busyRefusals-- })
+    // Precise busy envelope, never a silent destroy: the client
+    // names queue-capacity and the wait next step instead of a
+    // bare closed socket that reads as a dead bridge. The refusal
+    // happens before any hello/command is read, so it carries the
+    // proven dispatched:false stamp (H60-1) instead of reading as
+    // dispatch-unknown and quarantining the identical retry.
+    endReplySocket(socket, `${JSON.stringify({
+      ...existingBrowserIpcErrorReply({
+        code: "EXISTING_BROWSER_BUSY",
+        error: { innerStage: "queue-capacity" },
+        provenNotDispatched: true }),
+      nextStep: BUSY_NEXT_STEP })}\n`)
+    return
+  }
   connections++
-  socket.on("close", () => { connections-- })
+  let slotReleased = false
+  const releaseSlot = () => {
+    if (slotReleased) return
+    slotReleased = true
+    connections--
+  }
+  socket.on("close", releaseSlot)
+  const endSocket = (payload) =>
+    endReplySocket(socket, payload, releaseSlot)
   let text = ""
   let nonce = null
   let handled = false
@@ -255,10 +452,42 @@ server = createServer((socket) => {
   socket.setEncoding("utf8")
   const refuse = (code) => {
     handled = true
-    socket.end(`${JSON.stringify({ requestId: "invalid", ok: false, error: code })}\n`)
+    clearTimeout(handshakeTimer)
+    // Precision envelope, not a bare code: the exact inner stage
+    // (request-shape for a malformed/oversized line or a failed
+    // authentication envelope) and, for auth, the exact next step
+    // survive to the client; no command was validated or
+    // forwarded here, so the envelope carries the proven
+    // dispatched:false stamp (H60-1). endSocket frees the slot on
+    // flush even if this unauthenticated peer then holds the
+    // socket half-open.
+    const unauthorized = code === "EXISTING_BROWSER_UNAUTHORIZED"
+    endSocket(`${JSON.stringify({
+      ...existingBrowserIpcErrorReply({ code,
+        provenNotDispatched: true,
+        ...(unauthorized
+          ? { error: { innerStage: "request-shape" } } : {}) }),
+      ...(unauthorized ? { nextStep: AUTH_NEXT_STEP } : {}) })}\n`)
   }
   socket.on("data", async (chunk) => {
     if (handled) return
+    if (exitRequested) {
+      // Quiesced settle window (H26-9): a connection opened before
+      // shutdown must not forward a fresh command to a gone or
+      // desynced extension. Precise proven-not-dispatched busy
+      // refusal; nothing was validated or forwarded.
+      handled = true
+      clearTimeout(handshakeTimer)
+      endSocket(`${JSON.stringify({
+        ...existingBrowserIpcErrorReply({
+          code: "EXISTING_BROWSER_BUSY",
+          error: { innerStage: "queue-capacity" },
+          provenNotDispatched: true }),
+        nextStep: "restart Chrome/Edge so the extension reconnects "
+          + "to a fresh native host, then try again; nothing was sent"
+      })}\n`)
+      return
+    }
     text += chunk
     // Bounded to fit one maximal prompt/reply line, never unbounded.
     if (text.length > EXISTING_BROWSER_LIMITS.ipcChars) return refuse("EXISTING_BROWSER_MESSAGE_TOO_LARGE")
@@ -284,10 +513,18 @@ server = createServer((socket) => {
       const startedAt = Date.now()
       let commandType = "ping"
       let commandSiteId = null
+      let commandRequestId = null
+      let forwarded = false
       try {
         if (!existingBrowserMacMatches(request?.mac,
-          existingBrowserCommandMac(token, nonce, request?.command)))
-          throw new Error("EXISTING_BROWSER_UNAUTHORIZED")
+          existingBrowserCommandMac(token, nonce, request?.command))) {
+          // Exact auth stage in the closed enum: the command
+          // envelope's authentication proof failed at
+          // request-shape, before validation or forwarding.
+          const authError = new Error("EXISTING_BROWSER_UNAUTHORIZED")
+          authError.innerStage = "request-shape"
+          throw authError
+        }
         // Authenticated client identity for the popup: a client may
         // report its two-number version on the command. The MAC
         // above covers the command exactly as sent; the annotation
@@ -311,9 +548,30 @@ server = createServer((socket) => {
         const command = validateExistingBrowserCommand(wireCommand)
         commandType = command.type
         commandSiteId = command.siteId ?? null
-        if (pending.has(command.requestId)) {
-          const duplicate = new Error("EXISTING_BROWSER_COMMAND_INVALID")
+        commandRequestId = command.requestId
+        const inFlight = pending.get(command.requestId)
+        if (inFlight) {
+          // A duplicate of an in-flight CHAT must never claim
+          // not-dispatched: the original was already forwarded
+          // and may already be in the site tab, so a
+          // dispatched:false / fix-the-request verdict invited a
+          // resend that duplicates it (cycle 42 H41-2). It fails
+          // dispatch-unknown at op-in-flight (wait for the
+          // original / check the site tab, do not resend), the
+          // same verdict the extension worker gives a mismatched
+          // duplicate. A duplicate whose original (or itself)
+          // dispatched no turn keeps the exact proven
+          // not-dispatched request-shape refusal.
+          const chatDuplicate = command.type === "chat-turn"
+            && inFlight.type === "chat-turn"
+          const duplicate = new Error(chatDuplicate
+            ? "BROWSER_TURN_UNCERTAIN"
+            : "EXISTING_BROWSER_COMMAND_INVALID")
           duplicate.field = "requestId"
+          if (chatDuplicate) {
+            duplicate.innerStage = "op-in-flight"
+            duplicate.dispatched = null
+          }
           throw duplicate
         }
         const response = await new Promise((resolve, reject) => {
@@ -326,7 +584,7 @@ server = createServer((socket) => {
           }, existingBrowserIpcTimeoutMs(command))
           pendingRequestId = command.requestId
           pending.set(command.requestId, {
-            type: command.type, socket,
+            type: command.type, socket, endReply: endSocket,
             resolve: (value) => {
               clearTimeout(timer); pendingRequestId = null; resolve(value)
             },
@@ -334,12 +592,18 @@ server = createServer((socket) => {
               clearTimeout(timer); pendingRequestId = null; reject(error)
             }
           })
-          try { process.stdout.write(encodeNativeMessage(command)) }
+          try {
+            const frame = encodeNativeMessage(command)
+            // Forwarding boundary: from here a chat failure's
+            // dispatch state is unknown (null), never false.
+            forwarded = true
+            process.stdout.write(frame)
+          }
           catch (error) {
             clearTimeout(timer); pending.delete(command.requestId); reject(error)
           }
         })
-        socket.end(`${JSON.stringify(command.type === "ping" && response.ok
+        endSocket(`${JSON.stringify(command.type === "ping" && response.ok
           ? { ...response, hostVersion } : response)}\n`)
       } catch (error) {
         const code = /^[A-Z][A-Z0-9_]+$/.test(String(error?.message || "").split(":", 1)[0]) ? String(error.message).split(":", 1)[0] : "EXISTING_BROWSER_FAILED"
@@ -347,16 +611,33 @@ server = createServer((socket) => {
         // cannot name exactly (reply validation, timeout, malformed
         // command). Unauthorized is unauthenticated by definition
         // and is never recorded (squatter flood guard).
+        // Preserve every precision field computed at the failure
+        // site (inner stage, rejected field, auth/quota cause,
+        // three-state dispatch stamp) through the IPC reply,
+        // sanitized to closed enums; a validated command's
+        // requestId is echoed so the client validates the reply
+        // as that command's failure, not a generic refusal.
+        const reply = existingBrowserIpcErrorReply({
+          requestId: commandRequestId, commandType, code, error,
+          forwarded })
         if (code !== "EXISTING_BROWSER_UNAUTHORIZED")
           recordBridgeFailure({ commandType, siteId: commandSiteId,
-            code, field: error?.field ?? null,
+            code, field: reply.field ?? error?.field ?? null,
+            innerStage: reply.errorStage ?? null,
+            authState: reply.authState ?? null,
+            quotaGate: reply.quotaGate ?? null,
             durationMs: Date.now() - startedAt,
-            dispatched: commandType === "chat-turn"
-              && code !== "EXISTING_BROWSER_COMMAND_INVALID"
-              && code !== "EXISTING_BROWSER_SITE_INVALID"
-              && code !== "EXISTING_BROWSER_SITE_UNSUPPORTED"
-              ? null : false })
-        socket.end(`${JSON.stringify({ requestId: "invalid", ok: false, error: code })}\n`)
+            // Unknown dispatch stays unknown (cycle 42 H41-1):
+            // reply.dispatched null (forwarded chat, reply lost/
+            // invalid/timed out) or absent (tab/ping, which
+            // dispatched no turn and carry no stamp) must never
+            // be laundered into false here -- the monitor/popup
+            // read false as proven "nothing dispatched", safe to
+            // resend. Only a proven boolean stamp is recorded.
+            dispatched: reply.dispatched ?? null })
+        endSocket(`${JSON.stringify(
+          code === "EXISTING_BROWSER_UNAUTHORIZED"
+            ? { ...reply, nextStep: AUTH_NEXT_STEP } : reply)}\n`)
       }
     }
   })
@@ -393,73 +674,105 @@ server.on("error", (error) => {
 // in the pipe (they are small and bounded); a second host that
 // loses the claim above exits before reading any of them, so it
 // can never start a self-update apply it would abandon.
-process.stdin.on("data", (chunk) => {
-  let messages
-  try { messages = decoder.push(chunk) }
-  catch (error) {
-    // A frame past the bound (or malformed) desyncs the native
-    // stream, so this host must exit — but pending IPC clients get
-    // the precise code first, never a bare closed-socket
-    // RESPONSE_INVALID for a legal-but-oversized answer.
-    const code = /^[A-Z][A-Z0-9_]{2,63}$/
-      .test(String(error?.message || "").split(":", 1)[0])
-      ? String(error.message).split(":", 1)[0]
-      : "EXISTING_BROWSER_RESPONSE_INVALID"
-    for (const [requestId, waiter] of pending) {
-      try {
-        waiter.socket?.end(`${JSON.stringify(
-          { requestId, ok: false, error: code })}\n`)
-      } catch {}
+// Frame-at-a-time feeding (H26-6): decoder.push(chunk) threw on a
+// malformed frame and discarded every valid message already decoded
+// from the same chunk, so a legal reply sharing a chunk with a bad
+// frame was lost and its waiter failed dispatch-unknown. Split the
+// chunk on the length prefix here and feed one whole frame at a
+// time: valid messages before the bad frame are delivered first,
+// then the desync is handled. The splitter buffer is bounded by
+// one maximal frame (the length check fires on the header alone).
+let nativeBuffer = Buffer.alloc(0)
+let nativeStreamDead = false
+function pushNativeChunk(chunk) {
+  nativeBuffer = Buffer.concat([nativeBuffer, Buffer.from(chunk)])
+  const messages = []
+  while (nativeBuffer.length >= 4) {
+    const length = nativeBuffer.readUInt32LE(0)
+    if (length === 0
+        || length > EXISTING_BROWSER_LIMITS.nativeReplyBytes) {
+      try { decoder.push(nativeBuffer.subarray(0, 4)) }
+      catch (error) { return { messages, error } }
     }
-    pending.clear()
-    exitWhenUpdateSettles(1); return
+    if (nativeBuffer.length < 4 + length) break
+    const frame = nativeBuffer.subarray(0, 4 + length)
+    nativeBuffer = nativeBuffer.subarray(4 + length)
+    try { messages.push(...decoder.push(frame)) }
+    catch (error) { return { messages, error } }
   }
-  for (const message of messages) {
-    if (message?.type === "popup-status"
-      || message?.type === "popup-export") {
-      void handlePopupRequest(message)
-      continue
+  return { messages, error: null }
+}
+function processNativeMessage(message) {
+  if (message?.type === "popup-status"
+    || message?.type === "popup-export") {
+    if (exitRequested) {
+      sendNative({ type: "popup-result",
+        requestId: typeof message.requestId === "string"
+          ? message.requestId : "invalid",
+        ok: false, error: "EXISTING_BROWSER_POPUP_BUSY",
+        errorStage: "runtime-disposed" })
+      return
     }
-    if (message?.type === "self-update-check"
-      || message?.type === "self-update-apply") {
-      // One self-update at a time in this host: the worker
-      // already serializes, so a second concurrent request is
-      // a flood/bug and fails precisely instead of queueing
-      // unbounded downloads behind the on-disk lock.
-      if (inFlightSelfUpdates.size > 0) {
-        sendNative({ requestId: typeof message.requestId === "string"
-            ? message.requestId : "invalid",
-          ok: false, error: "SELF_UPDATE_IN_PROGRESS" })
-        continue
-      }
-      const run = handleSelfUpdateRequest(message, {
-        installRoot, stateDir: updateStateDir
-      }).then((reply) => {
-        try { process.stdout.write(encodeNativeMessage(reply)) }
-        catch {}
-      })
-      inFlightSelfUpdates.add(run)
-      void run.finally(() => inFlightSelfUpdates.delete(run))
-      continue
+    void handlePopupRequest(message)
+    return
+  }
+  if (message?.type === "self-update-check"
+    || message?.type === "self-update-apply") {
+    // One self-update at a time in this host: the worker
+    // already serializes, so a second concurrent request is
+    // a flood/bug and fails precisely instead of queueing
+    // unbounded downloads behind the on-disk lock. A quiesced
+    // host likewise starts no new update it would abandon.
+    if (inFlightSelfUpdates.size > 0 || exitRequested) {
+      sendNative({ requestId: typeof message.requestId === "string"
+          ? message.requestId : "invalid",
+        ok: false, error: "SELF_UPDATE_IN_PROGRESS" })
+      return
     }
-    const waiter = pending.get(message?.requestId)
-    if (!waiter) continue
-    pending.delete(message.requestId)
+    const run = handleSelfUpdateRequest(message, {
+      installRoot, stateDir: updateStateDir
+    }).then((reply) => sendNative(reply))
+    inFlightSelfUpdates.add(run)
+    void run.finally(() => inFlightSelfUpdates.delete(run))
+    return
+  }
+  const waiter = pending.get(message?.requestId)
+  if (!waiter) return
+  pending.delete(message.requestId)
+  try {
+    const validated = validateExistingBrowserResponse(
+      message, message.requestId, waiter.type)
+    if (/^\d+\.\d+$/.test(validated.extensionVersion || ""))
+      lastExtensionVersion = validated.extensionVersion
+    waiter.resolve(validated)
+  } catch (error) {
+    // Name the exact rejected field on the error so the IPC
+    // handler records it in the monitor particle.
     try {
-      const validated = validateExistingBrowserResponse(
-        message, message.requestId, waiter.type)
-      if (/^\d+\.\d+$/.test(validated.extensionVersion || ""))
-        lastExtensionVersion = validated.extensionVersion
-      waiter.resolve(validated)
-    } catch (error) {
-      // Name the exact rejected field on the error so the IPC
-      // handler records it in the monitor particle.
-      try {
-        error.field = bridgeResponseField(message, waiter.type)
-        error.validationField = error.field
-      } catch {}
-      waiter.reject(error)
-    }
+      error.field = bridgeResponseField(message, waiter.type)
+      error.validationField = error.field
+    } catch {}
+    waiter.reject(error)
   }
+}
+process.stdin.on("data", (chunk) => {
+  // A desynced stream is never trusted again: frames after the bad
+  // one cannot be aligned, so nothing further is forwarded or
+  // resolved while the exit settles.
+  if (nativeStreamDead) return
+  const { messages, error } = pushNativeChunk(chunk)
+  for (const message of messages) processNativeMessage(message)
+  if (!error) return
+  nativeStreamDead = true
+  // A frame past the bound (or malformed) desyncs the native
+  // stream, so this host must exit -- but valid messages from the
+  // same chunk were delivered above first, and remaining pending
+  // IPC clients get the precise code, never a bare closed-socket
+  // RESPONSE_INVALID for a legal-but-oversized answer.
+  const code = /^[A-Z][A-Z0-9_]{2,63}$/
+    .test(String(error?.message || "").split(":", 1)[0])
+    ? String(error.message).split(":", 1)[0]
+    : "EXISTING_BROWSER_RESPONSE_INVALID"
+  notifyPendingWaiters(code)
+  exitWhenUpdateSettles(1)
 })
-
