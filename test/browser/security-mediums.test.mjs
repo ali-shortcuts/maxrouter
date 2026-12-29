@@ -223,8 +223,14 @@ test("doctor warns on executablePath trust and loose config/profile permissions"
   process.env.MAXROUTER_CONFIG_DIR = configDir
   process.env.MAXROUTER_BROWSER_DIR = profileDir
   try {
+    // Isolated-profile opt-out: executablePath is an isolated
+    // fact, and on the existing-browser default doctor
+    // deliberately does not probe it (executableFound stays
+    // null), so the Windows executableFound assertion below
+    // needs the isolated shape it is actually about.
     await writeFile(join(configDir, "browser.json"),
-      JSON.stringify({ sites: { duckai: { executablePath: process.execPath } } }))
+      JSON.stringify({ sites: { duckai: { existingBrowser: false,
+        executablePath: process.execPath } } }))
     if (process.platform !== "win32") {
       await chmod(join(configDir, "browser.json"), 0o666)
       await chmod(profileDir, 0o755)

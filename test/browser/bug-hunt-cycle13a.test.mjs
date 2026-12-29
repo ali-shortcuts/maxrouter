@@ -106,8 +106,10 @@ test("T2 skip budget equals the measured conditional count", () => {
   expect(conditional).toBe(budget)
   // sprint86 recount on 38be1766: 44 (cycle 22) +6 symlink-probe
   // (cycle61a x3, cycle65c x1, cycle82c x2) +3 DSH pinned-package
-  // (sprint86-dsh-opencode-lane); see skip-budget inventory.
-  expect(budget).toBe(53)
+  // (sprint86-dsh-opencode-lane); +1 CI round 5 windows-skip
+  // (cycle82c manifest-copy deletion, Linux/macOS shape only);
+  // see skip-budget inventory.
+  expect(budget).toBe(54)
   // Alias counting is generic, not a hardcoded name list (T9).
   expect(budgetText).not.toContain("fixture" + "Test|unix" + "Only")
   // Whole test-tree scan (same files as skip-budget): measured

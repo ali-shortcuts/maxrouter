@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test"
 import { canCreateSymlink } from "./symlink-probe.mjs"
-import { mkdtemp, mkdir, writeFile, readFile, rm, stat, symlink } from "node:fs/promises"
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, stat, symlink, chmod } from "node:fs/promises"
 import { existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -169,11 +169,68 @@ test("doctor: profile-root check names active root, migration and bundle path", 
     expect(check).toBeTruthy()
     expect(check.detail).toContain("new maxrouter root")
     expect(check.detail).toContain("migrated from the legacy")
-    expect(check.detail).toContain("~/.local/share/maxrouter/bug-monitor/")
+    // Doctor names the POSIX bug-monitor path only off Windows;
+    // on win32 it deliberately points at the folder beside the
+    // active root instead of a "~/..." shape cmd cannot expand.
+    if (process.platform === "win32") {
+      expect(check.detail).toContain(
+        "the one bug-monitor folder beside the active root")
+      expect(check.detail).not.toContain("~/.local/share/maxrouter/")
+    } else
+      expect(check.detail)
+        .toContain("~/.local/share/maxrouter/bug-monitor/")
     expect(check.detail).not.toContain(home)
     expect(report.profileRoot.state).toBe("migrated")
     expect(report.profileRoot.migratedNow).toBe(true)
     expect(existsSync(legacyOf(home))).toBe(false)
+  })
+})
+
+test("doctor: simulated win32 profile-root text names no POSIX path", async () => {
+  await withHome(async (home) => {
+    await seedLegacy(home)
+    const report = await runDoctor({ platform: "win32",
+      existingBrowserProbe: async () => {},
+      browserProbe: async () => ({ chrome: true, msedge: true }) })
+    const check = report.checks.find((entry) => entry.id === "profile-root")
+    expect(check).toBeTruthy()
+    expect(check.detail).toContain("new maxrouter root")
+    expect(check.detail).toContain(
+      "the one bug-monitor folder beside the active root")
+    expect(check.detail).not.toContain("~/.local/share/maxrouter/")
+    expect(check.detail).not.toContain(home)
+    expect(report.profileRoot.state).toBe("migrated")
+  })
+})
+
+test("migration: config merge replaces a read-only target, never truncates it in place", async () => {
+  await withHome(async (home) => {
+    const previous = join(home, ".config", "maxrouter")
+    const current = join(home, ".local", "share", "maxrouter", "config")
+    await mkdir(previous, { recursive: true })
+    await mkdir(current, { recursive: true })
+    await writeFile(join(previous, "browser.json"), JSON.stringify(
+      { sites: { gemma: { existingBrowser: false } } }))
+    const target = join(current, "browser.json")
+    await writeFile(target, JSON.stringify(
+      { sites: { gemma: { timeoutMs: 99 } } }))
+    // A read-only current file stands in for the Windows sharing
+    // violation that failed every valid merge in CI round 5: an
+    // in-place O_TRUNC open cannot write it, an atomic rename
+    // over it in a writable directory can. (On win32 chmod sets
+    // the read-only attribute rename-over also refuses, so the
+    // read-only leg is POSIX-only; the merge itself runs there.)
+    if (process.platform !== "win32") await chmod(target, 0o444)
+    const result = await ensureProfileRootMigrated({ env: {}, home })
+    expect(result.code).toBeNull()
+    const merged = JSON.parse(await readFile(target, "utf8"))
+    expect(merged.sites.gemma)
+      .toEqual({ existingBrowser: false, timeoutMs: 99 })
+    expect(existsSync(join(previous, "browser.json"))).toBe(false)
+    if (process.platform !== "win32")
+      expect((await stat(target)).mode & 0o7777).toBe(0o600)
+    // No merge temp file is left behind in the config folder.
+    expect((await readdir(current)).sort()).toEqual(["browser.json"])
   })
 })
 

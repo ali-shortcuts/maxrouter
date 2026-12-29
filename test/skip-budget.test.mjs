@@ -12,8 +12,18 @@ import { fileURLToPath } from "node:url"
 // with the reason; lowering it when skips are removed is required
 // in the same change.
 //
-// Inventory (53 conditional registrations, re-measured
-// 2026-12-27 sprint86 recount after all sprint86 lanes landed
+// Inventory (54 conditional registrations, re-measured
+// 2026-12-29 CI round 5: +1 windows-skip below
+// (bug-hunt-cycle82c manifest-copy deletion, added in round 4
+// commit 321d798b). The skip is justified, not a hidden red:
+// manifest copies are a Linux/macOS shape (Windows registers
+// the manifest in the registry and has no copy to delete), and
+// the test simulates platform "linux" over a real temp home,
+// whose drive-letter path the POSIX path rules in uninstall
+// cannot canonicalize against the Windows filesystem, so the
+// deletion leg cannot run on a Windows host at all. Before
+// that, 53 at the 2026-12-27 sprint86 recount after all
+// sprint86 lanes landed
 // on 38be1766: the previous 50 was stale by +3
 // sprint86-dsh-opencode-lane registrations, same DSH
 // pinned-package reason as the existing eight below (its
@@ -43,14 +53,14 @@ import { fileURLToPath } from "node:url"
 // - Windows-skip (POSIX wrapper/IPC/mode semantics):
 //   security-mediums x3, security-overnight x2, existing-browser,
 //   final-accounts-lane unixOnly, complete-setup-b,
-//   existing-browser-setup-audit x3 (11; one of those is
-//   win32-or-no-symlink).
+//   existing-browser-setup-audit x3, bug-hunt-cycle82c x1
+//   (12; one of those is win32-or-no-symlink).
 // - Build output absent (dist/plugin.js; the unit leg builds
 //   first, a bare docs-gate checkout has no dist):
 //   bug-hunt-cycle2-selfupdate x1.
 // Runtime skips in Chromium fixtures: one-browser-chromium t.skip
 // x2 (Linux /proc), cdp-launch.node headed-display { skip: } x1.
-const CONDITIONAL_BUDGET = 53
+const CONDITIONAL_BUDGET = 54
 const RUNTIME_BUDGET = 3
 
 const testRoot = fileURLToPath(new URL(".", import.meta.url))

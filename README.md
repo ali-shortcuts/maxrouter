@@ -832,7 +832,11 @@ gate-bundle and completion-poll reads run concurrently with
 refusal precedence unchanged, and unknown quota/final reads veto
 serving that poll without resetting earned completion stability,
 so slow reads under host load do not stack past the host-turn
-budget beside a landed answer; a
+budget beside a landed answer; final verification re-reads busy,
+error, done and the atomic count/text snapshot after history
+validation (and the dispatch gate re-reads Send-enabled and the
+composer contents after it), so a render landing during that
+validation is never served or cached as a stale success; a
 user draft typed while a turn is being
 prepared is never overwritten, and the prompt is removed from the
 composer on any pre-dispatch failure; picker cleanup never presses

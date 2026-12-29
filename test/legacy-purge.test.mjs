@@ -67,7 +67,11 @@ test("legacy Multiverse aliases stay deleted", async () => {
     await expect(access(join(root, gone))).rejects.toThrow()
   const offenders = []
   for (const file of await walk(root)) {
-    const rel = file.slice(root.length)
+    // Allowance lists below are forward-slash repo paths; on
+    // Windows walk/join produce backslashes, so normalize before
+    // comparing or every allowance misses and its file is scanned
+    // as an offender (CI round 5: +49 false offenders).
+    const rel = file.slice(root.length).replaceAll("\\", "/")
     if (SKIP_FILES.has(rel) || SKIP_TEST_FILES.has(rel) || rel === "README.md") continue
     if (!/\.(mjs|ts|js|json|jsonc|md|txt|css|yml|yaml|html|ps1)$/.test(rel)) continue
     const text = await readFile(file, "utf8")

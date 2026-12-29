@@ -6351,9 +6351,13 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     // preparation. Refusal precedence is unchanged: results are
     // judged in the original stamp, attachment, quota, busy,
     // error, count, history, send-enabled, readback order, and the
-    // model proof still runs last below.
+    // model proof still runs last below. Send-enabled and the
+    // composer readback are read after history validation, in
+    // their own concurrent window: history reads yield to the
+    // website, so pre-history values could prove a composer the
+    // site had already altered during validation.
     const [stampRead, attachmentRead, quotaRead, busyRead, errorRead,
-      countRead, sendRead, refilledRead] = await Promise.allSettled([
+      countRead] = await Promise.allSettled([
       assertComposerElementStamp(input, composerStamp,
         { signal: prepSignal }),
       assertNoComposerAttachment(page, selectors,
@@ -6361,11 +6365,7 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
       hasGemmaQuotaGate(page, site, selectors),
       hasActiveGeneration(page, selectors.busy),
       siteErrorCount(),
-      elementCount(page, selectors, { signal: prepSignal }),
-      sendEnabled(),
-      boundedGateRead("composer-readback",
-        () => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value),
-        { timeoutMs: 5000, signal: prepSignal })
+      elementCount(page, selectors, { signal: prepSignal })
     ])
     if (stampRead.status === "rejected") throw stampRead.reason
     if (attachmentRead.status === "rejected") throw attachmentRead.reason
@@ -6380,6 +6380,12 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
     if (countRead.value !== expectedElements(selectors, expectedAnswers))
       throw new Error("BROWSER_CHAT_NOT_EMPTY")
     if (expectedAnswerHashes) await assertAnswerHistory(page, selectors, expectedAnswerHashes, { answerCount: expectedAnswers, signal: prepSignal, timeoutMs: Math.max(1000, turnDeadline.remainingMs()) })
+    const [sendRead, refilledRead] = await Promise.allSettled([
+      sendEnabled(),
+      boundedGateRead("composer-readback",
+        () => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value),
+        { timeoutMs: 5000, signal: prepSignal })
+    ])
     if (sendRead.status === "rejected") throw sendRead.reason
     if (!sendRead.value) throw new Error("BROWSER_SEND_DISABLED: finish site consent or sign-in manually")
     if (refilledRead.status === "rejected") throw refilledRead.reason
@@ -7476,45 +7482,63 @@ async function sendChatInner(page, site, selectors, { prompt, signal, timeoutMs 
             const composerValue = await withBoundedRead(() => input.evaluate((node) => node.isContentEditable ? node.innerText : node.value), 1000, null)
             if (composerValue === null || String(composerValue).trim()) { await delay(100); continue }
           }
-          // Final-verification reads run concurrently (judgement
-          // order unchanged below): sequentially, each slow read
-          // under host load stacked past the host budget after the
-          // stability window had already been earned.
-          const [busyFinal, errorFinal, doneFinal, final] =
-            await Promise.all([
-              busyStuck ? Promise.resolve(false)
-                : hasActiveGeneration(page, selectors.busy),
-              selectors.error ? withBoundedRead(
-                () => page.locator(selectors.error)
-                  .filter({ visible: true }).count(), 2000, null)
-                : Promise.resolve(0),
-              completionCandidate.terminal && !sawBusy && selectors.done
-                ? (selectors.doneScope === "page"
-                  ? pageDoneVisible()
-                  : answer.locator(selectors.done)
-                    .filter({ visible: true }).count()
-                    .then((count) => count > 0))
-                : Promise.resolve(null),
-              withBoundedRead(() => answers.evaluateAll((nodes, cap) => {
+          // Final-verification reads run concurrently within each
+          // window (judgement order unchanged below): sequentially,
+          // each slow read under host load stacked past the host
+          // budget after the stability window had already been
+          // earned. The bundle is taken twice, once before and once
+          // after history validation: prior-history reads yield to
+          // the website, which can render new text, another
+          // response column, a resumed generation or an error
+          // during that validation, so only the post-history bundle
+          // may prove the terminal state and the atomic count/text
+          // snapshot. A single pre-history bundle served exactly
+          // that late render as a stale success (ui-1).
+          const readFinalBundle = (withSnapshot) => Promise.all([
+            busyStuck ? Promise.resolve(false)
+              : hasActiveGeneration(page, selectors.busy),
+            selectors.error ? withBoundedRead(
+              () => page.locator(selectors.error)
+                .filter({ visible: true }).count(), 2000, null)
+              : Promise.resolve(0),
+            withSnapshot && completionCandidate.terminal && !sawBusy
+              && selectors.done
+              ? (selectors.doneScope === "page"
+                ? pageDoneVisible()
+                : answer.locator(selectors.done)
+                  .filter({ visible: true }).count()
+                  .then((count) => count > 0))
+              : Promise.resolve(null),
+            withSnapshot
+              ? withBoundedRead(() => answers.evaluateAll((nodes, cap) => {
                 const raw = nodes.at(-1)?.innerText || ""
                 return { count: nodes.length,
                   text: raw.slice(0, cap).trim(), length: raw.length }
               }, MAX_ANSWER_TEXT_CHARS), 2000, null)
-            ])
-          if (busyFinal) { completionCandidate = null; continue }
-          // The site may expose its error in the same render that hides Stop,
-          // after the loop's initial error check. Do not return it as success.
-          // An unknown error read vetoes serving this poll only.
+              : Promise.resolve(null)
+          ])
+          // The pre-history window only earns its reads when history
+          // validation will actually run and could otherwise mask
+          // the busy/error refusal precedence; without hashes the
+          // single post bundle below is the whole verification.
+          if (expectedAnswerHashes) {
+            const [busyPre, errorPre] = await readFinalBundle(false)
+            if (busyPre) { completionCandidate = null; continue }
+            // The site may expose its error in the same render that hides Stop,
+            // after the loop's initial error check. Do not return it as success.
+            // An unknown error read vetoes serving this poll only.
+            if (errorPre === null) { await delay(100); continue }
+            if (errorPre) throw new Error("BROWSER_SITE_ERROR: inspect the website; no retry was sent")
+            await assertAnswerHistory(page, selectors, expectedAnswerHashes, { answerCount: expectedAnswers, additional: answerCount - expectedAnswers, timeoutMs: Math.max(1000, observeDeadline() - Date.now()) })
+          }
+          // Fresh terminal check and one atomic count/text snapshot
+          // after history validation, never the pre-history reads.
+          const [busyFinal, errorFinal, doneFinal, final] =
+            await readFinalBundle(true)
           if (errorFinal === null) { await delay(100); continue }
           if (errorFinal) throw new Error("BROWSER_SITE_ERROR: inspect the website; no retry was sent")
-          if (expectedAnswerHashes) await assertAnswerHistory(page, selectors, expectedAnswerHashes, { answerCount: expectedAnswers, additional: answerCount - expectedAnswers, timeoutMs: Math.max(1000, observeDeadline() - Date.now()) })
-          // Prior-history reads yield to the website. It can render new text,
-          // another response column, a resumed generation or an error during
-          // that validation. Never cache the earlier candidate without a fresh
-          // terminal check and one atomic count/text snapshot afterwards.
-          // The concurrent bundle above is that fresh check, taken
-          // in one window instead of stacked sequentially.
-          if (completionCandidate.terminal && !sawBusy
+          if (busyFinal
+            || completionCandidate.terminal && !sawBusy
             && (!selectors.done || !doneFinal)) {
             completionCandidate = null
             continue

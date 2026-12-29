@@ -28,6 +28,35 @@ fixes from the bug hunt (all 14 High findings); isolated test files
 (`bun test --isolate`). Full record:
 docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md.
 
+- Windows unit round 5 (lane A): doctor's `executableFound`
+  probe no longer applies POSIX `access(X_OK)` on win32 (no
+  execute bit there; the same platform gate
+  `executableFile`/`requireSetupFile` already use), the
+  executablePath-trust fixture opts into the isolated profile
+  it asserts about, the H20-17 selector-merge fixture pins
+  `USERPROFILE` beside `HOME` (win32 home resolution prefers
+  it, so the fixture layers were never read), the
+  legacy-purge guard normalizes Windows backslash relative
+  paths before matching its forward-slash allowances (+49
+  false offenders), the H73-10 busy-refusal cap proof fills
+  the cap with paused batched clients instead of a
+  320-simultaneous-connect flood named-pipe accept cannot
+  service (zero envelopes on Windows), and the conditional
+  skip budget is recounted 53 -> 54 for the round-4
+  manifest-copy-deletion windows-skip (Linux/macOS shape
+  only; audited inventory updated in the same change).
+- Final-verification freshness (CI round 5, ui-1/2/7/8/9): the
+  round-4 concurrent final-verification bundle read busy, error,
+  done and the final count/text snapshot before history
+  validation, so a render landing during that validation (new
+  text, a duplicate answer, resumed generation, a site error, a
+  removed done marker) was never re-read and the stale candidate
+  could be served and cached as success. The bundle now runs in
+  two concurrent windows, before and after history validation,
+  and only the post-history reads prove the terminal state and
+  snapshot; likewise the dispatch gate reads Send-enabled and
+  the composer readback after history validation instead of
+  before it. Refusal precedence and assertions are unchanged.
 - Concurrent-ask busy refusal and gate-read stacking (CI round 4,
   ui-7/9): a generation that starts after the pre-fill busy check
   (a concurrent ask dispatched on the tab) disables Send for its

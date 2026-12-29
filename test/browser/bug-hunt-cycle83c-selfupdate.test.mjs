@@ -278,12 +278,29 @@ describe("macOS case-only rename is not a removal (H81-5)", () => {
       expect(await readFile(
         join(installRoot, "extension/background.js"), "utf8"))
         .toContain("0.7")
-      // Simulated on Linux the old spelling is a distinct file and
-      // survives; on real macOS it is the same file as above.
-      // Real macOS execution is NOT_RUN on this host.
-      expect(await readFile(
-        join(installRoot, "extension/Background.js"), "utf8"))
-        .toBe("// old case spelling\n")
+      // The host filesystem decides the spelling outcome, not
+      // the simulated platform: on a case-sensitive filesystem
+      // (Linux) the old spelling is a distinct file and survives
+      // byte for byte; on a case-insensitive one (real macOS,
+      // and the Windows CI host this simulated-darwin test also
+      // runs on) it IS the file just written, so it carries the
+      // new content and no second spelling exists. Real macOS
+      // execution is NOT_RUN on a Linux host.
+      const spellings = (await readdir(join(installRoot, "extension")))
+        .filter((name) => name.toLowerCase() === "background.js")
+      if (spellings.length === 2)
+        expect(await readFile(
+          join(installRoot, "extension/Background.js"), "utf8"))
+          .toBe("// old case spelling\n")
+      else {
+        expect(spellings).toHaveLength(1)
+        expect(await readFile(
+          join(installRoot, "extension/Background.js"), "utf8"))
+          .toContain("0.7")
+        expect(await readFile(
+          join(installRoot, "extension/Background.js"), "utf8"))
+          .not.toContain("old case spelling")
+      }
     } finally { await rm(root, { recursive: true, force: true }) }
   }, 30_000)
 

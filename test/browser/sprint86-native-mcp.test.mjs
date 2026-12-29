@@ -199,31 +199,69 @@ describe("H73-10 busy refusals are bounded", () => {
       const { root, host, ipcPath } = await startHost()
       const held = []
       const flood = []
+      // One flood client with its exact outcome: the envelope
+      // text it received ("" when destroyed with no payload).
+      // Paused clients never read, so the host's refusal socket
+      // stays open and its busy-refusal slot stays occupied
+      // until resumed -- that is what makes the cap bind
+      // deterministically instead of by flood timing. (The old
+      // 320-simultaneous-connect flood proved nothing on
+      // Windows: named-pipe accept cannot service that burst,
+      // clients got pipe-busy errors and zero envelopes arrived
+      // even though a single queue-full client gets the precise
+      // busy envelope, cycle38a. Batched connects are the shape
+      // the pipe can actually accept.)
+      const floodClient = (paused) => {
+        const socket = createConnection(ipcPath)
+        flood.push(socket)
+        let text = ""
+        socket.setEncoding("utf8")
+        socket.on("data", (chunk) => { text += chunk })
+        socket.on("error", () => {})
+        if (paused) socket.pause()
+        const connected = new Promise((resolve) => {
+          socket.once("connect", resolve)
+          socket.once("error", resolve)
+          socket.once("close", resolve)
+        })
+        const closed = new Promise((resolve) => {
+          socket.once("close", () => resolve(text))
+          setTimeout(() => { socket.destroy() }, 8_000).unref?.()
+        })
+        return { socket, connected, closed }
+      }
       try {
         for (let i = 0; i < 16; i++) held.push(await connect(ipcPath))
         await new Promise((resolve) => setTimeout(resolve, 250))
-        let envelopes = 0
-        let closedWithout = 0
-        await Promise.all(Array.from({ length: 320 }, () =>
-          new Promise((resolve) => {
-            const socket = createConnection(ipcPath)
-            flood.push(socket)
-            let text = ""
-            const done = () => resolve()
-            socket.setEncoding("utf8")
-            socket.on("data", (chunk) => { text += chunk })
-            socket.on("error", () => {})
-            socket.on("close", () => {
-              if (text.includes("EXISTING_BROWSER_BUSY")) envelopes++
-              else closedWithout++
-              done()
-            })
-            setTimeout(() => { socket.destroy() }, 4_000).unref?.()
-          })))
-        expect(envelopes).toBeGreaterThan(0)
-        // The cap binds: not every flood socket queued a refusal
-        // write; excess were destroyed with no buffered payload.
-        expect(closedWithout).toBeGreaterThan(0)
+        // Fill the refusal cap exactly: 64 paused clients, in
+        // batches the accept queue can service, each holding
+        // one busy-refusal slot on the host.
+        const refusals = []
+        for (let batch = 0; batch < 4; batch++) {
+          const clients = Array.from({ length: 16 },
+            () => floodClient(true))
+          refusals.push(...clients)
+          await Promise.all(clients.map((client) => client.connected))
+        }
+        // Let the host accept and register every refusal before
+        // the excess round; connect resolving is client-side.
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        // Excess past the cap: destroyed with no buffered
+        // payload, never another queued refusal write.
+        const excess = Array.from({ length: 16 },
+          () => floodClient(false))
+        const excessTexts = await Promise.all(
+          excess.map((client) => client.closed))
+        expect(excessTexts.filter((text) =>
+          text.includes("EXISTING_BROWSER_BUSY"))).toHaveLength(0)
+        expect(excessTexts).toHaveLength(16)
+        // The capped refusals themselves still carry the
+        // precise busy envelope once read.
+        for (const client of refusals) client.socket.resume()
+        const refusalTexts = await Promise.all(
+          refusals.map((client) => client.closed))
+        expect(refusalTexts.filter((text) =>
+          text.includes("EXISTING_BROWSER_BUSY"))).toHaveLength(64)
         expect(host.exitCode).toBeNull()
         expect(hostJs).toContain("MAX_BUSY_REFUSALS = 64")
       } finally {

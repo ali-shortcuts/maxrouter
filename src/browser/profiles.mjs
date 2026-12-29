@@ -519,10 +519,31 @@ async function migrateConfigFilesFrom(sourceDir, targetDir) {
             } else mergedEntries[name] = value
           }
           const merged = { ...newData, [key]: mergedEntries }
-          const handle = await open(target,
-            fsConstants.O_WRONLY | fsConstants.O_TRUNC | NOFOLLOW, 0o600)
-          try { await handle.writeFile(`${JSON.stringify(merged, null, 2)}\n`) }
-          finally { await handle.close() }
+          // Never truncate the current config in place: on Windows
+          // the just-read target can still be held (sharing
+          // violation on the O_TRUNC open, CI round 5:
+          // BROWSER_PROFILE_MIGRATION_FAILED for every valid
+          // browser.json/connections.json merge), and a crash
+          // mid-truncate would destroy the only current copy
+          // before the source is deleted. Write a private temp
+          // file beside the target and rename it over atomically
+          // (renameAtomic retries the transient Windows lock);
+          // the source goes only after the merged file landed.
+          // The symlinked-target refusal above still applies, and
+          // rename replaces a link itself rather than following it.
+          const temporary = join(targetDir,
+            `.${entry.name}.${randomUUID()}.tmp`)
+          try {
+            const handle = await open(temporary, "wx", 0o600)
+            try {
+              await handle.writeFile(
+                `${JSON.stringify(merged, null, 2)}\n`)
+            } finally { await handle.close() }
+            await renameAtomic(temporary, target, { renameImpl: rename })
+          } catch (error) {
+            await unlink(temporary).catch(() => {})
+            throw error
+          }
           await unlink(source)
         }
       } else await unlink(source)

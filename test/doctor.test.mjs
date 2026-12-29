@@ -287,6 +287,24 @@ test("check detail names every failure instead of hiding mapping behind executab
   expect(gemmaDetail).toContain("executable")
 })
 
+test("doctor executableFound: X_OK is POSIX-only, win32 has no execute bit", async () => {
+  // A regular non-executable file: POSIX doctor reports it not
+  // found-as-executable, simulated win32 doctor reports the
+  // file found (Windows decides by .exe shape + ACL trust, and
+  // access(X_OK) there proves nothing -- CI round 5 windows
+  // unit). Same gate executableFile/requireSetupFile already use.
+  const root = await mkdtemp(join(tmpdir(), "maxrouter-doctor-xok-"))
+  try {
+    const exe = join(root, "browser.exe")
+    await writeFile(exe, "MZ\n", { mode: 0o644 })
+    const sites = { gemma: { existingBrowser: false, executablePath: exe } }
+    const win = await doctorWithSites(sites, { platform: "win32" })
+    expect(siteOf(win, "gemma").executableFound).toBe(true)
+    const posix = await doctorWithSites(sites, { platform: "linux" })
+    expect(siteOf(posix, "gemma").executableFound).toBe(false)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 // WAVE8B-5: per-model readiness UX. Doctor is offline (no model
 // identity, no claims read), harness status is exact-identity; both
 // share modelReadiness so tier/tool_call/next-action never drift.

@@ -278,9 +278,23 @@ describe("self-update protected directories fold case (H67-7)", () => {
           .toBe("original dep\n")
         expect(await readFile(join(installRoot, ".git/config"),
           "utf8")).toBe("original git config\n")
-        expect(existsSync(join(installRoot, "Node_Modules")))
-          .toBe(false)
-        expect(existsSync(join(installRoot, ".GIT"))).toBe(false)
+        // No case-variant entry was created. existsSync cannot
+        // prove that on a case-insensitive filesystem (Windows
+        // CI): "Node_Modules" there resolves to the real
+        // node_modules directory whose contents are asserted
+        // untouched above, so existence reads true for the
+        // protected tree itself. The directory listing names
+        // the actual entries on every filesystem.
+        const entries = await readdir(installRoot)
+        expect(entries).toContain("node_modules")
+        expect(entries).toContain(".git")
+        expect(entries).not.toContain("Node_Modules")
+        expect(entries).not.toContain(".GIT")
+        if (process.platform !== "win32") {
+          expect(existsSync(join(installRoot, "Node_Modules")))
+            .toBe(false)
+          expect(existsSync(join(installRoot, ".GIT"))).toBe(false)
+        }
         const pkg = JSON.parse(await readFile(
           join(installRoot, "package.json"), "utf8"))
         expect(pkg.version).toBe("0.7.0")

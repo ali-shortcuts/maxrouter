@@ -1269,8 +1269,13 @@ export async function runDoctor({
       if (executableIssues.includes("relative")) executableFound = false
       else try {
         // A directory passes X_OK but is not a browser executable.
+        // X_OK is POSIX-only: Windows has no execute bit (the
+        // .exe shape and the ACL trust check above decide), and
+        // access(X_OK) there does not prove executability -- the
+        // same platform gate executableFile/requireSetupFile use.
         executableFound = (await stat(options.executablePath)).isFile()
-        if (executableFound) await access(options.executablePath, constants.X_OK)
+        if (executableFound && platform !== "win32")
+          await access(options.executablePath, constants.X_OK)
       } catch { executableFound = false }
     }
     // authModes/guestEligible/manualGoogleStatus are read from the

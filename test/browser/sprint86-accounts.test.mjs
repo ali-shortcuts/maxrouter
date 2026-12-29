@@ -362,6 +362,7 @@ test("H20-16/P13 CLI duplicate flags, flag label, no argv echo", () => {
 test("H20-17 selectors merge per selector across config layers", async () => {
   const home = await tempDir()
   const priorHome = process.env.HOME
+  const priorProfile = process.env.USERPROFILE
   const priorPin = process.env.MAXROUTER_CONFIG_DIR
   try {
     const legacy = join(home, ".config", "opencode-multiverse-auth")
@@ -375,7 +376,11 @@ test("H20-17 selectors merge per selector across config layers", async () => {
     await fs.writeFile(join(current, "browser.json"), JSON.stringify({
       sites: { arena: { timeoutMs: 5000,
         selectors: { send: "#c" } } } }), { mode: 0o600 })
+    // maxrouterHome prefers USERPROFILE on win32, so pinning
+    // only HOME read the runner's real profile config there and
+    // the fixture layers never merged (CI round 5).
     process.env.HOME = home
+    process.env.USERPROFILE = home
     delete process.env.MAXROUTER_CONFIG_DIR
     const merged = readBrowserConfig().sites.arena
     expect(merged.existingBrowser).toBe(false)
@@ -385,6 +390,8 @@ test("H20-17 selectors merge per selector across config layers", async () => {
   } finally {
     if (priorHome === undefined) delete process.env.HOME
     else process.env.HOME = priorHome
+    if (priorProfile === undefined) delete process.env.USERPROFILE
+    else process.env.USERPROFILE = priorProfile
     if (priorPin === undefined) delete process.env.MAXROUTER_CONFIG_DIR
     else process.env.MAXROUTER_CONFIG_DIR = priorPin
     await fs.rm(home, { recursive: true, force: true })
