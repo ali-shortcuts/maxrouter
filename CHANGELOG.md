@@ -28,6 +28,11 @@ fixes from the bug hunt (all 14 High findings); isolated test files
 (`bun test --isolate`). Full record:
 docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md.
 
+- CI round 7: an answer-history fallback read that consumes
+  its whole inner bound is deadline expiry with the exact
+  `answer-history-text` UI timeout stage, never a history
+  mismatch — the inner and outer timers share one deadline,
+  so either may fire first.
 - CI round 6: the H73-10 flood proof accounts every excess
   client exactly on both platforms (destroyed-empty past the
   concurrent busy-refusal cap on POSIX, one precise

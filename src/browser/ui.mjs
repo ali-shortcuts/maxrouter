@@ -5418,12 +5418,22 @@ export async function assertAnswerHistory(page, selectors, hashes,
       const index = nextIndex++
       if (index >= tail.length) return
       if (remaining() <= 0) throw uiTimeoutError("answer-history-text")
+      // The inner read bound and the outer gate bound share the
+      // same deadline, so either timer can fire first: a null
+      // read that consumed its whole inner bound is deadline
+      // expiry (exact answer-history-text UI timeout), never a
+      // history mismatch. Only a prompt null/non-string read is
+      // conflict evidence.
+      const innerBoundMs = Math.min(6000, remaining())
+      const readStarted = Date.now()
       const read = await boundedGateRead("answer-history-text",
         () => readAnswerTextAt(answers, offset + index,
-          { timeoutMs: Math.min(6000, remaining()),
-            skipEvaluateAll: true }),
+          { timeoutMs: innerBoundMs, skipEvaluateAll: true }),
         { timeoutMs: remaining() || 1, signal,
           stampNotDispatched: false })
+      if (!read && (remaining() <= 0
+        || Date.now() - readStarted >= innerBoundMs - 2))
+        throw uiTimeoutError("answer-history-text")
       if (!read || read.length > MAX_ANSWER_TEXT_CHARS - 1
         || createHash("sha256").update(read.text.trim()).digest("hex")
           !== tail[index])
