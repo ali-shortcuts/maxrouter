@@ -44,8 +44,19 @@ export function browserCandidates(platform = process.platform, env = process.env
 
 export async function executableFile(path, platform = process.platform) {
   try {
-    if (!(await stat(path)).isFile()) return false
-    if (platform !== "win32") await access(path, constants.X_OK)
+    const info = await stat(path)
+    if (!info.isFile()) return false
+    if (platform !== "win32") {
+      // POSIX executability is the execute bit. The mode check is
+      // host-independent (a win32 host reports 0o666 for regular
+      // files, so a simulated-linux leg still reads correctly
+      // there, where access(X_OK) would succeed for any file).
+      // The real access(X_OK) probe only runs on a POSIX host,
+      // where it also covers ACL/noexec-mount refusals.
+      if (!(info.mode & 0o111)) return false
+      if (process.platform !== "win32")
+        await access(path, constants.X_OK)
+    }
     return true
   } catch { return false }
 }

@@ -28,6 +28,16 @@ fixes from the bug hunt (all 14 High findings); isolated test files
 (`bun test --isolate`). Full record:
 docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md.
 
+- CI round 6: the H73-10 flood proof accounts every excess
+  client exactly on both platforms (destroyed-empty past the
+  concurrent busy-refusal cap on POSIX, one precise
+  `EXISTING_BROWSER_BUSY` envelope where Windows named pipes
+  free refusal slots early); doctor and the launcher share one
+  `executableFile` seam whose execute-bit mode check keeps a
+  simulated-linux leg correct on a win32 host; the partial-round
+  slow-model fixture renders the submitted prompt echo so a
+  landed slow answer carries its dispatch-binding proof, and
+  its round-3 wait anchors to the recorded dispatch time.
 - Windows unit round 5 (lane A): doctor's `executableFound`
   probe no longer applies POSIX `access(X_OK)` on win32 (no
   execute bit there; the same platform gate

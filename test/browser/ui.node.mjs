@@ -128,6 +128,19 @@ function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversat
   };
   document.getElementById('send').onclick = () => {
     window.recordSubmit?.({ model: current });
+    // Slow-model variant only: real chat sites render the submitted
+    // user bubble beside the answer, and uncertain-turn
+    // reconciliation binds a landed answer to its dispatch through
+    // that prompt echo. Without it the landed slow answer is
+    // correctly refused as unbound (BROWSER_TURN_UNCERTAIN) no
+    // matter how long the test waits, so round 3 could never serve
+    // it. Scoped to this variant so other custom-picker fixtures
+    // keep their exact DOM shape.
+    if (${slowModelIndex} >= 0) {
+      const echo = document.createElement('div'); echo.className = 'user-echo';
+      echo.textContent = document.getElementById('prompt').value;
+      document.getElementById('answers').append(echo);
+    }
     document.getElementById('prompt').value = '';
     ${conversationLayout ? "trigger.hidden = true; menu.hidden = true; document.getElementById('heading').hidden = false; document.getElementById('prompt').placeholder = 'Reply...';" : ""}
     ${newChatAfterAnswer === "hidden" ? "document.getElementById('new').hidden = true;" : ""}
@@ -5217,8 +5230,17 @@ test("partial round 1 (one uncertain model): round 2 dispatches every other mode
     assert.ok(["BROWSER_TURN_UNCERTAIN", "OK"].includes(round2.out[5]),
       `slow model refused or served from landed answer, got ${round2.out[5]}`)
     // The slow answer lands; a later round records/serves it instead
-    // of refusing forever, and healthy models dispatch again.
-    await new Promise((resolve) => setTimeout(resolve, 60_000))
+    // of refusing forever, and healthy models dispatch again. Anchor
+    // the wait to the slow dispatch itself (recorded submission
+    // time + its 90 s generation + margin): a fixed sleep races the
+    // round durations, which shrink on a fast runner and stretch on
+    // a loaded one, so round 3 could reconcile before the answer
+    // landed or waste a minute after it did.
+    const slowDispatch = submissions.find((entry) => entry.model === 5)
+    const landedBy = slowDispatch.at + 90_000 + 5_000
+    const waitMs = landedBy - Date.now()
+    console.log(`partial wait: slow dispatched ${Date.now() - slowDispatch.at}ms ago, waiting ${Math.max(0, waitMs)}ms for it to land`)
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs))
     const round3 = await runRound()
     console.log(`partial round3: dispatched=${round3.dispatched} perModel=${round3.perModel} results=${JSON.stringify(round3.out)}`)
     assert.deepEqual(round3.out, CUSTOM_MODELS.map(() => "OK"), "round 3 all answer after the slow answer lands")

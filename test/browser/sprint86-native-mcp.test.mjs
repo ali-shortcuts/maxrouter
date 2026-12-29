@@ -246,15 +246,37 @@ describe("H73-10 busy refusals are bounded", () => {
         // Let the host accept and register every refusal before
         // the excess round; connect resolving is client-side.
         await new Promise((resolve) => setTimeout(resolve, 500))
-        // Excess past the cap: destroyed with no buffered
-        // payload, never another queued refusal write.
+        // Excess past the cap. The cap is concurrent: on POSIX a
+        // paused refusal client holds its slot until resumed, so
+        // excess is destroyed with no payload; on Windows named
+        // pipes the small envelope flushes into the pipe buffer
+        // and the host side closes despite the paused reader, so
+        // slots free and excess legitimately receives the precise
+        // busy envelope (the designed behavior under the cap).
+        // Either way every excess client is accounted exactly:
+        // destroyed-empty, or one precise busy envelope -- never
+        // anything else, never unaccounted.
         const excess = Array.from({ length: 16 },
           () => floodClient(false))
         const excessTexts = await Promise.all(
           excess.map((client) => client.closed))
-        expect(excessTexts.filter((text) =>
-          text.includes("EXISTING_BROWSER_BUSY"))).toHaveLength(0)
         expect(excessTexts).toHaveLength(16)
+        let busyExcess = 0
+        let destroyedExcess = 0
+        for (const text of excessTexts) {
+          if (text === "") { destroyedExcess++; continue }
+          const lines = text.trim().split("\n")
+          expect(lines).toHaveLength(1)
+          const envelope = JSON.parse(lines[0])
+          expect(envelope.ok).toBe(false)
+          expect(envelope.error).toBe("EXISTING_BROWSER_BUSY")
+          expect(envelope.errorStage).toBe("queue-capacity")
+          expect(envelope.dispatched).toBe(false)
+          expect(typeof envelope.nextStep).toBe("string")
+          expect(envelope.nextStep.length).toBeGreaterThan(0)
+          busyExcess++
+        }
+        expect(busyExcess + destroyedExcess).toBe(16)
         // The capped refusals themselves still carry the
         // precise busy envelope once read.
         for (const client of refusals) client.socket.resume()

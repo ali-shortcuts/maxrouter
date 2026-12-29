@@ -1267,16 +1267,15 @@ export async function runDoctor({
     if (hasExecutable && !existingBrowser) {
       // A relative path is refused, never probed against the cwd.
       if (executableIssues.includes("relative")) executableFound = false
-      else try {
-        // A directory passes X_OK but is not a browser executable.
-        // X_OK is POSIX-only: Windows has no execute bit (the
-        // .exe shape and the ACL trust check above decide), and
-        // access(X_OK) there does not prove executability -- the
-        // same platform gate executableFile/requireSetupFile use.
-        executableFound = (await stat(options.executablePath)).isFile()
-        if (executableFound && platform !== "win32")
-          await access(options.executablePath, constants.X_OK)
-      } catch { executableFound = false }
+      else {
+        // Shared seam: a directory is not a browser executable,
+        // X_OK is POSIX-only (Windows has no execute bit; the
+        // .exe shape and ACL trust check above decide), and the
+        // execute-bit mode check keeps a simulated-linux leg
+        // correct on a win32 host.
+        executableFound =
+          await executableFile(options.executablePath, platform)
+      }
     }
     // authModes/guestEligible/manualGoogleStatus are read from the
     // mapping report, never from site.anonymous: an anonymous
