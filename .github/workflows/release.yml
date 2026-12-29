@@ -187,12 +187,12 @@ jobs:
           test -s sbom.cyclonedx.json
           # Owner rule: release title is exactly the two-number tag.
           # Refuse to attach assets to a mistitled release.
-          title=$(gh release view "$GITHUB_REF_NAME" --json name --jq .name)
+          title=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json name --jq .name)
           if [ "$title" != "$GITHUB_REF_NAME" ]; then
             echo "release title '$title' is not exactly '$GITHUB_REF_NAME'" >&2
             exit 1
           fi
-          gh release upload "$GITHUB_REF_NAME" "$tarball" sbom.cyclonedx.json --clobber
+          gh release upload "$GITHUB_REF_NAME" "$tarball" sbom.cyclonedx.json --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: publish to npm if configured
         env:
