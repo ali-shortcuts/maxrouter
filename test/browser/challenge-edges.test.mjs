@@ -26,12 +26,28 @@ function mockPage({ challengeUntilMs = 0, challengeAfterSendMs = 0, challengePat
     challengePattern ? challengePattern(state)
     : challengeUntilMs && Date.now() - startedAt < challengeUntilMs
     || challengeAfterSendMs && state.sentAt && Date.now() - state.sentAt < challengeAfterSendMs
+  // One persistent composer element, as in a real page: locator
+  // evaluate runs against the same node every time, so the composer
+  // identity stamp (H61-6) written by sendChat reads back on the
+  // same element instead of a fresh object per evaluate. Evaluate
+  // also forwards its argument, like Playwright's locator.evaluate.
+  const composerNode = {
+    isContentEditable: false, parentElement: null,
+    get value() { return state.composerValue },
+    set value(v) { state.composerValue = v },
+    get innerText() { return state.composerValue },
+    set innerText(v) { state.composerValue = v },
+    matches: () => false, getAttribute: () => null, closest: () => null,
+    dispatchEvent: () => true,
+    getBoundingClientRect: () =>
+      ({ width: 400, height: 40, left: 0, top: 0, right: 400, bottom: 40 })
+  }
   const control = (extra = {}) => {
     const locator = {
       filter: () => locator, count: async () => 1,
       isEditable: async () => composerEditable, isEnabled: async () => true,
       click: async () => {}, getAttribute: async () => null, innerText: async () => "",
-      evaluate: async (fn) => fn({ isContentEditable: false, value: state.composerValue, innerText: state.composerValue }),
+      evaluate: async (fn, arg) => fn(composerNode, arg),
       evaluateAll: async (fn, arg) => fn([], arg),
       ...extra
     }
@@ -161,9 +177,14 @@ test("challenge flap cannot extend the deadline indefinitely", { timeout: 15_000
     prompt: "hello", timeoutMs: 2500, captchaWaitMs: 1000,
     onSubmit: () => { state.submitted++ }
   }).then(() => null, (e) => e)
-  // Expiry may land in a flap-off gap: either precise code is honest,
-  // never a completion and never an indefinite extension.
-  expect(error.message).toMatch(/BROWSER_(CAPTCHA_REQUIRED|HOST_TURN_TIMEOUT)/)
+  // Expiry may land in a flap-off gap: CAPTCHA only while the
+  // challenge is still active; a cleared/stale challenge is the
+  // dispatched stall diagnostic (cycle 39 H38-5), never CAPTCHA
+  // resend guidance. Either precise code is honest, never a
+  // completion and never an indefinite extension.
+  expect(error.message).toMatch(
+    /BROWSER_(CAPTCHA_REQUIRED|HOST_TURN_TIMEOUT|RESPONSE_TIMEOUT)/)
+  expect(error.notDispatched).toBeUndefined()
   expect(Date.now() - started).toBeLessThan(6000)
   expect(state.sent).toBe(1)
 })

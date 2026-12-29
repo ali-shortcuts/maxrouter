@@ -35,9 +35,14 @@ hardlink or directory target is refused and never overwritten
 through the link. An `--out` that resolves to a canonical MaxRouter
 file — the monitor timeline or summary, a per-site diagnostics log,
 `browser.json`, the existing-browser token or another config file —
-or anywhere inside the MaxRouter config directory is refused with
-`BROWSER_BUG_MONITOR_TARGET_REFUSED` before anything is written, so
-one flag typo can never replace the evidence or the config.
+or anywhere inside the MaxRouter root, browser profile, checkpoint
+or config directories, or that names an existing file which is not
+a previous bug bundle, is refused with
+`BROWSER_BUG_MONITOR_TARGET_REFUSED` (naming the exact tree or file
+kind, its `innerStage` and the next step) before anything is
+written, so one flag typo can never replace the evidence, the
+config, a live profile or a checkpoint. A fresh path, or rewriting
+a previous bundle file, still works.
 
 ## Canonical monitor file names
 
@@ -79,7 +84,24 @@ Schema `maxrouter-bug-bundle-v1`, allowlist-only:
   never carried in).
 - Site status for the eight sites: mapping readiness, auth modes,
   browser class/channel, and the per-site bug-monitor view.
-- Doctor check results as `id`/`ok`/`warning` only.
+- Doctor check results as `id`/`ok`/`warning` plus the screened
+  exact `code`/`innerStage`/`why`/`nextStep` guidance when present.
+
+The bundle is one consistent snapshot: doctor runs first, then the
+monitor export/events and per-site diagnostics are read twice and
+shipped only when both passes agree exactly, so a concurrent append
+cannot tear the evidence (a diagnostics failure the summary denies).
+If the evidence never stabilizes, collection fails with
+`BROWSER_BUG_BUNDLE_SNAPSHOT_UNSTABLE`
+(`innerStage=bundle-snapshot-verify`) and the next step instead of
+writing a torn bundle. Every projected token/code/stage/tally/
+guidance field is also screened for secret-shaped values (known
+token prefixes, long opaque/hex/digit runs), and the structural
+diagnostics fields (composer tag, button role/type/position) are
+allowlisted to their legitimate vocabulary, so a planted or
+hand-edited diagnostics line cannot ride a credential into the
+shareable file; exact diagnosis values such as
+`authState: "password-form"` still cross.
 
 ## What it never contains
 

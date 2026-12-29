@@ -9,10 +9,14 @@ on:
   release:
     types: [published]
 
+# Least privilege by job (H21-4): the build job below executes
+# dependency and test code, so it holds read-only tokens only. The
+# write/id-token permissions live solely on the publish job, which
+# runs no checkout, dependency or test code and only uploads the
+# exact artifact the build job produced.
 permissions:
-  contents: write # to attach the tarball + SBOM to the GitHub release
+  contents: read
   checks: read # to verify the exact commit's CI check runs are green
-  id-token: write # OIDC for npm provenance
   actions: read
 
 jobs:
@@ -22,11 +26,18 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Later steps execute dependency and test code (npm ci,
+          # build, unit suite) under read-only permissions; still do
+          # not leave the checkout credential in .git/config where
+          # executed code could read it.
+          persist-credentials: false
 
       # CI-green gate: a release may only ship from the exact commit
-      # whose CI (all 22 required checks: unit matrix, audits,
-      # DSH types, 12 browser shards, Windows browser smoke, tarball
-      # smoke on Ubuntu and Windows) completed green. The browser suite is
+      # whose CI (all 23 required checks: unit matrix, audits,
+      # DSH types, 12 browser shards, Windows browser smoke, Windows
+      # PowerShell scripts, tarball smoke on Ubuntu and Windows)
+      # completed green. The browser suite is
       # deliberately not re-run in this job (see below), so this
       # gate is what makes that safe: no green CI for this SHA, no
       # release. Opt-in review jobs are not required checks.
@@ -35,7 +46,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" \
+          # filter=all, not the API default (latest): a newer
+          # skipped run (e.g. a docs-only classification on the same
+          # commit) must not hide the older green run from the gate
+          # script, which itself ignores skipped duplicates and
+          # requires the latest non-skipped run to be a success.
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100&filter=all" \
             --paginate \
             --jq '.check_runs[] | [.id, .name, .status, (.conclusion // "")] | @tsv' \
             > "$RUNNER_TEMP/check-runs.tsv"
@@ -115,7 +131,47 @@ jobs:
           node "$GITHUB_WORKSPACE/scripts/package-smoke.mjs" "$CONSUMER"
 
       - name: SBOM
-        run: npm sbom --sbom-format cyclonedx --omit dev > sbom.cyclonedx.json
+        run: |
+          npm sbom --sbom-format cyclonedx --omit dev > sbom.cyclonedx.json
+          # Fail the release here, not on the owner's machine: the
+          # self-updater refuses a malformed, empty, wrong-identity
+          # or path/credential-carrying SBOM, so prove the exact
+          # asset before it can attach to the release.
+          version=$(node -p "require('./package.json').version")
+          node scripts/validate-sbom.mjs sbom.cyclonedx.json "$version"
+
+      - name: hand the exact release assets to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: |
+            maxrouter-*.tgz
+            sbom.cyclonedx.json
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: publish ${{ github.ref_name }}
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # to attach the tarball + SBOM to the GitHub release
+      id-token: write # OIDC for npm provenance
+      actions: read # to download the build job's artifact
+    steps:
+      # No checkout and no dependency/test code in this job: it only
+      # downloads the build job's exact artifact and uploads it.
+      - name: download the exact release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name release-assets --dir .
+          ls -l "maxrouter-${GITHUB_REF_NAME#v}.tgz" sbom.cyclonedx.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
 
       # Exact asset names only, no glob: a stray tarball in the
       # workspace must never attach to the release. Uploading assets
@@ -127,8 +183,15 @@ jobs:
         run: |
           set -euo pipefail
           tarball="maxrouter-${GITHUB_REF_NAME#v}.tgz"
-          test -f "$tarball"
-          test -f sbom.cyclonedx.json
+          test -s "$tarball"
+          test -s sbom.cyclonedx.json
+          # Owner rule: release title is exactly the two-number tag.
+          # Refuse to attach assets to a mistitled release.
+          title=$(gh release view "$GITHUB_REF_NAME" --json name --jq .name)
+          if [ "$title" != "$GITHUB_REF_NAME" ]; then
+            echo "release title '$title' is not exactly '$GITHUB_REF_NAME'" >&2
+            exit 1
+          fi
           gh release upload "$GITHUB_REF_NAME" "$tarball" sbom.cyclonedx.json --clobber
 
       - name: publish to npm if configured
@@ -168,7 +231,9 @@ jobs:
           unset NPM_PUBLISH_TOKEN
           tarball="./maxrouter-${GITHUB_REF_NAME#v}.tgz"
           test -f "$tarball"
-          version="$(node -p "require('./package.json').version")"
+          # No checkout in this job; the build job already proved
+          # the tag is the two-number form of package.json's version.
+          version="${GITHUB_REF_NAME#v}.0"
           tag=latest
           if [[ "$version" == *-* ]]; then tag=next; fi
           # Rerun-safety: if a previous run published this exact

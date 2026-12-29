@@ -4,7 +4,7 @@
 
 ## Verification
 
-- [ ] `bun test` is green (UTC and a non-UTC timezone)
+- [ ] `npm run test:unit` is green (UTC and a non-UTC timezone); browser fixtures: `npm run test:browser` or the CI browser shards
 - [ ] `npm run typecheck` is green
 - [ ] the package job proves the tarball loads (CI does this)
 

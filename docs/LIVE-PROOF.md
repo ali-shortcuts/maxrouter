@@ -1,5 +1,7 @@
 # Clean install and live proof on the owner's Windows
 
+Current version: 0.8 (latest release: 0.8).
+
 This is the exact owner runbook for the first clean install after the
 0.8 merge and release, and for proving MaxRouter live on the owner's
 own Windows machine. Every command, path and tool name below was
@@ -42,7 +44,7 @@ verified in Magpie**, and Magpie documents no stable on-disk plugin
 directory, so it gives no path to the bundled `extension/` folder,
 setup script or CLI. The extension and CLI steps below therefore use
 a known-path copy: the release tarball
-(`maxrouter-0.8.tgz` from the GitHub release, once published) or a
+(download `maxrouter-0.8.tgz` from the v0.8 GitHub release) or a
 git clone. Either copy is the same code; keep its folder permanently
 where you put it, because the native host points into it.
 

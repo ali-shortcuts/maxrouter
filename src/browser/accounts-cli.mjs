@@ -8,15 +8,9 @@ import { AccountManagement, accountConnectCommand } from "./account-management.m
 import { AccountRegistryStore } from "./accounts.mjs"
 import { readHarnessConnections, forgetConnection } from "./harness.mjs"
 import { SITES } from "./sites.mjs"
+import { ACCOUNTS_CLI_USAGE } from "./accounts-cli-usage.mjs"
 
-export const ACCOUNTS_CLI_USAGE = [
-  "maxrouter accounts list [site-id] [--json]",
-  "maxrouter accounts add <site-id> [--label <label>] [--disabled] [--json]",
-  "maxrouter accounts rename <site-id> <slot> <label> [--json]",
-  "maxrouter accounts enable|disable|set-active <site-id> <slot> [--json]",
-  "maxrouter accounts remove <site-id> <slot> --confirm (--keep-profile | --delete-profile) [--json]",
-  "maxrouter connect <site-id> --account <slot> [--google | --cookies]"
-].join("\n")
+export { ACCOUNTS_CLI_USAGE }
 
 const usage = (detail) => {
   const error = new Error(`USAGE_ERROR: ${detail}`)
@@ -54,7 +48,11 @@ export function parseAccountsArgs(argv) {
       const [siteId, ...flags] = args
       let label, disabled = false
       for (let i = 0; i < flags.length; i++) {
-        if (flags[i] === "--label" && flags[i + 1] !== undefined && label === undefined)
+        // A flag-shaped label value is a missing label, never a
+        // label (H20-16): "--label --json" must not mint an
+        // account literally labelled with a flag.
+        if (flags[i] === "--label" && flags[i + 1] !== undefined
+          && !flags[i + 1].startsWith("--") && label === undefined)
           label = flags[++i]
         else if (flags[i] === "--disabled" && !disabled) disabled = true
         else throw usage("accounts add accepts --label <label> and --disabled")
@@ -77,14 +75,18 @@ export function parseAccountsArgs(argv) {
       const confirm = flags.includes("--confirm")
       const keep = flags.includes("--keep-profile")
       const del = flags.includes("--delete-profile")
+      // Duplicate flags refuse (P13), like add's --label/--disabled.
       if (flags.some((flag) => !["--confirm", "--keep-profile", "--delete-profile"].includes(flag))
+        || new Set(flags).size !== flags.length
         || keep === del)
         throw usage("accounts remove needs exactly one of --keep-profile / --delete-profile")
       return { action, siteId: checkedSite(siteId), slot: checkedSlot(slot),
         confirm, profileDisposition: del ? "delete" : "retain", json }
     }
     default:
-      throw usage(`unknown accounts subcommand: ${action}\n${ACCOUNTS_CLI_USAGE}`)
+      // Never echo argv (H20-16): the unknown token may be a
+      // pasted secret; the usage shape is the whole answer.
+      throw usage(`unknown accounts subcommand\n${ACCOUNTS_CLI_USAGE}`)
   }
 }
 

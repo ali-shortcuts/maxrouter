@@ -219,12 +219,19 @@ describe("audit C: rename uses the Windows transient retry", () => {
     async () => {
     const { root, installRoot, stateDir } = await makeInstall()
     try {
-      let calls = 0
+      // Fail the first rename that lands in the install tree
+      // (the apply rename). Earlier renames write the backup
+      // marker/journal in the state directory (H63-8/H69-9);
+      // failing those refuses before any install mutation with
+      // a different exact verdict, which is not this test.
+      let targetCalls = 0
       const renameImpl = async (from, to) => {
-        calls++
-        if (calls === 1) {
-          const error = new Error("held open"); error.code = "EPERM"
-          throw error
+        if (to.endsWith(join("install", "package.json"))) {
+          targetCalls++
+          if (targetCalls === 1) {
+            const error = new Error("held open"); error.code = "EPERM"
+            throw error
+          }
         }
         return rename(from, to)
       }
@@ -234,7 +241,7 @@ describe("audit C: rename uses the Windows transient retry", () => {
         platform: "linux", renameImpl
       })).rejects.toThrow("SELF_UPDATE_APPLY_FAILED")
       // One failed apply rename + one rollback rename, no retries.
-      expect(calls).toBe(2)
+      expect(targetCalls).toBe(2)
       expect(JSON.parse(await readFile(
         join(installRoot, "package.json"), "utf8")).version).toBe("0.6.0")
     } finally { await rm(root, { recursive: true, force: true }) }
@@ -383,7 +390,10 @@ describe("audit C: native host process verdicts", () => {
       expect(status).toMatchObject({ state: "failed", stage: "token",
         code: "EXISTING_BROWSER_NOT_SET_UP", exitCode: 2 })
     } finally { await rm(root, { recursive: true, force: true }) }
-  })
+    // One real native-host node process: measured 712ms at
+    // load ~11; single-spawn precedent is 30000
+    // (validate-sbom), lane load ~20-27 exceeds 5s default.
+  }, 30000)
   test("invalid token: exit 3, token value never echoed", async () => {
     const { root, configDir, start } =
       await spawnHost({ tokenBody: "planted-token-value\n" })
@@ -398,7 +408,9 @@ describe("audit C: native host process verdicts", () => {
       expect(status).not.toContain("planted-token-value")
       expect(JSON.parse(status).exitCode).toBe(3)
     } finally { await rm(root, { recursive: true, force: true }) }
-  })
+    // One real native-host node process: measured 1031ms at
+    // load ~11; see the missing-token budget note above.
+  }, 30000)
   test("claim lost: exit 4, serving status kept; popup invalid answered",
     async () => {
     const { root, configDir, start } =
@@ -436,16 +448,23 @@ describe("audit C: native host process verdicts", () => {
           extra: true }))
       first.child.stdin.write(encodeNativeMessage(
         { type: "popup-export", requestId: "bad" }))
+      // Precision fields ride with the refusal (cycle 30): exact
+      // inner stage + rejected field, never a bare code.
       expect(await replies).toEqual([
         { type: "popup-result", requestId: "popup-12345678",
-          ok: false, error: "EXISTING_BROWSER_POPUP_REQUEST_INVALID" },
+          ok: false, error: "EXISTING_BROWSER_POPUP_REQUEST_INVALID",
+          errorStage: "request-shape", field: "unknown-field" },
         { type: "popup-result", requestId: "invalid",
-          ok: false, error: "EXISTING_BROWSER_POPUP_REQUEST_INVALID" }
+          ok: false, error: "EXISTING_BROWSER_POPUP_REQUEST_INVALID",
+          errorStage: "request-shape", field: "requestId" }
       ])
     } finally {
       first.child.stdin.end()
       first.child.kill()
       await rm(root, { recursive: true, force: true })
     }
-  })
+    // Two real native-host node processes plus a 10s popup
+    // reply timer already past the 5s test default; measured
+    // 1259ms at load ~11. Assertions unchanged.
+  }, 30000)
 })

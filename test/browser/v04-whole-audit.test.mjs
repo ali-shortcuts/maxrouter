@@ -155,14 +155,13 @@ describe("existing-browser paths and chat contract", () => {
     const first = await runtime.chatTurn(EXISTING_BROWSER_PROFILE_ID,
       body(), undefined, { key: "conv-1", agent: "a" })
     expect(first.text).toBe("OK")
-    await expect(runtime.chatTurn(EXISTING_BROWSER_PROFILE_ID,
-      body(), undefined, { key: "conv-2", agent: "b" }))
-      .rejects.toThrow("BROWSER_CONVERSATION_CONFLICT")
-    // Closing the active conversation frees the tab for a new one.
-    await runtime.closeConversation(EXISTING_BROWSER_PROFILE_ID, "conv-1", "a")
+    // A second conversation cannot mix into the one tab: it rolls
+    // the tab onto a fresh thread and dispatches live instead of
+    // conflicting with the stale lock (lane 3).
     const second = await runtime.chatTurn(EXISTING_BROWSER_PROFILE_ID,
       body(), undefined, { key: "conv-2", agent: "b" })
     expect(second.text).toBe("OK")
+    expect(second.cached).toBe(false)
     await runtime.dispose()
   })
 })
@@ -213,7 +212,10 @@ describe("cookie import and DSH error surfacing", () => {
 describe("existing-browser setup and doctor", () => {
   test("invalid setup input writes nothing; valid setup is owner-only and idempotent", async () => {
     await withConfig({}, async (dir) => {
-      const home = join(dir, "home")
+      // Setup refuses a config pin that is a parent of home
+      // (H49-2/H81-3), so the fixture home is a sibling root,
+      // never inside the config dir.
+      const home = await mkdtemp(join(tmpdir(), "maxrouter-audit-home-"))
       await expect(setupExistingBrowser({
         extensionId: "not-an-id", browser: "chrome",
         env: { ...process.env }, home, platform: process.platform,
@@ -241,6 +243,7 @@ describe("existing-browser setup and doctor", () => {
       })
       expect(await readFile(join(dir, "existing-browser.token"), "utf8"))
         .toBe(token)
+      await rm(home, { recursive: true, force: true })
     })
   })
   test("doctor reports existing-browser sites honestly, no cookie auth mode", async () => {

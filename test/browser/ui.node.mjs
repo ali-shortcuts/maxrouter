@@ -1,13 +1,11 @@
 // Real Chromium tests against a LOCAL fixture, not a live-provider claim.
 // Set MAXROUTER_TEST_CHROMIUM to a browser executable or install with
 // npx playwright-core install chromium. No Google account is used here.
+import { uiShard } from "./ui-shard.mjs"
 import { before, after, test as nodeTest } from "node:test"
 // CI shards this long file by registration order across runners
-// (MAXROUTER_UI_SHARD=i/N); unset runs every test locally.
-const uiShardMatch = /^(\d+)\/(\d+)$/.exec(process.env.MAXROUTER_UI_SHARD || "")
-const uiShard = uiShardMatch && Number(uiShardMatch[1]) >= 1
-  && Number(uiShardMatch[1]) <= Number(uiShardMatch[2])
-  ? uiShardMatch : null
+// (MAXROUTER_UI_SHARD=i/N, validated in ui-shard.mjs); unset runs
+// every test locally.
 let uiTestIndex = 0
 const test = (name, ...args) => {
   const index = uiTestIndex++
@@ -70,6 +68,17 @@ function html({ neverDone = false, siteError = false, ambiguous = false, resetMo
     const prompt=document.getElementById('prompt').value;
     window.recordSubmit?.({prompt,model:document.getElementById('models').value});
     document.getElementById('busy').hidden=false;
+    // Real chat sites render the submitted user bubble beside the
+    // answer. Without it (and with the composer never cleared) the
+    // only dispatch-bound evidence was sampling the 350 ms busy
+    // window, which a loaded CI runner can miss entirely, failing
+    // the serving gate with BROWSER_CONVERSATION_CONFLICT (or, with
+    // no done marker, losing the terminal leg entirely). The echo
+    // plus the cleared composer are persistent evidence, exactly as
+    // on a real chat site; tests that specifically prove the
+    // retained-composer path restore the draft after dispatch.
+    const echo=document.createElement('div'); echo.className='user-echo'; echo.textContent=prompt; document.getElementById('answers').append(echo);
+    document.getElementById('prompt').value='';
     const answer=document.createElement('div'); answer.className='answer'; answer.textContent='par'; document.getElementById('answers').append(answer);
     setTimeout(()=>{
       answer.textContent='Fixture answer';
@@ -77,6 +86,11 @@ function html({ neverDone = false, siteError = false, ambiguous = false, resetMo
       if (${siteError}) document.getElementById('error').hidden=false;
       if (!${neverDone}) document.getElementById('busy').hidden=true;
     },${generationMs});
+    // neverDone means generation never completes: the answer keeps
+    // streaming. A final-looking stable answer beside a stuck busy
+    // marker is the busy-stuck shape reconciliation legitimately
+    // serves after its silence proof, which is not this fixture.
+    if (${neverDone}) setInterval(()=>{ answer.textContent += '.'; }, 1000);
   };
   </script>`
 }
@@ -114,6 +128,19 @@ function customPickerHtml({ asyncNewChatMs = 700, generationMs = 2000, conversat
   };
   document.getElementById('send').onclick = () => {
     window.recordSubmit?.({ model: current });
+    // Slow-model variant only: real chat sites render the submitted
+    // user bubble beside the answer, and uncertain-turn
+    // reconciliation binds a landed answer to its dispatch through
+    // that prompt echo. Without it the landed slow answer is
+    // correctly refused as unbound (BROWSER_TURN_UNCERTAIN) no
+    // matter how long the test waits, so round 3 could never serve
+    // it. Scoped to this variant so other custom-picker fixtures
+    // keep their exact DOM shape.
+    if (${slowModelIndex} >= 0) {
+      const echo = document.createElement('div'); echo.className = 'user-echo';
+      echo.textContent = document.getElementById('prompt').value;
+      document.getElementById('answers').append(echo);
+    }
     document.getElementById('prompt').value = '';
     ${conversationLayout ? "trigger.hidden = true; menu.hidden = true; document.getElementById('heading').hidden = false; document.getElementById('prompt').placeholder = 'Reply...';" : ""}
     ${newChatAfterAnswer === "hidden" ? "document.getElementById('new').hidden = true;" : ""}
@@ -461,6 +488,10 @@ async function gemmaFixture({ noNewAnswer = false, preExisting = 0, picker = fal
     window.recordSubmit?.({prompt:document.querySelector('textarea').value});
     const stop=document.querySelector('[aria-label^="Stop"]');
     stop.hidden=false;
+    // Submitted user bubble: persistent dispatch-bound evidence, as
+    // in the basic fixture (busy alone is a 350 ms sampling race).
+    const echo=document.createElement('div'); echo.className='user-echo'; echo.textContent=document.querySelector('textarea').value; document.getElementById('answers').append(echo);
+    document.querySelector('textarea').value='';
     if (!${noNewAnswer}) {
       const answer=document.createElement('div'); answer.className='chat-markdown bg-transparent text-foreground'; answer.textContent='par'; document.getElementById('answers').append(answer);
       setTimeout(()=>{ answer.textContent='OK'; stop.hidden=true; },350);
@@ -716,7 +747,14 @@ test("freshChat waits out an async SPA new-chat transition", async () => {
   } finally { await context.close() }
 })
 test("rapid model-test sequence completes including a retest and a concurrent burst", async () => {
-  const { context, page, submissions } = await fixture({ asyncNewChatMs: 700 })
+  // Generation lasts 2 s so the busy window is reliably sampled
+  // even when host load stretches the completion poll period past
+  // the default 350 ms fixture window: a missed busy marker drops
+  // completion into the weakest-evidence 8 s stability class,
+  // which beside slow preparation outlives the 15 s host budget
+  // although the answer landed (ui-7/9 timeout). Assertions and
+  // the host budget are unchanged.
+  const { context, page, submissions } = await fixture({ asyncNewChatMs: 700, generationMs: 2000 })
   const runtime = new BrowserRuntime("duckai", { selectors, timeoutMs: 15000 })
   runtime.context = async () => context // Only the test injects a real local fixture browser.
   const profile = newProfileId()
@@ -1316,7 +1354,7 @@ test("loader surfaces the staged UI wait and runtime stage, and never leaks raw 
     assert.equal(unstaged.status, 502)
     const unstagedBody = await unstaged.json()
     assert.equal(unstagedBody.error.code, "BROWSER_UI_TIMEOUT")
-    assert.match(unstagedBody.error.message, /^BROWSER_UI_TIMEOUT: stage send-and-wait state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,guardSaturated[01],pages\d+\. Check the browser window and selector mapping; no automatic retry was sent\.$/)
+    assert.match(unstagedBody.error.message, /^BROWSER_UI_TIMEOUT: stage send-and-wait state=lane\d+\/\d+,gate\d+,entries\d+,warm\d+,uncertain\d+,guardSaturated[01],pages\d+\. No automatic retry was sent\. Check the bug monitor record for this exact code and stage before sending a new deliberate request\.$/)
     assert.ok(!JSON.stringify(unstagedBody).includes("secret-selector"))
     assert.ok(!JSON.stringify(unstagedBody).includes("private.example"))
   } finally {
@@ -1428,6 +1466,15 @@ test("an always-disabled Stop never supplies false completion evidence", async (
   const { context, page, submissions } = await fixture()
   try {
     await page.locator("#busy").evaluate((node) => { node.outerHTML = '<button id="busy" disabled>Stop</button>' })
+    // This test proves the no-terminal-evidence path: keep the
+    // dispatched draft in the composer (the basic fixture now
+    // clears it like a real site, which would legitimately serve
+    // via the fast-completion leg instead).
+    await page.evaluate(() => document.addEventListener("click", (event) => {
+      if (event.target.id !== "send") return
+      const draft = document.getElementById("prompt").value
+      setTimeout(() => { document.getElementById("prompt").value = draft }, 0)
+    }, true))
     await assert.rejects(sendChat(page, site, selectors, { prompt: "fixture only", timeoutMs: 12000 }), /BROWSER_RESPONSE_TIMEOUT/)
     assert.equal(submissions.length, 1)
   } finally { await context.close() }
@@ -1966,6 +2013,7 @@ test("new live-flow runner proves runtime same-tab continuation and cached retry
       document.querySelector('[aria-label="Send message"]').onclick=()=>{
         window.recordTest(document.querySelector('textarea').value);
         document.querySelector('[aria-label="Stop"]').hidden=false;
+        const echo=document.createElement('div');echo.className='user-echo';echo.textContent=document.querySelector('textarea').value;document.querySelector('main').append(echo);document.querySelector('textarea').value='';
         setTimeout(()=>{
           const reasoning=document.createElement('div');reasoning.className='chat-markdown border-l text-muted-foreground';reasoning.textContent='Fixture reasoning, not the answer';document.querySelector('main').append(reasoning);
           const a=document.createElement('div');a.className='chat-markdown bg-transparent text-foreground';a.textContent='DONE';document.querySelector('main').append(a);document.querySelector('[aria-label="Stop"]').hidden=true},300)
@@ -2029,6 +2077,7 @@ test("terminal state must persist with stable text; a brief Stop gap cannot retu
         window.recordSubmit({ prompt: document.getElementById("prompt").value })
         const busy = document.getElementById("busy")
         busy.hidden = false
+        const echo = document.createElement("div"); echo.className = "user-echo"; echo.textContent = document.getElementById("prompt").value; document.getElementById("answers").append(echo); document.getElementById("prompt").value = ""
         const answer = document.createElement("div"); answer.className = "answer"; answer.textContent = "Partial"; document.getElementById("answers").append(answer)
         setTimeout(() => { busy.hidden = true }, 200)
         setTimeout(() => { busy.hidden = false }, 350)
@@ -2102,7 +2151,7 @@ test("an already-open reviewed model picker is read, not toggled closed", async 
   const custom = { ...selectors, modelSelect: undefined, modelTrigger: "#open-picker", modelOptions: '[role="menuitemradio"]', modelIdAttribute: "data-testid" }
   try {
     await page.locator("body").evaluate((body) => {
-      body.insertAdjacentHTML("beforeend", '<button id="open-picker" aria-expanded="true">Models</button><section id="open-options"><button role="menuitemradio" data-testid="a" aria-checked="true">A</button></section>')
+      body.insertAdjacentHTML("beforeend", '<button id="open-picker" aria-expanded="true" aria-controls="open-options">Models</button><section id="open-options" role="menu"><button role="menuitemradio" data-testid="a" aria-checked="true">A</button></section>')
       window.triggerClicks = 0
       const trigger = document.getElementById("open-picker"), menu = document.getElementById("open-options")
       trigger.onclick = () => { window.triggerClicks++; menu.hidden = !menu.hidden; trigger.setAttribute("aria-expanded", String(!menu.hidden)) }
@@ -2257,6 +2306,11 @@ test("disappearing explicit Done resets completion settling even without a busy 
     await page.locator("#send").evaluate((send) => {
       send.onclick = () => {
         window.recordSubmit({ prompt: document.getElementById("prompt").value })
+        // User bubble: with busy unmapped and the composer retained,
+        // the echo is the dispatch-bound evidence for serving.
+        const echo = document.createElement("div"); echo.className = "user-echo"
+        echo.textContent = document.getElementById("prompt").value
+        document.getElementById("answers").append(echo)
         const answer = document.createElement("div")
         answer.className = "answer"
         answer.innerHTML = '<span class="text">Partial answer</span><span class="done" aria-label="Done"></span>'
@@ -2664,7 +2718,7 @@ test("MCP agent tools use actual browser runtime, isolate agent conversations an
   }
 })
 
-test("MCP agent recovers a new Duck.ai session only on a safe same-origin reopened tab", async () => {
+test("MCP agent never adopts a reopened user tab; explicit refresh opens a managed tab", async () => {
   const { BrowserHarness } = await import("../../src/browser/harness.mjs")
   const { createMcpServer } = await import("../../src/browser/mcp.mjs")
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js")
@@ -2716,6 +2770,20 @@ test("MCP agent recovers a new Duck.ai session only on a safe same-origin reopen
     assert.equal(submissions.length, 1, "the previous turn is never replayed on a different page")
     const reopened = await context.newPage()
     await reopened.goto(site.url)
+    // H44-3: the reopened tab is unmanaged — never adopted for
+    // chat/catalogue and never navigated. Chat refuses precise
+    // until an explicit model refresh opens MaxRouter's own
+    // managed catalogue tab in the still-open window.
+    const refused = await client.callTool({ name: "maxrouter_chat", arguments: {
+      ...firstInput, conversationId: "mcp-session-two",
+      messages: [{ role: "user", content: "independent local MCP fixture turn" }]
+    } })
+    assert.equal(refused.isError, true)
+    assert.match(JSON.parse(refused.content[0].text).error, /^BROWSER_SESSION_TAB_CLOSED/)
+    assert.equal(submissions.length, 1)
+    runtime.contexts.set(profile, context)
+    await runtime.models(profile, undefined, { forceRefresh: true })
+    assert.notEqual(runtime.cataloguePages.get(profile), reopened)
     const second = await call("maxrouter_chat", {
       ...firstInput, conversationId: "mcp-session-two",
       messages: [{ role: "user", content: "independent local MCP fixture turn" }]
@@ -3029,6 +3097,7 @@ async function gemmaProductionFixture({ markerReplies = false } = {}) {
         const finals=document.querySelectorAll('.chat-markdown.bg-transparent.text-foreground');
         const answer=${markerReplies}?'ORCHID':finals.length===0?'Fixture answer 1':finals.length===1&&finals[0].textContent==='Fixture answer 1'?'Fixture answer 2':'Invalid fixture history';
         window.recordGemmaTurn({prompt:input.value,model:trigger.textContent});stop.hidden=false;
+        const echo=document.createElement('div');echo.className='user-echo';echo.textContent=input.value;document.querySelector('main').append(echo);input.value='';
         const reasoning=document.createElement('div');reasoning.className='chat-markdown reasoning';reasoning.textContent='Reasoning must not be returned';document.querySelector('main').append(reasoning);
         const final=document.createElement('div');final.className='chat-markdown bg-transparent text-foreground';final.textContent='Partial';document.querySelector('main').append(final);
         setTimeout(()=>{final.textContent=answer;stop.hidden=true},350);
@@ -3277,15 +3346,32 @@ for (const id of ["t3-chat"]) {
 for (const lateRender of ["text", "duplicate", "busy", "error", "done"]) {
   test(`final ${lateRender} render during history validation is not returned or cached as a stale success`, async () => {
     const { context, submissions } = await fixture()
+    // The done variant proves the retained-composer path: with the
+    // done marker removed during validation and no busy mapped, a
+    // retained draft must time out, never serve. The basic fixture
+    // clears the composer like a real site, so restore the draft
+    // after each dispatch in this variant only.
     if (lateRender === "done") await context.addInitScript(() => {
-      window.addEventListener("DOMContentLoaded", () => document.getElementById('send').addEventListener('click', () => {
-        const answer = document.querySelector('.answer:last-child')
-        setTimeout(() => answer.insertAdjacentHTML('beforeend', '<span class="fixture-done" style="display:inline-block;width:10px;height:10px"></span>'), 450)
-      }))
+      window.addEventListener("DOMContentLoaded", () => {
+        document.addEventListener('click', (event) => {
+          if (event.target.id !== 'send') return
+          const draft = document.getElementById('prompt').value
+          setTimeout(() => { document.getElementById('prompt').value = draft }, 0)
+        }, true)
+        document.getElementById('send').addEventListener('click', () => {
+          const answer = document.querySelector('.answer:last-child')
+          setTimeout(() => answer.insertAdjacentHTML('beforeend', '<span class="fixture-done" style="display:inline-block;width:10px;height:10px"></span>'), 450)
+        })
+      })
     })
     // The connected tab was already loaded: initialization scripts no
     // longer rely on the runtime creating another document for every chat.
     if (lateRender === "done") await context.pages()[0].evaluate(() => {
+      document.addEventListener('click', (event) => {
+        if (event.target.id !== 'send') return
+        const draft = document.getElementById('prompt').value
+        setTimeout(() => { document.getElementById('prompt').value = draft }, 0)
+      }, true)
       document.getElementById('send').addEventListener('click', () => {
         const answer = document.querySelector('.answer:last-child')
         setTimeout(() => answer.insertAdjacentHTML('beforeend', '<span class="fixture-done" style="display:inline-block;width:10px;height:10px"></span>'), 450)
@@ -3301,34 +3387,51 @@ for (const lateRender of ["text", "duplicate", "busy", "error", "done"]) {
       const page = runtime.pool(profile).entries.get(first.conversationId).page
       const locate = page.locator.bind(page)
       let injected = false
+      const injectLateRender = async (answers) => {
+        // Inject only once the second answer exists, so the late
+        // render lands during final history validation, never
+        // pre-dispatch.
+        if (injected || await answers.count() <= 1) return
+        injected = true
+        await page.evaluate((kind) => {
+          const current = document.querySelectorAll('.answer')[1]
+          if (kind === "duplicate") current.after(current.cloneNode(true))
+          else if (kind === "error") document.getElementById('error').hidden = false
+          else if (kind === "done") current.querySelector('.fixture-done').remove()
+          else if (kind === "text") current.textContent = "Late complete final answer"
+          else {
+            document.getElementById('busy').hidden = false
+            current.textContent = "Late partial render"
+            setTimeout(() => { current.textContent = "Late complete final answer"; document.getElementById('busy').hidden = true }, 250)
+          }
+        }, lateRender)
+      }
       page.locator = (selector, ...args) => {
         const raw = locate(selector, ...args)
         if (selector !== selectors.assistant) return raw
         return { filter: (options) => {
           const answers = raw.filter(options)
-          return { count: () => answers.count(), evaluateAll: (...args) => answers.evaluateAll(...args), nth: (index) => {
+          return { count: () => answers.count(), evaluateAll: async (...args) => {
+            const value = await answers.evaluateAll(...args)
+            // assertAnswerHistory hashes in-page via evaluateAll
+            // with arg {offset,count,cap}; readAnswerTextAt passes
+            // {index,cap} and the final snapshot a bare cap number,
+            // so keying on that shape lands the injection during
+            // final history validation, after the real hashes are
+            // read. A non-array result means crypto.subtle was
+            // unavailable in-page: leave injection to the innerText
+            // fallback hook below, as before.
+            const arg = args[1]
+            if (Array.isArray(value) && arg && typeof arg === "object"
+              && "offset" in arg && "count" in arg && "cap" in arg)
+              await injectLateRender(answers)
+            return value
+          }, nth: (index) => {
             const answer = answers.nth(index)
             if (index !== 0) return answer
             return { innerText: async (...args) => {
               const value = await answer.innerText(...args)
-              // Inject only once the second answer exists, so the late
-              // render lands during final history validation, never
-              // pre-dispatch.
-              if (!injected && await answers.count() > 1) {
-                injected = true
-                await page.evaluate((kind) => {
-                  const current = document.querySelectorAll('.answer')[1]
-                  if (kind === "duplicate") current.after(current.cloneNode(true))
-                  else if (kind === "error") document.getElementById('error').hidden = false
-                  else if (kind === "done") current.querySelector('.fixture-done').remove()
-                  else if (kind === "text") current.textContent = "Late complete final answer"
-                  else {
-                    document.getElementById('busy').hidden = false
-                    current.textContent = "Late partial render"
-                    setTimeout(() => { current.textContent = "Late complete final answer"; document.getElementById('busy').hidden = true }, 250)
-                  }
-                }, lateRender)
-              }
+              await injectLateRender(answers)
               return value
             } }
           } }
@@ -3939,6 +4042,7 @@ test("Duck production checked custom picker selects each requested UI identity o
     send.onclick = () => {
       window.recordDuckFixture(document.querySelector('[aria-checked="true"]').getAttribute('data-testid'))
       busy.hidden = false
+      const echo = document.createElement('div'); echo.className = 'user-echo'; echo.textContent = input.value; document.querySelector('main').append(echo); input.value = ''
       document.querySelector('main').insertAdjacentHTML('beforeend', '<article><h3 data-response-heading="active">Duck.ai said</h3><div><div class="space-y-4 whitespace-normal">Partial</div></div></article>')
       setTimeout(() => { document.querySelector('main article:last-child .space-y-4').textContent = 'Synthetic duck answer'; busy.hidden = true }, 350)
     }
@@ -4073,8 +4177,10 @@ test("fresh runtime per model test serializes on the shared tab", async () => {
 })
 
 // With no completed warm probe to reuse, a closed connected tab remains
-// a retained stop. A same-origin tab the user explicitly reopens is adopted.
-test("user-reopened same-origin tab is adopted after the connected tab closes", async () => {
+// a retained stop. A same-origin tab the user explicitly reopens is
+// unmanaged: never adopted or navigated (H44-3); an explicit model
+// refresh opens MaxRouter's own managed catalogue tab instead.
+test("user-reopened same-origin tab is never adopted after the connected tab closes", async () => {
   const { context, page, submissions } = await fixture({ customPicker: true, generationMs: 800 })
   const runtime = new BrowserRuntime("duckai", { selectors: customSelectors, timeoutMs: 60_000 })
   runtime.context = async () => context
@@ -4087,6 +4193,11 @@ test("user-reopened same-origin tab is adopted after the connected tab closes", 
     await assert.rejects(runtime.chatTurn(profile, probe("Model A")), /BROWSER_SESSION_TAB_CLOSED/)
     const reopened = await context.newPage()
     await reopened.goto(site.url)
+    await assert.rejects(runtime.chatTurn(profile, probe("Model B")), /BROWSER_SESSION_TAB_CLOSED/)
+    assert.deepEqual(submissions, [])
+    runtime.contexts.set(profile, context)
+    await runtime.models(profile, undefined, { forceRefresh: true })
+    assert.notEqual(runtime.cataloguePages.get(profile), reopened)
     assert.equal((await runtime.chatTurn(profile, probe("Model B"))).text, "OK")
     assert.deepEqual(submissions.map((entry) => entry.model), [1])
   } finally { await runtime.dispose().catch(() => {}); await context.close() }
@@ -4539,7 +4650,9 @@ test("duck production pushback: rate-limit after round 2 names SITE_ERROR, round
 // Sniffer proof (owner request 2026-12-16): when send resolution
 // fails, the structural snapshot names the buttons actually present
 // near the composer, carries no prompt text, and compacts into the
-// banner form. Broken label "Launch" models the next stale map.
+// banner form. Broken label "Launch" models the next stale map;
+// H61-9: unknown labels are private page text and read null, only
+// the closed UI-control vocabulary ("Tools") is named.
 test("sniffer snapshot names found buttons, sanitized, banner-compact", async () => {
   const { context, page, submissions } = await fixture({ customPicker: true, conversationLayout: true, duckSendLabel: true, generationMs: 300 })
   try {
@@ -4550,12 +4663,14 @@ test("sniffer snapshot names found buttons, sanitized, banner-compact", async ()
     assert.match(String(error?.message), /^BROWSER_LAYOUT_CHANGED: send/)
     await attachLayoutDiagnostics(error, page, { ...customSelectors, send: siteById("duckai").selectors.send })
     const labels = error.snifferSnapshot.buttons.map((button) => button.label)
-    assert.ok(labels.includes("Launch"), `snapshot labels: ${labels}`)
+    assert.ok(!labels.includes("Launch"), `snapshot labels: ${labels}`)
+    assert.ok(labels.includes(null), `snapshot labels: ${labels}`)
     assert.ok(labels.includes("Tools"), `snapshot labels: ${labels}`)
     assert.equal(error.snifferSnapshot.counts.send, 0)
     assert.equal(error.snifferSnapshot.composer.tag, "textarea")
     assert.ok(!JSON.stringify(error.snifferSnapshot).includes("SECRET-PROMPT-TEXT"))
-    assert.match(compactSnifferDetail(error.snifferSnapshot), /^ans=\d+ busy=\d+ err=\d+ btns=[A-Za-z0-9_.\-|]*Launch/)
+    assert.match(compactSnifferDetail(error.snifferSnapshot), /^ans=\d+ busy=\d+ err=\d+ btns=[A-Za-z0-9_.\-|]*Tools/)
+    assert.ok(!compactSnifferDetail(error.snifferSnapshot).includes("Launch"))
     assert.equal(error.snifferDetail, compactSnifferDetail(error.snifferSnapshot))
     assert.equal(submissions.length, 0)
   } finally { await context.close() }
@@ -5115,8 +5230,17 @@ test("partial round 1 (one uncertain model): round 2 dispatches every other mode
     assert.ok(["BROWSER_TURN_UNCERTAIN", "OK"].includes(round2.out[5]),
       `slow model refused or served from landed answer, got ${round2.out[5]}`)
     // The slow answer lands; a later round records/serves it instead
-    // of refusing forever, and healthy models dispatch again.
-    await new Promise((resolve) => setTimeout(resolve, 60_000))
+    // of refusing forever, and healthy models dispatch again. Anchor
+    // the wait to the slow dispatch itself (recorded submission
+    // time + its 90 s generation + margin): a fixed sleep races the
+    // round durations, which shrink on a fast runner and stretch on
+    // a loaded one, so round 3 could reconcile before the answer
+    // landed or waste a minute after it did.
+    const slowDispatch = submissions.find((entry) => entry.model === 5)
+    const landedBy = slowDispatch.at + 90_000 + 5_000
+    const waitMs = landedBy - Date.now()
+    console.log(`partial wait: slow dispatched ${Date.now() - slowDispatch.at}ms ago, waiting ${Math.max(0, waitMs)}ms for it to land`)
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs))
     const round3 = await runRound()
     console.log(`partial round3: dispatched=${round3.dispatched} perModel=${round3.perModel} results=${JSON.stringify(round3.out)}`)
     assert.deepEqual(round3.out, CUSTOM_MODELS.map(() => "OK"), "round 3 all answer after the slow answer lands")

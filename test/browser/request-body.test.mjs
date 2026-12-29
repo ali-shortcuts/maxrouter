@@ -83,7 +83,7 @@ test("provider errors carry precise next-step guidance per code", async () => {
     const payload = await response.json()
     expect(payload.error.code).toBe("BROWSER_TURN_UNCERTAIN")
     expect(payload.error.message).toContain("will not be replayed")
-    expect(payload.error.message).toContain("no automatic retry was sent")
+    expect(payload.error.message).toContain("No automatic retry was sent")
   } finally {
     BrowserRuntime.prototype.chatTurn = original
     await hooks.dispose()

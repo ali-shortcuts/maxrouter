@@ -102,12 +102,14 @@ test("interstitial probe never evaluates in the challenge page", async () => {
 test("real sleep rhythm: probes spaced pollMs, count bounded by window", async () => {
   // Real default sleep, short pollMs: the cap timer must not race
   // the sleep at the same duration and turn polling into a busy
-  // loop. ~320ms window at 50ms spacing is about 7 probes, each
-  // gap at least roughly one interval.
+  // loop. ~640ms window at 50ms spacing is about 13 probes, each
+  // gap at least roughly one interval. The window is doubled from
+  // 320ms: under parallel suite load sleep overshoot once cut a
+  // 320ms window to 2 probes, below the >=3 rhythm floor.
   const times = []
   const started = Date.now()
   const result = await waitForHumanClearance({}, siteById("arena"), {
-    timeoutMs: 320, pollMs: 50,
+    timeoutMs: 640, pollMs: 50,
     probe: async () => {
       times.push(Date.now() - started)
       return { state: "challenge" }
@@ -116,11 +118,11 @@ test("real sleep rhythm: probes spaced pollMs, count bounded by window", async (
   expect(result.cleared).toBe(false)
   expect(result.polls).toBe(times.length)
   expect(times.length).toBeGreaterThanOrEqual(3)
-  expect(times.length).toBeLessThanOrEqual(8)
+  expect(times.length).toBeLessThanOrEqual(14)
   for (let i = 1; i < times.length; i++)
     expect(times[i] - times[i - 1]).toBeGreaterThanOrEqual(40)
-  expect(Date.now() - started).toBeGreaterThanOrEqual(300)
-  expect(Date.now() - started).toBeLessThan(2_000)
+  expect(Date.now() - started).toBeGreaterThanOrEqual(600)
+  expect(Date.now() - started).toBeLessThan(4_000)
 }, 10_000)
 
 test("early-returning sleep cannot busy-loop the poll", async () => {

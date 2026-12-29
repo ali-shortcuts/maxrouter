@@ -11,14 +11,36 @@ import { fileURLToPath } from "node:url"
 // docs with dated evidence links) are excluded.
 const root = fileURLToPath(new URL("../", import.meta.url))
 const SKIP_DIRS = new Set([".git", "node_modules", "dist"])
+// Exact allowances only, each verified to still contain a forbidden
+// needle by the minimality test below: a stale skip would silently
+// exempt a file from this guard forever.
 const SKIP_FILES = new Set([
-  "CHANGELOG.md", "package-lock.json",
-  "docs/PUBLIC-UI-REVIEW.md", "docs/ARENA-PUBLIC-CATALOGUE.md",
-  "docs/SEVEN-SITE-COMPLETION-AUDIT.md", "docs/COMPLETION-PLAN.md",
-  "docs/HANDOFF-2026-12-22-OWNER-CHANGES.md",
+  "CHANGELOG.md",
   "docs/HANDOFF-2026-12-24-LEGACY-MONITOR-LANE.md",
   "docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md"
 ])
+// Test files that must name a forbidden legacy identifier to prove it
+// is refused/migrated; every other test file is scanned like source.
+const SKIP_TEST_FILES = new Set([
+  "test/audit-ops-a-uninstall.test.mjs",
+  "test/browser/accounts-activation.test.mjs",
+  "test/browser/bug-hunt-cycle22b.test.mjs",
+  "test/browser/bug-hunt-cycle8.test.mjs",
+  "test/browser/config-trust.test.mjs",
+  "test/browser/sprint86-accounts.test.mjs",
+  "test/browser/sprint86-wiring-misc.test.mjs",
+  "test/hosts-hardening-lane5.test.mjs",
+  "test/legacy-purge.test.mjs",
+  "test/profile-root-migration.test.mjs",
+  "test/rename-maxrouter.test.mjs"
+])
+// Modules that dual-read or delete the legacy config/profile root, so
+// the quoted legacy root name is data survival, not an alias.
+const LEGACY_ROOT_FILES = [
+  "src/browser/config.mjs", "src/browser/profiles.mjs",
+  // uninstall names the legacy folders only to delete them.
+  "src/browser/uninstall.mjs"
+]
 const FORBIDDEN = [
   "bin/opencode-multiverse-auth.mjs", "bin/multiverse-mcp.mjs",
   '"opencode-multiverse-auth"', '"opencode-multiverse-mcp"',
@@ -31,12 +53,6 @@ const FORBIDDEN = [
   "multiverse-controls-", "data-multiverse-send",
   "MultiversePlugin", "LEGACY_CONVERSATION_HEADER", "LEGACY_AGENT_HEADER"
 ]
-// Windows join()/readdir paths use backslashes; every skip/allowlist
-// entry below is written with forward slashes, so relative paths are
-// normalized before any comparison or the guard flags allowed files.
-function relativePosix(file, rootPath = root) {
-  return file.slice(rootPath.length).replaceAll("\\", "/").replace(/^\//, "")
-}
 async function walk(dir, out = []) {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     if (SKIP_DIRS.has(entry.name)) continue
@@ -51,23 +67,26 @@ test("legacy Multiverse aliases stay deleted", async () => {
     await expect(access(join(root, gone))).rejects.toThrow()
   const offenders = []
   for (const file of await walk(root)) {
-    const rel = relativePosix(file)
-    if (SKIP_FILES.has(rel) || rel.startsWith("test/") || rel === "README.md") continue
-    if (!/\.(mjs|ts|js|json|md|yml|yaml|html|ps1)$/.test(rel)) continue
+    // Allowance lists below are forward-slash repo paths; on
+    // Windows walk/join produce backslashes, so normalize before
+    // comparing or every allowance misses and its file is scanned
+    // as an offender (CI round 5: +49 false offenders).
+    const rel = file.slice(root.length).replaceAll("\\", "/")
+    if (SKIP_FILES.has(rel) || SKIP_TEST_FILES.has(rel) || rel === "README.md") continue
+    if (!/\.(mjs|ts|js|json|jsonc|md|txt|css|yml|yaml|html|ps1)$/.test(rel)) continue
     const text = await readFile(file, "utf8")
     for (const needle of FORBIDDEN) {
       // README-documented data-survival keeps: legacy config/profile
       // directories in the modules that dual-read them.
       if (needle === '"opencode-multiverse-auth"' &&
-        ["src/browser/config.mjs", "src/browser/profiles.mjs",
-         "src/browser/harness.mjs", "src/doctor.mjs",
-         // uninstall names the legacy folders only to delete them.
-         "src/browser/uninstall.mjs"].includes(rel)) continue
+        LEGACY_ROOT_FILES.includes(rel)) continue
       if (text.includes(needle)) offenders.push(`${rel}: ${needle}`)
     }
   }
   expect(offenders).toEqual([])
-})
+  // Whole-tree scan: 6.2s under load, over 30s at load average ~20;
+  // assertions and scan scope unchanged, budget is honest.
+}, 120000)
 test("README is the English source of truth for names and paths", async () => {
   const readme = await readFile(join(root, "README.md"), "utf8")
   expect(readme).toContain("complete English source of truth")
@@ -77,20 +96,16 @@ test("README is the English source of truth for names and paths", async () => {
   expect(/[\u0600-\u06FF]/.test(readme)).toBe(false)
 })
 
-test("legacy purge path matching is Windows-separator safe", () => {
-  // Simulated Windows paths: backslash separators must normalize to
-  // the forward-slash forms used by SKIP_FILES and the allowlist.
-  const winRoot = "C:\\repo\\"
-  expect(relativePosix("C:\\repo\\docs\\HANDOFF-2026-12-24-V0.8-INTEGRATION.md", winRoot))
-    .toBe("docs/HANDOFF-2026-12-24-V0.8-INTEGRATION.md")
-  expect(SKIP_FILES.has(relativePosix("C:\\repo\\docs\\COMPLETION-PLAN.md", winRoot))).toBe(true)
-  expect(relativePosix("C:\\repo\\test\\legacy-purge.test.mjs", winRoot).startsWith("test/")).toBe(true)
-  expect(["src/browser/config.mjs", "src/browser/profiles.mjs"]
-    .includes(relativePosix("C:\\repo\\src\\browser\\config.mjs", winRoot))).toBe(true)
-  // A real offender path is not skipped or allowlisted after
-  // normalization: the guard still bites on Windows.
-  const offender = relativePosix("C:\\repo\\src\\browser\\evil.mjs", winRoot)
-  expect(offender).toBe("src/browser/evil.mjs")
-  expect(SKIP_FILES.has(offender)).toBe(false)
-  expect(offender.startsWith("test/")).toBe(false)
+test("every legacy-purge allowance is still needed (no stale skips)", async () => {
+  // A skipped file that no longer contains any forbidden needle, or a
+  // legacy-root file that no longer names the quoted legacy root, must
+  // lose its allowance instead of exempting future regressions.
+  for (const rel of [...SKIP_FILES, ...SKIP_TEST_FILES, "README.md"]) {
+    const text = await readFile(join(root, rel), "utf8")
+    expect(FORBIDDEN.some((needle) => text.includes(needle))).toBe(true)
+  }
+  for (const rel of LEGACY_ROOT_FILES) {
+    const text = await readFile(join(root, rel), "utf8")
+    expect(text).toContain('"opencode-multiverse-auth"')
+  }
 })

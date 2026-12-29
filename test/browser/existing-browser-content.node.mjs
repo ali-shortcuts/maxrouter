@@ -46,13 +46,16 @@ try {
       <button role="menuitemradio" data-testid="locked-one" disabled>Locked One</button>
     </div>
     <div id="answers"></div>
-    <form><textarea name="user-prompt"></textarea><span id="sendSlot"></span></form>
+    <form method="post"><textarea name="user-prompt"></textarea><span id="sendSlot"></span></form>
     <script>
       const menu = document.getElementById('menu');
       const trigger = document.querySelector('[data-testid=model-picker-button]');
       trigger.onclick = () => { const open = menu.style.display !== 'none';
         menu.style.display = open ? 'none' : 'block';
         trigger.setAttribute('aria-expanded', String(!open)); };
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { menu.style.display = 'none';
+          trigger.setAttribute('aria-expanded', 'false'); } });
       menu.querySelectorAll('button').forEach(b => b.onclick = () => {
         trigger.textContent = b.textContent;
         menu.querySelectorAll('button').forEach(x => x.setAttribute('aria-checked','false'));
@@ -94,10 +97,10 @@ try {
   const page = await pageFor("https://gemmaai.online", `
   <body>
     <div id="answers"></div>
-    <form>
+    <form method="post">
       <button type="button" aria-haspopup="menu" aria-expanded="false">Gemma 4 26B</button>
       <div id="menu" style="display:none">
-        <div role="menuitem">Gemma 4 26B</div>
+        <div role="menuitem" aria-checked="true">Gemma 4 26B</div>
         <div role="menuitem">GPT-5.4 Mini <span>UPGRADE</span></div>
         <div role="menuitem">Llama Free</div>
       </div>
@@ -110,8 +113,13 @@ try {
       trigger.onclick = () => { const open = menu.style.display !== 'none';
         menu.style.display = open ? 'none' : 'block';
         trigger.setAttribute('aria-expanded', String(!open)); };
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { menu.style.display = 'none';
+          trigger.setAttribute('aria-expanded', 'false'); } });
       menu.querySelectorAll('[role=menuitem]').forEach(item => item.onclick = () => {
         trigger.textContent = item.childNodes[0].textContent.trim();
+        menu.querySelectorAll('[role=menuitem]').forEach(x =>
+          x.setAttribute('aria-checked', String(x === item)));
         menu.style.display = 'none'; trigger.setAttribute('aria-expanded','false'); });
       const ta = document.querySelector('textarea');
       const send = document.querySelector('button[aria-label="Send message"]');
@@ -137,6 +145,120 @@ try {
   check("gemma chat", chat.ok && chat.text.includes("Gemma reply: hi gemma"),
     JSON.stringify(chat));
   await page.close();
+}
+
+// ---------- Gemma picker-open regressions (2026-12-25) ----------
+// Owner evidence: Gemma discovery failed picker-open twice right
+// after login. Fixtures: menu rendering >5 s after expanding, a
+// swallowed first click, an already-expanded trigger that must not
+// be toggled shut, a missing trigger, an ambiguous trigger, and an
+// expanded trigger whose menu items never render. Cases run in
+// parallel pages; stages must name the exact state.
+{
+  const gemmaPage = (triggerHtml, script) => pageFor(
+    "https://gemmaai.online", `
+  <body>
+    <form method="post">
+      ${triggerHtml}
+      <div id="menu" style="display:none">
+        <div role="menuitem" aria-checked="true">Gemma 4 26B</div>
+        <div role="menuitem">Llama Free</div>
+      </div>
+      <textarea placeholder="Ask Gemma AI"></textarea>
+      <button type="submit" aria-label="Send message" disabled>Send</button>
+    </form>
+    <script>
+      window.__clicks = 0;
+      const menu = document.getElementById('menu');
+      const trigger = document.querySelector('button[aria-haspopup=menu]');
+      const show = () => { menu.style.display = 'block'; };
+      document.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape') return;
+        menu.style.display = 'none';
+        trigger?.setAttribute('aria-expanded', 'false'); });
+      ${script}
+    </script>
+  </body>`);
+  const triggerBtn = (expanded) =>
+    `<button type="button" aria-haspopup="menu" aria-expanded="${expanded}">Gemma 4 26B</button>`;
+  const discover = (page, timeoutMs = 30000) => op(page,
+    { type: "maxrouter-op", op: "discover-models", siteId: "gemma", timeoutMs });
+  const clicksOf = (page) => page.evaluate(() => window.__clicks);
+  await Promise.all([
+    (async () => { // Menu renders 6.5 s after the click expands it.
+      const page = await gemmaPage(triggerBtn(false), `
+        trigger.onclick = () => { window.__clicks++;
+          trigger.setAttribute('aria-expanded', 'true');
+          setTimeout(show, 6500); };`);
+      const res = await discover(page);
+      check("gemma delayed picker >5s discovered, one click", res.ok
+        && res.models.length === 2 && await clicksOf(page) === 1,
+        JSON.stringify(res));
+      await page.close();
+    })(),
+    (async () => { // First click swallowed; bounded re-click opens.
+      const page = await gemmaPage(triggerBtn(false), `
+        trigger.onclick = () => { window.__clicks++;
+          if (window.__clicks < 2) return;
+          trigger.setAttribute('aria-expanded', 'true'); show(); };`);
+      const res = await discover(page);
+      check("gemma swallowed first click re-clicked open", res.ok
+        && res.models.length === 2 && await clicksOf(page) === 2,
+        JSON.stringify(res));
+      await page.close();
+    })(),
+    (async () => { // Already expanded: never toggled shut.
+      const page = await gemmaPage(triggerBtn(true), `
+        trigger.onclick = () => { window.__clicks++;
+          trigger.setAttribute('aria-expanded', 'false');
+          menu.style.display = 'none'; };
+        setTimeout(show, 3000);`);
+      const res = await discover(page);
+      check("gemma already-expanded awaited, zero clicks", res.ok
+        && res.models.length === 2 && await clicksOf(page) === 0,
+        JSON.stringify(res));
+      await page.close();
+    })(),
+    (async () => { // No trigger at all: precise missing stage.
+      const page = await gemmaPage("", ``);
+      const res = await discover(page);
+      check("gemma missing trigger stage", !res.ok
+        && res.error === "BROWSER_LAYOUT_CHANGED"
+        && res.errorStage === "picker-trigger"
+        && res.dispatched === false, JSON.stringify(res));
+      await page.close();
+    })(),
+    (async () => { // Expanded but menu items never render.
+      const page = await gemmaPage(triggerBtn(true), `
+        trigger.onclick = () => { window.__clicks++; };`);
+      const res = await discover(page);
+      check("gemma expanded-no-menuitems stage, zero clicks", !res.ok
+        && res.error === "BROWSER_LAYOUT_CHANGED"
+        && res.errorStage === "picker-open-expanded"
+        && res.dispatched === false && await clicksOf(page) === 0,
+        JSON.stringify(res));
+      await page.close();
+    })(),
+    (async () => { // Two menu triggers, neither provably the model one.
+      const page = await pageFor("https://gemmaai.online", `
+      <body>
+        <div style="position:absolute;top:0;left:0">
+          <button type="button" aria-haspopup="menu">Tools</button>
+          <button type="button" aria-haspopup="menu">Gemma 4 26B</button>
+        </div>
+        <form method="post" style="margin-top:700px">
+          <textarea placeholder="Ask Gemma AI"></textarea>
+          <button type="submit" aria-label="Send message" disabled>Send</button>
+        </form>
+      </body>`);
+      const res = await discover(page);
+      check("gemma ambiguous trigger stage", !res.ok
+        && res.error === "BROWSER_LAYOUT_CHANGED"
+        && res.errorStage === "picker-trigger-ambiguous"
+        && res.dispatched === false, JSON.stringify(res));
+      await page.close();
+    })()
+  ]);
 }
 
 // ---------- Arena ----------
@@ -197,6 +319,8 @@ try {
             slot.appendChild(send);
             send.onclick = () => {
               const prompt = ta.value;
+              const bubble = document.createElement('div');
+              bubble.textContent = prompt; document.body.appendChild(bubble);
               slot.innerHTML = '<span>Generating...</span><button aria-label="Stop">Stop</button>';
               setTimeout(() => {
                 const wrap = document.createElement('div');
@@ -268,7 +392,13 @@ try {
           send.textContent = 'Send'; document.body.appendChild(send);
           send.onclick = () => { window.__dispatches++;
             const prompt = ta.value; ta.value = ''; send.remove();
-            setTimeout(() => { const w = document.createElement('div');
+            const bubble = document.createElement('div');
+            bubble.textContent = prompt; document.body.appendChild(bubble);
+            const stop = document.createElement('button');
+            stop.setAttribute('aria-label', 'Stop'); stop.textContent = 'Stop';
+            document.body.appendChild(stop);
+            setTimeout(() => { stop.remove();
+              const w = document.createElement('div');
               w.innerHTML = '<div>' + window.__selected + '</div><p>Ans: '
                 + prompt + '</p><div><button aria-label="Like">Like</button>'
                 + '<button aria-label="Dislike">Dislike</button>'
@@ -343,7 +473,12 @@ try {
       document.getElementById('send').onclick = () => {
         const prompt = ta.value; if (!prompt) return;
         ta.value = '';
-        setTimeout(() => {
+        const bubble = document.createElement('div');
+        bubble.textContent = prompt; document.body.appendChild(bubble);
+        const stop = document.createElement('button');
+        stop.setAttribute('aria-label', 'Stop'); stop.textContent = 'Stop';
+        document.body.appendChild(stop);
+        setTimeout(() => { stop.remove();
           const wrap = document.createElement('div');
           const body = 'DeepSeek answer: ' + prompt;
           wrap.innerHTML = '<div>' + body + '</div><div>' + body + '</div>'
@@ -362,7 +497,8 @@ try {
   const chat = await op(page, { type: "maxrouter-op", op: "chat-turn", siteId: "deepseek",
     model: { label: "DeepSeek Chat (DeepThink)", value: "deepseek-chat:search-off+deepthink-on" },
     prompt: "hi deepseek", timeoutMs: 15000 });
-  check("deepseek chat deduped", chat.ok && chat.text === "DeepSeek answer: hi deepseek",
+  check("deepseek chat duplicated body faithful", chat.ok
+    && chat.text === "DeepSeek answer: hi deepseek\nDeepSeek answer: hi deepseek",
     JSON.stringify(chat));
   const states = await page.evaluate(() => [
     document.getElementById('deepThink').style.color,
@@ -395,10 +531,20 @@ try {
   // Send click happens but no reply ever: uncertain, dispatched, once.
   const page = await pageFor("https://duck.ai", `
   <body>
-    <button data-testid="model-picker-button">M</button>
-    <form><textarea name="user-prompt"></textarea><span id="s"></span></form>
+    <button data-testid="model-picker-button" aria-expanded="false">M</button>
+    <div id="menu" style="display:none">
+      <button role="menuitemradio" data-testid="m" aria-checked="true">M</button>
+    </div>
+    <form method="post"><textarea name="user-prompt"></textarea><span id="s"></span></form>
     <script>
       window.__clicks = 0;
+      const menu = document.getElementById('menu');
+      const trigger = document.querySelector('[data-testid=model-picker-button]');
+      const setMenu = (open) => { menu.style.display = open ? 'block' : 'none';
+        trigger.setAttribute('aria-expanded', String(open)); };
+      trigger.onclick = () => setMenu(menu.style.display === 'none');
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') setMenu(false); });
       const ta = document.querySelector('textarea');
       ta.addEventListener('input', () => {
         document.getElementById('s').innerHTML =
@@ -424,7 +570,7 @@ try {
     <div style="position:relative;width:700px;margin:200px auto">
       <div>Guest quota exceeded. Please sign in to continue.
         <button>Continue with Google</button></div>
-      <form>
+      <form method="post">
         <button type="button" aria-haspopup="menu">Gemma 4 26B</button>
         <textarea placeholder="Ask Gemma AI" style="width:680px;height:60px"></textarea>
         <button type="submit" aria-label="Send message">Send</button>
@@ -451,11 +597,21 @@ try {
   // fail closed pre-dispatch, never send the altered text.
   const page = await pageFor("https://duck.ai", `
   <body>
-    <button data-testid="model-picker-button">M</button>
-    <form><textarea name="user-prompt"></textarea>
+    <button data-testid="model-picker-button" aria-expanded="false">M</button>
+    <div id="menu" style="display:none">
+      <button role="menuitemradio" data-testid="m" aria-checked="true">M</button>
+    </div>
+    <form method="post"><textarea name="user-prompt"></textarea>
       <button type="button" aria-label="Send">Send</button></form>
     <script>
       window.__clicks = 0;
+      const menu = document.getElementById('menu');
+      const trigger = document.querySelector('[data-testid=model-picker-button]');
+      const setMenu = (open) => { menu.style.display = open ? 'block' : 'none';
+        trigger.setAttribute('aria-expanded', String(open)); };
+      trigger.onclick = () => setMenu(menu.style.display === 'none');
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') setMenu(false); });
       const ta = document.querySelector('textarea');
       ta.addEventListener('input', () => {
         const flat = ta.value.replace(/\\n/g, ' ');
@@ -568,6 +724,98 @@ try {
       && refused.field === "timeoutMs"
       && refused.dispatched === false,
     JSON.stringify(refused));
+  await page.close();
+}
+
+// ---------- Duck fresh-thread rollover (lane 3) ----------
+// A fresh session / model-test probe must start a fresh thread in
+// the one tab: reviewed New Chat click, empty-thread proof, then
+// dispatch. Without a unique New Chat control it fails closed
+// not-dispatched instead of mixing into the previous thread.
+{
+  const page = await pageFor("https://duck.ai", `
+  <body>
+    <button id="newChat">New Chat</button>
+    <button data-testid="model-picker-button" aria-expanded="false">GPT-5 mini</button>
+    <div id="menu" style="display:none">
+      <button role="menuitemradio" data-testid="gpt-5-mini" aria-checked="true">GPT-5 mini</button>
+      <button role="menuitemradio" data-testid="claude-haiku">Claude Haiku</button>
+    </div>
+    <div id="answers"><div><h3 data-response-heading="active">Duck.ai said</h3><div><div class="space-y-4 whitespace-normal"><p>Old answer</p></div></div></div></div>
+    <form method="post"><textarea name="user-prompt"></textarea><span id="sendSlot"></span></form>
+    <script>
+      window.__newChatClicks = 0;
+      document.getElementById('newChat').onclick = () => {
+        window.__newChatClicks++;
+        document.getElementById('answers').innerHTML = '';
+        // Positive fresh transition (cycle 18 Y2): answers
+        // disappearing alone no longer proves a fresh thread;
+        // the reviewed New Chat navigation changes the URL.
+        history.pushState({}, '', '/fresh');
+      };
+      const menu = document.getElementById('menu');
+      const trigger = document.querySelector('[data-testid=model-picker-button]');
+      trigger.onclick = () => { const open = menu.style.display !== 'none';
+        menu.style.display = open ? 'none' : 'block';
+        trigger.setAttribute('aria-expanded', String(!open)); };
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { menu.style.display = 'none';
+          trigger.setAttribute('aria-expanded', 'false'); } });
+      menu.querySelectorAll('button').forEach(b => b.onclick = () => {
+        trigger.textContent = b.textContent;
+        menu.querySelectorAll('button').forEach(x => x.setAttribute('aria-checked','false'));
+        b.setAttribute('aria-checked','true');
+        menu.style.display = 'none'; trigger.setAttribute('aria-expanded','false'); });
+      const ta = document.querySelector('textarea');
+      ta.addEventListener('input', () => {
+        document.getElementById('sendSlot').innerHTML =
+          ta.value ? '<button type="button" aria-label="Ask">Ask</button>' : '';
+        const send = document.querySelector('button[aria-label=Ask]');
+        if (send) send.onclick = () => {
+          const prompt = ta.value; ta.value = '';
+          const bubble = document.createElement('div');
+          bubble.textContent = prompt; document.body.appendChild(bubble);
+          document.getElementById('sendSlot').innerHTML =
+            '<button aria-label="Stop generating">Stop</button>';
+          setTimeout(() => {
+            document.getElementById('sendSlot').innerHTML = '';
+            document.getElementById('answers').innerHTML +=
+              '<div><h3 data-response-heading="active">Duck.ai said</h3><div><div class="space-y-4 whitespace-normal"><p>Answer to: ' + prompt + '</p></div></div></div>';
+          }, 300);
+        };
+      });
+    </script>
+  </body>`);
+  const fresh = await op(page, { type: "maxrouter-op", op: "chat-turn",
+    siteId: "duckai", model: { label: "Claude Haiku", value: "claude-haiku" },
+    prompt: "hi", timeoutMs: 15000, freshConversation: true });
+  check("duck fresh rollover dispatches in fresh thread",
+    fresh.ok && fresh.dispatched === true
+      && fresh.text.includes("Answer to: hi"), JSON.stringify(fresh));
+  const clicks = await page.evaluate(() => window.__newChatClicks);
+  check("duck fresh rollover clicked New Chat once", clicks === 1,
+    String(clicks));
+  // Remove the New Chat control: the next fresh turn must refuse
+  // not-dispatched rather than send into the existing thread.
+  await page.evaluate(() =>
+    document.getElementById('newChat').remove());
+  const refusedFresh = await op(page, { type: "maxrouter-op",
+    op: "chat-turn", siteId: "duckai",
+    model: { label: "GPT-5 mini", value: "gpt-5-mini" },
+    prompt: "hi", timeoutMs: 15000, freshConversation: true });
+  check("duck fresh without New Chat fails closed not-dispatched",
+    refusedFresh.ok === false
+      && refusedFresh.error === "BROWSER_LAYOUT_CHANGED"
+      && refusedFresh.errorStage === "new-chat"
+      && refusedFresh.dispatched === false,
+    JSON.stringify(refusedFresh));
+  const badFlag = await op(page, { type: "maxrouter-op",
+    op: "chat-turn", siteId: "duckai",
+    model: { label: "GPT-5 mini", value: "gpt-5-mini" },
+    prompt: "hi", timeoutMs: 15000, freshConversation: "yes" });
+  check("duck freshConversation non-boolean refused",
+    badFlag.ok === false && badFlag.error === "BROWSER_REQUEST_INVALID"
+      && badFlag.dispatched === false, JSON.stringify(badFlag));
   await page.close();
 }
 

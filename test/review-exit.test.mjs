@@ -35,6 +35,14 @@ test("per-site failures fail; recognised successes pass", () => {
   expect(reviewFailed({ stage: "two-turn-runtime-flow-completed" })).toBe(false)
 })
 
+test("incomplete report shapes fail closed, never green", () => {
+  expect(reviewFailed({})).toBe(true)
+  expect(reviewFailed({ sites: [{ id: "duckai" }] })).toBe(true)
+  expect(reviewFailed({ stage: "launch" })).toBe(true)
+  expect(reviewFailed({ sites: [{ id: "duckai", stage: "catalogue" }] })).toBe(true)
+  expect(reviewFailed({ status: "some-new-state" })).toBe(true)
+})
+
 test("markReviewFailure sets exitCode only on failure", () => {
   const before = process.exitCode
   try {

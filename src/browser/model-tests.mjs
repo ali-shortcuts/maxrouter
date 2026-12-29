@@ -22,6 +22,8 @@
 //
 // Probe interface (all methods async, supplied by the runtime lane):
 //   listModels(key)        -> {models:[{model,selectable,locked}],
+//                              selectable/locked boolean|null (null =
+//                              unknown/unproven, never fabricated),
 //                              completenessProof, checkedModel,
 //                              checkedUnchanged, dispatchCount:0}
 //   selectModel(key)       -> {selectedModel, identityProof,
@@ -40,6 +42,11 @@
 //                              challenge, errorCode}
 // A probe that cannot prove a field must report it false/absent; the
 // protocol fails closed. Probe exceptions are coded and never retried.
+// The runtime probe additionally verifies the live session auth
+// state against key.auth on every method (H44-2): unverified or
+// mismatched auth refuses blocked (MODEL_TEST_AUTH_UNVERIFIED /
+// MODEL_TEST_AUTH_MISMATCH) before dispatch, so one session can
+// never mint both guest and signed-in claims.
 
 import { createHash, randomBytes } from "node:crypto"
 import { siteById } from "./sites.mjs"
@@ -84,7 +91,11 @@ const REUSABLE_ANSWERS = new Set(["OK", "READY", "DONE"])
 const BLOCKED_CODES = new Set([
   "BROWSER_CAPTCHA_REQUIRED", "BROWSER_LOGIN_REQUIRED",
   "BROWSER_SESSION_EXPIRED", "BROWSER_RATE_LIMITED",
-  "MODEL_TEST_TIER_SKIP_FORBIDDEN"
+  "MODEL_TEST_TIER_SKIP_FORBIDDEN",
+  // Live-auth binding (H44-2): the session state does not match
+  // or cannot verify the claim identity's guest/signed-in state.
+  // Inconclusive like login: neither advances nor downgrades.
+  "MODEL_TEST_AUTH_UNVERIFIED", "MODEL_TEST_AUTH_MISMATCH"
 ])
 const IDENTITY_PROOFS = new Set([
   "catalogue-row", "checked-state", "selected-option", "trigger-label", "none"
@@ -263,6 +274,18 @@ export function sanitizeEvidence(raw) {
 
 // --- Claim state machine ----------------------------------------------
 
+// Latest recorded L4 pass instant across tier record and history,
+// or -Infinity. Only an L4 pass clears a marker failure: an L5
+// record without a later L4 pass cannot have been earned after the
+// failure (tiers cannot be skipped), so it never clears the latch.
+function latestL4PassAt(tiers, history) {
+  let latest = tiers?.["4"]?.at ?? -Infinity
+  for (const entry of history ?? [])
+    if (entry.level === 4 && entry.status === "pass" && entry.at > latest)
+      latest = entry.at
+  return latest
+}
+
 function validateClaim(claim, now = Date.now()) {
   const invalid = (detail) => { throw codedError("MODEL_TEST_CLAIM_INVALID", detail) }
   if (!plainObject(claim)) invalid("claim must be an object")
@@ -297,6 +320,12 @@ function validateClaim(claim, now = Date.now()) {
         at: record.at, expiresAt: record.expiresAt })
     }
   }
+  // P13: recorded tiers are contiguous from L0 (tiers cannot be
+  // skipped); a lone L4/L5 record is forged/inconsistent evidence
+  // and must not clear a marker latch or claim anything.
+  const recordedLevels = Object.keys(tiers).map(Number).sort((a, b) => a - b)
+  if (recordedLevels.some((level, index) => level !== index))
+    invalid("claim tiers are not contiguous from L0")
   const history = []
   if (claim.history !== undefined) {
     if (!Array.isArray(claim.history)) invalid("claim history must be an array")
@@ -317,9 +346,56 @@ function validateClaim(claim, now = Date.now()) {
   if ((Number.isFinite(claim.createdAt) && futureDated(claim.createdAt))
     || (Number.isFinite(claim.updatedAt) && futureDated(claim.updatedAt)))
     invalid("claim timestamps are future-dated")
+  // Durable marker failure, kept outside the bounded history: the
+  // 32-entry history slice must never evict a recorded L4 failure,
+  // or the claim would read as merely untested and an owner opt-in
+  // could silently re-enable tools the marker test just disproved.
+  // Only an L4 pass clears it (applyTierResult). Claims written
+  // before this field existed derive it from the latest L4 attempt
+  // still present in their validated history, so the next write
+  // persists it durably.
+  let markerFailure = null
+  if (claim.markerFailure !== undefined && claim.markerFailure !== null) {
+    const record = claim.markerFailure
+    if (!plainObject(record) || !Number.isFinite(record.at)
+      || futureDated(record.at)
+      || !(record.code === null || record.code === undefined
+        || (typeof record.code === "string" && CODE_RE.test(record.code))))
+      invalid("claim marker failure record is invalid")
+    markerFailure = { at: record.at, code: record.code ?? null }
+  } else if (claim.markerFailure === undefined) {
+    const attempts = history.filter((entry) => entry.level === 4)
+    // P13 tie: a pass and a fail at the same instant do not clear
+    // the latch by array order; the failure wins the tie.
+    const latestAt = attempts.reduce(
+      (max, entry) => Math.max(max, entry.at), -Infinity)
+    const tiedFail = attempts.find(
+      (entry) => entry.at === latestAt && entry.status === "fail")
+    if (tiedFail)
+      markerFailure = { at: tiedFail.at, code: tiedFail.code }
+  }
+  // Latch/tier invariant (H62-6): a marker failure no strictly
+  // later L4 pass has cleared caps the claim below the tool tier,
+  // wherever the inconsistent record came from (stale store write,
+  // hand-edited file, divergent branch). Why: the failure is the
+  // latest L4 evidence, so L4/L5 tier records at or before it are
+  // superseded, never a live tool claim beside the latch. Where:
+  // claim validation, the one path every consumer reads through.
+  // innerStage: "model-test-claim-validate". nextStep: re-run the
+  // L4 model test for this exact identity; only its pass re-enables
+  // tools. A latch older than the recorded L4 pass is cleared
+  // history (applyTierResult clears it on that pass).
+  if (markerFailure !== null) {
+    if (latestL4PassAt(tiers, history) > markerFailure.at)
+      markerFailure = null
+    else {
+      delete tiers["4"]
+      delete tiers["5"]
+    }
+  }
   return {
     version: MODEL_TEST_EVIDENCE_VERSION,
-    key: { ...key }, keyId: claim.keyId, tiers, history,
+    key: { ...key }, keyId: claim.keyId, tiers, history, markerFailure,
     createdAt: Number.isFinite(claim.createdAt) ? claim.createdAt : null,
     updatedAt: Number.isFinite(claim.updatedAt) ? claim.updatedAt : null
   }
@@ -331,7 +407,7 @@ export function createClaim(keyInput, { now: nowInput = Date.now() } = {}) {
   return {
     version: MODEL_TEST_EVIDENCE_VERSION,
     key: { ...key }, keyId: claimKeyId(key),
-    tiers: {}, history: [], createdAt: now, updatedAt: now
+    tiers: {}, history: [], markerFailure: null, createdAt: now, updatedAt: now
   }
 }
 
@@ -397,6 +473,15 @@ export function applyTierResult(claimInput, result,
   } else if (result.status === "fail") {
     for (let tier = result.level; tier <= 5; tier++) delete claim.tiers[String(tier)]
   }
+  // Marker-failure latch: an L4 failure latches durably (outside the
+  // evictable history) and only an L4-or-above pass clears it. Lower
+  // tier results, blocked attempts and catalogue drift never clear
+  // it, so no refresh sequence can turn a disproved marker back
+  // into an opt-in-eligible "untested" claim.
+  if (result.level === 4 && result.status === "fail")
+    claim.markerFailure = { at: now, code }
+  else if (result.level >= 4 && result.status === "pass")
+    claim.markerFailure = null
   const toLevel = effectiveLevel(claim, now)
   claim.history = [...claim.history, {
     at: now, level: result.level, status: result.status, code, fromLevel, toLevel
@@ -472,9 +557,11 @@ export function markerFailedOf(claimInput, { now: nowInput = Date.now() } = {}) 
   // fail closed (true blocks tool offers/opt-ins) rather than
   // reading corruption as "never failed".
   try { claim = validateClaim(claimInput, now) } catch { return true }
-  if (effectiveLevel(claim, now) >= 4) return false
-  const attempts = claim.history.filter((entry) => entry.level === 4)
-  return attempts.at(-1)?.status === "fail"
+  // The durable latch, not the bounded history: history eviction
+  // (32-entry slice) must not resurrect opt-in eligibility.
+  // Validation already cleared a latch a later L4 pass superseded
+  // and capped tiers beside an uncleared one (H62-6).
+  return claim.markerFailure !== null
 }
 
 /**
@@ -509,26 +596,44 @@ export function combinedClaimFlags(claims, keySansAuth,
   // may spell "Chat"/"Text"); site/model/provider stay exact.
   const norm = (value) => String(value ?? "").trim().toLowerCase()
     .replace(/[-_]+/g, " ").replace(/\s+/g, " ")
-  const pair = [null, null]
+  // Every claim matching the exact identity counts, in any order:
+  // taking the first per auth state made the flags order-dependent,
+  // so a duplicate cleaner claim hid a recorded L4 marker failure
+  // (or a lower proven level) whenever it happened to come first.
+  // Duplicates resolve conservatively: the lowest proven level,
+  // the earliest expiry, and a marker failure in ANY matching
+  // claim blocks. A claim whose key names this exact identity but
+  // whose body is corrupt is ambiguous evidence for it and fails
+  // closed the same way, never silently skipped.
+  const matches = (key) => wanted.findIndex((want) =>
+    key.site === want.site && key.model === want.model
+    && key.provider === want.provider
+    && key.auth === want.auth
+    && norm(key.mode) === norm(want.mode)
+    && norm(key.modality) === norm(want.modality))
+  const groups = [[], []]
+  let corruptMatch = false
   for (const claim of claims) {
     let clean
-    try { clean = validateClaim(claim, now) } catch { continue }
-    const index = wanted.findIndex((key) =>
-      clean.key.site === key.site && clean.key.model === key.model
-      && clean.key.provider === key.provider
-      && clean.key.auth === key.auth
-      && norm(clean.key.mode) === norm(key.mode)
-      && norm(clean.key.modality) === norm(key.modality))
-    if (index >= 0 && !pair[index]) pair[index] = clean
+    try { clean = validateClaim(claim, now) } catch {
+      let rawKey = null
+      try { rawKey = normalizeClaimKey(claim?.key) } catch { /* unattributable */ }
+      if (rawKey && matches(rawKey) >= 0) corruptMatch = true
+      continue
+    }
+    const index = matches(clean.key)
+    if (index >= 0) groups[index].push(clean)
   }
-  const failed = pair.some((claim) => claim && markerFailedOf(claim, { now }))
-  if (!pair[0] || !pair[1])
+  if (corruptMatch) return { ...untested, failed: true }
+  const all = [...groups[0], ...groups[1]]
+  const failed = all.some((claim) => markerFailedOf(claim, { now }))
+  if (!groups[0].length || !groups[1].length)
     return failed ? { ...untested, failed: true } : untested
-  const summaries = pair.map((claim) => claimSummary(claim, { now }))
-  const level = Math.min(summaries[0].level, summaries[1].level)
+  const summaries = all.map((claim) => claimSummary(claim, { now }))
+  const level = Math.min(...summaries.map((summary) => summary.level))
   if (level < 0) return failed ? { ...untested, failed: true } : untested
   const expiresAt = Math.min(
-    ...pair.map((claim) => claim.tiers[String(level)].expiresAt))
+    ...all.map((claim) => claim.tiers[String(level)].expiresAt))
   return {
     level,
     listed: level >= 0, selectable: level >= 1, answers: level >= 2,
@@ -875,6 +980,14 @@ async function runListed({ key, probe }) {
   const match = listing.models.find((row) => row.model === key.model)
   if (!match) return failWith("MODEL_TEST_LISTED_MISSING", evidence)
   if (match.locked === true) return failWith("MODEL_TEST_LISTED_LOCKED", evidence)
+  // H53-3: unknown selectability (null/absent/non-boolean) is its
+  // own precise state, distinct from proven not-selectable: the
+  // probe carried no classification evidence for this row, so L0
+  // cannot mint. Next step: refresh models so discovery re-reads
+  // the picker and stamps selectable/locked evidence, then rerun
+  // the model test; never treat unknown as selectable.
+  if (typeof match.selectable !== "boolean")
+    return failWith("MODEL_TEST_LISTED_SELECTABILITY_UNPROVEN", evidence)
   if (match.selectable !== true)
     return failWith("MODEL_TEST_LISTED_NOT_SELECTABLE", evidence)
   return pass(evidence)
@@ -1238,8 +1351,93 @@ export function createClaimStore(initial = [], { now } = {}) {
   const store = {
     put(claimInput) {
       const claim = validateClaim(claimInput, reference())
-      if (!byId.has(claim.keyId) && byId.size >= MAX_CLAIMS)
-        throw codedError("MODEL_TEST_CLAIM_INVALID", "claim store is full")
+      if (!byId.has(claim.keyId) && byId.size >= MAX_CLAIMS) {
+        // H75-10: expired claims were never evicted, so 512 stale
+        // entries bricked the store and a fresh claim put threw
+        // after its probe had already dispatched. Evict claims
+        // with no live tier and no marker-failure latch (the latch
+        // is live evidence and is never evicted) before refusing.
+        const at = clockOf(reference())
+        for (const [keyId, stored] of byId) {
+          if (byId.size < MAX_CLAIMS) break
+          const live = stored.markerFailure !== null
+            || Object.values(stored.tiers)
+              .some((tier) => tier.expiresAt > at)
+          if (!live) byId.delete(keyId)
+        }
+        if (byId.size >= MAX_CLAIMS) {
+          const error = codedError("MODEL_TEST_CLAIM_INVALID",
+            "claim store is full of live claims; no expired claim could be evicted at innerStage model-test-claim-store")
+          error.innerStage = "model-test-claim-store"
+          error.nextStep = "wait for a stored claim to expire or remove stale model-test claims explicitly; do not re-dispatch the probe"
+          throw error
+        }
+      }
+      // H56-3/H62-6: a stale put (an older snapshot of the same
+      // claim, e.g. a duplicate seed or a lagging writer) must
+      // never erase a latched L4 marker failure or resurrect the
+      // L4/L5 tiers that failure superseded, and never roll the
+      // stored claim's newer tiers/history back. Why: the newest
+      // L4 evidence wins, not the last writer. Where: claim-store
+      // put. innerStage: "model-test-claim-store". nextStep: re-run
+      // the L4 model test; only an L4 pass recorded strictly after
+      // the failure clears the latch (a same-instant pass does not:
+      // ordering within one timestamp is unprovable, so it stays
+      // capped until a strictly later pass).
+      const existing = byId.get(claim.keyId)
+      if (existing) {
+        // H78-8: wholesale newest-snapshot-wins rolled tiers back
+        // whenever the newer snapshot was partial (a lagging writer
+        // with a fresh updatedAt but missing tiers), and a later
+        // recorded failure in one snapshot was lost beside the
+        // other's older passes. Merge per tier (newest record per
+        // level), union the history, then apply every recorded
+        // failure newer than the tier it supersedes.
+        const merged = clone(existing)
+        for (const [level, record] of Object.entries(claim.tiers))
+          if (!merged.tiers[level] || record.at > merged.tiers[level].at)
+            merged.tiers[level] = clone(record)
+        const historyKey = (entry) =>
+          `${entry.at}|${entry.level}|${entry.status}|${entry.code ?? ""}`
+        const seenHistory = new Set(merged.history.map(historyKey))
+        for (const entry of claim.history)
+          if (!seenHistory.has(historyKey(entry))) {
+            seenHistory.add(historyKey(entry))
+            merged.history.push(clone(entry))
+          }
+        merged.history.sort((a, b) => a.at - b.at)
+        for (const entry of merged.history)
+          if (entry.status === "fail")
+            for (let level = entry.level; level <= 5; level++) {
+              const record = merged.tiers[String(level)]
+              if (record && entry.at > record.at)
+                delete merged.tiers[String(level)]
+            }
+        merged.history = merged.history.slice(-MAX_HISTORY)
+        merged.createdAt = [existing.createdAt, claim.createdAt]
+          .filter(Number.isFinite).sort((a, b) => a - b)[0] ?? null
+        merged.updatedAt = Math.max(
+          existing.updatedAt ?? -Infinity, claim.updatedAt ?? -Infinity)
+        if (!Number.isFinite(merged.updatedAt)) merged.updatedAt = null
+        const failures = [existing.markerFailure, claim.markerFailure]
+          .filter(Boolean)
+        if (failures.length) {
+          const latestFailure = failures
+            .reduce((a, b) => (b.at > a.at ? b : a))
+          const latestPassAt = Math.max(
+            latestL4PassAt(existing.tiers, existing.history),
+            latestL4PassAt(claim.tiers, claim.history))
+          if (latestPassAt > latestFailure.at) {
+            merged.markerFailure = null
+          } else {
+            merged.markerFailure = { ...latestFailure }
+            delete merged.tiers["4"]
+            delete merged.tiers["5"]
+          }
+        }
+        byId.set(merged.keyId, merged)
+        return clone(merged)
+      }
       byId.set(claim.keyId, claim)
       return clone(claim)
     },
@@ -1259,9 +1457,14 @@ export function createClaimStore(initial = [], { now } = {}) {
 export function serializeClaims(claims, { now } = {}) {
   if (!Array.isArray(claims) || claims.length > MAX_CLAIMS)
     throw codedError("MODEL_TEST_CLAIM_INVALID", "claims list is invalid")
+  const validated = claims.map((claim) => validateClaim(claim, now))
+  // P13: duplicate identities in one write are ambiguous (the
+  // parser rejects them on read); refuse to write them at all.
+  if (new Set(validated.map((claim) => claim.keyId)).size !== validated.length)
+    throw codedError("MODEL_TEST_CLAIM_INVALID", "duplicate claim identity")
   return JSON.stringify({
     version: MODEL_TEST_EVIDENCE_VERSION,
-    claims: claims.map((claim) => validateClaim(claim, now))
+    claims: validated
   })
 }
 

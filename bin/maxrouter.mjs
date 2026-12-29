@@ -1,23 +1,21 @@
 #!/usr/bin/env node
+// Command modules load lazily, inside the branch that runs them:
+// statically importing every command pulled the doctor, runtime,
+// drivers and UI into even `existing-browser setup --bogus`, so a
+// usage error paid the full codebase parse before printing. Under
+// CPU contention that alone approached the CLI tests' 30s spawn
+// budget and the successful pinned setup exceeded it. Only the
+// error/guidance text and the accounts usage lines (pure text, no
+// I/O) are static; each branch below imports exactly what it runs.
 import { stdin } from "node:process"
-import { runDoctor, formatReport } from "../src/doctor.mjs"
-import { runInspection } from "./inspect-controls.mjs"
-import { removeProfile, forgetPreservedMappingProfile, ensureProfileRootMigrated } from "../src/browser/profiles.mjs"
-import { connectionArgs, runConnection } from "../src/browser/connection-command.mjs"
-import { runAccountsCli, ACCOUNTS_CLI_USAGE } from "../src/browser/accounts-cli.mjs"
-import { appendBugRecord, bugMonitorPaths, bugMonitorSummary, exportBugMonitor, readBugEvents, recordBugSelfTest, siteBugMonitorSummary } from "../src/browser/bug-monitor.mjs"
 import { randomUUID } from "node:crypto"
-import { existingBrowserCliBugRecord, sendExistingBrowserCommand } from "../src/browser/existing-browser.mjs"
-import {
-  parseExistingBrowserSetupArgs, setupExistingBrowser
-} from "../src/browser/existing-browser-setup.mjs"
+import { ACCOUNTS_CLI_USAGE } from "../src/browser/accounts-cli-usage.mjs"
+import { connectionArgs } from "../src/browser/connection-args.mjs"
+import { parseBugBundleArgs } from "../src/browser/bug-bundle-args.mjs"
 import { cliErrorCode, formatCliError } from "../src/browser/cli-errors.mjs"
 import {
   existingBrowserResultGuidance, existingBrowserFailureGuidance
 } from "../src/browser/existing-browser-guidance.mjs"
-import { bugBundleGuidance, bugEnvironmentOf, parseBugBundleArgs, writeBugBundle } from "../src/browser/bug-bundle.mjs"
-import { formatBugReport } from "../src/browser/bug-report.mjs"
-import { runUninstall } from "../src/browser/uninstall.mjs"
 
 const argv = process.argv.slice(2)
 // Invoked under a *-doctor name with no command (symlink/copy), run
@@ -71,28 +69,47 @@ const bugsValid = command === "bugs" && bugsArgs[0] !== "bundle"
   && bugsArgs.every((arg, index) => ["export", "timeline", "report", "self-test", "--json", "--site", "--limit"].includes(arg)
     || (bugsSiteIndex >= 0 && index === bugsSiteIndex + 1)
     || (bugsLimitIndex >= 0 && index === bugsLimitIndex + 1))
-  // --site is a filtered view; export writes the whole summary and
-  // would silently ignore it, so the combination is refused.
+  // --site is a filtered view; export/report/self-test are global
+  // and would silently ignore it, so the combination is refused.
   && (bugsSiteIndex < 0 || !bugsArgs.includes("export"))
+  && (bugsSiteIndex < 0 || !bugsArgs.includes("report"))
+  && (bugsSiteIndex < 0 || !bugsArgs.includes("self-test"))
   && (bugsSiteIndex < 0 || BUGS_SITE_IDS.includes(bugsSite))
   && (bugsLimitIndex < 0 || (Number.isInteger(bugsLimit) && bugsLimit >= 1 && bugsLimit <= 300))
 const bundleArgs = command === "bugs" ? parseBugBundleArgs(bugsArgs) : null
 if (bundleArgs) {
   try {
-    const { path, bundle } = await writeBugBundle({ out: bundleArgs.out })
+    const bugBundle = await import("../src/browser/bug-bundle.mjs")
+    const { path, bundle } = await bugBundle.writeBugBundle({ out: bundleArgs.out })
+    // H74-10: recording-off and doctor failure inside the bundle
+    // are surfaced on the CLI face (and in the exit code), never
+    // hidden behind a clean "bundle written" line.
+    const recordingEnabled = bundle.monitor?.recordingEnabled === true
+    const doctorOk = bundle.doctor?.ok === true
+    const doctorError = typeof bundle.doctor?.error === "string"
+      && /^[A-Z][A-Z0-9_]+$/.test(bundle.doctor.error)
+      ? bundle.doctor.error : null
+    const bundleWarnings = [
+      ...(recordingEnabled ? [] : ["WARN recording=off: bug-monitor recording is disabled (MAXROUTER_BUG_MONITOR), so this bundle may hold no recent evidence. Next step: unset MAXROUTER_BUG_MONITOR, reproduce once, then run maxrouter bugs bundle again."]),
+      ...(doctorOk ? [] : [`WARN doctor=${doctorError ?? "not-ok"}: doctor did not pass while collecting this bundle; the failing checks are inside the bundle. Next step: run maxrouter doctor and fix its first FAIL, then send this bundle.`])]
     if (bundleArgs.json) console.log(JSON.stringify({
       path, sendThisFile: bundle.sendThisFile,
       version: bundle.maxrouter.version, commit: bundle.maxrouter.commit,
       totals: bundle.monitor.summary.totals,
-      guidance: bugBundleGuidance(path)
+      recordingEnabled, doctorOk, doctorError,
+      warnings: bundleWarnings,
+      guidance: bugBundle.bugBundleGuidance(path)
     }, null, 2))
     else console.log([
       `MaxRouter bug bundle v${bundle.maxrouter.version}`
         + `${bundle.maxrouter.commit ? ` commit ${bundle.maxrouter.commit.slice(0, 12)}` : " commit unknown (installed package)"}`,
       `Bundle: ${path}`,
       `Totals: events=${bundle.monitor.summary.totals.events} failures=${bundle.monitor.summary.totals.failures} successes=${bundle.monitor.summary.totals.successes}`,
-      bugBundleGuidance(path)
+      `Recording: ${recordingEnabled ? "on" : "off"}  Doctor: ${doctorOk ? "ok" : doctorError ?? "not-ok"}`,
+      ...bundleWarnings,
+      bugBundle.bugBundleGuidance(path)
     ].join("\n"))
+    if (bundleWarnings.length) process.exitCode = 1
   } catch (error) {
     console.error(formatCliError(error, {
       fallbackCode: "BROWSER_BUG_MONITOR_UNSAFE",
@@ -102,6 +119,11 @@ if (bundleArgs) {
   }
 } else if (bugsValid) {
   try {
+    const { ensureProfileRootMigrated } =
+      await import("../src/browser/profiles.mjs")
+    const { bugMonitorPaths, bugMonitorSummary, exportBugMonitor,
+      readBugEvents, recordBugSelfTest, siteBugMonitorSummary } =
+      await import("../src/browser/bug-monitor.mjs")
     await ensureProfileRootMigrated()
     const exported = bugsArgs.includes("export") ? await exportBugMonitor() : null
     const summary = exported?.summary ?? await bugMonitorSummary()
@@ -115,7 +137,11 @@ if (bundleArgs) {
       if (!result.ok) process.exitCode = 1
     } else if (bugsArgs.includes("report")) {
       const { events } = await readBugEvents({ limit: 300 })
+      const { bugEnvironmentOf } =
+        await import("../src/browser/bug-bundle.mjs")
       const environment = await bugEnvironmentOf({ events, summary })
+      const { formatBugReport } =
+        await import("../src/browser/bug-report.mjs")
       const report = formatBugReport(summary, environment)
       if (json) console.log(JSON.stringify({
         verdicts: summary.verdicts, environment, report }, null, 2))
@@ -165,6 +191,7 @@ if (bundleArgs) {
   }
 } else if (command === "doctor" && (!siteId || siteId === "--json" && rest.length === 0)) {
   try {
+    const { runDoctor, formatReport } = await import("../src/doctor.mjs")
     const report = await runDoctor()
     console.log(siteId === "--json" ? JSON.stringify(report, null, 2) : formatReport(report))
     process.exitCode = report.ok ? 0 : 1
@@ -176,6 +203,8 @@ if (bundleArgs) {
     process.exitCode = 1
   }
 } else if (command === "existing-browser" && siteId === "setup") {
+  const { parseExistingBrowserSetupArgs, setupExistingBrowser } =
+    await import("../src/browser/existing-browser-setup.mjs")
   const parsed = parseExistingBrowserSetupArgs(rest)
   if (!parsed) {
     const browserIndex = rest.indexOf("--browser")
@@ -184,6 +213,10 @@ if (bundleArgs) {
       : "existing-browser setup accepts [--extension-id <id>] [--browser chrome|edge] with no other arguments (--extension-id may be omitted: the pinned extension identity is assumed)")
   }
   else {
+    const { existingBrowserCliBugRecord } =
+      await import("../src/browser/existing-browser.mjs")
+    const { appendBugRecord } =
+      await import("../src/browser/bug-monitor.mjs")
     const setupStarted = Date.now()
     try {
       const result = await setupExistingBrowser(parsed)
@@ -209,6 +242,10 @@ if (bundleArgs) {
   const type = siteId === "ping" ? "ping" : siteId === "open" ? "open-site"
     : siteId === "discover" ? "discover-models" : "site-state"
   const started = Date.now()
+  const { existingBrowserCliBugRecord, sendExistingBrowserCommand } =
+    await import("../src/browser/existing-browser.mjs")
+  const { appendBugRecord } =
+    await import("../src/browser/bug-monitor.mjs")
   try {
     const result = await sendExistingBrowserCommand({ type, requestId: randomUUID(), ...(type === "ping" ? {} : { siteId: rest[0] }) })
     // Existing-browser CLI particles belong in the one timeline too,
@@ -231,21 +268,29 @@ if (bundleArgs) {
       generic: "existing-browser command did not finish; check Chrome/Edge and the MaxRouter extension."
     })} No token or credential is shown.${failureGuidance ? `\n${failureGuidance}` : ""}`); process.exitCode = 1 }
 } else if (command === "accounts") {
+  const { runAccountsCli } =
+    await import("../src/browser/accounts-cli.mjs")
   process.exitCode = await runAccountsCli([siteId, ...rest].filter((arg) => arg !== undefined))
 } else if (command === "connect" && siteId && connectionArgs(rest) !== null) {
   if (!stdin.isTTY) usageError("connect requires an interactive terminal on a local graphical desktop")
   else {
+    const { runConnection } =
+      await import("../src/browser/connection-command.mjs")
     const { mode, account } = connectionArgs(rest)
     process.exitCode = await runConnection(siteId, mode, { account })
   }
 } else if (command === "inspect" && siteId && rest.length === 0) {
   if (!stdin.isTTY) usageError("inspect requires an interactive terminal on a local graphical desktop")
-  else await runInspection(siteId)
+  else {
+    const { runInspection } = await import("./inspect-controls.mjs")
+    await runInspection(siteId)
+  }
 } else if (command === "uninstall"
   && [siteId, ...rest].filter((arg) => arg !== undefined)
     .every((arg) => ["--confirm", "--json"].includes(arg))) {
   const args = [siteId, ...rest].filter((arg) => arg !== undefined)
   try {
+    const { runUninstall } = await import("../src/browser/uninstall.mjs")
     const result = await runUninstall({ confirm: args.includes("--confirm") })
     if (args.includes("--json")) console.log(JSON.stringify(result, null, 2))
     else {
@@ -282,6 +327,8 @@ if (bundleArgs) {
   }
 } else if (command === "forget" && siteId && rest[0] === "--mapping-profile" && rest[1] === "--confirm" && rest.length === 2) {
   try {
+    const { forgetPreservedMappingProfile } =
+      await import("../src/browser/profiles.mjs")
     const removed = await forgetPreservedMappingProfile(siteId, { deleteProfile: true })
     console.log(removed
       ? "Preserved mapping profile deleted. The next Connect for this site starts a fresh isolated profile. This does not revoke the website's server-side session."
@@ -295,6 +342,7 @@ if (bundleArgs) {
   }
 } else if (command === "forget" && siteId && rest[0] && rest[1] === "--confirm" && rest.length === 2) {
   try {
+    const { removeProfile } = await import("../src/browser/profiles.mjs")
     await removeProfile(siteId, rest[0])
     console.log("Browser profile deleted. Also remove the connection from Magpie/OpenCode. This does not revoke the website's server-side session.")
   } catch (error) {
@@ -321,6 +369,6 @@ if (bundleArgs) {
   else if (command === "uninstall")
     usageError("uninstall accepts only [--confirm] [--json]")
   else if (command === "bugs")
-    usageError("bugs accepts only [export|timeline] [--json] [--site <site-id>] [--limit <1-300>], or bundle [--json] [--out <path>]")
+    usageError("bugs accepts only [--json] [--site <site-id>], timeline [--json] [--site <site-id>] [--limit <1-300>], export [--json], report [--json], self-test [--json] (report/self-test/export are global: --site is refused, never ignored), or bundle [--json] [--out <path>]")
   else usageError(`unknown or malformed command: ${command}`)
 }

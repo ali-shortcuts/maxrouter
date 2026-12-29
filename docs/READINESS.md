@@ -1,8 +1,8 @@
 # MaxRouter — eight-site readiness report
 
-## Current status (2026-12-22, supersedes the dated sections below)
+## Current status (2026-12-27, supersedes the dated sections below)
 
-Current version: **0.8** (latest release: **0.7**, published 2026-12-23; 0.8 integrated locally, not yet released).
+Current version: **0.8** (latest release: 0.8).
 Eight sites are registered. **This is an experimental build, not
 eight live-verified integrations:** every `liveChatVerified` flag
 remains false, and browser launch, a model menu, synthetic tests and
@@ -35,12 +35,13 @@ green CI do not establish a completed live conversation.
   same-browser tab is live-proven in Edge; live model/chat through
   the extension is fixture-proven only so far. See
   EXISTING-BROWSER.md.
-- **Validation record (2026-12-22 overnight, local, not a release):**
+- **Validation record (historical checkpoint, 2026-12-22 overnight,
+  local, not a release and not current totals):**
   full Bun suite 1993 pass / 5 skip / 0 fail; browser suite 236 pass /
   0 fail / 1 skipped with the `ui.node.mjs` file still running at the
   local time cap (CI's sharded browser run on the exact commit is
   the authoritative full gate). Run `npm test` for present totals;
-  do not quote dated counts below as current.
+  do not quote these or the dated counts below as current.
 
 Everything after the Arena candidate update is a dated historical
 record (mostly the 2026-12-19 seven-site snapshot, before DeepSeek Chat was added as the eighth site

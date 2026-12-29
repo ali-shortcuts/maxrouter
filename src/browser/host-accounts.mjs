@@ -16,8 +16,10 @@
 //   (docs/ACCOUNTS.md naming via doctor.hostAccountNaming). Slot 1
 //   keeps the legacy route; later accounts are suffixed with the
 //   account ID. Entries carry no profileId.
-// - parseProviderRoute: the inverse, for host projection: a route
-//   names its site and (for per-account routes) its account.
+// - parseProviderRoute / resolveProviderRoute: the inverse, for
+//   host projection: a route names its site and (for per-account
+//   routes) its account; the slot-1 route names slot 1 exactly and
+//   resolves to slot 1 or fails, never to the active account.
 // - accountModelIdentity: mint the ui3 identity for one observed
 //   catalogue row on one account, or null when the row carries no
 //   verifiable scope (fail closed: such a row is dropped, never
@@ -104,10 +106,16 @@ export function hostProviderEntries(registry) {
 
 /**
  * Parse a host provider route back to its site/account. Accepts the
- * bare site ID (pre-multi-account provider id), the slot-1 routes
- * `maxrouter-<site>` / `multiverse-<site>`, and per-account routes
+ * bare site ID (pre-multi-account provider id, unscoped: slot null),
+ * the slot-1 routes `maxrouter-<site>` / `multiverse-<site>` (slot
+ * exactly 1 — never the active account, even when another account
+ * is active), and per-account routes
  * `maxrouter-<site>--<accountId>`. Anything else is null (generic
- * host provider, no account claim).
+ * host provider, no account claim). A slot-1 route carries no
+ * account suffix, so `slot: 1` is the only thing separating it from
+ * an omitted selector; consumers must resolve it through
+ * resolveProviderRoute, never by feeding accountId null into the
+ * omitted-selector (active account) path.
  */
 export function parseProviderRoute(route) {
   if (typeof route !== "string" || !route) return null
@@ -115,25 +123,57 @@ export function parseProviderRoute(route) {
   const sites = [...SITES].sort((a, b) => b.id.length - a.id.length)
   for (const site of sites) {
     if (route === site.id)
-      return Object.freeze({ siteId: site.id, accountId: null, legacy: false })
+      return Object.freeze({ siteId: site.id, accountId: null, slot: null, legacy: false })
     if (site.id === "deepseek" && route === "deepseek-chat")
-      return Object.freeze({ siteId: site.id, accountId: null, legacy: false })
+      return Object.freeze({ siteId: site.id, accountId: null, slot: null, legacy: false })
     if (route === `maxrouter-${site.id}`)
-      return Object.freeze({ siteId: site.id, accountId: null, legacy: false })
+      return Object.freeze({ siteId: site.id, accountId: null, slot: 1, legacy: false })
     // DeepSeek Chat postdates the rename: no invented legacy alias.
     if (site.id !== "deepseek" && route === `multiverse-${site.id}`)
-      return Object.freeze({ siteId: site.id, accountId: null, legacy: true })
+      return Object.freeze({ siteId: site.id, accountId: null, slot: 1, legacy: true })
     const prefix = `maxrouter-${site.id}--`
     if (route.startsWith(prefix)) {
       const accountId = route.slice(prefix.length)
       // Registry account IDs are UUIDs; a label-shaped suffix is
       // never a route (labels are display text only).
       if (/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(accountId))
-        return Object.freeze({ siteId: site.id, accountId, legacy: false })
+        return Object.freeze({ siteId: site.id, accountId, slot: null, legacy: false })
       return null
     }
   }
   return null
+}
+
+/**
+ * Resolve a host provider route to exactly one account view (no
+ * profileId). A per-account route resolves that account ID; a
+ * slot-1 route (`maxrouter-<site>` / `multiverse-<site>`) resolves
+ * slot 1 exactly and fails precisely when slot 1 is missing or
+ * disabled — it never falls back to the active account. Only the
+ * bare pre-multi-account site ID is unscoped and resolves the
+ * active account, saying so (`selection: "active"`). An
+ * unrecognised route fails with the exact why/where/next step.
+ */
+export function resolveProviderRoute(registry, route, { requireEnabled = true } = {}) {
+  const parsed = parseProviderRoute(route)
+  if (!parsed)
+    throw fail("BROWSER_ACCOUNT_INVALID",
+      "provider route is not a MaxRouter site, slot-1 or per-account route at innerStage route-parse; pick a provider entry from the accounts list instead of guessing a route")
+  if (parsed.accountId)
+    return resolveHostAccount(registry, parsed.siteId, parsed.accountId,
+      { requireEnabled })
+  if (parsed.slot === 1) {
+    const account = listAccounts(parseAccountRegistry(registry), parsed.siteId)
+      .find((entry) => entry.slot === 1) || null
+    if (!account)
+      throw fail("BROWSER_ACCOUNT_NOT_FOUND",
+        `slot-1 route for ${parsed.siteId} names slot 1 exactly, but no slot 1 account exists on ${parsed.siteId} at innerStage route-slot-1 (it may have been removed); it never falls back to the active account — re-add and connect slot 1, or pick another account entry explicitly`)
+    if (requireEnabled && !account.enabled)
+      throw fail("BROWSER_ACCOUNT_DISABLED",
+        `slot-1 route for ${parsed.siteId} names slot 1 exactly, but account ${account.label} is disabled on ${parsed.siteId} at innerStage route-slot-1; enable slot 1 before use, or pick another account entry explicitly — it never falls back to the active account`)
+    return Object.freeze({ ...account, selection: "slot-1" })
+  }
+  return resolveHostAccount(registry, parsed.siteId, null, { requireEnabled })
 }
 
 /**
@@ -159,6 +199,11 @@ export function accountModelIdentity(accountId, row, siteId) {
     })
     if (typeof row.id === "string" && classifyModelId(row.id) === "scoped-v2"
       && row.id !== identity.baseModelId) return null
+    // A presented ui3 id must recompute for THIS account
+    // (H20-13): another account's ui3 row is never re-minted
+    // under this account as if it belonged here.
+    if (typeof row.id === "string" && parseAccountModelId(row.id)
+      && row.id !== identity.id) return null
     return identity
   } catch { return null }
 }
@@ -223,7 +268,10 @@ export function accountsProjection(registry, siteId, {
  * not fall back to guessing accounts from a broken registry.
  */
 export async function loadAccountRegistry({ connections = {}, store = new AccountRegistryStore() } = {}) {
-  const leases = new AccountLeases()
+  // One leases object (P13): if the store already carries one,
+  // hosts must hold THAT one — returning a second object meant
+  // removal consulted leases nobody held.
+  const leases = store?.leases ?? new AccountLeases()
   if (store && typeof store === "object" && "leases" in store && !store.leases)
     store.leases = leases
   const { registry } = await store.initializeFromLegacy(connections)

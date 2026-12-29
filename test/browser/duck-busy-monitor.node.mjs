@@ -38,7 +38,7 @@ function duckHtml(mode) {
   return `<!doctype html><meta charset="utf-8"><title>Duck.ai</title>
   <button type="button">New Chat</button>
   <section id="answers"></section>
-  <form data-chat-footer="true">
+  <form method="post" data-chat-footer="true">
     <textarea name="user-prompt" placeholder="Ask anything privately"></textarea>
     <button type="button" aria-label="Add files or website content">+</button>
     <button type="button">Tools</button>
@@ -78,7 +78,7 @@ function duckHtml(mode) {
       if (mode === 'parked-opacity') stop.style.opacity = '0';
       else if (mode === 'parked-ancestor') wrap.style.opacity = '0';
       else stop.hidden = true;
-    }, 300);
+    }, 1200);
   });
   </script>`
 }
@@ -98,7 +98,7 @@ test("duck busy: opacity-parked Stop (self or ancestor) is not active generation
   for (const mode of ["parked-opacity", "parked-ancestor"]) {
     const { context, page } = await fixture(mode)
     try {
-      const text = await sendChat(page, site, selectors, { prompt: "hi", timeoutMs: 10_000 })
+      const text = await sendChat(page, site, selectors, { prompt: "hi", timeoutMs: 10_000, turnTimeoutMs: 60_000 })
       assert.equal(text, "OK", `${mode}: landed answer completes once Stop parks`)
       assert.equal(await page.evaluate(() => window.__sent), 1)
       assert.equal(await hasActiveGeneration(page, selectors.busy), false,
@@ -120,7 +120,7 @@ test("duck busy: plain-visible Stop stall records precise monitor events + finge
       sink: (event) => events.push(event)
     })
     const error = await sendChat(page, site, selectors, {
-      prompt: "SECRET-PROMPT-TEXT", timeoutMs: 3000, eventHeartbeatMs: 700,
+      prompt: "SECRET-PROMPT-TEXT", timeoutMs: 3000, turnTimeoutMs: 60_000, eventHeartbeatMs: 700,
       onEvent: recorder.record
     }).then(() => null, (caught) => caught)
     await recorder.flush()

@@ -18,18 +18,20 @@ const STATE_LABELS = {
   ready: "Ready", challenge: "Human check in tab",
   "login-required": "Sign-in needed in tab",
   "terms-required": "Terms review needed in tab",
-  "rate-limited": "Usage quota reached in tab", loading: "Loading",
+  "rate-limited": "Usage quota reached in tab",
+  "site-error": "Site error banner in tab", loading: "Loading",
   unknown: "Unknown", "not-open": "Tab not open",
   "reload-required": "Reload the site tab (extension updated)"
 };
 // Exact-cause closed enums (mirroring the content script): the
 // popup renders them only when they match exactly, never as
 // free text from a reply.
-const ERROR_STAGES = new Set(["click-target", "click-forbidden", "composer-fill", "picker-already-open", "picker-trigger", "picker-open", "picker-discover", "picker-select", "picker-select-settle", "arena-mode-trigger", "arena-mode-value", "arena-mode-option", "arena-mode-settle", "arena-modality-trigger", "arena-modality-option", "arena-modality-settle", "arena-picker-dialog", "arena-picker-trigger", "arena-picker-open", "arena-picker-search", "arena-discover", "arena-select", "arena-picker-close", "arena-prepare", "deepseek-composer", "deepseek-toggles", "deepseek-unnamed-buttons", "deepseek-verify-selection", "deepseek-toggle-settle", "deepseek-toggle-state", "deepseek-select-state", "composer", "catalogue-validate", "send"]);
-const AUTH_STATES = new Set(["guest-quota", "quota-limit",
-  "login-wall", "password-form", "sign-in-control", "sign-in-page",
-  "session-expired", "off-origin-redirect"]);
+const ERROR_STAGES = new Set(["click-target", "click-forbidden", "composer-fill", "picker-already-open", "picker-trigger", "picker-open", "picker-open-unexpanded", "picker-open-expanded", "picker-trigger-ambiguous", "picker-discover", "picker-select", "picker-select-settle", "arena-mode-trigger", "arena-mode-value", "arena-mode-option", "arena-mode-settle", "arena-modality-trigger", "arena-modality-option", "arena-modality-settle", "arena-picker-dialog", "arena-picker-trigger", "arena-picker-open", "arena-picker-search", "arena-discover", "arena-select", "arena-picker-close", "arena-identity-stale", "arena-identity-none", "arena-identity-multiple", "arena-identity-missing", "arena-identity-incomplete", "arena-identity-attribution", "arena-identity-account", "arena-identity-section", "arena-identity-label", "arena-identity-mentions", "arena-identity-picker-scope", "arena-identity-trigger", "arena-prepare", "deepseek-composer", "deepseek-toggles", "deepseek-unnamed-buttons", "deepseek-verify-selection", "deepseek-toggle-settle", "deepseek-toggle-state", "deepseek-select-state", "deepseek-deepthink-toggle", "deepseek-search-toggle", "deepseek-deepthink-state", "deepseek-search-state", "deepseek-deepthink-settle", "deepseek-search-settle", "deepseek-answers", "deepseek-model", "deepseek-busy", "deepseek-composer-draft", "deepseek-send", "deepseek-send-click", "deepseek-dispatch-evidence", "deepseek-answer-wait", "deepseek-answer-count", "deepseek-answer-too-large", "deepseek-quota-banner", "deepseek-capacity-banner", "deepseek-verification-banner", "deepseek-login-banner", "deepseek-site-error-banner", "deepseek-send-none", "deepseek-send-single", "deepseek-send-tie", "deepseek-send-row", "deepseek-send-named-unknown", "composer", "catalogue-validate", "send", "model-picker", "new-chat", "g4f-unsupported-connect", "g4f-unsupported-discovery", "g4f-unsupported-chat", "askai-unsupported-connect", "askai-unsupported-discovery", "askai-unsupported-chat", "t3-chat-unsupported-connect", "t3-chat-unsupported-discovery", "t3-chat-unsupported-chat", "infinall-unsupported-connect", "infinall-unsupported-discovery", "infinall-unsupported-chat", "gate-challenge", "gate-terms", "gate-quota", "gate-login", "composer-draft", "composer-attachment", "conversation-busy", "op-in-flight", "model-not-in-picker", "arena-model-not-in-picker", "arena-model-locked", "arena-mention-chip", "deepseek-mode-unknown", "deepseek-answer-shape", "answer-shape", "answer-size", "answer-empty", "turn-deadline", "send-click", "mapping-missing", "request-shape", "origin-mismatch", "queue-deadline", "queue-capacity", "tab-open", "tab-message", "op-deadline", "reply-shape", "content-script-orphaned", "unexpected-error", "conflict-active-conversation", "conflict-model-changed", "new-chat-settle", "conflict-agent-mismatch", "conflict-identity-live", "conflict-model-mismatch", "conflict-history-mismatch", "catalogue-lookup", "catalogue-identity", "conversation-closed", "profile-mismatch", "runtime-disposed", "request-messages", "request-model", "request-parameter", "request-user-turn", "request-transcript", "request-text-only", "request-options", "account-mode", "auth-mode", "quarantine-retry", "closed-saturated", "quarantine-saturated", "guest-quota-gate", "turn-pair", "generation-stall", "answer-count", "control", "model-trigger", "model-picker-open", "model-option-click", "new-chat-click", "composer-trial-click", "send-recovery-trial", "control-click", "turn-snapshot", "composer-visible", "model-trigger-state", "model-options-visible", "model-options-hidden", "model-option-read", "model-select-option", "model-trigger-label", "busy-state", "answer-history-text", "composer-readback", "deepseek-surface-read", "deepseek-control-click", "deepseek-toggle-empty-composer", "conflict-tab-live", "conflict-reservation-state", "conflict-retire-live", "conflict-entry-submitted", "conflict-completion-state", "conflict-compaction-rollover", "conflict-provider-mismatch", "conflict-model-unproven", "conflict-answer-count", "conflict-answer-history", "conflict-answer-shape", "conflict-surface-drift", "conflict-thread-unproven", "conflict-unspecified", "checkpoint-cas", "arena-section-unknown", "arena-snapshot-restore", "update-reload", "setup-lock", "setup-validate", "package-validate", "session-mode-pin", "composer-editable", "composer-identity", "fresh-chat-draft", "model-options-read", "model-picker-read", "model-select-read", "model-trigger-read", "new-chat-label", "provider-read", "send-enabled", "site-error-read", "deepseek-send-named-foreign", "arena-uncertain-turn", "reconcile-uncertain", "pinned-thread-drift", "pinned-tab-off-origin", "pinned-tab-navigating", "click-obstructed", "composer-obstructed", "click-native-action", "gate-dialog", "update-apply", "arena-mention-chip-precheck", "registry-lock-held", "registry-lock-corrupt", "registry-lock-untrusted", "registry-lock-create", "tab-incognito-window", "account-default-selection", "account-removed", "acl-probe-resolve-system-binary", "archive-validate", "arena-picker-row-state", "arena-picker-setsize", "arena-preflight-section", "arena-profile-binding", "bound-revalidate", "bridge-auth", "bundle-out-existing-file-check", "bundle-out-target-check", "bundle-parent-recheck", "bundle-snapshot-verify", "cached-retry", "checkpoint-capacity-prune", "checkpoint-completed-exact-retry", "checkpoint-selection", "checkpoint-validate-answer-tail", "compaction-plan-recent-tail", "compaction-record-validate", "config-migration", "config-migration-accounts-conflict", "config-migration-parse", "config-migration-shape", "diagnostics-site-check", "lifecycle-observation", "marker-read", "marker-unlink", "model-identity-evidence", "model-test-auth-verify", "model-test-claim-persist", "model-test-claim-store", "model-test-claim-validate", "model-test-probe-session", "ownership-proof-contents", "pattern-budget", "pattern-safety", "profile-root-migration", "route-parse", "tool-gate-existing-browser", "uninstall-home-unfoldable", "uninstall-pin-shallow", "uninstall-pin-unfoldable", "uninstall-preflight-alias", "uninstall-preflight-shallow-alias", "deepseek-send-stop", "deepseek-send-voice", "guest-quota", "quota-limit", "login-wall", "password-form", "sign-in-control", "sign-in-page", "tool-choice-validation", "result-validation-tool-choice-invalid", "result-validation-tool-choice-none", "result-validation-tool-choice-forced-name", "result-validation-tool-choice-required"]);const AUTH_STATES = new Set(["guest-quota", "quota-limit",  "login-wall", "password-form", "sign-in-control", "sign-in-page",
+  "session-expired", "verification-required", "off-origin-redirect"]);
 const QUOTA_GATES = new Set(["guest", "limit"]);
+// Tab open/sign-in watch only; discovery/chat fail closed by design
+// with zero models, whatever state the tab reports.
+const UNSUPPORTED_SITES = new Set(["g4f", "askai", "t3-chat", "infinall"]);
 const causeParts = (error) => [
   ...(ERROR_STAGES.has(error?.errorStage)
     ? [`error stage: ${error.errorStage}`] : []),
@@ -79,10 +81,33 @@ function lastErrorText(error) {
   const field = fieldOf(error.bridgeField) || fieldOf(error.field);
   if (field) parts.push(`field: ${field}`);
   parts.push(...causeParts(error));
+  const cause = stageOf(error.cause);
+  if (cause) parts.push(`cause: ${cause}`);
+  const next = stageOf(error.nextAction);
+  if (next) parts.push(`next: ${next}`);
+  if (Number.isInteger(error.queueDepth)
+      && Number.isInteger(error.queueCap)
+      && error.queueDepth >= 0 && error.queueCap >= 0)
+    parts.push(`queue depth ${error.queueDepth}/${error.queueCap}; `
+      + "wait for a current operation to finish, then retry");
+  if (Number.isInteger(error.retainedDepth)
+      && Number.isInteger(error.retainedCap)
+      && Number.isInteger(error.retainedChars)
+      && Number.isInteger(error.retainedCharsCap)
+      && error.retainedDepth >= 0 && error.retainedCap >= 0
+      && error.retainedChars >= 0 && error.retainedCharsCap >= 0)
+    parts.push(`retained chain ${error.retainedDepth}/`
+      + `${error.retainedCap}, retained prompt chars `
+      + `${error.retainedChars}/${error.retainedCharsCap}`);
   if (error.dispatched === true)
     parts.push("the turn may already be in the tab; do not resend");
   else if (error.dispatched === false)
     parts.push("nothing was dispatched");
+  else if (error.dispatched === null)
+    // Unknown stays unknown (cycle 42 H41-1): never rendered as
+    // nothing dispatched / safe to resend.
+    parts.push("dispatch state unknown; the turn may already be "
+      + "in the tab; do not resend, check the site tab");
   const at = timeOf(error.timestamp) || timeOf(error.at);
   if (at) parts.push(at);
   return parts.join(" - ");
@@ -135,16 +160,49 @@ if (typeof document !== "undefined"
     const bridge = el("bridge");
     bridge.replaceChildren();
     const connected = status?.bridge?.connected === true;
+    // Exact bridge verdict: connected-but-silent (reply
+    // timeout) and host-answered failures are never rendered
+    // as not-connected.
+    const bridgeState = stageOf(status?.bridge?.state);
+    const bridgeError = codeOf(status?.bridge?.error);
+    const bridgeLabel = !connected ? "Not connected"
+      : bridgeState === "reply-timeout"
+        ? "Connected (reply timed out)"
+        : bridgeState === "host-error"
+          ? "Connected (host request failed)"
+          : bridgeState === "response-invalid"
+            ? "Connected (invalid reply)" : "Connected";
     bridge.append(
-      row("Native host", connected ? "Connected" : "Not connected",
-        connected ? "ok" : "bad"),
+      row("Native host", bridgeLabel,
+        connected && !bridgeError ? "ok"
+          : connected ? "warn" : "bad"),
       row("Extension version",
         versionOf(status?.extensionVersion) !== "unknown"
           ? versionOf(status?.extensionVersion)
           : versionOf(chrome.runtime.getManifest?.().version)),
       row("Native host version", versionOf(status?.bridge?.hostVersion)),
       row("Client version", versionOf(status?.bridge?.clientVersion)));
-    if (!connected) {
+    if (bridgeError) {
+      const parts = [bridgeError,
+        ...(ERROR_STAGES.has(status?.bridge?.errorStage)
+          ? [`stage: ${status.bridge.errorStage}`] : []),
+        ...(stageOf(status?.bridge?.cause)
+          ? [`cause: ${status.bridge.cause}`] : []),
+        ...(stageOf(status?.bridge?.nextAction)
+          ? [`next: ${status.bridge.nextAction}`] : [])];
+      bridge.append(note(parts.join(" - ")
+        + (bridgeState === "reply-timeout"
+          ? ". The native host port is open but did not answer "
+            + "the popup request within 8 seconds; Refresh, and "
+            + "if it repeats restart the browser once."
+          : connected
+            ? ". The native host is connected; this request "
+              + "failed, so Refresh before re-running setup."
+            : ". Keep this browser open with the extension "
+              + "enabled, run the existing-browser setup once, "
+              + "restart the browser once, then Refresh. Exact "
+              + "steps: docs/EXISTING-BROWSER.md")));
+    } else if (!connected) {
       bridge.append(note(
         "Keep this browser open with the extension enabled, run the "
         + "existing-browser setup once, restart the browser once, "
@@ -188,12 +246,16 @@ if (typeof document !== "undefined"
         || "Unknown site";
       const state = document.createElement("span");
       state.className = "state "
-        + (site?.state === "ready" ? "ok"
+        + (UNSUPPORTED_SITES.has(site?.siteId) ? "warn"
+          : site?.state === "ready" ? "ok"
           : site?.state === "not-open" ? "" : "warn");
       const contentVersion = versionOf(site?.contentExtensionVersion);
       const extensionVersion = versionOf(status?.extensionVersion);
       const siteCause = causeParts(site).join(", ");
       state.textContent = (labelOf(STATE_LABELS, site?.state) || "Unknown")
+        + (UNSUPPORTED_SITES.has(site?.siteId)
+          ? " - unsupported by design: tab/sign-in watch only, zero models, discovery/chat fail closed until a reviewed driver exists"
+          : "")
         + (siteCause ? ` (${siteCause})` : "")
         + (contentVersion !== "unknown"
             && extensionVersion !== "unknown"
@@ -254,12 +316,28 @@ if (typeof document !== "undefined"
     }
   }
 
+  // Sanitized export-failure line: exact code/stage/cause/next
+  // tokens only, never arbitrary error text.
+  const exportErrorText = (error) =>
+    /^[A-Z][A-Z0-9_]{2,63}( - (stage|cause|next): [a-z][a-z0-9-]{0,63}| - bridge connected)*$/
+      .test(error?.message || "") ? error.message
+      : "EXISTING_BROWSER_POPUP_EXPORT_FAILED";
+
   async function exportText() {
     const bundle = await chrome.runtime.sendMessage(
       { type: "maxrouter-popup-export" });
-    if (!bundle || bundle.ok !== true || !bundle.export)
-      throw new Error(codeOf(bundle?.error)
-        || "EXISTING_BROWSER_POPUP_EXPORT_FAILED");
+    if (!bundle || bundle.ok !== true || !bundle.export) {
+      const parts = [codeOf(bundle?.error)
+          || "EXISTING_BROWSER_POPUP_EXPORT_FAILED",
+        ...(ERROR_STAGES.has(bundle?.errorStage)
+          ? [`stage: ${bundle.errorStage}`] : []),
+        ...(stageOf(bundle?.cause) ? [`cause: ${bundle.cause}`] : []),
+        ...(stageOf(bundle?.nextAction)
+          ? [`next: ${bundle.nextAction}`] : []),
+        ...(bundle?.bridgeConnected === true
+          ? ["bridge connected"] : [])];
+      throw new Error(parts.join(" - "));
+    }
     return JSON.stringify(bundle.export, null, 2);
   }
 
@@ -281,9 +359,8 @@ if (typeof document !== "undefined"
         setMessage("Copy the selected sanitized bug export manually.");
       }
     } catch (error) {
-      setMessage(`Bug export failed: ${codeOf(error?.message)
-        || "EXISTING_BROWSER_POPUP_EXPORT_FAILED"}. Check the bridge `
-        + "status above, then try again.");
+      setMessage(`Bug export failed: ${exportErrorText(error)}. `
+        + "Check the bridge status above, then try again.");
     }
   });
   el("download").addEventListener("click", async () => {
@@ -299,9 +376,8 @@ if (typeof document !== "undefined"
       setMessage("Sanitized bug export downloaded. Send only that "
         + "file; it contains no cookies, tokens or message text.");
     } catch (error) {
-      setMessage(`Bug export failed: ${codeOf(error?.message)
-        || "EXISTING_BROWSER_POPUP_EXPORT_FAILED"}. Check the bridge `
-        + "status above, then try again.");
+      setMessage(`Bug export failed: ${exportErrorText(error)}. `
+        + "Check the bridge status above, then try again.");
     }
   });
 

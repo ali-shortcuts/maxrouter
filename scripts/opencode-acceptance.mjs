@@ -314,16 +314,31 @@ async function main() {
   await mkdir(home, { recursive: true })
   await mkdir(work, { recursive: true })
   await mkdir(pkg, { recursive: true })
+  // T12: a failed copy must fail the acceptance, never print PASS
+  // over a partial package copy. dist/ absent means the build was
+  // not run; say so exactly instead of swallowing the error.
   for (const entry of ["package.json", "opencode.mjs", "opencode2.mjs", "index.mjs", "src", "dist", "bin"]) {
-    await cp(join(repoRoot, entry), join(pkg, entry), { recursive: true }).catch(() => {})
+    try {
+      await cp(join(repoRoot, entry), join(pkg, entry), { recursive: true })
+    } catch (error) {
+      fail("package-copy", "ACCEPTANCE_PACKAGE_COPY_FAILED",
+        `could not copy ${entry} into the temp package (${error?.code ?? "copy error"}); run npm run build first if dist/ is missing`)
+      return 1
+    }
   }
   // Dependencies are shared read-only from the checkout when present;
   // the copy itself is the only thing the host loads as the plugin.
   const repoModules = join(repoRoot, "node_modules")
   const hasModules = await access(repoModules, constants.R_OK).then(() => true, () => false)
   if (hasModules) {
-    await symlink(repoModules, join(pkg, "node_modules"),
-      process.platform === "win32" ? "junction" : "dir").catch(() => {})
+    try {
+      await symlink(repoModules, join(pkg, "node_modules"),
+        process.platform === "win32" ? "junction" : "dir")
+    } catch (error) {
+      fail("package-copy", "ACCEPTANCE_PACKAGE_COPY_FAILED",
+        `could not link node_modules into the temp package (${error?.code ?? "link error"})`)
+      return 1
+    }
   }
 
   // Escape-hatch guard: the double may exist only inside the temp copy,

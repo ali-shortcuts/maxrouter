@@ -151,13 +151,13 @@ test("hostProviderEntries: one entry per enabled account, legacy route stays wit
 
 test("parseProviderRoute recognises site, legacy and per-account routes only", () => {
   const { work } = fixtureRegistry()
-  expect(parseProviderRoute("gemma")).toEqual({ siteId: "gemma", accountId: null, legacy: false })
+  expect(parseProviderRoute("gemma")).toEqual({ siteId: "gemma", accountId: null, slot: null, legacy: false })
   expect(parseProviderRoute("maxrouter-t3-chat"))
-    .toEqual({ siteId: "t3-chat", accountId: null, legacy: false })
+    .toEqual({ siteId: "t3-chat", accountId: null, slot: 1, legacy: false })
   expect(parseProviderRoute("multiverse-arena"))
-    .toEqual({ siteId: "arena", accountId: null, legacy: true })
+    .toEqual({ siteId: "arena", accountId: null, slot: 1, legacy: true })
   expect(parseProviderRoute(`maxrouter-gemma--${work.id}`))
-    .toEqual({ siteId: "gemma", accountId: work.id, legacy: false })
+    .toEqual({ siteId: "gemma", accountId: work.id, slot: null, legacy: false })
   for (const bad of ["maxrouter-openrouter", "maxrouter-gemma--Work",
     "maxrouter-gemma--", "gemma--x", "", null, 42])
     expect(parseProviderRoute(bad)).toBeNull()
@@ -441,7 +441,9 @@ test("loadAccountRegistry migrates legacy connections in place and refuses corru
       .rejects.toThrow(/ACCOUNT_INVALID_REGISTRY/)
     expect(await readFile(join(root, "accounts.json"), "utf8")).toBe("{corrupt")
   } finally { await rm(root, { recursive: true, force: true }) }
-})
+  // Explicit budget: filesystem migration under parallel suite load
+  // exceeded bun's 5s default once (isolated run: ~0.3s).
+}, 30_000)
 
 test("modelRecords mints ui3 only with an account binding; legacy records unchanged", () => {
   const { first } = fixtureRegistry()

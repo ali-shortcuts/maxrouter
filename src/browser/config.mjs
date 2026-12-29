@@ -1,7 +1,7 @@
 import { dirname, isAbsolute, join } from "node:path"
 import { lstatSync, realpathSync, statSync } from "node:fs"
 import { readBoundedLocalText, inspectLocalFileTrust, localFileTrustIssues, absoluteEnvPath, maxrouterHome, windowsAclIssues, normalizeWindowsAclPath } from "./local-text.mjs"
-import { validateOptions } from "./options.mjs"
+import { validateOptions, hasDuplicateJsonKeys } from "./options.mjs"
 import { SITES, siteById, mergeSelectorMaps } from "./sites.mjs"
 
 // One-root layout (owner design 2026-12-23): EVERYTHING MaxRouter
@@ -11,7 +11,7 @@ import { SITES, siteById, mergeSelectorMaps } from "./sites.mjs"
 // uninstalls the project. The default config directory is therefore
 // ~/.local/share/maxrouter/config. Reads merge the two previous
 // locations (~/.config/opencode-multiverse-auth, then
-// ~/.config/maxrouter; new wins per site) under it so existing
+// ~/.config/maxrouter; new wins per option) under it so existing
 // settings survive, migration moves/merges the known config files
 // into the root and deletes the old folders, and every write goes to
 // the root config directory only. An explicitly set MAXROUTER_CONFIG_DIR
@@ -59,6 +59,11 @@ export function configFilesForRead(env = process.env, home = defaultHome(env)) {
     : [configFile(env, home)]
 }
 function parseBrowserConfig(text, validateSiteIds) {
+  // Duplicate keys (H20-11): JSON.parse keeps the last value, so
+  // a repeated "sites"/option key could smuggle a second
+  // executablePath past inspection. Refuse, honour neither.
+  if (hasDuplicateJsonKeys(text))
+    throw new Error("BROWSER_CONFIG_INVALID_JSON: duplicate keys are refused; keep one value per key")
   let config
   try { config = JSON.parse(text) } catch { throw new Error("BROWSER_CONFIG_INVALID_JSON") }
   if (!config || typeof config !== "object" || Array.isArray(config) || Object.keys(config).some((key) => key !== "sites")) throw new Error("BROWSER_CONFIG_INVALID: only 'sites' is supported")
@@ -96,7 +101,35 @@ export function readBrowserConfig({ validateSiteIds = true } = {}) {
     if (text === null) continue
     // A broken file in either directory fails precisely; a valid new
     // file never silently hides a broken legacy one (or vice versa).
-    Object.assign(merged.sites, parseBrowserConfig(text, validateSiteIds).sites)
+    // Layers merge per option, not wholesale per site: a current
+    // entry carrying only timeoutMs must not drop a legacy
+    // existingBrowser:false (the explicit isolated-profile opt-in)
+    // or any other option the newer layer never set. A non-object
+    // site value still replaces wholesale so downstream validation
+    // refuses it exactly as before.
+    for (const [site, options] of
+      Object.entries(parseBrowserConfig(text, validateSiteIds).sites)) {
+      const prior = Object.hasOwn(merged.sites, site)
+        ? merged.sites[site] : null
+      const plain = (value) => value !== null
+        && typeof value === "object" && !Array.isArray(value)
+      if (plain(prior) && plain(options)) {
+        // Selectors merge per selector across layers too
+        // (H20-17): a newer layer restating one selector must
+        // not drop every selector only the older layer set.
+        // mergeSelectorMaps keeps picker/turn coherence; an
+        // invalid older map that the newer layer replaces
+        // wholesale stays shadowed instead of breaking reads.
+        let selectors = options.selectors
+        if (plain(prior.selectors) && plain(options.selectors)) {
+          try {
+            selectors = mergeSelectorMaps(prior.selectors, options.selectors)
+          } catch { selectors = options.selectors }
+        }
+        merged.sites[site] = { ...prior, ...options,
+          ...(selectors === undefined ? {} : { selectors }) }
+      } else merged.sites[site] = options
+    }
   }
   return merged
 }
@@ -105,8 +138,8 @@ export function readBrowserConfig({ validateSiteIds = true } = {}) {
  * readBrowserConfig this never honors values: it reports only the
  * source kind ("legacy"/"current"), trust issue codes, and which
  * allowlisted sites carry executablePath/selectors, so doctor can
- * warn about the legacy file even when it is shadowed per-site by
- * the current file or refused as untrusted. Symlinked files are not
+ * warn about the legacy file even when a value is shadowed
+ * per option by the current file or refused as untrusted. Symlinked files are not
  * read at all. Paths and values are never returned.
  */
 export function configTrustReport() {
@@ -178,7 +211,22 @@ export function executablePathIssues(value, {
   if (typeof value !== "string" || !value) return ["relative"]
   if (!isAbsolute(value)) return ["relative"]
   let link, target
-  try { link = lstatSync(value); target = statSync(value) } catch { return [] }
+  try { link = lstatSync(value); target = statSync(value) } catch {
+    // Missing binary (H20-6): not-found is reported separately,
+    // but a world-writable/foreign parent still matters — anyone
+    // who can write there can plant the binary a later launch
+    // would run. Check the parent before returning no issue.
+    const issues = new Set()
+    try {
+      const parent = lstatSync(dirname(value))
+      for (const issue of localFileTrustIssues({ platform, dir: parent })) {
+        if (issue === "dir-owner") issues.add("owner")
+        if (issue === "dir-world-writable") issues.add("writable")
+        if (issue === "dir-group-writable") issues.add("group-writable")
+      }
+    } catch { /* missing parent too: not-found covers it */ }
+    return [...issues]
+  }
   if (!target.isFile()) return []
   const issues = new Set()
   // The symlink's own mode is meaningless; its owner can retarget it.
@@ -266,7 +314,8 @@ export function optionsForSite(siteId, overrides = {}) {
   // the site, so a saved opt-in cannot survive being overridden away.
   const merged = { ...saved, ...overrides, selectors: mergeSelectorMaps(saved.selectors, overrides.selectors) }
   // Only the honored (merged) executablePath is trust-checked here;
-  // a shadowed legacy value is warned about by doctor, not executed.
+  // a legacy value shadowed per option is warned about by doctor,
+  // not executed.
   validateExecutablePath(merged.executablePath)
   return merged
 }

@@ -177,8 +177,25 @@ test("CLI: bugs bundle writes the file and prints the next step", async () => {
     }, { root })
     const env = { ...process.env, MAXROUTER_BROWSER_DIR: root,
       MAXROUTER_CONFIG_DIR: join(root, "config") }
-    const { stdout } = await execFileAsync(process.execPath,
-      [cliPath, "bugs", "bundle"], { env })
+    // 4f8e8d15 (sprint86 H74-10): a doctor failure (or recording
+    // off) inside the bundle is surfaced with a WARN and exit 1,
+    // never hidden behind a clean "bundle written" exit 0. The
+    // bundle file is still written either way; the exit code must
+    // agree exactly with the warnings printed.
+    const runBundle = async (args) => {
+      try {
+        const { stdout } = await execFileAsync(process.execPath,
+          [cliPath, "bugs", "bundle", ...args], { env })
+        return { stdout, code: 0 }
+      } catch (error) {
+        if (typeof error.stdout !== "string") throw error
+        return { stdout: error.stdout, code: error.code }
+      }
+    }
+    const first = await runBundle([])
+    const { stdout } = first
+    expect([0, 1]).toContain(first.code)
+    expect(stdout.includes("WARN ")).toBe(first.code === 1)
     const bundlePath = join(root, "diagnostics", BUG_BUNDLE_FILENAME)
     expect(stdout).toContain(bundlePath)
     expect(stdout).toContain("Send only this one file")
@@ -190,11 +207,16 @@ test("CLI: bugs bundle writes the file and prints the next step", async () => {
     ])
     expect(JSON.stringify(bundle)).not.toContain(root)
 
-    const jsonRun = await execFileAsync(process.execPath,
-      [cliPath, "bugs", "bundle", "--json"], { env })
+    const jsonRun = await runBundle(["--json"])
     const parsed = JSON.parse(jsonRun.stdout)
     expect(parsed).toMatchObject({ path: bundlePath, sendThisFile: BUG_BUNDLE_FILENAME })
     expect(parsed.totals.events).toBe(1)
+    // H74-10: exit code, warnings, doctorOk and recordingEnabled
+    // tell one consistent story.
+    expect(Array.isArray(parsed.warnings)).toBe(true)
+    expect(jsonRun.code).toBe(parsed.warnings.length ? 1 : 0)
+    expect(parsed.warnings.length === 0)
+      .toBe(parsed.doctorOk === true && parsed.recordingEnabled === true)
 
     await expect(execFileAsync(process.execPath,
       [cliPath, "bugs", "bundle", "--site", "duckai"], { env }))

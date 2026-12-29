@@ -25,13 +25,28 @@
 //   fire for the native package in 2.6.4.
 // - The host retries provider failures (observed attempts 2-6 with
 //   backoff). A website turn must never be resent, so the "retry" hook
-//   vetoes every retry for these providers.
+//   vetoes every retry for these providers. An event naming one of
+//   these providers beside another (conflicting ownership) is partly
+//   ours on every path, never purely foreign: http.request answers
+//   the coded 502 provider-identity-conflict (dispatch_attempted:
+//   null, automatic_retry: false), the retry hook still vetoes, the
+//   title hook still answers locally, and the aisdk wrap still
+//   claims the options with retries disabled and a conflict-refusing
+//   fetch — no path falls through to a host retry or a real network
+//   request to the .invalid dummy base, and none claims the turn
+//   was not dispatched.
 // - Title generation is answered locally (title hook result) and other
 //   auxiliary kinds fail closed, compaction included: compaction is
-//   host-local bookkeeping, never a website turn. No auxiliary request
-//   may pollute the site conversation, and no compaction summary is
-//   invented or sent to the website on the user's behalf; a host that
-//   needs one must produce it locally or start a new session.
+//   host-local bookkeeping, never a website turn. Only an exact
+//   "primary" http.request kind may dispatch; a missing, empty or
+//   malformed kind is unproven and refuses exactly
+//   (BROWSER_UNSUPPORTED_PARAMETER, inner_stage auxiliary-request,
+//   request_kind_state missing/invalid/auxiliary,
+//   dispatch_attempted:false) instead of failing open to a website
+//   turn. No auxiliary request may pollute the site conversation, and
+//   no compaction summary is invented or sent to the website on the
+//   user's behalf; a host that needs one must produce it locally or
+//   start a new session.
 // - Conversation correlation is ported from V1 chat.headers into
 //   session.hook("model.request"): session ID + hashed agent scope. A
 //   present-but-invalid session/agent identity is forwarded as an F11
@@ -56,6 +71,15 @@
 //   Website limits are unknown: limit is always 0/0 and
 //   status/enabled are this face's own selectable-for-testing
 //   values, never forwarded row claims.
+// - Liveness is per provider, not only global: hooks registered
+//   before a later setup step fails stay reachable in the host, so a
+//   setup-failed (or disposed) provider's http.request, aisdk fetch,
+//   authorize and auxiliary hooks all refuse exactly
+//   (BROWSER_RUNTIME_CLOSED, inner_stage provider-setup-failed /
+//   provider-disposed, dispatch_attempted:false) and never dispatch
+//   a website turn, while healthy providers keep working. The guard
+//   is rechecked immediately before the loader fetch is invoked, so
+//   a dispose landing during loader construction cannot dispatch.
 // - Transforms are replayed by the host on every reload, so model
 //   refresh captures state in ONE provider transform and calls reload();
 //   it never registers another transform. Account-specific inventories
@@ -80,6 +104,7 @@ import {
   accountSitePlugins
 } from "./index.mjs"
 import { AccountRegistryStore } from "./src/browser/accounts.mjs"
+import { parseProviderRoute } from "./src/browser/host-accounts.mjs"
 
 // Explicit eight, not the index namespace: index also exports helpers
 // (defineBrowserProvider, buildInfo, banner) that are not providers.
@@ -103,6 +128,28 @@ const HUMAN_NEEDED_CODES = new Set([
 // request by wrapFetch, so a key read when the SDK was made can never go
 // out after the account changed.
 const PLACEHOLDER = "opencode2-v1-key"
+
+// Cross-provider claim registries (H81-14/H81-15). A host that
+// fires every provider's hook for one event hands the SAME event /
+// options object to each hook, so ownership claims must be shared
+// across provider instances, not kept per provider: an unnamed
+// http.request event is claimed by the first hook that handles it
+// (later hooks await that handling instead of dispatching the
+// turn again to another site), and an aisdk options object keeps
+// its pre-wrap fetch/apiKey/maxRetries so a later event naming a
+// foreign provider can restore them instead of leaving the foreign
+// turn wrapped in a MaxRouter loader dispatch. WeakMaps: entries
+// die with the event/options object the host owns.
+const httpEventClaims = new WeakMap()
+const aisdkOriginals = new WeakMap()
+// H86-1: which live provider instance made an aisdk claim. The
+// claim marker names only the authID, so a disposed setup's claim
+// looked identical to a fresh setup of the same provider and the
+// live provider never re-wrapped: every turn hit the dead
+// instance's provider-disposed refusal. The record carries the
+// claiming instance's liveness check; a claim whose instance is
+// no longer live is takeover-eligible exactly like ":closed".
+const aisdkClaimOwners = new WeakMap()
 
 const record = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {})
 const int = (n, fallback = 0) => {
@@ -195,6 +242,71 @@ const trimTrailingSlashes = (value) => {
 const urlOf = (input) =>
   typeof input === "string" ? input : input instanceof URL ? input.href : (input?.url ?? String(input))
 
+// A loader fetch that resolves to anything but a real Response (or
+// throws once invoked) has an unknown dispatch state: the turn may
+// already have been sent to the website. Substituting this coded
+// failure keeps event.response always set — an unset response would
+// let the host dispatch a real network request to the .invalid dummy
+// base with our scope headers attached — and never claims the
+// message was not sent, so nobody resends it automatically.
+const bridgeDispatchUnknown = (detail) => Response.json(
+  { error: { code: "BROWSER_OPERATION_FAILED",
+    message: `The local browser bridge ${detail}; the message may already have been sent to the website, so do not resend it automatically. No network fallback was used.`,
+    // Unknown stays unknown (null), never false: a host reading
+    // dispatch_attempted:false as "never sent" would resend a turn
+    // the website may already have received.
+    dispatch_attempted: null, dispatch_state: "uncertain",
+    automatic_retry: false, inner_stage: "loader-fetch",
+    next_step: "inspect the website tab to see whether the turn landed; do not resend this turn automatically" } },
+  { status: 502 })
+
+// An http.request event naming this provider beside another provider
+// has unprovable ownership (H73-1): treating it as purely foreign and
+// returning with event.response unset let the host dispatch a real
+// network request to the .invalid dummy base. Substitute a coded 502
+// instead. Dispatch state is unknown, never false: another provider's
+// hook may already have dispatched the turn, so nobody may resend it
+// automatically. The conflicting provider IDs are never echoed.
+const providerConflictResponse = () => Response.json(
+  { error: { code: "BROWSER_OPERATION_FAILED",
+    message: "The request names this MaxRouter provider beside another provider, so ownership cannot be proven; the message may already have been sent, so do not resend it automatically. No network fallback was used.",
+    dispatch_attempted: null, dispatch_state: "uncertain",
+    automatic_retry: false, inner_stage: "provider-identity-conflict",
+    next_step: "send a new prompt naming exactly one provider; do not resend this turn automatically" } },
+  { status: 502 })
+
+// A provider that failed setup partway (hooks already registered in
+// the host stay reachable) or has been disposed must never dispatch
+// a website turn through any retained callback. The refusal is
+// exact and dispatch_attempted:false is proven, not assumed: every
+// caller checks liveness before the loader fetch is invoked, and
+// localFetch rechecks immediately before invoking it, so a dispose
+// landing during loader construction still cannot dispatch. Once
+// the loader fetch has been invoked, failures go through
+// bridgeDispatchUnknown above (dispatch_attempted:null), never here.
+const closedProviderError = (stage) => ({
+  code: "BROWSER_RUNTIME_CLOSED",
+  message: stage === "provider-setup-failed"
+    ? "This MaxRouter provider failed to set up, so it is not live; no browser message was sent and no network fallback was used."
+    : "The MaxRouter plugin is disposed; no browser message was sent and no network fallback was used.",
+  dispatch_attempted: false, automatic_retry: false,
+  inner_stage: stage,
+  next_step: stage === "provider-setup-failed"
+    ? "check the host log for the setup failure, fix the local configuration and restart the host; this turn was not sent"
+    : "restart the host or re-enable the plugin, then send a new prompt; this turn was not sent"
+})
+const closedProviderResponse = (stage) =>
+  Response.json({ error: closedProviderError(stage) }, { status: 502 })
+const closedProviderThrow = (stage) => {
+  const error = new Error(
+    `BROWSER_RUNTIME_CLOSED: ${closedProviderError(stage).message}`)
+  error.code = "BROWSER_RUNTIME_CLOSED"
+  error.innerStage = stage
+  error.dispatchAttempted = false
+  error.nextStep = closedProviderError(stage).next_step
+  throw error
+}
+
 // wrapFetch sends a request built from the provider's settings the way 1.x
 // would have sent it: the loader's base URL in place of the configured one,
 // the account's own key in place of the placeholder, the loader's headers
@@ -224,19 +336,38 @@ export function wrapFetch(next, base, options) {
     for (const [k, v] of Object.entries(strings(o.headers))) headers.set(k, v)
     // Browser-only even if a loader is missing/broken. Never fall back to the
     // SDK's network fetch (or global fetch) for an upstream-looking request.
-    if (typeof o.fetch !== "function") return Response.json({ error: { code: "BROWSER_ONLY_POLICY", message: "The local browser bridge is unavailable; no network fallback was used." } }, { status: 400 })
-    if (req) {
+    if (typeof o.fetch !== "function") return Response.json({ error: { code: "BROWSER_ONLY_POLICY", message: "The local browser bridge is unavailable; no browser message was sent and no network fallback was used.", dispatch_attempted: false, automatic_retry: false, inner_stage: "bridge-unavailable", next_step: "reconnect the site in the host or restart the host, then send a new prompt; this turn was not sent" } }, { status: 400 })
+    // Build the handed-off request first: a construction failure is
+    // pre-dispatch and stays raw/precise, while any throw from the
+    // loader fetch itself is post-hand-off — the turn may already
+    // have been sent, so it becomes the coded 502 dispatch-unknown
+    // failure instead of a raw throw a host could retry as a
+    // network error (duplicate send). The raw loader error text is
+    // never echoed. A caller abort still rejects as an abort: the
+    // caller cancelled a request it knows was in flight.
+    const handedOff = req
       // Forward Request streams to the bounded local reader, not req.text().
       // Reuse the original body stream directly: cloning a Request can tee
       // it in some runtimes and prevent cancellation reaching its producer.
       // Preserve the init overrides rather than silently dropping them.
-      return o.fetch(new Request(url, {
+      ? [new Request(url, {
         ...init, method: init.method ?? req.method, headers,
         body: init.body === undefined ? req.body : init.body,
         signal: init.signal ?? req.signal, duplex: "half"
-      }))
+      })]
+      : [url, { ...init, headers }]
+    let result
+    try { result = await o.fetch(...handedOff) }
+    catch (error) {
+      if (callerSignal?.aborted && error?.name === "AbortError")
+        throw error
+      return bridgeDispatchUnknown("failed after the request was handed to it")
     }
-    return o.fetch(url, { ...init, headers })
+    // A non-Response resolution is a broken loader, not a reply the
+    // SDK may interpret (or retry) as a network result.
+    return result instanceof Response
+      ? result
+      : bridgeDispatchUnknown("returned an invalid response")
   }
 }
 
@@ -293,7 +424,26 @@ export function optionsFor(authID, options) {
   return { ...shared, ...record(opts[authID]) }
 }
 
+// Per-provider liveness: `live` is the whole-plugin flag, `state` is
+// this provider's own. Any throw after partial registration (the
+// host keeps the hooks/methods already registered) marks this
+// provider setup-failed so every retained callback refuses exactly
+// instead of dispatching; dispose marks it disposed the same way.
+// Healthy sibling providers are unaffected.
 async function setupPlugin(ctx, fn, live, options, accountId = null) {
+  const state = { active: true, closedStage: null }
+  try {
+    return await setupPluginInner(ctx, fn, live, options, accountId, state)
+  } catch (error) {
+    state.active = false
+    state.closedStage = "provider-setup-failed"
+    throw error
+  }
+}
+
+async function setupPluginInner(ctx, fn, live, options, accountId, state) {
+  const isLive = () => live.on && state.active
+  const closedStage = () => state.closedStage ?? "provider-disposed"
   const directory = ctx.location?.directory ?? process.cwd()
   const project = ctx.location?.project ?? { directory, canonical: directory }
 
@@ -362,16 +512,25 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
         // the field keep the helper-page fallback inside authorize().
         method: { id: `v1-${i}`, type: "oauth", label, ...(Array.isArray(m.prompts) && m.prompts.length ? { prompts: m.prompts } : {}) },
         async authorize(answer) {
+            // A setup-failed/disposed provider's registered method
+            // must not start a sign-in (browser launch included).
+            if (!isLive()) closedProviderThrow(closedStage())
             const inputs = Object.fromEntries(
               Object.entries(record(answer)).map(([k, v]) => [k, String(v)])
             )
             const r = await m.authorize(inputs)
+            // H73-6: dispose landing while authorize ran must not
+            // mint a stored credential for a dead provider.
+            if (!isLive()) closedProviderThrow(closedStage())
             if (m.type === "api") {
               return {
                 url: "",
                 instructions: "",
                 mode: "auto",
-                callback: Promise.resolve().then(() => credentialOf(`v1-${i}`, r))
+                callback: Promise.resolve().then(() => {
+                  if (!isLive()) closedProviderThrow(closedStage())
+                  return credentialOf(`v1-${i}`, r)
+                })
               }
             }
             if (r?.method === "code")
@@ -379,11 +538,22 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
                 url: String(r.url ?? ""),
                 instructions: String(r.instructions ?? ""),
                 mode: "code",
-                callback: async (code) => credentialOf(`v1-${i}`, await r.callback(code))
+                callback: async (code) => {
+                  if (!isLive()) closedProviderThrow(closedStage())
+                  const res = await r.callback(code)
+                  if (!isLive()) closedProviderThrow(closedStage())
+                  return credentialOf(`v1-${i}`, res)
+                }
               }
             const callback = Promise.resolve()
-              .then(() => r.callback())
-              .then((res) => credentialOf(`v1-${i}`, res))
+              .then(() => {
+                if (!isLive()) closedProviderThrow(closedStage())
+                return r.callback()
+              })
+              .then((res) => {
+                if (!isLive()) closedProviderThrow(closedStage())
+                return credentialOf(`v1-${i}`, res)
+              })
             callback.catch(() => {})
             return {
               url: String(r?.url ?? ""),
@@ -470,7 +640,12 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
   const loaderOptions = async () => {
     const a = await getAuth()
     if (!a) return typeof auth?.loader === "function" ? record(await auth.loader(getAuth)) : {}
-    const fp = JSON.stringify([a.type, a.access ?? a.key ?? "", a.refresh ?? ""])
+    // Q4: the loader is bound to one profile/account; a fingerprint
+    // blind to profileId/accountId served the previous account's
+    // loader after a switch that kept the same token shape.
+    const fp = JSON.stringify([a.type, a.access ?? a.key ?? "", a.refresh ?? "",
+      a.profileId ?? a.profile ?? null, a.accountId ?? null,
+      a.siteId ?? a.site ?? null, a.slot ?? null, a.id ?? null])
     if (loaded?.fp !== fp) {
       const p = Promise.resolve()
         .then(() => auth.loader(getAuth, { id: authID, name: authID, models: provider.models ?? {} }))
@@ -484,55 +659,154 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
   }
 
   const localFetch = async (request) => {
+    if (!isLive()) return closedProviderResponse(closedStage())
+    // loaderOptions() only builds the loader; it never sends a turn,
+    // so a throw there is still proven pre-dispatch (the hook catch
+    // below says so). Once opts.fetch is invoked the dispatch state
+    // is unknown on any failure, and only a real Response may be
+    // substituted for event.response.
     const opts = await loaderOptions()
+    // Recheck immediately before invoking the loader fetch: a
+    // dispose (or a sibling-triggered teardown) landing while the
+    // loader was building must not let this turn dispatch.
+    if (!isLive()) return closedProviderResponse(closedStage())
     if (typeof opts.fetch !== "function")
-      return Response.json({ error: { code: "BROWSER_ONLY_POLICY", message: "The local browser bridge is unavailable; no network fallback was used." } }, { status: 400 })
-    return opts.fetch(request)
+      return Response.json({ error: { code: "BROWSER_ONLY_POLICY", message: "The local browser bridge is unavailable; no browser message was sent and no network fallback was used.", dispatch_attempted: false, automatic_retry: false, inner_stage: "bridge-unavailable", next_step: "reconnect the site in the host or restart the host, then send a new prompt; this turn was not sent" } }, { status: 400 })
+    let result
+    try {
+      result = await opts.fetch(request)
+    } catch {
+      return bridgeDispatchUnknown("failed after the request was handed to it")
+    }
+    return result instanceof Response
+      ? result
+      : bridgeDispatchUnknown("returned an invalid response")
+  }
+
+  // The aisdk fallback path gets the same liveness guard as
+  // http.request: wrapFetch reads options per request, and the
+  // fetch it then invokes rechecks liveness at invocation time, so
+  // a setup-failed/disposed provider's retained sdk callback can
+  // never dispatch (and never falls back to network fetch either).
+  const guardedLoaderOptions = async () => {
+    if (!isLive())
+      return { fetch: async () => closedProviderResponse(closedStage()) }
+    const opts = await loaderOptions()
+    if (typeof opts.fetch !== "function") return opts
+    const innerFetch = opts.fetch
+    return {
+      ...opts,
+      fetch: async (...args) => isLive()
+        ? innerFetch(...args)
+        : closedProviderResponse(closedStage())
+    }
   }
 
   // Hooks are registered with a providerID filter; if a host event
   // nevertheless names another provider, it is not ours to answer,
   // veto, title or scope — eight unfiltered hooks would otherwise
   // overwrite each other (and foreign providers' retries/titles).
-  const foreignEvent = (event) => {
-    const named = [event?.providerID, event?.model?.providerID]
+  const namedProviders = (event) =>
+    [event?.providerID, event?.model?.providerID]
       .filter((value) => typeof value === "string" && value)
-    return named.some((value) => value !== authID)
+  const foreignEvent = (event) =>
+    namedProviders(event).some((value) => value !== authID)
+  // Conflicting ownership (H73-1/H77-1): the event names this
+  // provider beside another, so it is partly ours on EVERY path —
+  // http.request, retry, title and the aisdk wrap alike. Treating a
+  // conflict as purely foreign on any one path let that path fall
+  // through to the host default: a retry of a turn another hook may
+  // already have dispatched, a network title request to the .invalid
+  // dummy base, or an unwrapped SDK fetch with retries enabled.
+  // Only a purely foreign event (this provider not named) is another
+  // provider's to answer, veto, title or wrap.
+  const conflictEvent = (event) => {
+    const named = namedProviders(event)
+    return named.includes(authID)
+      && named.some((value) => value !== authID)
+  }
+  // A named sibling MaxRouter provider (another of the eight sites or
+  // an account route) owns its event: its own hook sets the scope
+  // identity, so this hook must not touch the event at all. Only a
+  // provider outside this plugin is truly foreign.
+  const siblingEvent = (event) => {
+    const named = namedProviders(event)
+    return named.length > 0 && !named.includes(authID)
+      && named.every((value) => parseProviderRoute(value) !== null)
   }
 
   // Primary dispatch path (native package): substitute the bridge reply.
-  // Only the agent loop ("primary") may become a website turn. Every
-  // auxiliary kind fails closed — compaction included: compaction is
-  // host-local bookkeeping, so it is never sent to the website, never
-  // pollutes the site conversation, and no summary is invented for it.
-  await ctx.session.hook("http.request", async (event) => {
-    if (foreignEvent(event)) return
-    if (!live.on) {
-      // Disposed: substitute a coded failure. Returning without a
-      // response would let the host dispatch a real network request
-      // to the .invalid dummy base with our scope headers attached.
-      event.response = Response.json(
-        { error: { code: "BROWSER_RUNTIME_CLOSED", message: "The MaxRouter plugin is disposed; no browser message was sent and no network fallback was used." } },
-        { status: 502 })
+  // Only an exact "primary" kind (the agent loop) may become a website
+  // turn. Every auxiliary kind fails closed — compaction included:
+  // compaction is host-local bookkeeping, so it is never sent to the
+  // website, never pollutes the site conversation, and no summary is
+  // invented for it. A missing, empty or malformed kind cannot prove
+  // the request is primary, so it fails closed the same way instead
+  // of falling through to the loader fetch (H57-5).
+  const httpRequestOnce = async (event) => {
+    // Conflicting ownership first (H73-1): an event naming this
+    // provider beside another is partly ours, so it must never fall
+    // through unset to a real .invalid network dispatch. Only a
+    // purely foreign event is another provider's to answer.
+    if (conflictEvent(event)) {
+      event.response = providerConflictResponse()
       return
     }
-    if (event.kind && event.kind !== "primary") {
+    if (foreignEvent(event)) return
+    if (!isLive()) {
+      // Setup-failed or disposed: substitute the exact coded
+      // failure. Returning without a response would let the host
+      // dispatch a real network request to the .invalid dummy base
+      // with our scope headers attached.
+      event.response = closedProviderResponse(closedStage())
+      return
+    }
+    if (event.kind !== "primary") {
+      // Classify without echoing the raw value: only a bounded safe
+      // token is named, anything else is reported by state alone
+      // (missing vs invalid), so a hostile or secret-bearing kind can
+      // never ride into the error, the monitor or the host log.
+      const kind = event.kind
+      const safeKind = typeof kind === "string"
+        && /^[a-z][a-z0-9-]{0,63}$/.test(kind) ? kind : null
+      const kindState = safeKind ? "auxiliary"
+        : kind === undefined || kind === null || kind === ""
+          || kind === 0 || kind === false
+          || (typeof kind === "number" && Number.isNaN(kind))
+          ? "missing" : "invalid"
       event.response = Response.json(
-        { error: { code: "BROWSER_UNSUPPORTED_PARAMETER", message: event.kind === "compaction"
+        { error: { code: "BROWSER_UNSUPPORTED_PARAMETER", message: kind === "compaction"
           ? "Compaction is host-local and is not sent to the website; no browser message was sent. Summarize locally or start a new session; the website conversation is unchanged."
-          : `Auxiliary ${event.kind} requests are not sent to the website; no browser message was sent.` } },
+          : safeKind
+            ? `Auxiliary ${safeKind} requests are not sent to the website; no browser message was sent.`
+            : `The request kind is ${kindState}, so this request cannot be proven to be a primary chat turn; no browser message was sent.`,
+          dispatch_attempted: false, automatic_retry: false,
+          inner_stage: "auxiliary-request",
+          request_kind: safeKind, request_kind_state: kindState,
+          next_step: kind === "compaction"
+            ? "summarize locally or start a new session; the website conversation is unchanged"
+            : safeKind
+              ? "send the prompt as a primary request; auxiliary kinds never become website turns"
+              : "send the prompt as an explicit primary request from the agent loop; unclassified requests never become website turns" } },
         { status: 400 }
       )
       return
     }
     try {
-      event.response = await localFetch(event.request)
+      const result = await localFetch(event.request)
+      // Boundary guard: event.response is never left unset or set to
+      // a non-Response, whatever a future loader path returns.
+      event.response = result instanceof Response
+        ? result
+        : bridgeDispatchUnknown("returned an invalid response")
     } catch {
-      // A throw here must still substitute a response: returning
-      // unset would let the host dispatch a real network request to
-      // the .invalid dummy base with scope headers attached.
+      // localFetch converts every post-invocation failure itself, so
+      // a throw reaching here is proven pre-dispatch (loader build).
+      // It must still substitute a response: returning unset would
+      // let the host dispatch a real network request to the .invalid
+      // dummy base with scope headers attached.
       event.response = Response.json(
-        { error: { code: "BROWSER_OPERATION_FAILED", message: "The local browser bridge failed before dispatch; no browser message was sent and no network fallback was used." } },
+        { error: { code: "BROWSER_OPERATION_FAILED", message: "The local browser bridge failed before dispatch; no browser message was sent and no network fallback was used.", dispatch_attempted: false, automatic_retry: false, inner_stage: "loader-build", next_step: "check the host log and the site connection, then send a new prompt; this turn was not sent" } },
         { status: 502 })
       return
     }
@@ -546,7 +820,25 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
     // form never resends a turn.
     if (event.response?.status >= 400 && typeof ctx.session.form?.create === "function") {
       try {
-        const text = await event.response.clone().text()
+        // H37-10: bounded read — an unbounded/hanging error body must
+        // not hang the hook; only the coded prefix is needed.
+        const text = await (async () => {
+          const body = event.response.clone().body
+          if (!body?.getReader) return ""
+          const reader = body.getReader()
+          const chunks = []; let total = 0
+          try {
+            while (total < 65536) {
+              const { done, value } = await Promise.race([
+                reader.read(),
+                new Promise((r) => setTimeout(() => r({ done: true }), 3_000))])
+              if (done) break
+              chunks.push(value); total += value.byteLength
+            }
+          } finally { try { await reader.cancel() } catch {} }
+          return new TextDecoder().decode(
+            Buffer.concat(chunks.map((c) => Buffer.from(c))).subarray(0, 65536))
+        })()
         let code = null, checkpointId = null
         try {
           const parsed = JSON.parse(text)?.error
@@ -574,6 +866,114 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
         }
       } catch {}
     }
+  }
+
+  // One event, one handling (H81-14): a host that fires every
+  // provider's http.request hook for one event dispatched an
+  // unnamed primary turn through EVERY live provider — the same
+  // prompt sent to several websites, last response winning. The
+  // first hook to handle an event claims it synchronously (before
+  // any await, so concurrent hook fires cannot both dispatch);
+  // later hooks await that handling and never dispatch again.
+  // A claim that provably dispatched nothing ("closed" from a
+  // setup-failed/disposed provider, "refused" auxiliary kind) may
+  // be taken over by a live provider, mirroring the aisdk claim:
+  // a dead hook never blocks a healthy sibling. An event later
+  // naming exactly one provider after a sibling already
+  // dispatched it unnamed is never dispatched a second time and
+  // never answered with the sibling's reply: it gets the coded
+  // provider-identity-conflict 502 (dispatch_attempted:null).
+  // A sibling-named event is its owner's, untouched here; a
+  // truly foreign event after a no-dispatch claim clears that
+  // claim's refusal so the foreign provider can answer, and
+  // after a dispatch claim it gets the conflict refusal instead
+  // of the wrong site's answer.
+  const httpRequest = async (event) => {
+    if (!event || typeof event !== "object")
+      return httpRequestOnce(event)
+    const claim = httpEventClaims.get(event)
+    let named
+    try { named = namedProviders(event) } catch (error) {
+      // Identity unprovable: an existing claim's handling stands;
+      // otherwise let the hook catch substitute the coded 502.
+      if (claim) { await claim.promise; return }
+      throw error
+    }
+    const namedOwn = named.includes(authID)
+    const conflict = namedOwn && named.some((value) => value !== authID)
+    const sibling = named.length > 0 && !namedOwn
+      && named.every((value) => parseProviderRoute(value) !== null)
+    if (sibling) return
+    const foreign = named.length > 0 && !namedOwn
+    if (claim) {
+      const takeover = (claim.state === "closed"
+          || claim.state === "refused")
+        && !foreign && !conflict && isLive()
+      if (!takeover) {
+        await claim.promise
+        if (conflict
+            || (namedOwn && claim.owner !== authID
+              && claim.state === "dispatch")
+            || (foreign && claim.state === "dispatch")) {
+          event.response = providerConflictResponse()
+          httpEventClaims.set(event, { owner: authID,
+            state: "conflict", promise: Promise.resolve() })
+        } else if (foreign && (claim.state === "closed"
+            || claim.state === "refused")) {
+          // Nothing was dispatched: our refusal must not block
+          // the foreign provider this event actually names.
+          httpEventClaims.delete(event)
+          event.response = undefined
+        }
+        return
+      }
+      // H86-1 takeover race: reserve the takeover claim
+      // SYNCHRONOUSLY, before awaiting the old claim. Awaiting
+      // first let two live siblings both pass the takeover check
+      // on the same refused/closed claim and both dispatch the
+      // one turn to two websites. The reserved claim is visible
+      // to every concurrent hook at once; they await it and
+      // never dispatch again. The old handling still settles
+      // before this one runs, so responses never interleave.
+      const state = conflict ? "conflict"
+        : !isLive() ? "closed"
+        : event.kind !== "primary" ? "refused" : "dispatch"
+      const next = { owner: authID, state, promise: null }
+      httpEventClaims.set(event, next)
+      const previous = claim.promise
+      next.promise = (async () => {
+        await previous
+        await httpRequestOnce(event)
+      })()
+      await next.promise
+      return
+    } else if (foreign) {
+      return
+    }
+    const state = conflict ? "conflict"
+      : !isLive() ? "closed"
+      : event.kind !== "primary" ? "refused" : "dispatch"
+    const next = { owner: authID, state, promise: null }
+    httpEventClaims.set(event, next)
+    next.promise = (async () => httpRequestOnce(event))()
+    await next.promise
+  }
+  await ctx.session.hook("http.request", async (event) => {
+    try {
+      await httpRequest(event)
+    } catch {
+      // No throw path may leave event.response unset (H73-1): an
+      // unset response lets the host dispatch a real network
+      // request to the .invalid dummy base. A response already
+      // substituted stands; anything else becomes the coded 502
+      // dispatch-unknown failure, with the raw throw never echoed
+      // and no false not-dispatched claim.
+      let current
+      try { current = event.response } catch { current = undefined }
+      if (!(current instanceof Response))
+        event.response = bridgeDispatchUnknown(
+          "failed while handling the request")
+    }
   }, { providerID: authID })
 
   // Conversation correlation, ported from V1 chat.headers. The host
@@ -587,10 +987,33 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
   // would merge. Absent identity stays absent.
   await ctx.session.hook("model.request", (event) => {
     if (!event.headers || typeof event.headers !== "object") return
-    // Our scope-header namespace never rides to a foreign provider,
-    // stale or spoofed; strip first, then decide ownership.
+    // Ownership first (H60-3): when the host fires every provider's
+    // hook for one event, a sibling hook that strips before checking
+    // ownership destroys the scope identity the owning provider set
+    // (or its invalid-identity sentinel), merging agents into the
+    // unscoped namespace. A sibling-named event is left exactly as
+    // its owner left it; the owner's own hook strips and re-sets.
+    if (siblingEvent(event)) return
+    if (foreignEvent(event)) {
+      // Our scope-header namespace never rides to a foreign provider,
+      // stale or spoofed. A conflicting event naming this provider
+      // beside another is unprovable ownership: strip and stamp the
+      // invalid sentinel the bridge refuses, never leave it unscoped.
+      stripScopeHeaders(event.headers)
+      if (namedProviders(event).includes(authID))
+        setScopeHeader(event.headers, CONVERSATION_HEADER, "invalid-conversation-identity!")
+      return
+    }
+    // A setup-failed/disposed provider adds no scope identity: its
+    // http.request hook refuses the turn exactly. An unnamed event
+    // may be a live sibling's, so a dead hook strips only an event
+    // that names this provider itself, never a sibling's identity.
+    if (!isLive()) {
+      if (namedProviders(event).includes(authID))
+        stripScopeHeaders(event.headers)
+      return
+    }
     stripScopeHeaders(event.headers)
-    if (foreignEvent(event)) return
     const agent = event.agent
     const agentInvalid = agent !== undefined && agent !== null && agent !== ""
       && (typeof agent !== "string" || !agent.trim() || agent.length > 256)
@@ -616,21 +1039,56 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
   // Never resend a website turn: veto every host retry for this provider.
   // The precise bridge error code surfaces to the user instead, and the
   // same session can continue with a new prompt after a stall/challenge.
+  // A conflicting event (H77-1) is vetoed first, live or not: its
+  // coded 502 carries dispatch_attempted:null because another hook
+  // may already have dispatched the turn, so a host retry here is a
+  // duplicate send. An event naming only this provider is vetoed
+  // even when setup-failed/disposed (retrying only re-hits the exact
+  // closed refusal); an unnamed event from a dead provider stays
+  // inert so a live sibling can still veto its own, and a purely
+  // foreign event is never ours to veto.
   await ctx.session.hook("retry", (event) => {
-    if (foreignEvent(event)) return
-    event.decision = { retry: false }
+    try {
+      const named = namedProviders(event)
+      if (named.length && !named.includes(authID)) return
+      if (!named.length && !isLive()) return
+      event.decision = { retry: false }
+    } catch {
+      // Ownership unprovable (a throwing identity field): this hook
+      // is providerID-filtered, so reaching it already implicates
+      // this provider — veto rather than let the host retry a turn
+      // that may already have been sent. A decision setter that
+      // itself throws leaves nothing further this hook can do.
+      try { event.decision = { retry: false } } catch {}
+    }
   }, { providerID: authID })
 
   // Title generation is local bookkeeping, never a website turn.
   // Derive it from the user's own first line so sessions stay distinct.
+  // A conflicting event (H77-1) is answered locally first, live or
+  // not: returning unset let the host fall through to a real network
+  // title request against the .invalid dummy base. The local result
+  // claims nothing about dispatch. An event naming only this
+  // provider is answered even when setup-failed/disposed; an unnamed
+  // event from a dead provider stays inert for a live sibling, and a
+  // purely foreign event is never ours to title.
   await ctx.session.hook("title", (event) => {
-    if (foreignEvent(event)) return
-    const texts = (Array.isArray(event.messages) ? event.messages : [])
-      .filter((m) => m?.role === "user")
-      .map((m) => typeof m.content === "string" ? m.content
-        : Array.isArray(m.content) ? m.content.map((part) => part?.text ?? "").join(" ") : "")
-    const line = texts.join(" ").split("\n").map((l) => l.trim()).find(Boolean)
-    event.result = line ? line.slice(0, 60) : providerName
+    try {
+      const named = namedProviders(event)
+      if (named.length && !named.includes(authID)) return
+      if (!named.length && !isLive()) return
+      const texts = (Array.isArray(event.messages) ? event.messages : [])
+        .filter((m) => m?.role === "user")
+        .map((m) => typeof m.content === "string" ? m.content
+          : Array.isArray(m.content) ? m.content.map((part) => part?.text ?? "").join(" ") : "")
+      const line = texts.join(" ").split("\n").map((l) => l.trim()).find(Boolean)
+      event.result = line ? line.slice(0, 60) : providerName
+    } catch {
+      // A throwing identity/messages field must not leave the result
+      // unset for a network title fall-through; the provider name is
+      // a local title that claims nothing about dispatch.
+      try { event.result = providerName } catch {}
+    }
   }, { providerID: authID })
 
   // Legacy fallback for hosts that dispatch this provider as an AI SDK
@@ -640,11 +1098,122 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
       "sdk",
       async (evt) => {
         const opts = evt?.options
-        if (!opts || opts.__opencode2) return
-        opts.__opencode2 = true
+        if (!opts || typeof opts !== "object") return
+        // Conflicting ownership first (H77-1), live or not: an event
+        // naming this provider beside another must never keep the
+        // SDK's own network fetch (a real request to the .invalid
+        // dummy base, with SDK retries enabled). Claim the options
+        // as ":conflict" over any earlier claim and substitute a
+        // fetch that answers the same coded 502 as http.request —
+        // dispatch_attempted:null, automatic_retry:false, never a
+        // not-dispatched claim and never an echo of the conflicting
+        // IDs. Every hook the conflict names installs the same
+        // refusal, so hook order cannot resurrect a loader dispatch;
+        // a later event naming exactly one provider re-wraps over
+        // the conflict claim below, while an unnamed reuse keeps
+        // the refusal (ownership unprovable).
+        // Snapshot the pre-wrap SDK options exactly once, before
+        // the first claim overwrites them (H81-15): a later event
+        // naming a foreign provider restores these instead of
+        // leaving the foreign turn wrapped in our loader. An
+        // already-claimed object keeps its first snapshot; a
+        // claim with no snapshot (not made by this code) is never
+        // "restored" to its own wrapped fetch.
+        const snapshotOriginals = () => {
+          if (typeof opts.__opencode2 !== "string"
+              && !aisdkOriginals.has(opts))
+            aisdkOriginals.set(opts, { fetch: opts.fetch,
+              apiKey: opts.apiKey, maxRetries: opts.maxRetries })
+        }
+        if (conflictEvent(evt)) {
+          snapshotOriginals()
+          opts.__opencode2 = `${authID}:conflict`
+          opts.apiKey = PLACEHOLDER
+          opts.maxRetries = 0
+          opts.fetch = async (input, init) => {
+            const signal = init?.signal
+              ?? (input instanceof Request ? input.signal : undefined)
+            signal?.throwIfAborted()
+            return providerConflictResponse()
+          }
+          return
+        }
+        // Ownership first (H60-3): a shared options object fired
+        // through every provider's hook must end up wrapped by the
+        // provider the event names, never by whichever sibling hook
+        // ran first — the first provider's loader would dispatch
+        // another site's turn to the wrong website. The claim marker
+        // names its provider (":closed" for a setup-failed/disposed
+        // claim, whose guarded fetch refuses exactly); the named
+        // owner re-wraps over a sibling claim, an unnamed event
+        // keeps the first live claim (ownership unprovable), and a
+        // live provider re-wraps over a sibling's closed claim so a
+        // dead hook never blocks a healthy dispatch.
+        if (foreignEvent(evt)) {
+          // A sibling-named event is that sibling's to re-wrap;
+          // unwrapping here could strip the owner's wrap when
+          // this hook runs after it. A truly foreign provider
+          // (H81-15) must never inherit our claim: options first
+          // claimed unnamed (or by a conflict) and then reused
+          // naming a foreign provider stayed wrapped, so the
+          // foreign turn dispatched through a MaxRouter loader
+          // to the wrong website with the placeholder key and
+          // retries disabled. Restore the exact pre-wrap SDK
+          // options and drop the claim; with no snapshot to
+          // restore, fail closed with the conflict refusal
+          // rather than dispatch through our loader.
+          if (siblingEvent(evt)) return
+          if (typeof opts.__opencode2 !== "string") return
+          const original = aisdkOriginals.get(opts)
+          if (original) {
+            for (const key of ["fetch", "apiKey", "maxRetries"]) {
+              if (original[key] === undefined) delete opts[key]
+              else opts[key] = original[key]
+            }
+            delete opts.__opencode2
+            aisdkOriginals.delete(opts)
+            aisdkClaimOwners.delete(opts)
+          } else {
+            opts.__opencode2 = `${authID}:conflict`
+            opts.apiKey = PLACEHOLDER
+            opts.maxRetries = 0
+            opts.fetch = async (input, init) => {
+              const signal = init?.signal
+                ?? (input instanceof Request ? input.signal : undefined)
+              signal?.throwIfAborted()
+              return providerConflictResponse()
+            }
+          }
+          return
+        }
+        const namedOwn = namedProviders(evt).includes(authID)
+        const claim = typeof opts.__opencode2 === "string"
+          ? opts.__opencode2 : null
+        const claimClosed = claim?.endsWith(":closed") === true
+        const claimOwner = claimClosed ? claim.slice(0, -":closed".length) : claim
+        // H86-1: a claim by a previous, now-dead instance of this
+        // same provider (dispose + re-setup reusing the options
+        // object unnamed) is a closed claim in substance: the
+        // live instance re-wraps instead of leaving the dead
+        // instance's provider-disposed fetch in place. A claim by
+        // THIS instance, or by a still-live instance, stands; an
+        // unrecorded claim (not made by this code) keeps the old
+        // first-claim rule unless the event names this provider.
+        const recorded = aisdkClaimOwners.get(opts)
+        const staleOwnClaim = claimOwner === authID && recorded
+          && recorded.isLive !== isLive && !recorded.isLive()
+        if (claimOwner === authID && !staleOwnClaim
+            && !(namedOwn && recorded
+              && recorded.isLive !== isLive && isLive()))
+          return
+        if (claim && !namedOwn
+            && !((claimClosed || staleOwnClaim) && isLive())) return
+        snapshotOriginals()
+        opts.__opencode2 = isLive() ? authID : `${authID}:closed`
+        aisdkClaimOwners.set(opts, { isLive })
         opts.apiKey = PLACEHOLDER
         opts.maxRetries = 0
-        opts.fetch = wrapFetch(opts.fetch, opts.baseURL ?? baseURL, loaderOptions)
+        opts.fetch = wrapFetch(opts.fetch, opts.baseURL ?? baseURL, guardedLoaderOptions)
       },
       { providerID: authID }
     )
@@ -667,7 +1236,12 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
   // shape built from the coded error. Codes/timestamps only.
   const recordedDiscoveryError = async (error) => {
     const code = discoveryCodeOf(error)
-    const fallback = { code, site: authID, operation: "models", at: Date.now(), automaticRetry: false }
+    const innerStage = typeof error?.innerStage === "string"
+      && /^[a-z][a-z0-9-]{0,63}$/.test(error.innerStage)
+      ? error.innerStage : null
+    const fallback = { code, site: authID, operation: "models",
+      ...(innerStage ? { innerStage } : {}),
+      at: Date.now(), automaticRetry: false }
     if (typeof auth?.action !== "function") return fallback
     try {
       const status = await Promise.race([
@@ -678,15 +1252,19 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
       if (raw && typeof raw === "object" && raw.code === code && raw.site === authID
           && raw.operation === "models" && Number.isFinite(raw.at) && raw.at >= 0
           && raw.automaticRetry === false)
-        return { code, site: authID, operation: "models", at: raw.at, automaticRetry: false }
+        return { code, site: authID, operation: "models",
+          ...(typeof raw.innerStage === "string"
+            && /^[a-z][a-z0-9-]{0,63}$/.test(raw.innerStage)
+            ? { innerStage: raw.innerStage } : innerStage ? { innerStage } : {}),
+          at: raw.at, automaticRetry: false }
     } catch {}
     return fallback
   }
   const reloadInventory = async () => {
-    if (!live.on) return
+    if (!isLive()) return
     try {
       await ctx.provider.reload()
-      if (live.on) await ctx.model?.reload?.()
+      if (isLive()) await ctx.model?.reload?.()
     } catch (error) {
       console.error(`${pkg.name}: provider reload failed for ${authID}: ${discoveryCodeOf(error)}`)
     }
@@ -694,7 +1272,7 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
   let expiryTimer = null
   const scheduleExpiryReload = () => {
     if (expiryTimer) { clearTimeout(expiryTimer); expiryTimer = null }
-    if (!live.on) return
+    if (!isLive()) return
     const now = Date.now()
     const rows = inventory.raw instanceof Map
       ? [...inventory.raw.values()]
@@ -709,13 +1287,27 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
           earliest = expiresAt
       }
     }
-    if (earliest === null) return
+    if (earliest === null) {
+      // V6: evidence that expired while a refresh was in flight (or
+      // whose refresh failed, keeping the previous inventory) left
+      // tool_call:true forever because no future expiry remained to
+      // schedule. Re-project now so the claim drops immediately.
+      const expired = rows.some((row) =>
+        [row?.tested?.expiresAt, row?.modelTestFlags?.expiresAt,
+          row?.toolOptIn?.expiresAt]
+          .some((at) => Number.isFinite(at) && at <= now))
+      if (expired && inventory.models.some((m) => m.tool_call === true)) {
+        reprojectInventory(now)
+        void reloadInventory()
+      }
+      return
+    }
     // Cap at the platform timer bound; a capped wake simply
     // re-projects (still valid) and reschedules the remainder.
     const delay = Math.min(earliest - now + 5, 2_147_483_647)
     expiryTimer = setTimeout(() => {
       expiryTimer = null
-      if (!live.on) return
+      if (!isLive()) return
       reprojectInventory()
       void reloadInventory().then(scheduleExpiryReload)
     }, delay)
@@ -729,11 +1321,23 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
     // A queued trailing refresh supersedes this run's outcome: its
     // account/state is newer, so a stale result or diagnostic is
     // never applied over it.
-    const current = () => live.on && generation === refreshGeneration && !refreshPending
+    const current = () => isLive() && generation === refreshGeneration && !refreshPending
     if (typeof hooks.provider?.models !== "function") return
     const connection = await ctx.integration.connection.active(authID).catch?.(() => undefined)
     const a = await getAuth()
-    if (!live.on || refreshPending) return
+    if (!isLive() || refreshPending) return
+    // H37-8: connection was read before getAuth(); an account switch
+    // between the two labelled the new account's catalogue with the
+    // old sourceConnection (another account could then see it).
+    // Re-read and refuse to apply a mismatched pair; the credential
+    // event queues a fresh refresh for the new account.
+    const connectionNow = await ctx.integration.connection.active(authID).catch?.(() => undefined)
+    const connectionKey = (c) => JSON.stringify(
+      [c?.type ?? null, c?.id ?? null, c?.label ?? null, c?.method ?? null])
+    if (connectionKey(connection) !== connectionKey(connectionNow)) {
+      void refresh()
+      return
+    }
     if (!a) {
       // Never connected at startup is a normal state for the eight
       // providers, not a discovery failure. Losing a connected
@@ -767,20 +1371,34 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
       if (!current()) return
       inventory.lastDiscoveryError = await recordedDiscoveryError(error)
       if (!current()) return
-      // A missing chat map is not a transient discovery failure:
-      // no selectable models may remain advertised on this host, so
-      // the stale inventory empties (with the coded diagnostic)
-      // instead of being kept like other failures.
-      if (inventory.lastDiscoveryError.code === "BROWSER_MAPPING_REQUIRED") {
+      // A missing chat map / unsupported-by-design site is not a
+      // transient discovery failure: no selectable models may remain
+      // advertised on this host, so the stale inventory empties
+      // (with the coded diagnostic) instead of being kept like other
+      // failures and then failing at chat time.
+      if (["BROWSER_MAPPING_REQUIRED",
+        "EXISTING_BROWSER_SITE_UNSUPPORTED"]
+        .includes(inventory.lastDiscoveryError.code)) {
         inventory.raw = {}
         inventory.models = []
         inventory.sourceConnection = undefined
-        console.error(`${pkg.name}: model discovery failed for ${authID}: BROWSER_MAPPING_REQUIRED; lastDiscoveryError=${JSON.stringify(inventory.lastDiscoveryError)}; model inventory emptied because the chat map is missing; no automatic retry was sent`)
+        console.error(`${pkg.name}: model discovery failed for ${authID}: ${inventory.lastDiscoveryError.code}; lastDiscoveryError=${JSON.stringify(inventory.lastDiscoveryError)}; model inventory emptied because the site is unsupported by design / its chat map is missing; zero models advertised; no automatic retry was sent`)
       } else {
         console.error(`${pkg.name}: model discovery failed for ${authID}: ${inventory.lastDiscoveryError.code}; lastDiscoveryError=${JSON.stringify(inventory.lastDiscoveryError)}; previous model inventory kept (${inventory.models.length} model(s)); no automatic retry was sent`)
       }
       await reloadInventory()
       scheduleExpiryReload()
+      return
+    }
+    // H37-8 (apply-time): the account may also switch while
+    // discovery runs; never label/apply rows fetched for the old
+    // auth under the new connection, or vice versa.
+    const authNow = await getAuth().catch(() => undefined)
+    const authKey = (x) => JSON.stringify([x?.type ?? null,
+      x?.access ?? x?.key ?? "", x?.refresh ?? "",
+      x?.profileId ?? x?.profile ?? null, x?.accountId ?? null])
+    if (!authNow || authKey(authNow) !== authKey(a)) {
+      void refresh()
       return
     }
     if (!current()) return
@@ -803,7 +1421,7 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
       do {
         refreshPending = false
         await refreshOnce()
-      } while (refreshPending && live.on)
+      } while (refreshPending && isLive())
     })().catch((error) => {
       console.error(`${pkg.name}: model refresh failed for ${authID}: ${discoveryCodeOf(error)}; no automatic retry was sent`)
     }).finally(() => { refreshInFlight = null })
@@ -821,7 +1439,7 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
         for await (const event of ctx.event.subscribe({
           types: ["credential.switched", "credential.updated"]
         })) {
-          if (!live.on) return
+          if (!isLive()) return
           if ((event?.type === "credential.switched" || event?.type === "credential.updated") &&
               event?.data?.integrationID === authID) {
             loaded = null
@@ -832,7 +1450,22 @@ async function setupPlugin(ctx, fn, live, options, accountId = null) {
     })()
   }
 
-  return { hooks, firstRefresh }
+  return {
+    hooks,
+    firstRefresh,
+    // Mark this provider disposed BEFORE tearing its hooks down, so
+    // every retained host callback refuses exactly from this instant
+    // even if the provider's own dispose throws or hangs.
+    dispose: async () => {
+      if (state.active) {
+        state.active = false
+        state.closedStage = "provider-disposed"
+      }
+      if (expiryTimer) { clearTimeout(expiryTimer); expiryTimer = null }
+      loaded = null
+      await hooks?.dispose?.()
+    }
+  }
 }
 
 // Required host domains. Missing any of these previously produced a
@@ -889,6 +1522,7 @@ export async function setup(ctx, mod = v1, options = {}) {
   }
   const live = { on: true }
   const hooks = []
+  const disposers = []
   const firstRefreshes = []
   const failures = []
   let skipped = 0
@@ -910,7 +1544,11 @@ export async function setup(ctx, mod = v1, options = {}) {
         return created
       }, live, fnOptions, fn.accountId ?? null)
       if (hook === null) skipped++
-      else { hooks.push(hook.hooks); firstRefreshes.push(hook.firstRefresh) }
+      else {
+        hooks.push(hook.hooks)
+        disposers.push(hook.dispose)
+        firstRefreshes.push(hook.firstRefresh)
+      }
     } catch (e) {
       // A host registration failure must not leak the runtime/helper that was
       // already created. Cleanup failure must not stop the other providers.
@@ -938,7 +1576,10 @@ export async function setup(ctx, mod = v1, options = {}) {
     console.error(`${pkg.name}: no browser provider registered: every account slot 1 is disabled or absent in the account registry; enable or add slot 1 and restart the host`)
   return async () => {
     live.on = false
-    await Promise.allSettled(hooks.map((hook) => hook?.dispose?.()))
+    // Each disposer marks its provider disposed before tearing its
+    // hooks down, so retained host callbacks refuse exactly and
+    // never dispatch after dispose.
+    await Promise.allSettled(disposers.map((dispose) => dispose()))
   }
 }
 
@@ -974,13 +1615,21 @@ export function credentialOf(methodID, r) {
   }
   const { type: _t, provider: _p, ...rest } = r
   const saved = json("key" in r ? { type: "api", ...rest } : { type: "oauth", ...rest })
-  if (saved && typeof saved === "object") saved.expires = credentialExpires(saved.expires)
   if (!saved || typeof saved !== "object") throw new Error("the sign-in failed")
+  // A "success" carrying no credential is not a sign-in: an empty
+  // access/key must fail here, never become a stored credential
+  // with a far-future expiry that every later request trusts and
+  // then fails on opaquely. The value itself is never echoed.
+  const credential = saved.type === "api" ? saved.key : saved.access
+  if (typeof credential !== "string" || !credential.trim())
+    throw new Error("the sign-in failed (empty credential; "
+      + "sign in again in the browser window, then retry Connect)")
+  saved.expires = credentialExpires(saved.expires)
   if (saved.type === "api")
     return {
       type: "oauth",
       methodID,
-      access: String(saved.key ?? ""),
+      access: saved.key,
       refresh: "",
       expires: credentialExpires(saved.expires),
       metadata: { v1: saved }
@@ -988,8 +1637,8 @@ export function credentialOf(methodID, r) {
   return {
     type: "oauth",
     methodID,
-    access: String(saved.access ?? ""),
-    refresh: String(saved.refresh ?? ""),
+    access: saved.access,
+    refresh: typeof saved.refresh === "string" ? saved.refresh : "",
     expires: credentialExpires(saved.expires),
     metadata: { v1: saved }
   }

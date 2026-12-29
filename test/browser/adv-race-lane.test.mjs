@@ -56,22 +56,25 @@ describe("existing-browser queue / close / dispose races", () => {
     await flush()
     expect(sent).toEqual(["first"])
     await runtime.closeConversation(profile, "conv-a")
-    // B must conflict while A's dispatched turn is still in flight,
-    // even though A was closed: the tab thread is still A's.
-    await expect(runtime.chatTurn(profile, body("second"), undefined,
-      { conversationId: "conv-b" })).rejects.toThrow("BROWSER_CONVERSATION_CONFLICT")
+    // B queues behind A's dispatched turn (lane 3: concurrent
+    // same-site turns serialize instead of conflicting): it must
+    // not dispatch or mix into the tab thread while A is in
+    // flight, even though A was closed.
+    const turnB = runtime.chatTurn(profile, body("second"), undefined,
+      { conversationId: "conv-b" })
+    await flush()
+    expect(sent).toEqual(["first"])
     releaseChat()
     await turnA
     // The closed conversation is not resurrected by the late reply.
     expect(runtime.poolEntries.has("conv-a")).toBe(false)
     expect(runtime.establishedConversationId).not.toBe("conv-a")
-    // After the in-flight turn settles, B may start deliberately.
-    const turnB = runtime.chatTurn(profile, body("second"), undefined,
-      { conversationId: "conv-b" })
+    // After the in-flight turn settles, B starts deliberately in a
+    // fresh thread.
     await flush()
+    expect(sent).toEqual(["first", "second"])
     releaseChat()
     await turnB
-    expect(sent).toEqual(["first", "second"])
     await runtime.dispose()
   })
 
@@ -190,7 +193,8 @@ describe("existing-browser queue / close / dispose races", () => {
         stateCalls++
         return { requestId: command.requestId, ok: true, siteId: "duckai",
           state: stateCalls < 4 ? "challenge" : "ready", created: false,
-          session: "browser-managed", guidance: "none" }
+          session: "browser-managed",
+          guidance: stateCalls < 4 ? "manual-verification" : "none" }
       }
       if (command.type === "discover-models") return discoverReply(command)
       throw new Error(`unexpected ${command.type}`)
@@ -212,7 +216,8 @@ describe("existing-browser queue / close / dispose races", () => {
         stateCalls++
         return { requestId: command.requestId, ok: true, siteId: "duckai",
           state: stateCalls < 4 ? "challenge" : "ready", created: false,
-          session: "browser-managed", guidance: "none" }
+          session: "browser-managed",
+          guidance: stateCalls < 4 ? "manual-verification" : "none" }
       }
       throw new Error(`unexpected ${command.type}`)
     }
@@ -316,6 +321,8 @@ describe("registry stores under concurrency", () => {
 })
 
 describe("bug monitor under concurrent appends", () => {
+  // Explicit 30s: 200 fsync-backed appends over 5 cycles
+  // legitimately exceed Bun's 5s default under load.
   test("200 concurrent appends: unique monotonic seq, summary never torn (repeated cycles)", async () => {
     await withDir(async (root) => {
       for (let cycle = 0; cycle < 5; cycle++) {
@@ -338,7 +345,7 @@ describe("bug monitor under concurrent appends", () => {
       expect(final.seqRange).toEqual({ first: 1, last: 200 })
       expect(final.integrity.droppedLines).toBe(0)
     })
-  })
+  }, 30000)
 })
 
 describe("checkpoint store under concurrency", () => {
@@ -375,7 +382,7 @@ describe("checkpoint store under concurrency", () => {
 })
 
 describe("extension background queue", () => {
-  async function loadBackground({ sendMessage, queryTabs }) {
+  async function loadBackground({ sendMessage, queryTabs, createTab }) {
     const source = await readFile(
       new URL("../../extension/background.js", import.meta.url), "utf8")
     const replies = []
@@ -392,14 +399,21 @@ describe("extension background queue", () => {
       runtime: {
         connectNative: () => port,
         onInstalled: { addListener() {} },
-        onStartup: { addListener() {} }
+        onStartup: { addListener() {} },
+        getManifest: () => ({ version: "0.8" })
       },
       tabs: {
         query: queryTabs ?? (async () => [tab]),
         get: async () => tab,
-        create: async () => tab,
+        create: createTab ?? (async () => tab),
         update: async () => tab,
-        sendMessage
+        // Sprint 86 (007241e4) probes the content-script version
+        // before the op send; answer that probe here so the
+        // injected sendMessage counts op dispatches only.
+        sendMessage: async (id, message) =>
+          message?.type === "maxrouter-state"
+            ? { state: "ready", extensionVersion: "0.8" }
+            : sendMessage(id, message)
       },
       windows: {
         getLastFocused: async () => ({ id: 1 }),
@@ -445,7 +459,7 @@ describe("extension background queue", () => {
     bg.send(chat("req-1"))
     await flush()
     expect(sends).toBe(1)
-    // Tab op finally settles; only now may the requestId be reused.
+    // Tab op finally settles.
     releaseOp({ ok: true, text: "late", dispatched: true })
     await flush()
     // The duplicate joined the original uncertain reply; settlement
@@ -454,22 +468,36 @@ describe("extension background queue", () => {
     expect(bg.replies).toHaveLength(2)
     expect(bg.replies[1]).toMatchObject({ requestId: "req-1", ok: false,
       error: "BROWSER_TURN_UNCERTAIN", dispatched: true })
+    // H69-2 (9060cd7d): the settled uncertain verdict is retained
+    // as a tombstone, so even after settlement the same
+    // requestId + command receives that verdict instead of
+    // dispatching a fresh second turn. A deliberate new turn
+    // uses a new requestId.
     bg.send(chat("req-1"))
     await flush()
-    expect(sends).toBe(2)
-    releaseOp({ ok: true, text: "again", dispatched: true })
-    await flush()
+    expect(sends).toBe(1)
+    expect(bg.replies).toHaveLength(3)
+    expect(bg.replies[2]).toMatchObject({ requestId: "req-1", ok: false,
+      error: "BROWSER_TURN_UNCERTAIN", dispatched: true })
   })
 
   test("a pre-dispatch tab failure reports dispatched:false, never unknown", async () => {
+    // Tab creation itself fails: the op message is never sent, so
+    // not-dispatched is proven. (The old fixture only made
+    // tabs.query throw, which runOp never calls on this path --
+    // the send still happened and its generic rejection was
+    // laundered into dispatched:false, cycle 25 H25-1.)
+    let sends = 0
     const bg = await loadBackground({
-      sendMessage: async () => { throw new Error("must not be called") },
-      queryTabs: async () => { throw new Error("tabs unavailable") }
+      sendMessage: async () => { sends++
+        throw new Error("must not be called") },
+      createTab: async () => { throw new Error("tabs unavailable") }
     })
     bg.send(chat("req-2"))
     await flush()
+    expect(sends).toBe(0)
     expect(bg.replies).toHaveLength(1)
     expect(bg.replies[0]).toMatchObject({ requestId: "req-2", ok: false,
-      dispatched: false })
+      dispatched: false, errorStage: "tab-open" })
   })
 })

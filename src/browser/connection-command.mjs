@@ -6,35 +6,10 @@ import { rememberConnection } from "./harness.mjs"
 import { removeProfile } from "./profiles.mjs"
 import { safeFailure } from "./provider.mjs"
 import { formatCliError } from "./cli-errors.mjs"
+import { failClosedSiteDetail } from "./sites.mjs"
+import { connectionArgs } from "./connection-args.mjs"
 
-// A CLI connection chooses one explicit mode, never a fallback chain.
-export function connectionMode(args) {
-  return connectionArgs(args)?.mode ?? null
-}
-/**
- * Parse `connect <site> [--google|--cookies] [--account <slot|id>]`.
- * --account binds the flow to that account's registered isolated
- * profile; without it the legacy single-connection flow is
- * unchanged. Duplicate/unknown flags refuse (null).
- */
-export function connectionArgs(args) {
-  if (!Array.isArray(args)) return null
-  let mode = "browser", account = null, modeSeen = false
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--google" || args[i] === "--cookies") {
-      if (modeSeen) return null
-      modeSeen = true
-      mode = args[i] === "--google" ? "google" : "cookies"
-    } else if (args[i] === "--account") {
-      if (account !== null || args[i + 1] === undefined) return null
-      account = args[++i]
-      if (!/^[1-5]$/.test(account)
-        && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(account))
-        return null
-    } else return null
-  }
-  return { mode, account }
-}
+export { connectionArgs, connectionMode } from "./connection-args.mjs"
 
 // Dependency seams let offline tests exercise the actual CLI save/cleanup path.
 // Production defaults always use BrowserRuntime and the scoped local registry.
@@ -48,6 +23,7 @@ export async function runConnection(siteId, mode, {
   management = null
 } = {}) {
   let runtime, connectedProfile, failure, saved = false, bound = null, boundLabel = null
+  let boundManagement = null
   let existingBrowser = false
   try {
     if (!["browser", "google", "cookies"].includes(mode)) throw new Error("INVALID_BROWSER_AUTH_MODE")
@@ -63,8 +39,11 @@ export async function runConnection(siteId, mode, {
       ? siteOptions.existingBrowser === true
       : existingBrowserEnabled(siteOptions)
     if (existingBrowser) {
-      if (hasAccount)
-        throw new Error("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: existing-browser mode uses your already-open browser tab and its own session; per-account entries belong to the isolated-profile mode. Set existingBrowser to false for this site to connect an account profile")
+      if (hasAccount) {
+        const detail = failClosedSiteDetail(siteId, "connect")
+        throw new Error("EXISTING_BROWSER_ACCOUNT_UNSUPPORTED: existing-browser mode uses your already-open browser tab and its own session; per-account entries belong to the isolated-profile mode. Set existingBrowser to false for this site to connect an account profile"
+          + (detail ? `. Note: ${detail.message} Inner stage: ${detail.innerStage}.` : ""))
+      }
       if (mode === "cookies")
         throw new Error("EXISTING_BROWSER_COOKIE_PASTE_NOT_USED: existing-browser mode never pastes or imports cookies; sign in manually in the website tab in your already-open browser instead")
       if (mode === "google")
@@ -75,8 +54,8 @@ export async function runConnection(siteId, mode, {
       // unknown/disabled accounts refuse precisely, and the flow is
       // bound to that account's registered isolated profile.
       const { defaultAccountManagement } = await import("./accounts-cli.mjs")
-      const target = await (management ?? defaultAccountManagement())
-        .connectTarget(siteId, account)
+      boundManagement = management ?? defaultAccountManagement()
+      const target = await boundManagement.connectTarget(siteId, account)
       bound = target.bound
       boundLabel = target.account.label
     }
@@ -107,6 +86,13 @@ export async function runConnection(siteId, mode, {
       if (result.access !== bound.profileId
         || result.accountId !== bound.accountId)
         throw new Error("BROWSER_ACCOUNT_INVALID: the connection did not confirm for the selected account; nothing was saved")
+      // H20-8: authorize can run for the full sign-in window; the
+      // account may have been disabled, removed or rebound while
+      // it ran. Revalidate the bound target against the current
+      // registry before this connection counts as saved, so a
+      // stale binding never resurrects the account. A refusal
+      // here saves nothing and substitutes no other account.
+      await boundManagement.revalidateBound(siteId, bound)
       saved = true
     } else {
       const saveResult = await saveConnection(siteId, connectedProfile)

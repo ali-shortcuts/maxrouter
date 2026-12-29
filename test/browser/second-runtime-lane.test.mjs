@@ -35,7 +35,7 @@ test("existing-browser quarantine binds canonical model identity across aliases"
     if (cmd.type === "chat-turn") {
       chats++
       return { requestId: cmd.requestId, ok: false, siteId: "duckai",
-        error: "EXISTING_BROWSER_FAILED" }
+        error: "EXISTING_BROWSER_FAILED", dispatched: null }
     }
     return { requestId: cmd.requestId, ok: true, siteId: "duckai",
       state: "ready" }

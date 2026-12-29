@@ -1,4 +1,5 @@
 import { navigateSite, navigationFailureCode, recordedNavigationFailure } from "./navigation.mjs"
+import { hasDuplicateJsonKeys } from "./options.mjs"
 
 // Plain paste (owner rule): the user copies a cookie from the browser and
 // pastes it as-is, without building JSON. Accept the standard cookie
@@ -93,6 +94,13 @@ function cookieError(code, rule, rowIndex) {
   const error = new Error(code)
   Object.defineProperties(error, {
     rule: { value: rule },
+    // Exact monitor precision (cycle 78 H77-5/H77-10): every
+    // refusal names its inner stage and next step from the fixed
+    // rule vocabulary only; no cookie name/value/domain is echoed.
+    // Parsing runs before any browser mutation, so a refusal here
+    // always leaves an existing session untouched.
+    innerStage: { value: `cookie-import-${rule}` },
+    nextStep: { value: "fix the named cookie row and paste the corrected export again; nothing was applied and any existing signed-in session was left untouched" },
     ...(typeof rowIndex === "number" ? { rowIndex: { value: rowIndex } } : {})
   })
   return error
@@ -117,13 +125,27 @@ function looksLikeNetscape(text) {
   return text.split(/\r?\n/).some((line) => line.split("\t").length >= 7
     && /^(#HttpOnly_)?\.?[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(line.split("\t")[0].trim()))
 }
+// Internal marker: Netscape FALSE is host-only even with a
+// leading dot (documented format semantics), so such rows are
+// not the hostOnly/dot scope contradiction JSON rows can state.
+const NETSCAPE_ROW = Symbol("netscape-row")
 function parseNetscapeCookies(text) {
   const rows = []
+  let dataLine = 0
   for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim()
     if (!trimmed || (trimmed.startsWith("#") && !trimmed.startsWith("#HttpOnly_"))) continue
     const fields = line.split("\t")
-    if (fields.length < 7) continue
+    // Cycle 78 H77-5: a malformed/truncated data line (fewer than
+    // the seven Netscape fields) must fail closed, never be
+    // silently skipped. Skipping it imported the surviving rows,
+    // cleared the profile's existing session first, and reported
+    // success for a paste whose session row may be the truncated
+    // line. Refusing here is before any browser mutation, so the
+    // existing session stays untouched.
+    if (fields.length < 7)
+      throw cookieError("COOKIE_IMPORT_INVALID", "malformed-netscape", dataLine)
+    dataLine++
     const [rawDomain, includeSubdomains, path, secure, expiry, name, ...rest] = fields
     const httpOnly = rawDomain.startsWith("#HttpOnly_")
     const domain = rawDomain.replace(/^#HttpOnly_/, "").trim()
@@ -140,7 +162,8 @@ function parseNetscapeCookies(text) {
     const secureFlag = flag(secure)
     const expiryText = expiry.trim()
     const expires = /^\d+(\.\d+)?$/.test(expiryText) ? Number(expiryText) : Number.NaN
-    rows.push({ name: name.trim(), value: rest.join("\t").trim(), domain,
+    rows.push({ [NETSCAPE_ROW]: true,
+      name: name.trim(), value: rest.join("\t").trim(), domain,
       path: path.trim() || "/",
       secure: secureFlag === null ? "malformed" : secureFlag, httpOnly,
       hostOnly: subdomains === null ? "malformed" : !subdomains,
@@ -205,6 +228,11 @@ function stripPasteWrapper(text) {
         if (header) arg = header[1]
       }
       if (arg !== null) {
+        // Flag-shaped argument (P10): "-b --compressed" names no
+        // cookie text; importing the flag as a bare value would
+        // install a wrong session. A cookie pair always has "=".
+        if (/^--?[A-Za-z]/.test(arg) && !arg.includes("="))
+          throw cookieError("COOKIE_IMPORT_INVALID", "curl-no-cookie")
         if (arg.startsWith("@"))
           throw cookieError("COOKIE_IMPORT_INVALID", "curl-cookie-file")
         if (arg.trim()) cookieArgs.push(arg.trim())
@@ -233,7 +261,11 @@ function stripPasteWrapper(text) {
     return { text: cookieHeader[1].trim(), kind: "cookie" }
   }
   const attached = out.match(/^(?:--cookie=|-b(?=\S)|--cookie\s+|-b\s+)([\s\S]+)$/)
-  if (attached) out = attached[1].trim()
+  if (attached) {
+    out = attached[1].trim()
+    if (/^--?[A-Za-z]/.test(out) && !out.includes("="))
+      throw cookieError("COOKIE_IMPORT_INVALID", "curl-no-cookie")
+  }
   if (out.length >= 2 && ((out.startsWith("'") && out.endsWith("'")) || (out.startsWith('"') && out.endsWith('"'))))
     out = out.slice(1, -1).trim()
   else if (/^['"]/.test(out))
@@ -248,9 +280,14 @@ const unquoteValue = (value) =>
 
 // DevTools Application > Cookies copy: tab-separated rows of
 // name, value, domain, path, expires, size, HttpOnly, Secure,
-// SameSite, ... Every column present is honoured: an expired
+// SameSite, Partition Key, Priority. Every column present is
+// honoured: an expired
 // Expires value must never resurrect as a session cookie, and
-// HttpOnly/SameSite must never silently downgrade. Secure is
+// HttpOnly/SameSite must never silently downgrade. A non-empty
+// Partition Key column (cycle 78 H77-10) marks a partitioned
+// (CHIPS) cookie: it is carried into shared validation, which
+// refuses/drops it as partitioned-cookie, never imported as an
+// unpartitioned cookie with widened scope. Secure is
 // additionally forced by shared validation. A two-column
 // name<tab>value row is the same copy trimmed down. The copied
 // header row (Name/Value/Domain/...) is skipped, and a row with
@@ -271,7 +308,7 @@ function parseDevToolsRows(text, host) {
       fields.pop()
     if (fields.length < 2) return null
     const [name, value, domain, path, expires, , httpOnly, secure,
-      sameSite] = fields
+      sameSite, partitionKey] = fields
     if (/^name$/i.test(name) && /^value$/i.test(value)) continue
     // A name carrying "=" is the plain name=value grammar with a
     // tab in it, not a DevTools row; leave it to that parser.
@@ -312,6 +349,13 @@ function parseDevToolsRows(text, host) {
     const secureFlag = flag(secure)
     if (secureFlag !== undefined) row.secure = secureFlag
     if (sameSite) row.sameSite = sameSite
+    // H77-10: never ignore the Partition Key column. Any
+    // non-empty value means this row was partitioned under a
+    // top-level site; shared validation refuses it exactly
+    // (partitioned-cookie) instead of widening it to an
+    // unpartitioned own-site cookie. An empty column (the
+    // ordinary unpartitioned copy, Priority may follow) is exact.
+    if (partitionKey) row.partitionKey = partitionKey
     rows.push(row)
   }
   return rows.length ? rows : null
@@ -442,6 +486,21 @@ function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
   const seen = new Map()
   const dropped = []
   const validated = []
+  // A dropped row that IS the known session row (Infinall
+  // refresh_token, one Arena arena-auth-prod* chunk) is not bulk
+  // noise: importing the surviving supporting rows would clear the
+  // preserved profile session first and replace a live sign-in
+  // with a session-less paste. Such a paste refuses precisely
+  // below, before any browser mutation, unless a valid row with
+  // the same name survives (an expired duplicate beside the live
+  // row). A foreign-domain row merely sharing the session name is
+  // another site's cookie and still just drops.
+  const map = siteCookieMap(site)
+  const isSessionRow = (row) => typeof row?.name === "string"
+    && ((map?.primaryCookieName && row.name === map.primaryCookieName)
+      || (map?.primaryCookieNamePrefix
+        && row.name.startsWith(map.primaryCookieNamePrefix)))
+  const droppedSessionRows = []
   rows.forEach((row, rowIndex) => {
    try { validated.push(validateCookieRow(row, rowIndex)) }
    catch (error) {
@@ -453,6 +512,9 @@ function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
      const coded = codedCookieError(error, "malformed-row", rowIndex)
      if (!bulk) throw coded
      dropped.push(coded)
+     if (isSessionRow(row)
+       && !["wrong-site", "google-domain"].includes(coded.rule))
+       droppedSessionRows.push({ name: row.name, error: coded })
    }
   })
   if (!validated.length && dropped.length) {
@@ -464,6 +526,17 @@ function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
     throw dropped.sort((a, b) => rank(a) - rank(b))[0]
   }
   const kept = validated.filter(Boolean)
+  // Refuse before the importer can clear the preserved session:
+  // the exact code/row survive, and the rule names both the stage
+  // (the session row itself dropped) and the inner reason, so the
+  // monitor and prompt say why, where, and that nothing applied.
+  const keptNames = new Set(kept.map((row) => row.name))
+  const lostSession = droppedSessionRows
+    .find((entry) => !keptNames.has(entry.name))
+  if (lostSession)
+    throw cookieError(lostSession.error.message,
+      `session-row-${lostSession.error.rule}`,
+      lostSession.error.rowIndex)
   Object.defineProperties(kept, {
     droppedCount: { value: dropped.length },
     droppedRules: { value: Object.freeze(dropped.map((e) => e.rule)) }
@@ -472,6 +545,15 @@ function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
   function validateCookieRow(row, rowIndex) {
     if (!row || typeof row !== "object" || typeof row.name !== "string" || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$/.test(row.name))
       throw cookieError("COOKIE_IMPORT_INVALID", "bad-name", rowIndex)
+    // Numeric precision (P10): an integer beyond the safe range
+    // was already rounded by JSON.parse, so String(value) would
+    // silently install a different session value. Refuse it;
+    // the exporter must quote large numeric values as strings.
+    if (typeof row.value === "number"
+      && (!Number.isFinite(row.value)
+        || (Number.isInteger(row.value)
+          && !Number.isSafeInteger(row.value))))
+      throw cookieError("COOKIE_IMPORT_INVALID", "bad-value", rowIndex)
     if (typeof row.value === "number") row = { ...row, value: String(row.value) }
     if (typeof row.value === "string") row = { ...row, value: unquoteValue(row.value) }
     // Space is not a cookie-octet: a value containing one is a mangled
@@ -522,6 +604,20 @@ function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
     const domain = rawDomain === undefined || rawDomain === null || rawDomain === ""
       ? host
       : typeof rawDomain === "string" ? rawDomain.toLowerCase().replace(/\.$/, "") : rawDomain
+    // Scope contradictions are never silently resolved
+    // (H20-12): an explicit domain beside a url naming another
+    // host, or hostOnly:true beside a leading-dot domain
+    // cookie spelling, states two scopes at once.
+    if (typeof row.domain === "string" && row.domain !== ""
+      && typeof row.url === "string") {
+      let urlHost = null
+      try { urlHost = new URL(row.url).hostname } catch { urlHost = null }
+      if (!urlHost || urlHost !== domain.replace(/^\./, ""))
+        throw cookieError("COOKIE_IMPORT_INVALID", "ambiguous-scope", rowIndex)
+    }
+    if (row.hostOnly === true && !row[NETSCAPE_ROW]
+      && typeof domain === "string" && domain.startsWith("."))
+      throw cookieError("COOKIE_IMPORT_INVALID", "ambiguous-scope", rowIndex)
     // Google domains are rejected explicitly, with their own code, so a
     // Google-cookie file is never mistaken for a wrong-site typo — and
     // so "auto-capture the Google cookie" has no path through this
@@ -611,7 +707,14 @@ function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
       const firstParty = typeof row.firstPartyDomain === "string"
         ? row.firstPartyDomain.toLowerCase().replace(/^\./, "").replace(/\.$/, "")
         : null
-      if (firstParty !== host)
+      // Firefox names the registrable first-party domain, which
+      // for a subdomain site host is its parent (deepseek.com
+      // for chat.deepseek.com); that is the same first-party
+      // context, not a partition under another site.
+      const hostLabels = host.split(".")
+      const parentDomain = hostLabels.length > 2
+        ? hostLabels.slice(1).join(".") : null
+      if (firstParty !== host && firstParty !== parentDomain)
         throw cookieError("COOKIE_IMPORT_INVALID", "partitioned-cookie", rowIndex)
     }
     // An unrecognized SameSite is never downgraded to Lax, in bulk
@@ -655,16 +758,25 @@ function validateCookieRows(rows, site, host, now, { bulk = false } = {}) {
       || (lowerName.startsWith("__host-") && (!secure || path !== "/" || !hostOnly)))
       throw cookieError("COOKIE_IMPORT_INVALID", "prefix-rule", rowIndex)
     const bareDomain = domain.replace(/^\./, "")
-    const key = `${row.name}\0${bareDomain}\0${path}\0${hostOnly ? "host" : "domain"}`
+    // One identity per name/domain/path: a host-only row and a
+    // domain row for the same name/domain/path are the same live
+    // session identity with two scopes, never two importable
+    // identities (the site would receive whichever scope matched
+    // first, silently splitting the session). Dedupe therefore
+    // ignores the hostOnly split: a non-bulk duplicate refuses
+    // exactly, and a bulk duplicate keeps one row only.
+    const key = `${row.name}\0${bareDomain}\0${path}`
     if (seen.has(key)) {
       if (!bulk) throw cookieError("COOKIE_IMPORT_INVALID", "duplicate-cookie", rowIndex)
       const prior = seen.get(key)
       // Identical duplicate rows are common in merged exports; keep
-      // the first. A conflicting bulk duplicate keeps the later row.
-      if (prior.value === row.value) return null
+      // the first. A conflicting bulk duplicate (different value,
+      // or the same value under the other hostOnly scope) keeps the
+      // later row, so exactly one scope/value pair imports.
+      if (prior.value === row.value && prior.hostOnly === hostOnly) return null
       validated[prior.index] = null
     }
-    seen.set(key, { index: validated.length, value: row.value })
+    seen.set(key, { index: validated.length, value: row.value, hostOnly })
     // Playwright expresses a domain cookie only with a leading dot
     // (bare domain+path is host-only), and it truncates a url-form
     // cookie path to its directory (/chat would widen to /). So:
@@ -807,6 +919,10 @@ function parseSiteCookiesInner(text, site, now) {
   }
   let bulk = false
   try {
+    // Duplicate keys (H20-11): last-wins would silently pick
+    // the second "value"/"domain" in a row. Refuse the paste.
+    if (/^[[{]/.test(unwrapped) && hasDuplicateJsonKeys(unwrapped))
+      throw cookieError("COOKIE_IMPORT_INVALID", "duplicate-json-key")
     const data = JSON.parse(unwrapped)
     rows = Array.isArray(data) ? data
       // Wrapper metadata (exportedAt etc.) is fine, but a full
@@ -852,7 +968,6 @@ export function createSiteCookieImporter(context, page, site) {
     signal?.throwIfAborted()
     if (attempted) throw new Error("COOKIE_IMPORT_RESTART_REQUIRED")
     const cookies = parseSiteCookies(text, site)
-    attempted = true
     try {
       // A recorded access stop on this tab refuses BEFORE any cookie
       // mutation: clearing/adding first would destroy the existing
@@ -870,6 +985,12 @@ export function createSiteCookieImporter(context, page, site) {
       // (e.g. a manual Google sign-in in the same profile) stay.
       if (typeof context.clearCookies !== "function")
         throw new Error("COOKIE_IMPORT_RESTART_REQUIRED")
+      // P12: the one-attempt boundary is consumed only here,
+      // where mutation actually begins. Parse failures, a
+      // recorded access stop, an abort, or a missing
+      // clearCookies above mutated nothing, so a corrected
+      // retry in this profile stays possible.
+      attempted = true
       {
         const host = new URL(site.url).hostname
         // A failed clear must refuse before the new session is added:

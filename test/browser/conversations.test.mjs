@@ -442,11 +442,16 @@ test("uncertain entry is quarantined from eviction, sweep, retire and warm reuse
   await pool.sweep()
   expect(pool.entries.has(entry.id)).toBe(true)
   expect(uncertainPage.closed).toBe(false)
-  // Plain retire is refused; explicit force (close/dispose) works.
+  // Plain retire is refused; explicit force (close/dispose)
+  // retires the entry but quarantines its evidence tab open
+  // (H78-5): never closed, warmed or reused while uncertain.
   expect(await pool.retire(entry)).toBe(false)
   expect(uncertainPage.closed).toBe(false)
   await pool.retire(entry, { force: true })
-  expect(uncertainPage.closed).toBe(true)
+  expect(pool.entries.has(entry.id)).toBe(false)
+  expect(uncertainPage.closed).toBe(false)
+  expect(pool.pageHasUncertain(uncertainPage)).toBe(true)
+  expect(pool.acquireWarm()).toBeNull()
   expect(third).toBeTruthy()
 })
 

@@ -431,7 +431,10 @@ describe("self-update native host wiring", () => {
       host.kill()
       await rm(root, { recursive: true, force: true })
     }
-  })
+    // One real native-host node process with a 10s reply
+    // timer already past the 5s test default; measured
+    // 911ms at load ~12. Assertions unchanged.
+  }, 30000)
 })
 
 describe("self-update check cache and rate limit", () => {

@@ -166,7 +166,9 @@ export function arenaSection(value) {
   const section = typeof value === "string" ? SECTION_ALIASES.get(value) : undefined
   if (!section)
     throw switchError("BROWSER_ARENA_SECTION_UNKNOWN",
-      `section must be one of ${ARENA_SECTIONS.map((s) => s.name).join(", ")}`)
+      `section must be one of ${ARENA_SECTIONS.map((s) => s.name).join(", ")}`,
+      { innerStage: "arena-section-unknown",
+        nextStep: "pick a listed Arena section explicitly; nothing was clicked, substituted or dispatched" })
   return section
 }
 const trySection = (value) =>
@@ -278,7 +280,17 @@ export function switchError(code, detail, extra = {}) {
     resumable: { value: extra.resumable ?? true, configurable: true },
     ...(extra.snapshot ? { snapshot: { value: extra.snapshot, configurable: true } } : {}),
     ...(extra.stopKind ? { stopKind: { value: extra.stopKind, configurable: true } } : {}),
-    ...(extra.nextStep ? { nextStep: { value: extra.nextStep, configurable: true } } : {})
+    ...(extra.nextStep ? { nextStep: { value: extra.nextStep, configurable: true } } : {}),
+    ...(typeof extra.innerStage === "string"
+      ? { innerStage: { value: extra.innerStage, configurable: true } }
+      : {}),
+    // Honest dispatch stamp when the producer knows it: true =
+    // dispatched, null = dispatch unknown (uncertain turn). Never
+    // stamp false here; a switch refusal must not invite a resend.
+    ...(extra.dispatched === true || extra.dispatched === null
+      ? { dispatched: { value: extra.dispatched, configurable: true },
+          notDispatched: { value: false, configurable: true } }
+      : {})
   })
   return error
 }
@@ -289,10 +301,18 @@ export function switchError(code, detail, extra = {}) {
 // listener and timer are removed on every settle path. Abandoning
 // the await never claims the driver action did not happen: callers
 // treat the outcome as unproven and re-verify before any click.
+// H76-4: a mutating call (activateSection) can still land after
+// its await is abandoned, so onAbandon receives the still-pending
+// driver promise exactly when the timeout/abort fires after the
+// driver was actually invoked; the caller tracks that late
+// landing instead of letting abandon + re-guard launder it into
+// dispatch eligibility under the wrong section.
 export const ARENA_DRIVER_TIMEOUT_MS = 30_000
-const boundedDriverCall = (invoke, { timeoutMs, signal = null, label }) =>
+const boundedDriverCall = (invoke,
+  { timeoutMs, signal = null, label, onAbandon = null }) =>
   new Promise((resolve, reject) => {
     let settled = false
+    let invoked = null
     const finish = (settle, value) => {
       if (settled) return
       settled = true
@@ -300,12 +320,16 @@ const boundedDriverCall = (invoke, { timeoutMs, signal = null, label }) =>
       signal?.removeEventListener?.("abort", onAbort)
       settle(value)
     }
-    const onAbort = () => finish(reject, switchError("BROWSER_CANCELLED",
+    const abandon = (error) => {
+      if (!settled && invoked !== null) onAbandon?.(invoked)
+      finish(reject, error)
+    }
+    const onAbort = () => abandon(switchError("BROWSER_CANCELLED",
       `the section driver ${label} was cancelled; `
       + ARENA_DRIVER_STOPS.BROWSER_CANCELLED.nextStep,
       { stopKind: "cancelled",
         nextStep: ARENA_DRIVER_STOPS.BROWSER_CANCELLED.nextStep }))
-    const timer = setTimeout(() => finish(reject,
+    const timer = setTimeout(() => abandon(
       switchError("BROWSER_UI_TIMEOUT",
         `the section driver ${label} did not answer within `
         + `${timeoutMs}ms; `
@@ -317,7 +341,8 @@ const boundedDriverCall = (invoke, { timeoutMs, signal = null, label }) =>
     signal?.addEventListener?.("abort", onAbort, { once: true })
     Promise.resolve().then(() => {
       if (settled || signal?.aborted) return undefined
-      return invoke()
+      invoked = Promise.resolve().then(() => invoke())
+      return invoked
     }).then(
       (value) => finish(resolve, value),
       (error) => finish(reject, error))
@@ -333,6 +358,7 @@ const sanitizeDriverTimeout = (value, fallback) =>
 // the decision logic.
 const OBSERVATION_KEYS = new Set([
   "section", "candidates", "turnState", "busy", "draftPresent",
+  "attachmentPresent",
   "challenge", "rateLimited", "httpStatus", "locked", "loginRequired",
   "accountState", "accountFingerprint", "selectedLabel", "slots", "picker",
   // Signed-in evidence axes: Mode and Modality are separate axes,
@@ -517,6 +543,13 @@ export function validateArenaObservation(raw) {
     turnState, accountState, accountFingerprint, httpStatus,
     busy: boolField(raw, "busy", "observation"),
     draftPresent: boolField(raw, "draftPresent", "observation"),
+    // H58-4: a foreign composer attachment blocks switching
+    // exactly like a draft. The candidate driver always reports
+    // it; a legacy driver omitting it is read as no attachment
+    // evidence (never as proof a switch may destroy one — the
+    // driver's own entry guard still refuses).
+    attachmentPresent: raw.attachmentPresent === undefined
+      ? false : boolField(raw, "attachmentPresent", "observation"),
     challenge: boolField(raw, "challenge", "observation"),
     rateLimited: boolField(raw, "rateLimited", "observation"),
     locked: boolField(raw, "locked", "observation"),
@@ -863,7 +896,8 @@ export function arenaSectionIdentity(sectionValue, {
               .map((slot) => slot?.label))
             !== JSON.stringify(mentionIdentities.map((m) => m.label)))
         throw switchError("BROWSER_ARENA_IDENTITY_DRIFT",
-          "@ mentions disagree with slot labels; refusing to guess")
+          "@ mentions disagree with slot labels; refusing to guess",
+          { innerStage: "arena-identity-mentions" })
       return freeze({ ...base, kind: "side-by-side", entry: "@",
         orchestratorChosen: false, label: null, modelIdentityId: null,
         slots: mentionIdentities, mentions: mentionIdentities,
@@ -970,7 +1004,8 @@ export function resolveArenaPickerIdentity(sectionValue, rawPicker, {
   const row = selected[0]
   if (selectedLabel !== null && labelField(selectedLabel, "selectedLabel") !== row.label)
     throw switchError("BROWSER_ARENA_IDENTITY_DRIFT",
-      "picker trigger label disagrees with the selected row")
+      "picker trigger label disagrees with the selected row",
+      { innerStage: "arena-identity-trigger" })
   if (row.locked || row.disabled)
     throw switchError("BROWSER_ARENA_SECTION_LOCKED",
       "the selected picker row is locked or disabled", { stopKind: "locked" })
@@ -1008,16 +1043,19 @@ export async function collectArenaPicker(driver, initialPicker, {
         "picker closed during collection; identity unproven")
     if (!window.virtualized)
       throw switchError("BROWSER_ARENA_IDENTITY_DRIFT",
-        "picker stopped reporting virtualization during collection")
+        "picker stopped reporting virtualization during collection",
+          { innerStage: "arena-identity-picker-scope" })
     if (window.filter !== scopeFilter
         || window.searchQuery !== scopeSearch)
       throw switchError("BROWSER_ARENA_IDENTITY_DRIFT",
         "picker filter/search scope changed during collection; "
-        + "catalogue scope drifted")
+        + "catalogue scope drifted",
+        { innerStage: "arena-identity-picker-scope" })
     if (window.totalCount !== null) {
       if (provenTotal !== null && window.totalCount !== provenTotal)
         throw switchError("BROWSER_ARENA_IDENTITY_DRIFT",
-          "picker total changed during collection; catalogue scope drifted")
+          "picker total changed during collection; catalogue scope drifted",
+          { innerStage: "arena-identity-picker-scope" })
       provenTotal = window.totalCount
     }
     const signature = digest(JSON.stringify(window.rows.map(
@@ -1038,7 +1076,8 @@ export async function collectArenaPicker(driver, initialPicker, {
       const prior = byKey.get(key)
       if (prior && JSON.stringify(prior) !== JSON.stringify(row))
         throw switchError("BROWSER_ARENA_IDENTITY_DRIFT",
-          "a picker row changed identity or state between windows")
+          "a picker row changed identity or state between windows",
+          { innerStage: "arena-identity-picker-scope" })
       const labelOwner = byLabel.get(labelKey)
       if (labelOwner && labelOwner !== key)
         throw switchError("BROWSER_ARENA_SECTION_AMBIGUOUS",
@@ -1047,7 +1086,8 @@ export async function collectArenaPicker(driver, initialPicker, {
     }
     if (provenTotal !== null && byKey.size > provenTotal)
       throw switchError("BROWSER_ARENA_IDENTITY_DRIFT",
-        "picker rows exceed the proven total; catalogue scope drifted")
+        "picker rows exceed the proven total; catalogue scope drifted",
+          { innerStage: "arena-identity-picker-scope" })
     return true
   }
   absorb(picker)
@@ -1145,11 +1185,13 @@ export function decideArenaSectionSwitch({
     return refuse("BROWSER_ARENA_SWITCH_UNCERTAIN_TURN",
       ["an uncertain dispatched turn blocks switching and is "
         + "never resent"], scope)
-  if (obs.turnState !== "between-turns" || obs.busy || obs.draftPresent)
+  if (obs.turnState !== "between-turns" || obs.busy || obs.draftPresent
+      || obs.attachmentPresent)
     return refuse("BROWSER_ARENA_SWITCH_NOT_BETWEEN_TURNS",
       [`section transitions happen only between turns (observed `
         + `${obs.turnState}${obs.busy ? ", busy" : ""}`
-        + `${obs.draftPresent ? ", unsent draft present" : ""})`], scope)
+        + `${obs.draftPresent ? ", unsent draft present" : ""}`
+        + `${obs.attachmentPresent ? ", foreign attachment present" : ""})`], scope)
   const verdict = evaluateArenaSection(source.id, obs)
   if (!verdict.ok)
     return refuse(verdict.ambiguous
@@ -1237,6 +1279,15 @@ export class ArenaSectionSwitcher {
   // unbound restored pending switch still never clicks/verifies.
   #restoredSwitchReauthorized = false
   #boundAccountFingerprintHash = null
+  // H76-4: an activateSection whose bounded await timed out (or
+  // was cancelled) may still land afterwards and move the page to
+  // `to` at any moment. While this record exists dispatch is never
+  // eligible: unsettled, guard/switch/resume refuse outright (an
+  // observation taken now proves nothing about the section once
+  // the click lands); settled, eligibility stays off until the
+  // next guard/switch/resume re-observes the live section after
+  // the landing and reconciles it. Abandonment never clears it.
+  #lateActivation = null
 
   // sections: { [sectionId]: { mapped, evidenceSource } }. A section
   // is switchable only when mapped with signed-in owner-machine
@@ -1334,6 +1385,72 @@ export class ArenaSectionSwitcher {
         + "failing closed without guessed selectors, nothing was dispatched",
         { snapshot: this.snapshot() })
   }
+  // H61-1: a checkpointed uncertain (dispatched-unknown) turn is
+  // terminal for every laundering path: resume (completed phase
+  // included), switchTo (any target, any phase) and abandon must
+  // refuse with this exact refusal and leave the pending record
+  // untouched, so the turn can never become resendable or
+  // dispatch-eligible again. dispatched:null is the honest stamp
+  // (it may have landed); never false, never not-dispatched.
+  #uncertainTurnRefusal(action) {
+    return switchError("BROWSER_ARENA_SWITCH_UNCERTAIN_TURN",
+      `the checkpointed turn is uncertain (dispatched-unknown); `
+      + `${action} cannot clear, resume or abandon it into a `
+      + "resendable state; it is reconciled from evidence first "
+      + "and is never resent",
+      { snapshot: this.snapshot(), dispatched: null,
+        innerStage: "arena-uncertain-turn",
+        nextStep: "check the Arena thread for the dispatched turn "
+          + "and reconcile it from evidence; do not resend it" })
+  }
+  #refuseUncertainTurn(action) {
+    if (this.#pending?.dispatchState === "uncertain") {
+      this.#verified = false
+      throw this.#uncertainTurnRefusal(action)
+    }
+  }
+  // H76-4 gate, run before the first live observation of every
+  // guard/switch/resume: an unsettled late activation refuses
+  // with the exact why/where/next step (the click may still land
+  // and move the page, so no observation or eligibility proof
+  // taken now can be trusted at dispatch); a settled one is
+  // reconciled by this operation's live re-observation, which is
+  // the only proof that can re-establish eligibility.
+  #reconcileLateActivation(action) {
+    const late = this.#lateActivation
+    if (!late) return
+    if (late.settled) { this.#lateActivation = null; return }
+    this.#verified = false
+    throw switchError("BROWSER_ARENA_SWITCH_UNCERTAIN",
+      `an earlier activation of the ${late.to} section timed out `
+      + "and may still land; "
+      + `${action} cannot verify or dispatch until it settles, `
+      + "because the page section can still change under any "
+      + "proof taken now; nothing was dispatched or resent",
+      { snapshot: this.snapshot(), stopKind: "driver-timeout",
+        innerStage: "arena-modality-settle",
+        nextStep: "check the Arena tab in the browser window, wait "
+          + "for the section to settle, then retry so the live "
+          + "section and model are re-verified before dispatch; "
+          + "do not dispatch under the previously guarded section" })
+  }
+  // Record a timed-out/cancelled activation's still-pending driver
+  // promise. Settlement (landed or failed) invalidates any cached
+  // verification at once; the record itself stays until a live
+  // guard/switch/resume re-observes the section after it.
+  #trackLateActivation(to, promise) {
+    const late = { to, settled: false }
+    this.#lateActivation = late
+    this.#verified = false
+    const settle = () => {
+      if (late.settled) return
+      late.settled = true
+      this.#verified = false
+      this.#emit({ type: "arena-section-activation-late-settled",
+        to })
+    }
+    Promise.resolve(promise).then(settle, settle)
+  }
   isMapped(sectionValue) { return this.#mapped.get(arenaSection(sectionValue).id) }
   // Dispatch eligibility is narrower than switchability: mapped,
   // non-fixture, agent candidate, currently verified in that section
@@ -1343,9 +1460,11 @@ export class ArenaSectionSwitcher {
   dispatchEligible(sectionValue) {
     const section = arenaSection(sectionValue)
     return !this.#driverAbsent && !this.#fixture && !this.#restoredUntrusted
+      && !this.#lateActivation
       && section.agentCandidate
       && this.#mapped.get(section.id) && this.#current === section.id
       && this.#phase === "completed" && this.#verified
+      && this.#pending?.dispatchState !== "uncertain"
       && this.#pending?.to === section.id
   }
 
@@ -1398,7 +1517,9 @@ export class ArenaSectionSwitcher {
   }
 
   static restore(snapshot, deps = {}) {
-    const bad = (detail) => switchError("BROWSER_ARENA_SNAPSHOT_INVALID", detail)
+    const bad = (detail) => switchError("BROWSER_ARENA_SNAPSHOT_INVALID",
+      detail, { innerStage: "arena-snapshot-restore",
+        nextStep: "the saved Arena snapshot was not trusted, repaired or replayed; start a new conversation explicitly or reselect the Arena section" })
     if (!isObject(snapshot)) throw bad("snapshot must be an object")
     for (const key of Object.keys(snapshot))
       if (!SNAPSHOT_KEYS.has(key)) throw bad(`snapshot has unknown field ${key}`)
@@ -1590,14 +1711,14 @@ export class ArenaSectionSwitcher {
   #requireBetweenTurns(obs) {
     if (obs.turnState === "dispatched-uncertain") {
       if (this.#pending) this.#pending.dispatchState = "uncertain"
-      throw switchError("BROWSER_ARENA_SWITCH_UNCERTAIN_TURN",
-        "an uncertain dispatched turn blocks switching and is never resent; reconcile it from evidence first",
-        { snapshot: this.snapshot() })
+      this.#verified = false
+      throw this.#uncertainTurnRefusal("section switching")
     }
-    if (obs.turnState !== "between-turns" || obs.busy || obs.draftPresent)
+    if (obs.turnState !== "between-turns" || obs.busy || obs.draftPresent
+      || obs.attachmentPresent)
       throw switchError("BROWSER_ARENA_SWITCH_NOT_BETWEEN_TURNS",
         `section transitions happen only between turns (observed ${obs.turnState}`
-        + `${obs.busy ? ", busy" : ""}${obs.draftPresent ? ", unsent draft present" : ""})`,
+        + `${obs.busy ? ", busy" : ""}${obs.draftPresent ? ", unsent draft present" : ""}${obs.attachmentPresent ? ", foreign attachment present" : ""})`,
         { snapshot: this.snapshot() })
   }
   #stopIfPresent(obs) {
@@ -1633,7 +1754,8 @@ export class ArenaSectionSwitcher {
     const fail = (code, detail) => {
       this.#verified = false
       if (this.#pending) this.#stall("identity-unproven", code, detail)
-      throw switchError(code, detail, { snapshot: this.snapshot() })
+      throw switchError(code, detail, { snapshot: this.snapshot(),
+        innerStage: "arena-identity-account" })
     }
     if (hash === null)
       fail("BROWSER_ARENA_IDENTITY_UNPROVEN",
@@ -1822,10 +1944,8 @@ export class ArenaSectionSwitcher {
     // never clicks, it only re-observes section/identity live, so
     // a changed/unknown account keeps reporting its identity code
     // (never a generic conflict) and a restored account re-proves.
-    if (this.#pending?.dispatchState === "uncertain")
-      throw switchError("BROWSER_ARENA_SWITCH_UNCERTAIN_TURN",
-        "the checkpointed turn is uncertain; it is reconciled from evidence, never resent, and blocks dispatch",
-        { snapshot: this.snapshot() })
+    this.#refuseUncertainTurn("the dispatch guard")
+    this.#reconcileLateActivation("the dispatch guard")
     // An identity-unproven stall may be re-observed by the guard
     // only when completing it stays coherent: an already-there
     // verification (from === to) or an announced switch. An
@@ -2000,6 +2120,11 @@ export class ArenaSectionSwitcher {
         && typeof options.explicitOwnerReauthorization !== "boolean")
       throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
         "explicitOwnerReauthorization must be boolean")
+    // H61-1: before same-target resume routing and before any
+    // fresh pending record could overwrite the uncertain one
+    // (completed/failed/drifted phases included).
+    this.#refuseUncertainTurn("switchTo")
+    this.#reconcileLateActivation("switchTo")
     if (this.#pending && ["requested", "source-verified", "activating",
       "target-verifying", "announcing", "stalled"].includes(this.#phase)) {
       if (this.#pending.to === target.id) return this.#resume(options)
@@ -2114,6 +2239,8 @@ export class ArenaSectionSwitcher {
           + `${stop.action}, no automatic retry`)
       if (decision.code === "BROWSER_ARENA_SECTION_LOCKED")
         this.#stall("locked", decision.code, decision.reasons.join("; "))
+      if (decision.code === "BROWSER_ARENA_SWITCH_UNCERTAIN_TURN")
+        throw this.#uncertainTurnRefusal("section switching")
       throw switchError(decision.code, decision.reasons.join("; "),
         { snapshot: this.snapshot() })
     }
@@ -2134,6 +2261,11 @@ export class ArenaSectionSwitcher {
       throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
         "explicitOwnerReauthorization must be boolean")
     const explicit = this.#explicitChoice(options)
+    // H61-1: before the completed-phase re-verification below,
+    // which used to launder a completed+uncertain record back to
+    // verified/dispatch-eligible once the surface looked calm.
+    this.#refuseUncertainTurn("resume")
+    this.#reconcileLateActivation("resume")
     // Restored state is untrusted (unkeyed snapshot integrity):
     // resume may click, announce or become dispatch-eligible only
     // under explicit owner re-authorization in THIS live call. A
@@ -2201,10 +2333,6 @@ export class ArenaSectionSwitcher {
       throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
         "turn sequence moved on since the switch checkpoint; refusing to resume against a different history",
         { snapshot: this.snapshot() })
-    if (this.#pending.dispatchState === "uncertain")
-      throw switchError("BROWSER_ARENA_SWITCH_UNCERTAIN_TURN",
-        "the checkpointed turn is uncertain; it is reconciled from evidence, never resent, and blocks section switching",
-        { snapshot: this.snapshot() })
     requireReauthorization()
     const target = arenaSection(this.#pending.to)
     this.#requireMapped(target)
@@ -2238,12 +2366,18 @@ export class ArenaSectionSwitcher {
   // nothing and resends nothing. Abandonment is not owner
   // re-authorization: a restored snapshot stays untrusted and its
   // account binding survives, so abandon-then-switch/guard cannot
-  // launder restored state into trusted dispatch.
+  // launder restored state into trusted dispatch. H76-4: it also
+  // never clears a late-activation record — the abandoned click
+  // may still land, and only its settlement plus a live
+  // re-observation can re-establish eligibility.
   abandon() {
     if (this.#inFlight)
       throw switchError("BROWSER_ARENA_SWITCH_CONFLICT",
         "a section operation is in flight; abandonment cannot race it",
         { snapshot: this.snapshot() })
+    // H61-1: abandonment must never clear an uncertain turn into
+    // a fresh resendable state.
+    this.#refuseUncertainTurn("abandon")
     this.#boundAccountFingerprintHash =
       this.#pending?.accountFingerprintHash
       ?? this.#boundAccountFingerprintHash
@@ -2328,12 +2462,23 @@ export class ArenaSectionSwitcher {
       try {
         await boundedDriverCall(
           () => this.#driver.activateSection(target.id),
-          { timeoutMs: this.#driverTimeoutMs, label: "activateSection" })
+          { timeoutMs: this.#driverTimeoutMs, label: "activateSection",
+            // H76-4: the abandoned click may still land; track it
+            // so abandon + re-guard can never dispatch under the
+            // previously guarded section once it does.
+            onAbandon: (promise) =>
+              this.#trackLateActivation(target.id, promise) })
       } catch (error) {
         const failure = this.#driverFailure(error)
         this.#stall(failure.stopKind ?? "unknown", failure.code,
           "activation stopped mid-switch; the checkpoint phase is "
-          + `preserved for resume; ${failure.nextStep}`,
+          + "preserved for resume"
+          + (this.#lateActivation && !this.#lateActivation.settled
+            ? `; the ${target.id} activation may still land, so `
+              + "dispatch stays blocked until it settles and the "
+              + "live section is re-verified"
+            : "")
+          + `; ${failure.nextStep}`,
           { nextStep: failure.nextStep ?? null })
       }
     }
@@ -2440,7 +2585,7 @@ export function createArenaSwitcherFixtureDom({
     turnState, accountState, accountFingerprint,
     challenge: false, rateLimited: false, locked: false,
     loginRequired: false, termsRequired: !!termsRequired,
-    busy: false, draftPresent: false,
+    busy: false, draftPresent: false, attachmentPresent: false,
     labels: { text: "fixture-model-a", code: "fixture-model-a",
       search: "fixture-search-model", image: "fixture-image-model",
       video: "fixture-video-model", auto: null, ...labels },
@@ -2539,7 +2684,9 @@ export function createArenaSwitcherFixtureDom({
           locked: control.dataset.fixtureLocked === "true"
         })),
         turnState: state.turnState, busy: state.busy,
-        draftPresent: state.draftPresent, challenge: state.challenge,
+        draftPresent: state.draftPresent,
+        attachmentPresent: state.attachmentPresent,
+        challenge: state.challenge,
         rateLimited: state.rateLimited,
         httpStatus: state.rateLimited ? 429 : null,
         locked: state.locked, loginRequired: state.loginRequired,

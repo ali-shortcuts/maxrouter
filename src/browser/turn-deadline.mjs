@@ -38,18 +38,44 @@ export const MAX_QUEUE_WAIT_MS = 3_600_000
 const finiteOr = (value, fallback) =>
   Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback
 
-export function queueTimeoutError(stage, capMs) {
+// Budget naming must stay exact: rounding a sub-second (or
+// non-whole-second) budget to whole seconds named a real 10ms
+// budget as "0s", hiding the bound that actually expired.
+const formatBudgetMs = (ms) => ms % 1000 === 0
+  ? `${ms / 1000}s` : `${ms}ms`
+
+export function queueTimeoutError(stage, capMs, { dispatchUncertain = null } = {}) {
   const safeStage = typeof stage === "string"
     && /^[a-z][a-z0-9-]{0,63}$/.test(stage) ? stage : "queued"
+  // Cycle 63 H62-8: the reconcile-uncertain queue is not a
+  // pre-dispatch queue. The waiter queued to reconcile an earlier
+  // turn whose dispatch state is unknown, so stamping
+  // notDispatched:true / dispatchAttempted:false here laundered
+  // that uncertain turn into a safe resend. It (or an explicit
+  // dispatchUncertain caller) stamps the unknown truth instead:
+  // do not resend, check the site tab / reconcile from evidence.
+  // Every genuinely pre-dispatch queue keeps its proven stamp.
+  const uncertain = dispatchUncertain === true
+    || (dispatchUncertain === null && safeStage === "reconcile-uncertain")
   const error = new Error(
     `BROWSER_QUEUE_TIMEOUT: waited in the ${safeStage} queue past its `
     + `${Math.round(finiteOr(capMs, DEFAULT_QUEUE_WAIT_MS) / 1000)}s cap; `
-    + "nothing was dispatched and the queued work will not start later")
+    + (uncertain
+      ? "the queued reconciliation will not start later and the "
+        + "original turn's dispatch state is unknown, so it may "
+        + "already have reached the site: do not resend it, check "
+        + "the site tab first and reconcile from tab evidence"
+      : "nothing was dispatched and the queued work will not start later"))
   Object.defineProperties(error, {
     queueTimeout: { value: true, configurable: true },
     browserStage: { value: safeStage, configurable: true },
-    notDispatched: { value: true, configurable: true },
-    dispatchAttempted: { value: false, configurable: true },
+    ...(uncertain
+      ? { dispatchUncertain: { value: true, configurable: true },
+          dispatchState: { value: "unknown", configurable: true },
+          dispatched: { value: null, configurable: true },
+          dispatchAttempted: { value: null, configurable: true } }
+      : { notDispatched: { value: true, configurable: true },
+          dispatchAttempted: { value: false, configurable: true } }),
     automaticRetry: { value: false, configurable: true }
   })
   return error
@@ -105,18 +131,27 @@ export function createHostTurnDeadline({
   captchaWaitMs = DEFAULT_CAPTCHA_WAIT_MS,
   now = Date.now
 } = {}) {
-  const activeBudgetMs = finiteOr(turnTimeoutMs, finiteOr(timeoutMs, DEFAULT_TURN_TIMEOUT_MS))
+  // B34: foreign/direct callers bypass options validation, so the
+  // budget itself is capped at the validated turnTimeoutMs maximum
+  // (options.mjs: 1_800_000); an uncapped budget would mint a
+  // practically unbounded deadline and expiry poll.
+  const activeBudgetMs = Math.min(1_800_000,
+    finiteOr(turnTimeoutMs, finiteOr(timeoutMs, DEFAULT_TURN_TIMEOUT_MS)))
   const challengeBudgetMs = Number.isFinite(captchaWaitMs)
     ? Math.min(Math.max(0, Math.floor(captchaWaitMs)), 900_000)
     : DEFAULT_CAPTCHA_WAIT_MS
+  // B34: a foreign/backwards clock must never extend the deadline
+  // or mint challenge/pacing credit; reads are monotonic-floored.
+  let clockFloor = -Infinity
   const clock = () => {
     const value = now()
-    return Number.isFinite(value) ? value : Date.now()
+    const raw = Number.isFinite(value) ? value : Date.now()
+    clockFloor = Math.max(clockFloor, raw)
+    return clockFloor
   }
   const startedAt = clock()
   let challengeUsedMs = 0
   let challengeDepth = 0
-  let challengeSince = null
   // Plugin-imposed pacing (probe dispatch stagger, probe-lane queue)
   // is not site generation: a queued probe must not burn its active
   // budget before dispatch, or healthy models late in a parallel
@@ -125,33 +160,60 @@ export function createHostTurnDeadline({
   const pacingBudgetMs = 60_000
   let pacingUsedMs = 0
   let pacingDepth = 0
-  let pacingSince = null
-
+  // C36-11: challenge and pacing intervals can overlap (a queued
+  // probe pacing behind a challenge gate). Crediting both pools
+  // for the same wall-clock segment double-counted it and pushed
+  // the deadline out twice. Credit is therefore union accounting:
+  // each segment between depth transitions credits at most its
+  // own length, bounded by the remaining pool(s) active in it,
+  // and consumes every active pool it drew on.
+  let creditedMs = 0
+  let segmentSince = null
+  const settleSegment = () => {
+    if (segmentSince === null) return
+    const now = clock()
+    const segmentMs = Math.max(0, now - segmentSince)
+    segmentSince = now
+    if (!segmentMs) return
+    const challengeRoom = challengeDepth > 0
+      ? Math.max(0, challengeBudgetMs - challengeUsedMs) : 0
+    const pacingRoom = pacingDepth > 0
+      ? Math.max(0, pacingBudgetMs - pacingUsedMs) : 0
+    const credit = Math.min(segmentMs,
+      Math.max(challengeRoom, pacingRoom))
+    creditedMs += credit
+    if (challengeDepth > 0)
+      challengeUsedMs = Math.min(challengeBudgetMs,
+        challengeUsedMs + credit)
+    if (pacingDepth > 0)
+      pacingUsedMs = Math.min(pacingBudgetMs, pacingUsedMs + credit)
+  }
+  const beginSegment = () => {
+    settleSegment()
+    segmentSince = (challengeDepth > 0 || pacingDepth > 0)
+      ? clock() : null
+  }
   const challengeCreditMs = () => {
-    const inProgress = challengeSince === null
-      ? 0 : Math.max(0, clock() - challengeSince)
-    return Math.min(challengeBudgetMs, challengeUsedMs + inProgress)
+    settleSegment()
+    return Math.min(challengeBudgetMs, challengeUsedMs)
   }
-  const pacingCreditMs = () => {
-    const inProgress = pacingSince === null
-      ? 0 : Math.max(0, clock() - pacingSince)
-    return Math.min(pacingBudgetMs, pacingUsedMs + inProgress)
+  const deadlineAt = () => {
+    settleSegment()
+    return startedAt + activeBudgetMs + creditedMs
   }
-  const deadlineAt = () =>
-    startedAt + activeBudgetMs + challengeCreditMs() + pacingCreditMs()
   const remainingMs = () => Math.max(0, deadlineAt() - clock())
   const challengeRemainingMs = () =>
     Math.max(0, challengeBudgetMs - challengeCreditMs())
   const expired = () => remainingMs() <= 0
 
-  const timeoutError = (stage, { dispatched = false } = {}) => {
+  const timeoutError = (stage, { dispatched = null } = {}) => {
     const safeStage = typeof stage === "string"
       && /^[a-z][a-z0-9-]{0,63}$/.test(stage) ? stage : "host-turn"
     const error = new Error(
       `BROWSER_HOST_TURN_TIMEOUT: the host turn exceeded its total `
-      + `${Math.round(activeBudgetMs / 1000)}s active budget`
+      + `${formatBudgetMs(activeBudgetMs)} active budget`
       + (challengeBudgetMs
-        ? ` plus up to ${Math.round(challengeBudgetMs / 1000)}s of shared human-challenge pause`
+        ? ` plus up to ${formatBudgetMs(challengeBudgetMs)} of shared human-challenge pause`
         : "")
       + ` at stage ${safeStage}; `
       + (dispatched === true
@@ -192,34 +254,30 @@ export function createHostTurnDeadline({
     // function is idempotent. Credit stops accruing at the shared
     // cap, so flapping can never extend the deadline indefinitely.
     beginChallenge() {
-      if (challengeDepth === 0) challengeSince = clock()
+      settleSegment()
       challengeDepth++
+      beginSegment()
       let ended = false
       return () => {
         if (ended) return
         ended = true
+        settleSegment()
         challengeDepth = Math.max(0, challengeDepth - 1)
-        if (challengeDepth === 0 && challengeSince !== null) {
-          challengeUsedMs = Math.min(challengeBudgetMs,
-            challengeUsedMs + Math.max(0, clock() - challengeSince))
-          challengeSince = null
-        }
+        beginSegment()
       }
     },
     challengeActive: () => challengeDepth > 0,
     beginPacing() {
-      if (pacingDepth === 0) pacingSince = clock()
+      settleSegment()
       pacingDepth++
+      beginSegment()
       let ended = false
       return () => {
         if (ended) return
         ended = true
+        settleSegment()
         pacingDepth = Math.max(0, pacingDepth - 1)
-        if (pacingDepth === 0 && pacingSince !== null) {
-          pacingUsedMs = Math.min(pacingBudgetMs,
-            pacingUsedMs + Math.max(0, clock() - pacingSince))
-          pacingSince = null
-        }
+        beginSegment()
       }
     },
     // Resolve/reject helper for caller-visible racing: rejects with

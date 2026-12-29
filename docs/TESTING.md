@@ -1,11 +1,11 @@
 # MaxRouter — test evidence
 
 Rounds below are dated historical records; the current version is
-0.8 (unreleased, latest published release 0.7).
+0.8 (latest release: 0.8).
 
 ## 2026-12-19 round — rename, mechanisms, probes (wave 1 + wave 2)
 
-Eight-site framing (current version 0.8, latest published release 0.7): eight registered providers, DeepSeek Chat eighth (login-gated structural toggle-mode driver, four modes signed-in, zero modes signed-out). No site was promoted to live-verified: four sites fail closed with zero models (G4F, AskAI, T3, Infinall), Arena is candidate-structural only (conditional dispatch, `chatMapped=false`), DeepSeek plugin live proof is UNVERIFIED pending owner sign-in, and all `liveChatVerified` flags remain false. Five sites lack a complete reviewed selector map only when Arena is counted with the four zero-model sites.
+Eight-site framing (see the current-status line at the top of this file): eight registered providers, DeepSeek Chat eighth (login-gated structural toggle-mode driver, four modes signed-in, zero modes signed-out). No site was promoted to live-verified: four sites fail closed with zero models (G4F, AskAI, T3, Infinall), Arena is candidate-structural only (conditional dispatch, `chatMapped=false`), DeepSeek plugin live proof is UNVERIFIED pending owner sign-in, and all `liveChatVerified` flags remain false. Five sites lack a complete reviewed selector map only when Arena is counted with the four zero-model sites.
 
 ## Acceptance matrix (simulator, in the default tests)
 
@@ -13,7 +13,7 @@ Eight-site framing (current version 0.8, latest published release 0.7): eight re
 
 **Historical counts (2026-12-20, v0.2 integration checkpoint — superseded, not current totals):** at that checkpoint build/typecheck passed and `npm test` reported 1348 passed, 3 skipped, 0 failed; doctor reported 2/7 ready. The suite has grown since; do not quote these as current counts — run `npm test` for the present total.
 
-- **Rename:** package/display/binaries/routes/MCP tools/tool-call marker renamed to MaxRouter with legacy aliases and dual-read config/profile migration, covered by `test/rename-maxrouter.test.mjs`. An npm registry lookup for `maxrouter` returned HTTP 404 on 2026-12-19 (unclaimed at check time); the package is **not published** and the name is not reserved. The GitHub repository is renamed to `ali-shortcuts/maxrouter`; at that checkpoint the latest release was 0.2 and 0.3 was not yet released (historical; current version is 0.8, latest published release 0.7).
+- **Rename:** package/display/binaries/routes/MCP tools/tool-call marker renamed to MaxRouter with legacy aliases and dual-read config/profile migration, covered by `test/rename-maxrouter.test.mjs`. An npm registry lookup for `maxrouter` returned HTTP 404 on 2026-12-19 (unclaimed at check time); the package is **not published** and the name is not reserved. The GitHub repository is renamed to `ali-shortcuts/maxrouter`; at that checkpoint the latest release was 0.2 and 0.3 was not yet released (historical; see the current-status line at the top of this file).
 - **Wired mechanisms (fixture evidence):** tool-call classification with at most two bounded repair rounds in the shared runtime (`test/browser/tool-calls-robustness.test.mjs`, `test/browser/repair-loop.test.mjs`; 128 KB argument / 96 KB schema bounds, nonce-framed untrusted results, also exercised via MCP); opt-in turn-pair selector mode with strict alternation proof (`test/browser/turn-pair.test.mjs`) — no production map enables it and G4F still fails closed; stall/checkpoint/preflight in the runtime (`test/browser/preflight.test.mjs`, `test/browser/checkpoint.test.mjs`, `test/browser/stall-resilience.test.mjs`, `test/browser/stall-integration.test.mjs`, `test/browser/challenge-edges.test.mjs`) with durable hash-only checkpoints, pause/resume and explicit-only switching; `SITE_SURFACES`/`mappingReport` doctor inventory (`test/browser/mapping-doctor.test.mjs`); Duck.ai multi-turn fixtures (`test/browser/duck-multiturn.test.mjs`, `test/browser/duck-send-stall.node.mjs`) proving precise failure, not live continuation.
 - **Wired mechanisms (fixture/synthetic evidence):** scoped model identity v2 `ui2-…` with router-label flagging and unique-match legacy migration (`test/browser/model-identity.test.mjs`, `test/browser/runtime-provider-wiring.test.mjs`; discovery emits `ui2-…`, not legacy `ui-…`), L0–L5 tiered model tests via harness/MCP `maxrouter_model_test` (`test/browser/model-tests.test.mjs`; dispatch-free to L1 by default, L5 blocked without a host coding-loop probe), compaction rollover on explicit host summary only (`test/browser/compaction.test.mjs` planner/record proofs plus `test/browser/compaction-safety.test.mjs` chatTurn-level safety: validation before stale retire/eviction, within-bounds explicit summary rolls over or refuses precisely, live-continuation conflict, original-history retry/continuation/tool/uncertain aliasing), tool-result chunk-ack/spill (`test/browser/tool-result-chunking.test.mjs` planner/ack/spill-prompt proofs, `test/browser/runtime-provider-wiring.test.mjs` delivery dedupe + spill pass-through hash-only snapshot, `test/browser/chatturn-roundtrip.test.mjs` chatTurn-level ack-internal/uncertain-ack/landed-ack-resume, `test/browser/checkpoint-internal-phase.test.mjs` landed ack/repair after restart fails closed), agent guards **fail-closed** on exception/malformed decision/unprovable schema keyword (`test/browser/agent-guards.test.mjs`, `test/browser/guard-fail-closed.test.mjs`), stall/checkpoint/preflight (above), config-trust refusal for current+legacy `browser.json` (`test/browser/config-trust.test.mjs`), and `tool_call` honesty — advertised only for a validated unexpired L4+ claim, forged/expired/inconsistent flags read untested (`test/browser/honesty-forgery.test.mjs`). These tests prove wiring against fixtures/doubles, not live website or installed-host behaviour; identity proves the UI row, not the backend model.
 - **Acceptance scripts:** `npm run acceptance:opencode` (`scripts/opencode-acceptance.mjs`) — real installed OpenCode, scripted site-model double in a throwaway copy, host contract only (`--load-only` SKIPs model/tool checks; exit 2 = OpenCode not found). `node scripts/dsh-acceptance.mjs` — offline overlay/route-gate checks, SKIPs reported and never upgraded to installed-DSH acceptance (`--strict` fails on SKIP). Neither is live-site acceptance.
@@ -543,9 +543,39 @@ Latest local validation (6.1 deficiency pass, 2026-12-13): `npm test` passed **3
 
 ## Test-file isolation (2026-12-23)
 
-`npm run test:unit` runs `bun test --isolate`: every test file gets a
-fresh global object, so module-level shared state (per-site runtime
-coordination, the global window snapshot/budget) and `process.env`
-mutations in one file cannot leak into another. On main without
-isolation the full suite flaked (4 failures that each passed alone);
-tests must still not assume global emptiness inside a file.
+`npm run test:unit` runs `bun test --isolate` through
+`scripts/test-unit.mjs`: every test file gets a fresh global object,
+so module-level shared state (per-site runtime coordination, the
+global window snapshot/budget) and `process.env` mutations in one
+file cannot leak into another. On main without isolation the full
+suite flaked (4 failures that each passed alone); tests must still
+not assume global emptiness inside a file. `--parallel` implies
+`--isolate` in bun (the explicit flag is kept so the isolation
+requirement stays visible) and runs files across worker processes:
+the suite grew from 191 to 450 files, serial runs no longer fit the
+20-minute CI unit-job timeout (jobs were cancelled at the limit),
+and a parallel shard measured 3.16x faster than serial with the same
+pass count. The worker count is platform-aware: 4 off Windows, 2 on
+Windows (never more than the machine's available parallelism). Four
+workers fit the Ubuntu CI runners, but on windows-latest they
+oversubscribed the runner — process creation and filesystem work are
+slower there and many tests spawn Node subprocesses — and the
+Windows leg reported 70 failures, many of them bun's default
+5-second per-test timeout, while the Ubuntu legs stayed green. Two
+Windows workers halve that contention while keeping most of the
+parallel speedup; serial would not fit the job timeout. Round 4 at
+2 workers still reported 71 Windows failures (714 s): most were
+deterministic Windows-only test bugs — `URL.pathname` spawn paths
+(`/D:/a/...`), a CRLF checkout breaking exact source-shape pins
+(now pinned LF by `.gitattributes`), and setup/uninstall tests
+simulating `linux` over real drive-letter temp homes — fixed in
+those tests. The remaining spawn/filesystem-heavy classes
+legitimately exceed 5 seconds per test on windows-latest even at
+2 workers, so the wrapper passes a 30-second default per-test
+timeout on Windows only; assertions are unchanged and explicit
+per-test budgets still win over the default in bun. Ubuntu keeps
+4 workers and bun's 5-second default. Extra arguments forward to
+`bun test` (`npm run test:unit -- test/package.test.mjs`, or
+`--parallel=N` / `--timeout=N` to override the platform defaults);
+`node scripts/test-unit.mjs --dry-run` prints the resolved command
+without running it.

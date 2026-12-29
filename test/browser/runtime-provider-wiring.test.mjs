@@ -21,6 +21,7 @@ const MODEL = identity.id
 const row = () => ({
   id: MODEL, name: "Model X", fullName: "Model X", value: "model-x",
   kind: "named", orchestratorChosen: false, selected: true,
+  selectable: true, locked: false,
   scope: { site: "gemma", mode: null, modality: null, provider: null }
 })
 const catalogue = (...rows) => {
@@ -462,6 +463,9 @@ test("modelTestProbe: honest dispatch/cached/answer counts, L5 precise unsupport
   try {
     f.scriptSend(async (n) => n === 1 ? "probe answer" : "continued answer")
     f.runtime.readModels = async () => f.runtime.cachedCatalogue(f.profile)
+    // H44-2: guest session stubbed verified at the auth seam;
+    // real live-auth verification is proven in cycle45 tests.
+    f.runtime.verifyModelTestAuth = async (profile, key) => key.auth
     const probe = await f.runtime.modelTestProbe(f.profile)
     const key = { site: "gemma", model: MODEL, auth: "guest" }
     const listed = await probe.listModels(key)

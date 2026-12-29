@@ -36,7 +36,7 @@ test("harness close forwards cancellation through to the runtime queue", async (
   } finally { await harness.dispose() }
 })
 
-test("cancelled waiting calls retain bounded queue slots until drained and do not execute later", async () => {
+test("cancelled waiting calls free queue slots at once and do not execute later", async () => {
   const { MAX_PROFILE_QUEUE } = await import("../../src/browser/runtime.mjs")
   const runtime = new BrowserRuntime("gemma")
   const profile = newProfileId()
@@ -50,12 +50,15 @@ test("cancelled waiting calls retain bounded queue slots until drained and do no
       controller.abort()
       await expect(pending).rejects.toHaveProperty("name", "AbortError")
     }
-    await expect(runtime.serial(profile, async () => {})).rejects.toThrow("BROWSER_SESSION_CAPACITY")
+    // Cycle 41 H40-1: dead waiters no longer hold slots, so new
+    // work behind the one live operation is admitted, not refused
+    // CAPACITY behind only-cancelled work.
+    expect(runtime.queueDepths.get(profile)).toBe(1)
+    const admitted = runtime.serial(profile, async () => "admitted")
     expect(await runtime.serial(newProfileId(), async () => "independent-profile")).toBe("independent-profile")
-    const tail = runtime.queues.get(profile)
     release()
     await first
-    await tail.catch(() => {})
+    expect(await admitted).toBe("admitted")
     expect(executed).toBe(0)
     expect(runtime.pendingOperations).toBe(0)
     expect(runtime.queueDepths.size).toBe(0)

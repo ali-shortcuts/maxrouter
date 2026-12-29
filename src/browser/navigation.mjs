@@ -1,4 +1,4 @@
-import { siteById } from "./sites.mjs"
+import { isSitePage, siteById } from "./sites.mjs"
 import {
   NETWORK_FAILURE_CODES, classifyNetworkError, networkFailureMessage
 } from "./network-errors.mjs"
@@ -46,13 +46,25 @@ export function assertNavigationAllowed(page) {
   const code = failedPages.get(page)
   if (code) throw new Error(code)
 }
-function failNavigation(page, code) {
-  failedPages.set(page, code)
-  throw new Error(code)
+function failNavigation(page, code, { innerStage = null, nextStep = null,
+  preserveRecorded = false } = {}) {
+  // A foreign-origin verdict must never launder an earlier hard
+  // failure (403/429/401) into a milder code or clear it: the exact
+  // recorded code stays until an on-origin 2xx or proven human
+  // clearance replaces it.
+  if (!(preserveRecorded && failedPages.get(page)))
+    failedPages.set(page, code)
+  const error = new Error(code)
+  if (innerStage || nextStep) Object.defineProperties(error, {
+    ...(innerStage ? { innerStage: { value: innerStage, configurable: true } } : {}),
+    ...(nextStep ? { nextStep: { value: nextStep, configurable: true } } : {})
+  })
+  throw error
 }
 export async function navigateSite(page, site) {
   // Resolve through the closed allowlist even if a caller supplies another URL.
-  const target = siteById(site.id).url
+  const resolvedSite = siteById(site.id)
+  const target = resolvedSite.url
   let response
   // Cloudflare-style interstitials can return 403 yet never fire
   // DOMContentLoaded, so awaiting goto alone misreports them as a
@@ -60,6 +72,7 @@ export async function navigateSite(page, site) {
   // status (never headers/body/subresources) and fail fast on an
   // HTTP error document; successful documents still wait for DOM.
   let deniedStatus = null
+  let deniedWon = false
   let resolveDenied
   const denied = new Promise((resolve) => { resolveDenied = resolve })
   const onResponse = (candidate) => {
@@ -71,6 +84,19 @@ export async function navigateSite(page, site) {
       // the site — the goto verdict below decides instead.
       if (typeof page.mainFrame !== "function" || candidate.frame?.() !== page.mainFrame()) return
       const status = candidate.status?.()
+      // B7 residual: a main-frame error document only denies the
+      // site when it is the site's own origin. A foreign-origin
+      // >=400 (SSO bounce, parked/lookalike redirect hop) must not
+      // win the race against a final on-origin document, nor
+      // overwrite a recorded hard failure. URL evidence present
+      // and foreign (or unparseable) is ignored here and judged by
+      // the goto verdict; only a response with no URL accessor at
+      // all (test doubles) keeps the no-evidence fail-fast.
+      if (typeof candidate.url === "function") {
+        const candidateUrl = candidate.url()
+        if (candidateUrl !== undefined && candidateUrl !== null
+          && !isSitePage(resolvedSite, candidateUrl)) return
+      }
       if (Number.isInteger(status) && status >= 400 && status <= 599) {
         deniedStatus = status
         resolveDenied(status)
@@ -91,9 +117,14 @@ export async function navigateSite(page, site) {
       goto.then((value) => ({ response: value }), (error) => ({ error })),
       denied.then((status) => ({ deniedStatus: status }))
     ])
-    if (outcome.deniedStatus) response = { status: () => outcome.deniedStatus }
-    else if (outcome.error) {
-      if (deniedStatus) response = { status: () => deniedStatus }
+    if (outcome.deniedStatus) {
+      deniedWon = true
+      response = { status: () => outcome.deniedStatus }
+    } else if (outcome.error) {
+      if (deniedStatus) {
+        deniedWon = true
+        response = { status: () => deniedStatus }
+      }
       // A Playwright goto timeout is a navigation timeout (the DOM
       // may simply never settle); any other transport error is
       // classified precisely from its allowlisted net:: token, and
@@ -115,6 +146,37 @@ export async function navigateSite(page, site) {
   // failure or read as success; intermediate redirect responses
   // in a chain are observed above and never deny the final 2xx.
   if (!Number.isInteger(status) || status < 200 || status > 599) return failNavigation(page, "BROWSER_NAVIGATION_FAILED")
+  // H79-12 + B7 residual: the final document, whatever its status,
+  // is site evidence only on the site's own origin. A redirect
+  // chain landing on a foreign origin (phishing/login lookalike,
+  // parked domain) is not the site page: a foreign 2xx must not
+  // clear a recorded hard failure or read as success, and a
+  // foreign >=400 must not record as the site's own access denial
+  // or overwrite an earlier recorded code. Final-URL evidence is
+  // the response URL when the browser provides one, else the page
+  // URL; no URL accessor at all (test doubles) is the only
+  // no-evidence case, an accessor that throws or returns a
+  // non-URL is unproven and fails closed. A denied status that
+  // already won the race above was origin-gated at observation
+  // time, so the (possibly since-moved) page URL does not
+  // re-judge it.
+  if (!deniedWon) {
+    let finalUrl = null, urlEvidence = false
+    for (const read of [() => response?.url?.(), () => page?.url?.()]) {
+      try {
+        const value = read()
+        if (typeof value === "string" && value) {
+          finalUrl = value; urlEvidence = true; break
+        }
+        if (value !== undefined && value !== null) urlEvidence = true
+      } catch { urlEvidence = true }
+    }
+    if (urlEvidence && !isSitePage(resolvedSite, finalUrl))
+      return failNavigation(page, "BROWSER_NAVIGATION_FAILED", {
+        innerStage: "origin-mismatch", preserveRecorded: true,
+        nextStep: "the site redirected to a different origin, so this page is not the website; return to the site tab, check the address is the real site, and connect again deliberately; nothing was dispatched"
+      })
+  }
   if (status === 403) return failNavigation(page, "BROWSER_ACCESS_DENIED")
   if (status === 429) return failNavigation(page, "BROWSER_RATE_LIMITED")
   if (status === 401) return failNavigation(page, "BROWSER_LOGIN_REQUIRED")

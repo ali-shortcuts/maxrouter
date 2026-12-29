@@ -18,9 +18,15 @@ async function withRoot(fn) {
 test("exact diagnosis: HTTP/challenge/quota/terms/uncertain/guard codes classify precisely on every site", () => {
   const cases = [
     ["BROWSER_HTTP_401", "login-required", 401, "manual"],
-    ["ARENA_STOP_HTTP_403", "access-denied", 403, "manual"],
-    ["BROWSER_HTTP_418", "site-refused", 418, "manual"],
-    ["BROWSER_HTTP_429", "rate-limit", 429, "manual"],
+    // ae3ddcde (cycle 51): access-denied can surface after
+    // dispatch, so unknown dispatch on a chat turn drops manual
+    // resend safety to unknown, like 418/429 below. The bare
+    // classifier retrySafety stays manual (asserted below).
+    ["ARENA_STOP_HTTP_403", "access-denied", 403, "unknown"],
+    // Cycle 16 U4: chat failure with unknown dispatch drops
+    // manual resend safety to unknown (do-not-resend next action).
+    ["BROWSER_HTTP_418", "site-refused", 418, "unknown"],
+    ["BROWSER_HTTP_429", "rate-limit", 429, "unknown"],
     ["ARENA_STOP_HTTP_5XX", "site-error", null, "unknown"],
     ["BROWSER_HTTP_503", "site-error", 503, "unknown"],
     ["BROWSER_CHALLENGE_REQUIRED", "human-required", null, "manual"],
@@ -177,10 +183,22 @@ test("summary/doctor: latest diagnosis per site for all eight, integrity counts,
     expect(summary.totals.events).toBe(0)
     expect(summary.integrity.droppedLines).toBe(2)
     const exported = await exportBugMonitor({ root })
-    expect(exported.summary.integrity.droppedLines).toBe(2)
+    // 3164cce2 (sprint86 U5/M34-7): export quarantines the
+    // corrupt original instead of destroying it; the summary
+    // then describes the clean compacted file (droppedLines 0)
+    // with the quarantined evidence named beside it.
+    expect(exported.summary.integrity.droppedLines).toBe(0)
+    expect(exported.summary.integrity.quarantinedLines).toBe(2)
+    expect(exported.summary.integrity.quarantinedFile)
+      .toContain(".quarantine-")
     expect(await readFile(paths.events, "utf8")).toBe("")
   })
-})
+  // 23 sequential appendBugEvent calls (lock + fsync each)
+  // measured 2201ms isolated on exact HEAD 0a6fb0b7 and
+  // timed out at the 5000ms default under 20-file group
+  // load (slice3c2 group 221-240); budget only, no
+  // assertion or product bound changed.
+}, 30000)
 
 test("filesystem: world-readable file is tightened, hardlink and symlinked summary refused", async () => {
   // Mode tightening is POSIX-only (Windows mode bits do not describe

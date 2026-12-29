@@ -180,4 +180,7 @@ test("CLI bugs report and bugs self-test run against an isolated root", async ()
     expect(report.stdout).toContain("duckai: unknown-no-evidence")
     expect(report.stdout).toContain("next=run-connect-once")
   })
-})
+  // Two real CLI processes, same shape as the budgeted
+  // bug-monitor CLI test (30000); node startup alone measured
+  // 0.9-2.4s per spawn at load ~5 (validate-sbom).
+}, 30000)

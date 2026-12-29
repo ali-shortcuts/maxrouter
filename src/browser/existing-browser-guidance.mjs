@@ -9,6 +9,8 @@
 // site IDs are allowlisted by shape, paths/commands come from the
 // setup code itself, and error codes are matched against a closed
 // set. Human verification, sign-in and Terms stay manual in the tab.
+import { dispatchRiskOf, provenNotDispatched }
+  from "./cli-errors.mjs"
 
 const browserName = (browser) =>
   browser === "edge" ? "Microsoft Edge" : "Google Chrome"
@@ -51,13 +53,37 @@ export function existingBrowserSetupGuidance({
  * One plain summary after the JSON of ping/open/state, so the owner
  * does not have to decode raw JSON to learn the next step. Handles
  * the version-skew field when a newer bridge reports it.
+ *
+ * Ok/dispatch truth outranks the tab state (cycle 57 H56-12): a
+ * result that failed (ok:false), or whose dispatch stamps in any
+ * bag prove a turn was dispatched or leave dispatch unknown, is
+ * never summarised as ready/connected or "nothing was dispatched"
+ * -- that false green invites a duplicate send. Ready/connected
+ * is claimed only on ok:true with no dispatch risk, and a
+ * nothing-dispatched claim only on a proven not-dispatched stamp.
  */
 export function existingBrowserResultGuidance(command, result) {
   const state = typeof result?.state === "string" ? result.state : "unknown"
   const siteId = safeSiteId(result?.siteId)
-  const site = siteId ?? "the site"
+  const site = siteId ?? "site"
+  const risk = result && typeof result === "object"
+    ? dispatchRiskOf(result, null) : null
+  const provenNot = provenNotDispatched(result)
+  const errorCode = typeof result?.error === "string"
+    && /^[A-Z][A-Z0-9_]{2,63}$/.test(result.error) ? result.error : null
+  const innerStage = typeof result?.innerStage === "string"
+    && /^[a-z][a-z0-9-]{0,63}$/.test(result.innerStage)
+    ? result.innerStage : null
+  const where = innerStage ? ` at inner stage ${innerStage}` : ""
+  const skew = result?.versionSkew === true
+    ? " The extension and the program are also different versions: both must come from the same folder (Load unpacked this copy's extension folder again, re-run setup, fully close and reopen the browser once)."
+    : ""
   let en
-  if (result?.versionSkew === true) {
+  if (risk) {
+    en = risk === "dispatched"
+      ? `Do not resend this turn: dispatch was attempted${where} and the turn may already have reached the ${site} tab${errorCode ? ` (${errorCode})` : ""}, whatever the tab state above says. Check the ${site} tab in your already-open browser first, and only send a new deliberate message after the tab proves no turn landed.${skew}`
+      : `Do not resend this turn blindly: the dispatch state is unknown${where}, so the turn may already have reached the ${site} tab${errorCode ? ` (${errorCode})` : ""}, whatever the tab state above says. Check the ${site} tab in your already-open browser first, and only send a new deliberate message after the tab proves no turn landed.${skew}`
+  } else if (result?.versionSkew === true) {
     en = "The extension and the program are different versions. Both must come from the same folder: Load unpacked the extension folder of this copy again, re-run setup, then fully close and reopen the browser once."
   } else if (command === "ping" && result?.ok === true) {
     en = "Connected. Keep that one browser open and Connect the site in Magpie; the site opens as a tab in the same browser."
@@ -67,19 +93,23 @@ export function existingBrowserResultGuidance(command, result) {
     en = `Sign in yourself in the ${site} tab (the site's own Google button too, by hand). No cookie is needed or read; then Connect again.`
   } else if (state === "terms-required" || result?.guidance === "manual-terms") {
     en = `Review and accept the website Terms yourself in the ${site} tab. MaxRouter never clicks them; then Connect again.`
+  } else if (result?.ok === false) {
+    en = `This command did not succeed${errorCode ? ` (${errorCode})` : ""}${where}, so the ${site} tab is not proven ready${provenNot ? "; nothing was dispatched by this command" : ""}. Look at the ${site} tab in your already-open browser, keep the MaxRouter extension enabled there, then run: maxrouter existing-browser ${siteId ? `state ${siteId}` : "ping"}`
   } else if (state === "rate-limited" || result?.guidance === "quota-reset") {
-    en = `The ${site} usage quota is reached. Wait for it to reset or sign in yourself in the ${site} tab; then Connect again. Nothing was dispatched.`
+    en = `The ${site} usage quota is reached. Wait for it to reset or sign in yourself in the ${site} tab; then Connect again.${provenNot ? " Nothing was dispatched." : ""}`
   } else if (state === "reload-required"
     || result?.guidance === "reload-tab") {
-    en = `Reload the ${site} tab once in the same browser (it was open while the MaxRouter extension updated), then Connect again; nothing was dispatched.`
+    en = `Reload the ${site} tab once in the same browser (it was open while the MaxRouter extension updated), then Connect again${provenNot ? "; nothing was dispatched" : ""}.`
   } else if (state === "not-open" || result?.guidance === "open-tab") {
     en = siteId
       ? `The ${site} tab is not open yet. Run: maxrouter existing-browser open ${siteId}`
       : "The site tab is not open yet; open it first with existing-browser open."
-  } else if (state === "ready") {
+  } else if (state === "ready" && result?.ok === true) {
     en = `The ${site} tab is ready. Keep that one browser open and continue in Magpie.`
+  } else if (state === "ready") {
+    en = `The ${site} tab is not proven ready yet: this result does not carry a successful ok${where}. Look at the tab in the same browser, then run: maxrouter existing-browser ${siteId ? `state ${siteId}` : "ping"}`
   } else {
-    en = `The ${site} tab state is not clear yet. Wait a few seconds, look at the tab in the same browser, and run state again; nothing was resent.`
+    en = `The ${site} tab state is not clear yet. Wait a few seconds, look at the tab in the same browser, and run state again${provenNot ? "; nothing was resent" : ""}.`
   }
   return `Plain guide: ${en}`
 }

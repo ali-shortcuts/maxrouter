@@ -272,7 +272,11 @@ test("blocked model-picker opening never sends Escape to an unrelated website ga
   const blocked = new Error("A website dialog intercepts pointer events")
   blocked.name = "TimeoutError"
   const control = (values) => { const locator = { filter: () => locator, ...values }; return locator }
-  const input = control({ count: async () => 1, isEditable: async () => true })
+  // Persistent composer element so the identity stamp (H61-6)
+  // proves before the picker opening is judged obstructed.
+  const composerNode = { isContentEditable: false, value: "", innerText: "" }
+  const input = control({ count: async () => 1, isEditable: async () => true,
+    evaluate: async (fn, arg) => fn(composerNode, arg) })
   const trigger = control({ count: async () => 1, getAttribute: async () => "false", click: async () => { throw blocked } })
   const options = control({ count: async () => 0 })
   const page = { url: () => "https://duck.ai/", locator: (selector) => ({ "#input": input, "#trigger": trigger, "#options": options })[selector], keyboard: { press: async (key) => keys.push(key) } }

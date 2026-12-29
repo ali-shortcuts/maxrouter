@@ -18,8 +18,14 @@
 // WAVE5-17: the former test.failing "BUG R<n>:" cases are promoted
 // to regular tests now that R1-R5 are fixed in runtime.mjs.
 import { test as bunTest, expect } from "bun:test"
-const test = (name, fn, opts) => typeof fn === "object" ? bunTest(name, opts, fn.timeout ?? 25_000) : bunTest(name, fn, 25_000)
-test.failing = (name, fn) => bunTest.failing(name, fn, 25_000)
+// Several cases intentionally hold turns open or run multi-send
+// chunk/repair sequences with designed reconcile stability windows,
+// so one case legitimately spans many seconds of wall clock; the
+// per-test bound must leave load headroom above that sum instead of
+// expiring mid-sequence and contaminating later cases with the
+// still-settling background turn.
+const test = (name, fn, opts) => typeof fn === "object" ? bunTest(name, opts, fn.timeout ?? 60_000) : bunTest(name, fn, 60_000)
+test.failing = (name, fn) => bunTest.failing(name, fn, 60_000)
 import { mkdtemp } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -40,7 +46,7 @@ const isAckTurn = (prompt) => prompt.includes("MAXROUTER_TOOL_RESULT_ACK")
   && !prompt.includes("This is the final part")
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 async function until(condition, label) {
-  for (let i = 0; i < 200 && !condition(); i++) await sleep(10)
+  for (let i = 0; i < 6000 && !condition(); i++) await sleep(10)
   if (!condition()) throw new Error(`fixture timeout waiting for ${label}`)
 }
 
@@ -62,7 +68,9 @@ function fakePage(state) {
       isEditable: async () => true, isEnabled: async () => true,
       click: async () => {
         state.clicks.push(selector)
-        if (selector.includes("Start a new chat")) { state.answers = []; state.composerValue = "" }
+        if (selector.includes("Start a new chat")) {
+          state.answers = []; state.userTurns = []; state.composerValue = ""
+        }
       },
       waitFor: async () => {}, focus: async () => {},
       fill: async (text) => { state.composerValue = text },
@@ -84,8 +92,22 @@ function fakePage(state) {
     goto: async (url) => { state.navigations.push(url); state.url = url; return { status: () => 200 } },
     keyboard: { press: async () => {} },
     context: () => state.context,
+    // Model the dispatched user bubble: prompt-echo counts are the
+    // binding proof reconciliation requires (H56-4) when no prior
+    // answer history exists; the hash leg is the restart form.
     evaluate: async (_fn, arg) =>
-      typeof arg === "string" && arg.includes("recaptcha") ? false : null,
+      typeof arg === "string" && arg.includes("recaptcha") ? false
+      : arg && typeof arg === "object" && arg.maxrouterPromptEcho
+        ? { exact: (state.userTurns ?? []).filter((text) =>
+            text.replace(/\s+/g, " ").trim()
+              === String(arg.prompt).replace(/\s+/g, " ").trim()).length,
+            body: 0 }
+      : arg && typeof arg === "object" && arg.maxrouterPromptEchoHash
+        ? { exact: (state.userTurns ?? []).filter((text) =>
+            digest(text.replace(/\r\n?/g, "\n").replace(/\s+$/, ""))
+              === arg.promptHash).length,
+            body: 0 }
+      : null,
     locator
   }
   state.page = page
@@ -100,14 +122,32 @@ async function fixture({ parallel = false } = {}) {
   const site = parallel ? "duckai" : "gemma"
   const profile = randomUUID()
   const root = await mkdtemp(join(tmpdir(), "multiverse-roundtrip-"))
-  const runtime = new BrowserRuntime(site, { captchaWaitMs: 5_000, timeoutMs: 10_000 })
+  // timeoutMs bounds one observation; turnTimeoutMs is the total
+  // host-turn budget (queue + prep + every repair/chunk send). The
+  // fixture must not shrink the total to the observation bound:
+  // chunked/repair turns and intentionally gated lane turns exceed
+  // 10s of wall clock under load and then fail with
+  // BROWSER_HOST_TURN_TIMEOUT instead of the behaviour under test.
+  // Keep the product-default total budget.
+  const runtime = new BrowserRuntime(site, { captchaWaitMs: 5_000, timeoutMs: 10_000, turnTimeoutMs: 120_000 })
   if (parallel) runtime.selectors = {
     composer: "textarea", send: "button[aria-label=\"Send\"]",
     newChat: "button[aria-label=\"Start a new chat\"]",
     assistant: ".chat-markdown.bg-transparent.text-foreground",
-    busy: "button[aria-label^=\"Stop\"]"
+    busy: "button[aria-label^=\"Stop\"]",
+    // A picker-less map is not chat-ready (cycle 28): the trigger
+    // already displays Model X, so text-identity selection proof
+    // stands without opening a menu on the fake page.
+    modelTrigger: "button[aria-haspopup=\"menu\"]",
+    modelOptions: "[role=\"menuitem\"]", modelIdAttribute: "text"
   }
   runtime.checkpointStore = new CheckpointStore({ root })
+  // Isolate the diagnostics sink: without this every turn appends
+  // to the real shared bug-monitor timeline under its cross-process
+  // lock, so parallel lanes/hosts stall these synthetic turns past
+  // their budgets (measured 3x slower under load). Monitor
+  // recording itself is covered by the bug-monitor tests.
+  runtime.bugMonitor = () => {}
   runtime.stallSleep = async () => {}
   const model = createModelIdentity({ site, value: "model-x", name: "Model X" }).id
   const row = {
@@ -124,13 +164,13 @@ async function fixture({ parallel = false } = {}) {
   const context = {
     pages: () => pages.filter((p) => !p.isClosed()),
     newPage: async () => {
-      const p = fakePage({ url: runtime.site.url, answers: [], composerValue: "",
+      const p = fakePage({ url: runtime.site.url, answers: [], userTurns: [], composerValue: "",
         closed: false, clicks: [], navigations: [], context })
       pages.push(p); return p
     },
     close: async () => {}
   }
-  const anchor = fakePage({ url: runtime.site.url, answers: [], composerValue: "",
+  const anchor = fakePage({ url: runtime.site.url, answers: [], userTurns: [], composerValue: "",
     closed: false, clicks: [], navigations: [], context })
   pages.push(anchor)
   runtime.contexts.set(profile, context)
@@ -141,6 +181,7 @@ async function fixture({ parallel = false } = {}) {
   runtime.sendTurn = async (page, options) => {
     await options.beforeSubmit?.()
     sends.push({ page, prompt: options.prompt })
+    page.state.userTurns.push(options.prompt)
     options.onSubmit?.()
     page.state.composerValue = ""
     const text = await script(sends.length, options, page)
@@ -387,7 +428,7 @@ test("R2 exits: bounds and catalogue failures roll back the reservation, scope r
     await expect(f.runtime.chatTurn(f.profile,
       { model: other, messages: [{ role: "user", content: "hi" }] },
       undefined, { key: "session-1", agent: AGENT }))
-      .rejects.toThrow(/BROWSER_(MODEL_UNAVAILABLE|CATALOGUE_EMPTY)/)
+      .rejects.toThrow(/BROWSER_(MODEL_UNAVAILABLE|CATALOGUE_EMPTY|CATALOGUE_INCOMPLETE)/)
     expect(f.sends).toHaveLength(0)
     f.expectNoClaimLeak()
     f.scriptSend(async () => "scope still works")
@@ -510,7 +551,7 @@ test("R2: abort while lane-queued releases the claim, scope reusable", async () 
     await Promise.all(gated)
     f.expectNoClaimLeak()
     const retry = await f.turn([{ role: "user", content: "fifth task" }], {},
-      { key: "fifth", agent: AGENT }, AbortSignal.timeout(3_000))
+      { key: "fifth", agent: AGENT }, AbortSignal.timeout(30_000))
     expect(retry.text).toContain("ans")
     f.expectNoClaimLeak()
   } finally { await f.runtime.dispose() }
@@ -526,9 +567,10 @@ test("R2: disposed runtime claim settles, next instance can use the scope", asyn
   await f.runtime.dispose()
   await expect(f.turn(messages)).rejects.toThrow("BROWSER_RUNTIME_CLOSED")
   f.expectNoClaimLeak()
-  const next = new BrowserRuntime("gemma", { captchaWaitMs: 5_000, timeoutMs: 10_000 })
+  const next = new BrowserRuntime("gemma", { captchaWaitMs: 5_000, timeoutMs: 10_000, turnTimeoutMs: 120_000 })
   try {
     next.checkpointStore = f.runtime.checkpointStore
+    next.bugMonitor = () => {}
     next.stallSleep = async () => {}
     // Dispose cleared shared context/catalogue state; reattach the
     // surviving fake tab/catalogue like a host restart would.
@@ -549,12 +591,14 @@ test("R2: disposed runtime claim settles, next instance can use the scope", asyn
     next.cacheCatalogue(f.profile, catalogue)
     next.sendTurn = async (page, options) => {
       await options.beforeSubmit?.()
+      page.state.userTurns.push(options.prompt)
       options.onSubmit?.()
+      page.state.composerValue = ""
       page.state.answers.push("after restart")
       return "after restart"
     }
     const retry = await next.chatTurn(f.profile,
-      { model: f.model, messages }, AbortSignal.timeout(3_000),
+      { model: f.model, messages }, AbortSignal.timeout(30_000),
       { key: "session-1", agent: AGENT })
     expect(retry.text).toBe("after restart")
   } finally { await next.dispose() }

@@ -468,3 +468,21 @@ test("Arena -max labels are orchestrator-chosen routers; description mentions ar
     site: "arena", mode: "Chat", modality: "Banana", value: "model-x"
   })).toThrow(/INVALID_MODEL_IDENTITY/)
 })
+
+test("hyphenated site ID scope is exact, never label-folded (t3-chat)", () => {
+  // Regression (CI round 3, ui shard 3): scope validation folded
+  // hyphens to spaces like a mode label, turning the reviewed
+  // site ID "t3-chat" into unknown "t3 chat" and refusing every
+  // T3 catalogue as forged scope (BROWSER_CATALOGUE_INCOMPLETE
+  // invalid-input, confirm 409).
+  const rawRows = [{ value: "a", name: "Model A", disabled: false, badges: [], checked: true }]
+  const parsedRows = [{ value: "a", name: "Model A" }]
+  for (const site of ["t3-chat", "T3-Chat"])
+    expect(assessCatalogueCompleteness({
+      site, rawRows, parsedRows, secondReadRows: rawRows
+    }).complete).toBe(true)
+  for (const site of ["t3 chat", "t3_chat", "unknown-site"])
+    expect(assessCatalogueCompleteness({
+      site, rawRows, parsedRows, secondReadRows: rawRows
+    }).complete).toBe(false)
+})

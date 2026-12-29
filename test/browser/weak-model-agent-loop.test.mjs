@@ -571,8 +571,12 @@ test("non-identifier required fields ride the index, reminder, example and templ
   const template = JSON.parse(templateLine)
   expect(Object.keys(template.arguments).sort())
     .toEqual(["a.b", "count", "file path", "mode"])
-  expect(typeof template.arguments.count).toBe("number")
-  expect(typeof template.arguments["a.b"]).toBe("number")
+  // Repair template placeholders are typed sentinels (H71-3,
+  // 6971b216): copying one verbatim must never dispatch invented
+  // typed arguments, unlike the few-shot example above.
+  expect(template.arguments.count).toBe("<count:integer>")
+  expect(template.arguments["a.b"]).toBe("<a.b:number>")
+  expect(template.arguments.mode).toBe("<mode>")
 })
 
 test("guard schema-invalid repair can resend the one relevant schema", () => {

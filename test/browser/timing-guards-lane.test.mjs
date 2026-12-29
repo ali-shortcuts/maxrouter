@@ -175,7 +175,11 @@ async function stallFixture() {
     messageKeys: messageKeys([
       { role: "user", content: "refactor" },
       { role: "assistant", content: "tool call" }]),
-    pendingToolCall: { id: "call-1", name: "edit_file", argumentsText: "{}" }
+    pendingToolCall: { id: "call-1", name: "edit_file", argumentsText: "{}" },
+    // Answer 1 ("tool call") is recorded history, as at a real
+    // checkpoint boundary; reconcile expectedAnswers=1 must agree
+    // with the recorded answerCount (H75-2).
+    answerHashes: [digest("tool call")]
   })
   await store.transition("duckai", checkpoint.checkpointId, "dispatch-pending")
   await store.transition("duckai", checkpoint.checkpointId, "dispatched-uncertain")
@@ -344,7 +348,10 @@ test("repair sends share the host-turn deadline, never a fresh per-send budget",
     // Original + one repair fit the 1.2s total; the second repair is
     // refused by the deadline instead of minting a fresh 10s budget.
     expect(error.message).toContain("BROWSER_HOST_TURN_TIMEOUT")
-    expect(error.notDispatched).toBe(true)
+    // Two sends already landed, so the deadline refusal must never claim
+    // not-dispatched (that would invite a duplicate resend).
+    expect(error.notDispatched).toBe(false)
+    expect(error.dispatchAttempted).toBe(true)
     expect(sends).toHaveLength(2)
     expect(sends[1].timeoutMs).toBeLessThan(1000)
     expect(Date.now() - started).toBeLessThan(3000)

@@ -94,13 +94,17 @@ const sendOptions = (extra = {}) => ({
 })
 
 test("DeepSeek post-submit challenge draws captchaWaitMs credit past timeoutMs", async () => {
+  // Challenge (3s) outlives timeoutMs (2s): only captcha credit
+  // keeps observation alive. The 1s stability + confirm windows
+  // after clearance must fit the remaining active budget with
+  // margin, or load alone turns this into a timeout.
   const { page, state } = deepSeekPage((_index, elapsed) =>
-    elapsed < 2_000 ? { challenge: true, busy: true }
+    elapsed < 3_000 ? { challenge: true, busy: true }
       : { answers: ["OK"] })
   const events = []
   const started = Date.now()
   const text = await sendDeepSeekChat(page, siteById("deepseek"),
-    sendOptions({ timeoutMs: 1_500, captchaWaitMs: 5_000,
+    sendOptions({ timeoutMs: 2_000, captchaWaitMs: 5_000,
       onChallenge: (active) => events.push(active) }))
   expect(text).toBe("OK")
   expect(state.clicks).toBe(1)
@@ -130,14 +134,27 @@ test("DeepSeek onChallenge(false) is not leaked when clearance races the bound",
   // First post-submit scan sees the challenge with no credit left;
   // by the exit re-probe the human has cleared it, so the pause
   // notification must balance instead of leaking true forever.
-  const { page } = deepSeekPage((index) =>
+  // The host deadline is passed separately, mirroring the runtime:
+  // since 73e43caa (H46-8) a direct caller without one gets a
+  // pre-click deadline synthesized from timeoutMs, so timeoutMs: 10
+  // alone makes synthetic prep duration race the verdict and the
+  // turn can expire as BROWSER_HOST_TURN_TIMEOUT before dispatch,
+  // with no challenge ever observed to name. That expiry is the
+  // intentional total-budget verdict (prep burns the same budget,
+  // the click never dispatches after it); this test's subject is
+  // the post-submit observation bound, so only that bound is 10ms.
+  const { page, state } = deepSeekPage((index) =>
     index === 1 ? { challenge: true, busy: true } : { busy: true })
   const events = []
   const error = await sendDeepSeekChat(page, siteById("deepseek"),
     sendOptions({ timeoutMs: 10, captchaWaitMs: 0,
+      deadline: createHostTurnDeadline(
+        { timeoutMs: 5_000, captchaWaitMs: 0 }),
       onChallenge: (active) => events.push(active) }))
     .then(() => null, (caught) => caught)
   expect(error.message).toContain("BROWSER_CAPTCHA_REQUIRED")
+  expect(error.dispatched).toBe(true)
+  expect(state.clicks).toBe(1)
   expect(events).toEqual([true, false])
 }, 15_000)
 
@@ -383,3 +400,19 @@ test("turn-deadline expiryPromise still rejects at expiry when not cancelled", a
   now += 61_000
   await expect(expiry).rejects.toThrow("BROWSER_HOST_TURN_TIMEOUT")
 }, 10_000)
+
+test("turn-deadline names a sub-second budget in ms, never floored to 0s", () => {
+  const deadline = createHostTurnDeadline({
+    timeoutMs: 10, captchaWaitMs: 500 })
+  const error = deadline.timeoutError("composer-fill",
+    { dispatched: false })
+  expect(error.message).toContain("total 10ms active budget")
+  expect(error.message).toContain("plus up to 500ms of shared")
+  expect(error.message).not.toContain("0s active budget")
+  expect(error.notDispatched).toBe(true)
+  // Whole-second budgets keep their exact seconds naming.
+  const whole = createHostTurnDeadline({
+    timeoutMs: 120_000, captchaWaitMs: 300_000 })
+  expect(whole.timeoutError("host-turn").message)
+    .toContain("total 120s active budget plus up to 300s of shared")
+})

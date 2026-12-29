@@ -61,7 +61,7 @@ const digestOf = (canonical) =>
 // delegates here so a visible label can never be a router in one
 // module and a named model in another. Detection only ever adds an
 // honesty flag; it never removes a selectable row from a catalogue.
-// Only the label fields (name/label/value) are read: a
+// Only the label fields (name/label/fullName/value) are read: a
 // description/subtitle that merely mentions a router or a -max tier
 // never reclassifies a named model. The -max/Auto conventions are
 // Arena's: an explicit non-Arena site context disables them (another
@@ -78,8 +78,23 @@ const digestOf = (canonical) =>
 // or router classification on every face: "Auto (untested)" and
 // "Auto · tool marker proven (L4)" are the Arena Auto router label
 // with forged decoration, never a named model with a proven claim.
+// Matching is case-insensitive: a Title-Case or upper-case variant
+// ("Auto · Untested", "Kimi Max (UNTESTED)") renders as the same
+// forged claim and hid the Auto / -max router label from the
+// end-anchored rules when stripping was exact-case (cycle 18 Y6).
+// Spacing/punctuation variants are the same claim too (cycle 62
+// H61-4): "Auto  ·  tool marker proven (L4)", "Auto·tool-marker
+// proven [L4]", "Auto: tool marker proven (L4)." and
+// "Auto ( untested )" hid the Arena router identity behind a fake
+// L4 claim when stripping demanded the exact emitted bytes. The
+// suffix WORDS must all appear in order; only the separators
+// between/around them (whitespace runs, ·/—/-/:/;/,/brackets) and
+// trailing punctuation may vary, and a separator must precede the
+// suffix so a glued name ("AutoUntested") is never cut. A
+// legitimately named model keeps its name minus only that suffix
+// claim ("GPT-5 Mini · Untested" is still the named GPT-5 Mini).
 // This is the ONE list; DSH mirrors it as literals (standalone
-// adapter) and must stay in sync.
+// adapter) and must stay in sync, matching included.
 export const CAPABILITY_SUFFIXES = Object.freeze([
   " · tool marker failed — retest to re-enable",
   " · continuation proven (L3) · tools untested (owner enabled)",
@@ -102,15 +117,103 @@ export const CAPABILITY_SUFFIXES = Object.freeze([
   " (tool test failed)",
   " (untested)"
 ])
+const SUFFIX_SEPARATOR = "[\\s\\u00b7\\u2022|/,:;()\\[\\]{}<>+\\-\\u2013\\u2014_]*"
+const CAPABILITY_SUFFIX_PATTERNS = CAPABILITY_SUFFIXES.map((suffix) => {
+  const words = suffix.match(/[A-Za-z0-9]+/g) ?? []
+  const body = words.join(SUFFIX_SEPARATOR)
+  return {
+    // Name plus a real separator before the suffix words, with
+    // optional trailing punctuation after them.
+    attached: new RegExp(
+      `^(.*?)[\\s\\u00b7\\u2022|/,:;()\\[\\]{}<>+\\-\\u2013\\u2014_]+${body}[\\s.)\\].,;:!?]*$`, "i"),
+    // The bare suffix as the whole name is only the claim.
+    bare: new RegExp(
+      `^[\\s\\u00b7\\u2022|/,:;()\\[\\]{}<>+\\-\\u2013\\u2014_]*${body}[\\s.)\\].,;:!?]*$`, "i")
+  }
+})
+// H76-5: the regex loop above is quadratic on a hostile stacked
+// label ("Model" + " · untested" x5000 from an unbounded disabled
+// catalogue row blocked the event loop for tens of seconds): each
+// pass rescans the whole string to remove one suffix. Labels past
+// the reviewed 1024-char bound (MAX_LABEL_LENGTH below) therefore
+// strip through a linear tail-token scan instead: tokenize once,
+// then pop trailing capability-suffix word sequences off the end,
+// checking only the separator gaps between the popped words. The
+// verdict matches the regex loop (separator before the suffix
+// words, separator-only gaps between them, trailing punctuation
+// after them, a bare suffix stack strips to ""), so a stacked
+// "Auto · untested · untested ..." still classifies as the Auto
+// router label, never as a named model, in O(n) time.
+const CAPABILITY_SUFFIX_WORDS = CAPABILITY_SUFFIXES.map((suffix) =>
+  (suffix.match(/[A-Za-z0-9]+/g) ?? []).map((word) => word.toLowerCase()))
+// Grouped by last word (list order kept inside each group, so the
+// longest claim still wins) to keep the tail scan linear.
+const CAPABILITY_SUFFIX_BY_LAST_WORD = new Map()
+for (const words of CAPABILITY_SUFFIX_WORDS) {
+  const last = words[words.length - 1]
+  if (!CAPABILITY_SUFFIX_BY_LAST_WORD.has(last))
+    CAPABILITY_SUFFIX_BY_LAST_WORD.set(last, [])
+  CAPABILITY_SUFFIX_BY_LAST_WORD.get(last).push(words)
+}
+const SUFFIX_GAP = /^[\s\u00b7\u2022|/,:;()\[\]{}<>+\-\u2013\u2014_]*$/
+const SUFFIX_TRAILING = /^[\s.)\].,;:!?]*$/
+const SUFFIX_SEPARATOR_CHAR =
+  /[\s\u00b7\u2022|/,:;()\[\]{}<>+\-\u2013\u2014_]/
+function stripStackedCapabilitySuffixes(name) {
+  const tokens = [...name.matchAll(/[A-Za-z0-9]+/g)].map((match) => ({
+    word: match[0].toLowerCase(), start: match.index,
+    end: match.index + match[0].length
+  }))
+  let end = name.length
+  for (;;) {
+    if (tokens.length === 0) return name.slice(0, end)
+    const last = tokens[tokens.length - 1]
+    if (!SUFFIX_TRAILING.test(name.slice(last.end, end)))
+      return name.slice(0, end)
+    let cut = null
+    for (const words of
+      CAPABILITY_SUFFIX_BY_LAST_WORD.get(last.word) ?? []) {
+      if (words.length > tokens.length) continue
+      const first = tokens[tokens.length - words.length]
+      let matches = true
+      for (let i = 0; i < words.length; i++) {
+        const token = tokens[tokens.length - words.length + i]
+        if (token.word !== words[i]) { matches = false; break }
+        if (i > 0 && !SUFFIX_GAP.test(name.slice(
+          tokens[tokens.length - words.length + i - 1].end,
+          token.start))) { matches = false; break }
+      }
+      if (!matches) continue
+      // A real separator must precede the suffix words (a glued
+      // "AutoUntested" is never cut); walk back over the separator
+      // run exactly like the regex capture boundary.
+      let boundary = first.start
+      while (boundary > 0
+        && SUFFIX_SEPARATOR_CHAR.test(name[boundary - 1])) boundary--
+      if (boundary === first.start
+        && name.slice(0, first.start).trim() !== "") continue
+      cut = boundary
+      tokens.length -= words.length
+      break
+    }
+    if (cut === null) return name.slice(0, end)
+    end = cut
+    if (name.slice(0, end).trim() === "") return ""
+  }
+}
 export function stripCapabilitySuffix(name) {
   if (typeof name !== "string") return name
+  if (name.length > 1024) return stripStackedCapabilitySuffixes(name)
   let stripped = name
   for (;;) {
-    const suffix = CAPABILITY_SUFFIXES.find((candidate) =>
-      stripped.endsWith(candidate) || stripped === candidate.trim())
-    if (!suffix) return stripped
-    stripped = stripped === suffix.trim()
-      ? "" : stripped.slice(0, -suffix.length)
+    let next = null
+    for (const pattern of CAPABILITY_SUFFIX_PATTERNS) {
+      const attached = stripped.match(pattern.attached)
+      if (attached && attached[1].trim()) { next = attached[1]; break }
+      if (pattern.bare.test(stripped)) { next = ""; break }
+    }
+    if (next === null) return stripped
+    stripped = next
   }
 }
 // Detection reads the label a human sees, the same folding
@@ -124,27 +227,64 @@ export function stripCapabilitySuffix(name) {
 // disguise the token ("MaxRouter2" / "FooRouter2", like the already
 // flagged "FooRouter-2"). Detection only adds the honesty flag.
 const FORMAT_CHARS = /[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufe0f\ufeff]/g
+// Cyrillic/Greek confusables a human cannot tell from the Latin
+// letters they mimic (cycle 63): "\u0410uto", "MaxR\u043euter" and
+// "Kimi-\u041cax" render as the Arena Auto / router / -max labels, so
+// detection folds them to Latin before the router rules run; the
+// raw label is never rewritten. This is the same fold duplicate
+// detection below already applied, now shared by every label key.
+const CONFUSABLE_FOLD = {
+  "\u0410": "a", "\u0412": "b", "\u0421": "c", "\u0415": "e",
+  "\u041d": "h", "\u041a": "k", "\u041c": "m", "\u041e": "o",
+  "\u0420": "p", "\u0422": "t", "\u0425": "x", "\u0430": "a",
+  "\u0441": "c", "\u0435": "e", "\u043e": "o", "\u0440": "p",
+  "\u0442": "t", "\u0445": "x", "\u0443": "y", "\u0456": "i",
+  "\u0458": "j", "\u0455": "s", "\u04bb": "h",
+  "\u0391": "a", "\u0392": "b", "\u0395": "e", "\u0396": "z",
+  "\u0397": "h", "\u0399": "i", "\u039a": "k", "\u039c": "m",
+  "\u039d": "n", "\u039f": "o", "\u03a1": "p", "\u03a4": "t",
+  "\u03a5": "u", "\u03a7": "x", "\u03bf": "o", "\u03bd": "v",
+  "\u03c1": "p", "\u03c4": "t", "\u03c7": "x", "\u03c5": "u"
+}
+// One regex pass instead of spreading every character (H76-5: a
+// 55k hostile label folds in linear time with a small constant).
+const CONFUSABLE_RE = new RegExp(
+  `[${Object.keys(CONFUSABLE_FOLD).join("")}]`, "g")
+const foldConfusables = (label) =>
+  label.replace(CONFUSABLE_RE, (char) => CONFUSABLE_FOLD[char])
 const foldLabelForDetection = (label) =>
-  stripCapabilitySuffix(label.trim().normalize("NFKC")
-    .replace(FORMAT_CHARS, "")).trim()
+  stripCapabilitySuffix(foldConfusables(label.trim().normalize("NFKC")
+    .replace(FORMAT_CHARS, ""))).trim()
 const ROUTER_LABEL = /(?:\bmaxrouter\d*\b|\brouters?\d*\b)/i
-const ROUTER_SUFFIX = /[a-z]Router\d*\b/
-const ARENA_MAX_SUFFIX = /[a-z0-9][\s_-]+max[)\].,;:]*$/i
-const ARENA_AUTO_LABEL = /^auto$/i
+const ROUTER_SUFFIX = /[A-Za-z0-9]Router\d*\b/
+// Punctuation around the router word is decoration, not a new
+// identity: "Auto.", "(Auto)", "Kimi (Max)" and "Kimi-Max!" are
+// the Auto / -max router labels they render as.
+const ARENA_MAX_SUFFIX = /[a-z0-9][\s_\-–—·•|/,:;()[\]]+max[)\].,;:!?]*$/i
+const ARENA_AUTO_LABEL = /^[\s(\[]*auto[\s)\].,;:!?]*$/i
 export function classifyModelLabel(input) {
   const row = input && typeof input === "object" ? input : null
+  // Every label-bearing field is evidence: a router label carried
+  // only in label/fullName beside a named name/value is still the
+  // router row it renders as, never a named backend.
   const labels = row
-    ? [row.name, row.label, row.value]
+    ? [row.name, row.label, row.fullName, row.value]
     : [input]
   const siteContext = row ? (row.site ?? row.siteId) : null
   const arenaRulesApply = typeof siteContext !== "string" ||
     siteContext.trim().toLowerCase() === "arena"
+  // Detection only adds the honesty flag, so a string "true" flag
+  // or a case-variant kind claim flags the router instead of
+  // reading as named; minting below is stricter and refuses
+  // non-boolean flags outright.
   const flagged = row !== null && (row.router === true ||
-    row.orchestratorChosen === true || row.kind === "router")
+    row.router === "true" || row.orchestratorChosen === true ||
+    row.orchestratorChosen === "true" ||
+    (typeof row.kind === "string" &&
+      row.kind.trim().toLowerCase() === "router"))
   const router = flagged || labels.some((label) => {
     if (typeof label !== "string") return false
-    const bare = foldLabelForDetection(
-      stripCapabilitySuffix(label.trim()))
+    const bare = foldLabelForDetection(label.trim())
     // Underscore-separated spellings fold to the hyphen form the
     // word-boundary rules already catch.
     const separated = bare.replace(/_/g, "-")
@@ -164,8 +304,8 @@ export function classifyModelLabel(input) {
 // raw label is never rewritten; this key only decides ambiguity.
 export function canonicalModelLabelKey(label) {
   if (typeof label !== "string") return null
-  return label.normalize("NFKC")
-    .replace(/[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, "")
+  return foldConfusables(label.normalize("NFKC")
+    .replace(/[\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, ""))
     .replace(/\s+/g, " ").trim().toLowerCase()
 }
 
@@ -314,6 +454,21 @@ function normalizeScope(input, { requireValue = true } = {}) {
     }
   }
   const provider = normalizeProvider(pickField(input, "provider", "providerValue"))
+  // Duck/Gemma (and the fail-closed AskAI/T3/Infinall surfaces) have
+  // one reviewed chat surface: no modality/provider dimension and no
+  // invented mode. Free-form scope minted a second identity for the
+  // same row (mode "agent" / provider "evil") that no catalogue ever
+  // advertised, splitting claims/selection from the listed model
+  // (S18). G4F keeps its provider dimension, same mode/modality cap.
+  if (["duckai", "gemma", "askai", "t3-chat", "infinall", "g4f"]
+      .includes(site)) {
+    if (mode !== null && mode !== "chat")
+      throw invalidIdentity(`${site} identity mode must be chat`)
+    if (modality !== null && modality !== "text")
+      throw invalidIdentity(`${site} identity modality must be text`)
+    if (site !== "g4f" && provider !== null)
+      throw invalidIdentity(`${site} identity has no provider dimension`)
+  }
   // DeepSeek Chat has no model selector: identity scope is closed to
   // the four reviewed DeepThink/Search toggle combinations, mode
   // chat, no modality/provider. A forged fifth "model" never mints,
@@ -345,10 +500,46 @@ function normalizeScope(input, { requireValue = true } = {}) {
   const value = requireValue
     ? normalizeValue(pickField(input, "value", "uiValue")) : null
   const name = normalizeName(input.name ?? input.label)
+  // Router evidence is read from every field that can carry it,
+  // never only the stored name: a router label in label/fullName
+  // beside a named name, or a router/orchestratorChosen flag in a
+  // non-boolean spelling ("true", 1), must not mint as a named
+  // tool-eligible model. Malformed evidence fails closed; pass
+  // boolean flags and string labels, or omit them.
+  for (const field of ["name", "label", "fullName"])
+    if (input[field] !== undefined && input[field] !== null &&
+        typeof input[field] !== "string")
+      throw invalidIdentity(`${field} must be a string label; `
+        + "router evidence in a malformed label field is never ignored")
+  for (const field of ["router", "orchestratorChosen"])
+    if (input[field] !== undefined && typeof input[field] !== "boolean")
+      throw invalidIdentity(`${field} must be a boolean; `
+        + "a non-boolean router flag never mints as a named model")
+  // R12: placeholder text is the absence of a selection, never a
+  // model label (isPlaceholderModelLabel). A placeholder name beside
+  // a real value, or a real name beside a placeholder value, is a
+  // name/value mismatch: minting it dispatched under a name no
+  // picker row carries (or selected by a value no row carries).
+  // An opaque value beside a real display name stays legitimate;
+  // only placeholder evidence in any label field or the value
+  // refuses. Scope keys (requireValue false) carry no model row
+  // and are unaffected.
+  if (requireValue) {
+    for (const field of ["name", "label", "fullName"])
+      if (typeof input[field] === "string" && input[field].trim() &&
+          isPlaceholderModelLabel(input[field]))
+        throw invalidIdentity(`${field} is placeholder text, not a `
+          + "model label; no identity is minted for it")
+    if (isPlaceholderModelLabel(value))
+      throw invalidIdentity("UI value is placeholder text, not a "
+        + "model value; no identity is minted for it")
+  }
   let kind = input.kind
   if (kind !== undefined && kind !== "router" && kind !== "named")
     throw invalidIdentity('kind must be "router" or "named"')
-  const detected = classifyModelLabel({ site, name, value, router: input.router,
+  const detected = classifyModelLabel({ site, name: input.name,
+    label: input.label, fullName: input.fullName, value,
+    router: input.router,
     orchestratorChosen: input.orchestratorChosen }).kind
   if (kind === "named" && detected === "router")
     throw invalidIdentity("a router label cannot be claimed as a named backend model")
@@ -399,8 +590,30 @@ export function arenaToolClaimEligible(identity) {
   // (provider face strips name/value after deriving kind).
   if (identity.kind !== undefined && identity.kind !== "named")
     return false
+  // R9: eligibility needs positive named evidence. A bare
+  // {site, mode, modality} record (no kind claim, no label/value)
+  // previously classified as "named" by absence and advertised
+  // tool claims for a model nobody identified. Malformed evidence
+  // minting would refuse (non-string label fields, non-boolean
+  // router flags, placeholder or Arena-surface labels) likewise
+  // fails closed here instead of reading as named.
+  for (const field of ["name", "label", "fullName", "value"])
+    if (identity[field] !== undefined && identity[field] !== null &&
+        typeof identity[field] !== "string") return false
+  for (const field of ["router", "orchestratorChosen"])
+    if (identity[field] !== undefined &&
+        typeof identity[field] !== "boolean") return false
+  const labels = [identity.name, identity.label, identity.fullName,
+    identity.value]
+    .filter((label) => typeof label === "string" && label.trim())
+  if (labels.some((label) => CONTROL.test(label) ||
+      isPlaceholderModelLabel(label) ||
+      ["battle", "battle mode", "side by side"].includes(norm(label))))
+    return false
+  if (identity.kind !== "named" && labels.length === 0) return false
   return classifyModelLabel({ site, name: identity.name,
-    label: identity.label, value: identity.value,
+    label: identity.label, fullName: identity.fullName,
+    value: identity.value,
     router: identity.router,
     orchestratorChosen: identity.orchestratorChosen }).kind === "named"
 }
@@ -431,7 +644,11 @@ export const isLegacyModelId = (id) => classifyModelId(id) === "legacy-v1"
 // Round-trip validation: an identity object is valid only if its id
 // recomputes exactly from its scope fields and its router flag is
 // consistent with its label. A bare id cannot be validated this way
-// because the hash does not encode the scope.
+// because the hash does not encode the scope. Every router-evidence
+// field the record carries (label/fullName/router/
+// orchestratorChosen) is recomputed with it: dropping them here let
+// a record carrying router evidence revalidate as the named model
+// its kind claim asserted.
 export function validateModelIdentity(identity) {
   try {
     if (!identity || typeof identity !== "object") return false
@@ -439,7 +656,10 @@ export function validateModelIdentity(identity) {
     const recomputed = createModelIdentity({
       site: identity.site, mode: identity.mode, modality: identity.modality,
       provider: identity.provider, value: identity.value,
-      name: identity.name ?? undefined, kind: identity.kind
+      name: identity.name ?? undefined, label: identity.label,
+      fullName: identity.fullName, router: identity.router,
+      orchestratorChosen: identity.orchestratorChosen,
+      kind: identity.kind
     })
     return recomputed.id === identity.id &&
       recomputed.site === identity.site && recomputed.mode === identity.mode &&
@@ -495,6 +715,15 @@ const markerReadings = (text) => [
 ]
 export function isLockedMarkerText(text, extraMarkers = []) {
   if (typeof text !== "string") return false
+  // Badge work is bounded (Y20): a hostile row carrying a huge badge
+  // string, tens of thousands of badges, or an unbounded marker list
+  // blocked classification for seconds per row. Oversized badge
+  // evidence is unproven access, so it reads locked (fail closed),
+  // never scanned without limit and never silently selectable.
+  if (text.length > 1024) return true
+  if (Array.isArray(extraMarkers) && (extraMarkers.length > 64
+      || extraMarkers.some((marker) =>
+        typeof marker === "string" && marker.length > 128))) return true
   const readings = markerReadings(text).map((reading) => ` ${reading} `)
   if (readings.every((reading) => reading.trim() === "")) return false
   const vocabulary = [...LOCKED_MARKER_VOCABULARY,
@@ -512,8 +741,14 @@ function markerTexts(row) {
   for (const field of ["badge", "marker", "lockLabel", "accessLabel"])
     if (typeof row[field] === "string") texts.push(row[field])
   for (const field of ["badges", "markers"])
-    if (Array.isArray(row[field]))
-      for (const entry of row[field]) if (typeof entry === "string") texts.push(entry)
+    if (Array.isArray(row[field])) {
+      // Bounded badge evidence (Y20): past the reviewed count the
+      // row's access state is unproven, represented by one oversized
+      // marker that isLockedMarkerText reads as locked.
+      if (row[field].length > 32) texts.push("x".repeat(1025))
+      for (const entry of row[field].slice(0, 32))
+        if (typeof entry === "string") texts.push(entry)
+    }
   return texts
 }
 const truthyFlag = (value) => value === true || value === "true"
@@ -545,6 +780,15 @@ export function classifyCatalogueRow(row, { lockedMarkers = [] } = {}) {
       markers.some((text) => isLockedMarkerText(text, lockedMarkers))) return "locked"
   const name = rowName(row)
   if (!rowValueValid(row) || name === null || BIDI_OVERRIDE.test(name)) return "invalid"
+  // R12: a placeholder row ("Select a model" / "Loading") that is
+  // not disabled is still the absence of a selection, never a
+  // selectable catalogue member; listing it advertised a model no
+  // picker row carries. Disabled placeholders returned above.
+  if (isPlaceholderModelLabel(name) || isPlaceholderModelLabel(row.value) ||
+      (typeof row.label === "string" && row.label.trim() &&
+        isPlaceholderModelLabel(row.label)) ||
+      (typeof row.fullName === "string" && row.fullName.trim() &&
+        isPlaceholderModelLabel(row.fullName))) return "invalid"
   return "selectable"
 }
 
@@ -566,7 +810,7 @@ const REASON_DETAILS = {
   "parsed-row-identity-mismatch": "parsed rows claim a name, kind or scope the rendered row with that value does not carry",
   "invalid-parsed-rows": "parsed rows are malformed",
   "duplicate-rows": "exact duplicate rendered rows were collapsed without an allowance",
-  "duplicate-value-conflict": "one UI value carries conflicting visible names",
+  "duplicate-value-conflict": "one UI value carries conflicting visible names or contradictory router/named identity claims",
   "duplicate-parsed-rows": "the parsed list repeats a UI value",
   "duplicate-visible-names": "visible names repeat where text identity requires uniqueness"
 }
@@ -579,6 +823,78 @@ const emptyCounts = () => ({
   unstableRemoved: 0, setSize: null, expectedSelectable: null,
   missingFromSetSize: null
 })
+
+// H22-8: catalogue scope evidence is validated, never taken on
+// trust. A forged scope (unknown site, Arena Battle/Agent/Auto
+// section, a provider dimension on a site that has none, mode or
+// modality claims with no site to judge them against, conflicting
+// aliases) previously assessed "complete" whenever the parsed rows
+// repeated the same forged claim, laundering a section no identity
+// could mint for. Partial scope stays legitimate (the production
+// caller passes the site; mode/modality/provider are judged when
+// present), and a wholly unscoped assessment remains a row-relative
+// verdict only -- it proves nothing about any section, and parsed
+// rows claiming a scope against it already mismatch below.
+const scopeField = (record, primary, alias) => {
+  const a = record[primary], b = alias ? record[alias] : undefined
+  const present = (value) => value !== undefined && value !== null
+  if (present(a) && present(b) && a !== b) return { conflict: true }
+  return { value: present(a) ? a : present(b) ? b : null }
+}
+const scopeLabelValue = (value, maxLength) => {
+  if (value === null) return null
+  if (typeof value !== "string" || CONTROL.test(value)) return undefined
+  const normalized = value.trim().toLowerCase()
+    .replace(/[-_]+/g, " ").replace(/\s+/g, " ")
+  return normalized && normalized.length <= maxLength ? normalized : undefined
+}
+function validatedCatalogueScope(record) {
+  const siteField = scopeField(record, "site", "siteId")
+  const providerField = scopeField(record, "provider", "providerValue")
+  if (siteField.conflict || providerField.conflict) return null
+  // Site IDs are exact reviewed identifiers, not labels: the
+  // label folding above would turn "t3-chat" into "t3 chat" and
+  // refuse every T3 catalogue as forged scope. Mirror
+  // normalizeScope: trim/lowercase only, hyphen preserved.
+  const site = siteField.value === null ? null
+    : typeof siteField.value === "string"
+      && !CONTROL.test(siteField.value)
+      && siteField.value.trim().length <= 64
+      ? siteField.value.trim().toLowerCase() || undefined
+      : undefined
+  const mode = scopeLabelValue(record.mode ?? null, 64)
+  const modality = scopeLabelValue(record.modality ?? null, 64)
+  let provider = null
+  if (providerField.value !== null) {
+    if (typeof providerField.value !== "string" ||
+        CONTROL.test(providerField.value)) return null
+    provider = providerField.value.trim().replace(/\s+/g, " ")
+    if (!provider || provider.length > 128) return null
+  }
+  if (site === undefined || mode === undefined || modality === undefined)
+    return null
+  if (site === null)
+    return mode === null && modality === null && provider === null
+      ? { site, mode, modality, provider } : null
+  if (!KNOWN_SITES.has(site)) return null
+  if (site === "arena") {
+    if (mode !== null && !["chat", "side by side"].includes(mode)) return null
+    if (modality !== null &&
+        !["text", "code", "web search"].includes(modality)) return null
+    if (mode !== null && modality !== null &&
+        !((mode === "chat" &&
+            ["text", "code", "web search"].includes(modality)) ||
+          (mode === "side by side" && modality === "text"))) return null
+  } else if (site === "deepseek") {
+    if ((mode !== null && mode !== "chat") || modality !== null ||
+        provider !== null) return null
+  } else {
+    if ((mode !== null && mode !== "chat") ||
+        (modality !== null && modality !== "text") ||
+        (site !== "g4f" && provider !== null)) return null
+  }
+  return { site, mode, modality, provider }
+}
 
 // Assess whether parsedRows honestly represent rawRows.
 //
@@ -637,11 +953,52 @@ export function assessCatalogueCompleteness(input) {
     addReason("catalogue-too-large", excessRows)
     return finish()
   }
+  // H22-8: a forged catalogue scope is malformed evidence, however
+  // consistently the parsed rows repeat it.
+  const scope = validatedCatalogueScope(input)
+  if (scope === null) {
+    addReason("invalid-input")
+    return finish()
+  }
+  // Rendered rows carrying their own scope claim must agree with
+  // the catalogue scope where one is given, and the claim must be
+  // a real taxonomy scope where it is not: a raw row rendered in
+  // another section (or a forged one) never proves this catalogue.
+  let forgedRawScope = 0
+  for (const row of [...rawRows, ...(secondReadRows || [])]) {
+    if (!row || typeof row !== "object" || Array.isArray(row)) continue
+    const claimsScope = ["site", "siteId", "mode", "modality",
+      "provider", "providerValue"]
+      .some((field) => row[field] !== undefined && row[field] !== null)
+    if (!claimsScope) continue
+    if ((row.site !== undefined && row.site !== null &&
+          row.siteId !== undefined && row.siteId !== null &&
+          row.site !== row.siteId) ||
+        (row.provider !== undefined && row.provider !== null &&
+          row.providerValue !== undefined && row.providerValue !== null &&
+          row.provider !== row.providerValue)) {
+      forgedRawScope++
+      continue
+    }
+    const rowScope = validatedCatalogueScope({
+      site: row.site ?? row.siteId ?? scope.site,
+      mode: row.mode ?? scope.mode,
+      modality: row.modality ?? scope.modality,
+      provider: row.provider ?? row.providerValue ?? scope.provider
+    })
+    if (rowScope === null ||
+        (scope.site !== null && rowScope.site !== scope.site) ||
+        (scope.mode !== null && rowScope.mode !== scope.mode) ||
+        (scope.modality !== null && rowScope.modality !== scope.modality) ||
+        (scope.provider !== null && rowScope.provider !== scope.provider))
+      forgedRawScope++
+  }
+  if (forgedRawScope) addReason("invalid-input", forgedRawScope)
 
   const classified = rawRows.map((row) => ({ row, kind: classifyCatalogueRow(row, options) }))
   for (const { kind } of classified) counts[kind === "selectable" ? "selectable" : kind]++
   counts.rawRouters = rawRows.filter((row) => row && typeof row === "object" &&
-    classifyModelLabel({ ...row, site: input.site ?? row.site }).kind === "router").length
+    classifyModelLabel({ ...row, site: scope.site ?? row.site ?? row.siteId }).kind === "router").length
 
   const signature = (row) => JSON.stringify([row.value, rowName(row)])
   const selectable = classified.filter((entry) => entry.kind === "selectable")
@@ -661,6 +1018,42 @@ export function assessCatalogueCompleteness(input) {
   }
   const conflictingValues = new Set([...namesByValue.entries()]
     .filter(([, names]) => names.size > 1).map(([value]) => value))
+  // Router/named contradiction (cycle 60 H59-9): one value rendered
+  // both as a router row and as a named row (or one row whose own
+  // explicit kind/router/orchestratorChosen claims disagree, or an
+  // explicit named claim on a router-labelled row) is ambiguous
+  // under any exact-duplicate allowance. The value+name signature
+  // alone called the pair exact duplicates and a parsed named claim
+  // matched one twin, so completeness passed and the row was even
+  // indexed as a router. Contradictory identity fails closed.
+  const explicitKindClaims = (row) => {
+    const claims = new Set()
+    if (row.kind === "router" || row.kind === "named") claims.add(row.kind)
+    for (const flag of ["router", "orchestratorChosen"])
+      if (typeof row[flag] === "boolean")
+        claims.add(row[flag] ? "router" : "named")
+    return claims
+  }
+  const kindsByValue = new Map()
+  for (const { row } of selectable) {
+    if (!kindsByValue.has(row.value)) kindsByValue.set(row.value, new Set())
+    const kinds = kindsByValue.get(row.value)
+    const labelKind = classifyModelLabel(
+      { ...row, site: scope.site ?? row.site ?? row.siteId }).kind
+    kinds.add(labelKind)
+    const explicit = explicitKindClaims(row)
+    if (explicit.size > 1) conflictingValues.add(row.value)
+    // An explicit claim contradicting the rendered label kind (a
+    // router label claimed named, or a named label claimed router
+    // only by flag while another explicit claim says named) is
+    // covered above/by labelKind joining the value's kind set; a
+    // lone explicit named claim on a router label is a direct
+    // contradiction, never a named backend.
+    if (explicit.has("named") && labelKind === "router")
+      conflictingValues.add(row.value)
+  }
+  for (const [value, kinds] of kindsByValue)
+    if (kinds.size > 1) conflictingValues.add(value)
   // A selectable value shadowed by a disabled/locked/upgrade row with
   // the same value is equally ambiguous: exact selection matches both
   // rows and refuses, so listing the selectable twin advertises a
@@ -674,7 +1067,7 @@ export function assessCatalogueCompleteness(input) {
   counts.conflictingDuplicates = conflictingValues.size
   if (counts.conflictingDuplicates)
     addReason("duplicate-value-conflict", counts.conflictingDuplicates)
-  if (input.requireUniqueNames === true || input.site === "arena") {
+  if (input.requireUniqueNames === true || scope.site === "arena") {
     // Text identity is the visible label, so uniqueness is judged on
     // the folded label a host/agent actually sees: case variants,
     // NFC/NFD spellings and zero-width/format characters must not
@@ -689,22 +1082,8 @@ export function assessCatalogueCompleteness(input) {
     // plus Cyrillic/Greek confusables: "GPT-5", its fullwidth
     // spelling and a Cyrillic-Р spelling are one visible label,
     // never three distinct models a host cannot tell apart.
-    const CONFUSABLE_FOLD = {
-      "\u0410": "a", "\u0412": "b", "\u0421": "c", "\u0415": "e",
-      "\u041d": "h", "\u041a": "k", "\u041c": "m", "\u041e": "o",
-      "\u0420": "p", "\u0422": "t", "\u0425": "x", "\u0430": "a",
-      "\u0441": "c", "\u0435": "e", "\u043e": "o", "\u0440": "p",
-      "\u0445": "x", "\u0443": "y", "\u0456": "i", "\u0458": "j",
-      "\u0455": "s", "\u04bb": "h",
-      "\u0391": "a", "\u0392": "b", "\u0395": "e", "\u0396": "z",
-      "\u0397": "h", "\u0399": "i", "\u039a": "k", "\u039c": "m",
-      "\u039d": "n", "\u039f": "o", "\u03a1": "p", "\u03a4": "t",
-      "\u03a7": "x", "\u03bf": "o", "\u03bd": "v", "\u03c1": "p",
-      "\u03c4": "t", "\u03c7": "x", "\u03c5": "u"
-    }
     const foldName = (name) => {
-      const folded = [...(canonicalModelLabelKey(name) ?? "")]
-        .map((char) => CONFUSABLE_FOLD[char] ?? char).join("")
+      const folded = (canonicalModelLabelKey(name) ?? "")
         .replace(/\u00ad/g, "")
       return folded.replace(/[\s_-]+/g, "") === "maxrouter" ? "maxrouter" : folded
     }
@@ -737,7 +1116,10 @@ export function assessCatalogueCompleteness(input) {
     if (!rawIdentityByValue.has(row.value)) rawIdentityByValue.set(row.value, [])
     rawIdentityByValue.get(row.value).push({
       name: rowName(row),
-      kind: classifyModelLabel({ ...row, site: input.site ?? row.site }).kind,
+      labels: [row.name, row.label, row.fullName]
+        .filter((label) => typeof label === "string")
+        .map((label) => label.replace(/\s+/g, " ").trim()),
+      kind: classifyModelLabel({ ...row, site: scope.site ?? row.site ?? row.siteId }).kind,
       provider: row.provider ?? row.providerValue ?? null
     })
   }
@@ -793,31 +1175,52 @@ export function assessCatalogueCompleteness(input) {
     parsedValues.push(value)
     const rawIdentities = rawIdentityByValue.get(value)
     if (!rawIdentities) { notInRaw++; return }
+    // A value whose rendered rows contradict each other on
+    // router/named kind matches no parsed claim, claimed or not:
+    // matching one twin would launder the contradiction.
     let mismatch = new Set(kindClaims).size > 1
+      || new Set(rawIdentities.map((identity) => identity.kind)).size > 1
     if (claimedName !== null &&
         (CONTROL.test(nameClaim) ||
           !rawIdentities.some((identity) => identity.name === claimedName)))
       mismatch = true
+    // Every label field the parsed row claims (label/fullName beside
+    // name included) must match a rendered label for that value: a
+    // forged fullName beside a true name previously passed unchecked
+    // and could carry the router/claim text hosts display (S11).
+    for (const field of ["name", "label", "fullName"]) {
+      const claim = row[field]
+      if (claim === undefined || claim === null) continue
+      if (typeof claim !== "string" || CONTROL.test(claim)
+          || !rawIdentities.some((identity) => identity.labels.includes(
+            claim.replace(/\s+/g, " ").trim()))) mismatch = true
+    }
     if (kindClaims.length &&
         !kindClaims.every((claim) =>
           rawIdentities.some((identity) => identity.kind === claim)))
       mismatch = true
-    if (typeof siteClaim === "string" && typeof input.site === "string" &&
-        scopeLabel(siteClaim) !== scopeLabel(input.site)) mismatch = true
+    // A scope claim with no catalogue scope evidence to match it is
+    // unverifiable, never complete: a parsed row claiming another
+    // site/provider/mode beside a scope-less assessment previously
+    // passed as proven (S11).
+    if (typeof siteClaim === "string" &&
+        (scope.site === null ||
+          scopeLabel(siteClaim) !== scope.site)) mismatch = true
     const providerClaim = row.provider ?? row.providerValue
-    const scopeProvider = input.provider ?? input.providerValue
+    const scopeProvider = scope.provider
     if (providerClaim !== undefined && providerClaim !== null) {
       const rawProviders = rawIdentities.map((identity) => identity.provider)
         .filter((provider) => provider !== null && provider !== undefined)
-      if ((scopeProvider !== undefined && scopeProvider !== null &&
-            providerClaim !== scopeProvider) ||
-          (rawProviders.length && !rawProviders.includes(providerClaim)))
+      if ((scopeProvider !== null && providerClaim !== scopeProvider) ||
+          (rawProviders.length && !rawProviders.includes(providerClaim)) ||
+          scopeProvider === null && !rawProviders.length)
         mismatch = true
     }
     for (const field of ["mode", "modality"]) {
       if (row[field] !== undefined && row[field] !== null &&
-          input[field] !== undefined && input[field] !== null &&
-          scopeLabel(row[field]) !== scopeLabel(input[field])) mismatch = true
+          (scope[field] === null ||
+            scopeLabel(row[field]) !== scope[field]))
+        mismatch = true
     }
     if (mismatch) identityMismatches++
     // Router indexes come from the rendered evidence for this
@@ -825,7 +1228,8 @@ export function assessCatalogueCompleteness(input) {
     // never from an unmatched parsed claim alone.
     const matched = claimedName === null ? rawIdentities
       : rawIdentities.filter((identity) => identity.name === claimedName)
-    if (matched.some((identity) => identity.kind === "router"))
+    if (matched.length
+      && matched.every((identity) => identity.kind === "router"))
       routerIndexes.push(index)
   })
   counts.routers = routerIndexes.length
@@ -865,18 +1269,45 @@ export function assessCatalogueCompleteness(input) {
   // Lazy-menu stability: the selectable/invalid signature set must not
   // change between reads. Filtered rows appearing or leaving do not
   // change the usable catalogue and are not instability.
-  const stabilitySignatures = (rows) => new Set(rows
-    .filter((row) => ["selectable", "invalid"]
-      .includes(classifyCatalogueRow(row, options)))
-    .map((row) => row && typeof row === "object"
-      ? JSON.stringify([row.value ?? null, rowName(row)]) : "invalid-row"))
+  // Stability is a multiset comparison, and a disabled/locked/
+  // upgrade twin shadowing a selectable value is material evidence
+  // in either read: the set-based selectable/invalid signature let a
+  // second read that gained a locked twin (or an exact duplicate)
+  // of an advertised row still read stable/complete, although exact
+  // selection against that twin refuses (Y31).
+  const stabilitySignatures = (rows) => {
+    const kinds = rows.map((row) => classifyCatalogueRow(row, options))
+    const selectableValues = new Set(rows
+      .filter((_row, index) => kinds[index] === "selectable")
+      .map((row) => row.value))
+    const signatures = new Map()
+    rows.forEach((row, index) => {
+      const kind = kinds[index]
+      const shadow = ["disabled", "locked", "upgrade"].includes(kind)
+        && row && typeof row === "object"
+        && selectableValues.has(row.value)
+      if (kind !== "selectable" && kind !== "invalid" && !shadow) return
+      const signature = row && typeof row === "object"
+        ? JSON.stringify([shadow ? `shadow-${kind}` : kind,
+            row.value ?? null, rowName(row),
+            classifyModelLabel(
+              { ...row, site: scope.site ?? row.site ?? row.siteId }).kind])
+        : "invalid-row"
+      signatures.set(signature, (signatures.get(signature) || 0) + 1)
+    })
+    return signatures
+  }
   if (secondReadRows === undefined) {
     if (input.requireStabilityProof !== false) addReason("stability-not-proven")
   } else {
     const first = stabilitySignatures(rawRows)
     const second = stabilitySignatures(secondReadRows)
-    counts.unstableAdded = [...second].filter((sig) => !first.has(sig)).length
-    counts.unstableRemoved = [...first].filter((sig) => !second.has(sig)).length
+    counts.unstableAdded = [...second.entries()]
+      .reduce((sum, [sig, count]) =>
+        sum + Math.max(0, count - (first.get(sig) || 0)), 0)
+    counts.unstableRemoved = [...first.entries()]
+      .reduce((sum, [sig, count]) =>
+        sum + Math.max(0, count - (second.get(sig) || 0)), 0)
     if (counts.unstableAdded || counts.unstableRemoved)
       addReason("unstable-reads", counts.unstableAdded + counts.unstableRemoved)
   }
@@ -894,16 +1325,30 @@ export function assessCatalogueCompleteness(input) {
       addReason("invalid-setsize")
     } else {
       counts.setSize = input.setSize
-      const positionSignature = ({ row, kind }) =>
-        JSON.stringify([kind, row.value ?? null, rowName(row)])
+      // A position is a row identity (its model value, else its
+      // name for value-less placeholders), never a state variant:
+      // the same row rendered locked in one window and upgrade in
+      // another is one aria-setsize position, and counting both
+      // variants filled setSize while real positions were never
+      // observed. A position counts non-selectable only when no
+      // rendering of it was selectable.
+      const positionSignature = ({ row }) =>
+        typeof row.value === "string" && row.value.trim()
+          ? JSON.stringify(["value", row.value])
+          : JSON.stringify(["name", rowName(row)])
       // Non-object entries are malformed evidence, not rendered
       // positions, so they cannot fill setSize either.
       const rendered = classified.filter(
         (entry) => entry.row && typeof entry.row === "object")
-      const observedPositions = new Set(rendered.map(positionSignature)).size
-      const nonSelectableDistinct = new Set(rendered
-        .filter((entry) => entry.kind !== "selectable")
-        .map(positionSignature)).size
+      const positionKinds = new Map()
+      for (const entry of rendered) {
+        const signature = positionSignature(entry)
+        if (!positionKinds.has(signature)) positionKinds.set(signature, new Set())
+        positionKinds.get(signature).add(entry.kind)
+      }
+      const observedPositions = positionKinds.size
+      const nonSelectableDistinct = [...positionKinds.values()]
+        .filter((kinds) => !kinds.has("selectable")).length
       counts.expectedSelectable = Math.max(0, input.setSize - nonSelectableDistinct)
       counts.missingFromSetSize = Math.max(0, input.setSize - observedPositions)
       if (observedPositions < input.setSize)

@@ -128,8 +128,8 @@ test("cause/nextAction: one-browser, unmapped, router choice, unproven", () => {
     ["ARENA_SECTION_UNMAPPED", "mapping-missing", "update-site-mapping"],
     ["BROWSER_ARENA_SECTION_UNMAPPED", "mapping-missing", "update-site-mapping"],
     ["ARENA_ROUTER_REQUIRES_OWNER_CHOICE", "owner-choice-required", "choose-section-or-model-manually"],
-    ["ARENA_GENERATING_UNPROVEN", "state-unproven", "check-site-tab-manually"],
-    ["BROWSER_ARENA_IDENTITY_UNPROVEN", "state-unproven", "check-site-tab-manually"],
+    ["ARENA_GENERATING_UNPROVEN", "generating-unproven", "check-site-tab-manually"],
+    ["BROWSER_ARENA_IDENTITY_UNPROVEN", "identity-drift", "reselect-model-manually"],
     ["ARENA_COMPLETION_UNPROVEN", "uncertain-dispatch", "do-not-resend-check-site-tab"]
   ]
   for (const [code, cause, nextAction] of cases) {

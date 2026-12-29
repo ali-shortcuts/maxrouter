@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -32,7 +32,9 @@ test("bare known codes gain a human next step", () => {
   for (const [code, needle] of [
     ["EXISTING_BROWSER_NOT_CONNECTED", "same Chrome/Edge"],
     ["EXISTING_BROWSER_UNAUTHORIZED", "re-run maxrouter existing-browser setup"],
-    ["EXISTING_BROWSER_TIMEOUT", "nothing was resent"],
+    // M34-2: a bare/unstamped bridge timeout must not claim
+    // nothing was resent; dispatch is unknown, check the tab.
+    ["EXISTING_BROWSER_TIMEOUT", "do not resend blindly"],
     ["EXISTING_BROWSER_SITE_INVALID", "eight site IDs"],
     ["EXISTING_BROWSER_EXTENSION_ID_INVALID", "chrome://extensions"],
     ["EXISTING_BROWSER_EXTENSION_ID_MISMATCH", "old or wrong extension copy"],
@@ -180,3 +182,42 @@ test("CLI doctor with invalid browser.json reports the config code", () => {
   expect(r.status).toBe(1)
   expect(r.out + r.err).toContain("BROWSER_CONFIG_INVALID_JSON")
 }, 30_000)
+
+test("a detail already naming its inner stage is not repeated", () => {
+  // Same duplication pattern as the doctor warnings: a fail-closed
+  // descriptor message ends with "Inner stage: <stage>.", so the CLI
+  // formatter must not append the clause a second time.
+  const error = new Error("EXISTING_BROWSER_SITE_UNSUPPORTED: G4F Chat "
+    + "discovery is unsupported by design in existing-browser mode. "
+    + "Next step: collect the reviewed evidence, then wire a driver. "
+    + "Inner stage: g4f-unsupported-discovery.")
+  error.code = "EXISTING_BROWSER_SITE_UNSUPPORTED"
+  error.innerStage = "g4f-unsupported-discovery"
+  const text = formatCliError(error,
+    { fallbackCode: "EXISTING_BROWSER_STATE_UNKNOWN", generic })
+  expect(text.match(/Inner stage:/g)).toHaveLength(1)
+  expect(text).toContain("Inner stage: g4f-unsupported-discovery.")
+  expect(text).toContain("Next step: collect the reviewed evidence")
+})
+
+test("CLI entry statically imports only light text modules", () => {
+  // Regression guard for the pinned-setup timeout: the CLI entry
+  // used to statically import every command module, so even a
+  // usage error parsed the doctor/runtime/drivers/UI first and
+  // the successful pinned setup exceeded the 30s spawn budget
+  // under CPU contention. Command modules must load lazily inside
+  // their branch; only pure-text modules may stay static.
+  const source = readFileSync(cli, "utf8")
+  const staticImports = [...source.matchAll(
+    /^import\s+(?:[^"']*?\sfrom\s+)?["']([^"']+)["']/gm)]
+    .map((match) => match[1])
+  expect(staticImports.sort()).toEqual([
+    "../src/browser/accounts-cli-usage.mjs",
+    "../src/browser/bug-bundle-args.mjs",
+    "../src/browser/cli-errors.mjs",
+    "../src/browser/connection-args.mjs",
+    "../src/browser/existing-browser-guidance.mjs",
+    "node:crypto",
+    "node:process"
+  ])
+})

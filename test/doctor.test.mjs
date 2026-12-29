@@ -129,8 +129,13 @@ test("one unknown site id does not break other providers; doctor names the code"
 // picker readiness block ok, and name every failure in check detail.
 async function doctorWithSites(sites, options) {
   const previous = process.env.MAXROUTER_CONFIG_DIR
+  const previousBrowser = process.env.MAXROUTER_BROWSER_DIR
   const root = await mkdtemp(join(tmpdir(), "multiverse-doctor-wiring-"))
   process.env.MAXROUTER_CONFIG_DIR = root
+  // Isolate the bug-monitor/profile root too: doctor reads it, and
+  // the developer machine's real monitor state must not leak into
+  // exact failure-list assertions.
+  process.env.MAXROUTER_BROWSER_DIR = join(root, "browser")
   try {
     await writeFile(join(root, "browser.json"), JSON.stringify({ sites }))
     // Offline: the default-path bridge probe is injected reachable
@@ -141,6 +146,8 @@ async function doctorWithSites(sites, options) {
   } finally {
     if (previous === undefined) delete process.env.MAXROUTER_CONFIG_DIR
     else process.env.MAXROUTER_CONFIG_DIR = previous
+    if (previousBrowser === undefined) delete process.env.MAXROUTER_BROWSER_DIR
+    else process.env.MAXROUTER_BROWSER_DIR = previousBrowser
     await rm(root, { recursive: true, force: true })
   }
 }
@@ -236,12 +243,15 @@ test("pickerReady blocks ok: chat-ready without a picker is not configuration-re
     // deepseek keeps its structural toggle driver: a custom CSS map
     // must not claim readiness for it, so it stays at defaults here.
   }
-  const report = await doctorWithSites(sites)
+  const report = await doctorWithSites(sites, { browserProbe: async () => ({ chrome: true, msedge: false }) })
   const askai = siteOf(report, "askai")
-  expect(askai.mappingReady).toBe(true)
-  expect(askai.mapping.chatReady).toBe(true)
+  // Picker-less maps are never chatReady (7a28241c): mappingReady
+  // follows chatReady, and the missing picker is named in missing.
+  expect(askai.mappingReady).toBe(false)
+  expect(askai.mapping.chatReady).toBe(false)
   expect(askai.mapping.pickerReady).toBe(false)
-  expect(askai.mapping.error).toBeNull()
+  expect(askai.mapping.missing).toContain("model picker")
+  expect(askai.mapping.error).toBe("BROWSER_MAPPING_REQUIRED")
   expect(checkOf(report, "askai").ok).toBe(false)
   expect(checkOf(report, "askai").detail).toContain("BROWSER_CATALOGUE_UNAVAILABLE")
   expect(checkOf(report, "askai").detail).toContain("picker")
@@ -249,7 +259,8 @@ test("pickerReady blocks ok: chat-ready without a picker is not configuration-re
   expect(report.checks.filter((check) => !check.ok).map((check) => check.id)).toEqual(["askai"])
   expect(report.ok).toBe(false)
   const fixed = await doctorWithSites({
-    ...sites, askai: { existingBrowser: false, selectors: complete } })
+    ...sites, askai: { existingBrowser: false, selectors: complete } },
+    { browserProbe: async () => ({ chrome: true, msedge: false }) })
   expect(siteOf(fixed, "askai").mapping.pickerReady).toBe(true)
   expect(checkOf(fixed, "askai").ok).toBe(true)
   expect(fixed.ok).toBe(true)
@@ -274,6 +285,24 @@ test("check detail names every failure instead of hiding mapping behind executab
   const gemmaDetail = checkOf(broken, "gemma").detail
   expect(gemmaDetail).toContain("INVALID_TURN_MODE")
   expect(gemmaDetail).toContain("executable")
+})
+
+test("doctor executableFound: X_OK is POSIX-only, win32 has no execute bit", async () => {
+  // A regular non-executable file: POSIX doctor reports it not
+  // found-as-executable, simulated win32 doctor reports the
+  // file found (Windows decides by .exe shape + ACL trust, and
+  // access(X_OK) there proves nothing -- CI round 5 windows
+  // unit). Same gate executableFile/requireSetupFile already use.
+  const root = await mkdtemp(join(tmpdir(), "maxrouter-doctor-xok-"))
+  try {
+    const exe = join(root, "browser.exe")
+    await writeFile(exe, "MZ\n", { mode: 0o644 })
+    const sites = { gemma: { existingBrowser: false, executablePath: exe } }
+    const win = await doctorWithSites(sites, { platform: "win32" })
+    expect(siteOf(win, "gemma").executableFound).toBe(true)
+    const posix = await doctorWithSites(sites, { platform: "linux" })
+    expect(siteOf(posix, "gemma").executableFound).toBe(false)
+  } finally { await rm(root, { recursive: true, force: true }) }
 })
 
 // WAVE8B-5: per-model readiness UX. Doctor is offline (no model
@@ -390,10 +419,14 @@ test("doctor JSON and human output carry per-site readiness without inventing mo
   const g4f = siteOf(report, "g4f").readiness
   expect(g4f.map.state).toBe("missing")
   expect(g4f.toolCall.reason).toBe("map-missing")
-  // g4f is unwired on the existing-browser default, so the single
-  // next action names the explicit isolated opt-in or a map.
-  expect(g4f.nextAction.id).toBe("remove-existing-browser-or-complete-map")
-  expect(g4f.nextAction.summary).toContain("existingBrowser to false")
+  // g4f is unsupported by design on the existing-browser default:
+  // the single next action names the enabling evidence, never an
+  // isolated-mode switch as if that enabled chat.
+  expect(g4f.nextAction.id).toBe("complete-reviewed-map")
+  expect(g4f.nextAction.summary).toContain("g4f-unsupported-discovery")
+  expect(g4f.nextAction.summary)
+    .toContain("switching browser mode alone will not enable g4f")
+  expect(g4f.nextAction.summary).not.toContain("existingBrowser to false")
   const human = formatReport(report)
   expect(human).toContain("readiness gemma (no exact model identity):")
   expect(human).toContain("tool_call: not advertised (identity-required)")
@@ -539,29 +572,26 @@ test("readiness: a recorded marker failure outranks even a precomputed opt-in bo
 const isolatedUnconfigured = Object.fromEntries(
   ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
     .map((id) => [id, { existingBrowser: false }]))
-test("doctor warns naming Edge when isolated sites are unconfigured and only Microsoft Edge is found", async () => {
+test("doctor names Edge fallback when isolated sites are unconfigured and only Microsoft Edge is found", async () => {
   const report = await doctorWithSites(isolatedUnconfigured, {
     browserProbe: async () => ({ chrome: false, msedge: true })
   })
   const browser = checkOf(report, "browser")
   expect(browser).toBeDefined()
   expect(browser.ok).toBe(true)
-  expect(browser.warning).toBe(true)
+  expect(browser.warning).toBeFalsy()
   expect(browser.detail).toContain("Google Chrome was not found")
-  expect(browser.detail).toContain("Microsoft Edge was found")
-  expect(browser.detail).toContain("install Google Chrome")
+  expect(browser.detail).toContain("falls back to Microsoft Edge")
   expect(browser.detail).toContain('"channel": "msedge"')
-  expect(formatReport(report)).toContain("WARN browser:")
 })
 
-test("doctor warns naming both browsers when isolated sites are unconfigured and neither is found", async () => {
+test("doctor fails naming both browsers when isolated sites are unconfigured and neither is found", async () => {
   const report = await doctorWithSites(isolatedUnconfigured, {
     browserProbe: async () => ({ chrome: false, msedge: false })
   })
   const browser = checkOf(report, "browser")
   expect(browser).toBeDefined()
-  expect(browser.ok).toBe(true)
-  expect(browser.warning).toBe(true)
+  expect(browser.ok).toBe(false)
   expect(browser.detail).toContain("neither Google Chrome nor Microsoft Edge was found")
   expect(browser.detail).toContain("install Google Chrome or Microsoft Edge")
   expect(browser.detail).toContain("BROWSER_LAUNCH_FAILED")
@@ -583,17 +613,17 @@ test("doctor probes an explicit msedge channel instead of assuming Edge exists",
   let probes = 0
   const sites = Object.fromEntries(
     ["duckai", "g4f", "askai", "t3-chat", "gemma", "infinall", "arena", "deepseek"]
-      .map((id) => [id, { channel: "msedge" }]))
+      .map((id) => [id, { existingBrowser: false, channel: "msedge" }]))
   const report = await doctorWithSites(sites, {
     browserProbe: async () => { probes++; return { chrome: false, msedge: false } }
   })
   // An explicit channel is never substituted, so its presence is
-  // probed once and a missing Edge warns by name.
+  // probed once and a missing Edge fails by name.
   expect(probes).toBe(1)
   expect(checkOf(report, "browser")).toBeUndefined()
   const edge = checkOf(report, "browser-msedge")
   expect(edge).toBeDefined()
-  expect(edge.warning).toBe(true)
+  expect(edge.ok).toBe(false)
   expect(edge.detail).toContain('"channel": "msedge"')
 })
 
@@ -604,7 +634,6 @@ test("doctor browser warning names only the unconfigured isolated sites", async 
     browserProbe: async () => ({ chrome: false, msedge: true })
   })
   const browser = checkOf(report, "browser")
-  expect(browser.warning).toBe(true)
   expect(browser.detail).toContain("duckai")
   expect(browser.detail).not.toContain("gemma")
 })
@@ -636,11 +665,28 @@ test("browser presence probe checks Windows install locations and Linux PATH wit
 })
 
 test("clean machine: one ordered setup path, unwired sites warn instead of failing forever", async () => {
-  const report = await runDoctor({
-    existingBrowserProbe: async () => {
-      throw new Error("EXISTING_BROWSER_NOT_SET_UP")
-    }
-  })
+  // A clean machine means isolated config/profile roots: the real
+  // bug-monitor state of the machine running the test is not part
+  // of this fixture.
+  const previous = process.env.MAXROUTER_CONFIG_DIR
+  const previousBrowser = process.env.MAXROUTER_BROWSER_DIR
+  const root = await mkdtemp(join(tmpdir(), "multiverse-doctor-clean-"))
+  process.env.MAXROUTER_CONFIG_DIR = root
+  process.env.MAXROUTER_BROWSER_DIR = join(root, "browser")
+  let report
+  try {
+    report = await runDoctor({
+      existingBrowserProbe: async () => {
+        throw new Error("EXISTING_BROWSER_NOT_SET_UP")
+      }
+    })
+  } finally {
+    if (previous === undefined) delete process.env.MAXROUTER_CONFIG_DIR
+    else process.env.MAXROUTER_CONFIG_DIR = previous
+    if (previousBrowser === undefined) delete process.env.MAXROUTER_BROWSER_DIR
+    else process.env.MAXROUTER_BROWSER_DIR = previousBrowser
+    await rm(root, { recursive: true, force: true })
+  }
   const text = formatReport(report)
   // Numbered path directly under the headline, exact commands.
   const lines = text.split("\n")
@@ -656,7 +702,45 @@ test("clean machine: one ordered setup path, unwired sites warn instead of faili
     expect(check.ok).toBe(true)
     expect(check.warning).toBe(true)
     expect(check.detail).toContain("EXISTING_BROWSER_SITE_UNSUPPORTED")
+    // The fail-closed descriptor message already ends with its
+    // inner-stage sentence; doctor must not append it a second time
+    // ("Inner stage: X. Inner stage: X.") in either warning.
+    expect(check.detail.match(/Inner stage:/g)).toHaveLength(1)
+    expect(check.detail).toContain(`Inner stage: ${id}-unsupported-discovery.`)
+    const connect = report.checks.find(
+      (entry) => entry.id === `${id}-existing-browser`)
+    expect(connect.detail.match(/Inner stage:/g)).toHaveLength(1)
+    expect(connect.detail).toContain(`Inner stage: ${id}-unsupported-connect.`)
   }
+  expect(text).not.toMatch(/Inner stage: ([a-z0-9-]+)\. Inner stage: \1\./)
   expect(report.checks.filter((check) => !check.ok).map((check) => check.id))
     .toEqual(["existing-browser-bridge"])
+})
+
+test("doctor unsupported-site warnings name the inner stage exactly once", async () => {
+  // Tarball-smoke defect on f6716bfc: failClosedSiteDetail's message
+  // already ends with "Inner stage: <stage>.", and doctor appended
+  // the same clause again, printing it twice per warning.
+  const report = await doctorWithSites({})
+  for (const id of ["g4f", "askai", "t3-chat", "infinall"]) {
+    for (const checkId of [id, `${id}-existing-browser`]) {
+      const detail = checkOf(report, checkId).detail
+      expect(detail.match(/Inner stage:/g)).toHaveLength(1)
+      expect(detail).toContain("Next step:")
+    }
+    expect(checkOf(report, id).detail)
+      .toContain(`Inner stage: ${id}-unsupported-discovery.`)
+    expect(checkOf(report, `${id}-existing-browser`).detail)
+      .toContain(`Inner stage: ${id}-unsupported-connect.`)
+  }
+  const human = formatReport(report)
+  expect(human).not.toMatch(/Inner stage: ([a-z0-9-]+)\. Inner stage: \1\./)
+  // Isolated-browser mapping refusal carries the same descriptor
+  // message plus the missing-controls list, stage still once.
+  const isolated = await doctorWithSites({ g4f: { existingBrowser: false } })
+  const failure = checkOf(isolated, "g4f").detail
+  expect(failure).toContain("BROWSER_MAPPING_REQUIRED")
+  expect(failure.match(/Inner stage:/g)).toHaveLength(1)
+  expect(failure).toContain("Inner stage: g4f-unsupported-discovery.")
+  expect(failure).toContain("Missing controls:")
 })

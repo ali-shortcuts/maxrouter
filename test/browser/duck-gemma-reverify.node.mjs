@@ -54,7 +54,7 @@ function duckHtml(mode) {
   return `<!doctype html><meta charset="utf-8"><title>Duck.ai</title>
   <button type="button">New Chat</button>
   <section id="answers"></section>
-  <form>
+  <form method="post">
     <textarea name="user-prompt" placeholder="Ask anything privately"></textarea>
     <button type="button" data-testid="duckai-reasoning-button" aria-label="Reasoning mode">Fast</button>
     <button type="button" data-testid="model-picker-button" aria-expanded="false">6 Luna</button>

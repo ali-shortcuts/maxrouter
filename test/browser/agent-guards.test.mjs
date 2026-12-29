@@ -129,9 +129,10 @@ test("repeated identical error across different attempts is no-progress", () => 
   // ...but the guard now flags no-progress for the next turn.
   expect(after.decision.action).toBe("warn")
   expect(after.decision.reason).toBe("repeated-identical-error")
+  // A corrected (different) call after the repeated error is
+  // allowed through, not swallowed by guidance (H82-3).
   const next = observeToolCall(after.state, call("edit_file", { path: "a", content: "4" }), { policy: policy() })
-  expect(next.decision.action).toBe("repair")
-  expect(next.decision.reason).toBe("repeated-identical-error")
+  expect(next.decision.action).toBe("allow")
 })
 
 test("step budget is bounded and fails closed", () => {
@@ -656,4 +657,108 @@ test("read-only evidence substantiates no completion claim in any vocabulary", (
     { path: "a.txt" }, "contents")
   expect(observeAnswer(state, "The file contains a TODO comment.",
     { policy: policy() }).decision.action).toBe("accept")
+})
+
+test("accepted final consumes evidence: stale write cannot substantiate next task (H82-2)", () => {
+  let state = runCall(createAgentGuardState(), "edit_file",
+    { path: "a.txt", content: "x" }, "ok")
+  const final = observeAnswer(state, "I edited a.txt.", { policy: policy() })
+  expect(final.decision.action).toBe("accept")
+  // No new tool ran: the previous task's write is stale evidence.
+  const stale = observeAnswer(final.state,
+    "I edited b.txt and the tests pass.", { policy: policy() })
+  expect(stale.decision.action).toBe("repair")
+  expect(stale.decision.reason).toBe("prose-action-claim")
+  expect(stale.decision.acceptedAsDone).toBe(false)
+  // Fresh write/exec evidence in the new task substantiates again.
+  state = runCall(final.state, "edit_file",
+    { path: "b.txt", content: "y" }, "ok")
+  const fresh = observeAnswer(state,
+    "I edited b.txt and the tests pass.", { policy: policy() })
+  expect(fresh.decision.action).toBe("accept")
+  expect(fresh.decision.acceptedAsDone).toBe(true)
+})
+
+test("read-only name containing a write/exec substring is not evidence (H82-2)", () => {
+  // "latest" contains "test"; token matching must not classify
+  // get_latest_release as a test/write/exec tool.
+  const state = runCall(createAgentGuardState(), "get_latest_release",
+    {}, "v1")
+  const verdict = observeAnswer(state,
+    "I edited the file and the tests pass.", { policy: policy() })
+  expect(verdict.decision.action).toBe("repair")
+  expect(verdict.decision.reason).toBe("prose-action-claim")
+})
+
+test("corrected call after repeated error is allowed; identical repeat stops (H82-3)", () => {
+  let state = createAgentGuardState()
+  for (let i = 0; i < 3; i++)
+    state = runCall(state, "edit_file",
+      { path: `x${i}.txt`, content: "1" }, "same error", true)
+  // A corrected (different) call must not be swallowed by guidance.
+  const corrected = observeToolCall(state,
+    call("edit_file", { path: "fixed.txt", content: "1" }), { policy: policy() })
+  expect(corrected.decision.action).toBe("allow")
+  const done = observeToolResult(corrected.state, { content: "ok" })
+  expect(done.decision.action).toBe("accept")
+  // Repeating a call that already produced the repeated error is
+  // still guided, and persisting with it after guidance stops.
+  let looping = createAgentGuardState()
+  for (let i = 0; i < 3; i++)
+    looping = runCall(looping, "edit_file",
+      { path: `x${i}.txt`, content: "1" }, "same error", true)
+  const repeat = observeToolCall(looping,
+    call("edit_file", { path: "x2.txt", content: "1" }), { policy: policy() })
+  expect(repeat.decision.action).toBe("repair")
+  expect(repeat.decision.reason).toBe("repeated-identical-error")
+  const persist = observeToolCall(repeat.state,
+    call("edit_file", { path: "x2.txt", content: "1" }), { policy: policy() })
+  expect(persist.decision.action).toBe("stop")
+  expect(persist.decision.code).toBe("BROWSER_AGENT_LOOP_DETECTED")
+})
+
+test("accepted final clears guidance and schema-repair state (H82-4)", () => {
+  // Loop guidance must not leak into the next task.
+  let state = createAgentGuardState()
+  state = runCall(state, "edit_file", { path: "a.txt", content: "1" }, "ok")
+  state = runCall(state, "edit_file", { path: "a.txt", content: "1" }, "ok")
+  const guided = observeToolCall(state,
+    call("edit_file", { path: "a.txt", content: "1" }), { policy: policy() })
+  expect(guided.decision.action).toBe("repair")
+  const final = observeAnswer(guided.state, "Here is a summary.",
+    { policy: policy() })
+  expect(final.decision.action).toBe("accept")
+  const nextTask = observeToolCall(final.state,
+    call("edit_file", { path: "a.txt", content: "1" }), { policy: policy() })
+  expect(nextTask.decision.action).toBe("allow")
+  // Schema-repair streak restarts after an accepted final.
+  const definition = { type: "object",
+    properties: { path: { type: "string" } },
+    required: ["path"], additionalProperties: false }
+  let schemaState = createAgentGuardState()
+  for (let i = 0; i < 2; i++) {
+    const invalid = observeToolCall(schemaState,
+      call("edit_file", { wrong: i }), { policy: policy(), definition })
+    expect(invalid.decision.action).toBe("repair")
+    schemaState = invalid.state
+  }
+  const schemaFinal = observeAnswer(schemaState, "Here is a summary.",
+    { policy: policy() })
+  expect(schemaFinal.decision.action).toBe("accept")
+  const invalidAgain = observeToolCall(schemaFinal.state,
+    call("edit_file", { wrong: 9 }), { policy: policy(), definition })
+  expect(invalidAgain.decision.action).toBe("repair")
+  expect(invalidAgain.decision.attempt).toBe(1)
+  // Repeated-error guidance must not leak into the next task.
+  let errorState = createAgentGuardState()
+  for (let i = 0; i < 3; i++)
+    errorState = runCall(errorState, "edit_file",
+      { path: `y${i}.txt`, content: "1" }, "same error", true)
+  const errorFinal = observeAnswer(errorState, "Here is a summary.",
+    { policy: policy() })
+  expect(errorFinal.decision.action).toBe("accept")
+  const firstNext = observeToolCall(errorFinal.state,
+    call("edit_file", { path: "new-task.txt", content: "1" }),
+    { policy: policy() })
+  expect(firstNext.decision.action).toBe("allow")
 })

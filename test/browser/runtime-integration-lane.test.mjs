@@ -43,7 +43,7 @@ function fakePage(state) {
       click: async () => {
         state.clicks.push(selector)
         if (selector.includes("Start a new chat")) {
-          state.answers = []; state.composerValue = ""
+          state.answers = []; state.userTurns = []; state.composerValue = ""
         }
       },
       waitFor: async () => {}, focus: async () => {},
@@ -65,8 +65,22 @@ function fakePage(state) {
     goto: async (url) => { state.navigations.push(url); state.url = url; return { status: () => 200 } },
     keyboard: { press: async () => {} },
     context: () => state.context,
+    // Model the dispatched user bubble: prompt-echo counts are the
+    // binding proof reconciliation requires (H56-4) when no prior
+    // answer history exists; the hash leg is the restart form.
     evaluate: async (_fn, arg) =>
-      typeof arg === "string" && arg.includes("recaptcha") ? state.challengeOn : null,
+      typeof arg === "string" && arg.includes("recaptcha") ? state.challengeOn
+      : arg && typeof arg === "object" && arg.maxrouterPromptEcho
+        ? { exact: (state.userTurns ?? []).filter((text) =>
+            text.replace(/\s+/g, " ").trim()
+              === String(arg.prompt).replace(/\s+/g, " ").trim()).length,
+            body: 0 }
+      : arg && typeof arg === "object" && arg.maxrouterPromptEchoHash
+        ? { exact: (state.userTurns ?? []).filter((text) =>
+            digest(text.replace(/\r\n?/g, "\n").replace(/\s+$/, ""))
+              === arg.promptHash).length,
+            body: 0 }
+      : null,
     locator
   }
 }
@@ -77,7 +91,7 @@ async function fixture(siteId = "gemma", options = {}) {
   const store = new CheckpointStore({ root })
   const state = {
     url: siteId === "arena" ? "https://arena.ai/" : "https://gemmaai.online/chat",
-    answers: [], composerValue: "", closed: false, clicks: [],
+    answers: [], userTurns: [], composerValue: "", closed: false, clicks: [],
     navigations: [], surfaced: 0, challengeOn: false, context: null
   }
   const pages = []
@@ -103,6 +117,7 @@ async function fixture(siteId = "gemma", options = {}) {
   runtime.sendTurn = async (page, sendOptions) => {
     await sendOptions.beforeSubmit?.()
     sends.push({ page, prompt: sendOptions.prompt })
+    state.userTurns.push(sendOptions.prompt)
     sendOptions.onSubmit?.()
     state.composerValue = ""
     const text = await script(sends.length, sendOptions, page)
@@ -139,6 +154,15 @@ const scopedCatalogue = (row) => {
 async function seedCheckpoint(f, { phase, stall = null, messages,
   internalPhase = null }) {
   const keys = messageKeys(messages)
+  // As stamped at dispatch-pending in production: hash-only host
+  // internal phase, and the dispatched prompt's user bubble still
+  // on the evidence tab (the binding proof reconcile requires).
+  const hostPrompt = messages.at(-1)?.content
+  if (!internalPhase && typeof hostPrompt === "string")
+    internalPhase = { kind: "host", markerRepairs: 0, guardRepairs: 0,
+      ackRepairs: 0, sends: 1, part: null, partCount: null,
+      promptHash: digest(hostPrompt) }
+  if (typeof hostPrompt === "string") f.state.userTurns = [hostPrompt]
   const created = await f.store.create({
     siteId: "gemma", profileId: f.profile, conversationKey: "session-1",
     agent: AGENT, modelId: MODEL,

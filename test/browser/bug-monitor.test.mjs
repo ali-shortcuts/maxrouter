@@ -83,7 +83,11 @@ test("bug event schema is exact, timed, identified and deeply redacted", () => {
     page: { fingerprint, challenge: true, counts: { composer: 1, send: 0, assistant: 2 } },
     retry: { safety: "unsafe", dispatched: true, automaticRetry: false, attempt: 2 },
     counts: { models: 3, tools: 1, dispatchCount: 1 },
-    detail: { cause: "layout-changed", nextAction: "update-site-mapping" }
+    // Proven dispatched (retry stamp + counted dispatch): cause
+    // stays layout-changed, next step is do-not-resend (cycle 51
+    // H50-1), never update-mapping/resend-adjacent guidance.
+    detail: { cause: "layout-changed",
+      nextAction: "do-not-resend-check-site-tab" }
   })
   expect(JSON.stringify(event)).not.toContain(SECRET)
   expect(JSON.stringify(event)).not.toContain("x.invalid")
@@ -165,19 +169,23 @@ test("JSONL append is bounded, concurrent-safe, private and summary/export agree
     expect(JSON.parse(await readFile(paths.summary, "utf8"))).toEqual(exported.summary)
     expect(JSON.stringify(exported)).not.toContain(SECRET)
   })
-})
+}, 90000) // 525 serialized appends, each rewriting the summary; slow disks/shared-CPU load exceed 30s
 
 test("concurrent appends keep call order and per-event summaries", async () => {
   await withRoot(async (root) => {
-    const results = await Promise.all([0, 1, 2].map((i) =>
-      appendBugEvent({ site: "arena", operation: "chat", stage: `burst-${i}`, outcome: "failed" }, { root })))
+    // Distinct stages from the closed stage vocabulary (H86-7):
+    // an arbitrary stage such as burst-0 records as "unknown" by
+    // design, so it cannot witness append order.
+    const burstStages = ["chat-turn", "connect", "catalogue"]
+    const results = await Promise.all(burstStages.map((stage) =>
+      appendBugEvent({ site: "arena", operation: "chat", stage, outcome: "failed" }, { root })))
     expect(results.map((result) => result.summary.totals.events)).toEqual([1, 2, 3])
     const paths = bugMonitorPaths({ root })
     const stages = (await readFile(paths.events, "utf8")).trim().split("\n")
       .map((line) => JSON.parse(line).stage)
-    expect(stages).toEqual(["burst-0", "burst-1", "burst-2"])
+    expect(stages).toEqual(burstStages)
     // A summary read issued after un-awaited appends still sees them.
-    const pending = appendBugEvent({ site: "arena", operation: "chat", stage: "burst-3", outcome: "failed" }, { root })
+    const pending = appendBugEvent({ site: "arena", operation: "chat", stage: "discovery", outcome: "failed" }, { root })
     expect((await bugMonitorSummary({ root })).totals.events).toBe(4)
     await pending
   })
@@ -298,7 +306,7 @@ test("multi-process appends serialize through the lock without losing the bound"
     expect(summary.totals.events).toBe(100)
     expect(summary.bySite).toEqual({ gemma: 100 })
   })
-}, 30000) // four subprocesses x 25 locked appends; slow disks exceed 5s
+}, 90000) // four subprocesses x 25 locked appends, each rewriting the summary; slow disks/shared-CPU load exceed 30s
 
 test("export with no prior events creates an empty summary; disabled env records nothing", async () => {
   await withRoot(async (root) => {

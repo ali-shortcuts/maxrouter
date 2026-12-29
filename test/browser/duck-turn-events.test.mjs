@@ -112,13 +112,21 @@ test("bug monitor log: bounded JSONL rotation, privacy, exact-form retention", a
 function mockStallDuck() {
   const SELECTORS = selectorMap(siteById("duckai"))
   const state = { composerValue: "", sent: 0 }
+  // One persistent composer element (7117517f H61-6): the identity
+  // stamp fails closed when it cannot be read back, and a fresh
+  // object per evaluate (ignoring the stamp argument) models an
+  // unprovable composer, not a stable tab.
+  const composerNode = { isContentEditable: false,
+    get value() { return state.sent ? "" : state.composerValue },
+    set value(v) { state.composerValue = v },
+    get innerText() { return state.composerValue },
+    set innerText(v) { state.composerValue = v } }
   const control = (extra = {}) => {
     const locator = {
       filter: () => locator, count: async () => 1,
       isEditable: async () => true, isEnabled: async () => true,
       click: async () => {}, getAttribute: async () => null, innerText: async () => "",
-      evaluate: async (fn) => fn({ isContentEditable: false,
-        value: state.sent ? "" : state.composerValue, innerText: state.composerValue }),
+      evaluate: async (fn, arg) => fn(composerNode, arg),
       evaluateAll: async (fn, arg) => fn([], arg),
       ...extra
     }

@@ -558,13 +558,16 @@ describe("extension lows (background worker)", () => {
     expect(okReplies[0].text).toBe("FIRST")
     expect(calls).toBe(1)
     expect(bg.opMessages).toHaveLength(1)
-    // The mismatched twin got its own precise refusal.
+    // The mismatched twin got its own precise refusal. Cycle 34
+    // (f61be104): a mismatched twin of a running/settled chat is
+    // dispatch-unknown/do-not-resend, never dispatched:false.
     await sleep(50)
     const refusals = bg.nativeSent.filter(
       (sent) => sent.requestId === "req-dedupe-1" && sent.ok === false)
     expect(refusals).toHaveLength(1)
-    expect(refusals[0].error).toBe("BROWSER_REQUEST_INVALID")
-    expect(refusals[0].dispatched).toBe(false)
+    expect(refusals[0].error).toBe("BROWSER_TURN_UNCERTAIN")
+    expect(refusals[0].dispatched).toBe(true)
+    expect(refusals[0].errorStage).toBe("op-in-flight")
   })
   test("badge promise rejections are swallowed", async () => {
     const bg = loadBackground({
@@ -813,5 +816,9 @@ describe("native-host pending/slow-loris bounds", () => {
         }
         await rm(root, { recursive: true, force: true })
       }
-    })
+      // One real native-host node process with 3s probe and
+      // 3s forwarded-message deadlines whose sum already
+      // exceeds the 5s test default; measured 890ms at
+      // load ~12. Assertions unchanged.
+    }, 30000)
 })

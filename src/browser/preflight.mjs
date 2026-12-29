@@ -40,7 +40,7 @@
 
 import { siteById, isSitePage, siteChatMapped } from "./sites.mjs"
 import { observeDeepSeekSurface } from "./deepseek-driver.mjs"
-import { hasVisibleChallenge, hasActiveGeneration, composerDraftMatchesExpected, usableVisible, hasGemmaGuestQuotaGate } from "./ui.mjs"
+import { hasVisibleChallenge, hasActiveGeneration, composerDraftMatchesExpected, usableVisible, hasGemmaQuotaGate } from "./ui.mjs"
 import { recordedNavigationFailure } from "./navigation.mjs"
 import { NETWORK_FAILURE_CODES, networkFailureMessage } from "./network-errors.mjs"
 
@@ -57,6 +57,11 @@ export const PREFLIGHT_CODES = Object.freeze([
   "BROWSER_PREFLIGHT_COMPOSER_NOT_READY",
   "BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY",
   "BROWSER_PREFLIGHT_UNKNOWN",
+  // H56-1: routed Arena section is not a candidate section.
+  "BROWSER_ARENA_WRONG_SECTION",
+  // H70-10: DeepSeek banner gates surface as themselves.
+  "BROWSER_TERMS_REQUIRED",
+  "BROWSER_SITE_ERROR",
   // Recorded navigation failures (navigation.mjs closed set) surface
   // through preflight as themselves, so they are part of the closed
   // verdict code set too.
@@ -91,6 +96,9 @@ export const PREFLIGHT_GUIDANCE = Object.freeze({
   BROWSER_PREFLIGHT_COMPOSER_NOT_READY: "The chat composer is not uniquely visible and editable. Check the browser window for a consent, sign-in or layout change, then run preflight again.",
   BROWSER_PREFLIGHT_COMPOSER_NOT_EMPTY: "The composer already holds a draft. Send or clear it manually in the browser window; preflight never edits or discards your text.",
   BROWSER_PREFLIGHT_UNKNOWN: "Session health could not be read, so the task was not started. Check the browser window, then run preflight again.",
+  BROWSER_ARENA_WRONG_SECTION: "The routed Arena section is not a selectable Text/Code section, so preflight refused instead of validating the wrong section. Select a model from the routed section explicitly, then retry; nothing was dispatched.",
+  BROWSER_TERMS_REQUIRED: "DeepSeek Chat is showing a Terms dialog (inner stage gate-terms). Accept or decline it yourself in the open plugin browser window; it is never accepted automatically. Nothing was dispatched; make the choice, then run preflight again.",
+  BROWSER_SITE_ERROR: "DeepSeek Chat is showing a site-error banner (inner stage deepseek-site-error-banner), so the session is not proven chat-capable. Inspect the DeepSeek tab, then run preflight again; nothing was dispatched.",
   BROWSER_ACCESS_DENIED: "The website returned HTTP 403 for its document. Access is blocked; no automatic retry or bypass was attempted. Checkpoints are preserved and nothing was dispatched.",
   BROWSER_RATE_LIMITED: "The website returned HTTP 429 for its document. Stop until normal access is restored; no automatic retry or session rotation was attempted. Nothing was dispatched.",
   BROWSER_SITE_UNAVAILABLE: "The website document returned an HTTP error. This does not establish a plugin installation or Google login failure. Nothing was dispatched.",
@@ -103,6 +111,43 @@ export const PREFLIGHT_GUIDANCE = Object.freeze({
 })
 
 const LOGIN_STATES = new Set(["authenticated", "guest", "login-required", "expired", "unknown"])
+
+// Gemma quota states (cycle 31 M30-2). The quota banner is a
+// terminal gate even though the composer stays editable, so an
+// editable composer alone never proves a chat-capable Gemma
+// session: only a proven quota-clear read ("clear") passes. A
+// guest-quota banner is a login gate, a signed-in limit is a
+// rate-limit stop, and an unreadable/absent quota state is unknown
+// health that fails closed — never collapsed into guest proof.
+// Non-Gemma sites have no such banner in their reviewed maps and
+// are unaffected (quota check skipped).
+export const QUOTA_INNER_STAGE = "guest-quota-gate"
+const QUOTA_GUIDANCE = Object.freeze({
+  guest: "Gemma AI guest quota exceeded (inner stage guest-quota-gate). Sign in manually in the browser window, then run preflight again. Nothing was dispatched and the quota is never bypassed.",
+  limit: "Gemma AI quota/usage limit reached (inner stage guest-quota-gate). Wait for the limit to reset or upgrade/sign in manually in the browser window, then run preflight again. Nothing was dispatched and the limit is never bypassed.",
+  unknown: "Gemma AI quota state could not be verified (inner stage guest-quota-gate), so a chat-capable guest session is not proven. Check the Gemma tab for a quota banner, then run preflight again. Nothing was dispatched."
+})
+const QUOTA_CODES = Object.freeze({
+  guest: "BROWSER_LOGIN_REQUIRED",
+  limit: "BROWSER_RATE_LIMITED",
+  unknown: "BROWSER_PREFLIGHT_UNKNOWN"
+})
+// Observation contract: quotaGate is "clear" | "guest" | "limit" |
+// "unknown" for Gemma (pageObservation always stamps it on-site).
+// Absent, null or malformed is unproven, hence unknown; the
+// quotaGateUnknown/guestQuotaGate boolean stamps other producers
+// use are honoured too. Returns null for non-Gemma sites.
+function quotaStateOf(obs, siteId) {
+  if (siteId !== "gemma") return null
+  // Most severe stamp wins: a contradictory "clear" beside a
+  // guest/unknown stamp never launders a gated session into proof.
+  if (obs.quotaGate === "guest" || obs.guestQuotaGate === true) return "guest"
+  if (obs.quotaGate === "limit") return "limit"
+  if (obs.quotaGate === "unknown" || obs.quotaGateUnknown === true)
+    return "unknown"
+  if (obs.quotaGate === "clear") return "clear"
+  return "unknown"
+}
 
 // Pure assessor: observation + expectation -> verdict. Every check
 // is reported, the first failure (in safety order) is the primary
@@ -119,6 +164,7 @@ export function assessPreflight(observation, expectation = {}) {
   if (!["guest-ok", "required"].includes(auth))
     throw new Error("BROWSER_PREFLIGHT_INVALID: auth must be guest-ok or required")
   const obs = observation && typeof observation === "object" ? observation : {}
+  const mapMissing = obs.mappingReady === false
   const checks = []
   const check = (name, status, code = null) => checks.push({ name, status, code })
   const fail = (name, code) => check(name, "fail", code)
@@ -134,8 +180,12 @@ export function assessPreflight(observation, expectation = {}) {
   else if (obs.onSite === false) fail("on-site", "BROWSER_PREFLIGHT_OFF_SITE")
   else fail("on-site", "BROWSER_PREFLIGHT_UNKNOWN")
 
+  // H43-6: an unread navigation state is unknown health, never a
+  // skipped check beside ok:true; pageObservation always stamps
+  // null or a recorded code.
   if (obs.navigationFailure === null) pass("navigation")
-  else if (obs.navigationFailure === undefined) skip("navigation")
+  else if (obs.navigationFailure === undefined)
+    fail("navigation", "BROWSER_PREFLIGHT_UNKNOWN")
   else if (NAVIGATION_FAILURE_CODES.has(obs.navigationFailure))
     fail("navigation", obs.navigationFailure)
   else fail("navigation", "BROWSER_PREFLIGHT_UNKNOWN")
@@ -150,25 +200,75 @@ export function assessPreflight(observation, expectation = {}) {
   else if (obs.challenge === true) fail("challenge", "BROWSER_CAPTCHA_REQUIRED")
   else fail("challenge", "BROWSER_PREFLIGHT_UNKNOWN")
 
+  // Gemma quota gate (M30-2): proven guest/limit banners are exact
+  // failures; an unknown quota state fails closed instead of
+  // counting the editable composer as guest proof. Unknown quota
+  // beside a missing map, closed tab or off-site tab is a dependent
+  // read that could not be taken, so it is skipped beside that
+  // precise failure rather than invented (known guest/limit facts
+  // are still reported exactly).
+  const quotaState = quotaStateOf(obs, siteId)
+  // Non-Gemma sites get no quota check at all: their check list and
+  // verdict shape stay exactly as before this gate existed.
+  if (quotaState === null) { /* no quota banner in the reviewed map */ }
+  else if (quotaState === "clear") pass("quota")
+  else if (quotaState === "unknown"
+    && (mapMissing || obs.tabOpen !== true || obs.onSite !== true)) skip("quota")
+  else fail("quota", QUOTA_CODES[quotaState])
+
+  // H70-10: a DeepSeek quota/capacity/Terms/site-error banner is
+  // a terminal gate even with an editable composer; it must never
+  // read as authenticated ok:true. Closed gate set only.
+  const siteGate = obs.siteGate === "terms" || obs.termsOverlay === true
+    ? "terms"
+    : ["quota", "capacity", "verification", "login", "site-error"]
+        .includes(obs.siteGate) ? obs.siteGate
+    : ["quota", "capacity", "verification", "login"].includes(obs.errorKind)
+      ? obs.errorKind
+    : obs.errorKind ? "site-error"
+    : obs.siteGate === null || obs.siteGate === undefined ? null : "unknown"
+  if (siteGate === null) { /* no banner gate observed */ }
+  else if (siteGate === "terms") fail("site-gate", "BROWSER_TERMS_REQUIRED")
+  else if (siteGate === "quota" || siteGate === "capacity")
+    fail("site-gate", "BROWSER_RATE_LIMITED")
+  else if (siteGate === "verification" || siteGate === "login")
+    fail("site-gate", "BROWSER_LOGIN_REQUIRED")
+  else if (siteGate === "site-error") fail("site-gate", "BROWSER_SITE_ERROR")
+  else fail("site-gate", "BROWSER_PREFLIGHT_UNKNOWN")
+
   const loginState = LOGIN_STATES.has(obs.loginState) ? obs.loginState : "unknown"
   if (loginState === "expired") fail("login", "BROWSER_SESSION_EXPIRED")
   else if (loginState === "login-required") fail("login", "BROWSER_LOGIN_REQUIRED")
   else if (loginState === "guest" && auth === "required") fail("login", "BROWSER_LOGIN_REQUIRED")
-  // Unknown login can never satisfy a required-auth expectation,
-  // with or without requireKnownLogin (that flag additionally makes
-  // unknown fail closed for guest-ok sites). The only production
-  // caller (runtime turnPreflight) is guest-ok; Arena-style required
-  // auth must prove authenticated, not merely not-proven-guest.
-  else if (loginState === "unknown" && (requireKnownLogin || auth === "required"))
+  // Unknown login never passes (cycle 16 U2): ok:true requires a
+  // proven login state (guest or authenticated) for guest-ok and
+  // required-auth alike; requireKnownLogin is retained for caller
+  // compatibility but no longer gates this. pageObservation proves
+  // the functional state from the editable composer (below), so a
+  // genuinely chat-capable page is guest/authenticated, not unknown.
+  // With no reviewed chat map, login/model unknowns are dependent
+  // checks: skipped beside the precise chat-map failure, never
+  // invented UNKNOWN failures (verdict is already ok:false).
+  else if (loginState === "unknown" && mapMissing) skip("login")
+  // Unknown login beside a Gemma quota gate/unknown is the same
+  // blocked surface the quota check already names exactly (M30-2);
+  // a known login fact (expired/login-required/guest/authenticated)
+  // is still evaluated above/below as observed.
+  else if (loginState === "unknown"
+    && (quotaState === "guest" || quotaState === "limit"
+      || quotaState === "unknown")) skip("login")
+  else if (loginState === "unknown")
     fail("login", "BROWSER_PREFLIGHT_UNKNOWN")
-  else if (loginState === "unknown") check("login", "unknown")
   else pass("login")
 
   if (modelId !== undefined && modelId !== null) {
     if (obs.catalogueHasModel === true) pass("model-available")
     else if (obs.catalogueHasModel === false) fail("model-available", "BROWSER_MODEL_UNAVAILABLE")
-    else if (requireSelectedModel) fail("model-available", "BROWSER_PREFLIGHT_UNKNOWN")
-    else check("model-available", "unknown")
+    // Unknown catalogue membership never passes either (U2): a
+    // named model whose availability was not read is unproven,
+    // with or without requireSelectedModel.
+    else if (mapMissing) skip("model-available")
+    else fail("model-available", "BROWSER_PREFLIGHT_UNKNOWN")
     if (requireSelectedModel) {
       if (obs.selectedModelId === modelId) pass("model-selected")
       else if (typeof obs.selectedModelId === "string" && obs.selectedModelId)
@@ -186,7 +286,6 @@ export function assessPreflight(observation, expectation = {}) {
   // skipped, not invented UNKNOWN failures beside the precise
   // chat-map failure. Known facts (busy, a counted composer, foreign
   // draft text) are still reported exactly as observed.
-  const mapMissing = obs.mappingReady === false
   if (obs.busy === false) pass("idle")
   else if (obs.busy === true) fail("idle", "BROWSER_CONVERSATION_BUSY")
   else if (mapMissing) skip("idle")
@@ -217,14 +316,62 @@ export function assessPreflight(observation, expectation = {}) {
   // on the less actionable code. A closed tab cannot prove a
   // challenge, so contradictory closed+challenge stays tab-closed.
   const challengeWaiting = obs.tabOpen === true && obs.challenge === true
+  // M30-12: a recorded 403/429 document stop outranks tab-closed/
+  // off-site as primary: reopen/sign-in-and-retry guidance must
+  // never mask an access-denied/rate-limit stop or invite a retry
+  // against it. The tab/off-site failures stay named in checks.
+  const navigationStop = ["BROWSER_ACCESS_DENIED", "BROWSER_RATE_LIMITED"]
+    .includes(obs.navigationFailure)
+    ? checks.find((entry) => entry.name === "navigation"
+        && entry.status === "fail") : null
+  // A precise failure outranks an UNKNOWN one as primary (the
+  // unknown fields stay named in unknownFields/checks): unknown
+  // login beside a missing composer must not mask the exact
+  // composer-not-ready cause.
   const primary = challengeWaiting
     ? checks.find((entry) => entry.name === "challenge") ?? firstFailure
-    : firstFailure
+    : navigationStop
+    ?? checks.find((entry) => entry.status === "fail"
+        && entry.code !== "BROWSER_PREFLIGHT_UNKNOWN") ?? firstFailure
   const code = primary ? primary.code : null
+  const unknownFields = checks
+    .filter((entry) => entry.code === "BROWSER_PREFLIGHT_UNKNOWN")
+    .map((entry) => entry.name)
+  // A primary quota failure carries its exact quota guidance (why,
+  // inner stage guest-quota-gate, next step) instead of the generic
+  // login/429/unknown line for the shared code (M30-2).
+  const quotaPrimary = primary?.name === "quota"
+    && QUOTA_GUIDANCE[quotaState] ? quotaState : null
+  const siteGatePrimary = primary?.name === "site-gate" ? siteGate : null
+  const siteGateInnerStage = siteGatePrimary === "terms" ? "gate-terms"
+    : siteGatePrimary === "quota" ? "deepseek-quota-banner"
+    : siteGatePrimary === "capacity" ? "deepseek-capacity-banner"
+    : siteGatePrimary === "verification" ? "deepseek-verification-banner"
+    : siteGatePrimary === "login" ? "deepseek-login-banner"
+    : siteGatePrimary === "site-error" ? "deepseek-site-error-banner" : null
+  const siteGateGuidance = siteGatePrimary === "quota"
+    || siteGatePrimary === "capacity"
+    ? `DeepSeek Chat stopped the session (${siteGatePrimary} banner at inner stage ${siteGateInnerStage}); it is never retried, rotated or evaded. Wait for normal access or sign in manually in the DeepSeek tab, then run preflight again; nothing was dispatched.`
+    : siteGatePrimary === "verification" || siteGatePrimary === "login"
+    ? `DeepSeek Chat is showing a ${siteGatePrimary} banner (inner stage ${siteGateInnerStage}). Sign in or complete verification manually in the DeepSeek tab, then run preflight again; nothing was dispatched.`
+    : null
+  const otherUnknownFields = quotaPrimary
+    ? unknownFields.filter((name) => name !== "quota") : unknownFields
+  const guidance = code ? (quotaPrimary
+      ? QUOTA_GUIDANCE[quotaPrimary]
+      : siteGateGuidance ?? PREFLIGHT_GUIDANCE[code] ?? null)
+    + (otherUnknownFields.length
+      ? ` Unknown fields: ${otherUnknownFields.join(", ")}. Next step: check the browser window for those exact fields (sign-in state, selected model, busy/generation state), then run preflight again; nothing was dispatched.`
+      : "") : null
   return {
     ok: !firstFailure,
     code,
-    guidance: code ? PREFLIGHT_GUIDANCE[code] ?? null : null,
+    unknownFields,
+    guidance,
+    nextStep: guidance,
+    innerStage: quotaPrimary ? QUOTA_INNER_STAGE : siteGateInnerStage,
+    siteGate,
+    quotaGate: quotaState,
     // A failed preflight dispatched nothing, so the task is always
     // resumable from its checkpoint once the owner fixes the cause.
     dispatched: false,
@@ -236,10 +383,15 @@ export function assessPreflight(observation, expectation = {}) {
     action: !code ? null
       : code === "BROWSER_CAPTCHA_REQUIRED" ? "solve-in-browser"
       : code === "BROWSER_LOGIN_REQUIRED" || code === "BROWSER_SESSION_EXPIRED"
+        || code === "BROWSER_TERMS_REQUIRED"
         || code === "BROWSER_PREFLIGHT_OFF_SITE" ? "manual-relogin"
       : "stop",
     automaticRetry: false,
     loginState,
+    // H43-6 transparency: ok:true proves only the checks that ran;
+    // a session preflight with no model named says so explicitly.
+    modelChecked: modelId !== undefined && modelId !== null,
+    navigationChecked: obs.navigationFailure !== undefined,
     checks
   }
 }
@@ -247,13 +399,65 @@ export function assessPreflight(observation, expectation = {}) {
 export function preflightError(verdict) {
   // Closed code set even for a hand-built verdict: an arbitrary code
   // or guidance string is never echoed into the thrown diagnostic.
+  // The one guidance substitution is this module's own fixed quota
+  // string, selected only when the verdict's quota state and code
+  // agree exactly (M30-2).
   const code = PREFLIGHT_CODES.includes(verdict?.code)
     ? verdict.code : "BROWSER_PREFLIGHT_UNKNOWN"
-  const error = new Error(`${code}: ${PREFLIGHT_GUIDANCE[code]}`)
+  const quotaState = ["guest", "limit", "unknown"].includes(verdict?.quotaGate)
+    && QUOTA_CODES[verdict.quotaGate] === code ? verdict.quotaGate : null
+  const probeFailure = code === "BROWSER_PREFLIGHT_UNKNOWN"
+    && ["timeout", "error"].includes(verdict?.probeFailure)
+    && verdict?.innerStage === `preflight-probe-${verdict.probeFailure}`
+    ? verdict.probeFailure : null
+  const guidance = quotaState ? QUOTA_GUIDANCE[quotaState]
+    : probeFailure === "timeout"
+      ? "Session health could not be read: the read-only preflight probe timed out (inner stage preflight-probe-timeout), so the task was not started and nothing was dispatched. Next step: check the browser window for a wedged page or dialog, then run preflight again."
+    : probeFailure === "error"
+      ? "Session health could not be read: the read-only preflight probe failed (inner stage preflight-probe-error), so the task was not started and nothing was dispatched. Next step: check the browser window and site tab, then run preflight again."
+    : PREFLIGHT_GUIDANCE[code]
+  const error = new Error(`${code}: ${guidance}`)
   Object.defineProperties(error, {
     preflight: { value: verdict, configurable: true },
     resumable: { value: true, configurable: true },
     automaticRetry: { value: false, configurable: true },
+    // Preflight is read-only and dispatched nothing: stamp that
+    // proof so host faces keep exact retry guidance instead of
+    // guessing the dispatch state (M30-1).
+    notDispatched: { value: true, configurable: true },
+    dispatchAttempted: { value: false, configurable: true },
+    // Exact stage for the one arena-section refusal; a hand-built
+    // verdict cannot smuggle arbitrary stage/guidance text.
+    ...(code === "BROWSER_ARENA_WRONG_SECTION"
+      && verdict?.innerStage === "arena-preflight-section" ? {
+        innerStage: { value: "arena-preflight-section", configurable: true },
+        nextStep: { value: guidance, configurable: true }
+      } : {}),
+    ...(probeFailure ? {
+      innerStage: { value: verdict.innerStage, configurable: true },
+      probeFailure: { value: probeFailure, configurable: true },
+      nextStep: { value: guidance, configurable: true }
+    } : {}),
+    ...(quotaState ? {
+      innerStage: { value: QUOTA_INNER_STAGE, configurable: true },
+      quotaGate: { value: quotaState === "unknown" ? null : quotaState,
+        configurable: true },
+      guestQuotaGate: { value: quotaState === "guest", configurable: true },
+      ...(quotaState === "unknown"
+        ? { quotaGateUnknown: { value: true, configurable: true } } : {}),
+      nextStep: { value: guidance, configurable: true }
+    } : {}),
+    ...(["gate-terms", "deepseek-quota-banner", "deepseek-capacity-banner",
+      "deepseek-verification-banner", "deepseek-login-banner",
+      "deepseek-site-error-banner"].includes(verdict?.innerStage) ? {
+        innerStage: { value: verdict.innerStage, configurable: true },
+        ...(verdict.innerStage === "gate-terms"
+          ? { termsGate: { value: true, configurable: true } } : {}),
+        ...(verdict.innerStage.startsWith("deepseek-quota")
+          || verdict.innerStage.startsWith("deepseek-capacity")
+          ? { quotaGate: { value: "limit", configurable: true } } : {}),
+        nextStep: { value: guidance, configurable: true }
+      } : {}),
     ...(code === "BROWSER_CAPTCHA_REQUIRED" || verdict?.challengeWaiting === true
       ? { challengeWaiting: { value: true, configurable: true } } : {})
   })
@@ -274,25 +478,52 @@ export async function runPreflight({ probe, expectation, signal, timeoutMs = PRE
   const boundMs = Number.isFinite(timeoutMs)
     ? Math.min(120_000, Math.max(1, timeoutMs)) : PREFLIGHT_PROBE_TIMEOUT_MS
   let observation
+  let probeTimedOut = false
   try {
     observation = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("preflight probe bound expired")), boundMs)
+      let settled = false
+      const cleanup = () => {
+        clearTimeout(timer)
+        signal?.removeEventListener?.("abort", onAbort)
+      }
+      const settle = (fn, value) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        fn(value)
+      }
+      // H23-5: every settle path (probe, timeout, abort) removes
+      // the abort listener and clears the timer exactly once; a
+      // timeout must not leak the listener onto a long-lived signal.
+      const timer = setTimeout(() => {
+        probeTimedOut = true
+        settle(reject, new Error("preflight probe bound expired"))
+      }, boundMs)
       // Awaited bound: keep the timer ref'd. An unref'd bound lets the
       // event loop drain while this promise is still unsettled.
-      const onAbort = () => {
-        clearTimeout(timer)
-        reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
-      }
+      const onAbort = () =>
+        settle(reject, signal.reason ?? new DOMException("Aborted", "AbortError"))
       signal?.addEventListener?.("abort", onAbort, { once: true })
       // Abandoned probe promises keep handlers: a late settle after
       // the bound/abort is never an unhandled rejection.
       Promise.resolve().then(probe).then(
-        (value) => { clearTimeout(timer); signal?.removeEventListener?.("abort", onAbort); resolve(value) },
-        (error) => { clearTimeout(timer); signal?.removeEventListener?.("abort", onAbort); reject(error) })
+        (value) => settle(resolve, value),
+        (error) => settle(reject, error))
     })
   } catch (error) {
     if (signal?.aborted) throw signal.reason ?? error
-    return assessPreflight({}, expectation)
+    // H23-6: name the exact probe cause (timeout vs probe error)
+    // and inner stage; the raw probe error text never crosses
+    // (it can carry a URL), only the bounded class does.
+    const verdict = assessPreflight({}, expectation)
+    const probeFailure = probeTimedOut ? "timeout" : "error"
+    const innerStage = probeTimedOut
+      ? "preflight-probe-timeout" : "preflight-probe-error"
+    const guidance = probeTimedOut
+      ? `Session health could not be read: the read-only preflight probe did not finish within ${boundMs}ms (inner stage ${innerStage}), so the task was not started and nothing was dispatched. Next step: check the browser window for a wedged page or dialog, then run preflight again.`
+      : `Session health could not be read: the read-only preflight probe failed (inner stage ${innerStage}), so the task was not started and nothing was dispatched. Next step: check the browser window and site tab, then run preflight again.`
+    return { ...verdict, probeFailure, innerStage, guidance,
+      nextStep: guidance }
   }
   signal?.throwIfAborted()
   return assessPreflight(observation, expectation)
@@ -307,6 +538,19 @@ export async function assertPreflight(options) {
 // existing structural reads. selectedModelId / catalogueHasModel /
 // loginState refinements are supplied by the caller when the site
 // map can prove them; absent proof stays unknown, never invented.
+// H70 beyond-cap: every page read is bounded; a wedged evaluate
+// is unknown health (fallback), never an unbounded hang.
+const PAGE_READ_BOUND_MS = 5_000
+async function boundedRead(work, fallback) {
+  let timer
+  try {
+    return await Promise.race([
+      Promise.resolve().then(work),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(fallback), PAGE_READ_BOUND_MS)
+      })])
+  } catch { return fallback } finally { clearTimeout(timer) }
+}
 export async function pageObservation(page, site, selectors, {
   selectedModelId = null, catalogue = null, modelId = null, loginState = null,
   expectedDrafts = []
@@ -314,7 +558,7 @@ export async function pageObservation(page, site, selectors, {
   if (!page || page.isClosed?.())
     return { tabOpen: false, onSite: false, mappingReady: false, challenge: null,
       loginState: "unknown", busy: null, composer: {}, navigationFailure: null,
-      selectedModelId: null, catalogueHasModel: null }
+      selectedModelId: null, catalogueHasModel: null, quotaGate: null }
   // No selector map at all is the extreme incomplete map: report
   // mapping-required, never throw a raw TypeError at the caller.
   const map = selectors && typeof selectors === "object" && !Array.isArray(selectors)
@@ -326,7 +570,8 @@ export async function pageObservation(page, site, selectors, {
   if (mappingReady && site.id === "deepseek") {
     // Structural driver surface: composer/busy/login/challenge from
     // the same scan the send path verifies; draft text never leaves.
-    deepSeekScan = await observeDeepSeekSurface(page).catch(() => null)
+    deepSeekScan = await boundedRead(
+      () => observeDeepSeekSurface(page), null)
     if (deepSeekScan) composer = {
       count: deepSeekScan.composerCount,
       editable: deepSeekScan.composerEditable,
@@ -369,12 +614,35 @@ export async function pageObservation(page, site, selectors, {
     }
   }
   const onSite = isSitePage(site, page.url())
+  // Gemma quota read (M30-2): the full gate, not guest-only. A
+  // limit banner or an unreadable quota state must not collapse
+  // into functional guest proof below. Only an on-site Gemma page
+  // is read; off-site/closed/non-Gemma carries null and the
+  // assessor skips the dependent unknown beside that precise
+  // failure. A page with no evaluate cannot prove quota-clear.
+  let quotaGate = null
+  if (site.id === "gemma" && onSite) {
+    if (typeof page.evaluate !== "function") quotaGate = "unknown"
+    else {
+      const gate = await boundedRead(
+        () => hasGemmaQuotaGate(page, site, map), { kind: "unknown" })
+      quotaGate = gate === null ? "clear"
+        : ["guest", "limit", "unknown"].includes(gate?.kind)
+          ? gate.kind : "unknown"
+    }
+  }
   return {
     tabOpen: true,
     onSite,
     mappingReady,
+    siteGate: deepSeekScan
+      ? deepSeekScan.termsOverlay === true ? "terms"
+        : ["quota", "capacity", "verification", "login"]
+            .includes(deepSeekScan.errorKind) ? deepSeekScan.errorKind
+        : deepSeekScan.errorKind ? "site-error" : null
+      : null,
     challenge: deepSeekScan ? deepSeekScan.challenge
-      : await hasVisibleChallenge(page).catch(() => null),
+      : await boundedRead(() => hasVisibleChallenge(page), null),
     // Functional session proof only: on-site with an editable
     // composer means the session can chat (guest or authenticated);
     // off-site, or a uniquely resolved but locked composer, reads
@@ -383,20 +651,42 @@ export async function pageObservation(page, site, selectors, {
     // composer-not-ready check names it. A site-specific probe may
     // pass a sharper loginState (including "expired") when its
     // reviewed map can prove one.
-    // Gemma guest-quota banner is a login gate even though the
-    // composer stays editable: preflight must name it before the
-    // first dispatch instead of letting the turn burn the bound.
+    // Gemma quota banner is a gate even though the composer stays
+    // editable: guest quota reads login-required, a limit or
+    // unknown quota state reads unknown (never guest proof), and
+    // the quota check names the exact code/inner stage (M30-2).
     loginState: loginState ?? (!onSite
       || deepSeekScan?.loginWall === true
       || deepSeekScan?.errorKind === "login"
       || deepSeekScan?.errorKind === "verification"
       || (composer.count === 1 && composer.editable === false)
-      || await hasGemmaGuestQuotaGate(page, site, map)
-      ? "login-required" : "unknown"),
+      || quotaGate === "guest"
+      ? "login-required"
+      : deepSeekScan?.termsOverlay === true
+        || ["quota", "capacity", "site-error"].includes(
+          deepSeekScan?.errorKind)
+        || (deepSeekScan?.errorKind
+          && !["login", "verification"].includes(deepSeekScan.errorKind))
+        || quotaGate === "limit" || quotaGate === "unknown"
+        ? "unknown"
+      // Functional proof (U2): on-site with a uniquely editable
+      // composer and no login/quota gate proves the session can
+      // chat. DeepSeek is login-gated with no guest chat, so that
+      // proof is authenticated there; elsewhere the auth level is
+      // unproven beyond chat-capable, recorded honestly as guest
+      // (passes guest-ok, fails required-auth closed). Without
+      // that proof the state stays unknown and preflight fails.
+      : composer.count === 1 && composer.editable === true
+        ? site.id === "deepseek" ? "authenticated" : "guest"
+        : "unknown"),
+    quotaGate,
+    // Busy is proven only by reading the busy selector (U2): a
+    // done/completion selector alone never proves idle, so an
+    // unread busy state is null (unknown) and fails closed.
     busy: deepSeekScan ? deepSeekScan.busy
       : map.busy
-      ? await hasActiveGeneration(page, map.busy).catch(() => null)
-      : map.done ? false : null,
+      ? await boundedRead(() => hasActiveGeneration(page, map.busy), null)
+      : null,
     composer,
     navigationFailure: navigationFailure ? String(navigationFailure).split(":")[0] : null,
     selectedModelId,

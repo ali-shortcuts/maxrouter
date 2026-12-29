@@ -92,7 +92,7 @@ test("e2e: every validation hop fails precisely before any browser dispatch", as
       expect(response.status).toBe(status)
       const payload = await response.json()
       expect(payload.error.code).toBe(code)
-      expect(payload.error.message).toContain("no automatic retry was sent")
+      expect(payload.error.message).toContain("No automatic retry was sent")
     }
     // Sampling parameters hosts always send are accepted-and-ignored, not
     // rejected: they reach chatTurn (here: no connected tab, precise code).
@@ -102,7 +102,9 @@ test("e2e: every validation hop fails precisely before any browser dispatch", as
     const sampled = await post(loader, { ...okBody, max_tokens: 16, temperature: 0.2 })
     expect((await sampled.json()).error.code).not.toBe("BROWSER_UNSUPPORTED_PARAMETER")
   } finally { await hooks.dispose() }
-})
+  // Nine provider hops through the full loader path exceed bun's 5s
+  // default on a loaded host (measured 4.2s-5.0s+ at 751ccf3b).
+}, 30000)
 
 test("e2e: routing, auth and policy hops surface precise codes", async () => {
   const { hooks, loader } = await loaderFor("duckai", false)
@@ -170,7 +172,11 @@ test("e2e: incomplete-map sites refuse chat precisely at the provider hop", asyn
       const response = await post(loader, okBody)
       const payload = await response.json()
       expect(payload.error.code).toBe("BROWSER_MAPPING_REQUIRED")
-      expect(payload.error.message).toContain("no automatic retry was sent")
+      // Per-site guidance casing differs ("Also, no ..." vs "No ...");
+      // the exact no-retry phrase must be present either way.
+      expect(payload.error.message).toMatch(/[Nn]o automatic retry was sent/)
     } finally { await hooks.dispose() }
   }
-})
+  // Nine loader constructions (4 existing-browser + 5 isolated) exceed
+  // bun's 5s default on a loaded host (measured timeout at 751ccf3b).
+}, 30000)

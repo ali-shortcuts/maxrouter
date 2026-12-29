@@ -44,7 +44,7 @@ try {
       <div role="menuitem">Account settings</div>
       <div role="menuitem">Billing</div>
     </div>
-    <form>
+    <form method="post">
       <button type="button" aria-haspopup="menu">Gemma 4 26B</button>
       <div id="menu" style="display:none">
         <div role="menuitem">Gemma 4 26B</div>
@@ -75,11 +75,21 @@ try {
 {
   const page = await pageFor("https://duck.ai", `
   <body>
-    <button data-testid="model-picker-button">M</button>
-    <form><textarea name="user-prompt"></textarea>
+    <button data-testid="model-picker-button" aria-expanded="false">M</button>
+    <div id="menu" style="display:none">
+      <button role="menuitemradio" data-testid="m" aria-checked="true">M</button>
+    </div>
+    <form method="post"><textarea name="user-prompt"></textarea>
       <button type="button" aria-label="Send">Send</button></form>
     <script>
       window.__clicks = 0;
+      const menu = document.getElementById('menu');
+      const trigger = document.querySelector('[data-testid=model-picker-button]');
+      trigger.onclick = () => { menu.style.display = 'block';
+        trigger.setAttribute('aria-expanded', 'true'); };
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { menu.style.display = 'none';
+          trigger.setAttribute('aria-expanded', 'false'); } });
       const ta = document.querySelector('textarea');
       ta.addEventListener('input', () => {
         const flat = ta.value.replace(/\\n/g, ' ');
@@ -106,11 +116,21 @@ try {
 {
   const page = await pageFor("https://duck.ai", `
   <body>
-    <button data-testid="model-picker-button">M</button>
-    <form><textarea name="user-prompt"></textarea>
+    <button data-testid="model-picker-button" aria-expanded="false">M</button>
+    <div id="menu" style="display:none">
+      <button role="menuitemradio" data-testid="m" aria-checked="true">M</button>
+    </div>
+    <form method="post"><textarea name="user-prompt"></textarea>
       <button type="button" aria-label="Send">Send</button></form>
     <script>
       window.__clicks = 0; window.__wiped = false;
+      const menu = document.getElementById('menu');
+      const trigger = document.querySelector('[data-testid=model-picker-button]');
+      trigger.onclick = () => { menu.style.display = 'block';
+        trigger.setAttribute('aria-expanded', 'true'); };
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') { menu.style.display = 'none';
+          trigger.setAttribute('aria-expanded', 'false'); } });
       const ta = document.querySelector('textarea');
       ta.addEventListener('input', () => {
         if (!window.__wiped && ta.value === 'secret prompt') {
@@ -141,7 +161,7 @@ try {
 {
   const page = await pageFor("https://gemmaai.online", `
   <body>
-    <form>
+    <form method="post">
       <button type="button" aria-haspopup="menu" aria-expanded="false">Model A</button>
       <div id="menu" style="display:none;height:60px;overflow-y:auto">
         <div style="height:300px;position:relative">
@@ -187,7 +207,7 @@ try {
       <button role="menuitemradio" data-testid="a" aria-setsize="5" aria-posinset="1">Model A</button>
       <button role="menuitemradio" data-testid="b" aria-setsize="5" aria-posinset="2">Model B</button>
     </div>
-    <form><textarea name="user-prompt"></textarea></form>
+    <form method="post"><textarea name="user-prompt"></textarea></form>
     <script>
       const menu = document.getElementById('menu');
       const trigger = document.querySelector('[data-testid=model-picker-button]');
@@ -218,7 +238,7 @@ try {
     <div id="terms" role="dialog" style="display:none">
       <p>Terms of service update</p><button>Agree</button>
     </div>
-    <form><textarea name="user-prompt"></textarea>
+    <form method="post"><textarea name="user-prompt"></textarea>
       <button type="button" aria-label="Send">Send</button></form>
     <script>
       window.__clicks = 0;
@@ -267,7 +287,7 @@ try {
     <div id="terms" role="dialog" style="display:none">
       <p>Terms of service update</p><button>Agree</button>
     </div>
-    <form><textarea name="user-prompt"></textarea></form>
+    <form method="post"><textarea name="user-prompt"></textarea></form>
     <script>
       window.__escapes = 0;
       const menu = document.getElementById('menu');

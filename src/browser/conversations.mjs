@@ -1,6 +1,23 @@
 import { createHash, randomUUID } from "node:crypto"
 import { recordedNavigationFailure } from "./navigation.mjs"
 import { queueTimeoutError, resolveQueueWaitMs } from "./turn-deadline.mjs"
+import { conversationConflict } from "./hardening.mjs"
+// H24-3: every SESSION_CAPACITY producer stamps queue-capacity so
+// the monitor reads wait-for-current-operation, never restart-host
+// (except the genuinely latched guard/scope limits, which say so).
+export function sessionCapacityError(detail, { restart = false } = {}) {
+  const error = new Error(`BROWSER_SESSION_CAPACITY: ${detail}`)
+  Object.defineProperties(error, {
+    innerStage: { value: restart ? "session-capacity" : "queue-capacity", configurable: true },
+    browserStage: { value: "queued", configurable: true },
+    notDispatched: { value: true, configurable: true },
+    dispatchAttempted: { value: false, configurable: true },
+    nextStep: { value: restart
+      ? "restart the host/plugin to reset this latched limit"
+      : "wait for queued work to finish or cancel it, then retry", configurable: true }
+  })
+  return error
+}
 
 // x-maxrouter-* is the only accepted and emitted spelling. Emit paths
 // also strip the pre-rename x-multiverse-* names (any casing in a
@@ -27,6 +44,71 @@ export function setScopeHeader(headers, name, value) {
   if (headers && typeof headers.set === "function") headers.set(name, value)
   else headers[name] = value
   return headers
+}
+// Sibling-plugin scope ownership (bug hunt C36-3): a host runs every
+// registered MaxRouter instance's chat.headers hook over the same
+// output.headers for one request, in registration order. The target
+// instance sets the scope headers; a later sibling (foreign provider)
+// must not strip them — stripping silently dropped the conversation/
+// agent scope into the shared unscoped namespace, and stripped the
+// F11 invalid-identity sentinels so an invalid identity degraded to
+// unscoped instead of failing closed. Ownership is proven, not
+// guessed from the values: the target instance records an exact
+// claim (provider id + both header values, absence included) in a
+// WeakMap keyed by the headers object itself, so nothing is written
+// into the headers and no claim outlives them. A sibling preserves
+// the headers only when the claim names the request's target
+// provider, restoring the claimed values exactly if anything was
+// added, changed, removed, or duplicated after the target ran —
+// stripping instead would degrade a scoped (or F11-refused) request
+// into the shared unscoped namespace. Unclaimed (stale/spoofed) or
+// other-target values are stripped exactly as before. Legacy
+// x-multiverse-* names are never claimed and always stripped.
+const scopeClaims = new WeakMap()
+const claimable = (headers) =>
+  !!headers && (typeof headers === "object" || typeof headers === "function")
+// Exact current value of one scope header: null when absent,
+// undefined when ambiguous (a plain object carrying the name under
+// two casings), so ambiguity can never match a claim.
+function scopeValueOf(headers, name) {
+  if (headers && typeof headers.get === "function"
+      && typeof headers.entries === "function")
+    return headers.get(name) ?? null
+  const matches = Object.keys(headers)
+    .filter((key) => key.toLowerCase() === name)
+  if (matches.length > 1) return undefined
+  return matches.length ? headers[matches[0]] : null
+}
+export function claimScopeHeaders(headers, providerId) {
+  if (!claimable(headers)) return headers
+  scopeClaims.set(headers, {
+    providerId,
+    conversation: scopeValueOf(headers, CONVERSATION_HEADER),
+    agent: scopeValueOf(headers, AGENT_HEADER)
+  })
+  return headers
+}
+export function forgetScopeClaim(headers) {
+  if (claimable(headers)) scopeClaims.delete(headers)
+  return headers
+}
+// True only when a sibling instance claimed scope headers for this
+// request's target provider. The claimed values are then enforced
+// exactly (strip every scope spelling, re-set the claim), so a
+// value added, changed, removed, or duplicated between hooks can
+// neither replace the sibling's scope nor degrade the request to
+// unscoped; legacy names never survive.
+export function preserveSiblingScopeHeaders(headers, targetProviderId) {
+  if (!claimable(headers) || typeof targetProviderId !== "string"
+      || !targetProviderId) return false
+  const claim = scopeClaims.get(headers)
+  if (!claim || claim.providerId !== targetProviderId) return false
+  stripScopeHeaders(headers)
+  if (claim.conversation != null)
+    setScopeHeader(headers, CONVERSATION_HEADER, claim.conversation)
+  if (claim.agent != null)
+    setScopeHeader(headers, AGENT_HEADER, claim.agent)
+  return true
 }
 export function validConversationKey(value) {
   return typeof value === "string" && /^[A-Za-z0-9._:-]{1,256}$/.test(value)
@@ -83,14 +165,21 @@ export function agentLabelOf(agent) {
 export function messageKeys(messages) {
   // Call transcriptOf first: it validates each text/tool message and bounds.
   return messages.map((message) => {
-    if (message.role === "assistant" && Array.isArray(message.tool_calls)) {
-      return digest(JSON.stringify(["assistant-tool-calls", message.tool_calls.map((call) => [
-        call.id, call.type, call.function?.name, call.function?.arguments
-      ])]))
-    }
     const text = typeof message.content === "string" ? message.content
       : Array.isArray(message.content) ? message.content.map((part) => part.text).join("\n")
         : ""
+    if (message.role === "assistant" && Array.isArray(message.tool_calls)) {
+      // H75-4: assistant prose beside a tool call is history
+      // identity too; ignoring it let two histories differing only
+      // in that prose share one conversation key. The empty-content
+      // form keeps the historical key shape exactly.
+      const calls = message.tool_calls.map((call) => [
+        call.id, call.type, call.function?.name, call.function?.arguments
+      ])
+      return digest(JSON.stringify(text
+        ? ["assistant-tool-calls", calls, text]
+        : ["assistant-tool-calls", calls]))
+    }
     if (message.role === "tool") {
       // Error state is rendered into the prompt (ERROR framing), so
       // it is part of history identity: a success and a failure with
@@ -155,8 +244,30 @@ function rememberBounded(set, value) {
 // uncertain/claim-queued) entry owns fails closed with
 // BROWSER_CONVERSATION_CONFLICT; reusing a completed idle entry's page
 // retires that entry (remembered closed) instead of mixing histories.
+// Bounded tab close (cycle 76 H75-6): claim eviction awaited
+// retire(), which awaited page.close() unbounded, so one hung tab
+// close hung the claim (and stale retire/create eviction/sweep/
+// dispose) forever. Every awaited close in this pool races this
+// bound; the entry is already retired/removed before the close,
+// so proceeding past the bound never mixes histories — at worst
+// the physical tab lingers for manual close. Sanitized and capped
+// so configuration can never reintroduce an unbounded wait.
+export const PAGE_CLOSE_TIMEOUT_MS = 5_000
+const PAGE_CLOSE_TIMEOUT_MAX_MS = 30_000
 export class ConversationPool {
-  constructor({ maximum = 8, idleMs = 20 * 60_000, clock = Date.now, sharedPage = false, queueMaximum = 32 } = {}) {
+  constructor({ maximum = 8, idleMs = 20 * 60_000, clock = Date.now, sharedPage = false, queueMaximum = 32, closeTimeoutMs = PAGE_CLOSE_TIMEOUT_MS } = {}) {
+    this.closeTimeoutMs = Number.isFinite(closeTimeoutMs) && closeTimeoutMs > 0
+      ? Math.min(closeTimeoutMs, PAGE_CLOSE_TIMEOUT_MAX_MS)
+      : PAGE_CLOSE_TIMEOUT_MS
+    this.pageCloseTimeouts = 0
+    this.lastPageCloseDiagnostic = null
+    this.lastUncertainClearDiagnostic = null
+    this.lastUncertainRetireDiagnostic = null
+    // Tabs quarantined by a force-retire of an uncertain entry
+    // (H78-5): the entry is gone but its tab is reconciliation
+    // evidence, so the page stays named here and can never return
+    // to warm reuse, promotion or page reuse while quarantined.
+    this.quarantinedPages = new Set()
     this.sharedPage = sharedPage
     this.maximum = maximum
     this.idleMs = idleMs
@@ -213,7 +324,8 @@ export class ConversationPool {
       tabWaiters: this.tabWaiters.length,
       warmPages: this.warmPages.size,
       uncertain: this.uncertain.size,
-      guardSaturated: this.uncertainSaturated ? 1 : 0
+      guardSaturated: this.uncertainSaturated ? 1 : 0,
+      pageCloseTimeouts: this.pageCloseTimeouts
     }
   }
   releaseWarm(page) {
@@ -228,7 +340,7 @@ export class ConversationPool {
     if (!this.warmPages.has(page) && this.warmPages.size >= this.warmMaximum) {
       // Beyond the warm bound a finished probe tab closes as before;
       // tabs in the window stay bounded.
-      void page.close().catch(() => {})
+      void this._closePageBounded(page, "release-warm-overflow")
       return
     }
     this.warmPages.set(page, this.clock())
@@ -242,7 +354,12 @@ export class ConversationPool {
       // Defense in depth: never reuse a tab that carries uncertain
       // evidence, or still belongs to a live conversation / an
       // operation finishing cleanup.
-      if (this.pageHasUncertain(page) || this.pageHasLiveEntry(page)) continue
+      if (this.pageHasUncertain(page)) {
+        // A quarantined evidence tab must not even read as warm.
+        this.warmPages.delete(page)
+        continue
+      }
+      if (this.pageHasLiveEntry(page)) continue
       this.warmPages.delete(page)
       return page
     }
@@ -266,11 +383,29 @@ export class ConversationPool {
     return [...this.entries.values()].some((entry) => entry.page === page && entry.busy)
   }
   pageHasUncertain(page) {
+    if (!page) return false
+    if (this.quarantinedPages.has(page)) return true
     if ([...this.entries.values()].some((entry) => entry.page === page && entry.uncertainSaturated)) return true
     return [...this.uncertain.values()].some((record) => {
+      // H78-5: the record keeps its own page binding, so retiring
+      // (removing) the originating entry cannot orphan the guard
+      // and launder its evidence tab back into warm reuse.
+      if (record.page === page) return true
       const entry = record.entryId ? this.entries.get(record.entryId) : null
       return entry?.page === page
     })
+  }
+  // A quarantined tab is released only when no uncertain record
+  // still binds it (reconciliation cleared its guard); a
+  // saturated guard never releases within this pool lifetime.
+  _releaseQuarantineIfClear() {
+    if (this.uncertainSaturated) return
+    for (const page of [...this.quarantinedPages])
+      if (![...this.uncertain.values()].some((record) =>
+        record.page === page
+        || (record.entryId
+          && this.entries.get(record.entryId)?.page === page)))
+        this.quarantinedPages.delete(page)
   }
   isUncertainEntry(entry) {
     return entry?.uncertainSaturated === true
@@ -281,7 +416,7 @@ export class ConversationPool {
   // refused until the host/plugin restarts with a fresh pool.
   assertGuardNotSaturated() {
     if (this.uncertainSaturated)
-      throw new Error("BROWSER_SESSION_CAPACITY: uncertain-turn safety guard is full; no new website messages can be sent until the host restarts")
+      throw sessionCapacityError("uncertain-turn safety guard is full; no new website messages can be sent until the host restarts", { restart: true })
   }
   isWarm(page) { return this.warmPages.has(page) }
   // A warm tab reused by a newer probe may still be referenced by a
@@ -355,7 +490,7 @@ export class ConversationPool {
     let entry
     if (key) {
       entry = managedId(key) ? this.entries.get(key) : [...this.entries.values()].find((item) => item.scope === `${agent}\0${key}`)
-      if (entry && entry.agent !== agent) throw new Error("BROWSER_CONVERSATION_CONFLICT")
+      if (entry && entry.agent !== agent) throw conversationConflict("conflict-agent-mismatch")
       if (!entry && (managedId(key) || this.usedScopes.has(`${agent}\0${key}`))) {
         // A host key (never a managed conv-* ID) reused with a fresh
         // transcript and no assistant history is a new conversation in
@@ -380,7 +515,7 @@ export class ConversationPool {
         // subagents that share a session key must not destroy the
         // first child's live conversation. Stale replacement remains
         // only for a completed idle entry.
-        if (this.isLiveEntry(entry)) throw new Error("BROWSER_CONVERSATION_CONFLICT: conversation identity is already in use by a live conversation")
+        if (this.isLiveEntry(entry)) throw conversationConflict("conflict-identity-live", "conversation identity is already in use by a live conversation")
         if (uncertainBlocks) throw new Error("BROWSER_TURN_UNCERTAIN")
         this.assertGuardNotSaturated()
         return { stale: entry }
@@ -406,9 +541,16 @@ export class ConversationPool {
     }
     if (entry.reservation) throw new Error("BROWSER_CONVERSATION_BUSY")
     if (entry.page?.isClosed()) { this.rememberClosed(entry); throw new Error("BROWSER_CONVERSATION_CLOSED") }
-    if (entry.model !== model) throw new Error("BROWSER_CONVERSATION_CONFLICT")
-    entry.lastUsed = this.clock()
-    if (entry.request.length && same(keys, entry.request)) return { entry, cached: true }
+    if (entry.model !== model) throw conversationConflict("conflict-model-mismatch")
+    // lastUsed refreshes only on a validated hit (cached exact
+    // retry or a history-validated continuation below): refreshing
+    // before the busy/uncertain/history/tool checks let a refused
+    // probe keep an idle entry artificially young forever, so LRU
+    // eviction and idle sweep never reclaimed it (cycle 41 H40-12).
+    if (entry.request.length && same(keys, entry.request)) {
+      entry.lastUsed = this.clock()
+      return { entry, cached: true }
+    }
     // Legacy find() must not hand a busy entry to a second dispatcher;
     // claim() is the queueing path. Cached exact retries above are
     // still served while a sibling/next turn generates.
@@ -422,15 +564,17 @@ export class ConversationPool {
     const tail = hasMessageHistory ? messages.slice(entry.expected.length) : []
     if (keys.length !== entry.expected.length + 1 || !same(keys.slice(0, -1), entry.expected)
       || hasMessageHistory && (tail.length !== 1 || !["user", "tool"].includes(tail[0]?.role)))
-      throw new Error("BROWSER_CONVERSATION_CONFLICT")
+      throw conversationConflict("conflict-history-mismatch")
     if (hasMessageHistory && tail[0]?.role === "tool") {
       if (!entry.awaitingToolCallId || tail[0].tool_call_id !== entry.awaitingToolCallId)
         throw new Error("BROWSER_TOOL_RESULT_INVALID")
       this.assertGuardNotSaturated()
+      entry.lastUsed = this.clock()
       return { entry, cached: false, toolResults: tail }
     }
     if (entry.awaitingToolCallId) throw new Error("BROWSER_TOOL_RESULT_INVALID")
     this.assertGuardNotSaturated()
+    entry.lastUsed = this.clock()
     return { entry, cached: false, toolResults: [] }
   }
   _abortError(signal, stage) {
@@ -450,7 +594,7 @@ export class ConversationPool {
       + [...this.entries.values()].reduce((total, entry) => total + (entry.claimWaiters?.length || 0), 0)
   }
   _enqueueWaiter(queue, stage, { signal, onWait, queueTimeoutMs = null, deadline = null } = {}) {
-    if (this._waiterTotal() >= this.queueMaximum) throw new Error("BROWSER_SESSION_CAPACITY")
+    if (this._waiterTotal() >= this.queueMaximum) throw sessionCapacityError(`claim waiter queue is full (${this.queueMaximum}); nothing was dispatched`)
     const waiter = { stage, signal, ready: false, settled: false, resolve: null, reject: null, promise: null, onAbort: null, timer: null }
     waiter.promise = new Promise((resolve, reject) => { waiter.resolve = resolve; waiter.reject = reject })
     // Queue time cap (lane D): every waiter expires precisely and is
@@ -550,7 +694,7 @@ export class ConversationPool {
     this._releaseClaim(kind, entry)
   }
   _attachReservation(entry, page, { ownPage = true } = {}) {
-    if (!entry.reservation || entry.page) throw new Error("BROWSER_CONVERSATION_CONFLICT")
+    if (!entry.reservation || entry.page) throw conversationConflict("conflict-reservation-state")
     if (!page || page.isClosed()) throw new Error("BROWSER_CONVERSATION_CLOSED")
     this._reusePageGuard(page, entry)
     this.warmPages.delete(page)
@@ -563,9 +707,16 @@ export class ConversationPool {
   // Page reuse never mixes histories: a live owner fails closed, a
   // completed idle owner is retired (remembered closed) first.
   _reusePageGuard(page, except = null) {
+    // H78-5: an uncertain turn's evidence tab is never reusable,
+    // even after its entry was force-retired (orphaned guard).
+    if (this.pageHasUncertain(page))
+      throw conversationConflict("conflict-tab-live",
+        "tab carries an uncertain dispatched turn and is quarantined as reconciliation evidence; it was not reused, navigated or warmed",
+        { dispatchAttempted: false,
+          nextStep: "do-not-resend: reconcile the uncertain turn from that tab's evidence before any new dispatch; use a different tab for a new conversation" })
     const others = [...this.entries.values()].filter((entry) => entry !== except && entry.page === page)
     if (others.some((entry) => this.isLiveEntry(entry)))
-      throw new Error("BROWSER_CONVERSATION_CONFLICT: tab already belongs to a live conversation")
+      throw conversationConflict("conflict-tab-live", "tab already belongs to a live conversation")
     for (const entry of others) this.rememberClosed(entry)
   }
   _newEntry({ key = null, agent = "", model, keys = [] }, page, ownPage, reservation) {
@@ -593,7 +744,7 @@ export class ConversationPool {
     if (key) {
       target = managedId(key) ? this.entries.get(key)
         : [...this.entries.values()].find((item) => item.scope === `${agent}\0${key}`)
-      if (target && target.agent !== agent) throw new Error("BROWSER_CONVERSATION_CONFLICT")
+      if (target && target.agent !== agent) throw conversationConflict("conflict-agent-mismatch")
     } else {
       const matches = [...this.entries.values()].filter((item) => item.agent === agent
         && item.model === model && this._isContinuation(item, keys, messages))
@@ -606,12 +757,12 @@ export class ConversationPool {
       // identical turn queues behind it; a different transcript or
       // model under the same identity is a collision.
       if (key && target.fingerprint === fingerprint && target.model === model) return { waitEntry: target }
-      throw new Error("BROWSER_CONVERSATION_CONFLICT: conversation identity is already in use by a live conversation")
+      throw conversationConflict("conflict-identity-live", "conversation identity is already in use by a live conversation")
     }
     if (target?.busy) {
       if (target.submitted && target.agent === agent && target.model === model
         && target.fingerprint === fingerprint) throw new Error("BROWSER_TURN_UNCERTAIN")
-      if (target.model !== model) throw new Error("BROWSER_CONVERSATION_CONFLICT")
+      if (target.model !== model) throw conversationConflict("conflict-model-mismatch")
       if (target.request.length && same(keys, target.request))
         return { handle: this._claimHandle("cached", target) }
       this.assertGuardNotSaturated()
@@ -623,7 +774,7 @@ export class ConversationPool {
       if (inFlight.length && keys.length >= inFlight.length
         && same(keys.slice(0, inFlight.length), inFlight)) return { waitEntry: target }
       if (key && freshStart && !managedId(key))
-        throw new Error("BROWSER_CONVERSATION_CONFLICT: conversation identity is already in use by a live conversation")
+        throw conversationConflict("conflict-identity-live", "conversation identity is already in use by a live conversation")
       // Branch / skipped tool result / other precise shapes: let
       // find() produce the exact error without queueing.
       this.find(identity, { allowBusy: true })
@@ -660,7 +811,7 @@ export class ConversationPool {
       const reservedScopes = [...this.entries.values()]
         .filter((entry) => entry.reservation && entry.hostKey && !this.usedScopes.has(entry.scope)).length
       if (this.usedScopes.size + reservedScopes >= 1024)
-        throw new Error("BROWSER_SESSION_CAPACITY: conversation-scope limit reached for this runtime; restart the host/plugin to reset it")
+        throw sessionCapacityError("conversation-scope limit reached for this runtime; restart the host/plugin to reset it", { restart: true })
     }
     if (this.entries.size >= this.maximum) {
       const evictable = [...this.entries.values()].filter((entry) => this.isEvictable(entry))
@@ -685,6 +836,12 @@ export class ConversationPool {
   // exit path.
   async claim(identity, { signal, onWait, queueTimeoutMs = null, deadline = null } = {}) {
     if (signal?.aborted) throw this._abortError(signal, "queued")
+    // H40-5: one overall wait budget across entry-wait/tab-wait
+    // switches; re-enqueueing must not mint a fresh cap each time.
+    const claimWaitDeadline = Date.now()
+      + resolveQueueWaitMs({ queueTimeoutMs, deadline })
+    const remainingQueueMs = () =>
+      Math.max(1, claimWaitDeadline - Date.now())
     let entryWaiter = null, entryWaiterEntry = null, tabWaiter = null
     const cleanupWaiters = () => {
       if (entryWaiterEntry) this._removeWaiter(entryWaiterEntry.claimWaiters, entryWaiter)
@@ -702,7 +859,7 @@ export class ConversationPool {
           if (!entryWaiter || entryWaiterEntry !== entry) {
             if (entryWaiterEntry) this._removeWaiter(entryWaiterEntry.claimWaiters, entryWaiter)
             entry.claimWaiters ??= []
-            entryWaiter = this._enqueueWaiter(entry.claimWaiters, "entry-wait", { signal, onWait, queueTimeoutMs, deadline })
+            entryWaiter = this._enqueueWaiter(entry.claimWaiters, "entry-wait", { signal, onWait, queueTimeoutMs: remainingQueueMs(), deadline })
             entryWaiterEntry = entry
           } else {
             entryWaiter.ready = false
@@ -716,7 +873,7 @@ export class ConversationPool {
         }
         if (result.waitTab) {
           if (!tabWaiter) {
-            tabWaiter = this._enqueueWaiter(this.tabWaiters, "tab-wait", { signal, onWait, queueTimeoutMs, deadline })
+            tabWaiter = this._enqueueWaiter(this.tabWaiters, "tab-wait", { signal, onWait, queueTimeoutMs: remainingQueueMs(), deadline })
           } else {
             tabWaiter.ready = false
             tabWaiter.promise = new Promise((resolve, reject) => {
@@ -729,7 +886,10 @@ export class ConversationPool {
         }
         if (result.retireStale) {
           const retired = await this.retire(result.retireStale)
-          if (!retired) throw new Error("BROWSER_CONVERSATION_CONFLICT")
+          if (!retired) throw conversationConflict("conflict-retire-live",
+            "stale conversation did not retire before the fresh claim; nothing was dispatched",
+            { dispatchAttempted: false,
+              nextStep: "finish or close the live conversation in its tab, then retry; do not resend the fresh turn until the stale entry retires" })
           if (signal?.aborted) throw this._abortError(signal, "queued")
           continue
         }
@@ -741,7 +901,14 @@ export class ConversationPool {
           if (!retired || signal?.aborted) {
             await result.handle.rollback()
             if (signal?.aborted) throw this._abortError(signal, "tab-wait")
-            throw new Error("BROWSER_SESSION_CAPACITY")
+            const error = new Error("BROWSER_SESSION_CAPACITY: tab-wait; eviction of a completed idle conversation did not retire, so no tab slot freed; nothing was dispatched")
+            Object.defineProperties(error, {
+              innerStage: { value: "queue-capacity", configurable: true },
+              notDispatched: { value: true, configurable: true },
+              dispatchAttempted: { value: false, configurable: true },
+              nextStep: { value: "finish or close a live conversation tab, then retry; the eviction target was not dispatched to", configurable: true }
+            })
+            throw error
           }
         }
         return result.handle
@@ -764,9 +931,9 @@ export class ConversationPool {
     }
     if (!page || page.isClosed()) throw new Error("BROWSER_CONVERSATION_CLOSED")
     if (key && [...this.entries.values()].some((entry) => entry.scope === `${agent}\0${key}`))
-      throw new Error("BROWSER_CONVERSATION_CONFLICT: conversation identity is already in use by a live conversation")
+      throw conversationConflict("conflict-identity-live", "conversation identity is already in use by a live conversation")
     if (key && !this.usedScopes.has(`${agent}\0${key}`) && this.usedScopes.size >= 1024)
-      throw new Error("BROWSER_SESSION_CAPACITY: conversation-scope limit reached for this runtime; restart the host/plugin to reset it")
+      throw sessionCapacityError("conversation-scope limit reached for this runtime; restart the host/plugin to reset it", { restart: true })
     // Synchronous section: page-reuse guard, eviction choice and
     // entry insertion happen before any await, so concurrent creates
     // cannot both pass the bound or take the same live tab. The hard
@@ -778,7 +945,7 @@ export class ConversationPool {
     if (this.entries.size >= this.maximum) {
       evict = [...this.entries.values()].filter((entry) => this.isEvictable(entry))
         .sort((a, b) => a.lastUsed - b.lastUsed)[0] ?? null
-      if (!evict) throw new Error("BROWSER_SESSION_CAPACITY: tab-wait; conversation tab bound reached and no completed idle conversation can be evicted")
+      if (!evict) throw sessionCapacityError("tab-wait; conversation tab bound reached and no completed idle conversation can be evicted; nothing was dispatched")
       evict.retiring = true
       evict.busy = true
     }
@@ -793,7 +960,7 @@ export class ConversationPool {
       const retired = await this.retire(evict)
       if (!retired) {
         this.entries.delete(entry.id)
-        throw new Error("BROWSER_SESSION_CAPACITY")
+        throw sessionCapacityError("tab-wait; eviction did not retire, so no tab slot freed; nothing was dispatched")
       }
     }
     return entry
@@ -807,7 +974,19 @@ export class ConversationPool {
     return model ? digest(JSON.stringify([agent, model, keys])) : requestFingerprint(keys, agent)
   }
   markUncertain(keys, { agent = "", entry = null, model = null } = {}) {
-    const key = this.uncertainKey(keys, agent, model)
+    // Per-turn accumulation (cycle 60 H59-2): the map key carries
+    // the originating entry, so a second uncertain turn with the
+    // same transcript/agent/model scope ADDS its guard instead of
+    // overwriting the first turn's — overwriting erased the first
+    // entry's quarantine (isUncertainEntry/pageHasUncertain) and
+    // let the second turn's completion clear the only guard while
+    // the first turn was still unresolved (duplicate send). Only a
+    // re-mark of the same entry in the same scope replaces its own
+    // record. A mark with no entry is a distinct unknown turn and
+    // always accumulates under a fresh discriminator.
+    const scopeKey = this.uncertainKey(keys, agent, model)
+    const key = entry?.id ? `${scopeKey}\0entry:${entry.id}`
+      : `${scopeKey}\0turn:${randomUUID()}`
     if (!this.uncertain.has(key) && this.uncertain.size >= MAX_GUARDS) {
       // Do not evict a previous replay guard to make room. The overflow
       // request cannot be safely reconciled by fingerprint, so quarantine
@@ -817,7 +996,14 @@ export class ConversationPool {
       return null
     }
     this.uncertain.delete(key)
+    // ownerModel is the model of the turn that actually dispatched,
+    // even when the guard itself is transcript-wide (model null for
+    // keyed/agent turns). clearUncertain needs it to tell this
+    // turn's unscoped guard from another model's: every runtime
+    // clear caller passes a concrete model, never null.
     const record = { keys: [...keys], agent, model, entryId: entry?.id ?? null,
+      page: entry?.page ?? null,
+      ownerModel: model ?? entry?.model ?? null,
       fingerprint: requestFingerprint(keys, agent) }
     this.uncertain.set(key, record)
     return record
@@ -833,21 +1019,91 @@ export class ConversationPool {
       && entry.agent === agent && entry.model === model && entry.fingerprint === fingerprint) || null
   }
   uncertainRecord(keys, agent = "", model = null) {
+    // Guards accumulate per turn (H59-2), so several records can
+    // share one scope: return the earliest unresolved one (Map
+    // insertion order) so reconciliation resolves turns FIFO and
+    // never skips the first turn's evidence for a later turn's.
+    // A model-scoped guard wins for its own model; otherwise the
+    // earliest transcript-wide (unscoped) guard applies.
+    if (!Array.isArray(keys)) return null
+    const candidates = [...this.uncertain.values()].filter((record) =>
+      record && record.agent === agent
+      && Array.isArray(record.keys) && same(record.keys, keys))
     if (model) {
-      const scoped = this.uncertain.get(this.uncertainKey(keys, agent, model))
+      const scoped = candidates.find((record) => record.model === model)
       if (scoped) return scoped
     }
-    return this.uncertain.get(requestFingerprint(keys, agent)) ?? null
+    return candidates.find((record) => record.model == null) ?? null
   }
   hasUncertainTranscript(keys, agent = "") {
     const fingerprint = requestFingerprint(keys, agent)
     return [...this.uncertain.values()].some((record) => record.fingerprint === fingerprint)
   }
-  clearUncertain(keys, agent = "", model = null) {
-    this.uncertain.delete(requestFingerprint(keys, agent))
-    if (model) this.uncertain.delete(this.uncertainKey(keys, agent, model))
+  // Scoped clearing (bug-hunt D1): only guards for this exact
+  // transcript, agent and model scope are removed. The previous
+  // form always deleted the transcript-wide (unscoped) fingerprint
+  // as well as the model-scoped key, so one turn completing or
+  // reconciling deleted another turn's guard for the same
+  // transcript and permitted a duplicate send: a model-B probe
+  // cleared a keyed turn's unscoped guard, and a keyed completion
+  // cleared a same-transcript probe guard. A model-scoped guard
+  // clears only for its own model; an unscoped guard clears for
+  // null model, or for the owning turn's model recorded at mark
+  // time (ownerModel) — an unscoped guard whose owner model is
+  // unknown is never cleared by a model-scoped call (fail closed).
+  // When the owning entry is known (complete()), only that
+  // entry's own guards clear: a guard recorded for a different
+  // entry, or for an unknown turn (entryId null), survives even
+  // within the same scope. H78-2: every runtime caller that knows
+  // its entry must pass it — a scope-only clear from a caller
+  // reconciling a later same-scope turn resolved the earliest
+  // guard instead, erasing another entry's quarantine while its
+  // own guard stayed (duplicate-send invite for the first turn,
+  // wedge for the second). Without an entry, one call resolves
+  // ONE turn — the earliest matching guard's entry group — so a
+  // scope-only reconciliation clear (only for a caller that just
+  // examined uncertainRecord's earliest record) can never erase a
+  // second unresolved turn's guard for the same transcript
+  // (H59-2); the surviving guard keeps blocking replay until its
+  // own turn is reconciled. Returns the cleared count; a clear
+  // that leaves same-scope guards behind records the exact
+  // why/where/innerStage/nextStep diagnostic for the monitor.
+  clearUncertain(keys, agent = "", model = null, entry = null) {
+    if (!Array.isArray(keys)) return 0
+    const matches = [...this.uncertain].filter(([, record]) => {
+      if (!record || record.agent !== agent
+        || !Array.isArray(record.keys) || !same(record.keys, keys)) return false
+      const scoped = record.model != null
+      return model == null
+        ? !scoped
+        : scoped ? record.model === model : record.ownerModel === model
+    })
+    if (!matches.length) return 0
+    // Mirror uncertainRecord's preference (own-model scoped guard
+    // before a transcript-wide one) so a scope-only clear resolves
+    // the same turn reconciliation just examined, not an older
+    // unscoped guard belonging to another entry.
+    const preferred = model == null ? matches
+      : [...matches.filter(([, record]) => record.model === model),
+        ...matches.filter(([, record]) => record.model == null)]
+    const ownerId = entry ? entry.id : preferred[0][1].entryId ?? null
+    let cleared = 0
+    for (const [key, record] of matches)
+      if ((record.entryId ?? null) === ownerId) {
+        this.uncertain.delete(key); cleared++
+      }
+    const remaining = matches.length - cleared
+    if (remaining > 0) this.lastUncertainClearDiagnostic = {
+      innerStage: "reconcile-uncertain", where: "clearUncertain",
+      why: entry && cleared === 0
+        ? "the reconciled entry owns no uncertain guard in this scope, so no guard was cleared; the same-scope guard belongs to another entry or an unknown turn and keeps blocking replay"
+        : `${cleared} uncertain guard(s) for the reconciled turn cleared; ${remaining} same-scope guard(s) for another turn remain and keep blocking replay until that turn is reconciled`,
+      nextStep: "do-not-resend: reconcile the remaining uncertain turn from its originating tab's evidence before any new dispatch of this transcript"
+    }
+    if (cleared > 0) this._releaseQuarantineIfClear()
+    return cleared
   }
-  complete(entry, keys, answer, assistantMessage = { role: "assistant", content: answer }, { internalToolTurn = false } = {}) {
+  complete(entry, keys, answer, assistantMessage = { role: "assistant", content: answer }, { internalToolTurn = false, alreadyRecorded = false } = {}) {
     // Busy/stale guard: completion is the one write that records
     // the answer, expected history and answer count, so a late or
     // duplicate call must never overwrite a newer turn. The entry
@@ -863,36 +1119,130 @@ export class ConversationPool {
     // already completed (no double count, no answer overwrite).
     const prefixOf = (short, long) => short.length <= long.length
       && short.every((key, index) => key === long[index])
+    const refuse = (detail) => {
+      throw conversationConflict("conflict-completion-state", detail, {
+        dispatchAttempted: false,
+        nextStep: "reconcile the uncertain turn from the originating tab's evidence, then record only that turn's non-empty landed answer; nothing was recorded, cleared or dispatched"
+      })
+    }
+    // Validate the RESULT before any mutation (cycle 60 H59-3):
+    // clearing the uncertain guard first and only then hashing /
+    // keying the answer meant an empty, null or malformed result
+    // erased the replay guard (and half-recorded the entry) even
+    // though no valid answer had landed — the turn could then be
+    // resent. Every derived value is computed up front; a refused
+    // completion changes nothing and keeps the guard.
     if (!entry || this.entries.get(entry.id) !== entry
-      || entry.reservation || entry.retiring
-      || !Array.isArray(keys)
-      || (!internalToolTurn && entry.busy && Array.isArray(entry.inFlightKeys)
-        && entry.inFlightKeys.length
-        && !prefixOf(entry.inFlightKeys, keys)
-        && !prefixOf(keys, entry.inFlightKeys)
-        // Compaction rollover: in-flight keys are the effective
-        // (compacted) key space while completion may present the
-        // host's original keys; the recorded alias binds the two
-        // exact spaces, so either exact match is this turn.
-        && !(entry.compactionAlias
-          && (same(keys, entry.compactionAlias.originalKeys)
-            || same(keys, entry.compactionAlias.effectiveKeys))))
-      || (entry.answers > 0 && Array.isArray(entry.request)
-        && entry.request.length && same(keys, entry.request)))
-      throw new Error("BROWSER_CONVERSATION_CONFLICT")
+      || entry.reservation || entry.retiring)
+      refuse("completion does not belong to a live pooled conversation; the uncertain-turn guard was kept")
+    if (!Array.isArray(keys) || !keys.length
+      || keys.some((key) => typeof key !== "string" || !key))
+      refuse("completion keys are empty or malformed; the uncertain-turn guard was kept")
+    if (typeof answer !== "string" || !answer.trim())
+      refuse("completion answer is empty or malformed; the uncertain-turn guard was kept")
+    if (!assistantMessage || typeof assistantMessage !== "object"
+      || Array.isArray(assistantMessage)
+      || assistantMessage.role !== "assistant"
+      || (typeof assistantMessage.content !== "string"
+        && !(assistantMessage.content == null
+          && Array.isArray(assistantMessage.tool_calls)
+          && assistantMessage.tool_calls.length))
+      || (typeof assistantMessage.content === "string"
+        && !assistantMessage.content.trim()
+        && !(Array.isArray(assistantMessage.tool_calls)
+          && assistantMessage.tool_calls.length)))
+      refuse("completion assistant message is empty or malformed; the uncertain-turn guard was kept")
+    let assistantKey, answerHash
+    try {
+      assistantKey = messageKeys([assistantMessage])[0]
+      answerHash = digest(answer)
+    } catch {
+      refuse("completion result could not be keyed or hashed; the uncertain-turn guard was kept")
+    }
+    if (typeof assistantKey !== "string" || !assistantKey)
+      refuse("completion assistant message is empty or malformed; the uncertain-turn guard was kept")
+    // Stale-key guard (H59-3): while a turn is busy, submitted or
+    // uncertain, only that turn may complete — its keys must
+    // match the in-flight keys or its own uncertain guard
+    // (effective keys may differ from the claimed presented keys
+    // by one), be the exact continuation of the recorded
+    // expected history, or match a recorded compaction alias. A
+    // stale completion for another transcript must not record an
+    // answer over the live/uncertain turn or clear its guard. An
+    // idle entry with no live or uncertain turn keeps the legacy
+    // recording contract (direct pool callers record landed
+    // turns whose presented history they own).
+    const inFlight = Array.isArray(entry.inFlightKeys) ? entry.inFlightKeys : []
+    const expected = Array.isArray(entry.expected) ? entry.expected : []
+    const aliasMatch = !!entry.compactionAlias
+      && (same(keys, entry.compactionAlias.originalKeys)
+        || same(keys, entry.compactionAlias.effectiveKeys))
+    const continuationMatch = expected.length > 0
+      && keys.length === expected.length + 1 && prefixOf(expected, keys)
+    const nearMatch = (other, base = keys) => Array.isArray(other) && other.length > 0
+      && Math.abs(base.length - other.length) <= 1
+      && (prefixOf(other, base) || prefixOf(base, other))
+    const inFlightMatch = nearMatch(inFlight)
+    const guardMatch = [...this.uncertain.values()].some((record) =>
+      record?.entryId === entry.id && nearMatch(record.keys))
+    const liveTurn = entry.busy || entry.submitted
+      || this.isUncertainEntry(entry)
+    if (!internalToolTurn && liveTurn && !aliasMatch
+      && !continuationMatch && !inFlightMatch && !guardMatch)
+      refuse("completion keys are stale for this conversation (they match neither the in-flight/uncertain turn nor the expected history); the uncertain-turn guard was kept")
+    if (entry.answers > 0 && Array.isArray(entry.request)
+      && entry.request.length && same(keys, entry.request))
+      refuse("completion repeats the already-recorded request; the uncertain-turn guard was kept")
     // A recorded completion supersedes any uncertain mark for the same
     // turn (reconciliation after a CAPTCHA-delayed answer landed).
-    this.clearUncertain(keys, entry.agent, entry.model)
+    // Clearing happens only now, after full validation above.
+    this.clearUncertain(keys, entry.agent, entry.model, entry)
+    // Near-match guard clearing (cycle 76 H75-3): validation above
+    // accepts this completion as the in-flight/uncertain turn when
+    // the effective keys differ from the guard keys by one prefix
+    // key (or name the other compaction alias), but clearUncertain
+    // removes exact-key guards only — the guard stayed attached
+    // while a continuation then claimed the entry with the
+    // unresolved guard still in place. Clear exactly this entry's
+    // own guards that the validated completion proves landed:
+    // near-match to the completion keys, near-match to the matched
+    // in-flight keys, or either compaction-alias key set. Another
+    // entry's, an unknown turn's, or an unrelated transcript's
+    // guard is never cleared here.
+    let nearGuardsCleared = 0
+    for (const [guardKey, record] of [...this.uncertain]) {
+      if (record?.entryId !== entry.id || record.agent !== entry.agent
+        || !Array.isArray(record.keys)) continue
+      const provenLanded = nearMatch(record.keys)
+        || (inFlightMatch && nearMatch(record.keys, inFlight))
+        || (aliasMatch && (same(record.keys, entry.compactionAlias.originalKeys)
+          || same(record.keys, entry.compactionAlias.effectiveKeys)))
+      if (provenLanded) { this.uncertain.delete(guardKey); nearGuardsCleared++ }
+    }
+    if (nearGuardsCleared) this.lastUncertainClearDiagnostic = {
+      innerStage: "reconcile-uncertain", where: "complete",
+      why: `validated near-match completion cleared ${nearGuardsCleared} uncertain guard(s) belonging to this conversation; the landed answer is recorded`,
+      nextStep: "the continuation may proceed from the recorded answer; do not resend the completed turn"
+    }
+    this._releaseQuarantineIfClear()
     entry.firstRequestHash ??= this.closedFingerprint(keys, entry.agent, entry.model)
-    entry.request = keys
-    entry.expected = [...keys, messageKeys([assistantMessage])[0]]
+    // Defensive copy (cycle 41 H40-9): aliasing the caller's array
+    // let later caller mutation rewrite the recorded request, so
+    // cached-retry/history validation compared against keys nobody
+    // sent. expected below is already a fresh array.
+    entry.request = [...keys]
+    entry.expected = [...keys, assistantKey]
     entry.answer = answer
-    entry.answerHash = digest(answer)
-    appendAnswerHash(entry, entry.answerHash)
+    entry.answerHash = answerHash
+    // H78-7: a landed answer already recorded exactly once by the
+    // resume path (count + hash) must not be counted/hashed again
+    // when it completes as the final; only the completion fields
+    // (request/expected/answer/message) are written here.
+    if (!alreadyRecorded) appendAnswerHash(entry, entry.answerHash)
     entry.assistantMessage = assistantMessage
     entry.awaitingToolCallId = assistantMessage?.tool_calls?.length === 1
       ? assistantMessage.tool_calls[0].id : null
-    entry.answers++
+    if (!alreadyRecorded) entry.answers++
     entry.lastUsed = this.clock()
   }
   rememberClosed(entry) {
@@ -910,12 +1260,45 @@ export class ConversationPool {
       this._wakeTabWaiter()
     }
   }
+  // One bounded page close (H75-6). Never rejects and never waits
+  // past closeTimeoutMs: a hung/rejecting close records an exact
+  // diagnostic (why/where/innerStage/next step, no page content or
+  // conversation identity) and the caller proceeds, because the
+  // entry was already retired/removed before its tab close.
+  async _closePageBounded(page, where) {
+    if (!page) return "no-page"
+    try { if (page.isClosed()) return "already-closed" } catch { /* close attempt below still bounded */ }
+    let timer = null
+    let closing
+    // Invoke close synchronously (releaseWarm overflow callers
+    // observe the close starting at once); only the wait is bounded.
+    try { closing = Promise.resolve(page.close()) }
+    catch { closing = Promise.reject(new Error("page.close threw")) }
+    const outcome = await Promise.race([
+      closing.then(() => "closed", () => "failed"),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), this.closeTimeoutMs)
+      })
+    ])
+    if (timer) clearTimeout(timer)
+    if (outcome === "timeout" || outcome === "failed") {
+      if (outcome === "timeout") this.pageCloseTimeouts++
+      this.lastPageCloseDiagnostic = {
+        innerStage: "conversation-closed", where,
+        why: outcome === "timeout"
+          ? `page.close did not settle within ${this.closeTimeoutMs}ms during ${where}; the conversation entry was already retired, so the claim proceeded without waiting on the hung tab`
+          : `page.close rejected during ${where}; the conversation entry was already retired, so the claim proceeded`,
+        nextStep: "close the lingering site tab manually if it is still open; do not resend any turn from the retired conversation"
+      }
+    }
+    return outcome
+  }
   async discardUnsubmitted(entry) {
     // The first request was rejected before the single Send click. No
     // website conversation has begun, so reserving this host scope forever
     // would turn a safe retry into a false CLOSED error. Do not use this for
     // a submitted/uncertain turn or any established conversation.
-    if (entry.submitted || entry.answers !== 0 || entry.request.length || entry.expected.length) throw new Error("BROWSER_CONVERSATION_CONFLICT")
+    if (entry.submitted || entry.answers !== 0 || entry.request.length || entry.expected.length) throw conversationConflict("conflict-entry-submitted")
     this.entries.delete(entry.id)
     this.usedScopes.delete(entry.scope)
     entry.answer = ""
@@ -927,7 +1310,7 @@ export class ConversationPool {
     // required, unlike the legacy connected anchor tab (ownPage:false
     // under the deprecated sharedPage flag).
     if (entry.page && (!this.sharedPage || entry.ownPage) && !this.pageSharedWithOther(entry))
-      await entry.page.close().catch(() => {})
+      await this._closePageBounded(entry.page, "discard-unsubmitted")
   }
   async retire(entry, { force = false } = {}) {
     if (!this.entries.has(entry.id)) return false
@@ -939,9 +1322,30 @@ export class ConversationPool {
     // already marked retiring by claim()/create() eviction proceed.
     if (!force && !entry.retiring && this.isLiveEntry(entry)) return false
     if (!force && this.isUncertainEntry(entry) && entry.page && !entry.page.isClosed()) return false
+    // H78-5: force-retiring an uncertain entry (explicit close /
+    // dispose) removes the entry but must preserve quarantine:
+    // its tab is the only evidence of whether the turn landed.
+    // Closing it, or leaving it in the warm pool for the next
+    // probe to navigate home, destroyed that evidence and
+    // invited a resend. The page is quarantined (never warm,
+    // promoted or reused), left open for reconciliation, and
+    // the exact why/where/innerStage/nextStep is recorded. The
+    // uncertain guard records themselves are never cleared here.
+    const uncertainPage = this.isUncertainEntry(entry) && entry.page
+      && !entry.page.isClosed() ? entry.page : null
     this.rememberClosed(entry)
+    if (uncertainPage) {
+      this.warmPages.delete(uncertainPage)
+      this.quarantinedPages.add(uncertainPage)
+      this.lastUncertainRetireDiagnostic = {
+        innerStage: "reconcile-uncertain", where: "retire",
+        why: "force-retired conversation carried an uncertain dispatched turn; its tab was quarantined open as reconciliation evidence instead of being closed or returned to warm reuse, and its uncertain guard was kept",
+        nextStep: "do-not-resend: reconcile the uncertain turn from the quarantined tab's evidence before any new dispatch of that transcript; close that tab manually only after reconciliation"
+      }
+      return true
+    }
     if (entry.page && (!this.sharedPage || entry.ownPage) && !this.pageSharedWithOther(entry))
-      await entry.page.close().catch(() => {})
+      await this._closePageBounded(entry.page, "retire")
     return true
   }
   async sweep() {
@@ -959,7 +1363,7 @@ export class ConversationPool {
       if (page.isClosed()) { this.warmPages.delete(page); continue }
       if (!this.pageHasLiveEntry(page) && this.clock() - releasedAt >= this.idleMs) {
         this.warmPages.delete(page)
-        await page.close().catch(() => {})
+        await this._closePageBounded(page, "sweep-warm")
       }
     }
   }
@@ -996,7 +1400,8 @@ export class ConversationPool {
       }
     }
     await Promise.allSettled([...this.entries.values()].map((entry) => this.retire(entry, { force: true })))
-    for (const page of this.warmPages.keys()) await page.close().catch(() => {})
+    await Promise.allSettled([...this.warmPages.keys()]
+      .map((page) => this._closePageBounded(page, "dispose-warm")))
     this.warmPages.clear()
   }
 }

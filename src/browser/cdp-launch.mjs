@@ -28,8 +28,13 @@ import { resolveBrowserExecutable } from "./browser-executable.mjs"
 // so the endpoint is bound to 127.0.0.1 only, on a fresh random
 // high port per launch, never logged or recorded, and identity-
 // checked (loopback websocket URL on the exact port, expected
-// browser product, spawned child still alive) before Playwright
-// attaches. Residual risk, stated plainly: while the window is
+// browser product, spawned child still alive, and a
+// DevToolsActivePort file written by this launch inside the
+// isolated profile naming exactly that port and browser id)
+// before Playwright attaches. The profile file is the proof that
+// binds the answering endpoint to the child/profile we spawned:
+// a version reply alone can be forged by any local process that
+// won the reserved-port race, so its absence is never tolerated. Residual risk, stated plainly: while the window is
 // open, another local process — including one running as a
 // different local user, since loopback TCP has no per-user
 // boundary — could in principle discover that port by scanning
@@ -41,6 +46,35 @@ import { resolveBrowserExecutable } from "./browser-executable.mjs"
 const LAUNCH_TIMEOUT_MS = 30_000
 const CLOSE_GRACE_MS = 10_000
 const TERMINATE_GRACE_MS = 5_000
+// B6: every asynchronous CDP/launch step is bounded. A hung
+// newBrowserCDPSession()/session.send() previously blocked close()
+// forever (the kill fallback was never reached), and a hung
+// connect/session/reserve/version/filesystem step blocked launch
+// past its deadline. Synchronous calls (spawn, contexts(), kill)
+// cannot be raced and remain a stated residual.
+const CDP_SESSION_TIMEOUT_MS = 5_000
+
+function cdpTimeoutError(innerStage, detail, nextStep) {
+  return Object.assign(new Error(detail), { innerStage, nextStep })
+}
+
+// Race one asynchronous step against its bound. A late settlement
+// is swallowed (never an unhandled rejection); onTimeout lets the
+// caller clean up a value that arrives after the bound.
+function withTimeout(promise, timeoutMs, makeError, onTimeout = null) {
+  const tracked = Promise.resolve(promise)
+  tracked.catch(() => {})
+  let timer
+  return Promise.race([
+    tracked,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        try { onTimeout?.(tracked) } catch { /* cleanup best effort */ }
+        reject(makeError())
+      }, timeoutMs)
+    })
+  ]).finally(() => clearTimeout(timer))
+}
 
 export function browserLaunchArgs(profileDir, port) {
   return [
@@ -99,18 +133,26 @@ export function devToolsActivePortMatches(text, port, version) {
 
 function devToolsVersion(port, timeoutMs = 2_000) {
   return new Promise((resolve) => {
+    let settled = false
+    const finish = (value) => { if (!settled) { settled = true; clearTimeout(deadline); resolve(value) } }
+    // Overall deadline, not socket inactivity: a trickling responder
+    // on the reserved port must not hang launch past timeoutMs.
+    const deadline = setTimeout(() => { request.destroy(); finish(null) }, timeoutMs)
     const request = httpGet(
       { host: "127.0.0.1", port, path: "/json/version", timeout: timeoutMs },
       (response) => {
         let body = ""
         response.setEncoding("utf8")
-        response.on("data", (chunk) => { if (body.length < 65_536) body += chunk })
+        response.on("data", (chunk) => {
+          body += chunk
+          if (body.length > 65_536) { request.destroy(); finish(null) }
+        })
         response.on("end", () => {
-          try { resolve(JSON.parse(body)) } catch { resolve(null) }
+          try { finish(JSON.parse(body)) } catch { finish(null) }
         })
       })
-    request.on("timeout", () => { request.destroy(); resolve(null) })
-    request.on("error", () => resolve(null))
+    request.on("timeout", () => { request.destroy(); finish(null) })
+    request.on("error", () => finish(null))
   })
 }
 
@@ -124,16 +166,31 @@ async function waitForChildExit(child, timeoutMs) {
   ])
 }
 
-async function stopChild(child, browser) {
+async function stopChild(child, browser, cdpTimeoutMs = CDP_SESSION_TIMEOUT_MS) {
   if (child.exitCode !== null || child.signalCode !== null) return
   // Graceful first: Browser.close is Chrome's own shutdown path and
-  // flushes the profile (cookies, clearance, sign-in) to disk.
+  // flushes the profile (cookies, clearance, sign-in) to disk. The
+  // session creation and send are bounded (B6): a hung CDP session
+  // must fall through to signals, never block close() forever.
   if (browser) {
+    let closeAnswered = false
     try {
-      const session = await browser.newBrowserCDPSession()
-      await session.send("Browser.close")
+      await withTimeout(
+        (async () => {
+          const session = await browser.newBrowserCDPSession()
+          await session.send("Browser.close")
+        })(),
+        cdpTimeoutMs,
+        () => cdpTimeoutError("cdp-close-timeout",
+          "browser CDP close did not answer in time; falling back to process signals",
+          "retry the connection; if the browser window stays open, close it manually"))
+      closeAnswered = true
     } catch { /* fall through to signals */ }
-    if (await waitForChildExit(child, CLOSE_GRACE_MS)) return
+    // An answered Browser.close gets the full flush grace; a
+    // failed/hung one gets only a short exit wait before signals,
+    // so close() stays bounded well under the grace period.
+    if (await waitForChildExit(child,
+      closeAnswered ? CLOSE_GRACE_MS : Math.min(CLOSE_GRACE_MS, 500))) return
   }
   try { child.kill() } catch { /* already gone */ }
   if (await waitForChildExit(child, TERMINATE_GRACE_MS)) return
@@ -147,13 +204,15 @@ async function stopChild(child, browser) {
 // only detaches Playwright and leaves Chrome running with the
 // DevTools port open (verified live), which would leak the
 // endpoint and lock the profile against the next launch.
-function wrapContext(context, browser, child) {
+function wrapContext(context, browser, child, cdpTimeoutMs) {
   let closing = null
   return new Proxy(context, {
     get(target, property) {
       if (property === "close") {
         return () => {
-          closing ??= (async () => { await stopChild(child, browser) })()
+          closing ??= (async () => {
+            await stopChild(child, browser, cdpTimeoutMs)
+          })()
           return closing
         }
       }
@@ -178,34 +237,53 @@ export async function launchIsolatedBrowser({
   spawnImpl = spawn, connectImpl = null, fileExists = null,
   reservePortImpl = reserveLoopbackPort,
   versionImpl = devToolsVersion,
-  timeoutMs = LAUNCH_TIMEOUT_MS
+  activePortProofTimeoutMs = 2_000,
+  timeoutMs = LAUNCH_TIMEOUT_MS,
+  cdpTimeoutMs = CDP_SESSION_TIMEOUT_MS
 } = {}) {
   if (!profileDir) throw new Error("BROWSER_LAUNCH_FAILED: no isolated profile")
   // A NaN/non-finite timeout makes every deadline comparison false
   // and the launch loop spin or exit instantly; fall back bounded.
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) timeoutMs = LAUNCH_TIMEOUT_MS
   timeoutMs = Math.min(Math.floor(timeoutMs), 600_000)
+  if (!Number.isFinite(activePortProofTimeoutMs)
+    || activePortProofTimeoutMs < 0)
+    activePortProofTimeoutMs = 2_000
+  activePortProofTimeoutMs = Math.min(
+    Math.floor(activePortProofTimeoutMs), 30_000)
+  if (!Number.isFinite(cdpTimeoutMs) || cdpTimeoutMs <= 0)
+    cdpTimeoutMs = CDP_SESSION_TIMEOUT_MS
+  cdpTimeoutMs = Math.min(Math.floor(cdpTimeoutMs), 60_000)
+  const fsTimeoutMs = Math.min(timeoutMs, CDP_SESSION_TIMEOUT_MS)
+  const boundedFs = (operation, innerStage) => withTimeout(
+    operation, fsTimeoutMs,
+    () => cdpTimeoutError(innerStage,
+      "BROWSER_PROFILE_UNAVAILABLE: the isolated profile filesystem did not answer in time; nothing was launched",
+      "check the profile directory is on a responsive local disk, then reconnect"))
   // Chrome publishes the DevTools port by writing DevToolsActivePort
   // inside the profile; a planted symlink there would redirect that
   // write. The profile directory is owner-only, but refuse the
   // launch rather than follow it (defense in depth).
   const activePortPath = join(profileDir, "DevToolsActivePort")
   try {
-    const stat = await lstat(activePortPath)
+    const stat = await boundedFs(lstat(activePortPath), "cdp-profile-proof-timeout")
     if (stat.isSymbolicLink() || !stat.isFile())
       throw new Error("BROWSER_PROFILE_UNAVAILABLE: profile directory contains an unsafe DevToolsActivePort entry; move the profile aside and reconnect")
     // Remove the stale file from a previous launch so any
     // DevToolsActivePort seen after spawn was written by this
     // launch and can be exact-matched against the endpoint.
-    await unlink(activePortPath)
+    await boundedFs(unlink(activePortPath), "cdp-profile-proof-timeout")
   } catch (error) {
     if (error?.code !== "ENOENT") throw error
   }
-  const executable = await resolveBrowserExecutable({
+  const executable = await withTimeout(resolveBrowserExecutable({
     channel, executablePath, platform, env, fileExists,
     bundledExecutablePath: channel === "chromium" && !executablePath
       ? chromium.executablePath() : null
-  })
+  }), timeoutMs,
+  () => cdpTimeoutError("cdp-executable-resolve-timeout",
+    "browser executable discovery did not answer in time; nothing was launched",
+    "check the installed Chrome/Edge and local disk, then reconnect"))
   if (!executable)
     throw new Error(`BROWSER_EXECUTABLE_MISSING: Executable doesn't exist for channel ${channel}`)
   const connect = connectImpl
@@ -218,7 +296,22 @@ export async function launchIsolatedBrowser({
   // another process makes the new child exit without an endpoint:
   // that is classified, not retried into a second window.
   for (let attempt = 0; attempt < 3; attempt++) {
-    const port = await reservePortImpl()
+    // Each attempt needs its own proof: a DevToolsActivePort left
+    // by a stopped earlier attempt names that attempt's port/id
+    // and would read as a mismatch (or worse, a stale exact match
+    // if a port were reused) for this one.
+    try {
+      const stat = await boundedFs(lstat(activePortPath), "cdp-profile-proof-timeout")
+      if (stat.isSymbolicLink() || !stat.isFile())
+        throw new Error("BROWSER_PROFILE_UNAVAILABLE: profile directory contains an unsafe DevToolsActivePort entry; move the profile aside and reconnect")
+      await boundedFs(unlink(activePortPath), "cdp-profile-proof-timeout")
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error
+    }
+    const port = await withTimeout(Promise.resolve().then(() => reservePortImpl()), timeoutMs,
+      () => cdpTimeoutError("cdp-reserve-port-timeout",
+        "reserving a loopback DevTools port did not answer in time; nothing was launched",
+        "retry the connection; check local firewall or security software if it persists"))
     const child = spawnImpl(executable, browserLaunchArgs(profileDir, port), {
       stdio: ["ignore", "pipe", "pipe"], env, windowsHide: false
     })
@@ -234,14 +327,21 @@ export async function launchIsolatedBrowser({
     while (Date.now() < deadline) {
       if (spawnError) break
       if (child.exitCode !== null || child.signalCode !== null) break
-      version = await versionImpl(port)
+      // Bound each probe by the launch deadline itself: a hung
+      // version step must not outlive it (the default probe has
+      // its own 2 s bound; injected/custom steps may not).
+      version = await withTimeout(Promise.resolve().then(() => versionImpl(port)),
+        Math.max(1, deadline - Date.now()),
+        () => cdpTimeoutError("cdp-version-timeout",
+          "browser DevTools version probe did not answer in time",
+          "retry the connection")).catch(() => null)
       if (version && validDevToolsVersion(version, port)) break
       version = null
-      await delay(100)
+      await delay(Math.min(100, Math.max(0, deadline - Date.now())))
     }
     if (!version) {
       const exited = child.exitCode !== null || child.signalCode !== null
-      await stopChild(child, null)
+      await stopChild(child, null, cdpTimeoutMs)
       if (spawnError?.code === "ENOENT")
         throw new Error(`BROWSER_EXECUTABLE_MISSING: Executable doesn't exist for channel ${channel}`)
       lastError = new Error(exited
@@ -254,42 +354,108 @@ export async function launchIsolatedBrowser({
       continue
     }
     // Bind the answering endpoint to the spawned child before
-    // attaching: the child must still be alive (a dead child with
-    // an answering port means another process won the bind race),
-    // and a DevToolsActivePort written by this launch must name
-    // exactly this port and browser id. Absence after a short
-    // grace is tolerated (some builds publish late/never) only
-    // with the child alive and the version identity already exact.
+    // attaching. Child-alive plus a well-shaped version reply is
+    // NOT proof: a local process that won the release/bind race
+    // on the reserved port can forge that reply while our child
+    // stays alive without a DevTools endpoint. The proof is the
+    // DevToolsActivePort file this launch wrote inside the
+    // owner-only isolated profile (the stale file was removed
+    // before spawn), exact-matching this port and browser id; a
+    // process that merely holds the port cannot write it there.
+    // Absent, incomplete, mismatched or symlink-swapped proof is
+    // never attached to: stop the child and retry on a fresh
+    // random port, which heals a bind race, then fail with the
+    // exact reason. A dead child is not retried (profile already
+    // open elsewhere must not spawn a second window).
     {
-      let activePortText = null
-      for (let i = 0; i < 10; i++) {
-        activePortText = await readFile(activePortPath, "utf8")
-          .catch(() => null)
-        if (activePortText) break
+      const proofDeadline = Date.now() + activePortProofTimeoutMs
+      let proof = "absent"
+      for (;;) {
+        if (child.exitCode !== null || child.signalCode !== null
+          || spawnError) { proof = "child-gone"; break }
+        let text = null
+        try {
+          const proofBoundMs = Math.max(1, proofDeadline - Date.now())
+          const stat = await withTimeout(lstat(activePortPath), proofBoundMs,
+            () => cdpTimeoutError("cdp-profile-proof-timeout",
+              "profile proof check did not answer in time", "retry"))
+          if (stat.isSymbolicLink() || !stat.isFile())
+            proof = "unsafe"
+          else text = await withTimeout(readFile(activePortPath, "utf8"),
+            Math.max(1, proofDeadline - Date.now()),
+            () => cdpTimeoutError("cdp-profile-proof-timeout",
+              "profile proof read did not answer in time", "retry"))
+        } catch { text = null }
+        if (proof === "unsafe") break
+        if (text !== null
+          && devToolsActivePortMatches(text, port, version)) {
+          proof = "exact"; break
+        }
+        if (text !== null) {
+          // A complete two-line file naming another port/id is a
+          // mismatch, not a partial write still in flight.
+          const lines = text.split(/\r?\n/)
+            .map((line) => line.trim()).filter(Boolean)
+          if (lines.length >= 2) { proof = "mismatch"; break }
+          proof = "incomplete"
+        }
+        if (Date.now() >= proofDeadline) break
         await delay(50)
       }
-      const childAlive = child.exitCode === null
-        && child.signalCode === null && !spawnError
-      if (!childAlive || (activePortText
-        && !devToolsActivePortMatches(activePortText, port, version))) {
-        await stopChild(child, null)
-        throw new Error("browser DevTools endpoint identity did not match the spawned browser process; refusing to attach")
+      if (proof !== "exact") {
+        await stopChild(child, null, cdpTimeoutMs)
+        const why = proof === "child-gone"
+          ? "the spawned browser process exited while another process answered on its DevTools port"
+          : proof === "mismatch"
+          ? "the DevToolsActivePort profile proof names a different port or browser id than the endpoint that answered"
+          : proof === "unsafe"
+          ? "the DevToolsActivePort profile proof is a symlink or non-file entry"
+          : "no DevToolsActivePort profile proof appeared for this launch, so the process answering on the DevTools port is unproven";
+        lastError = new Error(
+          "browser DevTools endpoint identity did not match the "
+          + `spawned browser process: ${why}; refusing to attach `
+          + "to an unproven endpoint. Close any other browser "
+          + "using this profile, then reconnect")
+        if (proof === "child-gone" || proof === "unsafe")
+          throw lastError
+        continue
       }
     }
     let browser
     try {
       if (child.exitCode !== null || child.signalCode !== null)
         throw new Error("browser process exited before attach")
-      browser = await connect(`http://127.0.0.1:${port}`)
+      // Bounded attach (B6): the default connectOverCDP carries
+      // timeoutMs, but the bound is enforced here for every
+      // connect step. A browser arriving after the bound is
+      // stopped, never leaked with its DevTools port open.
+      browser = await withTimeout(
+        Promise.resolve().then(() => connect(`http://127.0.0.1:${port}`)),
+        timeoutMs,
+        () => cdpTimeoutError("cdp-attach-timeout",
+          "browser DevTools attach did not answer in time; the spawned browser was stopped and nothing was dispatched",
+          "close any other browser using this profile, then reconnect"),
+        (late) => {
+          late.then((lateBrowser) =>
+            stopChild(child, lateBrowser, cdpTimeoutMs)).catch(() => {})
+        })
       const contexts = browser.contexts()
       if (contexts.length !== 1)
         throw new Error("browser did not expose exactly one default context")
       // Downloads stay refused, as with acceptDownloads: false.
-      const session = await browser.newBrowserCDPSession()
-      await session.send("Browser.setDownloadBehavior", { behavior: "deny" })
-      return wrapContext(contexts[0], browser, child)
+      // Session creation and send are bounded (B6).
+      await withTimeout(
+        (async () => {
+          const session = await browser.newBrowserCDPSession()
+          await session.send("Browser.setDownloadBehavior", { behavior: "deny" })
+        })(),
+        cdpTimeoutMs,
+        () => cdpTimeoutError("cdp-session-timeout",
+          "browser CDP session setup did not answer in time; the spawned browser was stopped and nothing was dispatched",
+          "close any other browser using this profile, then reconnect"))
+      return wrapContext(contexts[0], browser, child, cdpTimeoutMs)
     } catch (error) {
-      await stopChild(child, browser ?? null)
+      await stopChild(child, browser ?? null, cdpTimeoutMs)
       throw error
     }
   }

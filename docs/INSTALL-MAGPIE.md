@@ -1,7 +1,6 @@
 # Install MaxRouter (experimental build) in Magpie
 
-This is an experimental browser-only build, not eight accepted live integrations. Current version is **0.8** (unreleased; live Windows proof still owed) and the latest published release is **0.7**; the GitHub release carries the exact tarball (`maxrouter-0.7.tgz`) and SBOM, and npm publication is off unless explicitly enabled in the repository's release configuration — do not install by registry name. The `github:ali-shortcuts/maxrouter` install string exists, but that route has **not been verified in Magpie** and Magpie documents no stable on-disk plugin directory, so it gives no path to the bundled `extension/` folder, setup script or CLI. The documented routes are therefore the release tarball and the git clone below, which keep those files at a known path. The already-open-Chrome/Edge tab mode is the default Connect path: after installing the plugin, do the one-time extension setup in [EXISTING-BROWSER.md](EXISTING-BROWSER.md#install) (works from a git clone, no release tarball needed). Current evidence is in [READINESS.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/READINESS.md) and the [seven-site audit](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/SEVEN-SITE-COMPLETION-AUDIT.md).
-This is an experimental browser-only build, not eight accepted live integrations. Current version is **0.8** (integrated, not yet released) and the latest published release is **0.7**; the v0.7 GitHub release carries the exact latest-release tarball (`maxrouter-0.7.tgz`) and SBOM, and npm publication is off unless explicitly enabled in the repository's release configuration — do not install by registry name. The `github:ali-shortcuts/maxrouter` install string exists, but that route has **not been verified in Magpie** and Magpie documents no stable on-disk plugin directory, so it gives no path to the bundled `extension/` folder, setup script or CLI. The documented routes are therefore the latest-release tarball (0.7, not the current 0.8) and the git clone below (current 0.8 source), which keep those files at a known path. Until v0.8 is published there is no `maxrouter-0.8.tgz` release download; do not rename the 0.7 tarball or its folder to 0.8. The already-open-Chrome/Edge tab mode is the default Connect path: after installing the plugin, do the one-time extension setup in [EXISTING-BROWSER.md](EXISTING-BROWSER.md#install) (works from a git clone, no release tarball needed). Current evidence is in [READINESS.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/READINESS.md) and the [seven-site audit](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/SEVEN-SITE-COMPLETION-AUDIT.md).
+This is an experimental browser-only build, not eight accepted live integrations. Current version is **0.8** (latest release: 0.8); live Windows retest still owed after updating (no flawless claim is made); the v0.8 GitHub release (released 2026-12-28) carries the exact release tarball (`maxrouter-0.8.tgz`) and SBOM — download `maxrouter-0.8.tgz` from the v0.8 GitHub release — and npm publication is off unless explicitly enabled in the repository's release configuration — do not install by registry name. The `github:ali-shortcuts/maxrouter` install string exists, but that route has **not been verified in Magpie** and Magpie documents no stable on-disk plugin directory, so it gives no path to the bundled `extension/` folder, setup script or CLI. The documented routes are therefore the release tarball (download `maxrouter-0.8.tgz` from the v0.8 GitHub release) and the git clone below (current 0.8 source), which keep those files at a known path. The already-open-Chrome/Edge tab mode is the default Connect path: after installing the plugin, do the one-time extension setup in [EXISTING-BROWSER.md](EXISTING-BROWSER.md#install) (works from a git clone, no release tarball needed). Current evidence is in [READINESS.md](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/READINESS.md) and the [seven-site audit](https://github.com/ali-shortcuts/maxrouter/blob/main/docs/SEVEN-SITE-COMPLETION-AUDIT.md).
 
 ## Requirements and backup
 
@@ -56,20 +55,20 @@ Choose only the command matching that installation; do not remove all plugins, u
 
 `magpie plugin add` and `magpie plugin rm <spec>` follow the existing host interface (the latter is also documented by [this Magpie plugin migration example](https://github.com/harwinvoid/magpie-plugin-qwenwork#readme)). The actual Magpie executable is not installed in this test environment, so these host commands have **not** been executed or version-certified here. If an installed version does not offer `rm`, use its Plugins UI to remove only the old Multiverse entry; do not invent a destructive alternative. No universal Magpie config path or restart subcommand is assumed.
 
-## Install the latest-release tarball (0.7), not the registry release
+## Install the release tarball (0.8), not the registry release
 
-This route installs the latest published release, **0.7 — not the
-current 0.8**, which has no release tarball until v0.8 is published.
-On Windows (PowerShell), download `maxrouter-0.7.tgz` from the v0.7
-GitHub release into Downloads, then extract it into a permanent
+This route installs **0.8**, the latest published release
+(released 2026-12-28). On Windows (PowerShell), download
+`maxrouter-0.8.tgz` from the v0.8 GitHub release into
+Downloads, then extract it into a permanent
 dedicated directory, install its runtime dependencies (an extracted
 tarball has no `node_modules/`), and register that folder with Magpie:
 
 ```powershell
-New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.7" | Out-Null
-tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.7.tgz" -C "$env:USERPROFILE\maxrouter-0.7"
-npm install --prefix "$env:USERPROFILE\maxrouter-0.7\package" --omit=dev --ignore-scripts --no-audit --no-fund
-magpie plugin add "$env:USERPROFILE\maxrouter-0.7\package"
+New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.8" | Out-Null
+tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.8.tgz" -C "$env:USERPROFILE\maxrouter-0.8"
+npm install --prefix "$env:USERPROFILE\maxrouter-0.8\package" --omit=dev --ignore-scripts --no-audit --no-fund
+magpie plugin add "$env:USERPROFILE\maxrouter-0.8\package"
 ```
 
 Keep that folder where it is: the already-open-browser extension is
@@ -94,7 +93,10 @@ magpie plugin add "$env:USERPROFILE\maxrouter"
 ```
 
 `npm ci` installs the dependencies and builds `dist/` (via the
-`prepare` script). This clone route is also a first-class route for
+`prepare` script, `scripts/prepare.mjs`: it builds when the
+TypeScript compiler is installed, skips the build when a complete
+prebuilt `dist/` already ships in a release tarball, and otherwise
+fails with the exact cause and next step). This clone route is also a first-class route for
 the already-open-Chrome/Edge setup: the extension folder is
 `%USERPROFILE%\maxrouter\extension` and the setup script is
 `%USERPROFILE%\maxrouter\scripts\setup-existing-browser.mjs`.
@@ -102,8 +104,9 @@ the already-open-Chrome/Edge setup: the extension folder is
 The following POSIX-shell commands are the tarball equivalent on a
 POSIX host, using a permanent dedicated directory. Run from the source
 checkout after packing the current 0.8 source, or replace `TARBALL`
-with the absolute downloaded latest-release archive path and use the
-matching `maxrouter-0.7` names for that 0.7 archive:
+with the absolute path of `maxrouter-0.8.tgz` downloaded from
+the v0.8 GitHub release, and use the matching
+`maxrouter-0.8` names for that 0.8 archive:
 
 ```sh
 TARBALL="$PWD/maxrouter-0.8.tgz"
@@ -132,10 +135,10 @@ After replacement, choose the intended provider and connection method in the act
 ## Offline check and expected status
 
 Run the installed CLI without a registry lookup. On Windows, for the
-extracted latest-release (0.7) tarball route above:
+extracted 0.8 release-tarball route above:
 
 ```powershell
-node "$env:USERPROFILE\maxrouter-0.7\package\bin\maxrouter.mjs" doctor --json
+node "$env:USERPROFILE\maxrouter-0.8\package\bin\maxrouter.mjs" doctor --json
 ```
 
 For a git-clone install, use
@@ -148,7 +151,7 @@ node "$INSTALL_ROOT/node_modules/maxrouter/bin/maxrouter.mjs" doctor --json
 
 - Exactly eight sites: `duckai`, `g4f`, `askai`, `t3-chat`, `gemma`, `infinall`, `arena`, `deepseek` — one legacy provider entry each (Account 1, registered only while slot 1 is enabled once an account registry exists; a legacy-only install with no registry keeps all eight), plus a per-account entry for each enabled account in slots 2–5 (predeclared slot exports; absent/disabled slots register nothing). Add accounts with `maxrouter accounts add <site> --label <label>`, then restart Magpie so the new entry appears; connect it from its own entry or `maxrouter connect <site> --account <slot>`. See [ACCOUNTS.md](ACCOUNTS.md).
 - Two host entries each. By default both are the existing-browser tab flow (no cookie paste, no Confirm tab): Connect opens the site as a tab in your already-open Chrome/Edge, you sign in manually there, and models are discovered in the background and listed automatically. Only with explicit `"existingBrowser": false` for a site (or an account-slot entry) do the entries become browser/permitted guest and **Paste own site cookies** on the isolated profile; where the host supports prompts, that option two requests one masked own-site cookie value (name=value or bounded JSON) and validates it before launching the isolated website browser, with a nonce-protected local-helper fallback. No Google flow or file picker is automated in either mode.
-- Live status (2026-12-21): Gemma guest (10 models, chat + follow-up + agent read/write/Done) and Duck.ai guest (6 models, one dispatch, exact reply, no 418) are live-proven in the Muse environment; Duck.ai on the owner's Windows/browser is still unproven. Arena/DeepSeek drivers are built pending the owner's manual sign-in; G4F/T3 candidate drivers fail closed; AskAI/Infinall are gated. See READINESS.md for per-site evidence and remaining gates.
+- Live-status evidence (2026-12-21; no newer live proof is claimed): Gemma guest (10 models, chat + follow-up + agent read/write/Done) and Duck.ai guest (6 models, one dispatch, exact reply, no 418) are live-proven in the Muse environment; Duck.ai on the owner's Windows/browser is still unproven. Arena/DeepSeek drivers are built pending the owner's manual sign-in; G4F/T3 candidate drivers fail closed; AskAI/Infinall are gated. See READINESS.md for per-site evidence and remaining gates.
 - Unmapped sites (G4F/AskAI/T3/Infinall) open their tab in the default mode and allow manual sign-in, then fail closed with `EXISTING_BROWSER_SITE_UNSUPPORTED` and zero models until a reviewed driver exists. Repeating login cannot supply a missing map.
 - A chat map without a reviewed model picker cannot discover models or confirm a session. Discovery fails with `BROWSER_CATALOGUE_UNAVAILABLE`; there is no synthetic `current` model.
 - `doctor` probes the extension bridge (`existing-browser-bridge` check) and otherwise stays offline; exit code 1 is expected while setup/mappings are incomplete. A present map does not prove browser installation, website access or live chat. All `liveChatVerified` values remain false.

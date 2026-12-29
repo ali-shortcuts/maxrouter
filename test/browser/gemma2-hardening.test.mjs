@@ -30,6 +30,16 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 // answer is landing). Every other read stays healthy.
 function pollPage({ challengeAfterSend = "ok", busyForever = false } = {}) {
   const state = { composerValue: "", answers: [], sent: 0 }
+  // Persistent composer element + evaluate argument, as Playwright
+  // presents them; the identity stamp (H61-6, 7117517f) fails
+  // closed on a fresh node per evaluate.
+  const composerNode = {
+    isContentEditable: false,
+    get value() { return state.composerValue },
+    set value(next) { state.composerValue = next },
+    get innerText() { return state.composerValue },
+    set innerText(next) { state.composerValue = next }
+  }
   const control = (extra = {}) => {
     const locator = {
       filter: () => locator, first: () => locator,
@@ -37,10 +47,7 @@ function pollPage({ challengeAfterSend = "ok", busyForever = false } = {}) {
       isEditable: async () => true, isEnabled: async () => true,
       click: async () => {}, focus: async () => {},
       getAttribute: async () => null, innerText: async () => "",
-      evaluate: async (fn) => fn({
-        isContentEditable: false, value: state.composerValue,
-        innerText: state.composerValue
-      }),
+      evaluate: async (fn, arg) => fn(composerNode, arg),
       evaluateAll: async (fn) => fn([]),
       ...extra
     }

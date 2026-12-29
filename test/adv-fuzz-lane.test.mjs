@@ -230,8 +230,11 @@ test("monitor taxonomy: code and error classifiers agree on exact families", () 
     ["BROWSER_TOOL_CALL_INVALID", "tool"],
     ["BROWSER_TOOL_RESULT_SPILL_REQUIRED", "tool"],
     ["ARENA_SWITCH_PENDING_TOOL_CALL", "tool"],
-    ["BROWSER_CONVERSATION_BUSY", "timeout"],
-    ["BROWSER_SESSION_CAPACITY", "timeout"],
+    ["BROWSER_CONVERSATION_BUSY", "conversation-state"],
+    // fabb6f58 (cycle 19 Z4): session capacity is transient with
+    // exact session-capacity/restart guidance in both classifiers,
+    // never the generic timeout family.
+    ["BROWSER_SESSION_CAPACITY", "transient"],
     ["BROWSER_UNSUPPORTED_PARAMETER", "invalid-request"],
     ["EXISTING_BROWSER_SITE_UNSUPPORTED", "discovery"],
     ["INVALID_BROWSER_EXECUTABLE", "launch"],

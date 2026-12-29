@@ -193,24 +193,27 @@ test("OpenCode adapter forwarding is capability-blind to the provider fetch (whi
     try {
       expect(host.inventory().models[0].capabilities.tools).toBe(advertised)
       const body = hostBody(host.entry.id)
-      for (const kind of ["primary", undefined]) {
-        const event = hostEvent(kind, body)
-        await host.hooksReg["http.request"](event)
-        expect(event.response.status).toBe(200)
-      }
+      const primary = hostEvent("primary", body)
+      await host.hooksReg["http.request"](primary)
+      expect(primary.response.status).toBe(200)
       // Byte-identical forwarding: system prompt, tool schemas,
       // tool_choice, parallel flag and the correlated tool result all
       // reach the provider fetch exactly as the host sent them,
       // regardless of the advertised capability. Sequentializing
       // parallel calls is the bridge layer's job, not stripping here.
-      expect(host.seen).toEqual([JSON.stringify(body), JSON.stringify(body)])
+      expect(host.seen).toEqual([JSON.stringify(body)])
       // Auxiliary kinds never become website turns and never see tools.
-      for (const kind of ["compaction", "title", "generate"]) {
+      // A missing kind cannot prove a primary turn either (H57-5), so
+      // it fails closed the same way instead of dispatching.
+      for (const kind of ["compaction", "title", "generate", undefined]) {
         const event = hostEvent(kind, body)
         await host.hooksReg["http.request"](event)
         expect(event.response.status).toBe(400)
+        const error = (await event.response.json()).error
+        expect(error.code).toBe("BROWSER_UNSUPPORTED_PARAMETER")
+        expect(error.dispatch_attempted).toBe(false)
       }
-      expect(host.seen).toHaveLength(2)
+      expect(host.seen).toHaveLength(1)
       // No adapter step limit and no host retry: many sequential
       // primary turns forward, every retry is vetoed. Step budgets
       // belong to the host agent config and the runtime guard
@@ -223,7 +226,7 @@ test("OpenCode adapter forwarding is capability-blind to the provider fetch (whi
         await host.hooksReg["retry"](retry)
         expect(retry.decision).toEqual({ retry: false })
       }
-      expect(host.seen).toHaveLength(32)
+      expect(host.seen).toHaveLength(31)
     } finally { await host.cleanup() }
   }
   expect(DEFAULT_MAX_TOOL_STEPS).toBe(256)
@@ -243,11 +246,14 @@ const dshBase = {
 
 test("DSH advertisement carries no tool-capability field at any tier", () => {
   const catalog = [
-    { id: `ui2-${"a".repeat(32)}`, name: "Untested" },
-    { id: `ui2-${"b".repeat(32)}`, name: "Proven", modelTestFlags: flagsAt(4) }
+    // A bare "Untested" name is capability-suffix text and is
+    // stripped to unnamed (anti-forgery), so the fixture label is
+    // a plain site label; tier state rides the structured fields.
+    { id: `ui2-${"a".repeat(32)}`, name: "Plain Model" },
+    { id: `ui2-${"b".repeat(32)}`, name: "Proven Model", modelTestFlags: flagsAt(4) }
   ]
   const infos = modelInfosFromCatalog("maxrouter-gemma", catalog)
-  expect(infos.map((m) => m.name)).toEqual(["Untested", "Proven"])
+  expect(infos.map((m) => m.name)).toEqual(["Plain Model", "Proven Model"])
   // No tools/tool_call/context field is invented for either tier, so
   // DSH tool offering cannot be gated by this adapter's claim; the
   // active ToolSchema[] in each request is the only tool signal.

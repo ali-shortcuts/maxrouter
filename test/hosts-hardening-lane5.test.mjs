@@ -111,11 +111,16 @@ test("DSH routes reject prototype keys; account ui3 rows list and resolve", () =
     accountSlot: accountId, site: "duckai", value: "x", name: "Model x" })
   const optIn = { modelId: identity.id, acknowledged: "enable tools (untested)",
     issuedAt: NOW - HOUR, expiresAt: NOW + HOUR }
-  const catalog = [{ id: identity.id, name: "Model x", toolOptIn: optIn }]
-  const [info] = modelInfosFromCatalog("maxrouter-duckai", catalog, NOW)
+  // A ui3 row binds only to its own account route, carrying its
+  // verified identity; the unsuffixed route lists ui2/legacy only.
+  const catalog = [{ id: identity.id, name: "Model x", toolOptIn: optIn,
+    identity: { site: "duckai", value: "x", accountId } }]
+  const route = `maxrouter-duckai--${accountId}`
+  const [info] = modelInfosFromCatalog(route, catalog, NOW)
   expect(info.id).toBe(identity.id)
   expect(info.name).toBe("Model x")
-  expect(resolvedModelFromCatalog("maxrouter-duckai", identity.id, catalog, NOW).id)
+  expect(modelInfosFromCatalog("maxrouter-duckai", catalog, NOW)).toEqual([])
+  expect(resolvedModelFromCatalog(route, identity.id, catalog, NOW).id)
     .toBe(identity.id)
 })
 

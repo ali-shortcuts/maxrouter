@@ -1,6 +1,7 @@
 import { test, expect } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync }
+  from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -16,7 +17,14 @@ import { createMcpServer, mcpStartupFailureCode }
 // MCP tools and every host entry stay registered.
 
 test("config types document absent/true as the existing-browser default", () => {
-  for (const path of ["../src/config.ts", "../dist/config.d.ts"]) {
+  // src/config.ts is always checked. dist/ is gitignored build
+  // output, absent in a fresh checkout before `bun run build`, so
+  // the built declaration is checked exactly when it exists (same
+  // dist-absent handling as bug-hunt-cycle2-selfupdate).
+  const paths = ["../src/config.ts"]
+  if (existsSync(new URL("../dist/config.d.ts", import.meta.url)))
+    paths.push("../dist/config.d.ts")
+  for (const path of paths) {
     const text = readFileSync(new URL(path, import.meta.url), "utf8")
     expect(text).toContain("absent or true")
     expect(text).toContain("Only an explicit")

@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test"
+import { readFileSync } from "node:fs"
 import {
   TOOL_CALL_OPEN, TOOL_CALL_CLOSE, MAX_TOOL_ARGUMENT_BYTES, MAX_TOOL_CALL_REPAIRS,
   normalizeToolRequest, toolCallInstructions, parseSiteToolCall,
@@ -80,6 +81,13 @@ test("marker text inside an argument string value round-trips exactly", () => {
   const content = `protocol doc:\n${TOOL_CALL_OPEN}\n{"name":"x"}\n${TOOL_CALL_CLOSE}\nend`
   const parsed = parseSiteToolCall(call("write_file", { path: "doc.md", content }), policy())
   expect(JSON.parse(parsed.function.arguments).content).toBe(content)
+})
+
+test("marker escaping covers backslash and every regex special (CodeQL)", () => {
+  const source = readFileSync(new URL(
+    "../../src/browser/tool-calls.mjs", import.meta.url), "utf8")
+  expect(source).toContain(
+    "marker.replace(/[.*+?^${}()|[\\]\\\\]/g")
 })
 
 test("parallel-call attempt is precise: nothing executes, nothing is silently dropped", () => {

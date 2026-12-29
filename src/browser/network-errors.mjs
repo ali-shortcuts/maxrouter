@@ -106,7 +106,9 @@ const TOKEN_CLASSES = Object.freeze({
   ECONNREFUSED: "BROWSER_NETWORK_CONNECTION_REFUSED",
   ECONNRESET: "BROWSER_NETWORK_CONNECTION_RESET",
   ECONNABORTED: "BROWSER_NETWORK_CONNECTION_RESET",
-  EPIPE: "BROWSER_NETWORK_CONNECTION_RESET",
+  // U10: EPIPE is a broken local pipe (browser/host process), not
+  // evidence about the internet connection or system proxy, so it
+  // deliberately has no network class and stays generic.
   ENOTFOUND: "BROWSER_NETWORK_DNS_FAILED",
   EAI_AGAIN: "BROWSER_NETWORK_DNS_FAILED",
   ETIMEDOUT: "BROWSER_NETWORK_CONNECTION_TIMEOUT",
@@ -123,9 +125,12 @@ const TOKEN_CLASSES = Object.freeze({
 // `net::ERR_*` only at a boundary a browser error uses (start, space,
 // quote, bracket, colon-space from Playwright's prefix). A token
 // after `=`, `&`, `?` or `/` is URL text, not browser evidence.
-const TOKEN_RE = /(?:^|[\s"'([{])net::(ERR_[A-Z0-9_]+)/g
-const MAX_MESSAGE_CHARS = 4096
+// U10: the whole message is scanned (indexOf loop, linear in a
+// string already in memory, matches bounded): truncating at a
+// fixed prefix hid a second conflicting class past the cut and
+// classified an ambiguous error as whichever class came first.
 const MAX_CAUSE_DEPTH = 3
+const MAX_TOKEN_MATCHES = 64
 
 function classesOf(error, depth, found) {
   if (!error || typeof error !== "object" || depth > MAX_CAUSE_DEPTH) return
@@ -133,11 +138,26 @@ function classesOf(error, depth, found) {
     && Object.hasOwn(TOKEN_CLASSES, error.code))
     found.add(TOKEN_CLASSES[error.code])
   if (typeof error.message === "string") {
-    const message = error.message.slice(0, MAX_MESSAGE_CHARS)
-    for (const match of message.matchAll(TOKEN_RE)) {
-      if (Object.hasOwn(TOKEN_CLASSES, match[1]))
-        found.add(TOKEN_CLASSES[match[1]])
+    const message = error.message
+    let index = 0, matches = 0
+    while (matches < MAX_TOKEN_MATCHES) {
+      const at = message.indexOf("net::ERR_", index)
+      if (at < 0) break
+      index = at + 5
+      const before = at === 0 ? "" : message[at - 1]
+      if (before && !/[\s"'([{]/.test(before)) continue
+      const name = /^ERR_[A-Z0-9_]+/.exec(message.slice(at + 5, at + 69))?.[0]
+      if (!name) continue
+      matches++
+      if (Object.hasOwn(TOKEN_CLASSES, name))
+        found.add(TOKEN_CLASSES[name])
+      if (found.size > 1) return
     }
+    // More token-shaped evidence than the bounded scan examined:
+    // ambiguity cannot be ruled out, so classify as nothing.
+    if (matches >= MAX_TOKEN_MATCHES
+      && message.indexOf("net::ERR_", index) >= 0)
+      found.add("BROWSER_NETWORK_AMBIGUOUS")
   }
   if (error.cause && error.cause !== error)
     classesOf(error.cause, depth + 1, found)
@@ -150,5 +170,6 @@ function classesOf(error, depth, found) {
 export function classifyNetworkError(error) {
   const found = new Set()
   try { classesOf(error, 0, found) } catch { return null }
-  return found.size === 1 ? [...found][0] : null
+  const only = found.size === 1 ? [...found][0] : null
+  return only && only !== "BROWSER_NETWORK_AMBIGUOUS" ? only : null
 }

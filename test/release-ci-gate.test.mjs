@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test"
+import { readFileSync } from "node:fs"
 import {
   REQUIRED_CHECKS, evaluateCheckRuns, parseCheckRunsTsv,
 } from "../scripts/release-ci-gate.mjs"
@@ -12,7 +13,7 @@ const skippedDuplicates = (startId) => REQUIRED_CHECKS.map((name, i) => ({
 
 test("release gate: green main checks pass", () => {
   expect(evaluateCheckRuns(green()).ok).toBe(true)
-  expect(REQUIRED_CHECKS.length).toBe(22)
+  expect(REQUIRED_CHECKS.length).toBe(23)
 })
 
 test("release gate: skipped tag duplicates do not supersede green main checks", () => {
@@ -52,6 +53,31 @@ test("release gate: failure then successful rerun passes, missing blocks", () =>
   expect(evaluateCheckRuns(rows).ok).toBe(true)
   expect(evaluateCheckRuns(green(1).slice(1)).ok).toBe(false)
   expect(evaluateCheckRuns([]).bad.length).toBe(REQUIRED_CHECKS.length)
+})
+
+test("release gate: every required check is a name ci.yml produces", () => {
+  // A required name no workflow produces can never go green, so the
+  // release gate would refuse every commit. Derive the produced
+  // check names from ci.yml itself (matrix expansions included) and
+  // require the gate's list to be a subset, so renaming a CI job
+  // without updating the gate fails here, not at release time.
+  const ci = readFileSync(
+    new URL("../.github/workflows/ci.yml", import.meta.url), "utf8")
+    .replace(/\r\n/g, "\n")
+  const produced = new Set()
+  for (const m of ci.matchAll(/- os: (\S+)\n\s+node: (\d+)/g))
+    produced.add(`unit (${m[1]}, node ${m[2]})`)
+  for (const m of ci.matchAll(/label: ((?:ui|files)-\d+\/\d+)/g))
+    produced.add(`real Chromium ${m[1]}, synthetic UI only`)
+  const packageOs = ci.match(/os: \[([^\]]+)\]/)[1]
+    .split(",").map((s) => s.trim())
+  for (const os of packageOs)
+    produced.add(`installed tarball smoke (${os})`)
+  for (const m of ci.matchAll(/^    name: (.+)$/gm))
+    if (!m[1].includes("${{")) produced.add(m[1].trim())
+  expect(REQUIRED_CHECKS.filter((name) => !produced.has(name)))
+    .toEqual([])
+  expect(new Set(REQUIRED_CHECKS).size).toBe(REQUIRED_CHECKS.length)
 })
 
 test("release gate: TSV from gh api parses, empty conclusion kept", () => {

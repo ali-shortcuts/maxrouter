@@ -217,8 +217,11 @@ test("bug operation records derive dispatched/counts from the outcome", async ()
   expect(events.at(-1).retry.safety).toBe("unsafe")
   expect(events.at(-1).counts.dispatchCount).toBe(3)
 
-  // Attempted but proven not delivered: retry.dispatched is false,
-  // never true merely because a submit gesture was attempted.
+  // 8bbc5be2 (cycle 60 H59-1): dispatchAttempted:true beside
+  // notDispatched:true is a contradictory stamp pair, not bounded
+  // proof of non-delivery -- no stamp proves which is stale, so
+  // the pair merges to unknown dispatch with do-not-resend
+  // guidance, never proven not-dispatched retry guidance.
   const undelivered = new Error("BROWSER_CAPTCHA_REQUIRED")
   Object.defineProperties(undelivered, {
     dispatchAttempted: { value: true, configurable: true },
@@ -227,5 +230,9 @@ test("bug operation records derive dispatched/counts from the outcome", async ()
     { site: "duckai", operation: "chat", stage: "chat-turn",
       retry: { dispatched: null } },
     async () => { throw undelivered })).rejects.toBe(undelivered)
-  expect(events.at(-1).retry.dispatched).toBe(false)
+  expect(events.at(-1).retry.dispatched).toBeNull()
+  expect(events.at(-1).retry.safety).toBe("unsafe")
+  expect(events.at(-1).detail.cause).toBe("uncertain-dispatch")
+  expect(events.at(-1).detail.nextAction)
+    .toBe("do-not-resend-check-site-tab")
 })

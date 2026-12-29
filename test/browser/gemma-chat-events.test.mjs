@@ -61,16 +61,22 @@ test("gemma quota turn-error names the gemma-quota gate and quota diagnosis", ()
     guestQuotaGate: true, modelId: MODEL_ID
   })
   expect(other.detail.gate).toBeUndefined()
-  // A succeeded/started particle never gains a blocked quota gate
-  // from a stray quota-shaped field.
-  for (const outcome of ["succeeded", "started"]) {
-    const ok = sanitizeTurnEvent({
-      site: "gemma", step: "completion",
-      outcome: outcome === "succeeded" ? "complete" : "dispatched",
-      quotaGate: "guest", guestQuotaGate: true, modelId: MODEL_ID
-    })
-    expect(ok.detail.gate).toBeUndefined()
-  }
+  // A started particle never gains a blocked quota gate from a
+  // stray quota-shaped field.
+  const started = sanitizeTurnEvent({
+    site: "gemma", step: "completion", outcome: "dispatched",
+    quotaGate: "guest", guestQuotaGate: true, modelId: MODEL_ID
+  })
+  expect(started.detail.gate).toBeUndefined()
+  // A success claim contradicted by its own quota-gate evidence is
+  // not a success (cycle 75 H74-6): it files blocked with the
+  // gemma-quota gate named, never succeeded/working.
+  const contradicted = sanitizeTurnEvent({
+    site: "gemma", step: "completion", outcome: "complete",
+    quotaGate: "guest", guestQuotaGate: true, modelId: MODEL_ID
+  })
+  expect(contradicted.outcome).toBe("blocked")
+  expect(contradicted.detail.gate).toBe("gemma-quota")
 })
 
 test("gemma model identity survives provider-prefixed ids, foreign prefix dropped", () => {

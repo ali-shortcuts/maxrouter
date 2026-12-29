@@ -1,11 +1,40 @@
 import { test, expect } from "bun:test"
-import { readFileSync } from "node:fs"
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { validateOptions, internalProtocolText } from "../src/browser/runtime.mjs"
 import { siteById, selectorMap } from "../src/browser/sites.mjs"
 import { parseSiteCookies } from "../src/browser/cookies.mjs"
 const root = new URL("../", import.meta.url)
 const read = (path) => readFileSync(new URL(path, root), "utf8").replace(/\r\n/g, "\n")
+
+// Shipped docs derived from the package.json "files" allowlist, not
+// hardcoded: a newly shipped doc stating a current version must be
+// checked without anyone extending a list. Directory entries expand
+// recursively; individual entries are taken as-is. CHANGELOG.md is
+// the historical record (its version lines name past releases), so
+// it is excluded from current-version claims, as before. dist/ is
+// build output and stays out.
+function shippedDocPaths(files) {
+  const paths = []
+  const expand = (dir) => {
+    for (const entry of readdirSync(new URL(`${dir}/`, root),
+      { withFileTypes: true })) {
+      const rel = `${dir}/${entry.name}`
+      if (entry.isDirectory()) expand(rel)
+      else if (entry.name.endsWith(".md")) paths.push(rel)
+    }
+  }
+  for (const entry of files) {
+    if (entry.startsWith("!") || entry === "dist"
+      || entry === "CHANGELOG.md") continue
+    if (entry.endsWith(".md")) { paths.push(entry); continue }
+    const url = new URL(entry, root)
+    if (existsSync(url)) { if (!statSync(url).isDirectory()) continue }
+    else if (/\.[^/]+$/.test(entry)) continue // non-doc file entry
+    expand(entry)
+  }
+  return [...new Set(paths)].sort()
+}
 
 test("browser config example uses only supported sites/options/selectors", () => {
   const config = JSON.parse(read("examples/browser.json"))
@@ -345,16 +374,27 @@ test("v0.8 release metadata is aligned and latest G4F evidence stays fail-closed
   // must keep making the claim: deleting it also fails.
   const displayVersion = pkg.version.split(".").slice(0, 2).join(".")
   expect(displayVersion).toBe("0.8")
-  for (const path of ["README.md", "docs/QUICKSTART.md", "docs/INSTALL-MAGPIE.md"]) {
+  // Regression: the checked set is derived from the allowlist, so a
+  // newly shipped doc is covered; the three docs that must keep
+  // making the claim stay required below.
+  expect(shippedDocPaths(["docs/NEW-DOC.md", "scripts/x.mjs",
+    "CHANGELOG.md", "!**/*.pem"])).toEqual(["docs/NEW-DOC.md"])
+  const shippedDocs = shippedDocPaths(pkg.files)
+  expect(shippedDocs).toContain("integrations/deepseek-harness/README.md")
+  expect(shippedDocs).not.toContain("CHANGELOG.md")
+  const mustClaim = ["README.md", "docs/QUICKSTART.md",
+    "docs/INSTALL-MAGPIE.md"]
+  for (const path of [...new Set([...mustClaim, ...shippedDocs])]) {
     const doc = read(path)
-    expect(doc).not.toContain("Current version is 0.7")
-    expect(doc).not.toMatch(/Current version(?::| is)?\s*\**0\.7\b/)
+    expect(doc, path).not.toContain("Current version is 0.7")
+    expect(doc, path).not.toMatch(/Current version(?::| is)?\s*\**0\.7\b/)
     const claims = [
       ...doc.matchAll(/Current version(?::| is)?\s*\**(\d+\.\d+)\**/g),
       ...doc.matchAll(/^Version\s+\**(\d+\.\d+)\**(?=[:\s-])/gm),
     ].map((match) => match[1])
-    expect(claims.length).toBeGreaterThan(0)
-    for (const claim of claims) expect(claim).toBe(displayVersion)
+    if (mustClaim.includes(path))
+      expect(claims.length, path).toBeGreaterThan(0)
+    for (const claim of claims) expect(claim, path).toBe(displayVersion)
   }
 
   const readiness = read("docs/READINESS.md")

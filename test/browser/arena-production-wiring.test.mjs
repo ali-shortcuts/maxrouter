@@ -106,7 +106,8 @@ function fakePage(state) {
     keyboard: { press: async () => {} },
     context: () => state.context,
     evaluate: async (_fn, arg) =>
-      typeof arg === "string" && arg.includes("recaptcha")
+      arg && typeof arg === "object" && arg.maxrouterUserTurn ? 0
+      : typeof arg === "string" && arg.includes("recaptcha")
         ? state.challengeOn : null,
     locator
   }

@@ -194,9 +194,14 @@ export class AccountCatalogue {
       if (existing) {
         // Exact duplicate renderings (native Popular/All groups)
         // collapse; one identity carrying two names is ambiguous.
-        if (existing.identity.name !== identity.name)
+        // Kind-blind duplicate (P13): the ui3 tuple carries no
+        // kind, so a router row and a model row with one value
+        // collapse to one identity; conflicting kinds are as
+        // ambiguous as conflicting names.
+        if (existing.identity.name !== identity.name
+          || existing.identity.kind !== identity.kind)
           throw fail("IDENTITY_COLLISION",
-            "one account-scoped identity carries conflicting visible names")
+            "one account-scoped identity carries conflicting visible names or kinds")
         continue
       }
       const entry = Object.freeze({ id: identity.id, accountSlot: slot, identity })
@@ -374,9 +379,26 @@ export class AccountDispatchGate {
     this.#sleep = sleep
   }
 
+  #evictDrained() {
+    // Gate entries are not lifetime state (P13): a drained
+    // account whose pacing/stall windows have fully expired is
+    // evicted, so distinct slots over a long-lived host cannot
+    // brick the gate at the account cap.
+    const now = this.#clock()
+    for (const [slot, state] of this.#accounts) {
+      if (state.inSystem > 0 || state.agents.size > 0) continue
+      if (state.consecutiveStalls > 0
+        && now - (state.lastStallAt ?? 0) < ACCOUNT_MAX_STALL_QUIET_MS)
+        continue
+      if (state.lastDispatchAt !== null
+        && now - state.lastDispatchAt < this.#minGapMs) continue
+      this.#accounts.delete(slot)
+    }
+  }
   #state(slot) {
     let state = this.#accounts.get(slot)
     if (!state) {
+      this.#evictDrained()
       if (this.#accounts.size >= MAX_ACCOUNTS)
         throw fail("ACCOUNT_LIMIT", `at most ${MAX_ACCOUNTS} account slots`)
       state = {
@@ -420,6 +442,12 @@ export class AccountDispatchGate {
     state.inSystem++
     state.agents.set(agentScope, (state.agents.get(agentScope) ?? 0) + 1)
     const task = state.tail.then(async () => {
+      // Cancellation while queued (P13): a dispatch cancelled
+      // before it starts never runs and never moves to another
+      // account. A running dispatch is not interrupted here.
+      if (input?.signal?.aborted)
+        throw input.signal.reason ?? fail("ACCOUNT_DISPATCH_CANCELLED",
+          "the queued dispatch was cancelled before it started; nothing was sent")
       // Pacing delays this explicit dispatch only; it never retries
       // a submitted message and never moves work to another account.
       for (let guard = 0; ; guard++) {
@@ -430,6 +458,9 @@ export class AccountDispatchGate {
             "this account's pacing wait could not be satisfied; dispatching early or on another account is refused")
         await this.#sleep(wait)
       }
+      if (input?.signal?.aborted)
+        throw input.signal.reason ?? fail("ACCOUNT_DISPATCH_CANCELLED",
+          "the queued dispatch was cancelled before it started; nothing was sent")
       state.lastDispatchAt = this.#clock()
       return fn()
     })

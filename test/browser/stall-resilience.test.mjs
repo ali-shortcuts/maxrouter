@@ -30,6 +30,11 @@ async function fixture() {
     siteId: "duckai", profileId: PROFILE, conversationKey: "session-1",
     agent: "coding-agent", modelId: "ui-abc123", phase: "awaiting-tool-result",
     messageKeys: history,
+    // The history already holds one assistant answer; the
+    // checkpoint must record its hash/count exactly, or the
+    // H75-2 count-mismatch guard rightly refuses reconcile
+    // expectedAnswers=1 against a recorded answerCount of 0.
+    answerHashes: [digest("tool call")],
     pendingToolCall: { id: "call-1", name: "edit_file", argumentsText: "{}" },
     planItems: [{ id: "step-1", status: "in-progress", label: "refactor" }],
     workspace: { headHash: "b".repeat(40), branch: "main", dirtyCount: 2, guidance: "git-checkpoint-taken" }

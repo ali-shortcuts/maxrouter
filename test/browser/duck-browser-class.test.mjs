@@ -63,8 +63,8 @@ test("doctor: bundled Chromium + channel override warn by class, never by path",
     "/home/secret-owner/.cache/ms-playwright/chromium-1234/chrome-linux/chrome"
   try {
     await writeFile(join(dir, "browser.json"), JSON.stringify({ sites: {
-      duckai: { channel: "chromium" },
-      gemma: { channel: "msedge", executablePath: secretPath }
+      duckai: { existingBrowser: false, channel: "chromium" },
+      gemma: { existingBrowser: false, channel: "msedge", executablePath: secretPath }
     } }))
     const report = await runDoctor()
     const duck = report.sites.find((site) => site.id === "duckai")

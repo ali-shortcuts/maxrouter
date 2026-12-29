@@ -73,9 +73,14 @@ const gatedBundle = (site, extra = {}) => ({
     { slot: "send", role: "button", label: "Send", scope: "chat form", uniqueness: "usable-unique" },
     { slot: "newChat", role: "button", label: "New chat", scope: "chat navigation", uniqueness: "usable-unique" },
     { slot: "assistant", role: "group", label: "Assistant answer", scope: "thread surface", uniqueness: "counted" },
-    { slot: "busy", role: "status", label: "Generating", scope: "thread surface", uniqueness: "counted" }
+    { slot: "busy", role: "status", label: "Generating", scope: "thread surface", uniqueness: "counted" },
+    { slot: "modelTrigger", role: "button", label: "Select model", scope: "chat form", uniqueness: "usable-unique" },
+    { slot: "modelOptions", role: "menuitem", label: "Model option", scope: "model menu", uniqueness: "counted" }
   ],
   catalogue: catalogue({ entries: 10, selectable: 10, duplicateExact: 0 }),
+  challenge: { kind: site === "askai" ? "signup-trial" : "cloudflare-verifying",
+    state: "human-cleared", driverAction: "human-wait",
+    dispatchedTurnResent: false },
   gates: Object.fromEntries(SITE_ENTRY_GATES[site].map((gate) => [gate.id, "human-cleared"])),
   ...extra
 })
@@ -342,6 +347,11 @@ describe("challenge and entry gates stop the driver", () => {
 // extraction/counting logic, never live chat or a production map.
 function fixturePage({ url, selectors, onSend }) {
   const state = { composerValue: "", answers: [], turns: [], sent: 0, sentAt: 0 }
+  // Persistent composer element: the identity stamp (H61-6) is
+  // written/read on this exact element across evaluate calls.
+  const composerNode = { isContentEditable: false,
+    get value() { return state.composerValue },
+    get innerText() { return state.composerValue } }
   const control = (extra = {}) => {
     const locator = {
       filter: () => locator, first: () => locator,
@@ -351,8 +361,7 @@ function fixturePage({ url, selectors, onSend }) {
       isEnabled: async () => true, click: async () => {},
       waitFor: async () => {}, focus: async () => {},
       getAttribute: async () => null, innerText: async () => "",
-      evaluate: async (fn, arg) => fn({ isContentEditable: false,
-        value: state.composerValue, innerText: state.composerValue }, arg),
+      evaluate: async (fn, arg) => fn(composerNode, arg),
       evaluateAll: async (fn, arg) => fn([], arg),
       locator: () => control(),
       ...extra

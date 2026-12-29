@@ -242,11 +242,15 @@ describe("audit ext A: queued open-site deadline", () => {
     const opened = await bg.waitReply("req-openq-2")
     expect(opened.ok).toBe(false)
     expect(opened.error).toBe("BROWSER_UI_TIMEOUT")
-    expect(opened.dispatched).toBe(false)
-    // Only the chat's managed tab was created/focused; the expired
-    // open added no side effect after the host would have timed out.
+    // Open-site reply shape carries no dispatched field; the host
+    // validator rejects one on tab replies.
+    expect(opened).not.toHaveProperty("dispatched")
+    // Only the chat's managed tab was created; the expired open
+    // added no side effect after the host would have timed out.
+    // Sprint 86 (007241e4, H85-7): a chat op never steals focus,
+    // so nothing was focused at all.
     expect(bg.creates()).toBe(1)
-    expect(bg.focusedTabs).toEqual([1])
+    expect(bg.focusedTabs).toEqual([])
   })
 
   test("open inside its deadline still runs after a queued op", async () => {

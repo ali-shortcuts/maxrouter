@@ -10,6 +10,7 @@ import { createAccountRegistry, mergeLegacyConnections, addAccount }
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { tmpdir } from "node:os"
+import { mkdtempSync } from "node:fs"
 import { join } from "node:path"
 
 const dshBase = {
@@ -80,9 +81,12 @@ test("CLI bugs: contradictory flags and unknown site are usage errors", () => {
   // fileURLToPath, not URL.pathname: on Windows pathname is
   // "/D:/a/..." and Node cannot find that module path.
   const cli = fileURLToPath(new URL("../bin/maxrouter.mjs", import.meta.url))
+  // Unique per run: a fixed shared tmp path made parallel
+  // checkouts contend on one bug-monitor lock/registry.
+  const browserDir = mkdtempSync(join(tmpdir(), "maxrouter-host-shape-"))
   const run = (args) => spawnSync("node",
     [cli, ...args],
-    { encoding: "utf8", timeout: 20_000, env: { ...process.env, MAXROUTER_BROWSER_DIR: join(tmpdir(), "maxrouter-host-shape-test") } })
+    { encoding: "utf8", timeout: 60_000, env: { ...process.env, MAXROUTER_BROWSER_DIR: browserDir } })
   for (const args of [
     ["bugs", "export", "timeline"], ["bugs", "--json", "--json"],
     ["bugs", "--limit", "5"], ["bugs", "--site", "nope"],
@@ -92,6 +96,8 @@ test("CLI bugs: contradictory flags and unknown site are usage errors", () => {
     expect(result.status).toBe(1)
     expect(result.stderr).toContain("USAGE_ERROR")
   }
-  // Five sequential Node CLI spawns: the 5s default test timeout
-  // is below their honest worst case under CI load.
-}, 30_000)
+  // Five sequential Node CLI spawns, each importing the full
+  // module graph: under parallel-lane/CI load one spawn alone
+  // measured ~14s wall, so 30s total timed out with every exit
+  // code correct. Assertions unchanged; budget is honest.
+}, 120_000)

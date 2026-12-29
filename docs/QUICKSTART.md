@@ -1,9 +1,12 @@
 # MaxRouter quick start
 
-Current version **0.8** (not yet released); latest published release
-**0.7**. The install steps below use the latest-release 0.7 tarball —
-not the current 0.8, which has no release download until v0.8 is
-published. The normal default is a site tab in your already-open
+Current version **0.8** (latest release: 0.8), released
+2026-12-28. The install steps below use the 0.8 release tarball:
+download `maxrouter-0.8.tgz` from the v0.8 GitHub release. You can
+also install the current 0.8 source from a git clone (see
+[INSTALL-MAGPIE.md](INSTALL-MAGPIE.md)). Live Windows proof is
+still owed after updating; no flawless claim is made. The
+normal default is a site tab in your already-open
 Chrome/Edge. No second browser window opens.
 
 MaxRouter connects Magpie to eight AI chat websites through your own
@@ -24,22 +27,21 @@ Magpie. The setup helper offers to install it, or run in PowerShell:
 `winget install --id OpenJS.NodeJS.LTS -e`, then close and reopen
 PowerShell.
 
-## Step 1 - Install in Magpie (Windows, latest release 0.7)
+## Step 1 - Install in Magpie (Windows, 0.8 release tarball)
 
-Download `maxrouter-0.7.tgz` (the latest published release, not the
-current 0.8) from the v0.7 GitHub release into Downloads,
-then in PowerShell:
+Download `maxrouter-0.8.tgz` from the v0.8 GitHub release into
+Downloads, then in PowerShell:
 
 ```powershell
-New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.7" | Out-Null
-tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.7.tgz" -C "$env:USERPROFILE\maxrouter-0.7"
-npm.cmd install --prefix "$env:USERPROFILE\maxrouter-0.7\package" --omit=dev --ignore-scripts --no-audit --no-fund
-magpie plugin add "$env:USERPROFILE\maxrouter-0.7\package"
+New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.8" | Out-Null
+tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.8.tgz" -C "$env:USERPROFILE\maxrouter-0.8"
+npm.cmd install --prefix "$env:USERPROFILE\maxrouter-0.8\package" --omit=dev --ignore-scripts --no-audit --no-fund
+magpie plugin add "$env:USERPROFILE\maxrouter-0.8\package"
 ```
 
 Use `npm.cmd`, not `npm`: PowerShell execution policy can block
 `npm.ps1`. Then close and reopen Magpie. Do not move or delete the
-`maxrouter-0.7` folder afterwards; the browser extension loads from
+`maxrouter-0.8` folder afterwards; the browser extension loads from
 inside it. Full details: [INSTALL-MAGPIE.md](INSTALL-MAGPIE.md).
 
 ## Step 2 - One-time setup in your already-open browser
@@ -48,7 +50,7 @@ Run one guided command in PowerShell (use `-Browser edge` for Edge)
 and follow the steps it prints:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\maxrouter-0.7\package\scripts\setup-windows.ps1" -Browser chrome
+powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\maxrouter-0.8\package\scripts\setup-windows.ps1" -Browser chrome
 ```
 
 The helper installs dependencies if needed, copies the exact
@@ -63,13 +65,14 @@ system tray first), and a ping check. The extension card must read
 `ibpmmkagcnggbcpcfpabebjlmcnlfebj`.
 
 If you only updated inside Magpie and have no known folder, download
-the latest release (0.7) first:
+the 0.8 release first (download `maxrouter-0.8.tgz` from the
+v0.8 GitHub release):
 
 ```powershell
-Invoke-WebRequest "https://github.com/ali-shortcuts/maxrouter/releases/download/v0.7/maxrouter-0.7.tgz" -OutFile "$env:USERPROFILE\Downloads\maxrouter-0.7.tgz"
-New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.7" | Out-Null
-tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.7.tgz" -C "$env:USERPROFILE\maxrouter-0.7"
-powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\maxrouter-0.7\package\scripts\setup-windows.ps1" -Browser chrome
+Invoke-WebRequest "https://github.com/ali-shortcuts/maxrouter/releases/download/v0.8/maxrouter-0.8.tgz" -OutFile "$env:USERPROFILE\Downloads\maxrouter-0.8.tgz"
+New-Item -ItemType Directory -Force "$env:USERPROFILE\maxrouter-0.8" | Out-Null
+tar -xf "$env:USERPROFILE\Downloads\maxrouter-0.8.tgz" -C "$env:USERPROFILE\maxrouter-0.8"
+powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\maxrouter-0.8\package\scripts\setup-windows.ps1" -Browser chrome
 ```
 
 Manual equivalent and security details:
@@ -93,10 +96,10 @@ complete; signing in again cannot fix that.
 Diagnostic commands (full paths):
 
 ```powershell
-node "$env:USERPROFILE\maxrouter-0.7\package\bin\maxrouter.mjs" existing-browser ping
-node "$env:USERPROFILE\maxrouter-0.7\package\bin\maxrouter.mjs" existing-browser state arena
-node "$env:USERPROFILE\maxrouter-0.7\package\bin\maxrouter.mjs" existing-browser discover arena
-node "$env:USERPROFILE\maxrouter-0.7\package\bin\maxrouter.mjs" doctor
+node "$env:USERPROFILE\maxrouter-0.8\package\bin\maxrouter.mjs" existing-browser ping
+node "$env:USERPROFILE\maxrouter-0.8\package\bin\maxrouter.mjs" existing-browser state arena
+node "$env:USERPROFILE\maxrouter-0.8\package\bin\maxrouter.mjs" existing-browser discover arena
+node "$env:USERPROFILE\maxrouter-0.8\package\bin\maxrouter.mjs" doctor
 ```
 
 ## Step 4 - Test models
@@ -112,7 +115,7 @@ all, or zero requests in later rounds, is a defect: report it.
 Send a single bug bundle: run
 
 ```powershell
-node "$env:USERPROFILE\maxrouter-0.7\package\bin\maxrouter.mjs" bugs bundle
+node "$env:USERPROFILE\maxrouter-0.8\package\bin\maxrouter.mjs" bugs bundle
 ```
 
 (or, with no Node/CLI reachable, ask the host/agent to call the

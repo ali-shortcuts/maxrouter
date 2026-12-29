@@ -82,7 +82,17 @@ function roleCountsOf(options) {
 // axis rows among models without picker context) are ambiguous and
 // fail closed: they prove no section, picker or catalogue scope.
 export function classifyArenaMenuCapture(menu) {
-  const options = Array.isArray(menu?.options) ? menu.options.slice(0, 250) : []
+  const allOptions = Array.isArray(menu?.options) ? menu.options : []
+  const options = allOptions.slice(0, 250)
+  // H82-11: truncation is evidence loss, never a proven menu. Rows
+  // past the cap (or dropped for an over-long label) can carry the
+  // axis/filter rows that make the vocabulary mixed; silently
+  // dropping them proved a model menu that was never fully read.
+  const rowsTruncated = allOptions.length > options.length
+  const longRowDropped = options.some((option) => {
+    const label = cleanLabel(option?.label)
+    return label !== null && label.length > 256
+  })
   const labels = options.map((option) => cleanLabel(option?.label))
     .filter((label) => label && label.length <= 256)
   const containerRole = ARENA_CONTAINER_ROLES.includes(menu?.role)
@@ -121,15 +131,25 @@ export function classifyArenaMenuCapture(menu) {
   if (kind === "unknown") reasons.push("mixed-or-unrecognized-row-vocabulary")
   if (filterLabels.includes("Search") && modalityNonFilterRows.length)
     reasons.push("filter-search-is-not-web-search-modality")
+  // A capture past the row bound is truncated evidence: rows
+  // beyond the bound could carry a mixed vocabulary, so the
+  // subset never proves the menu kind.
+  if (Array.isArray(menu?.options) && menu.options.length > 250)
+    reasons.push("menu-capture-truncated")
   if (!containerRole) reasons.push("container-role-unproven")
   if (labels.some((entry) => isPlaceholderModelLabel(entry)))
     reasons.push("placeholder-row-present")
+  if (rowsTruncated) reasons.push("menu-rows-truncated")
+  if (longRowDropped) reasons.push("menu-row-label-dropped")
   const state = kind === "unknown" ? "ambiguous"
     : reasons.length ? "ambiguous" : "proven"
   return freeze({
     kind, state, containerRole,
     filterLabels: freeze([...new Set(filterLabels)]),
-    modelLabels: freeze(kind === "model" ? modelLabels : []),
+    // A truncated/dropped-row capture proves no catalogue scope, so
+    // its model rows are not exported as a proven label set.
+    modelLabels: freeze(kind === "model" && !rowsTruncated
+      && !longRowDropped ? modelLabels : []),
     roleCounts: roleCountsOf(options),
     reasons: freeze(reasons)
   })
@@ -381,6 +401,10 @@ export function planArenaToolTurnSection(input = {}) {
   if (explicit?.section && explicit.section !== to)
     return fail("ARENA_ROUTING_HINT_CONFLICT",
       "explicit section choice contradicts the tool-turn target; nothing was substituted")
+  if (explicit?.modelLabel
+      && cleanLabel(explicit.modelLabel) !== label)
+    return fail("ARENA_ROUTING_HINT_CONFLICT",
+      "explicit model choice contradicts the observed target label; nothing was substituted")
   if (routerLabel && !(explicit?.ownerExplicit === true
       && cleanLabel(explicit.modelLabel) === label))
     return fail("ARENA_ROUTER_REQUIRES_OWNER_CHOICE",
@@ -396,9 +420,42 @@ export function planArenaToolTurnSection(input = {}) {
       "tool phase is unproven; switches and tool turns happen only between tool turns")
   const checkpoint = isPlainObject(source.checkpoint) ? source.checkpoint : null
   const switching = from !== null && from !== to
-  const pending = source.pendingToolCall === true
-    || isPlainObject(source.pendingToolCall)
-    || checkpoint?.pendingToolCall === true
+  // Beyond-cap H61 lower: a pending call named by its id string
+  // ("call-123") or carried on the checkpoint in a non-boolean
+  // spelling bypassed the pending proof and switched sections
+  // mid-tool-turn. Any present pending evidence that is not an
+  // explicit false/null counts as pending, never as absent.
+  const pendingEvidence = (value) => value !== undefined
+    && value !== null && value !== false
+  const pending = pendingEvidence(source.pendingToolCall)
+    || pendingEvidence(checkpoint?.pendingToolCall)
+  // H82-10: pending/uncertain state blocks dispatch in the SAME
+  // section too, not only a switch. A between-tool-turns claim
+  // beside a pending call, a dispatched-uncertain/dispatch-pending
+  // checkpoint, or an unreconciled repair stamp was laundered into
+  // dispatchAllowed stay; the turn must reconcile/deliver first.
+  const checkpointPhase = typeof checkpoint?.phase === "string"
+    ? checkpoint.phase : null
+  if (checkpointPhase === "dispatched-uncertain"
+      || checkpointPhase === "dispatch-pending")
+    return fail("ARENA_SWITCH_UNCERTAIN_TURN",
+      `checkpoint phase ${checkpointPhase} requires tab-evidence reconciliation before any dispatch, same section included; nothing was resent`)
+  if (["generating", "terms-gate", "paused-challenge",
+      "paused-login", "paused-terms"].includes(checkpointPhase))
+    return fail("ARENA_SWITCH_MID_TOOL_TURN",
+      `checkpoint phase ${checkpointPhase} blocks dispatch until the pause/generation resolves; nothing was dispatched`)
+  if (pending && phase === "between-tool-turns")
+    return fail("ARENA_SWITCH_PENDING_TOOL_CALL",
+      "a pending tool call contradicts a between-tool-turns claim; deliver its result or reconcile it in the same scope before dispatching")
+  if (checkpointPhase === "awaiting-tool-result"
+      && !pendingEvidence(checkpoint?.pendingToolCall))
+    return fail("ARENA_SWITCH_PENDING_TOOL_CALL",
+      "an awaiting-tool-result checkpoint without pending-call proof is unreconciled state; nothing was dispatched")
+  const internalKind = checkpoint?.internalPhaseKind ?? null
+  if (REPAIR_PHASES.has(internalKind)
+      && !(REPAIR_PHASES.has(phase) && internalKind === phase))
+    return fail("ARENA_SWITCH_PENDING_TOOL_CALL",
+      "a checkpoint repair stamp that does not match the claimed repair phase is unreconciled repair state; it finishes or fails in its own scope before dispatch")
   if (phase === "terms-gate")
     return fail("ARENA_TERMS_GATE",
       "Terms gate is the owner's visible choice; nothing dispatched, accepted or resent")
@@ -425,8 +482,13 @@ export function planArenaToolTurnSection(input = {}) {
   return decision({
     action: switching ? "switch" : "stay", dispatchAllowed: true,
     repairStateCarries: repairContinuation,
+    // A repair-stamped checkpoint is reusable only as the repair
+    // continuation itself; beside a between-tool-turns phase the
+    // stamp is unreconciled repair state, never a clean reuse.
     checkpointReusable: !switching && !!checkpoint
-      && checkpoint.section === to && !pending,
+      && checkpoint.section === to && !pending
+      && (!REPAIR_PHASES.has(checkpoint.internalPhaseKind)
+        || repairContinuation),
     announcement: switching
       ? `Arena section switch: ${from} -> ${to} between tool turns. Marker bridge re-instructed in the new section; new checkpoint scope, prior checkpoint not reused.`
       : null,

@@ -251,10 +251,12 @@ test("host-only scope is never widened; attribute ambiguity never mints cookies"
   expect(parseSiteCookies(JSON.stringify([
     { name: "s", value: "x", domain: "arena.ai" }, { name: "s", value: "y", domain: "arena.ai" }
   ]), arena)).toEqual([expect.objectContaining({ value: "y" })])
+  // Host-only and domain rows for one name/domain/path are one
+  // identity, never two live scopes: the later bulk row wins.
   expect(parseSiteCookies(JSON.stringify([
     { name: "s", value: "x", domain: "arena.ai", hostOnly: true },
     { name: "s", value: "y", domain: ".arena.ai", hostOnly: false }
-  ]), arena)).toHaveLength(2)
+  ]), arena)).toEqual([expect.objectContaining({ value: "y", domain: ".arena.ai" })])
   expect(() => parseSiteCookies("session=x; Secure=true", arena)).toThrow("COOKIE_IMPORT_INVALID")
   expect(() => parseSiteCookies("session=x; Priority=High", arena)).toThrow("COOKIE_IMPORT_INVALID")
   // RFC 6265: Max-Age wins over Expires when a server sends both.

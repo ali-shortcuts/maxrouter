@@ -48,7 +48,14 @@ test("MCP initializes through the standard SDK and advertises eight maxrouter to
     expect(tools.find((tool) => tool.name === "maxrouter_chat").annotations.idempotentHint).toBe(false)
     const missing = await client.callTool({ name: "maxrouter_models", arguments: { site: "gemma" } })
     expect(missing.isError).toBe(true)
-    expect(JSON.parse(missing.content[0].text)).toEqual({ error: "BROWSER_LOGIN_REQUIRED", automaticRetry: false })
+    const missingBody = JSON.parse(missing.content[0].text)
+    expect(missingBody).toMatchObject({ error: "BROWSER_LOGIN_REQUIRED",
+      automaticRetry: false, dispatchAttempted: false, innerStage: "mcp-models",
+      nextStep: "sign in manually in the site tab (including Continue with Google where offered), then try again; nothing was sent" })
+    // Sanitized discovery surfacing rides beside the envelope.
+    expect(missingBody.lastDiscoveryError).toMatchObject({
+      code: "BROWSER_LOGIN_REQUIRED", operation: "models", site: "gemma",
+      automaticRetry: false })
   } finally { await client.close(); await server.close() }
 })
 
@@ -76,7 +83,9 @@ test("MCP sanitizes browser errors instead of returning URLs, prompts or credent
     const result = await client.callTool({ name: "maxrouter_models", arguments: { site: "gemma" } })
     expect(result.isError).toBe(true)
     const text = result.content[0].text
-    expect(JSON.parse(text)).toEqual({ error: "BROWSER_OPERATION_FAILED", automaticRetry: false })
+    expect(JSON.parse(text)).toEqual({ error: "BROWSER_OPERATION_FAILED",
+      automaticRetry: false, dispatchAttempted: false, innerStage: "mcp-models",
+      nextStep: "the browser operation failed at the named inner stage; check the site tab and run maxrouter bugs report for the exact root cause/stage, then follow that next step instead of resending blindly" })
     expect(text).not.toContain("secret")
     expect(text).not.toContain("fixture-prompt")
   } finally { await client.close(); await server.close() }
@@ -215,6 +224,8 @@ test("MCP errors preserve model-test codes and surface sanitized discovery and s
     const parsed = JSON.parse(result.content[0].text)
     expect(parsed).toEqual({
       error: "MODEL_TEST_KEY_INVALID", automaticRetry: false,
+      dispatchAttempted: false, innerStage: "mcp-model-test",
+      nextStep: "fix the cause named by the error code (check the site tab and maxrouter_status), then send a new deliberate request; no chat turn was dispatched by this call",
       lastDiscoveryError: { code: "BROWSER_RATE_LIMITED", site: "arena", operation: "models", at: 456, automaticRetry: false },
       checkpointId, resumable: true, challengeWaiting: true
     })

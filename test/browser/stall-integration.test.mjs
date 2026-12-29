@@ -52,7 +52,7 @@ function fakePage(state) {
       isEnabled: async () => true,
       click: async () => {
         if (selector.includes("Start a new chat") && state.freshClears) {
-          state.answers = []; state.composerValue = ""
+          state.answers = []; state.userTurns = []; state.composerValue = ""
         }
       },
       waitFor: async () => {}, focus: async () => {},
@@ -85,8 +85,22 @@ function fakePage(state) {
     close: async () => { state.closed = true; state.closeCalls++ },
     keyboard: { press: async () => {} },
     context: () => ({ newPage: async () => fakePage(state), pages: () => [] }),
+    // Model the dispatched user bubble: prompt-echo counts are the
+    // binding proof reconciliation requires (H56-4) when no prior
+    // answer history exists; the hash leg is the restart form.
     evaluate: async (_fn, arg) =>
-      typeof arg === "string" && arg.includes("recaptcha") ? state.challenge() : null,
+      typeof arg === "string" && arg.includes("recaptcha") ? state.challenge()
+      : arg && typeof arg === "object" && arg.maxrouterPromptEcho
+        ? { exact: (state.userTurns ?? []).filter((text) =>
+            text.replace(/\s+/g, " ").trim()
+              === String(arg.prompt).replace(/\s+/g, " ").trim()).length,
+            body: 0 }
+      : arg && typeof arg === "object" && arg.maxrouterPromptEchoHash
+        ? { exact: (state.userTurns ?? []).filter((text) =>
+            digest(text.replace(/\r\n?/g, "\n").replace(/\s+$/, ""))
+              === arg.promptHash).length,
+            body: 0 }
+      : null,
     locator
   }
 }
@@ -101,7 +115,7 @@ async function fixture({ siteId = "gemma", captchaWaitMs = 5_000 } = {}) {
   const store = new CheckpointStore({ root, clock: () => now })
   const state = {
     url: siteId === "gemma" ? "https://gemmaai.online/chat" : "https://duck.ai/",
-    answers: [], composerValue: "", composerEditable: true, busy: false,
+    answers: [], userTurns: [], composerValue: "", composerEditable: true, busy: false,
     closed: false, closeCalls: 0, surfaced: 0, freshClears: true,
     challengeReads: 0, challengeUntilRead: -1, challengeOn: false,
     challenge() {
@@ -128,6 +142,7 @@ async function fixture({ siteId = "gemma", captchaWaitMs = 5_000 } = {}) {
     runtime.sendTurn = async (_page, options) => {
       await options.beforeSubmit?.()
       sends.push({ prompt: options.prompt, at: now })
+      state.userTurns.push(options.prompt)
       options.onSubmit?.()
       state.composerValue = ""
       const text = await script(sends.length, options)
@@ -242,6 +257,7 @@ test("challenge during generation: pause, clearance, landed answer reconciled, n
     f.runtime.stallSleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.min(ms, 20)))
     f.runtime.sendTurn = async (_page, options) => {
       f.sends.push({ prompt: options.prompt })
+      f.state.userTurns.push(options.prompt)
       await options.beforeSubmit?.()
       options.onSubmit?.()
       f.state.composerValue = ""
@@ -268,6 +284,7 @@ test("uncertain after dispatch + host restart: rehydration reconciles landed ans
   try {
     f.runtime.sendTurn = async (_page, options) => {
       f.sends.push({ prompt: options.prompt })
+      f.state.userTurns.push(options.prompt)
       await options.beforeSubmit?.()
       options.onSubmit?.()
       f.state.composerValue = ""
@@ -315,6 +332,7 @@ test("host restart at tool boundary resumes awaiting tool result from checkpoint
     const sends2 = []
     runtime2.sendTurn = async (_page, options) => {
       sends2.push(options.prompt)
+      f.state.userTurns.push(options.prompt)
       await options.beforeSubmit?.()
       options.onSubmit?.()
       f.state.composerValue = ""
@@ -502,6 +520,7 @@ test("cancellation after dispatch preserves tab evidence and records completion"
     let release
     f.runtime.sendTurn = async (_page, options) => {
       f.sends.push({ prompt: options.prompt })
+      f.state.userTurns.push(options.prompt)
       await options.beforeSubmit?.()
       options.onSubmit?.()
       f.state.composerValue = ""
@@ -558,6 +577,7 @@ test("reconcile chain queue timeout releases its slot; next reconcile succeeds",
   try {
     f.runtime.sendTurn = async (_page, options) => {
       f.sends.push({ prompt: options.prompt })
+      f.state.userTurns.push(options.prompt)
       await options.beforeSubmit?.()
       options.onSubmit?.()
       f.state.composerValue = ""

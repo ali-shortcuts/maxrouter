@@ -36,6 +36,10 @@ async function fixture({ phase = "awaiting-tool-result" } = {}) {
   const checkpoint = await store.create({
     siteId: "arena", profileId: PROFILE, conversationKey: "arena-session-1",
     agent: "coding-agent", modelId: MODEL, phase, messageKeys: history,
+    // The pending tool call is answer 1 on the tab; the checkpoint
+    // boundary records its hash (answerCount 1), so reconcile's
+    // expectedAnswers=1 agrees with the recorded history (H75-2).
+    answerHashes: [digest("tool call")],
     pendingToolCall: { id: "call-1", name: "edit_file", argumentsText: "{}" },
     planItems: [{ id: "step-1", status: "in-progress", label: "fix parser" }],
     workspace: { headHash: "b".repeat(40), branch: "main", dirtyCount: 1, guidance: "git-checkpoint-taken" }

@@ -22,6 +22,11 @@ import { maxrouterHome as existingBrowserHome }
   from "../src/browser/existing-browser.mjs"
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..")
+// On a Windows host a confirmed uninstall deletes registry keys
+// first; answer reg.exe's exact absent-key verdict through the
+// exec seam so tests never touch the runner's real registry.
+const absentRegistry = async () => ({ code: 1, stderr:
+  "ERROR: The system was unable to find the specified registry key or value." })
 async function withTemp(fn) {
   const root = await mkdtemp(join(tmpdir(), "maxrouter-ops-a-"))
   try { return await fn(root) }
@@ -37,7 +42,10 @@ test("defect 1: env-pinned browser/config roots are planned, labelled and delete
     for (const dir of [join(home, ".local", "share", "maxrouter"),
       pinnedBrowser, bugSibling, pinnedConfig])
       await mkdir(dir, { recursive: true })
-    await writeFile(join(pinnedBrowser, "Cookies"), "session")
+    // Pinned folders need ownership proof before recursive delete
+    // (cycle 9 Q7): the marker setup stamps into a real root.
+    await writeFile(join(pinnedBrowser, ".maxrouter-owned.json"),
+      JSON.stringify({ owner: "maxrouter", version: 1, kind: "browser" }))
     const env = { MAXROUTER_BROWSER_DIR: pinnedBrowser,
       MAXROUTER_CONFIG_DIR: pinnedConfig }
     const plan = uninstallPlan({ env, home, platform: process.platform })
@@ -51,7 +59,8 @@ test("defect 1: env-pinned browser/config roots are planned, labelled and delete
     expect(dry.dryRun).toBe(true)
     expect(existsSync(pinnedBrowser)).toBe(true)
     const done = await runUninstall(
-      { confirm: true, env, home, platform: process.platform })
+      { confirm: true, env, home, platform: process.platform,
+        exec: absentRegistry })
     for (const dir of [pinnedBrowser, bugSibling, pinnedConfig,
       join(home, ".local", "share", "maxrouter")]) {
       expect(existsSync(dir)).toBe(false)
@@ -290,7 +299,7 @@ test("defect 5: a delete failure names what is already removed", async () => {
     let failure
     try {
       await runUninstall({ confirm: true, env: {}, home,
-        platform: process.platform,
+        platform: process.platform, exec: absentRegistry,
         remove: async (path) => {
           if (path === legacy) {
             const error = new Error("locked"); error.code = "EBUSY"
@@ -344,8 +353,22 @@ test("defect 4: uninstall-windows.ps1 safety structure (execution NOT_RUN on Lin
   expect(ps1.indexOf("MaxRouter uninstall complete."))
     .toBeGreaterThan(deleteAt)
   // Windows PowerShell 5.1 syntax only: no ternary / null-coalescing
-  // / pipeline-chain operators.
+  // / pipeline-chain operators. The $? automatic variable (last
+  // command succeeded) is valid 5.1 and must not read as a ternary
+  // "?": blank standalone $? / ${?} tokens before the ternary scan.
+  // The lookarounds keep the ban intact where a real ternary "?"
+  // touches an automatic variable: "$? ? a : b" still leaves the
+  // operator "?" to match, "$?? a : b" is not blanked (and trips
+  // the "??" ban below), and "$$? a : b" is not blanked either.
+  const ternaryScan = (source) => source
+    .replace(/(?<!\$)\$\?(?!\?)/g, "$__lastCommandSucceeded")
+    .replace(/\$\{\?\}/g, "$__lastCommandSucceeded")
+  expect(ternaryScan('if (-not $?) { return $false }'))
+    .not.toMatch(/\?\s*[^:]+:/)
+  expect(ternaryScan("$x = $cond ? $a : $b")).toMatch(/\?\s*[^:]+:/)
+  expect(ternaryScan("$x = $? ? $a : $b")).toMatch(/\?\s*[^:]+:/)
+  expect(ternaryScan("$x = $$? $a : $b")).toMatch(/\?\s*[^:]+:/)
   expect(ps1).not.toContain("??")
   expect(ps1).not.toContain("&&")
-  expect(ps1).not.toMatch(/\?\s*[^:]+:/)
+  expect(ternaryScan(ps1)).not.toMatch(/\?\s*[^:]+:/)
 })

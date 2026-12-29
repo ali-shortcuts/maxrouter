@@ -388,7 +388,9 @@ test("two processes updating one checkpoint lose no writes", async () => {
   const loaded = await store.load("duckai", created.checkpointId)
   expect(loaded.sequence).toBe(created.sequence + 16)
   expect(loaded.workspace.dirtyCount).toBe(created.workspace.dirtyCount + 16)
-})
+  // Two real writer processes x 8 locked updates: measured
+  // timeout at 5091ms even at load ~3, past the 5s default.
+}, 30000)
 
 test("create cannot overwrite an existing checkpoint by reusing its id", async () => {
   const { store } = await tempStore()

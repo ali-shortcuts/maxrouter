@@ -46,7 +46,7 @@ function duckProbeHtml(mode) {
   return `<!doctype html><meta charset="utf-8"><title>Duck.ai</title>
   <button type="button">New Chat</button>
   <section id="answers"></section>
-  <form data-chat-footer="true">
+  <form method="post" data-chat-footer="true">
     <textarea name="user-prompt" placeholder="Ask anything privately"></textarea>
     <button type="button">Tools</button>
     <button type="button" data-testid="model-picker-button" aria-expanded="false">6 Luna</button>
@@ -86,7 +86,7 @@ function duckProbeHtml(mode) {
         '<div><div class="space-y-4 whitespace-normal"><p>OK</p></div></div>' +
         '<div data-message-actions="true"></div>';
       document.getElementById('answers').append(turn);
-      setTimeout(() => { busy.hidden = true; }, 300);
+      setTimeout(() => { busy.hidden = true; }, 1200);
     } else {
       // Probe stall shape: heading + action row render, the assistant
       // container never does, Stop never detaches (or detaches with
@@ -95,7 +95,7 @@ function duckProbeHtml(mode) {
         '<div data-message-actions="true"></div>';
       document.getElementById('answers').append(turn);
       if (${JSON.stringify(mode)} === 'stall-detached')
-        setTimeout(() => { busy.hidden = true; }, 400);
+        setTimeout(() => { busy.hidden = true; }, 1200);
     }
   });
   </script>`
@@ -131,7 +131,7 @@ test("duck drift: disabled Ask empty, no Send button, picker excludes Try for fr
     assert.equal(await page.evaluate(() => document.getElementById("menu").scrollTop), 0)
     assert.equal(await page.evaluate(() => window.__tryClicked), 0)
 
-    const text = await sendChat(page, site, selectors, { prompt: "hi", timeoutMs: 10_000 })
+    const text = await sendChat(page, site, selectors, { prompt: "hi", timeoutMs: 10_000, turnTimeoutMs: 60_000 })
     assert.equal(text, "OK")
     assert.equal(await page.evaluate(() => window.__sent), 1, "exactly one dispatch via Ask")
     assert.equal(await page.evaluate(() => window.__toolsClicked), 0)
@@ -143,7 +143,7 @@ test("duck drift: Ask that never enables after fill fails SEND_DISABLED with zer
   const { context, page } = await fixture("ask-dead")
   try {
     await assert.rejects(
-      sendChat(page, site, selectors, { prompt: "hi", timeoutMs: 10_000 }),
+      sendChat(page, site, selectors, { prompt: "hi", timeoutMs: 10_000, turnTimeoutMs: 60_000 }),
       /BROWSER_SEND_DISABLED/)
     assert.equal(await page.evaluate(() => window.__sent), 0, "disabled Ask never clicked, no Enter bypass")
   } finally { await context.close() }
@@ -153,7 +153,7 @@ test("duck stall: Stop never detaches, assistant n=0, message-actions present ->
   const { context, page } = await fixture("stall")
   try {
     const started = Date.now()
-    const error = await sendChat(page, site, selectors, { prompt: "hi", timeoutMs: 3_000 })
+    const error = await sendChat(page, site, selectors, { prompt: "hi", timeoutMs: 3_000, turnTimeoutMs: 60_000 })
       .then(() => null, (caught) => caught)
     const elapsed = Date.now() - started
     assert.ok(error, "stalled turn must fail, never complete on heading/message-actions")
@@ -179,7 +179,7 @@ test("duck stall: Stop never detaches, assistant n=0, message-actions present ->
 test("duck stall: Stop detaches but assistant stays n=0 -> message-actions never treated as done", async () => {
   const { context, page } = await fixture("stall-detached")
   try {
-    const error = await sendChat(page, site, selectors, { prompt: "hi", timeoutMs: 3_000 })
+    const error = await sendChat(page, site, selectors, { prompt: "hi", timeoutMs: 3_000, turnTimeoutMs: 60_000 })
       .then(() => null, (caught) => caught)
     assert.ok(error, "detached Stop + action row without an answer element is not completion")
     assert.match(error.message, /^BROWSER_RESPONSE_TIMEOUT/)

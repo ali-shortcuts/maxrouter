@@ -97,7 +97,13 @@ test("direct launch attaches over loopback, denies downloads, close shuts browse
         spawns.push([exe, args, options])
         return child
       },
-      versionImpl: async (port) => versionFor(port),
+      versionImpl: async (port) => {
+        // The spawned browser publishes its profile proof; attach
+        // requires it exact-matching the answering endpoint.
+        await writeFile(join(dir, "DevToolsActivePort"),
+          `${port}\n/devtools/browser/test-id\n`)
+        return versionFor(port)
+      },
       connectImpl: async (endpoint) => {
         expect(endpoint).toBe("http://127.0.0.1:49152")
         return fakeBrowser(child, sent)
@@ -227,12 +233,18 @@ test("endpoint answering for a dead child is refused, never attached", async () 
 test("DevToolsActivePort mismatch refuses; exact match attaches", async () => {
   const dir = await mkdtemp(join(tmpdir(), "maxrouter-cdp-"))
   try {
-    const child = fakeChild()
+    // Mismatch retries on a fresh port with a fresh child each
+    // attempt (a real spawn never returns the stopped process).
+    const children = []
     await expect(launchIsolatedBrowser({
       profileDir: dir, channel: "chrome", timeoutMs: 2_000,
       fileExists: async () => true,
       reservePortImpl: async () => 49152,
-      spawnImpl: () => child,
+      spawnImpl: () => {
+        const child = fakeChild()
+        children.push(child)
+        return child
+      },
       versionImpl: async (port) => {
         await writeFile(join(dir, "DevToolsActivePort"),
           `${port}\n/devtools/browser/someone-else\n`)
@@ -240,7 +252,8 @@ test("DevToolsActivePort mismatch refuses; exact match attaches", async () => {
       },
       connectImpl: async () => { throw new Error("must not connect") }
     })).rejects.toThrow("did not match the spawned browser")
-    expect(child.exitCode).toBe(0)
+    expect(children.length).toBeGreaterThan(0)
+    for (const child of children) expect(child.exitCode).toBe(0)
 
     const child2 = fakeChild()
     const sent = []

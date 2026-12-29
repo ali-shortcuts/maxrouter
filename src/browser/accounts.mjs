@@ -47,6 +47,8 @@ import { SITES, siteById } from "./sites.mjs"
 import { newProfileId, profilePath, profileRoot, removeProfile, validProfileId } from "./profiles.mjs"
 import { configDir } from "./config.mjs"
 import { readBoundedLocalText, localFileTrustIssues, trustIssueRefuses, renameAtomic } from "./local-text.mjs"
+import { acquireFileLock, releaseFileLock } from "./file-lock.mjs"
+import { hasDuplicateJsonKeys } from "./options.mjs"
 
 export const ACCOUNT_REGISTRY_VERSION = 1
 export const MAX_ACCOUNTS_PER_SITE = 5
@@ -69,6 +71,51 @@ export class AccountError extends Error {
   }
 }
 const fail = (code, detail) => { throw new AccountError(code, detail) }
+
+/** Exact fail-closed refusal for work on a removing/removed account. */
+export function accountRemovedError() {
+  const error = new AccountError("ACCOUNT_REMOVED",
+    "this account is being removed or was already removed; no work was started on it")
+  error.innerStage = "account-removed"
+  error.nextStep = "list the accounts and pick a current account; a removed account is never reused or resurrected"
+  return error
+}
+
+/**
+ * Precise cancellation for account operations (cycle 49 H48-1): an
+ * abort that lands while the operation waits in a queue must refuse
+ * before any destructive commit and report aborted exactly — never
+ * success. Carries code/innerStage/nextStep for MCP/CLI surfacing.
+ */
+export function throwIfAccountOperationAborted(signal, innerStage) {
+  if (!signal?.aborted) return
+  const error = new AccountError("ACCOUNT_OPERATION_ABORTED",
+    "the account operation was cancelled before the requested change committed; that change was not applied")
+  error.name = "AbortError"
+  error.innerStage = innerStage
+  error.nextStep = "list the accounts to see the current state, then send a new deliberate request if you still want this change; the cancelled change was not applied"
+  throw error
+}
+
+/**
+ * Cycle 78 H77-6: compose the operation's abort signal INTO the
+ * mutate guard. Previously the store methods checked the signal
+ * once at entry and passed only the caller's guard into mutate,
+ * so an abort landing after that last check (queued on the
+ * registry, writing/fsyncing the temporary file) still committed
+ * at the rename, and a cancelled removal went on to delete the
+ * profile. The composed guard re-checks the signal at every
+ * guard point inside the lock, including immediately before the
+ * rename commit boundary; the abort error keeps the operation's
+ * exact innerStage/nextStep.
+ */
+function composeAccountGuard(signal, guard, innerStage) {
+  if (!signal && !guard) return null
+  return (stage) => {
+    throwIfAccountOperationAborted(signal, innerStage)
+    guard?.(stage)
+  }
+}
 const invalidRegistry = (detail) => fail("ACCOUNT_INVALID_REGISTRY", detail)
 const plainObject = (value) => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false
@@ -172,6 +219,10 @@ export function parseAccountRegistry(input) {
   if (typeof input === "string") {
     if (new TextEncoder().encode(input).length > MAX_ACCOUNT_REGISTRY_BYTES)
       invalidRegistry("registry is too large")
+    // Duplicate keys (H20-11) would let a second "sites" value
+    // silently replace the first under JSON.parse last-wins.
+    if (hasDuplicateJsonKeys(input))
+      invalidRegistry("registry has duplicate keys")
     try { data = JSON.parse(input) } catch { invalidRegistry("registry is not valid JSON") }
   }
   if (!plainObject(data) || !exactKeys(data, ["version", "sites"])
@@ -314,12 +365,16 @@ function freshIds(registry, { accountId, profileId, accountIdFactory, profileIdF
         fail("ACCOUNT_INVALID", "account/profile identifier is invalid")
       continue
     }
-    if (ids.has(id)) {
+    // Cross-collision (P9): an account id equal to any profile
+    // id (or vice versa, or its own profile) collapses the two
+    // identifier spaces; generated values retry, explicit ones
+    // refuse precisely instead of failing registry validation.
+    if (ids.has(id) || profiles.has(id) || id === profile) {
       if (explicitAccount || attempt === ID_ATTEMPTS - 1)
         fail("ACCOUNT_ID_IN_USE", "account id already exists")
       continue
     }
-    if (profiles.has(profile)) {
+    if (profiles.has(profile) || ids.has(profile)) {
       if (explicitProfile || attempt === ID_ATTEMPTS - 1)
         fail("ACCOUNT_PROFILE_IN_USE",
           "that browser profile already belongs to an account; profiles are never shared")
@@ -512,7 +567,8 @@ export function mergeLegacyConnections(registry, connections, options = {}) {
     const usedSlots = new Set(site.accounts.map((account) => account.slot))
     const slot = [1, 2, 3, 4, 5].find((candidate) => !usedSlots.has(candidate))
     const { id } = freshIds(working, {
-      accountIdFactory: options.accountIdFactory
+      accountIdFactory: options.accountIdFactory,
+      profileId: entry.profileId
     })
     const account = {
       id, slot, label: defaultLabel(site, slot), enabled: true,
@@ -560,13 +616,57 @@ export async function ensureAccountProfilePath(siteId, account, { root = profile
 export class AccountLeases {
   #counts = new Map()
   #total = 0
+  // Removal tombstones (cycle 49 H47-2): once a removal begins, no
+  // new lease may start on that account — a caller resolving from a
+  // stale registry snapshot while the slot/profile is being deleted
+  // must fail closed instead of running work on a removed account.
+  // "removing" rolls back if the removal is refused; "removed" is
+  // permanent for this process (account IDs are never reused).
+  // Bounded: oldest committed tombstones evict past the cap; by then
+  // no live snapshot can still name that long-removed account.
+  #removed = new Map()
   #key(siteId, accountId) {
     siteById(siteId)
     if (!validProfileId(accountId)) fail("ACCOUNT_INVALID", "account id is invalid")
     return `${siteId}\0${accountId}`
   }
+  /**
+   * Begin removing an account: refuses ACCOUNT_IN_USE while work
+   * holds a lease, ACCOUNT_REMOVED if a removal already began or
+   * committed. On success new leases refuse ACCOUNT_REMOVED until
+   * rollback() (removal refused; account usable again) or commit()
+   * (removal committed; tombstone stays). Both are idempotent.
+   */
+  beginRemoval(siteId, accountId) {
+    const key = this.#key(siteId, accountId)
+    if (this.#removed.has(key)) throw accountRemovedError()
+    if ((this.#counts.get(key) || 0) > 0)
+      fail("ACCOUNT_IN_USE", "this account is in use; let its work finish first")
+    this.#removed.set(key, "removing")
+    let settled = false
+    return Object.freeze({
+      commit: () => {
+        if (settled) return
+        settled = true
+        this.#removed.set(key, "removed")
+        while (this.#removed.size > 8192) {
+          const oldest = [...this.#removed.entries()]
+            .find(([, state]) => state === "removed")
+          if (!oldest) break
+          this.#removed.delete(oldest[0])
+        }
+      },
+      rollback: () => {
+        if (settled) return
+        settled = true
+        if (this.#removed.get(key) === "removing")
+          this.#removed.delete(key)
+      }
+    })
+  }
   acquire(siteId, accountId) {
     const key = this.#key(siteId, accountId)
+    if (this.#removed.has(key)) throw accountRemovedError()
     const count = this.#counts.get(key) || 0
     if (count >= MAX_ACCOUNT_LEASES_PER_ACCOUNT || this.#total >= MAX_ACCOUNT_LEASES_TOTAL)
       fail("ACCOUNT_LEASE_LIMIT", "too much concurrent work on this account")
@@ -587,6 +687,9 @@ export class AccountLeases {
   }
   count(siteId, accountId) { return this.#counts.get(this.#key(siteId, accountId)) || 0 }
   isInUse(siteId, accountId) { return this.count(siteId, accountId) > 0 }
+  isRemoved(siteId, accountId) {
+    return this.#removed.has(this.#key(siteId, accountId))
+  }
   snapshot() {
     return Object.freeze([...this.#counts.entries()]
       .map(([key, count]) => {
@@ -601,14 +704,6 @@ export function accountRegistryFile(env = process.env) {
   return join(configDir(env), "accounts.json")
 }
 
-const STALE_LOCK_MS = 10 * 60_000
-// PID-reuse bound: a crashed writer's PID can be recycled by a live
-// unrelated process, which would make the dead-owner check below
-// report "alive" forever and deadlock every later write. The lock is
-// held only for one short local JSON write, so a lock older than this
-// hard bound cannot belong to a live holder and is reclaimed even
-// when its recorded PID currently exists.
-const HARD_STALE_LOCK_MS = 6 * STALE_LOCK_MS
 // Same-process mutations queue per registry file instead of
 // failing BUSY against each other (parallel flows adding accounts
 // for different sites lost all but one write). Cross-process
@@ -642,66 +737,20 @@ function serializedRegistry(file, operation) {
   run.then(drained, drained)
   return run
 }
-// Remove a lock only if it is still the exact file verified
-// stale: rename-to-quarantine is atomic (one breaker wins), the
-// quarantined inode is re-verified, and a fresh writer's lock is
-// restored with link(), which never overwrites a newer lock.
-async function removeStaleRegistryLock(file, observed) {
-  const quarantine = `${file}.lock.${randomUUID()}.stale`
-  try { await fs.rename(`${file}.lock`, quarantine) } catch { return false }
-  let verified = false
-  try {
-    const stat = await fs.lstat(quarantine)
-    verified = stat.isFile() && !stat.isSymbolicLink()
-      && stat.dev === observed.dev && stat.ino === observed.ino
-      && Date.now() - stat.mtimeMs > STALE_LOCK_MS
-  } catch { verified = false }
-  if (verified) {
-    try { await fs.unlink(quarantine) } catch { /* already gone */ }
-    return true
-  }
-  try {
-    await fs.link(quarantine, `${file}.lock`)
-    await fs.unlink(quarantine)
-  } catch { /* displaced lock left quarantined, never deleted */ }
-  return false
+// Exact lock errors (cycle 74 H73-4): code plus innerStage/nextStep
+// naming why the registry lock blocked the write and what to do.
+// The shared acquisition in file-lock.mjs never creates an
+// empty/corrupt lock and reclaims a stranded one only past the
+// hard-stale bound; live/younger locks stay fail-closed.
+function registryLockError(kind, innerStage, detail, nextStep) {
+  const error = new AccountError(kind === "busy"
+    ? "ACCOUNT_REGISTRY_BUSY" : "ACCOUNT_REGISTRY_UNAVAILABLE", detail)
+  error.innerStage = innerStage
+  error.nextStep = nextStep
+  return error
 }
-async function acquireRegistryLock(file) {
-  try {
-    const handle = await fs.open(`${file}.lock`, "wx", 0o600)
-    const token = randomUUID()
-    let recorded = true
-    try { await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now(), token })) }
-    catch { recorded = false }
-    return { handle, token, recorded }
-  } catch (error) {
-    if (error?.code !== "EEXIST")
-      fail("ACCOUNT_REGISTRY_UNAVAILABLE", "check local directory permissions and disk space")
-    try {
-      // A planted lock must not be followed or read unbounded: only
-      // a small regular non-symlink lock file can prove staleness.
-      const stat = await fs.lstat(`${file}.lock`)
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096)
-        fail("ACCOUNT_REGISTRY_BUSY", "another MaxRouter process is updating accounts; retry")
-      const owner = JSON.parse(await fs.readFile(`${file}.lock`, "utf8"))
-      if (!Number.isInteger(owner?.pid) || owner.pid <= 1 || owner.pid > 2_147_483_647)
-        fail("ACCOUNT_REGISTRY_BUSY", "another MaxRouter process is updating accounts; retry")
-      let alive = true
-      try { process.kill(owner.pid, 0) }
-      catch (killError) { alive = killError?.code === "EPERM" }
-      const lockAgeMs = Date.now() - stat.mtimeMs
-      const recordedAgeMs = Number.isInteger(owner.at)
-        ? Date.now() - owner.at : lockAgeMs
-      const hardStale = lockAgeMs > HARD_STALE_LOCK_MS
-        && recordedAgeMs > HARD_STALE_LOCK_MS
-      if ((hardStale || !alive) && lockAgeMs > STALE_LOCK_MS
-        && await removeStaleRegistryLock(file, stat))
-        return acquireRegistryLock(file)
-    } catch (error) { if (error instanceof AccountError) throw error }
-    fail("ACCOUNT_REGISTRY_BUSY", "another MaxRouter process is updating accounts; retry")
-  }
-}
-
+const acquireRegistryLock = (file) =>
+  acquireFileLock(file, fs, registryLockError)
 /**
  * Durable registry store: atomic locked writes (0600 file), bounded
  * trust-checked reads, corrupt files refused and never overwritten.
@@ -761,11 +810,26 @@ export class AccountRegistryStore {
    * rewritten (persisted:false). Result gains {registry, persisted,
    * cleanupPending}.
    */
-  async mutate(update) {
-    return serializedRegistry(this.file, () => this.#mutateLocked(update))
+  // `guard(stage)` (H51-6) is the caller's liveness check
+  // (cancelled/disposed): it runs inside the registry lock before
+  // the update is computed and again before the durable write, so
+  // an operation cancelled or a harness disposed while queued on
+  // the lock or loading refuses before any commit, never executes
+  // and reports success. The rename below is the commit point.
+  async mutate(update, guard = null, beforeCommit = null) {
+    return serializedRegistry(this.file,
+      () => this.#mutateLocked(update, guard, beforeCommit))
   }
-  async #mutateLocked(update) {
+  async #mutateLocked(update, guard = null, beforeCommit = null) {
     const dir = dirname(this.file)
+    // Symlinked immediate parent (P8): creating the leaf through
+    // it would write the registry wherever the link points, and
+    // the leaf check below would pass on the target. Refuse
+    // before creating anything. Deeper ancestors are the owner's
+    // layout (a symlinked home stays legitimate).
+    const parentStat = await fs.lstat(dirname(dir)).catch(() => null)
+    if (parentStat?.isSymbolicLink())
+      fail("ACCOUNT_REGISTRY_UNTRUSTED", "account registry parent directory is a symlink; nothing was written")
     try { await fs.mkdir(dir, { recursive: true, mode: 0o700 }) }
     catch { fail("ACCOUNT_REGISTRY_UNAVAILABLE", "check local directory permissions and disk space") }
     const dirStat = await fs.lstat(dir).catch(() => null)
@@ -776,18 +840,34 @@ export class AccountRegistryStore {
     const temporary = `${this.file}.${randomUUID()}.tmp`
     let result, persisted = false, cleanupPending = false, committed = false
     try {
+      guard?.("account-registry-precommit")
       const current = this.#read() ?? createAccountRegistry()
+      // Cross-process revalidation inside the lock (P6): the
+      // caller's durable-work guard ran before queueing; re-run
+      // it against the locked current registry so work that
+      // appeared while this mutation waited still refuses it.
+      if (beforeCommit) await beforeCommit(current)
+      guard?.("account-registry-precommit")
       const outcome = await update(current)
       const next = parseAccountRegistry(outcome?.registry ?? outcome)
       result = outcome && typeof outcome === "object" && "registry" in outcome
         ? { ...outcome } : {}
       if (serializeAccountRegistry(next) !== serializeAccountRegistry(current)) {
+        guard?.("account-registry-precommit")
         await fs.writeFile(temporary, serializeAccountRegistry(next),
           { flag: "wx", mode: 0o600 })
         try {
           const handle = await fs.open(temporary, "r")
           try { await handle.sync?.() } finally { await handle.close() }
         } catch {}
+        // H77-6 commit boundary: re-check the guard (abort signal
+        // composed in by the store methods) immediately before the
+        // rename, the commit point. An abort that landed while the
+        // temporary file was written/fsynced refuses here, the
+        // temporary file is unlinked in finally, and the registry
+        // on disk is byte-identical: a cancelled operation mutates
+        // nothing.
+        guard?.("account-registry-precommit")
         await renameAtomic(temporary, this.file, { renameImpl: fs.rename })
         committed = true
         persisted = true
@@ -798,32 +878,16 @@ export class AccountRegistryStore {
       }
       result.registry = next
     } catch (error) {
-      if (error instanceof AccountError || error?.message?.startsWith("UNKNOWN_SITE"))
+      if (error instanceof AccountError
+        || /^ACCOUNT_[A-Z_]+$/.test(error?.code ?? "")
+        || error?.message?.startsWith("UNKNOWN_SITE"))
         throw error
       if (committed) throw error // unreachable in practice; never mask a commit
       fail("ACCOUNT_REGISTRY_UNAVAILABLE", "check local directory permissions and disk space")
     } finally {
       try { await fs.unlink(temporary) }
       catch (error) { if (error.code !== "ENOENT") cleanupPending = true }
-      let closed = false
-      try { await lock.handle.close(); closed = true } catch { cleanupPending = true }
-      if (closed) {
-        // Remove only our own lock (token-verified; an unrecorded
-        // lock was still created exclusively by this writer and
-        // cannot be stale-broken while this process lives).
-        let ours = lock.recorded ? false : true
-        if (lock.recorded) {
-          try {
-            const stat = await fs.lstat(`${this.file}.lock`)
-            ours = stat.isFile() && !stat.isSymbolicLink() && stat.size <= 4096
-              && JSON.parse(await fs.readFile(`${this.file}.lock`, "utf8"))?.token === lock.token
-          } catch (error) { if (error?.code === "ENOENT") ours = null }
-        }
-        if (ours === true) {
-          try { await fs.unlink(`${this.file}.lock`) }
-          catch (error) { if (error.code !== "ENOENT") cleanupPending = true }
-        } else if (ours === false) cleanupPending = true
-      }
+      if (await releaseFileLock(this.file, fs, lock)) cleanupPending = true
     }
     return Object.freeze({ ...result, persisted, cleanupPending })
   }
@@ -833,24 +897,66 @@ export class AccountRegistryStore {
       profileIdFactory: this.profileIdFactory, ...extra
     }
   }
-  async initializeFromLegacy(connections) {
+  async initializeFromLegacy(connections, guard = null) {
+    guard?.("account-legacy-merge-precommit")
     return this.mutate((registry) =>
-      mergeLegacyConnections(registry, connections, this.#options()))
+      mergeLegacyConnections(registry, connections, this.#options()), guard)
   }
   async add(siteId, options = {}) {
-    return this.mutate((registry) => addAccount(registry, siteId, this.#options(options)))
-  }
-  async rename(siteId, accountId, label) {
+    const { signal, guard, profileRoot: rootOverride, ...rest } = options
+    throwIfAccountOperationAborted(signal, "account-add-precommit")
+    guard?.("account-add-precommit")
+    // Explicit identifier reuse must never resurrect a removed
+    // account's retained session (H20-9): a caller-supplied
+    // profileId whose directory already exists on disk, or an
+    // accountId this process already removed, refuses exactly.
+    // Generated identifiers are fresh UUIDs and skip this check;
+    // legacy migration (initializeFromLegacy) is the one path
+    // that legitimately adopts an existing profile in place.
+    if (rest.accountId !== undefined && this.leases
+      && typeof this.leases.isRemoved === "function"
+      && validProfileId(rest.accountId)
+      && this.leases.isRemoved(siteId, rest.accountId))
+      throw accountRemovedError()
+    if (rest.profileId !== undefined && validProfileId(rest.profileId)) {
+      const root = rootOverride ?? this.profileRoot ?? profileRoot()
+      const existing = await fs.lstat(
+        join(resolve(root), siteId, rest.profileId)).catch(() => null)
+      if (existing)
+        fail("ACCOUNT_PROFILE_IN_USE",
+          "that browser profile already exists on this machine; a retained or removed account profile is never reused by a new account")
+    }
     return this.mutate((registry) =>
-      renameAccount(registry, siteId, accountId, label, this.#options()))
+      addAccount(registry, siteId, this.#options(rest)),
+      composeAccountGuard(signal, guard, "account-add-precommit"))
   }
-  async setEnabled(siteId, accountId, enabled) {
+  async rename(siteId, accountId, label, options = {}) {
+    throwIfAccountOperationAborted(options.signal, "account-rename-precommit")
+    options.guard?.("account-rename-precommit")
     return this.mutate((registry) =>
-      setAccountEnabled(registry, siteId, accountId, enabled, this.#options()))
+      renameAccount(registry, siteId, accountId, label, this.#options()),
+      composeAccountGuard(options.signal, options.guard,
+        "account-rename-precommit"))
   }
-  async setActive(siteId, accountId) {
+  async setEnabled(siteId, accountId, enabled, options = {}) {
+    throwIfAccountOperationAborted(options.signal,
+      "account-set-enabled-precommit")
+    options.guard?.("account-set-enabled-precommit")
     return this.mutate((registry) =>
-      setActiveAccount(registry, siteId, accountId, this.#options()))
+      setAccountEnabled(registry, siteId, accountId, enabled, this.#options()),
+      composeAccountGuard(options.signal, options.guard,
+        "account-set-enabled-precommit"),
+      options.beforeCommit ?? null)
+  }
+  async setActive(siteId, accountId, options = {}) {
+    throwIfAccountOperationAborted(options.signal,
+      "account-set-active-precommit")
+    options.guard?.("account-set-active-precommit")
+    return this.mutate((registry) =>
+      setActiveAccount(registry, siteId, accountId, this.#options()),
+      composeAccountGuard(options.signal, options.guard,
+        "account-set-active-precommit"),
+      options.beforeCommit ?? null)
   }
   /**
    * Remove a slot durably. Explicit "delete" runs the profile deleter
@@ -861,12 +967,58 @@ export class AccountRegistryStore {
    */
   async remove(siteId, accountId, options = {}) {
     const inUse = options.inUse === undefined ? this.leases : options.inUse
-    const result = await this.mutate((registry) =>
-      removeAccount(registry, siteId, accountId, { ...options, inUse }))
+    // H48-1: an abort landing before the destructive commit (while
+    // queued here or in the registry queue) cancels the removal;
+    // it must never delete and never report success.
+    throwIfAccountOperationAborted(options.signal, "account-remove-precommit")
+    options.guard?.("account-remove-precommit")
+    // H47-2: tombstone first, so no lease/work can start on this
+    // account from a stale snapshot while removal commits and the
+    // profile deletes. A refused removal rolls the tombstone back.
+    const removal = inUse && typeof inUse.beginRemoval === "function"
+      ? inUse.beginRemoval(siteId, accountId) : null
+    let result
+    try {
+      result = await this.mutate((registry) => {
+        throwIfAccountOperationAborted(options.signal,
+          "account-remove-precommit")
+        return removeAccount(registry, siteId, accountId,
+          { ...options, inUse })
+      }, composeAccountGuard(options.signal, options.guard,
+        "account-remove-precommit"), options.beforeCommit ?? null)
+    } catch (error) {
+      removal?.rollback()
+      throw error
+    }
+    removal?.commit()
     if (!result.deletionIntent)
       return Object.freeze({ ...result, profileDeleted: false, profileDeletionFailed: false })
+    // H77-6: re-check abort/liveness immediately before the
+    // destructive profile deletion, a second commit boundary
+    // after the registry rename. A cancellation landing after
+    // the slot removal committed must not go on to delete the
+    // profile: the slot stays removed (that commit is not
+    // disguised), the profile is retained exactly, and the
+    // result names the stage and next step instead of claiming
+    // the profile was deleted.
     try {
-      await this.removeProfileFn(siteId, result.deletionIntent.profileId)
+      throwIfAccountOperationAborted(options.signal,
+        "account-remove-profile-precommit")
+      options.guard?.("account-remove-profile-precommit")
+    } catch (error) {
+      return Object.freeze({
+        ...result, deletionIntent: null,
+        retainedProfile: result.deletionIntent,
+        profileDeleted: false, profileDeletionFailed: true,
+        profileDeletionAborted: true,
+        innerStage: typeof error?.innerStage === "string"
+          ? error.innerStage : "account-remove-profile-precommit",
+        nextStep: "the account slot was removed but the operation was cancelled before its isolated profile was deleted, so the profile was retained untouched; close any browser using it and remove the profile manually, or send a new deliberate request. It is never reused by a new account"
+      })
+    }
+    try {
+      await (options.removeProfileFn ?? this.removeProfileFn)(
+        siteId, result.deletionIntent.profileId)
       return Object.freeze({
         ...result, deletionIntent: null, retainedProfile: null,
         profileDeleted: true, profileDeletionFailed: false

@@ -251,11 +251,19 @@ test("guard hashing accepts near-bound arguments and rejects oversized ones fast
       { content: "x".repeat(1_000_000) })).toThrow("too large to hash")
   })
   expect(rejectMs).toBeLessThan(1_000)
-  // Oversized tool results are refused before hashing.
+  // K28-10 (70740eef): an oversized tool result is recorded by
+  // chunked hashing, never refused -- refusing left the pending
+  // call unrecordable and bricked correlation for later calls.
+  // Only the hash is kept, so state stays bounded however large
+  // the result was.
   let state = createAgentGuardState()
   state = observeToolCall(state, { name: "read_file", arguments: { path: "x" } }).state
-  expect(() => observeToolResult(state, { content: "y".repeat(1_000_001) }))
-    .toThrow("bounded text")
+  const recorded = observeToolResult(state,
+    { content: "y".repeat(1_000_001) })
+  expect(recorded.decision.action).toBe("accept")
+  expect(recorded.state.calls[0].completed).toBe(true)
+  expect(recorded.state.calls[0].resultHash).toMatch(/^[0-9a-f]{64}$/)
+  expect(JSON.stringify(recorded.state).length).toBeLessThan(4_096)
 })
 
 // ---------------------------------------------------------------------

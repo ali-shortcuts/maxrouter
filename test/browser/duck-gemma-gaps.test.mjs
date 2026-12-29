@@ -40,9 +40,18 @@ function nativeSelectPage({ failSnapshotAt }) {
     locator: (selector) => {
       if (selector === selectors.composer) return control({
         evaluate: async (fn, arg) => {
-          composerEvaluates++
-          // usableVisible proof first, then composer snapshots.
-          if (composerEvaluates === failSnapshotAt) throw new Error("detached")
+          // Count only composer snapshots (the value readback):
+          // usableVisible geometry and the identity stamp (H61-6)
+          // are separate evaluates whose count must not shift which
+          // snapshot this fixture detaches.
+          const isSnapshot = String(fn).includes("node.value")
+            && !String(fn).includes("__maxrouterComposerKey")
+            && !String(fn).includes("getBoundingClientRect")
+          if (isSnapshot) {
+            composerEvaluates++
+            if (composerEvaluates === failSnapshotAt)
+              throw new Error("detached")
+          }
           return fn(composerNode, arg)
         }
       })
@@ -62,15 +71,15 @@ function nativeSelectPage({ failSnapshotAt }) {
 }
 
 test("discovery fails closed when the before-composer snapshot is unreadable", async () => {
-  // Evaluate 1 = usableVisible, 2 = composerBefore snapshot.
-  const { page, selectors } = nativeSelectPage({ failSnapshotAt: 2 })
+  // Snapshot 1 = composerBefore.
+  const { page, selectors } = nativeSelectPage({ failSnapshotAt: 1 })
   await expect(discoverUIModels(page, siteById("gemma"), selectors))
     .rejects.toThrow("BROWSER_CATALOGUE_INCOMPLETE")
 })
 
 test("discovery fails closed when the after-composer snapshot is unreadable", async () => {
-  // Evaluate 1 = usableVisible, 2 = before snapshot, 3 = after snapshot.
-  const { page, selectors } = nativeSelectPage({ failSnapshotAt: 3 })
+  // Snapshot 1 = before, snapshot 2 = after.
+  const { page, selectors } = nativeSelectPage({ failSnapshotAt: 2 })
   await expect(discoverUIModels(page, siteById("gemma"), selectors))
     .rejects.toThrow("BROWSER_CATALOGUE_INCOMPLETE")
 })

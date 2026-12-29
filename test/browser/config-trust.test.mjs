@@ -101,7 +101,7 @@ test.skipIf(!posix)("world-writable legacy config carrying executablePath+select
 // Explicit timeout above the 30s ACL probe bound: on Windows this
 // test spawns the real PowerShell probe, and Bun's 5s default would
 // kill it before any verdict (audit 2026-12-24).
-test("trusted legacy executablePath/selectors warn in doctor even when shadowed by current config", { timeout: 45_000 }, async () => {
+test("trusted legacy executablePath/selectors warn in doctor and merge per option under current config", { timeout: 45_000 }, async () => {
   await withHome(async (home) => {
     const exe = join(home, "private-browser-binary")
     await writeFile(exe, "#!/bin/sh\nexit 0\n")
@@ -120,8 +120,10 @@ test("trusted legacy executablePath/selectors warn in doctor even when shadowed 
       gemma: { executablePath: exe, selectors: { composer: "#private-selector-value" } },
       duckai: { executablePath: exe }
     })
-    // Current config wins per site: gemma's legacy values are shadowed,
-    // duckai's legacy executablePath is still the honored one.
+    // Current config wins per option: gemma's channel comes from the
+    // current file while its legacy executablePath/selectors (options
+    // the current file never sets) are still the honored ones, as is
+    // duckai's legacy executablePath.
     await writeConfig(currentDir(home), { gemma: { channel: "chrome" } })
     expect(readBrowserConfig().sites.gemma.channel).toBe("chrome")
     const report = await runDoctor()
@@ -131,10 +133,11 @@ test("trusted legacy executablePath/selectors warn in doctor even when shadowed 
     }
     expect(checkOf(report, "legacy-config-executable-path").detail).toContain("gemma")
     expect(checkOf(report, "legacy-config-executable-path").detail).toContain("duckai")
-    expect(checkOf(report, "legacy-config-executable-path").detail).toContain("new config wins per site")
-    // Shadowed values are not the honored ones: no per-site warning.
-    expect(checkOf(report, "gemma-executable-path")).toBeUndefined()
-    expect(checkOf(report, "gemma-selectors")).toBeUndefined()
+    expect(checkOf(report, "legacy-config-executable-path").detail).toContain("new config wins per option")
+    // Per-option merge honors gemma's legacy values, so the per-site
+    // code-adjacent warnings fire for them too.
+    expect(checkOf(report, "gemma-executable-path")?.warning).toBe(true)
+    expect(checkOf(report, "gemma-selectors")?.warning).toBe(true)
     expect(checkOf(report, "legacy-config-permissions")).toBeUndefined()
     expect(checkOf(report, "duckai-executable-permissions")).toBeUndefined()
     const serialized = JSON.stringify(report)
@@ -225,7 +228,7 @@ test.skipIf(!posix)("bounded reader enforces trust only when the caller requires
 
 test("relative executablePath is refused at use and named by doctor without echoing it", async () => {
   await withHome(async (home) => {
-    await writeConfig(currentDir(home), { gemma: { executablePath: "private-relative-browser" } })
+    await writeConfig(currentDir(home), { gemma: { existingBrowser: false, executablePath: "private-relative-browser" } })
     expect(() => optionsForSite("gemma")).toThrow("INVALID_BROWSER_EXECUTABLE")
     expect(() => optionsForSite("duckai", { executablePath: "private-relative-browser" }))
       .toThrow("INVALID_BROWSER_EXECUTABLE")
@@ -244,7 +247,7 @@ test.skipIf(!posix)("world-writable executablePath target is refused and doctor 
     const exe = join(home, "private-browser-binary")
     await writeFile(exe, "#!/bin/sh\nexit 0\n")
     await chmod(exe, 0o777)
-    await writeConfig(currentDir(home), { gemma: { executablePath: exe } })
+    await writeConfig(currentDir(home), { gemma: { existingBrowser: false, executablePath: exe } })
     let message = ""
     try { optionsForSite("gemma") } catch (error) { message = error.message }
     expect(message).toContain("INVALID_BROWSER_EXECUTABLE")
@@ -530,14 +533,15 @@ test("windows ACL probe shapes: ACL serialization variants classify identically"
   expect(partialClean.get("C:\\Temp\\clean")).toEqual(["acl-unverified"])
 
   // Probe invocation hardening: absolute SystemRoot candidates
-  // precede PATH names, and the script travels EncodedCommand so
+  // ONLY (cycle 48 H47-4: a bare powershell.exe/icacls.exe name is
+  // resolved via PATH/current directory and can be hijacked by a
+  // planted binary, so no trusted root means no candidates and a
+  // fail-closed probe), and the script travels EncodedCommand so
   // spawn quoting cannot mangle it.
   expect(windowsAclProbeCandidates({ SystemRoot: "C:\\Windows" })).toEqual([
     "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-    "C:\\Windows\\System32\\icacls.exe",
-    "powershell.exe", "icacls.exe"])
-  expect(windowsAclProbeCandidates({})).toEqual(
-    ["powershell.exe", "icacls.exe"])
+    "C:\\Windows\\System32\\icacls.exe"])
+  expect(windowsAclProbeCandidates({})).toEqual([])
   const decoded = Buffer.from(
     windowsAclEncodedCommand("Write-Output $env:X | ConvertTo-Json"),
     "base64").toString("utf16le")
@@ -692,7 +696,7 @@ test.skipIf(!posix)("doctor site check warns with warning-level executable trust
     await writeFile(exe, "#!/bin/sh\nexit 0\n")
     // Group-writable: still runs, but trust is not verified clean.
     await chmod(exe, 0o770)
-    await writeConfig(currentDir(home), { gemma: { executablePath: exe } })
+    await writeConfig(currentDir(home), { gemma: { existingBrowser: false, executablePath: exe } })
     const report = await runDoctor()
     expect(checkOf(report, "gemma-executable-permissions")?.warning)
       .toBe(true)

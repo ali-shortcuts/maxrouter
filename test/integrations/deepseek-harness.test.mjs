@@ -582,6 +582,62 @@ test.skipIf(!adapterModule)("DSH fixture loop: read, approved edit, command, cor
     .toEqual(["call_read", "call_edit", "call_cmd"])
   expect(lastHistory.at(-1).content).toContain("status: final")
   await adapter.dispose()
+  // The approved host command spawns one real node process
+  // (node verify.mjs); single-spawn precedent is 30000
+  // (validate-sbom), lane load ~20-27 exceeds the 5s
+  // default. Assertions unchanged.
+}, 30000)
+
+test("DSH disposed refusal keeps its exact code and restart guidance", () => {
+  const described = failureDescriptor(new Error("BROWSER_RUNTIME_CLOSED"))
+  expect(described.code).toBe("MAXROUTER_BROWSER_RUNTIME_CLOSED")
+  expect(described.message).toContain("was disposed")
+  expect(described.message).toContain("restart or re-register")
+  expect(described.message).toContain("nothing was sent")
+})
+
+test.skipIf(!adapterModule)("DSH adapter dispose is terminal and idempotent: later calls refuse exactly, harness never resurrects", async () => {
+  const harness = siteDouble([{ text: "unused" }])
+  let disposeCount = 0
+  harness.dispose = async () => { disposeCount++ }
+  const adapter = new adapterModule.MaxRouterBrowserAdapter(harness)
+  expect(await adapter.listModels("multiverse-gemma")).toHaveLength(1)
+  const callsBefore = harness.calls.length
+  await adapter.dispose()
+  await adapter.dispose()
+  await Promise.all([adapter.dispose(), adapter.dispose()])
+  expect(disposeCount).toBe(1)
+  const listError = await adapter.listModels("multiverse-gemma").catch((e) => e)
+  expect(listError.code).toBe("MAXROUTER_BROWSER_RUNTIME_CLOSED")
+  expect(listError.message).toContain("was disposed")
+  const resolveError = await adapter
+    .resolveModel("multiverse-gemma", "ui2-11111111111111111111111111111111")
+    .catch((e) => e)
+  expect(resolveError.code).toBe("MAXROUTER_BROWSER_RUNTIME_CLOSED")
+  let streamError = null
+  try {
+    for await (const chunk of adapter.stream({
+      provider: "multiverse-gemma",
+      model: "ui2-11111111111111111111111111111111",
+      sessionId: "disposed-session",
+      messages: [{ role: "user", content: [{ type: "text", text: "Read it." }] }],
+    })) void chunk
+  } catch (error) { streamError = error }
+  expect(streamError?.code).toBe("MAXROUTER_BROWSER_RUNTIME_CLOSED")
+  let infoError = null
+  try { adapter.providerInfo("multiverse-gemma") } catch (error) { infoError = error }
+  expect(infoError?.code).toBe("MAXROUTER_BROWSER_RUNTIME_CLOSED")
+  // No discovery or chat reached the torn-down harness after dispose.
+  expect(harness.calls).toHaveLength(callsBefore)
+  // Disposed before first use: still terminal, and the harness is
+  // never constructed/loaded just to refuse.
+  const unusedHarness = siteDouble([])
+  const unused = new adapterModule.MaxRouterBrowserAdapter(unusedHarness)
+  await unused.dispose()
+  await unused.dispose()
+  const unusedError = await unused.listModels("multiverse-gemma").catch((e) => e)
+  expect(unusedError.code).toBe("MAXROUTER_BROWSER_RUNTIME_CLOSED")
+  expect(unusedHarness.calls).toHaveLength(0)
 })
 
 test.skipIf(!adapterModule)("DSH fixture failures: missing session, unsupported controls, tool error, CAPTCHA, cancellation", async () => {
